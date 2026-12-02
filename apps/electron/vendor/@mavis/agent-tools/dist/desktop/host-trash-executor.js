@@ -96,7 +96,8 @@ export async function executeLocalHostTrashIfRequested(input) {
 function isAvailableWindowsTrashRuntime(runtime) {
     return (typeof runtime.scriptPath === 'string' &&
         path.isAbsolute(runtime.scriptPath) &&
-        path.basename(runtime.scriptPath).toLowerCase() === 'mavis-trash.js');
+        // The runtime id format is owned by the caller that builds scriptPath.
+        /^mavis-trash(?:-[0-9a-f]+)?\.js$/.test(path.basename(runtime.scriptPath).toLowerCase()));
 }
 async function isWindowsTrashTargetAllowed(target, workspaceRoot, projectRoots, allowOutsideWorkspaceFiles) {
     // Relative targets keep resolving against the primary folder, which is also

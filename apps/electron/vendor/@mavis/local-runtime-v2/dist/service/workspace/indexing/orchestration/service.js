@@ -10,7 +10,7 @@ import { WorkspaceIndexingCaptureRunner } from './service-capture.js';
 import { WorkspaceInitialSnapshotError, } from './service-types.js';
 import { WorkspaceSemanticIndexStore } from '../../../../infra/legacy-db/workspace-indexing-semantic-index-store.js';
 import { assertSameWorkspaceBinding, normalizeWorkspaceIndexingErrorCode, sha256, } from './service-helpers.js';
-import { deleteLocalWorkspaceArtifacts } from '../../../../infra/legacy-db/workspace-indexing-workspace-artifact-store.js';
+import { deleteLocalWorkspaceArtifacts, measureLocalWorkspaceArtifacts, } from '../../../../infra/legacy-db/workspace-indexing-workspace-artifact-store.js';
 const DEFAULT_INITIAL_SCAN_ATTEMPTS = 2;
 /**
  * Feedback snapshots (internal builds only) ship inside the feedback log
@@ -298,20 +298,7 @@ export class WorkspaceIndexingService {
                 await this.cancelRemote(sessionId);
                 const session = await this.store.getSession(sessionId);
                 if (session) {
-                    const revisions = await this.store.listRevisions(sessionId);
-                    try {
-                        await this.deleteArtifacts(this.dataDir, this.semanticIndexStore, session, revisions);
-                    }
-                    catch (error) {
-                        this.onWeakDependencyError?.({
-                            stage: 'delete_local_artifacts',
-                            sessionId,
-                            revisionId: revisions.at(-1)?.revisionId ?? 'none',
-                            code: normalizeWorkspaceIndexingErrorCode(error),
-                        });
-                        throw error;
-                    }
-                    await this.store.deleteSession(sessionId);
+                    await this.releaseLocalSession(sessionId, session);
                 }
                 await completeSessionDeletion?.();
             }
@@ -319,6 +306,71 @@ export class WorkspaceIndexingService {
                 this.resumeRemote(sessionId);
             }
         });
+    }
+    /**
+     * Read-only footprint of every Session that still owns local snapshots. It
+     * ignores the indexing preference so leftovers stay visible after opting out.
+     */
+    async listSnapshotSessions(options) {
+        const usages = [];
+        for (const session of await this.store.listSessions()) {
+            if (options?.shouldStop?.())
+                break;
+            if (options?.shouldMeasure &&
+                !(await options.shouldMeasure(session.sessionId, session.updatedAtMs)))
+                continue;
+            const revisions = await this.store.listRevisions(session.sessionId);
+            const usage = await measureLocalWorkspaceArtifacts(this.dataDir, session, revisions, options?.shouldStop);
+            const measured = {
+                sessionId: session.sessionId,
+                updatedAtMs: session.updatedAtMs,
+                revisionCount: revisions.length,
+                ...usage,
+            };
+            usages.push(measured);
+            await options?.onMeasured?.(measured);
+        }
+        return usages;
+    }
+    /**
+     * Releases one Session's local snapshots while keeping the Session itself.
+     * Runs in the same per-Session lane as capture and deletion, and asks the
+     * caller to confirm eligibility inside that lane so a Turn that started after
+     * the preview keeps its snapshot. The next Turn captures a fresh Initial
+     * Snapshot because no indexing metadata remains.
+     */
+    async reclaimSessionSnapshot(sessionId, shouldReclaim) {
+        return this.operations.run(sessionId, async () => {
+            const session = await this.store.getSession(sessionId);
+            if (!session)
+                return { status: 'skipped', reason: 'not_found' };
+            if (!(await shouldReclaim(session)))
+                return { status: 'skipped', reason: 'not_eligible' };
+            try {
+                await this.cancelRemote(sessionId);
+                await this.releaseLocalSession(sessionId, session);
+            }
+            finally {
+                this.resumeRemote(sessionId);
+            }
+            return { status: 'reclaimed' };
+        });
+    }
+    async releaseLocalSession(sessionId, session) {
+        const revisions = await this.store.listRevisions(sessionId);
+        try {
+            await this.deleteArtifacts(this.dataDir, this.semanticIndexStore, session, revisions);
+        }
+        catch (error) {
+            this.onWeakDependencyError?.({
+                stage: 'delete_local_artifacts',
+                sessionId,
+                revisionId: revisions.at(-1)?.revisionId ?? 'none',
+                code: normalizeWorkspaceIndexingErrorCode(error),
+            });
+            throw error;
+        }
+        await this.store.deleteSession(sessionId);
     }
 }
 //# sourceMappingURL=service.js.map

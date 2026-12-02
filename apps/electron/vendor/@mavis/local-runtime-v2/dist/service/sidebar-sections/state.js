@@ -1,4 +1,5 @@
 import { desktopProjectWorkspaceGroupKey } from '@mavis/shared/desktop-project-workspace-key';
+import { sshProjectIdFromRuntimeId } from '@mavis/shared/desktop-runtime';
 import { SIDEBAR_PINNED_BLOCK_ID, SIDEBAR_SECTION_NAME_MAX_LENGTH, } from './contracts.js';
 /**
  * Cleaning and ordering rules for the sections state. Every read and every
@@ -27,6 +28,16 @@ export function normalizeSectionName(name) {
  */
 export function projectKey(dir) {
     return desktopProjectWorkspaceGroupKey(dir.trim());
+}
+/**
+ * Whether a section key names something an SSH project owns: the project itself, keyed by its
+ * Runtime id (`ssh-project:<uuid>`), or one of its chats (`<runtimeId>\u0000<sessionId>`, see the
+ * renderer's `sidebarSectionSessionKey`). Those live in Desktop Main and on the SSH host, so this
+ * Runtime has no row for them and can neither resolve nor unpin them.
+ */
+export function isSshOwnedKey(key) {
+    const [source = ''] = key.split('\u0000', 1);
+    return sshProjectIdFromRuntimeId(source) !== null;
 }
 /** Ids currently assigned to `sectionId`. */
 export function assignedIdsOf(assignments, sectionId) {

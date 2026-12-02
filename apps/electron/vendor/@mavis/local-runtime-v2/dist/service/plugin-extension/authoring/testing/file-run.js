@@ -82,8 +82,20 @@ export async function runTestFile(job, post) {
     post({ t: 'done' });
 }
 function publicApi(harness) {
-    const { mount, find, findAll, press, waitFor, completeAgent, unmount, test, expect } = harness;
-    return { mount, find, findAll, press, waitFor, completeAgent, unmount, test, expect };
+    const { mount, find, findAll, press, waitFor, completeAgent, listCommands, runCommand, unmount, test, expect, } = harness;
+    return {
+        mount,
+        find,
+        findAll,
+        press,
+        waitFor,
+        completeAgent,
+        listCommands,
+        runCommand,
+        unmount,
+        test,
+        expect,
+    };
 }
 async function withTimeout(work, ms, name) {
     let timer;

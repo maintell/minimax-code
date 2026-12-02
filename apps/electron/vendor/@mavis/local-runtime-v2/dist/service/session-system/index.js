@@ -28,6 +28,7 @@ export * from './shared/sidechat-mode.js';
 export { canonicalProjectWorkspaceDir } from './shared/workspace.js';
 export * from './fork/index.js';
 export { initializeSessionSystem } from './owner.js';
+export { createRuntimeSessionId, isRuntimeSessionId } from './sessions/lifecycle/record-service.js';
 export { createSessionOperationIntentRepository } from './mutation/index.js';
 export * from './legacy-migration/index.js';
 export * from './legacy-migration/repo/history-checkpoint.js';
@@ -65,4 +66,5 @@ export { isLocalDirectTaskPurpose } from './conversation/session-policy.js';
 export { detectProjectInstructions } from './project-compatibility/instructions.js';
 export { hostCreateRootSession } from './conversation/create-root-session.js';
 export { routeLocalCommunicationApi } from './compatibility/communication-api.js';
+export * from './suggestions/index.js';
 //# sourceMappingURL=index.js.map

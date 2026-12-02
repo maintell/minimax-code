@@ -172,7 +172,7 @@
                 "tool_call_id": "replay-read",
                 "tool_call_status": 2,
                 "tool_call_args": "{\"path\":\"fixture.txt\"}",
-                "tool_call_result_data": "{\"content\":[{\"type\":\"text\",\"text\":\"     1→desktop-replay-fixture-content\"},{\"type\":\"text\",\"text\":\"<system-reminder>\\nDo not call read directly in this turn. Call it inside run_code: await tools[\\\"read\\\"]({ ... }). Put your next tool calls in one run_code program.\\n</system-reminder>\"}],\"details\":{\"textFile\":{\"path\":\"<root>/workspace/fixture.txt\",\"content\":\"desktop-replay-fixture-content\",\"numLines\":1,\"startLine\":1,\"totalLines\":1,\"truncatedByOutputLimit\":false,\"wholeFileAutoTruncated\":false}}}",
+                "tool_call_result_data": "{\"content\":[{\"type\":\"text\",\"text\":\"     1→desktop-replay-fixture-content\"},{\"type\":\"text\",\"text\":\"<system-reminder>\\nDo not call read directly in this turn. Call it inside run_code: await tools[\\\"read\\\"]({ ... }). Put your next tool calls in one run_code program.\\n</system-reminder>\"}],\"details\":{\"textFile\":{\"path\":\"<root>/workspace/fixture.txt\",\"numLines\":1,\"startLine\":1,\"totalLines\":1,\"truncatedByOutputLimit\":false,\"wholeFileAutoTruncated\":false}}}",
                 "tool_call_duration_ms": 0
               }
             ],
@@ -197,7 +197,7 @@
                 "tool_call_id": "replay-read",
                 "tool_call_status": 2,
                 "tool_call_args": "{\"path\":\"fixture.txt\"}",
-                "tool_call_result_data": "{\"content\":[{\"type\":\"text\",\"text\":\"     1→desktop-replay-fixture-content\"},{\"type\":\"text\",\"text\":\"<system-reminder>\\nDo not call read directly in this turn. Call it inside run_code: await tools[\\\"read\\\"]({ ... }). Put your next tool calls in one run_code program.\\n</system-reminder>\"}],\"details\":{\"textFile\":{\"path\":\"<root>/workspace/fixture.txt\",\"content\":\"desktop-replay-fixture-content\",\"numLines\":1,\"startLine\":1,\"totalLines\":1,\"truncatedByOutputLimit\":false,\"wholeFileAutoTruncated\":false}}}",
+                "tool_call_result_data": "{\"content\":[{\"type\":\"text\",\"text\":\"     1→desktop-replay-fixture-content\"},{\"type\":\"text\",\"text\":\"<system-reminder>\\nDo not call read directly in this turn. Call it inside run_code: await tools[\\\"read\\\"]({ ... }). Put your next tool calls in one run_code program.\\n</system-reminder>\"}],\"details\":{\"textFile\":{\"path\":\"<root>/workspace/fixture.txt\",\"numLines\":1,\"startLine\":1,\"totalLines\":1,\"truncatedByOutputLimit\":false,\"wholeFileAutoTruncated\":false}}}",
                 "tool_call_duration_ms": 0
               }
             ],
@@ -687,7 +687,7 @@
             "toolCallId": "replay-read",
             "toolCallStatus": 2,
             "toolCallArgs": "{\"path\":\"fixture.txt\"}",
-            "toolCallResultData": "{\"content\":[{\"type\":\"text\",\"text\":\"     1→desktop-replay-fixture-content\"},{\"type\":\"text\",\"text\":\"<system-reminder>\\nDo not call read directly in this turn. Call it inside run_code: await tools[\\\"read\\\"]({ ... }). Put your next tool calls in one run_code program.\\n</system-reminder>\"}],\"details\":{\"textFile\":{\"path\":\"<root>/workspace/fixture.txt\",\"content\":\"desktop-replay-fixture-content\",\"numLines\":1,\"startLine\":1,\"totalLines\":1,\"truncatedByOutputLimit\":false,\"wholeFileAutoTruncated\":false}}}"
+            "toolCallResultData": "{\"content\":[{\"type\":\"text\",\"text\":\"     1→desktop-replay-fixture-content\"},{\"type\":\"text\",\"text\":\"<system-reminder>\\nDo not call read directly in this turn. Call it inside run_code: await tools[\\\"read\\\"]({ ... }). Put your next tool calls in one run_code program.\\n</system-reminder>\"}],\"details\":{\"textFile\":{\"path\":\"<root>/workspace/fixture.txt\",\"numLines\":1,\"startLine\":1,\"totalLines\":1,\"truncatedByOutputLimit\":false,\"wholeFileAutoTruncated\":false}}}"
           }
         ],
         "attachments": [],

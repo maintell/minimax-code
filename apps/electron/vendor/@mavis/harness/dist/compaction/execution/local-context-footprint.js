@@ -13,12 +13,22 @@ export const PAIRED_FOOTPRINT_SOURCE = 'local_estimate';
 export function createLocalContextFootprintMeasurer(options) {
     const tools = options.tools ?? [];
     const estimator = createDefaultTokenEstimator();
-    const fixedMessages = [
-        ...(options.systemPrompt ? [textMessage(options.systemPrompt)] : []),
-        ...(tools.length > 0 ? [textMessage(strictStringify(tools))] : []),
-    ];
-    const fixedTokens = estimator.estimateMessages(fixedMessages);
-    strictStringify({ systemPrompt: options.systemPrompt ?? '', tools, messages: [] });
+    // The fixed context is serialized once per measurer: here it fails closed on an
+    // unserializable tool, and the same text is priced and wrapped around every measurement.
+    const serializedTools = strictStringify(tools);
+    // `JSON.stringify({ systemPrompt, tools, messages })` is exactly this envelope around the
+    // serialized messages. JSON.stringify never emits a lone surrogate, so the UTF-8 lengths
+    // of the parts add up to the length of the whole.
+    const envelopeBytes = Buffer.byteLength(`{"systemPrompt":${strictStringify(options.systemPrompt ?? '')},"tools":${serializedTools},"messages":}`, 'utf8');
+    let fixedTokens;
+    /** Only a local estimate prices the fixed context; an anchored prompt already contains it. */
+    const countFixedTokens = () => {
+        fixedTokens ??= estimator.estimateMessages([
+            ...(options.systemPrompt ? [textMessage(options.systemPrompt)] : []),
+            ...(tools.length > 0 ? [textMessage(serializedTools)] : []),
+        ]);
+        return fixedTokens;
+    };
     const projectForModel = (messages) => projectAgentMessagesForModel(messages, options.model).messages;
     /**
      * The single token-counting path, shared with checkpoint candidate selection. The full
@@ -27,33 +37,39 @@ export function createLocalContextFootprintMeasurer(options) {
      * anchored branch is exactly how the trigger and the donut drifted apart.
      */
     const countProjected = (projected) => countProjectedReplayMessages(projected, options.model);
-    const measureFresh = (messages) => {
-        const projected = projectForModel(messages);
-        const inputTokens = fixedTokens + countProjected(projected);
-        const serializedBytes = Buffer.byteLength(strictStringify({ systemPrompt: options.systemPrompt ?? '', tools, messages: projected }), 'utf8');
+    const serializedBytesOf = (projected) => envelopeBytes + Buffer.byteLength(strictStringify(projected), 'utf8');
+    const estimateLocally = (projected, serializedBytes) => {
+        const inputTokens = countFixedTokens() + countProjected(projected);
         validateFootprint(inputTokens, serializedBytes);
         return { inputTokens, serializedBytes };
     };
+    const measureFresh = (messages) => {
+        const projected = projectForModel(messages);
+        return estimateLocally(projected, serializedBytesOf(projected));
+    };
     /** Only the prompt baseline is provider-measured; the entire new suffix is estimated. */
     const measureDetailed = (messages) => {
-        const fresh = measureFresh(messages);
+        const projected = projectForModel(messages);
+        const serializedBytes = serializedBytesOf(projected);
         const match = options.usageAnchor?.state.resolve({
             key: options.usageAnchor.key,
             historyEpoch: options.usageAnchor.historyEpoch,
             messages,
         });
         if (!match)
-            return { ...fresh, source: 'local_estimate' };
-        // Keep the assistant with its tool results while projecting, otherwise results are
-        // filtered as orphans. Output billing is not an input measure: hidden reasoning may
-        // never be replayed. Count the actual replay text of this entire suffix instead.
+            return { ...estimateLocally(projected, serializedBytes), source: 'local_estimate' };
+        // The anchored prompt already contains the fixed context and every message before the
+        // anchor, so neither is priced again. Keep the assistant with its tool results while
+        // projecting, otherwise results are filtered as orphans. Output billing is not an input
+        // measure: hidden reasoning may never be replayed. Count the actual replay text of this
+        // entire suffix instead.
         const suffix = projectForModel([match.anchoredMessage, ...match.trailingMessages]);
         const estimatedSuffixTokens = countProjected(suffix);
         const inputTokens = match.absoluteTokens + estimatedSuffixTokens;
-        validateFootprint(inputTokens, fresh.serializedBytes);
+        validateFootprint(inputTokens, serializedBytes);
         return {
-            ...fresh,
             inputTokens,
+            serializedBytes,
             source: 'provider_anchor',
             anchoredPromptTokens: match.absoluteTokens,
             estimatedSuffixTokens,

@@ -5,13 +5,19 @@ export function createV1PluginOptions(host, options, api) {
         dataDir: host.dataDir,
         configGetter: api.configGetter,
         authContextGetter: options.authContextGetter ?? (() => undefined),
+        ...(options.authContextInvalidator
+            ? { authContextInvalidator: options.authContextInvalidator }
+            : {}),
         routingContextGetter: () => options.routingContextGetter?.(),
         fetchImpl: options.fetchImpl ?? globalThis.fetch,
         ...(options.appVersion ? { appVersion: options.appVersion } : {}),
         metrics: host.metricsClient,
     };
 }
+/** Leaves >= 3 of Chromium's 6 per-origin HTTP/1.1 sockets free for concurrent POST RPCs. */
+const ELECTRON_HOST_MAX_STANDALONE_SSE_PER_ORIGIN = 3;
 export function createV1McpOptions(host, options, bindRuntime) {
+    const usesElectronHostFetch = options.runtimeOwnerKind === 'electron' && Boolean(options.fetchImpl);
     return {
         enableLiveMcp: options.enableLiveMcp === true,
         builtinMatrix: false,
@@ -20,6 +26,9 @@ export function createV1McpOptions(host, options, bindRuntime) {
         diagnostics: host.observability,
         ...(options.mcpLogger ? { logger: options.mcpLogger } : {}),
         ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
+        ...(usesElectronHostFetch
+            ? { maxStandaloneSsePerOrigin: ELECTRON_HOST_MAX_STANDALONE_SSE_PER_ORIGIN }
+            : {}),
     };
 }
 export function createV1SkillRuntimeOptions(host, options, bindRuntime) {
@@ -33,6 +42,9 @@ export function createV1SkillRuntimeOptions(host, options, bindRuntime) {
                 nowMs: options.nowMs,
                 fetch: options.fetchImpl,
                 authContextGetter: options.authContextGetter,
+                ...(options.authContextInvalidator
+                    ? { authContextInvalidator: options.authContextInvalidator }
+                    : {}),
                 routingContextGetter: options.routingContextGetter,
             },
         },

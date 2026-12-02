@@ -16,6 +16,7 @@ import os from "node:os";
 import { app } from "electron";
 import { recordElectronStartupMainEntry } from "./modules/observability/startup-performance";
 import { isDev, isTest, isStaging, isInternalBuild, isZh, buildEnv } from "./config";
+import { isPackagedLaunchSmokeEnabled } from "./config/packaged-launch-smoke";
 import { isConfiguredLocalRuntimeDataParentDirEffective, setConfiguredLocalRuntimeDataParentDir, synchronizeLocalRuntimeDataDirEnv } from "./modules/local-runtime/data-dir";
 import { verifyDataDirAtStartup, configureDataDirRelocationGuard } from "./modules/local-runtime/data-dir-relocation-guard";
 import { resolveDevelopmentUserDataPath } from "./config/development-user-data";
@@ -80,7 +81,15 @@ setConfiguredLocalRuntimeDataParentDir(dataDirVerification.parentDir ?? null);
 // config.yaml, so it shares the configured runtime data directory.
 synchronizeLocalRuntimeDataDirEnv();
 const { acquireSingleInstanceLock, setupDeepLinkEventHandlers } = require('./modules/deeplink');
-const hasSingleInstanceLock = acquireSingleInstanceLock();
+// Startup items also run in the Windows background desktop; a copy launched there must not take
+// the lock or start a second runtime on the same data directory.
+const { runsInShadowChildSession } = require('./modules/local-runtime/computer-use/shadow-desktop-child-session');
+const inShadowChildSession = runsInShadowChildSession();
+if (inShadowChildSession) {
+    logger.info('[Electron] Launched inside the background desktop session; exiting');
+    app.quit();
+}
+const hasSingleInstanceLock = !inShadowChildSession && acquireSingleInstanceLock();
 if (hasSingleInstanceLock)
     setupDeepLinkEventHandlers();
 if (hasSingleInstanceLock) {
@@ -99,6 +108,11 @@ const { applyGpuGuard, isGpuDisabledByGuard } = require('./modules/gpu-guard');
 const gpuGuardReason = hasSingleInstanceLock ? applyGpuGuard() : null;
 if (gpuGuardReason) {
     logger.warn(`[GpuGuard] Hardware acceleration disabled: ${gpuGuardReason}`);
+}
+if (hasSingleInstanceLock) {
+    // Test-only Chromium switches of plugin appearance checks; ignored in production builds.
+    const { applyPluginAppearanceStartupSwitches } = require('./modules/plugin-appearance/startup-fault');
+    applyPluginAppearanceStartupSwitches((name) => app.commandLine.appendSwitch(name));
 }
 logger.info(`[Electron] App name: ${app.getName()} \n App ID: ${APP_ID} \n buildEnv: ${buildEnv} \n app userdata path: ${app.getPath('userData')}`);
 // Log device information for diagnostics
@@ -124,6 +138,9 @@ catch (error) {
     logger.warn(`[Electron] Failed to collect device info: ${String(error)}`);
 }
 if (hasSingleInstanceLock) {
+    if (isPackagedLaunchSmokeEnabled() && process.platform === 'darwin') {
+        app.dock?.hide();
+    }
     if (developmentSwimLaneOverride !== undefined) {
         setDesktopConfig({ swimLaneName: developmentSwimLaneOverride });
         logger.info(`[Electron] Development swim lane: ${developmentSwimLaneOverride || 'default'}`);

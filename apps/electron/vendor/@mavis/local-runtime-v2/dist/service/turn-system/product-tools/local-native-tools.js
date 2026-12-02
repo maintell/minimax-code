@@ -18,6 +18,9 @@ import { filterLocalBuiltinCapabilityTools } from './local-native-tool-filter.js
  * config.yaml `bunny.verdictGate` for the assignment tool annotations. Those annotations are fixed
  * when the tools are built, so the switch is read here; but only when the assignment tools exist at
  * all, so a Turn without them never reads config at build time and keeps every other setting live.
+ *
+ * On by default: {@link isBunnyVerdictGateEnabledInConfig} says on unless config.yaml sets
+ * `bunny.verdictGate: false`, so a fresh install gets the review path without editing anything.
  */
 function readBunnyVerdictGate(input) {
     if (!input.mavisSessionAdapter)

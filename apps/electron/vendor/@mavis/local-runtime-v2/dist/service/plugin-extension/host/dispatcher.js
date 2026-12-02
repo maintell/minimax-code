@@ -89,10 +89,14 @@ export class OwnTimeBudget {
 export class LayerError extends Error {
     code;
     fromInner;
-    constructor(code, message, fromInner = false) {
+    refused;
+    constructor(code, message, fromInner = false, 
+    /** The host refused the hook's answer: reported, not counted toward the breaker. */
+    refused = false) {
         super(message);
         this.code = code;
         this.fromInner = fromInner;
+        this.refused = refused;
     }
 }
 /** The runner's signal fired or its Worker died. */
@@ -105,7 +109,12 @@ export class LayerAborted extends Error {
 }
 function failureOf(error) {
     if (error instanceof LayerError) {
-        return { code: error.code, message: error.message, fromInner: error.fromInner };
+        return {
+            code: error.code,
+            message: error.message,
+            fromInner: error.fromInner,
+            ...(error.refused ? { refused: true } : {}),
+        };
     }
     if (error instanceof LayerAborted)
         return { code: 'aborted', message: error.message };
@@ -152,7 +161,7 @@ class RenderFold {
         const layer = this.d.layers[index];
         if (!layer) {
             this.core = event;
-            return this.d.core;
+            return typeof this.d.core === 'function' ? this.d.core(event) : this.d.core;
         }
         return this.layer(index, layer, event);
     }
@@ -224,8 +233,11 @@ class RenderFold {
         }
     }
     accept(layer, out, st) {
-        const allowed = st.innerOk ? collectHandles(st.innerValue) : new Set();
-        const guarded = guardLayerTree(out.tree, layer.plugin, new Set(out.own), allowed);
+        const allowed = st.innerOk ? collectHandles(st.innerValue) : new Map();
+        const guarded = guardLayerTree(out.tree, layer.plugin, new Set(out.own), {
+            allowed,
+            ...(this.d.consumeForeignOncePerCount ? { consumeOncePerCount: true } : {}),
+        });
         if (guarded.forged > 0) {
             this.d.onFailure(layer, {
                 code: 'EXTENSION_HANDLE_FORGED',
@@ -245,7 +257,16 @@ class RenderFold {
             throw error;
         }
         const expired = error instanceof LayerAborted;
-        this.d.onFailure(layer, expired ? { code: 'EXTENSION_HOOK_EXPIRED', message: 'own-time budget exceeded' } : failure);
+        if (failure.refused)
+            this.d.onUncountedFailure(layer, failure);
+        else if (expired) {
+            this.d.onFailure(layer, {
+                code: 'EXTENSION_HOOK_EXPIRED',
+                message: 'own-time budget exceeded',
+            });
+        }
+        else
+            this.d.onFailure(layer, failure);
         if (!st.nextCalled) {
             st.outcome = expired ? 'expired' : 'skipped';
             return this.at(frame.index + 1, frame.input);
@@ -269,7 +290,7 @@ class RenderFold {
         }
         else if (error.reason === DEADLINE && st.waitingAtAbort) {
             st.outcome = 'timed-out-waiting';
-            this.d.onTimedOutWaiting(layer, {
+            this.d.onUncountedFailure(layer, {
                 code: 'EXTENSION_RENDER_DEADLINE',
                 message: 'render deadline exceeded while waiting on a host request',
             });

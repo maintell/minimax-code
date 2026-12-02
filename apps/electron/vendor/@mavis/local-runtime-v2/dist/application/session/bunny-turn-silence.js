@@ -156,7 +156,8 @@ function turnModel(context) {
         : undefined;
     return typeof id === 'string' && id.trim() ? { model: id.trim() } : {};
 }
-function isUserAnsweredAskUserResult(message) {
+/** A committed `ask_user` result the user answered; a deadline's automatic pick is not one. */
+export function isUserAnsweredAskUserResult(message) {
     if (!message || typeof message !== 'object')
         return false;
     if (Reflect.get(message, 'role') !== 'toolResult')

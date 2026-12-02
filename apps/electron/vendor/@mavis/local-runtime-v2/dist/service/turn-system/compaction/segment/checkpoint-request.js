@@ -169,27 +169,64 @@ function requestError(cause, signal, timeout) {
     }
     return new SegmentCheckpointRequestError('provider_error', cause instanceof Error ? cause.message : String(cause), { cause });
 }
+/** Answers that arrived for a rebuild that failed all the same, by the error that ended it. */
+const rejectedAnswers = new WeakMap();
+/**
+ * Keeps the answer a rebuild was rejected with, so the failure's trace can tell what came back.
+ * `rule` says what the answer itself broke and is traced as written: pass only a fixed phrase
+ * of this module, with at most a line or section number it counted, never an error's message
+ * that may quote the answer, an upstream error or the conversation. A result rejected for its
+ * size, not for what the answer is, has no rule.
+ */
+export function rejectedWith(error, answer, rule) {
+    if (typeof error === 'object' && error !== null) {
+        rejectedAnswers.set(error, {
+            outputTokens: answer.outputTokens,
+            cacheReadTokens: answer.cacheReadTokens,
+            cacheWriteTokens: answer.cacheWriteTokens,
+            inputTokens: answer.inputTokens,
+            stopReason: answer.stopReason,
+            ...(rule ? { rule } : {}),
+        });
+    }
+    return error;
+}
+/** The answer `error` rejected; undefined when the request itself failed and none arrived. */
+export function rejectedAnswerOf(error) {
+    return typeof error === 'object' && error !== null ? rejectedAnswers.get(error) : undefined;
+}
+/** An answer rejected for what it is; its fixed message is also the rule its trace names. */
+function rejectedAnswer(reason, message, answer) {
+    return rejectedWith(new SegmentCheckpointRequestError(reason, message), answer, message);
+}
+function answerOf(final) {
+    const usage = final.usage;
+    return {
+        outputTokens: count(usage?.output),
+        inputTokens: count(usage?.input),
+        cacheReadTokens: count(usage?.cacheRead),
+        cacheWriteTokens: count(usage?.cacheWrite),
+        stopReason: final.stopReason,
+    };
+}
 function hasToolCall(final) {
     return final.stopReason === 'toolUse' || final.content.some((block) => block.type === 'toolCall');
 }
 function toResponse(input, sent, shape) {
     const { final } = sent;
+    const answer = answerOf(final);
     if (hasToolCall(final)) {
-        throw new SegmentCheckpointRequestError('tool_call', 'Bunny compaction called a tool.');
+        throw rejectedAnswer('tool_call', 'Bunny compaction called a tool.', answer);
     }
     const text = final.content
         .flatMap((block) => (block.type === 'text' ? [block.text] : []))
         .join('');
     if (!text.trim())
-        throw new SegmentCheckpointRequestError('empty', 'Bunny compaction was empty.');
-    const usage = final.usage;
+        throw rejectedAnswer('empty', 'Bunny compaction was empty.', answer);
     return {
         text,
         shape,
-        outputTokens: count(usage?.output),
-        inputTokens: count(usage?.input),
-        cacheReadTokens: count(usage?.cacheRead),
-        cacheWriteTokens: count(usage?.cacheWrite),
+        ...answer,
         ...(sent.sent
             ? { prefixDifference: firstRequestDifference(input.mainRequest, sent.sent) }
             : {}),

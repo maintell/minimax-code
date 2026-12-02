@@ -1,5 +1,5 @@
-import { projectAgentMessagesForModel, } from '@mavis/agent-core/pi-turn-runner';
-import { ADVISOR_TOOL_NAME, readAdvisorBinding } from '../../service/turn-system/index.js';
+import { projectAgentMessagesForModel, resolveRequestMediaSupport, } from '@mavis/agent-core/pi-turn-runner';
+import { ADVISOR_TOOL_NAME, readAdvisorToolBinding } from '../../service/turn-system/index.js';
 /** The main model's question tool; the advisor is told whether the agent could ask the user. */
 const ASK_USER_TOOL_NAME = 'ask_user';
 /**
@@ -14,6 +14,7 @@ Call advisor BEFORE substantive work: before writing, before committing to an in
 
 Also call advisor:
 - When you believe the task is complete. Before this call, make your deliverable durable: write the file, save the result.
+  If the user will look at the result, look at it yourself first, the way the user will: the first screen at a desktop size and at any other screen size the request names, the rest of the page, and for anything that moves, two moments and the response to input. Use the screenshot or browser tools you have, and read the images in a step before the advisor call, because images read in the same step do not reach the advisor. If you cannot capture the result, say so in your reply.
 - When stuck: errors recurring, approach not converging.
 - When considering a change of approach.
 
@@ -21,6 +22,22 @@ On short reactive tasks where the next action is dictated by tool output you jus
 
 Give the advice serious weight. If a step fails empirically, or you have primary-source evidence that contradicts a specific claim, adapt. If your evidence points one way and the advisor points another, do not silently switch: state the conflict in your reply and call advisor once more.
 </advisor>`;
+/**
+ * The material for one consultation from a main request: its messages projected for the main
+ * model exactly as that request is, and whether it offered `ask_user`. The `advisor` tool and the
+ * proactive review both build it here, so the advisor reads the same conversation in either mode.
+ */
+export function buildAdvisorMaterial(input) {
+    return {
+        systemPrompt: input.systemPrompt,
+        messages: projectAgentMessagesForModel(input.messages, input.model).messages,
+        canAskUser: input.tools.some((tool) => tool.name === ASK_USER_TOOL_NAME),
+        // The test the projection above uses, so a video-only model counts as reading no images.
+        imagesKept: resolveRequestMediaSupport(input.model).image,
+        binding: input.binding,
+        ...(input.userInput === undefined ? {} : { userInput: input.userInput }),
+    };
+}
 /**
  * Turn-scoped material for `advisor` calls. The latest prepared main request is kept per Turn;
  * each `advisor` call freezes it with its own assistant message under its tool call id. Every
@@ -36,7 +53,7 @@ export class AdvisorCaptureStore {
             systemPrompt: input.systemPrompt,
             messages: input.messages,
             model: input.model,
-            canAskUser: input.tools.some((tool) => tool.name === ASK_USER_TOOL_NAME),
+            tools: input.tools.map((tool) => ({ name: tool.name })),
         };
     }
     captureCall(input) {
@@ -46,14 +63,14 @@ export class AdvisorCaptureStore {
             return;
         // The same projection the main request went through, so the advisor reads what the
         // main model's next request would see.
-        const projected = projectAgentMessagesForModel([...view.messages, input.assistantMessage], view.model).messages;
-        turn.calls.set(input.toolCallId, {
+        turn.calls.set(input.toolCallId, buildAdvisorMaterial({
             systemPrompt: view.systemPrompt,
-            messages: projected,
-            canAskUser: view.canAskUser,
+            messages: [...view.messages, input.assistantMessage],
+            model: view.model,
+            tools: view.tools,
             binding: input.binding,
             ...(turn.userInput === undefined ? {} : { userInput: turn.userInput }),
-        });
+        }));
     }
     read(sessionId, turnId, toolCallId) {
         return this.turns.get(turnKey(sessionId, turnId))?.calls.get(toolCallId);
@@ -79,8 +96,9 @@ export class AdvisorCaptureStore {
     }
 }
 /**
- * The advisor's part of a Turn: the System Prompt guidance on when to call it, and the capture
- * store fed from the Turn hooks (an ordinary Turn's user input, the final prepared request of
+ * The advisor tool's part of a Turn (tool mode only; a proactive Turn has neither the tool nor
+ * this guidance): the System Prompt guidance on when to call it, and the capture store fed from the
+ * Turn hooks (an ordinary Turn's user input, the final prepared request of
  * each main model call, the assistant message of each top-level `advisor` call, and cleanup).
  */
 export function createAdvisorExtension(store) {
@@ -88,23 +106,23 @@ export function createAdvisorExtension(store) {
         id: 'advisor',
         description: 'Tell the main model when to call the advisor, and capture the conversation it sees for those calls.',
         init(api) {
-            api.contributeSystemPrompt((context) => readAdvisorBinding(context.agentConfig.advisor)
+            api.contributeSystemPrompt((context) => readAdvisorToolBinding(context.agentConfig.advisor)
                 ? ADVISOR_SYSTEM_PROMPT_GUIDANCE
                 : undefined);
             api.on('turn_start', (event, ctx) => {
-                if (event.isOrdinaryInputTurn && readAdvisorBinding(ctx.agentConfig.advisor)) {
+                if (event.isOrdinaryInputTurn && readAdvisorToolBinding(ctx.agentConfig.advisor)) {
                     store.observeUserInput(event.sessionId, event.turnId, event.userInput.text);
                 }
             });
             api.on('on_llm_call_prepared', (input, ctx) => {
-                if (readAdvisorBinding(ctx.agentConfig.advisor))
+                if (readAdvisorToolBinding(ctx.agentConfig.advisor))
                     store.observePrepared(input);
             });
             api.on('before_tool_call', (toolContext, _signal, ctx) => {
                 if (toolContext.toolCall.name !== ADVISOR_TOOL_NAME || toolContext.parentToolCallId) {
                     return undefined;
                 }
-                const binding = readAdvisorBinding(ctx.agentConfig.advisor);
+                const binding = readAdvisorToolBinding(ctx.agentConfig.advisor);
                 if (!binding)
                     return undefined;
                 store.captureCall({

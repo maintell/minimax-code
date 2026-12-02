@@ -4,6 +4,7 @@ export const EXTENSION_TIER_ORDER = ['preview', 'installed'];
 export const HOST_LIMITS = Object.freeze({
     ownTimeBudgetMs: 10_000,
     renderDeadlineMs: 30_000,
+    themeStartHoldMs: 2_000,
     syncTimeoutMs: 2_000,
     heartbeatIntervalMs: 1_000,
     heartbeatTimeoutMs: 10_000,

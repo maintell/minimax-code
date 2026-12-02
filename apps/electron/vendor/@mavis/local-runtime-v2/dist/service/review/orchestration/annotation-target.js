@@ -30,7 +30,7 @@ export async function resolveDeletedFileTarget(input) {
     try {
         await validateWorkspaceRelativePath(input.workspace, input.path);
         const [{ stdout: statusOutput }, { stdout: blobOutput }] = await Promise.all([
-            execFileAsync('git', ['diff', '--name-status', '-z', 'HEAD', '--', input.path], {
+            execFileAsync('git', ['diff', '--name-status', '-z', 'HEAD', '--', `:(literal)${input.path}`], {
                 cwd: input.workspace,
                 encoding: 'utf8',
             }),
@@ -271,7 +271,7 @@ function buildAnchor(input) {
 async function readCurrentDiffRanges(workspace, sourcePath) {
     await validateWorkspaceRelativePath(workspace, sourcePath);
     try {
-        const { stdout } = await execFileAsync('git', ['diff', '--unified=0', '--no-color', 'HEAD', '--', sourcePath], {
+        const { stdout } = await execFileAsync('git', ['diff', '--unified=0', '--no-color', 'HEAD', '--', `:(literal)${sourcePath}`], {
             cwd: workspace,
             encoding: 'utf8',
             maxBuffer: 16 * 1024 * 1024,

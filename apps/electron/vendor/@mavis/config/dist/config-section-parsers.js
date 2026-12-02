@@ -56,6 +56,80 @@ export function parseStartupRecoveryFault(raw) {
         return {};
     return { startupRecoveryFault: { step, mode } };
 }
+const MAX_PLUGIN_APPEARANCE_READY_DELAY_SECONDS = 600;
+const MAX_PLUGIN_APPEARANCE_FONT_NAMES = 10_000;
+const MAX_PLUGIN_APPEARANCE_FONT_NAME_LENGTH = 100;
+/** A list of font family names for the system font test switches; null when malformed. */
+function parseFontNameList(value) {
+    if (!Array.isArray(value))
+        return undefined;
+    const names = value
+        .filter((name) => typeof name === 'string' &&
+        name.trim().length > 0 &&
+        name.length <= MAX_PLUGIN_APPEARANCE_FONT_NAME_LENGTH)
+        .slice(0, MAX_PLUGIN_APPEARANCE_FONT_NAMES);
+    return names.length > 0 ? names : undefined;
+}
+/**
+ * `pluginAppearanceStartupFault: { runtimeReadyDelaySeconds: 45 }`, `{ runtimeStart: fail }`,
+ * `{ accountInit: fail }`, `{ accountInitDelaySeconds: 20 }`, `{ reducedMotion: true }`,
+ * `{ bootOverlay: off }`, or the system font switches `{ systemFonts: fail }`,
+ * `{ systemFontsDelaySeconds: 6 }`, `{ systemFontsList: [Georgia] }`,
+ * `{ systemFontsGenerate: 2500 }` and `{ systemFontsExtra: [NoSuchFont-Fixture] }`. Anything else
+ * is dropped.
+ */
+export function parsePluginAppearanceStartupFault(raw) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw))
+        return {};
+    const delay = Reflect.get(raw, 'runtimeReadyDelaySeconds');
+    const start = Reflect.get(raw, 'runtimeStart');
+    const accountInit = Reflect.get(raw, 'accountInit');
+    const accountInitDelay = Reflect.get(raw, 'accountInitDelaySeconds');
+    const reducedMotion = Reflect.get(raw, 'reducedMotion');
+    const bootOverlay = Reflect.get(raw, 'bootOverlay');
+    const systemFonts = Reflect.get(raw, 'systemFonts');
+    const systemFontsDelay = Reflect.get(raw, 'systemFontsDelaySeconds');
+    const systemFontsGenerate = Reflect.get(raw, 'systemFontsGenerate');
+    const fault = {};
+    const delaySeconds = (value) => typeof value === 'number' &&
+        Number.isFinite(value) &&
+        value > 0 &&
+        value <= MAX_PLUGIN_APPEARANCE_READY_DELAY_SECONDS
+        ? Math.round(value * 1000)
+        : undefined;
+    const readyDelayMs = delaySeconds(delay);
+    if (readyDelayMs !== undefined)
+        fault.runtimeReadyDelayMs = readyDelayMs;
+    if (start === 'fail')
+        fault.failRuntimeStart = true;
+    if (accountInit === 'fail')
+        fault.failAccountInit = true;
+    const accountInitDelayMs = delaySeconds(accountInitDelay);
+    if (accountInitDelayMs !== undefined)
+        fault.accountInitDelayMs = accountInitDelayMs;
+    if (reducedMotion === true)
+        fault.reducedMotion = true;
+    if (bootOverlay === 'off')
+        fault.skipBootOverlay = true;
+    if (systemFonts === 'fail')
+        fault.failSystemFonts = true;
+    const systemFontsDelayMs = delaySeconds(systemFontsDelay);
+    if (systemFontsDelayMs !== undefined)
+        fault.systemFontsDelayMs = systemFontsDelayMs;
+    const systemFontsList = parseFontNameList(Reflect.get(raw, 'systemFontsList'));
+    if (systemFontsList)
+        fault.systemFontsList = systemFontsList;
+    if (typeof systemFontsGenerate === 'number' &&
+        Number.isInteger(systemFontsGenerate) &&
+        systemFontsGenerate > 0 &&
+        systemFontsGenerate <= MAX_PLUGIN_APPEARANCE_FONT_NAMES) {
+        fault.systemFontsGenerate = systemFontsGenerate;
+    }
+    const systemFontsExtra = parseFontNameList(Reflect.get(raw, 'systemFontsExtra'));
+    if (systemFontsExtra)
+        fault.systemFontsExtra = systemFontsExtra;
+    return Object.keys(fault).length > 0 ? { pluginAppearanceStartupFault: fault } : {};
+}
 export function parseNotificationsConfig(raw) {
     if (raw == null || typeof raw !== 'object' || Array.isArray(raw))
         return undefined;

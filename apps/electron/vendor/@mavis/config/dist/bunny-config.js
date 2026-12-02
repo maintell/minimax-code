@@ -254,16 +254,35 @@ export function isBunnyMemoryEnabledInConfig(config) {
     return isBunnyEnabledInConfig(config) && config?.bunny?.memory?.enabled === true;
 }
 /**
- * Whether config.yaml turns Bunny's async review gate on.
+ * Whether Bunny's async review gate is on for this config.
  *
  * The one reader of `bunny.verdictGate`, for the same reason
  * {@link isBunnyMemoryEnabledInConfig} is the one reader of `bunny.memory`: the switch is read
  * from three places that hold three different views of the config (the model-system view does
  * not declare `bunny` at all), and a gate that reads as off in one of them while the prompt and
- * the tool annotations still read as on is worse than no gate. Only an explicit `true` turns it
- * on, so a config written before the switch existed reads as off.
+ * the tool annotations still read as on is worse than no gate.
+ *
+ * On unless config.yaml says otherwise, so a colleague who installs the build gets the review
+ * path without editing anything — which is what shipping it is for. Only an explicit `false`
+ * turns it off, so `bunny.verdictGate: false` is the single way to opt out and every other value
+ * reads as on: absent, a config written before the switch existed, and a malformed one the parser
+ * drops rather than keeping.
  */
 export function isBunnyVerdictGateEnabledInConfig(config) {
-    return config?.bunny?.verdictGate === true;
+    return config?.bunny?.verdictGate !== false;
+}
+/**
+ * The switches config.yaml sets for Bunny's prompt: the read-only helper paragraphs
+ * (`bunny.helperAgents`, off unless turned on), the memory paragraphs
+ * ({@link isBunnyMemoryEnabledInConfig}) and the review-dispatch paragraphs
+ * ({@link isBunnyVerdictGateEnabledInConfig}). The one rule both Bunny's profile and the fork
+ * page's prompt swap read, so a rendering the fork page makes is what Bunny would send now.
+ */
+export function bunnyPromptSwitchesInConfig(config) {
+    return {
+        bunnyHelperAgents: config?.bunny?.helperAgents === true,
+        bunnyMemory: isBunnyMemoryEnabledInConfig(config),
+        bunnyVerdictGate: isBunnyVerdictGateEnabledInConfig(config),
+    };
 }
 //# sourceMappingURL=bunny-config.js.map

@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { lstat, readFile, readdir, mkdtemp, open, rm, unlink, realpath, writeFile, } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
@@ -9,8 +9,73 @@ import { privateDirectory, processAlive as alive } from './desktop-lock.js';
 import { daemonControl, validateDaemonMetadata } from './daemon-control.js';
 import { ComputerUseError, record, structured } from './contracts.js';
 import { assertComputerUseOsSupported } from './os-support.js';
+/**
+ * How long an owned driver gets to confirm drain: the standalone daemon's exit after its stop
+ * request, and the in-process driver's own shutdown.
+ */
+export const DAEMON_STOP_TIMEOUT_MS = 35_000;
+export const DAEMON_FORCE_STOP_GRACE_MS = 2_000;
+export const DAEMON_FORCE_KILL_TIMEOUT_MS = 5_000;
+export const DEFAULT_DAEMON_START_TIMEOUT_MS = 15_000;
+const FORCE_KILLABLE_STOP_ERRORS = new Set([
+    'computer_channel_timeout',
+    'computer_stop_unconfirmed',
+    'ENOENT',
+    'ECONNREFUSED',
+    'EPIPE',
+    'ECONNRESET',
+    'computer_channel_closed',
+]);
+const STARTUP_TRANSIENT_CODES = new Set(['ENOENT', 'ECONNREFUSED', 'EBUSY', 'EAGAIN']);
+const ABORT_EXIT_GRACE_MS = 500;
+const ABORT_EXIT_POLL_MS = 25;
+/**
+ * Inherited grants, policy overrides, embedding identity, or global endpoint selection.
+ * Keep all three sites in sync (`cleanEnvironment()`, `startEmbeddedDaemon()`, and
+ * `PrepareDriverEnvironment()` in `native/shadow-desktop-host/ShadowDesktopHost.cpp`):
+ * Windows env names are case-insensitive so `CUA_*` is matched case-insensitively there,
+ * POSIX keeps exact case-sensitive `CUA_*` matching, and all force `CUA_TELEMETRY_ENABLED=0`.
+ */
+const DRIVER_OVERRIDE_PREFIX = 'CUA_';
+/** Forced over any inherited value wherever the driver runs. */
+const CUA_TELEMETRY_OFF = { CUA_TELEMETRY_ENABLED: '0' };
+function isDriverOverrideKey(key, platform = process.platform) {
+    return platform === 'win32'
+        ? key.toUpperCase().startsWith(DRIVER_OVERRIDE_PREFIX)
+        : key.startsWith(DRIVER_OVERRIDE_PREFIX);
+}
+/**
+ * Linux runs the pinned driver inside this process (`CuaDriver.create()`), so there is
+ * no branded binary to spawn, no socket and no PID file. The owner still exists so the
+ * client's drain and reclaim invariants keep one shape: `stop()` is a no-op because the
+ * runtime's own `shutdown()` is the only drain proof an in-process driver can give.
+ */
+function startEmbeddedDaemon() {
+    // Both driver placements admit the same environment: the standalone daemon is spawned
+    // without driver overrides and with telemetry off (cleanEnvironment). An in-process driver
+    // reads this process's environment instead: refuse any override, and force the same
+    // telemetry-off value before the native SDK loads.
+    const inherited = Object.keys(process.env).filter((key) => isDriverOverrideKey(key, 'linux') && !(key in CUA_TELEMETRY_OFF));
+    if (inherited.length)
+        throw new ComputerUseError('computer_permission_mode_invalid', `Unset ${inherited.sort().join(', ')}: driver overrides are not admitted for in-process Computer Use.`);
+    Object.assign(process.env, CUA_TELEMETRY_OFF);
+    return {
+        endpoint: '',
+        pid: process.pid,
+        directory: '',
+        embedded: true,
+        async check() {
+            // Identity and version are proven once, when the runtime connects.
+        },
+        async stop() {
+            // Nothing to stop: the driver lives and dies with this process.
+        },
+    };
+}
 /** Standalone App owns macOS permission identity; Windows inherits the interactive user. */
-export async function startOwnedDaemon(component, dataDir, ownerId) {
+export async function startOwnedDaemon(component, dataDir, ownerId, launcher = spawnDaemon, options) {
+    if (component.embedded)
+        return startEmbeddedDaemon();
     // LaunchServices rejects the App on older macOS before it can report why.
     assertComputerUseOsSupported();
     const root = path.join(await resolveProfileDataDir(dataDir), 'cu');
@@ -40,37 +105,25 @@ export async function startOwnedDaemon(component, dataDir, ownerId) {
         'standard',
         '--no-permissions-gate',
     ];
-    const child = process.platform === 'darwin'
-        ? spawn('/usr/bin/open', ['-n', '-g', '-W', component.appBundle, '--args', ...args], {
-            stdio: 'ignore',
-            env: cleanEnvironment(),
-        })
-        : spawn(component.executable, args, {
-            stdio: 'ignore',
-            windowsHide: true,
-            env: cleanEnvironment(),
-        });
-    let spawnError;
-    let exited = false;
-    child.once('error', (error) => {
-        spawnError = error;
-    });
-    child.once('exit', () => {
-        exited = true;
-    });
+    const launch = await launcher(process.platform === 'darwin' ? component.appBundle : component.executable, args, cleanEnvironment());
     let owned;
     try {
-        const deadline = Date.now() + 15_000;
+        const startTimeoutMs = options?.startTimeoutMs ?? DEFAULT_DAEMON_START_TIMEOUT_MS;
+        const deadline = Date.now() + startTimeoutMs;
         while (Date.now() < deadline) {
-            if (spawnError || exited)
+            if (launch.failed())
                 throw new ComputerUseError('computer_component_start_failed', 'The standalone component could not start in this desktop session.');
             try {
-                const pid = Number((await readFile(pidFile, 'utf8')).trim());
-                if (!Number.isSafeInteger(pid) ||
-                    pid < 1 ||
-                    (process.platform === 'win32' && pid !== child.pid)) {
+                const rawPid = (await readFile(pidFile, 'utf8')).trim();
+                if (!rawPid) {
+                    await delay(50);
+                    continue;
+                }
+                const pid = Number(rawPid);
+                if (!Number.isSafeInteger(pid) || pid < 1) {
                     throw new ComputerUseError('computer_component_identity_mismatch', 'Driver PID does not match the owned child.');
                 }
+                await launch.verify(pid);
                 if (process.platform !== 'win32') {
                     const socket = await lstat(endpoint);
                     if (!socket.isSocket() ||
@@ -80,43 +133,152 @@ export async function startOwnedDaemon(component, dataDir, ownerId) {
                     }
                 }
                 // The endpoint and PID file were created in a fresh private directory for this launch.
-                owned = {
+                // Only promote to `owned` once the private control endpoint answers: on Windows the
+                // standalone driver writes `--pid-file` before `CreateNamedPipeW`.
+                let stopRequested = false;
+                let exitedBeforeStop = false;
+                const candidate = {
                     endpoint,
                     pid,
                     directory,
+                    unexpectedExit: () => {
+                        const detail = launch.exitDetail?.();
+                        if (!detail)
+                            return undefined;
+                        return !stopRequested ||
+                            exitedBeforeStop ||
+                            detail.exitCode !== 0 ||
+                            detail.signal !== null
+                            ? detail
+                            : undefined;
+                    },
                     async check() {
                         validateDaemonMetadata(await daemonControl(endpoint, 'metadata'), pid);
                         const authorization = await daemonControl(endpoint, 'authorization_status');
                         if (authorization.permission_mode !== 'standard')
                             throw new ComputerUseError('computer_permission_mode_invalid', 'Only standard driver permission mode is admitted.');
                     },
-                    async stop() {
-                        await stopVerifiedDaemon(endpoint, pid, 35_000);
+                    async stop(stopOptions) {
+                        if (!stopRequested)
+                            exitedBeforeStop = launch.exitDetail?.() !== undefined;
+                        stopRequested = true;
+                        const force = stopOptions?.force === true;
+                        try {
+                            await stopVerifiedDaemon(endpoint, pid, force ? DAEMON_FORCE_STOP_GRACE_MS : DAEMON_STOP_TIMEOUT_MS, force);
+                        }
+                        catch (error) {
+                            if (!force || !canForceTerminateStopError(error))
+                                throw error;
+                            if (alive(pid)) {
+                                if (!launch.terminate?.(pid))
+                                    throw error;
+                                if (!(await waitForPidExit(pid, DAEMON_FORCE_KILL_TIMEOUT_MS))) {
+                                    throw new ComputerUseError('computer_stop_unconfirmed', 'Owned daemon shutdown is unconfirmed; desktop lock is retained.', 'unknown');
+                                }
+                            }
+                        }
                         await rm(directory, { recursive: true, force: true }).catch(() => undefined);
                     },
                 };
-                await owned.check();
+                await candidate.check();
+                owned = candidate;
                 return owned;
             }
             catch (error) {
                 if (error instanceof ComputerUseError)
                     throw error;
-                if (owned)
-                    throw error;
-                await delay(50);
+                const code = error?.code;
+                if (typeof code === 'string' && STARTUP_TRANSIENT_CODES.has(code)) {
+                    await delay(50);
+                    continue;
+                }
+                throw error;
             }
         }
         throw new ComputerUseError('computer_component_start_timeout', 'Standalone component did not publish its private endpoint.');
     }
     catch (error) {
-        if (owned)
+        if (owned) {
             await owned.stop().catch(() => undefined);
-        else if (process.platform === 'win32' && !exited)
-            child.kill();
-        // No PID-based process kill: macOS LaunchServices can outlive its `open` process.
+        }
+        else {
+            launch.abort();
+            if (await waitForAbortedLaunch(launch)) {
+                await rm(directory, { recursive: true, force: true }).catch(() => undefined);
+            }
+        }
         throw error;
     }
 }
+async function waitForAbortedLaunch(launch) {
+    if (launch.failed())
+        return true;
+    if (!launch.exitDetail)
+        return false;
+    const deadline = Date.now() + ABORT_EXIT_GRACE_MS;
+    while (Date.now() < deadline) {
+        await delay(ABORT_EXIT_POLL_MS);
+        if (launch.failed())
+            return true;
+    }
+    return launch.failed();
+}
+/** Default launcher: a direct child on Windows, LaunchServices `open` on macOS. */
+const spawnDaemon = async (executable, args, env) => {
+    const child = process.platform === 'darwin'
+        ? spawn('/usr/bin/open', ['-n', '-g', '-W', executable, '--args', ...args], {
+            stdio: 'ignore',
+            env,
+        })
+        : spawn(executable, args, { stdio: 'ignore', windowsHide: true, env });
+    let failed = false;
+    let exitDetail;
+    child.once('error', () => {
+        failed = true;
+    });
+    child.once('exit', (exitCode, signal) => {
+        failed = true;
+        if (process.platform === 'win32')
+            exitDetail = { exitCode, signal };
+    });
+    return {
+        failed: () => failed,
+        exitDetail: () => exitDetail,
+        async verify(pid) {
+            if (process.platform === 'win32' && pid !== child.pid)
+                throw new ComputerUseError('computer_component_identity_mismatch', 'Driver PID does not match the owned child.');
+        },
+        abort() {
+            // No PID-based process kill: macOS LaunchServices can outlive its `open` process.
+            if (process.platform === 'win32' && !failed)
+                child.kill();
+        },
+        terminate(pid) {
+            if (process.platform === 'win32') {
+                if (pid !== child.pid)
+                    return false;
+                if (!failed)
+                    child.kill();
+                return true;
+            }
+            if (process.platform === 'darwin') {
+                if (failed && !macosCommandHasEndpoint(pid, args))
+                    return false;
+                try {
+                    process.kill(pid, 'SIGKILL');
+                }
+                catch (error) {
+                    if (error.code !== 'ESRCH')
+                        return false;
+                }
+                if (!failed)
+                    child.kill();
+                return true;
+            }
+            return false;
+        },
+    };
+};
 export async function requestComponentPermissions(component) {
     if (process.platform !== 'darwin')
         return { accessibility: true, screen_recording: true };
@@ -164,10 +326,10 @@ export async function requestComponentPermissions(component) {
         await unlink(file);
     }
 }
+// Keep in sync with `PrepareDriverEnvironment()` in `ShadowDesktopHost.cpp`.
 function cleanEnvironment() {
-    const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('CUA_')));
-    // No inherited grants, policy overrides, embedding identity, or global endpoint selection.
-    return { ...env, CUA_TELEMETRY_ENABLED: '0' };
+    const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !isDriverOverrideKey(key)));
+    return { ...env, ...CUA_TELEMETRY_OFF };
 }
 /**
  * Stops a daemon recorded in a desktop lock whose host process exited. An endpoint with no
@@ -175,12 +337,25 @@ function cleanEnvironment() {
  */
 export async function stopOrphanDaemon(daemon) {
     try {
-        await stopVerifiedDaemon(daemon.endpoint, daemon.pid, 10_000);
+        await stopVerifiedDaemon(daemon.endpoint, daemon.pid, 3_000, true);
     }
     catch (error) {
-        const code = error.code;
+        const code = error instanceof ComputerUseError ? error.code : error.code;
         if (code === 'ENOENT' || code === 'ECONNREFUSED')
             return;
+        if (process.platform === 'darwin' &&
+            code === 'computer_channel_timeout' &&
+            macosCommandHasEndpoint(daemon.pid, ['--socket', daemon.endpoint])) {
+            try {
+                process.kill(daemon.pid, 'SIGKILL');
+            }
+            catch (killError) {
+                if (killError.code !== 'ESRCH')
+                    throw error;
+            }
+            if (await waitForPidExit(daemon.pid, DAEMON_FORCE_KILL_TIMEOUT_MS))
+                return;
+        }
         throw error;
     }
 }
@@ -261,15 +436,54 @@ async function readHost(directory) {
         return undefined;
     }
 }
-async function stopVerifiedDaemon(endpoint, pid, timeoutMs) {
+function canForceTerminateStopError(error) {
+    const code = error instanceof ComputerUseError
+        ? error.code
+        : error?.code;
+    return typeof code === 'string' && FORCE_KILLABLE_STOP_ERRORS.has(code);
+}
+function macosCommandHasEndpoint(pid, args) {
+    const socketAt = args.indexOf('--socket');
+    const endpoint = socketAt >= 0 ? args[socketAt + 1] : undefined;
+    if (!endpoint)
+        return false;
+    try {
+        const command = execFileSync('/bin/ps', ['-p', String(pid), '-o', 'command='], {
+            encoding: 'utf8',
+            timeout: 2_000,
+            stdio: ['ignore', 'pipe', 'ignore'],
+        });
+        return command.includes(`--socket ${endpoint}`);
+    }
+    catch {
+        return false;
+    }
+}
+async function waitForPidExit(pid, timeoutMs) {
+    const deadline = Date.now() + timeoutMs;
+    while (alive(pid) && Date.now() < deadline)
+        await delay(50);
+    return !alive(pid);
+}
+async function stopVerifiedDaemon(endpoint, pid, timeoutMs, killIfVerified = false) {
     if (!alive(pid))
         return;
     // Recheck identity immediately before sending a deny-only PID-bound command.
     validateDaemonMetadata(await daemonControl(endpoint, 'metadata'), pid);
     await daemonControl(endpoint, 'shutdown_if_pid', { expected_pid: pid });
-    const stopDeadline = Date.now() + timeoutMs;
-    while (alive(pid) && Date.now() < stopDeadline)
-        await delay(50);
+    if (await waitForPidExit(pid, timeoutMs))
+        return;
+    if (killIfVerified) {
+        try {
+            process.kill(pid, process.platform === 'win32' ? undefined : 'SIGKILL');
+        }
+        catch (error) {
+            if (error.code !== 'ESRCH')
+                throw error;
+        }
+        if (await waitForPidExit(pid, DAEMON_FORCE_KILL_TIMEOUT_MS))
+            return;
+    }
     if (alive(pid))
         throw new ComputerUseError('computer_stop_unconfirmed', 'Owned daemon shutdown is unconfirmed; desktop lock is retained.', 'unknown');
 }

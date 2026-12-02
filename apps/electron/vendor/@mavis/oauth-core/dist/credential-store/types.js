@@ -10,10 +10,14 @@ export class CredentialRecordCorruptError extends Error {
 }
 export class CredentialStorePermissionError extends Error {
     code = 'AUTH_CREDENTIAL_STORE_PERMISSION';
-    constructor() {
-        super('The OAuth credential file permissions are not private.');
+    constructor(options) {
+        super('The OAuth credential file permissions are not private.', options);
         this.name = 'CredentialStorePermissionError';
     }
+}
+/** Local store failures that signing in again cannot fix until the stored records are cleared. */
+export function requiresLocalCredentialReset(error) {
+    return (error instanceof CredentialStorePermissionError || error instanceof CredentialRecordCorruptError);
 }
 function isOptionalString(value) {
     return value === undefined || typeof value === 'string';

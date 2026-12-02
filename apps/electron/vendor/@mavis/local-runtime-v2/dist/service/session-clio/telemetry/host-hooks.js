@@ -79,19 +79,14 @@ function evalTurnStatus(status) {
         return 'aborted';
     return 'failed';
 }
+/** Writes the Turn's terminal fact; the outcome comes from evalTurnOutcome() or evalTurnErrorOutcome(). */
 export function finishLocalEvalTurn(reporter, outcome) {
     runLocalEvalCapture('finish_turn', () => {
+        const status = evalTurnStatus(outcome.status);
         reporter?.finishTurn({
-            status: evalTurnStatus(outcome.status),
+            status,
             ...(outcome.errorMessage ? { error: outcome.errorMessage } : {}),
-        });
-    });
-}
-export function failLocalEvalTurn(reporter, error, aborted) {
-    runLocalEvalCapture('finish_turn', () => {
-        reporter?.finishTurn({
-            status: aborted ? 'aborted' : 'failed',
-            error: error instanceof Error ? error.message : String(error),
+            ...(status === 'aborted' ? outcome.abort : {}),
         });
     });
 }

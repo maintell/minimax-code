@@ -79,6 +79,9 @@ class PtcQuickJsExecution {
     run() {
         return new Promise((resolve) => {
             this.resolveResult = resolve;
+            // In run_code this signal is AbortSignal.any (run-code-tool.ts), with nothing to release
+            // (unlike combineAbortSignals in turn-runner-support.ts). finish() must remove this
+            // listener, or the combined signal and the run it reaches stay in Node's process-wide set.
             this.input.signal?.addEventListener('abort', this.onExternalAbort, { once: true });
             this.worker.on('message', this.onMessage);
             this.worker.on('error', this.onError);

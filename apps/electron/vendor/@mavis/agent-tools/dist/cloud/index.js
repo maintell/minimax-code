@@ -33,6 +33,8 @@ export * from './cloud-write.js';
 export * from './continuation/index.js';
 export * from './history/index.js';
 export * from './mavis/index.js';
+export { markToolRejection, readToolRejectionReason } from '@mavis/agent-core/tools';
+export { classifyArchonRejectionReason, isArchonBusinessVerdict, isKnownNonFatalArchonStatusCode, markArchonResponseVerdict, readArchonResponseVerdict, } from './mavis/output.js';
 export * from './mavis/ptc.js';
 export * from './local-shell/index.js';
 export * from './mavis/dispatcher.js';

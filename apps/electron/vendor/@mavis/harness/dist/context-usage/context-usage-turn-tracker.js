@@ -28,13 +28,18 @@ export class ContextUsageTurnTracker {
         this.providerDiagnosticCounter = providerDiagnosticCounter;
         this.requireProviderAnchor = requireProviderAnchor;
     }
-    wrapStreamFn(inner) {
+    wrapStreamFn(inner, fetchFn) {
         const base = inner ?? streamSimple;
         return ((model, context, options) => {
             const streamOptions = options;
-            const measurement = this.prepareMeasurement(model, context, streamOptions);
+            const measurement = this.prepareMeasurement(model, context, streamOptions, fetchFn);
             this.latestMeasurement = measurement;
-            this.startToolCalibration(measurement, context, model, streamOptions);
+            this.startToolCalibration(measurement, {
+                context,
+                model,
+                ...(streamOptions ? { streamOptions } : {}),
+                ...(fetchFn ? { fetchFn } : {}),
+            });
             const stream = this.invokeStream({ base, model, context, options, measurement });
             // result() does not consume events. The completed wire frame is emitted after this
             // promise settles, so retain signatures before the bridge's display conversion.
@@ -42,10 +47,10 @@ export class ContextUsageTurnTracker {
             return stream;
         });
     }
-    prepareMeasurement(model, context, streamOptions) {
+    prepareMeasurement(model, context, streamOptions, fetchFn) {
         const seq = ++this.measurementSeq;
         const diagnosticInput = this.providerDiagnosticCounter
-            ? buildDiagnosticInput(context, model, streamOptions)
+            ? buildDiagnosticInput(context, model, streamOptions, fetchFn)
             : undefined;
         const toolCalibrationInput = this.calibrationCoordinator
             ? buildToolCalibrationInput(context, model)
@@ -64,14 +69,10 @@ export class ContextUsageTurnTracker {
             ...(diagnosticInput ? { diagnosticInput } : {}),
         };
     }
-    startToolCalibration(measurement, context, model, streamOptions) {
+    startToolCalibration(measurement, input) {
         if (!this.calibrationCoordinator || measurement.toolCalibration)
             return;
-        const request = this.calibrationCoordinator.calibrateTools({
-            context,
-            model,
-            ...(streamOptions ? { streamOptions } : {}),
-        });
+        const request = this.calibrationCoordinator.calibrateTools(input);
         measurement.toolCalibrationRequest = observeToolCalibration(request, measurement);
     }
     invokeStream(input) {
@@ -192,7 +193,7 @@ async function estimatePreparedContextAsync(context, promptRanges, model) {
     await Promise.resolve();
     return estimatePreparedContext(context, promptRanges, model);
 }
-function buildDiagnosticInput(context, model, streamOptions) {
+function buildDiagnosticInput(context, model, streamOptions, fetchFn) {
     return {
         context: {
             systemPrompt: context.systemPrompt,
@@ -201,6 +202,7 @@ function buildDiagnosticInput(context, model, streamOptions) {
         },
         model,
         ...(streamOptions ? { streamOptions } : {}),
+        ...(fetchFn ? { fetchFn } : {}),
     };
 }
 function buildToolCalibrationInput(context, model) {

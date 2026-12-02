@@ -29,6 +29,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { ErrorCode, ListRootsRequestSchema, McpError } from '@modelcontextprotocol/sdk/types.js';
 import { findMcpAuthRequiredError } from './auth.js';
 import { createTransport } from './transport/factory.js';
+import { StandaloneSseOriginLimiter } from './transport/standalone-sse-limiter.js';
 import { MCP_DEFAULTS, NOOP_MCP_RUNTIME_LOGGER, } from './types.js';
 const DEFAULT_IDLE_TIMEOUT_MS = 15 * 60_000;
 const IDLE_CHECK_INTERVAL_MS = 60_000;
@@ -147,6 +148,7 @@ export class McpConnectionPool {
     stderrObservers = new Set();
     idleTimeoutMs;
     maxConcurrency;
+    standaloneSseLimiter;
     logger;
     fetchImpl;
     metrics;
@@ -154,6 +156,10 @@ export class McpConnectionPool {
         this.lookup = lookup;
         this.idleTimeoutMs = options.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
         this.maxConcurrency = options.maxConcurrency ?? MCP_DEFAULTS.maxConcurrency;
+        this.standaloneSseLimiter =
+            options.maxStandaloneSsePerOrigin !== undefined
+                ? new StandaloneSseOriginLimiter(options.maxStandaloneSsePerOrigin)
+                : undefined;
         this.logger = options.logger ?? NOOP_MCP_RUNTIME_LOGGER;
         this.fetchImpl = options.fetchImpl;
         this.metrics = options.metrics;
@@ -507,6 +513,7 @@ export class McpConnectionPool {
         delete transportOverrides.serverOverride;
         const transport = createTransport(server.transport, {
             ...transportOverrides,
+            ...(this.standaloneSseLimiter ? { standaloneSseLimiter: this.standaloneSseLimiter } : {}),
             ...(this.fetchImpl ? { fetchImpl: this.fetchImpl } : {}),
             ...(tokenOverrides?.authorizer
                 ? {

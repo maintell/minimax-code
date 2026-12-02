@@ -20,7 +20,7 @@ export async function probeSshHost(connectionValue, options = {}, runCommand) {
                 ...options,
                 diagnostics,
                 captureDiagnosticOutput: true,
-            })))('ssh', buildSshExecArgs(connection.endpoint, '-T', buildRemoteProbeCommand(options.mcodePath, options.requiredMcodeRelativePath, options.requiredMcodePath, options.inspectVersion)));
+            })))('ssh', buildSshExecArgs(connection.endpoint, '-T', buildRemoteProbeCommand(options.mcodePath, options.requiredMcodeRelativePath, options.requiredMcodePath, options.inspectVersion, options.requireDedicatedServer)));
         span.end({ outcome: 'ok' });
         const probe = parseProbeOutput(alias, result.stdout);
         diagnostics.record('result', {

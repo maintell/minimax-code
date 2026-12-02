@@ -10,11 +10,41 @@ export async function requestMiniAppLaunchpad(client, command, accountId) {
         ? Boolean(response.state)
         : command.action === 'creation-ideas'
             ? Boolean(response.ideas)
-            : ['creation-stop', 'creation-remove'].includes(command.action) ||
-                Boolean(response.creation);
+            : command.action === 'suggestion-expose'
+                ? Boolean(response.suggestion)
+                : [
+                    'creation-stop',
+                    'creation-remove',
+                    'suggestion-cancel',
+                    'suggestion-dismiss',
+                ].includes(command.action) || Boolean(response.creation);
     return valid ? response : { ok: false, code: 'failed' };
-    function dispatch() {
+    async function dispatch() {
         switch (command.action) {
+            case 'suggestion-expose': {
+                const result = await client.reviewMiniAppSuggestion({
+                    expectedAccountId: accountId,
+                    requestId: command.requestId,
+                    sessionId: command.sessionId,
+                    sourceMessageId: command.sourceMessageId,
+                    ...(command.prepareOnly ? { prepareOnly: true } : {}),
+                });
+                return result.ok && typeof result.admitted === 'boolean'
+                    ? { ok: true, suggestion: { requestId: command.requestId, admitted: result.admitted } }
+                    : result.ok
+                        ? { ok: false, code: 'failed' }
+                        : result;
+            }
+            case 'suggestion-cancel':
+                return client.cancelMiniAppSuggestion({
+                    expectedAccountId: accountId,
+                    requestId: command.requestId,
+                });
+            case 'suggestion-dismiss':
+                return client.dismissMiniAppSuggestion({
+                    expectedAccountId: accountId,
+                    requestId: command.requestId,
+                });
             case 'creation-ideas':
                 return client.suggestMiniAppCreationIdeas({
                     expectedAccountId: accountId,

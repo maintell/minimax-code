@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { SessionKind as DesktopSessionKind, } from '@mavis/thrift-gen/generated/desktop-service/types';
-import { LocalRunLocationError, SESSION_KINDS, SessionServiceError, readLocalRunLocationInput, } from '../../service/session-system/index.js';
+import { LocalRunLocationError, SESSION_KINDS, SessionServiceError, createRuntimeSessionId, isRuntimeSessionId, readLocalRunLocationInput, } from '../../service/session-system/index.js';
 import { LocalModelProviderError, AgentModelSelectionError, } from '../../service/model-system/index.js';
 import { AgentServiceError } from '../../service/agent/index.js';
 import { AppError } from '../errors.js';
@@ -102,14 +102,27 @@ export class SessionLifecycleApplication {
     constructor(options) {
         this.options = options;
     }
-    async createSession(context, req) {
-        return this.createSessionWithWorkspaceIdentity(context, req);
+    /** A fresh Session identity for a later {@link SessionCreateOptions.sessionId}; writes nothing. */
+    newSessionId() {
+        return createRuntimeSessionId();
     }
-    async createExplicitWorkspaceSession(context, req) {
-        return this.createSessionWithWorkspaceIdentity(context, req, false);
+    async createSession(context, req, options = {}) {
+        return this.createSessionWithWorkspaceIdentity(context, req, undefined, options);
     }
-    async createSessionWithWorkspaceIdentity(_context, req, isDefaultWorkspace) {
+    async createExplicitWorkspaceSession(context, req, options = {}) {
+        return this.createSessionWithWorkspaceIdentity(context, req, false, options);
+    }
+    async createSessionWithWorkspaceIdentity(_context, req, isDefaultWorkspace, options = {}) {
         rejectUnsupportedProjectId(req);
+        const reservedSessionId = options.sessionId;
+        if (reservedSessionId !== undefined) {
+            if (!isRuntimeSessionId(reservedSessionId)) {
+                throw new AppError(400, 'VALIDATION_ERROR', 'Reserved Session ID has an invalid format');
+            }
+            if (isBtwSideSessionRequest(req)) {
+                throw new AppError(400, 'VALIDATION_ERROR', 'BTW side sessions cannot use a reserved Session ID');
+            }
+        }
         return this.countBuiltinCommand('new', () => this.withSessionLifecycle('create', async () => {
             const created = await this.invoke(async () => {
                 if (isBtwSideSessionRequest(req)) {
@@ -127,6 +140,7 @@ export class SessionLifecycleApplication {
                 const input = toCreateInput(req);
                 return this.options.lifecycle.createSession({
                     ...input,
+                    ...whenDefined('sessionId', reservedSessionId),
                     ...whenDefined('isDefaultWorkspace', isDefaultWorkspace),
                     agentName: await this.options.resolveAgentWriteTarget(input.agentName),
                 });

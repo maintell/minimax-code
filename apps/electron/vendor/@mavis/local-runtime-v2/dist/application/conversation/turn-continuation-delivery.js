@@ -1,4 +1,6 @@
 import { writeQueryCollapseView, } from '../../service/session-system/index.js';
+import {} from '../../service/turn-system/index.js';
+import { taskChildConcurrencyRejectionFor, taskChildResumeRejection, taskChildResumeRequestedTurnId, } from './task-child-resume-port.js';
 const continuationObservations = new WeakSet();
 export class TurnContinuationDeliveryService {
     options;
@@ -10,19 +12,35 @@ export class TurnContinuationDeliveryService {
             return { accepted: false, reason: 'unavailable' };
         }
         const reservation = this.options.stream.reserve(sessionId);
+        let binding;
         try {
+            const resume = await this.options.taskChildResume?.prepare({ childSessionId: sessionId });
+            if (resume?.kind === 'rejected') {
+                reservation.discardIfEmpty();
+                return taskChildResumeRejection(resume);
+            }
+            binding = resume?.kind === 'resume' ? resume.binding : undefined;
             const result = await this.options.turns.continueTurn({
                 sessionId,
+                ...taskChildResumeRequestedTurnId(binding, undefined),
                 ...(options?.signal ? { signal: options.signal } : {}),
                 onAccepted: async ({ turnId }) => {
+                    // Before the reservation binds: a row that cannot be persisted must
+                    // reject the admission instead of leaving an unbound Turn behind.
+                    await binding?.accept(turnId);
                     reservation.bindTurn(turnId);
                     await startContinuationQuery(this.options, sessionId, turnId);
                 },
             });
             if (!result.accepted) {
+                // Read before the claim is released: an admission rejection carries no
+                // occupancy of its own, and the cap is what the user has to act on.
+                const concurrency = await taskChildConcurrencyRejectionFor(this.options.taskChildResume, sessionId, result.reason);
+                await binding?.fail(new Error(`Turn continuation was rejected: ${result.reason}`));
                 reservation.discardIfEmpty();
-                return result;
+                return concurrency ?? result;
             }
+            binding?.registerCompletion({ turnId: result.turnId, completion: result.completion });
             continuationObservations.add(completeAfterSettlement(result.completion, reservation.complete));
             return {
                 accepted: true,
@@ -32,6 +50,7 @@ export class TurnContinuationDeliveryService {
             };
         }
         catch (error) {
+            await binding?.fail(error);
             reservation.discardIfEmpty();
             throw error;
         }

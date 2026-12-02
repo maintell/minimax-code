@@ -2,7 +2,7 @@ import { semanticHistoryRevision, } from './canonical-record.js';
 import { planCompactionRecords } from './compaction-records.js';
 import { markHistoryArtifact, replacementArchiveId, safeCompactionId, } from './generation-marker.js';
 import { HistoryLineageError, pointerNames, } from './history-lineage.js';
-import { assertAppendIdentityBoundary, planAppendRecords, planReplacementRecords, } from './record-identity.js';
+import { assertAppendIdentityBoundary, dropReplayedAppends, planAppendRecords, planReplacementRecords, } from './record-identity.js';
 /** Message id of a compaction summary on the first record, if any. */
 export function leadingSummaryId(records) {
     const first = records[0];
@@ -24,9 +24,15 @@ export function historyArchive(input) {
 export function linkHistoryArchives(chain, active) {
     return chain.map((archive, index) => historyArchive({ ...archive, successor: chain[index + 1]?.records ?? active }));
 }
-/** Records to append after `existing`; identities must be new to the history. */
+/**
+ * Records to append after `existing`; identities must be new to the history.
+ *
+ * Records already stored unchanged are dropped first: a retried append replays
+ * what its first attempt wrote, and keeping them would fail the Turn for a
+ * change that is already durable (see {@link dropReplayedAppends}).
+ */
 export function planAppend(existing, change) {
-    const appended = planAppendRecords(change);
+    const appended = dropReplayedAppends(existing, planAppendRecords(change));
     assertAppendIdentityBoundary(existing, appended);
     return appended;
 }

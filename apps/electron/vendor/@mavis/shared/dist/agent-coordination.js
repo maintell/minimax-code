@@ -188,4 +188,11 @@ export function isBunnyReplyOrigin(value) {
             typeof f.path === 'string' &&
             (f.assetId === undefined || typeof f.assetId === 'string')));
 }
+/** Stable IDs for the additional display rows of a single Bunny reply. */
+export function bunnyReplyCompanionId(primary, index) {
+    return `${primary}-msg-${index}`;
+}
+export function bunnyReplyPrimaryId(id) {
+    return id.replace(/-msg-\d+$/, '');
+}
 //# sourceMappingURL=agent-coordination.js.map

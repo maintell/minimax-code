@@ -81,11 +81,13 @@ export class Realm {
         }
     }
     /** Worker exit for a render: binds genuine handles in the output to `renderSeq`. */
-    serialize(value, binding, limits = TREE_LIMITS) {
+    serialize(value, binding, limits = TREE_LIMITS, svgScene = false) {
         const fns = new Map();
         const result = serializeOutput(value, {
             pluginId: this.pluginId,
             limits,
+            ...(binding.allowOwnWireHandles ? { allowOwnWireHandles: true } : {}),
+            svgScene,
             resolveHandle: (candidate) => {
                 const genuine = this.genuine.get(this.boundary.toHost(candidate));
                 if (!genuine)
@@ -94,8 +96,16 @@ export class Realm {
                 return genuine.handle;
             },
         });
-        if (fns.size > 0)
-            this.bound.set(binding.renderSeq, { sessionId: binding.sessionId, fns });
+        // One render may run several hooks of this realm (an `above-prompt` row and the
+        // `above-prompt-list` layer): each binds its handles beside the others'.
+        if (fns.size > 0) {
+            const bound = this.bound.get(binding.renderSeq);
+            if (bound)
+                for (const [handle, fn] of fns)
+                    bound.fns.set(handle, fn);
+            else
+                this.bound.set(binding.renderSeq, { sessionId: binding.sessionId, fns });
+        }
         return result;
     }
     /** Calls a method of a plugin-made object, handing it only realm values (see `RealmBoundary`). */

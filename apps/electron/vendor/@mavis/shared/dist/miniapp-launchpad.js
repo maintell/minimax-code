@@ -1,3 +1,13 @@
+const MINIAPP_CREATION_STATUSES = [
+    'building',
+    'waiting',
+    'ready',
+    'failed',
+    'interrupted',
+];
+function isMiniAppCreationStatus(value) {
+    return MINIAPP_CREATION_STATUSES.some((status) => status === value);
+}
 /** Sources and app-owned conversations are not new ideas. */
 export function miniAppLinkedSessionIds(state) {
     return [
@@ -26,6 +36,7 @@ const LAUNCHPAD_ERROR_CODES = [
     'busy',
     'source_empty',
     'source_too_large',
+    'review_needs_turn',
     'maintenance_archived',
     'maintenance_missing',
     'maintenance_unavailable',
@@ -44,6 +55,9 @@ export function isLaunchpadCommand(value) {
         return false;
     const allowed = {
         list: ['action'],
+        'suggestion-expose': ['action', 'requestId', 'sessionId', 'sourceMessageId', 'prepareOnly'],
+        'suggestion-dismiss': ['action', 'requestId'],
+        'suggestion-cancel': ['action', 'requestId'],
         'creation-ideas': ['action', 'language'],
         'creation-start': [
             'action',
@@ -62,6 +76,13 @@ export function isLaunchpadCommand(value) {
     const keys = allowed[value.action];
     if (!keys || Object.keys(value).some((key) => !keys.includes(key)))
         return false;
+    if (value.action === 'suggestion-expose')
+        return (id(value.requestId) &&
+            id(value.sessionId) &&
+            id(value.sourceMessageId) &&
+            (value.prepareOnly === undefined || typeof value.prepareOnly === 'boolean'));
+    if (value.action === 'suggestion-dismiss' || value.action === 'suggestion-cancel')
+        return id(value.requestId);
     if (value.action === 'creation-ideas')
         return value.language === 'zh' || value.language === 'en';
     if (value.action === 'list')
@@ -93,6 +114,11 @@ export function isLaunchpadResponse(value) {
         return isLaunchpadErrorCode(value.code);
     if (value.ok !== true)
         return false;
+    if (value.suggestion !== undefined &&
+        (!record(value.suggestion) ||
+            !id(value.suggestion.requestId) ||
+            typeof value.suggestion.admitted !== 'boolean'))
+        return false;
     if (value.creation !== undefined && !isMiniAppCreation(value.creation))
         return false;
     if (value.ideas !== undefined &&
@@ -110,7 +136,7 @@ function isMiniAppCreationSummary(value) {
         id(value.id) &&
         pluginId(value.pluginId) &&
         text(value.title, 160) &&
-        ['building', 'waiting', 'ready', 'failed', 'interrupted'].includes(String(value.status)) &&
+        isMiniAppCreationStatus(value.status) &&
         typeof value.createdAt === 'number' &&
         Number.isFinite(value.createdAt) &&
         (value.sessionId === undefined || id(value.sessionId)) &&
@@ -123,7 +149,7 @@ function isMiniAppCreation(value) {
         pluginId(value.pluginId) &&
         typeof value.requirements === 'string' &&
         value.requirements.length <= 12000 &&
-        ['building', 'waiting', 'ready', 'failed', 'interrupted'].includes(String(value.status)) &&
+        isMiniAppCreationStatus(value.status) &&
         typeof value.createdAt === 'number' &&
         Number.isFinite(value.createdAt) &&
         (value.workspaceDir === undefined ||
@@ -144,5 +170,61 @@ export function isMiniAppIdea(value) {
         text(value.requirements, 1200) &&
         id(value.sourceSessionId) &&
         text(value.sourceTitle, 500));
+}
+/** Statuses a creation can settle in. It may settle more than once: `interrupted`, then `ready`. */
+const MINIAPP_CREATION_END_STATUSES = [
+    'ready',
+    'failed',
+    'interrupted',
+];
+export function isMiniAppCreationEndStatus(value) {
+    return MINIAPP_CREATION_END_STATUSES.some((status) => status === value);
+}
+/** The observation's exact key set, for message guards that admit nothing else. */
+export const MINIAPP_CREATION_OBSERVATION_KEYS = [
+    'creationId',
+    'pluginId',
+    'status',
+    'at',
+];
+/**
+ * The outbox line format Electron Main persists (`creation_id` / `plugin_id` / `status` / `at`).
+ * The renderer reads it back into an observation and maps that onto the `miniapp_create_result`
+ * event (`request_id` / `observed_at_ms` plus `stage: 'runtime'`). Writer and reader live together
+ * so neither side can drift from the other.
+ */
+export function miniAppCreationOutboxFields(observation) {
+    return {
+        creation_id: observation.creationId,
+        plugin_id: observation.pluginId,
+        status: observation.status,
+        at: observation.at,
+    };
+}
+/** Reads a line written by `miniAppCreationOutboxFields`; anything else is `undefined`. */
+export function parseMiniAppCreationOutboxPayload(payload) {
+    return parseMiniAppCreationObservation({
+        creationId: payload.creation_id,
+        pluginId: payload.plugin_id,
+        status: payload.status,
+        at: payload.at,
+    });
+}
+/** Every hop that forwards an observation admits only this bounded shape. */
+export function parseMiniAppCreationObservation(value) {
+    if (!record(value) ||
+        !id(value.creationId) ||
+        !pluginId(value.pluginId) ||
+        !isMiniAppCreationEndStatus(value.status) ||
+        typeof value.at !== 'number' ||
+        !Number.isSafeInteger(value.at) ||
+        value.at < 0)
+        return undefined;
+    return {
+        creationId: value.creationId,
+        pluginId: value.pluginId,
+        status: value.status,
+        at: value.at,
+    };
 }
 //# sourceMappingURL=miniapp-launchpad.js.map

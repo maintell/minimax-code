@@ -1,4 +1,4 @@
-import { outputLimitRecoveryExtension, } from '@mavis/agent-extension/output-limit-recovery';
+import { createOutputLimitRecovery, } from '@mavis/agent-extension/output-limit-recovery';
 import { requestMediaExtension } from '@mavis/agent-extension/request-media';
 import { toolOutputBudgetExtension, } from '@mavis/agent-extension/tool-output-budget';
 import { TOOL_RESULT_COMPACTION_DEFAULTS } from '@mavis/config';
@@ -8,19 +8,22 @@ const FALLBACK_PREVIEW_BYTES = 2 * 1_024;
  * The Host's normal-turn extensions followed by the harness defaults: output-limit
  * recovery, request media and the tool-output budget. The defaults observe every Host
  * after_tool_call rewrite and establish terminal postconditions, so a Host extension
- * with a default's id is dropped instead of replacing it.
+ * with a default's id is dropped instead of replacing it. `outputLimitRecovery` is the
+ * instance whose after-compaction hook the caller installs; without one the recovery
+ * runs alone.
  */
-export function withDefaultExtensions(hostExtensions, dependencies, runs) {
+export function withDefaultExtensions(hostExtensions, dependencies, runs, outputLimitRecovery = createHarnessOutputLimitRecovery(dependencies.observability?.logger)) {
     const logger = dependencies.observability?.logger;
     const defaults = [
-        createOutputLimitRecovery(logger),
+        outputLimitRecovery.extension,
         requestMediaExtension({ getImageEncoding: dependencies.policy.getImageEncoding }),
         createToolOutputBudget(dependencies, runs, logger),
     ];
     const defaultIds = new Set(defaults.map((extension) => extension.id));
     return [...hostExtensions.filter((extension) => !defaultIds.has(extension.id)), ...defaults];
 }
-function createOutputLimitRecovery(logger) {
+/** Output-limit recovery whose every outcome is logged. */
+export function createHarnessOutputLimitRecovery(logger) {
     const log = (outcome) => (observation) => {
         logger?.[outcome === 'exhausted' ? 'error' : 'info']?.({
             event: 'output_limit_recovery',
@@ -34,7 +37,8 @@ function createOutputLimitRecovery(logger) {
             ...(observation.model === undefined ? {} : { model: observation.model }),
         }, '[harness] Output limit recovery');
     };
-    return outputLimitRecoveryExtension({
+    return createOutputLimitRecovery({
+        onContinue: log('continue'),
         onRetry: log('retry'),
         onRecovered: log('recovered'),
         onExhausted: log('exhausted'),

@@ -47,6 +47,12 @@ const DESKTOP_PAGE_HERO_PRESET_DEFINITIONS = {
     large: [30, 37.5],
     extraLarge: [32, 40],
 };
+const COMPACT_DIALOG_TITLE_METRICS = {
+    small: [16, 24],
+    standard: [18, 26],
+    large: [19, 28],
+    extraLarge: [20, 30],
+};
 /** Figma 1027:7013 text insertion previews; product controls still use UI roles. */
 const DESKTOP_PPT_TEXT_PREVIEW_SIZES = {
     small: [10, 24, 14, 17, 14, 11],
@@ -290,6 +296,11 @@ export function getDesktopTypographyTextStyles(value) {
         'markdown-h6': scene.markdown.h6,
         'markdown-table-header': scene.markdown.tableHeader,
         'markdown-table-cell': scene.markdown.tableCell,
+        'dialog-compact-title': {
+            ...scene.dialog.titleMedium,
+            fontSize: COMPACT_DIALOG_TITLE_METRICS[scene.preset.ui][0],
+            lineHeight: COMPACT_DIALOG_TITLE_METRICS[scene.preset.ui][1],
+        },
         'dialog-medium': scene.dialog.titleMedium,
         'dialog-semibold': scene.dialog.titleSemibold,
         'code-block': scene.code.block,

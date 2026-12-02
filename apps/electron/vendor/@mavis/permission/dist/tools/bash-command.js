@@ -1,5 +1,6 @@
 import { shellTokenizeWithMetadata } from './shell-tokenize.js';
 import { consumeBashExecutionPrefix } from './bash-wrapper-unwrap.js';
+import { canonicalMavisTrashProgramName } from '../windows-trash-launcher.js';
 /** Decode command words once; callers must never treat these analysis words as executable text. */
 export function readBashCommand(command, includePathSyntax = false) {
     const words = shellTokenizeWithMetadata(command, includePathSyntax);
@@ -16,7 +17,7 @@ export function readBashCommand(command, includePathSyntax = false) {
 }
 /** Git for Windows executable identity, after Bash quote removal and escaping. */
 export function gitBashCommandName(executable) {
-    return (executable
+    return canonicalMavisTrashProgramName(executable
         .split(/[\\/]/)
         .at(-1)
         ?.replace(/\.exe$/i, '')

@@ -40,7 +40,7 @@ export function createLocalMemorySubsystem(input) {
                 !v1AutoMemoryWritesStopped(memory));
         },
         memoryAutoWriteEnabled: () => !v1AutoMemoryWritesStopped(input.configGetter().memory),
-        formatDate: () => formatReminderDate(input.nowMs()),
+        formatDate: () => formatReminderDate((input.reminderNowMs ?? input.nowMs)()),
         emitBusEvent: input.emitBusEvent,
         nowMs: input.nowMs,
         ...(input.cliSunsetNotice ? { cliSunsetNotice: input.cliSunsetNotice } : {}),
@@ -73,9 +73,7 @@ export class LocalSystemReminderService {
         const text = withMcodeToolsMasterReminder({
             reminderText: result.text,
             modelID: msg.model?.modelID,
-            enabled: beta?.mcodeTools === true &&
-                (options?.availableSkillNames === undefined ||
-                    options.availableSkillNames.includes('mcode-tools-master')),
+            enabled: mcodeToolsMasterReminderEnabled(beta?.mcodeTools === true, options),
         }) ?? '';
         const memoryBlockNames = extractMemoryBlockNames(text);
         const finalizeTelemetry = once((input) => this.recordSystemReminderTelemetry({
@@ -156,6 +154,16 @@ function readSystemReminderEventAttributes(diagnostic) {
 }
 function isRecord(value) {
     return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+/**
+ * The mcode-tools-master reminder needs the beta, a Turn that can load the
+ * Skill, and no development prompt override that left it out.
+ */
+function mcodeToolsMasterReminderEnabled(betaEnabled, options) {
+    if (!betaEnabled || options?.omitMcodeToolsMasterReminder === true)
+        return false;
+    return (options?.availableSkillNames === undefined ||
+        options.availableSkillNames.includes('mcode-tools-master'));
 }
 function extractMemoryBlockNames(text) {
     const memoryBlockNameByTag = new Map([

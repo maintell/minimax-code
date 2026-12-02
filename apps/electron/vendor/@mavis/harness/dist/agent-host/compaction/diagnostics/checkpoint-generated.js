@@ -47,6 +47,7 @@ export function logCheckpointGeneratedBestEffort(logger, input) {
             response_content_kinds: [...checkpoint.responseContentKinds],
             stop_reason: checkpoint.stopReason,
             output_tokens: checkpoint.outputTokens,
+            ...(input.model === undefined ? {} : { model: input.model }),
             ...(checkpoint.requestShape ? { request_shape: checkpoint.requestShape } : {}),
         }, '[local-runtime-v2] context compaction checkpoint generated');
     }

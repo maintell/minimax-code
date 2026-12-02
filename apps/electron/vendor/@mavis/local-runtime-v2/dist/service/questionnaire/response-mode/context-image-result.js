@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { readFile, stat } from 'node:fs/promises';
-import { encodeAttachmentImage, selectMultimodalAttachments, } from '@mavis/agent-tools';
+import { encodeAttachmentImage, isImageDecodeDeferral, selectMultimodalAttachments, } from '@mavis/agent-tools';
 import { resolveSessionLocalAsset, } from '../../../infra/file/assets-store.js';
 import { loadUserImages, maxModelImageBytesForBatch, } from '../../../infra/conversation/user-media.js';
 import { questionnaireImageEntries, questionnaireImageLabel } from './context-images.js';
@@ -98,7 +98,7 @@ async function toImageCandidate(source, index, { stored, bytes }) {
     if (!prepared?.data)
         return undefined;
     const encoded = await encodeAttachmentImage(Buffer.from(prepared.data, 'base64'), prepared.mime);
-    if (encoded === 'undecodable')
+    if (encoded === 'undecodable' || isImageDecodeDeferral(encoded))
         return undefined;
     const data = encoded?.image.data ?? prepared.data;
     return {

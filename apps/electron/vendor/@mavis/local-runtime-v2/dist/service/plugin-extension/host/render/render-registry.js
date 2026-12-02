@@ -67,10 +67,11 @@ export class RenderRegistry {
     /**
      * The handle of `plugin`'s control in the site's current render that `handle` of a replaced
      * render was bound to: the same keyed control (element type, callback prop and key chain), found
-     * exactly once and drawn by the same plugin revision.
+     * exactly once, drawn by the same plugin revision and issued by the same hook.
      */
     sameControl(replaced, plugin, handle) {
-        const control = replaced.handles.get(handleKey(plugin, handle))?.control;
+        const aimed = replaced.handles.get(handleKey(plugin, handle));
+        const control = aimed?.control;
         const renderSeq = this.sites.get(replaced.siteKey)?.current;
         const record = renderSeq === undefined ? undefined : this.issued.get(renderSeq);
         if (control === undefined || renderSeq === undefined || !record)
@@ -78,7 +79,9 @@ export class RenderRegistry {
         if (record.layers.get(plugin)?.realmKey !== replaced.layers.get(plugin)?.realmKey) {
             return undefined;
         }
-        const matches = [...record.handles.values()].filter((site) => site.plugin === plugin && site.control === control);
+        const matches = [...record.handles.values()].filter((site) => site.plugin === plugin &&
+            site.control === control &&
+            site.breakerKey === aimed?.breakerKey);
         const [match] = matches;
         return matches.length === 1 && match ? { renderSeq, handle: match.handle, record } : undefined;
     }

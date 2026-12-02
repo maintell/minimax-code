@@ -16,15 +16,20 @@
 import { SSEClientTransport } from '@modelcontextprotocol/sdk/client/sse.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { createAuthorizedFetch } from './authorized-fetch.js';
+import { createStandaloneSseLimitedFetch, } from './standalone-sse-limiter.js';
 export function createHttpTransport(config, options) {
     const url = parseTransportUrl(config.url);
     const headers = mergeHeaders(config.headers, options?.headers);
+    // Legacy SSE requires its GET stream for endpoint discovery and JSON-RPC responses; never cap it.
+    const effectiveFetch = config.type === 'http' && options?.standaloneSseLimiter
+        ? createStandaloneSseLimitedFetch(options.fetchImpl ?? fetch, options.standaloneSseLimiter)
+        : options?.fetchImpl;
     const useAuthorizedFetch = options?.authorizer !== undefined || config.protectHeadersOnRedirect;
     const transportOptions = useAuthorizedFetch
         ? {
             fetch: createAuthorizedFetch({
                 serverUrl: url,
-                fetchImpl: options?.fetchImpl ?? fetch,
+                fetchImpl: effectiveFetch ?? fetch,
                 ...(headers ? { originHeaders: headers } : {}),
                 ...(options?.authorizer ? { authorizer: options.authorizer } : {}),
                 ...(options?.onAuthRequired ? { onAuthRequired: options.onAuthRequired } : {}),
@@ -32,7 +37,7 @@ export function createHttpTransport(config, options) {
         }
         : {
             ...(headers ? { requestInit: { headers } } : {}),
-            ...(options?.fetchImpl ? { fetch: options.fetchImpl } : {}),
+            ...(effectiveFetch ? { fetch: effectiveFetch } : {}),
         };
     if (config.type === 'sse') {
         return new SSEClientTransport(url, transportOptions);

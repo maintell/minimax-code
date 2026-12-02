@@ -1,5 +1,6 @@
 import { realpath } from 'node:fs/promises';
 import path from 'node:path';
+import { logger } from '@mavis/shared/local-runtime-logging';
 import { LOCAL_PLUGIN_MARKETPLACE, samePluginId, } from '@mavis/shared';
 import { PluginSystemError } from '../../errors.js';
 import { deferred, findInstalledLocalPlugin, findLocalPlugin, ignoreFailure, runAllFinally, } from '../../plugin-system-helpers.js';
@@ -49,11 +50,23 @@ export class LocalPluginLifecycle {
     async acceptOwned(prepared, options) {
         return (await this.acceptPreparedPackage(prepared, options)).installed;
     }
+    /** Accepts a verified Work Share staging root as `<name>@local`; failure restores the replaced copy. */
+    async acceptSharedPackage(input) {
+        const accepted = await this.acceptPreparedPackage(
+        // Work Share owns the staging container and removes it after the install settles.
+        { stagingRoot: input.stagingRoot, plugin: input.plugin, discard: async () => undefined }, {
+            id: { name: input.plugin.name, marketplace: LOCAL_PLUGIN_MARKETPLACE },
+            replacing: input.overwrite,
+            hook: { commit: input.commit, rollback: input.rollback },
+        });
+        return accepted.plugin;
+    }
     /**
      * Accepts a staged package as an owned root and publishes it. With
      * `replacing`, the installed copy of the same PluginId is staged out and the
      * new package takes its directory and enabled state in the same publication;
-     * a failure restores both. Always discards the staging container.
+     * a failure restores both and rolls `hook` back. Always discards the staging
+     * container.
      */
     async acceptPreparedPackage(prepared, options) {
         try {
@@ -159,6 +172,8 @@ export class LocalPluginLifecycle {
                 finalize: removal.finalize,
             });
             this.host.recordMutation();
+            if (target.id.marketplace === LOCAL_PLUGIN_MARKETPLACE)
+                recordShareProvenanceRemoval(this.host, target.id.name);
         }
         finally {
             if (target.ownership === 'linked')
@@ -199,7 +214,7 @@ export class LocalPluginLifecycle {
         return true;
     }
     async acceptExclusive(prepared, options) {
-        const { id } = options;
+        const { id, hook } = options;
         const replaced = await this.replacementTarget(id, options.replacing === true);
         // The replacement keeps the installed directory, so its enabled state and
         // every other root-keyed record carry over unchanged.
@@ -216,8 +231,11 @@ export class LocalPluginLifecycle {
                 localEnabledOverrides: new Map([[rootPath, enabled]]),
             }), {
                 completion: deferred(),
-                commit: async () => this.host.repository.setLocalPluginEnabled(rootPath, enabled),
-                rollback: () => moves.restore(),
+                commit: async () => {
+                    this.host.repository.setLocalPluginEnabled(rootPath, enabled);
+                    await hook?.commit(rootPath);
+                },
+                rollback: () => runAllFinally([() => hook?.rollback(), () => moves.restore()]),
                 finalize: () => moves.discardReplaced(),
             });
             this.host.recordMutation();
@@ -359,5 +377,18 @@ function normalizeReaderError(error) {
         return new PluginSystemError(error.code, error.message);
     }
     return error;
+}
+/**
+ * Share provenance is display-only and the removal is already committed, so a failed
+ * cleanup is logged instead of turning a finished uninstall into an error (which would
+ * also skip the Plugin's MCP credential cleanup).
+ */
+function recordShareProvenanceRemoval(host, name) {
+    try {
+        host.recordLocalRemoval(name);
+    }
+    catch (error) {
+        logger.warn({ pluginName: name, error: error instanceof Error ? error.message : String(error) }, 'Failed to clear Work Share provenance after a local Plugin uninstall');
+    }
 }
 //# sourceMappingURL=local-plugin-lifecycle.js.map

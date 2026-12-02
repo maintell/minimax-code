@@ -3,14 +3,19 @@
  * link lookups. Review threads, conversation comments and review summaries are
  * mapped here because both the details read and the thread writes return them.
  */
-import { asBoolean, asNumber, asRecord, asString, callApi, definedFields, graphqlFailure, jsonBody, limitBody, mutationPayload, nodesOf, parseTimeMs, rankCandidates, readPatch, recordsOf, relabelFailure, runGraphql, } from './adapter.js';
+import { asBoolean, asNumber, asRecord, asString, callApi, definedFields, graphqlFailure, jsonBody, mutationPayload, noteBody, nodesOf, parseTimeMs, rankCandidates, readPatch, recordsOf, relabelFailure, runGraphql, } from './adapter.js';
 import { CodeHostRequestError } from './cli-runner.js';
 import { mergeRequestWebUrl } from './urls.js';
-export const GITHUB_AUTHOR_FIELDS = 'author { login ... on User { name } }';
+export const GITHUB_AUTHOR_FIELDS = 'author { __typename login ... on User { name } }';
+/**
+ * A review thread. Its comments include the account's own pending ones (state
+ * PENDING), which only the account sees; the mapping keeps them out of the thread.
+ */
 export const GITHUB_THREAD_FIELDS = 'id isResolved isOutdated path line originalLine diffSide viewerCanReply viewerCanResolve viewerCanUnresolve ' +
-    `comments(first: 100) { nodes { fullDatabaseId body createdAt url diffHunk ${GITHUB_AUTHOR_FIELDS} } }`;
-export const GITHUB_COMMENT_FIELDS = `fullDatabaseId body createdAt url ${GITHUB_AUTHOR_FIELDS}`;
-export const GITHUB_REVIEW_FIELDS = `fullDatabaseId body state createdAt submittedAt url ${GITHUB_AUTHOR_FIELDS}`;
+    'comments(first: 100) { nodes { id fullDatabaseId state body bodyHTML createdAt url diffHunk ' +
+    `viewerCanUpdate viewerCanDelete ${GITHUB_AUTHOR_FIELDS} } }`;
+export const GITHUB_COMMENT_FIELDS = `fullDatabaseId body bodyHTML createdAt url viewerCanUpdate viewerCanDelete ${GITHUB_AUTHOR_FIELDS}`;
+export const GITHUB_REVIEW_FIELDS = `fullDatabaseId body bodyHTML state createdAt submittedAt url viewerCanUpdate ${GITHUB_AUTHOR_FIELDS}`;
 /** GitHub's file list stops at 3,000 files. */
 const FILES_PER_PAGE = 100;
 const FILES_LIMIT = 3_000;
@@ -24,7 +29,8 @@ const FILE_KINDS = {
     copied: 'added',
 };
 const CANDIDATE_FIELDS = 'number title url state isDraft headRefName baseRefName updatedAt author { login } repository { nameWithOwner }';
-const HEAD_MOVED = /head branch was modified/iu;
+/** A merge says "head branch was modified", turning auto-merge on names the expected head. */
+const HEAD_MOVED = /head branch was modified|expected head/iu;
 export function gitHubActions(nowMs) {
     const context = (call) => ({ call, nowMs });
     return {
@@ -44,7 +50,7 @@ export function gitHubActions(nowMs) {
 }
 // ---- Threads, conversation comments and review summaries ----
 export function gitHubThread(node) {
-    const comments = nodesOf(node['comments']);
+    const comments = nodesOf(node['comments']).filter((item) => !isPending(item));
     const first = comments[0];
     const id = asString(node['id']);
     if (!first || !id)
@@ -66,6 +72,42 @@ export function gitHubThread(node) {
         }),
     };
 }
+function isPending(item) {
+    return item['state'] === 'PENDING';
+}
+/**
+ * The account's pending comments in a thread: a new thread of its review, or
+ * replies to a posted one. Their id holds the thread's, which knows the side of
+ * the diff a comment is on, and the comment's own, which the edits take.
+ */
+export function gitHubPendingComments(node) {
+    const threadId = asString(node['id']);
+    if (!threadId)
+        return [];
+    return nodesOf(node['comments']).flatMap((item) => {
+        const commentId = asString(item['id']);
+        if (!isPending(item) || !commentId)
+            return [];
+        return [
+            {
+                id: pendingCommentId(threadId, commentId),
+                body: asString(item['body']) ?? '',
+                ...definedFields({ path: asString(node['path']) }),
+                ...linesOf(node),
+                ...definedFields({ createdAtMs: parseTimeMs(item['createdAt']) }),
+            },
+        ];
+    });
+}
+/** Joins a thread's node id and a comment's; node ids never hold a slash. */
+function pendingCommentId(threadId, commentId) {
+    return `${threadId}/${commentId}`;
+}
+/** The thread and comment node ids of a pending comment's id. */
+export function splitPendingCommentId(id) {
+    const [threadId, commentId, extra] = id.split('/');
+    return threadId && commentId && extra === undefined ? { threadId, commentId } : undefined;
+}
 /** The line a thread points at; an outdated thread only knows the line it was made on. */
 function linesOf(node) {
     const line = asNumber(node['line']) ?? asNumber(node['originalLine']);
@@ -84,15 +126,28 @@ export function gitHubReviewSummary(node) {
         return undefined;
     return standalone('review', node);
 }
+/**
+ * What a discussion id names: standalone writes "<kind>:<id>" for a conversation comment
+ * or a review summary; a review thread's id is its node id.
+ */
+export function gitHubDiscussionKind(discussionId) {
+    if (discussionId.startsWith('comment:'))
+        return 'comment';
+    if (discussionId.startsWith('review:'))
+        return 'review';
+    return 'thread';
+}
 function standalone(kind, node) {
-    const id = databaseId(node);
+    const id = gitHubDatabaseId(node);
     if (!id)
         return undefined;
+    const note = toNote(node);
     return {
         id: `${kind}:${id}`,
         resolved: false,
         resolvable: false,
-        notes: [toNote(node)],
+        // GitHub keeps a submitted review: its summary can be edited, never deleted.
+        notes: [kind === 'review' ? { ...note, canDelete: false } : note],
         ...definedFields({ webUrl: asString(node['url']) }),
         canReply: false,
         canResolve: false,
@@ -104,21 +159,35 @@ export function byFirstNote(a, b) {
 }
 function toNote(node) {
     const author = asRecord(node['author']);
+    const login = asString(author?.['login']);
     return {
-        id: databaseId(node) ?? asString(node['id']) ?? '',
+        id: gitHubDatabaseId(node) ?? asString(node['id']) ?? '',
         ...definedFields({
-            authorLogin: asString(author?.['login']),
+            authorLogin: login,
             authorName: asString(author?.['name']),
         }),
-        ...limitBody(node['body']),
+        ...noteBody(node['body'], node['bodyHTML']),
         ...definedFields({
             createdAtMs: parseTimeMs(node['submittedAt'] ?? node['createdAt']),
             webUrl: asString(node['url']),
+            authorBot: isBot(author),
+            canEdit: asBoolean(node['viewerCanUpdate']),
+            canDelete: asBoolean(node['viewerCanDelete']),
         }),
     };
 }
-/** `fullDatabaseId` is a BigInt, which GitHub sends as a string. */
-function databaseId(node) {
+/**
+ * An app's account. GraphQL names it without the "[bot]" that REST logins carry,
+ * so its type decides; without either, the answer is unknown.
+ */
+function isBot(author) {
+    if (asString(author?.['login'])?.endsWith('[bot]'))
+        return true;
+    const type = asString(author?.['__typename']);
+    return type === undefined ? undefined : type === 'Bot';
+}
+/** A comment's database id, which REST takes; `fullDatabaseId` is a BigInt GitHub sends as a string. */
+export function gitHubDatabaseId(node) {
     const value = node['fullDatabaseId'] ?? node['databaseId'];
     return typeof value === 'number' ? String(value) : asString(value);
 }
@@ -137,8 +206,27 @@ export function splitRepository(projectPath) {
 function graphql(ref, query, context) {
     return runGraphql(context.call, ref.host, query, context.nowMs());
 }
+/**
+ * A conversation comment or review summary the account just wrote or edited,
+ * from its REST answer, in the shape the GraphQL mapping reads. The account may
+ * edit what it wrote; GitHub keeps a submitted review, so only a comment can go.
+ */
+export function gitHubRestNote(item, kind) {
+    const user = asRecord(item['user']);
+    return {
+        databaseId: item['id'],
+        body: item['body'],
+        state: item['state'],
+        createdAt: item['created_at'],
+        submittedAt: item['submitted_at'],
+        url: item['html_url'],
+        author: { login: user?.['login'], __typename: user?.['type'] },
+        viewerCanUpdate: true,
+        viewerCanDelete: kind === 'comment',
+    };
+}
 /** One pull request's fields, or not_found when the account cannot see it. */
-async function readPullRequest(ref, fields, context) {
+export async function readGitHubPullRequest(ref, fields, context) {
     const { owner, name } = splitRepository(ref.projectPath);
     const { data } = await graphql(ref, {
         query: 'query($owner: String!, $name: String!, $number: Int!) { ' +
@@ -150,17 +238,17 @@ async function readPullRequest(ref, fields, context) {
         throw new CodeHostRequestError('not_found', 'GitHub has no such pull request');
     return node;
 }
-function pullRequestApiPath(ref) {
+export function gitHubPullRequestPath(ref) {
     return `repos/${ref.projectPath}/pulls/${String(ref.number)}`;
 }
 // ---- Changes ----
 async function readChanges(ref, context) {
-    const head = await readPullRequest(ref, 'headRefOid changedFiles', context);
+    const head = await readGitHubPullRequest(ref, 'headRefOid changedFiles', context);
     const items = [];
     for (let page = 1; items.length < FILES_LIMIT; page += 1) {
         const response = await callApi(context.call, {
             host: ref.host,
-            path: `${pullRequestApiPath(ref)}/files?per_page=${String(FILES_PER_PAGE)}&page=${String(page)}`,
+            path: `${gitHubPullRequestPath(ref)}/files?per_page=${String(FILES_PER_PAGE)}&page=${String(page)}`,
         });
         const batch = recordsOf(jsonBody(response));
         items.push(...batch);
@@ -210,31 +298,32 @@ function patchOf(item, status) {
  * lives in a fork.
  */
 async function merge(ref, input, context) {
-    const pullRequest = await readPullRequest(ref, 'id headRefOid headRefName isMergeQueueEnabled headRepository { nameWithOwner }', context);
+    const pullRequest = await readGitHubPullRequest(ref, 'id headRefOid headRefName isMergeQueueEnabled headRepository { nameWithOwner }', context);
     const id = asString(pullRequest['id']);
     if (!id)
         throw new CodeHostRequestError('not_found', 'GitHub has no such pull request');
     if (asString(pullRequest['headRefOid']) !== input.expectedHeadSha)
         throw new CodeHostRequestError('head_changed', 'New commits arrived after the merge was confirmed');
     if (pullRequest['isMergeQueueEnabled'] === true) {
-        await mergeMutation(ref, enqueueDocument(id, input), context);
+        await runGitHubMergeMutation(ref, enqueueDocument(id, input), context);
         return { queued: true };
     }
-    await mergeMutation(ref, mergeDocument(id, input), context);
+    await runGitHubMergeMutation(ref, gitHubMergeDocument(id, input, 'mergePullRequest'), context);
     const headRepository = asString(asRecord(pullRequest['headRepository'])?.['nameWithOwner']);
     if (input.deleteSourceBranch === true &&
         headRepository?.toLowerCase() === ref.projectPath.toLowerCase())
         await deleteBranch(ref, asString(pullRequest['headRefName']), context.call);
     return { queued: false };
 }
-function mergeDocument(id, input) {
+/** Merging now, or turning auto-merge on, at the confirmed head with the chosen method. */
+export function gitHubMergeDocument(id, input, mutation) {
     if (input.method === 'fast_forward')
         throw new CodeHostRequestError('not_mergeable', 'GitHub cannot fast-forward a pull request');
     const method = input.method ? MERGE_METHODS[input.method] : undefined;
     return {
         query: `mutation($id: ID!, $head: GitObjectID!${method ? ', $method: PullRequestMergeMethod!' : ''}) { ` +
-            `mergePullRequest(input: {pullRequestId: $id, expectedHeadOid: $head${method ? ', mergeMethod: $method' : ''}}) { ` +
-            'pullRequest { merged } } }',
+            `${mutation}(input: {pullRequestId: $id, expectedHeadOid: $head${method ? ', mergeMethod: $method' : ''}}) { ` +
+            'pullRequest { id } } }',
         variables: { id, head: input.expectedHeadSha, ...(method ? { method } : {}) },
     };
 }
@@ -245,8 +334,11 @@ function enqueueDocument(id, input) {
         variables: { id, head: input.expectedHeadSha },
     };
 }
-/** "Head branch was modified" means the head moved; any other refusal is the platform's reason. */
-async function mergeMutation(ref, document, context) {
+/**
+ * A refusal that names the head means it moved; any other is the platform's
+ * reason, with its error type kept (FORBIDDEN stays forbidden).
+ */
+export async function runGitHubMergeMutation(ref, document, context) {
     const { data, errors } = await graphql(ref, document, context);
     const field = Object.keys(data)[0] ?? '';
     if (asRecord(data[field]))
@@ -325,7 +417,7 @@ function failedRunPaths(checks) {
     return [...runs].map((run) => `actions/runs/${run}/rerun-failed-jobs`);
 }
 async function readHeadChecks(ref, context) {
-    const node = await readPullRequest(ref, 'commits(last: 1) { nodes { commit { statusCheckRollup { contexts(first: 100) { nodes { ' +
+    const node = await readGitHubPullRequest(ref, 'commits(last: 1) { nodes { commit { statusCheckRollup { contexts(first: 100) { nodes { ' +
         '__typename ... on CheckRun { databaseId conclusion checkSuite { app { slug } workflowRun { databaseId } } } ' +
         '} } } } } }', context);
     const commit = asRecord(nodesOf(node['commits'])[0]?.['commit']);
@@ -348,7 +440,7 @@ async function readHeadChecks(ref, context) {
 }
 // ---- Thread writes ----
 function threadIdOf(discussionId) {
-    if (discussionId.startsWith('comment:') || discussionId.startsWith('review:'))
+    if (gitHubDiscussionKind(discussionId) !== 'thread')
         throw new CodeHostRequestError('not_found', 'GitHub has no thread for a conversation comment or a review summary; comment on the pull request instead');
     return discussionId;
 }
@@ -363,7 +455,7 @@ async function reply(ref, input, context) {
     }, context);
     const added = asRecord(mutationPayload(outcome, 'addPullRequestReviewThreadReply')['comment']);
     try {
-        return await readThread(ref, thread, context);
+        return await readGitHubThread(ref, thread, context);
     }
     catch {
         // The reply is posted: show it on its own until the details are read again.
@@ -376,12 +468,16 @@ async function reply(ref, input, context) {
         };
     }
 }
-async function readThread(ref, threadId, context) {
+/** A review thread as GitHub answers it, for the mapping that keeps the comments wanted. */
+export async function readGitHubThreadNode(ref, threadId, context) {
     const { data } = await graphql(ref, {
         query: `query($id: ID!) { node(id: $id) { ... on PullRequestReviewThread { ${GITHUB_THREAD_FIELDS} } } }`,
         variables: { id: threadId },
     }, context);
-    const thread = gitHubThread(asRecord(data['node']) ?? {});
+    return asRecord(data['node']) ?? {};
+}
+export async function readGitHubThread(ref, threadId, context) {
+    const thread = gitHubThread(await readGitHubThreadNode(ref, threadId, context));
     if (!thread)
         throw new CodeHostRequestError('not_found', 'GitHub has no such thread');
     return thread;
@@ -408,13 +504,7 @@ async function comment(ref, body, call) {
     });
     const created = asRecord(jsonBody(response));
     const discussion = created
-        ? gitHubConversationComment({
-            databaseId: created['id'],
-            body: created['body'],
-            createdAt: created['created_at'],
-            url: created['html_url'],
-            author: { login: asRecord(created['user'])?.['login'] },
-        })
+        ? gitHubConversationComment(gitHubRestNote(created, 'comment'))
         : undefined;
     if (!discussion)
         throw new CodeHostRequestError('upstream', 'GitHub returned no comment');
@@ -433,17 +523,31 @@ async function update(ref, input, context) {
         await callApi(context.call, {
             host: ref.host,
             method: 'PATCH',
-            path: pullRequestApiPath(ref),
+            path: gitHubPullRequestPath(ref),
             fields,
         });
     if (change.draft !== undefined)
         await setDraft(ref, { draft: change.draft, snapshot: input.snapshot }, context);
-    if (change.addReviewers && change.addReviewers.length > 0)
-        await requestReviews(ref, change.addReviewers, context.call);
+    await updateReviewers(ref, change, context.call);
+}
+/**
+ * Asks, withdraws, then asks again. A new request for someone who already
+ * reviewed asks them again, as the web's "Re-request review" does; GitHub adds
+ * it to the requests that stand.
+ */
+async function updateReviewers(ref, change, call) {
+    const steps = [
+        [change.addReviewers, 'POST'],
+        [change.removeReviewers, 'DELETE'],
+        [change.rerequestReviewers, 'POST'],
+    ];
+    for (const [logins, method] of steps)
+        if (logins && logins.length > 0)
+            await requestReviews(ref, logins, call, method);
 }
 async function setDraft(ref, input, context) {
     const id = input.snapshot?.platformIds?.nodeId ??
-        asString((await readPullRequest(ref, 'id', context))['id']);
+        asString((await readGitHubPullRequest(ref, 'id', context))['id']);
     if (!id)
         throw new CodeHostRequestError('not_found', 'GitHub has no such pull request');
     const field = input.draft ? 'convertPullRequestToDraft' : 'markPullRequestReadyForReview';
@@ -453,14 +557,14 @@ async function setDraft(ref, input, context) {
     }, context);
     mutationPayload(outcome, field);
 }
-/** People by login; a team as org/team-slug, the way GitHub names it. */
-async function requestReviews(ref, logins, call) {
+/** People by login; a team as org/team-slug, the way GitHub names it. DELETE withdraws them. */
+async function requestReviews(ref, logins, call, method = 'POST') {
     const teams = logins.flatMap((login) => login.includes('/') ? [login.slice(login.indexOf('/') + 1)] : []);
     const users = logins.filter((login) => !login.includes('/'));
     await callApi(call, {
         host: ref.host,
-        method: 'POST',
-        path: `${pullRequestApiPath(ref)}/requested_reviewers`,
+        method,
+        path: `${gitHubPullRequestPath(ref)}/requested_reviewers`,
         fields: {
             ...(users.length > 0 ? { reviewers: users } : {}),
             ...(teams.length > 0 ? { team_reviewers: teams } : {}),

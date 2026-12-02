@@ -40,7 +40,7 @@ export async function prepareSshAuthentication(endpoint, dependencies = {}) {
         sockets.add(socket);
         socket.on('close', () => sockets.delete(socket));
         socket.on('error', () => socket.destroy());
-        socket.setTimeout(3000, () => socket.destroy());
+        socket.setTimeout(10000, () => socket.destroy());
         let input = '';
         let handled = false;
         socket.on('data', (chunk) => {

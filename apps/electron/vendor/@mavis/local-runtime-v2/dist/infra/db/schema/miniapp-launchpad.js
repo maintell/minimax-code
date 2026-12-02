@@ -18,6 +18,8 @@ export const miniAppCreations = sqliteTable('local_runtime_miniapp_creations', {
     workspaceDir: text('workspace_dir'),
     error: text('error'),
     createdAt: integer('created_at_ms').notNull(),
+    /** Whether `status` was observed; an inferred status is persisted but not reported. */
+    statusObserved: integer('status_observed', { mode: 'boolean' }).notNull().default(true),
 }, (table) => [
     primaryKey({ columns: [table.accountId, table.deployment, table.id] }),
     check('miniapp_creation_status', sql `${table.status} IN ('building', 'waiting', 'ready', 'failed', 'interrupted')`),

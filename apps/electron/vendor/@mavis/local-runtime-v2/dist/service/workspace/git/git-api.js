@@ -3,6 +3,7 @@ import { extname, join, resolve } from 'node:path';
 import { git as runGitProcess } from '../operations/git-process.js';
 import { resolvePath } from '../files/path-utils.js';
 import { createWorkspaceGitWorktree, listWorkspaceGitWorktrees } from '../operations/worktrees.js';
+import { limitGitChangesFiles } from '../operations/changes.js';
 import { WorkspaceGitChangesCoordinator, } from './workspace-git-changes-coordinator.js';
 import { requiredQuery, json, readJsonBody, readString, notFound, BINARY_EXTENSIONS, TEXT_EXTENSIONS, normalizeGitActionPath, gitDiffScopes, isPathInside, } from '../files/file-api-shared.js';
 import { readWorkspaceFile, readWorkspaceTextLines } from '../files/file-content.js';
@@ -63,7 +64,7 @@ async function routeGitChanges(url, coordinator) {
     if (workspace instanceof Response)
         return workspace;
     const mode = url.searchParams.get('mode') === 'fast' ? 'fast' : 'full';
-    return json(await getGitChanges(workspace, mode, coordinator));
+    return json(limitGitChangesFiles(await getGitChanges(workspace, mode, coordinator)));
 }
 async function routeGitMetadata(url) {
     const workspace = requiredQuery(url, 'workspace');

@@ -15,8 +15,9 @@
     "./browser-webview": {
       "import": "./dist/browser-webview.js"
     },
-    "./browser-backend": {
-      "import": "./dist/browser-backend.js"
+    "./browser-telemetry": {
+      "import": "./dist/browser-telemetry.js",
+      "default": "./dist/browser-telemetry.js"
     },
     "./memory-limits": {
       "import": "./dist/memory-limits.js"
@@ -27,11 +28,20 @@
     "./segment-context-budget": {
       "import": "./dist/segment-context-budget.js"
     },
+    "./base64": {
+      "import": "./dist/base64.js"
+    },
+    "./image-aigc-metadata": {
+      "import": "./dist/image-aigc-metadata.js"
+    },
     "./office-preview-limits": {
       "import": "./dist/office-preview-limits.js"
     },
     "./text-preview-limits": {
       "import": "./dist/text-preview-limits.js"
+    },
+    "./task-suggestions": {
+      "import": "./dist/task-suggestions.js"
     },
     "./desktop-login-diagnostics": {
       "import": "./dist/desktop-login-diagnostics.js",
@@ -51,6 +61,9 @@
     },
     "./platform-error-codes": {
       "import": "./dist/platform-error-codes.js"
+    },
+    "./bunny-links": {
+      "import": "./dist/bunny-links.js"
     },
     "./navigation-text": {
       "import": "./dist/navigation-text.js"
@@ -77,6 +90,10 @@
     "./models-dev": {
       "import": "./dist/models-dev.js"
     },
+    "./thinking-effort": {
+      "import": "./dist/thinking-effort.js",
+      "default": "./dist/thinking-effort.js"
+    },
     "./llm-retry-event": {
       "import": "./dist/llm-retry-event.js"
     },
@@ -94,6 +111,14 @@
     },
     "./local-user-input": {
       "import": "./dist/local-user-input.js"
+    },
+    "./storage-usage": {
+      "import": "./dist/storage-usage.js",
+      "default": "./dist/storage-usage.js"
+    },
+    "./storage-cleanup": {
+      "import": "./dist/storage-cleanup.js",
+      "default": "./dist/storage-cleanup.js"
     },
     "./keyed-operation-lane": {
       "import": "./dist/keyed-operation-lane.js",
@@ -164,6 +189,9 @@
     "./nested-runtime-guard": {
       "import": "./dist/nested-runtime-guard.js"
     },
+    "./hard-link-support": {
+      "import": "./dist/hard-link-support.js"
+    },
     "./runtime-boundary-env": {
       "import": "./dist/runtime-boundary-env.js"
     },
@@ -189,6 +217,18 @@
       "import": "./dist/desktop-runtime.js",
       "default": "./dist/desktop-runtime.js"
     },
+    "./sensitive-paths": {
+      "import": "./dist/sensitive-paths.js",
+      "default": "./dist/sensitive-paths.js"
+    },
+    "./ssh-external-open": {
+      "import": "./dist/ssh-external-open.js",
+      "default": "./dist/ssh-external-open.js"
+    },
+    "./ssh-failure-catalog": {
+      "import": "./dist/ssh-failure-catalog.js",
+      "default": "./dist/ssh-failure-catalog.js"
+    },
     "./app-server-transport": {
       "import": "./dist/app-server-transport/index.js",
       "default": "./dist/app-server-transport/index.js"
@@ -204,6 +244,10 @@
     "./eval-meta-info": {
       "import": "./dist/eval-meta-info.js",
       "default": "./dist/eval-meta-info.js"
+    },
+    "./work-share": {
+      "import": "./dist/work-share/index.js",
+      "default": "./dist/work-share/index.js"
     },
     "./collection-policy": {
       "import": "./dist/collection-policy/index.js",
@@ -245,6 +289,14 @@
     "./browser-device-preview": {
       "import": "./dist/browser-device-preview.js",
       "default": "./dist/browser-device-preview.js"
+    },
+    "./plugin-appearance": {
+      "import": "./dist/plugin-appearance.js",
+      "default": "./dist/plugin-appearance.js"
+    },
+    "./plugin-appearance-validation": {
+      "import": "./dist/plugin-appearance-validation.js",
+      "default": "./dist/plugin-appearance-validation.js"
     },
     "./desktop-appearance": {
       "import": "./dist/desktop-appearance.js",
@@ -324,7 +376,8 @@
       "import": "./dist/plugin-mention.js"
     },
     "./plugin-id": {
-      "import": "./dist/plugin-id.js"
+      "import": "./dist/plugin-id.js",
+      "default": "./dist/plugin-id.js"
     },
     "./memory-version": {
       "import": "./dist/memory-version.js",
@@ -362,6 +415,13 @@
     "./pptx-editing": {
       "import": "./dist/pptx-editing.js",
       "default": "./dist/pptx-editing.js"
+    },
+    "./miniapp-suggestion": {
+      "import": "./dist/miniapp-suggestion.js"
+    },
+    "./miniapp-deprecated-api": {
+      "import": "./dist/miniapp-deprecated-api.js",
+      "default": "./dist/miniapp-deprecated-api.js"
     }
   },
   "main": "./dist/index.js",
@@ -394,11 +454,17 @@
       "llm-error-classifier": [
         "src/llm-error-classifier.ts"
       ],
+      "bunny-links": [
+        "src/bunny-links.ts"
+      ],
       "navigation-text": [
         "src/navigation-text.ts"
       ],
       "models-dev": [
         "src/models-dev.ts"
+      ],
+      "thinking-effort": [
+        "src/thinking-effort.ts"
       ],
       "llm-retry-event": [
         "src/llm-retry-event.ts"
@@ -408,6 +474,12 @@
       ],
       "questionnaire-response": [
         "src/questionnaire-response.ts"
+      ],
+      "storage-usage": [
+        "src/storage-usage.ts"
+      ],
+      "storage-cleanup": [
+        "src/storage-cleanup.ts"
       ],
       "keyed-operation-lane": [
         "src/keyed-operation-lane.ts"
@@ -462,6 +534,9 @@
       ],
       "nested-runtime-guard": [
         "src/nested-runtime-guard.ts"
+      ],
+      "hard-link-support": [
+        "src/hard-link-support.ts"
       ],
       "runtime-boundary-env": [
         "src/runtime-boundary-env.ts"
@@ -576,6 +651,12 @@
       ],
       "project-icon": [
         "src/project-icon.ts"
+      ],
+      "miniapp-suggestion": [
+        "src/miniapp-suggestion.ts"
+      ],
+      "miniapp-deprecated-api": [
+        "src/miniapp-deprecated-api.ts"
       ]
     }
   },

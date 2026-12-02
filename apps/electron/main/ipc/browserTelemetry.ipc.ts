@@ -7,7 +7,6 @@ import { trustedHost } from "./miniAppComposer.ipc.js";
 const MAX_BATCH_VALUES = 500;
 const DIAGNOSTICS_TIMEOUT_MS = 1500;
 const LAYOUT_COMMANDS = new Set(['show', 'setBounds', 'hide']);
-const BACKENDS = new Set(['web-contents-view', 'webview']);
 function finiteNumbers(value) {
     if (!Array.isArray(value))
         return [];
@@ -26,10 +25,6 @@ export function normalizeBrowserTelemetryBatch(raw) {
         return null;
     const input = raw;
     const batch = {};
-    if (typeof input.rendererBackend === 'string' && BACKENDS.has(input.rendererBackend)) {
-        batch.rendererBackend =
-            input.rendererBackend;
-    }
     const roundtrips = finiteNumbers(input.layoutRoundtripMs);
     if (roundtrips.length)
         batch.layoutRoundtripMs = roundtrips;
@@ -60,16 +55,6 @@ export function normalizeBrowserTelemetryBatch(raw) {
         });
         if (drags.length)
             batch.drags = drags;
-    }
-    if (input.compatibility && typeof input.compatibility === 'object') {
-        const compat = input.compatibility;
-        const compatibility = {
-            ...(count(compat.freeze) ? { freeze: count(compat.freeze) } : {}),
-            ...(count(compat.nativeMenu) ? { nativeMenu: count(compat.nativeMenu) } : {}),
-            ...(count(compat.parking) ? { parking: count(compat.parking) } : {}),
-        };
-        if (Object.keys(compatibility).length)
-            batch.compatibility = compatibility;
     }
     return batch;
 }

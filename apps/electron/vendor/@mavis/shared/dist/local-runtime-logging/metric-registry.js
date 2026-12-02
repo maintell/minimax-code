@@ -1,3 +1,4 @@
+import { STORAGE_RETENTION_POLICY_NAMES, STORAGE_RETENTION_OUTCOMES } from '../storage-cleanup.js';
 import { LLM_ERROR_REASONS } from '../llm-error-classifier.js';
 import { LOCAL_RESOURCE_ERROR_KINDS } from '../local-resource-errors.js';
 import { METRICS_DROP_REASONS } from '../metrics-proxy.js';
@@ -149,6 +150,9 @@ const TURN_ERROR_SOURCES = [
 const NON_LLM_TURN_ERROR_KINDS = [
     'hook_error',
     'persistence',
+    'revision_conflict',
+    'duplicate_append',
+    'late_write',
     'translation',
     'identity',
     'delivery',
@@ -243,6 +247,8 @@ const PLUGIN_SNAPSHOT_COMPONENTS = [
 const PTC_SURFACES = ['desktop', 'tui', 'other'];
 /** Who reads the PTC session-store metrics. */
 const PTC_STORE_CONSUMER = 'PTC owners, for run_code store adoption watch and store investigations';
+/** Who reads the yield and interruption metrics of cloud-harness-server runs. */
+const CHS_CONSUMER = 'Grafana dashboard CHS / Harness v2 (uid chs-harness-core), for yields and interrupted tool calls across releases';
 /** Who reads every Bunny metric. */
 const BUNNY_CONSUMER = 'Grafana dashboard MiniMax Code · Bunny (uid minimax-code-bunny); Bunny owners for rollout watch and investigations';
 /** Copies `BunnySteerOutcome` in local-runtime-v2 application/session/bunny-steer-timing.ts. */
@@ -504,8 +510,8 @@ const UI_REQUEST_OPERATIONS = [
 const UI_REQUEST_STATUSES = ['ok', 'timeout', 'failed'];
 /**
  * `PermissionMode` of @mavis/permission in snake_case. The legacy
- * `permission_ask_shown_total` predates the registry and keeps reporting the
- * camelCase value.
+ * `permission_ask_shown_total` reported the camelCase value before it moved to
+ * these labels too.
  */
 export const PERMISSION_MODE_LABELS = [
     'default',
@@ -533,6 +539,26 @@ const PERMISSION_DECISION_SOURCES = [
     'classifier_block',
     'classifier_error',
     'ask_gate_bypass',
+    'unknown',
+];
+/**
+ * The layer that raised a permission card: the asking facade sources, or the
+ * Turn gate reasons that ask without a facade ask (side Session, plugin
+ * PreToolUse, assignment project). Also the asking layer behind an
+ * `ask_gate_bypass` allow. local-runtime-v2 permission-metrics.ts maps any
+ * other value to `unknown`.
+ */
+export const PERMISSION_ASK_SOURCES = [
+    'rule_ask',
+    'local_policy',
+    'engine_ask',
+    'classifier_confirm',
+    'classifier_block',
+    'classifier_error',
+    'store_unhealthy',
+    'side_session',
+    'plugin_hook',
+    'assignment_project',
     'unknown',
 ];
 /**
@@ -620,7 +646,59 @@ const SKILL_CATALOG_WINDOW_REASONS = [
 ];
 /** Copies the result of `skillCatalogListing` in agent-tools skill-catalog-window. */
 const SKILL_CATALOG_LISTINGS = ['described', 'name_only', 'notice', 'unlisted'];
+// Cloud Runtime plugin preparation (cloud-harness-server). Reported through the
+// harness metrics client of the cloud harness server (serviceName cloud-runtime,
+// default label runtime=chs), not through the local runtime.
+const CLOUD_PLUGIN_RESULTS = ['success', 'error'];
+const CLOUD_PLUGIN_PACKAGE_READ_CACHE = ['hit', 'miss', 'joined'];
+const CLOUD_PLUGIN_PREPARE_REASONS = ['plugin', 'skill'];
+const CLOUD_PLUGIN_PREPARE_ERROR_CODES = ['none', 'edquot', 'enospc', 'other'];
+const CLOUD_COMPUTE_READY_TRIGGERS = ['plugin_hook', 'compute'];
 export const METRIC_DEFINITIONS = {
+    storage_retention_runs_total: {
+        type: 'counter',
+        unit: 'count',
+        help: 'Storage retention policy passes grouped by completion outcome and host platform.',
+        consumer: 'Storage cleanup owners, for retention completion monitoring',
+        labels: {
+            policy: STORAGE_RETENTION_POLICY_NAMES,
+            platform: ['darwin', 'win32', 'linux', 'other'],
+            outcome: STORAGE_RETENTION_OUTCOMES,
+        },
+    },
+    storage_retention_freed_total: {
+        type: 'counter',
+        unit: 'count',
+        help: 'Storage retention policy passes grouped by the amount of data removed, not a byte accumulator.',
+        consumer: 'Storage cleanup owners, for retention reclaimed-size distribution',
+        labels: {
+            policy: STORAGE_RETENTION_POLICY_NAMES,
+            platform: ['darwin', 'win32', 'linux', 'other'],
+            freed_bucket: ['0', 'lt_10mib', '10mib_100mib', '100mib_1gib', 'gte_1gib'],
+        },
+    },
+    storage_retention_duration_total: {
+        type: 'counter',
+        unit: 'count',
+        help: 'Storage retention policy passes grouped by elapsed-time bucket and host platform.',
+        consumer: 'Storage cleanup owners, for retention latency distribution',
+        labels: {
+            policy: STORAGE_RETENTION_POLICY_NAMES,
+            platform: ['darwin', 'win32', 'linux', 'other'],
+            duration_bucket: ['lt_1s', '1s_10s', 'gte_10s'],
+        },
+    },
+    storage_space_reclaim_total: {
+        type: 'counter',
+        unit: 'count',
+        help: 'Database free-page reclaim passes grouped by outcome and the observed reclaimed-size bucket.',
+        consumer: 'Storage cleanup owners, for database disk-space reclamation monitoring',
+        labels: {
+            platform: ['darwin', 'win32', 'linux', 'other'],
+            outcome: ['reclaimed', 'nothing_to_reclaim', 'not_incremental', 'partial', 'failed'],
+            freed_bucket: ['0', 'lt_10mib', '10mib_100mib', '100mib_1gib', 'gte_1gib'],
+        },
+    },
     browser_run_script_total: {
         type: 'counter',
         unit: 'count',
@@ -692,6 +770,38 @@ export const METRIC_DEFINITIONS = {
             errorSource: TURN_ERROR_SOURCES,
             errorKind: TURN_FAILURE_ERROR_KINDS,
         },
+        optionalLabels: AGENT_KIND_LABEL,
+    },
+    pi_turn_yield_total: {
+        type: 'counter',
+        unit: 'count',
+        help: 'Runs the host stopped to yield (drain, memory pressure, or an approval or user-input hold); a later run of the same turn continues each. Also in pi_turn_total; not in pi_turn_abort_total nor pi_turn_error_total{errorKind="abort"}.',
+        consumer: CHS_CONSUMER,
+        labels: { caller: PI_CALLERS },
+        optionalLabels: AGENT_KIND_LABEL,
+    },
+    pi_tool_call_interrupted_total: {
+        type: 'counter',
+        unit: 'count',
+        help: 'Tool calls cut short by their run ending instead of failing; not in pi_tool_call_error_total. cause: yield ended in error after the run yielded (usually the hold it cancelled, which the next run runs again); run_restart was given an interrupted result with an unknown outcome because the run executing it stopped.',
+        consumer: CHS_CONSUMER,
+        labels: { caller: PI_CALLERS, cause: ['yield', 'run_restart'] },
+        optionalLabels: AGENT_KIND_LABEL,
+    },
+    pi_tool_call_unregistered_total: {
+        type: 'counter',
+        unit: 'count',
+        help: 'Tool call attempts whose tool name was not registered in the turn catalog; counted instead of pi_tool_call_total and pi_tool_call_error_total so unregistered names do not enter per-tool error rates. Share of all tool calls: pi_tool_call_unregistered_total / (pi_tool_call_total + pi_tool_call_unregistered_total).',
+        consumer: CHS_CONSUMER,
+        labels: { caller: PI_CALLERS },
+        optionalLabels: AGENT_KIND_LABEL,
+    },
+    pi_tool_call_rejected_total: {
+        type: 'counter',
+        unit: 'count',
+        help: 'Registered tool calls that returned a non-platform rejection (caller validation, expected business status or content-safety block); counted in pi_tool_call_total and excluded from pi_tool_call_error_total.',
+        consumer: CHS_CONSUMER,
+        labels: { caller: PI_CALLERS, reason: ['validation', 'business', 'safety_block'] },
         optionalLabels: AGENT_KIND_LABEL,
     },
     pi_turn_busy_ms_total: {
@@ -1232,12 +1342,25 @@ export const METRIC_DEFINITIONS = {
     permission_ask_wait_range_total: {
         type: 'counter',
         unit: 'count',
-        help: 'Settled permission asks by how long the card waited (range, up to gt_4h), outcome (replied or abandoned) and session kind. Carries the long tail of permission_ask_wait_ms per release, which histograms cannot.',
+        help: 'Settled permission asks by how long the card waited (range, up to gt_4h), outcome (replied or abandoned), session kind, the layer that raised the card (source) and platform. Carries the long tail of permission_ask_wait_ms per release, which histograms cannot.',
         consumer: PERMISSION_CONSUMER,
         labels: {
             outcome: ['replied', 'abandoned'],
             range: ['lt_1m', '1m_5m', '5m_15m', '15m_1h', '1h_4h', 'gt_4h'],
             sessionKind: PERMISSION_SESSION_KINDS,
+            source: PERMISSION_ASK_SOURCES,
+            platform: PERMISSION_PLATFORMS,
+        },
+    },
+    permission_ask_bypass_total: {
+        type: 'counter',
+        unit: 'count',
+        help: 'Asks that bypass_permissions or off allowed without a card (source ask_gate_bypass of permission_check_total), by mode, the layer that asked (source) and tool kind.',
+        consumer: PERMISSION_CONSUMER,
+        labels: {
+            mode: PERMISSION_MODE_LABELS,
+            source: PERMISSION_ASK_SOURCES,
+            tool_kind: PERMISSION_TOOL_KINDS,
         },
     },
     // Context compaction over a history whose tool calls did not pair.
@@ -1247,6 +1370,26 @@ export const METRIC_DEFINITIONS = {
         help: 'Compactions that ran on a history whose tool calls and results did not pair (legacy v1 histories, interrupted turns) and summarized only the paired part instead of failing, one per compaction. phase: initial or iteration for automatic compaction before a model request of the turn, manual for /compact.',
         consumer: 'Context compaction owners, for legacy history repair watch',
         labels: { phase: CONTEXT_COMPACTION_PHASES },
+    },
+    // Context compaction model selection: which model ran one compaction, and why.
+    compact_model_selection_total: {
+        type: 'counter',
+        unit: 'count',
+        help: 'Context compactions by the model the decision picked and why, one per compaction, counted when the decision is made. use: turn for the conversation model, dedicated for a configured compaction model. reason: mode_off and no_model and same_model keep the conversation model; always, isolated_request, cache_expired and model_changed pick the dedicated one; cache_warm keeps the conversation model so the shared prefix still reads its prompt cache. A dedicated model that cannot be resolved, or whose request fails, is that compaction\'s own failure and is recorded by the compaction failure log.',
+        consumer: 'Context compaction owners, for the dedicated compaction model rollout watch',
+        labels: {
+            use: ['turn', 'dedicated'],
+            reason: [
+                'mode_off',
+                'no_model',
+                'same_model',
+                'always',
+                'isolated_request',
+                'cache_expired',
+                'model_changed',
+                'cache_warm',
+            ],
+        },
     },
     // PTC (run_code) session store. The other ptc_* metrics predate the registry
     // and stay in legacy-metric-names.ts until their call sites change.
@@ -1452,6 +1595,100 @@ export const METRIC_DEFINITIONS = {
         consumer: 'PTC owners, for full-output restore rate and limit investigations',
         labels: { outcome: PTC_CHILD_FULL_OUTPUT_OUTCOMES },
     },
+    cloud_runtime_plugin_reconcile_total: {
+        type: 'counter',
+        unit: 'count',
+        help: 'Cloud runs with at least one plugin that resolved their plugin view (stage one of plugin preparation, before the first turn): every package of agent_config.plugins read, verified and parsed in the harness process. Runs without plugins record nothing. result: error only when the plugin refs are invalid; a package that fails on its own is skipped and the run still counts as success.',
+        consumer: 'Cloud plugin preparation owners, for first-token cost before the first turn',
+        labels: { result: CLOUD_PLUGIN_RESULTS },
+    },
+    cloud_runtime_plugin_reconcile_duration_ms: {
+        type: 'histogram',
+        unit: 'ms',
+        buckets: 'TTFT',
+        help: 'Duration of the stage-one plugin view of a cloud run, as cloud_runtime_plugin_reconcile_total, from the first package read to the parsed view. Remote MCP tool listing is timed separately.',
+        consumer: 'Cloud plugin preparation owners, for first-token cost before the first turn',
+        labels: { result: CLOUD_PLUGIN_RESULTS },
+    },
+    cloud_runtime_plugin_reconcile_refs_items: {
+        type: 'histogram',
+        unit: 'items',
+        buckets: 'COUNT',
+        help: 'Plugin refs in agent_config.plugins of a cloud run, observed with cloud_runtime_plugin_reconcile_total.',
+        consumer: 'Cloud plugin preparation owners, to read reconcile durations by plugin count',
+        labels: { result: CLOUD_PLUGIN_RESULTS },
+    },
+    cloud_runtime_plugin_package_read_total: {
+        type: 'counter',
+        unit: 'count',
+        help: "Plugin package reads of the cloud harness process (stage one), one per package per run. cache: hit when the instance cache held the verified package, joined when it waited for another run's read of the same archive, miss when it fetched and verified the archive from the object store.",
+        consumer: 'Cloud plugin preparation owners, for package cache efficiency and object store reads',
+        labels: { result: CLOUD_PLUGIN_RESULTS, cache: CLOUD_PLUGIN_PACKAGE_READ_CACHE },
+    },
+    cloud_runtime_plugin_package_read_duration_ms: {
+        type: 'histogram',
+        unit: 'ms',
+        buckets: 'FAST',
+        help: "Duration of one plugin package read of the cloud harness process as the run waits for it, labelled as cloud_runtime_plugin_package_read_total. A miss includes waiting for the instance's byte budget for archive reads, a joined read waits for the read it joined.",
+        consumer: 'Cloud plugin preparation owners, for package cache efficiency and object store reads',
+        labels: { result: CLOUD_PLUGIN_RESULTS, cache: CLOUD_PLUGIN_PACKAGE_READ_CACHE },
+    },
+    cloud_runtime_plugin_package_prepare_total: {
+        type: 'counter',
+        unit: 'count',
+        help: 'Plugin and skill package deliveries into the cloud sandbox (stage two), one per attempt. cache_hit: the package was already in place and verified, so nothing was downloaded. error_code: edquot or enospc when the sandbox storage was full, other for any other failure, none on success.',
+        consumer: 'Cloud plugin preparation owners, for sandbox write failures and first tool result cost',
+        labels: {
+            result: CLOUD_PLUGIN_RESULTS,
+            reason: CLOUD_PLUGIN_PREPARE_REASONS,
+            cache_hit: BOOLEAN_VALUES,
+            error_code: CLOUD_PLUGIN_PREPARE_ERROR_CODES,
+        },
+    },
+    cloud_runtime_plugin_package_prepare_duration_ms: {
+        type: 'histogram',
+        unit: 'ms',
+        buckets: 'FAST',
+        help: 'Duration of one package delivery into the cloud sandbox, labelled as cloud_runtime_plugin_package_prepare_total.',
+        consumer: 'Cloud plugin preparation owners, for sandbox write failures and first tool result cost',
+        labels: {
+            result: CLOUD_PLUGIN_RESULTS,
+            reason: CLOUD_PLUGIN_PREPARE_REASONS,
+            cache_hit: BOOLEAN_VALUES,
+            error_code: CLOUD_PLUGIN_PREPARE_ERROR_CODES,
+        },
+    },
+    cloud_runtime_plugin_mcp_list_total: {
+        type: 'counter',
+        unit: 'count',
+        help: "Connections and tools/list of the remote MCP servers of a cloud run's plugins, started as soon as each plugin package is parsed. Also counts servers the run listed but did not use: one that gets no valid tool name, or one whose result the run ended before taking. result: error when it failed or timed out, which leaves the server out of that run's tools.",
+        consumer: 'Cloud plugin preparation owners, for MCP tool list stability',
+        labels: { result: CLOUD_PLUGIN_RESULTS },
+    },
+    cloud_runtime_plugin_mcp_list_duration_ms: {
+        type: 'histogram',
+        unit: 'ms',
+        buckets: 'TTFT',
+        help: 'Duration of the connection and tools/list of one remote MCP server of a cloud plugin, labelled as cloud_runtime_plugin_mcp_list_total.',
+        consumer: 'Cloud plugin preparation owners, for MCP tool list stability',
+        labels: { result: CLOUD_PLUGIN_RESULTS },
+    },
+    cloud_runtime_plugin_mcp_list_tools_items: {
+        type: 'histogram',
+        unit: 'items',
+        buckets: 'COUNT',
+        help: 'Tools a remote MCP server of a cloud plugin listed, for each successful cloud_runtime_plugin_mcp_list_total.',
+        consumer: 'Cloud plugin preparation owners, for MCP tool list stability',
+        labels: {},
+    },
+    cloud_runtime_compute_first_ready_duration_ms: {
+        type: 'histogram',
+        unit: 'ms',
+        buckets: 'TTFT',
+        help: "From the cloud run scope being created to the preparation of the run's first sandbox call being done: workspace sync and the packages that call waits for delivered, which reaches the sandbox whenever there is something to deliver. The call itself is not included. trigger: plugin_hook when a plugin Hook made the first call (it waits only for its own package), compute for any other call (it waits for every pending package). Runs that never use the sandbox record nothing.",
+        consumer: 'Cloud plugin preparation owners, for sandbox cold start and delivery cost before the first sandbox call',
+        labels: { trigger: CLOUD_COMPUTE_READY_TRIGGERS },
+    },
 };
 export { LEGACY_METRIC_NAMES } from './legacy-metric-names.js';
 /**
@@ -1486,7 +1723,9 @@ export function observeMetric(sink, name, value, labels) {
  * accrual, per label set. A crash loses at most one report cycle; a gauge of
  * the running count would keep only the last client's value on the server.
  * Without a sink nothing is reported; a sink without `onCollect` accrues on
- * changes only. Never throws.
+ * changes only. The accrual stays registered with `onCollect` only while
+ * operations run, so a sink that outlives its owner, such as a process-wide
+ * metrics client, does not keep an idle accumulator alive. Never throws.
  */
 export function createBusyTimeAccumulator(name, options) {
     const { sink, nowMs } = options;
@@ -1506,8 +1745,25 @@ export function createBusyTimeAccumulator(name, options) {
             // Metrics are a weak dependency.
         }
     };
-    if (typeof sink?.onCollect === 'function')
-        sink.onCollect(accrue);
+    let stopCollecting;
+    const collectWhileRunning = () => {
+        try {
+            if (running.size > 0) {
+                if (stopCollecting === undefined && typeof sink?.onCollect === 'function') {
+                    const stop = sink.onCollect(accrue);
+                    stopCollecting = typeof stop === 'function' ? () => stop() : () => undefined;
+                }
+            }
+            else if (stopCollecting !== undefined) {
+                const stop = stopCollecting;
+                stopCollecting = undefined;
+                stop();
+            }
+        }
+        catch {
+            // Metrics are a weak dependency.
+        }
+    };
     return {
         set(labels, count) {
             accrue();
@@ -1516,6 +1772,7 @@ export function createBusyTimeAccumulator(name, options) {
                 running.set(key, { labels, count });
             else
                 running.delete(key);
+            collectWhileRunning();
         },
     };
 }

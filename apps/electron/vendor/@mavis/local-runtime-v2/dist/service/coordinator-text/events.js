@@ -1,3 +1,4 @@
+import { formatBunnyLink } from '@mavis/shared/bunny-links';
 /**
  * Reader: Bunny's main conversation model.
  * Injected: as the event message that wakes a Turn (a delivery of `<task-report>`s when task
@@ -6,7 +7,7 @@
  * Cache: the event message and a steered reminder are written into canonical history, so later
  * requests read them from the cached prefix; a refusal is the result of the refused call.
  */
-import { TASK_REPORT_DONE_STATUS, TASK_REPORT_FIELDS, TASK_REPORT_STOPPED_STATUS, } from './contracts.js';
+import { TASK_REPORT_DONE_STATUS, TASK_REPORT_FIELDS, TASK_REPORT_STOPPED_STATUS, TASK_REPORT_USER_STOPPED_STATUS, } from './contracts.js';
 import { taskReportBlock, wrapSystemReminder } from './initialize.js';
 // Task reports (assignment/orchestration/report.service.ts).
 /** A final reply up to this size enters the review turn whole. */
@@ -19,11 +20,14 @@ const ROUND_INITIATOR = {
 };
 export function renderTaskReport(report) {
     const field = TASK_REPORT_FIELDS;
-    return taskReportBlock([
+    const taskUrl = formatBunnyLink({ kind: 'task', id: report.sessionId });
+    const body = taskReportBlock([
         `${field.task}${report.title}（${report.spaceName ? `${report.spaceName} · ` : ''}${report.projectName}，${field.sessionId}${report.sessionId}）`,
+        `任务链接：${taskUrl}`,
         ROUND_INITIATOR[report.initiator],
+        ...(report.markedCompleteByUser ? ['用户已标记完成。这是结案前产生的回报，只同步交付结果，无需复核或重新派工。'] : []),
         report.error === undefined
-            ? `${field.status}${report.stopped ? TASK_REPORT_STOPPED_STATUS : TASK_REPORT_DONE_STATUS}`
+            ? `${field.status}${roundStatus(report.stopped)}`
             : `${field.status}出错：${report.error}`,
         `${field.goal}${report.goal}`,
         field.criteria,
@@ -32,6 +36,12 @@ export function renderTaskReport(report) {
         ...report.finalReply,
         ...(report.files.length ? [field.files, ...report.files.map((path) => `- ${path}`)] : []),
     ]);
+    return `${body}\n${wrapSystemReminder(`若需要向用户汇报，按用户对这项任务最后说明的范围写。第一条消息就给核实的结果，把 [任务正式名称](${taskUrl}) 放在同一条消息里，用上方的任务标题。短答时直接在答案末尾附链接，到这里就结束。长度和格式也沿用这项任务的要求。核查证据记在任务里，只有用户需要时才附在消息里。`)}`;
+}
+function roundStatus(stopped) {
+    if (stopped === 'user')
+        return TASK_REPORT_USER_STOPPED_STATUS;
+    return stopped ? TASK_REPORT_STOPPED_STATUS : TASK_REPORT_DONE_STATUS;
 }
 /** The line between the head and the tail of a long final reply's preview. */
 export function replyOmissionLine(omittedTokens) {
@@ -78,7 +88,7 @@ export const REVIEW_FAILURE_CAUSE = {
 };
 /**
  * Why a dispatched review stopped holding a task's conclusion. Each is one line written for
- * the user, and each is followed by VERDICT_REVIEW_RELEASED so the way out is always said.
+ * the user, and each is followed by REVIEW_GAVE_UP_WAY_OUT so the way out is always said.
  */
 export const VERDICT_REVIEW_GAVE_UP = {
     missing: '核对任务已经不在了',
@@ -102,17 +112,31 @@ export function verdictUnreadTimedOut(minutes) {
     return `核对结论已经存下，但超过 ${String(minutes)} 分钟没有人读取`;
 }
 /**
- * What can still happen to a task once the gate is released; appended to every give-up reason.
+ * What can still happen to a task whose dispatched review gave up; appended to the reason on the
+ * same line, on both the report path and the verdict path.
  *
- * Written for both of its readers, because both act on it. The user can close the task from
- * the panel; a coordinator turn cannot — `assignment_summary` and `assignment_claim_verdict`
- * both refuse a task whose review link is gone, and only `setCompletion({ by: 'user' })`,
- * which no Agent tool reaches, closes it. This used to promise "you can conclude it directly",
- * which is true for the user and false for Bunny: every coordinator that believed it walked
- * into two refusals and could only hand the task back to the user anyway. So the way out is
- * named for whoever can actually take it.
+ * Same line on purpose: the task card and the panel row show only the first line of
+ * `errorMessage`, so a way out on a line of its own would be stored and never shown.
+ *
+ * Written for both of its readers, because both act on it. Bunny re-checking the delivered work
+ * is the review that was owed — the dispatched one never produced a conclusion — so it may
+ * conclude the task from that; the user can still close it from the panel, and either of them
+ * can send it more work instead. Kept to one short clause each: it rides on a card line that
+ * already leads with why the review failed, and names no tool, because the user reads it
+ * verbatim.
+ *
+ * This used to say only the user could close it, which is what left Bunny reporting a batch as
+ * finished while the panel still counted every one of those tasks as waiting.
  */
-export const VERDICT_REVIEW_RELEASED = '这个任务已解除等待核对：Bunny 已不能直接结案，只能由用户在界面上标记完成，或者重新给它派活返工。';
+export const REVIEW_GAVE_UP_WAY_OUT = 'Bunny 可重新核对结案，用户也可标记完成或返工。';
+/**
+ * The same, for a review the user stopped themselves.
+ *
+ * Deliberately does not offer Bunny the re-check: the user stopped it, so whether it runs again
+ * is theirs to say, and the prompt already tells Bunny not to redo it unasked. Kept as short as
+ * the one above, and it rides on the same first line.
+ */
+export const REVIEW_STOPPED_WAY_OUT = '需用户要求才重新核对，也可标记完成或返工。';
 export function reviewGaveUp(cause, retries) {
     return `${cause}，自动重试 ${String(retries)} 次仍没完成`;
 }

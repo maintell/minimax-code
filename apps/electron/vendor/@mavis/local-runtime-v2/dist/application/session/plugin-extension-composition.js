@@ -1,3 +1,4 @@
+import { composerSkillLabel } from '@mavis/shared/plugin-extension';
 import { createMiniAppLocalMcpTools } from '../../service/mcp/index.js';
 import { resolveSeededBuiltinSkillsDir, } from '../../service/skill/index.js';
 import { createExtensionMcpTargets, initializePluginExtension, } from '../../service/plugin-extension/index.js';
@@ -5,12 +6,30 @@ import { settleInBackground, } from '../../service/plugin-system/index.js';
 import { createPluginExtensionAgentSpawn } from './plugin-extension-agent-spawn.js';
 import { createPluginExtensionSessionFacts } from './plugin-extension-session-facts.js';
 import { createPluginExtensionSessionUsage, } from './plugin-extension-session-usage.js';
-export function composeRuntimePluginExtension(input, plugin, mcpRuntime) {
+export function composeRuntimePluginExtension(input, plugin, mcpRuntime, skills) {
     return composePluginExtension({
         ...input,
         modelConfig: { read: input.product.preparation.configBuilder.config },
         sessionModel: (sessionId) => input.modelProviderApplication.sessionModel(sessionId),
-    }, plugin, mcpRuntime);
+    }, plugin, mcpRuntime, skills);
+}
+/**
+ * The skills the composer offers in the session, under the label it shows, so both sides reserve
+ * the same `/name`s; none for a session that does not exist.
+ */
+async function readUserSkillNames(skills, sessions, sessionId) {
+    const session = await sessions.get(sessionId);
+    if (!session)
+        return [];
+    const workspaceDir = session.workspaceDir.trim();
+    const roster = await skills.listRuntimeSkills({
+        agentName: session.agentName,
+        ...(workspaceDir ? { workspaceDir } : {}),
+    });
+    return roster.skills.map(({ name, sourceType }) => ({
+        name,
+        displayName: composerSkillLabel({ name, ...(sourceType === undefined ? {} : { sourceType }) }),
+    }));
 }
 /**
  * Extension previews and install over the Plugin MCP pool, the user-configured MCP
@@ -19,7 +38,7 @@ export function composeRuntimePluginExtension(input, plugin, mcpRuntime) {
  * observe events after the turn published them, detached from the turn. The turn's in-process
  * content handle rides along; the projector reads it only for an event a hook listens to.
  */
-export function composePluginExtension(input, plugin, mcpRuntime) {
+export function composePluginExtension(input, plugin, mcpRuntime, skills) {
     const { options } = input;
     const agents = createPluginExtensionAgentSpawn({
         taskHost: options.compatibility.extensionTaskHost,
@@ -39,7 +58,11 @@ export function composePluginExtension(input, plugin, mcpRuntime) {
         names: {
             assertPreviewNameAvailable: (pluginId) => plugin.assertPreviewNameAvailable(pluginId),
             effectivePluginTier: (pluginId) => plugin.effectivePluginTier(pluginId),
+            effectivePluginDisplayName: (pluginId) => plugin.effectivePluginDisplayName(pluginId),
+            sessionSkillNames: (sessionId) => plugin.sessionSkillNames(sessionId),
         },
+        // The user's own skills shadow nothing: a plugin command may not take one of their names.
+        userSkillNames: (sessionId) => readUserSkillNames(skills, input.sessionSystem.sessions.repository, sessionId),
         mcpTargets: createExtensionMcpTargets({
             plugin: plugin.pluginMcpCalls,
             configured: createMiniAppLocalMcpTools(mcpRuntime),

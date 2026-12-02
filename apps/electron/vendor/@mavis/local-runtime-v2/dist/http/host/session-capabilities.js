@@ -1,7 +1,7 @@
-import { LocalTurnDiffCapability, LocalTurnDiffRewindCapability } from '../../service/turn-system/index.js';
-import { registerLocalAsset, registerSessionLocalAsset, resolveSessionLocalAsset } from '../../infra/file/assets-store.js';
+import { LocalTurnDiffCapability, LocalTurnDiffRewindCapability, } from '../../service/turn-system/index.js';
+import { registerLocalAsset, registerSessionLocalAsset, resolveSessionLocalAsset, } from '../../infra/file/assets-store.js';
 import { SqliteSessionAssetStore } from '../../infra/legacy-db/session-assets-session-asset-store.js';
-import { SqliteLocalCommunicationMessageStore, SqliteLocalTurnDiffStore } from '../../infra/legacy-db/sqlite-persistence.js';
+import { SqliteLocalCommunicationMessageStore, SqliteLocalTurnDiffStore, } from '../../infra/legacy-db/sqlite-persistence.js';
 import { readPreviewTrainPinnedItemsOrderPreference } from '../../infra/legacy-db/pin-legacy-preferences.js';
 import { managedBackendRoutingHeaders } from '../../infra/config/routing-headers.js';
 /** Constructs historical stores once and exposes only Session-owner-shaped capabilities. */
@@ -48,7 +48,11 @@ export function createV1SessionCompatibility(host) {
                 }
             },
             resolve: async ({ sessionId, assetId }) => {
-                const record = await resolveSessionLocalAsset({ dataDir: host.dataDir, sessionId, assetId });
+                const record = await resolveSessionLocalAsset({
+                    dataDir: host.dataDir,
+                    sessionId,
+                    assetId,
+                });
                 return record ? toSessionAssetResolution(record) : undefined;
             },
             importGenerated: async ({ sessionId, path, fileName, mimeType, generatedBy }) => toSessionAssetResolution(await registerSessionLocalAsset({
@@ -64,19 +68,28 @@ export function createV1SessionCompatibility(host) {
         diff: {
             capability: diffCapability,
             rewind: diffRewind,
-            inputNavigation: { listSessionDiffs: (sessionId) => diffStore.listFilePathsBySession(sessionId) },
-            pruneExpired: async (cutoffMs, batchSize) => { await diffStore.pruneExpired(cutoffMs, batchSize); },
+            inputNavigation: {
+                listSessionDiffs: (sessionId) => diffStore.listFilePathsBySession(sessionId),
+            },
+            pruneExpired: async (cutoffMs, batchSize, protectedSessionIds) => {
+                const removed = await diffStore.pruneExpired(cutoffMs, batchSize, protectedSessionIds);
+                return (removed.diffs + removed.journalRows + removed.rewindOperations + removed.terminalToolRows);
+            },
             deleteSession: (sessionId) => diffStore.deleteSession(sessionId),
         },
         communication: { deleteSession: (sessionId) => communicationStore.deleteSession(sessionId) },
         channelBindings: {
             listSessionIds: () => api.listChannelSessionIds(),
-            deleteSession: async (sessionId) => { await api.deleteChannelBindingsForSession(sessionId); },
+            deleteSession: async (sessionId) => {
+                await api.deleteChannelBindingsForSession(sessionId);
+            },
         },
         questionnaires: {
             copyPendingForFork: (input) => api.copyPendingQuestionnaireForFork(input),
             reopenAfterSafetyRecall: (input) => api.reopenQuestionnaireAfterSafetyRecall(input),
-            deleteSession: async (sessionId) => { await api.deleteQuestionnairesForSession(sessionId); },
+            deleteSession: async (sessionId) => {
+                await api.deleteQuestionnairesForSession(sessionId);
+            },
         },
         permissions: {
             copyForFork: (input) => api.copyPermissionStateForFork(input),

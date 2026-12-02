@@ -12,18 +12,13 @@ export const EXTENSION_SDK_SPECIFIERS = [
 export const EXTENSION_JSX_IMPORT_SOURCE = EXTENSION_SDK_SPECIFIERS[0];
 /** Only `*.test.tsx` files may import it; the `extension test` realm serves it. */
 export const EXTENSION_TESTING_SPECIFIER = '@minimax/mcode-plugin-extension/testing';
-/** Codes the SDK table has no slot for; host-side only. */
-const HOST_SERVICE_ERROR_CODES = [
-    'INVOCATION_UNKNOWN',
-    'ARGUMENT_INVALID',
-    'STORE_KEY_INVALID',
-    'STORE_QUOTA_EXCEEDED',
-    'STATE_KEY_UNDECLARED',
-    'MCP_SERVER_NOT_FOUND',
-    'MCP_CALL_FAILED',
-    /** A renderer answered a query that is unknown, already settled or of another session. */
-    'EXTENSION_QUERY_UNKNOWN',
-    /** A renderer answered a query with a payload that does not fit its op. */
-    'EXTENSION_REQUEST_INVALID',
-];
+/**
+ * A plain object, without the prototype check `isJsonObject` (mobile `json-value.ts`) adds: a hook
+ * answer built inside the plugin's vm realm carries that realm's `Object.prototype`. It lives here,
+ * next to the wire shapes, because every worker build ships this module and `json-value.ts` is
+ * main-thread only.
+ */
+export function isPlainObject(value) {
+    return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
 //# sourceMappingURL=contracts.js.map

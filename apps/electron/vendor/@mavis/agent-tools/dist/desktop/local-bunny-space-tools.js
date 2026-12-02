@@ -6,11 +6,11 @@ import { zodToJsonSchema } from './local-mavis-ptc.js';
 import { dispatchBunnyCommand, endsTurnAfterWrite, endTurn, limitMavisToolResult, } from './local-mavis.js';
 /** The namespace these tools are grouped under; `bunny-task` is its Skill. */
 const BUNNY_TASK_NAMESPACE = 'bunny.task';
-const SPACE_ID = '事项 ID，取自 bunny_task_space_list。';
-const GOAL = '事项目标，同步写进 context.md 的 <goal>。';
-const PROJECTS = '关联项目，取自 project_list。';
+const SPACE_ID = 'Space ID returned by bunny_task_space_list.';
+const GOAL = 'Space goal, also written to <goal> in context.md.';
+const PROJECTS = 'Associated projects from project_list.';
 /** How a space is named: the same rule the system prompt's <naming> spells out. */
-const NAMING = '名词短语标签：对象 +（需要时）工作类型，不写成句子；规则见系统提示 <naming>。';
+const NAMING = 'Use a noun phrase naming the subject and, if needed, the kind of work. See <naming>.';
 /** Every coordinator operation, in the order the coordinator reads them. */
 export const BUNNY_SPACE_TOOL_SPECS = [
     { name: 'bunny_task_space_list', command: 'space list', fields: {} },
@@ -18,12 +18,12 @@ export const BUNNY_SPACE_TOOL_SPECS = [
     {
         name: 'bunny_task_space_create',
         command: 'space create',
-        fields: { name: `事项名称，必填。${NAMING}`, goal: GOAL, projects: PROJECTS },
+        fields: { name: `Space name (required). ${NAMING}`, goal: GOAL, projects: PROJECTS },
     },
     {
         name: 'bunny_task_space_update',
         command: 'space update',
-        fields: { space_id: SPACE_ID, name: `新的事项名称。${NAMING}`, goal: GOAL, projects: PROJECTS },
+        fields: { space_id: SPACE_ID, name: `Space name after renaming. ${NAMING}`, goal: GOAL, projects: PROJECTS },
     },
     {
         name: 'bunny_task_space_context_read',
@@ -35,17 +35,17 @@ export const BUNNY_SPACE_TOOL_SPECS = [
         command: 'space context write',
         fields: {
             space_id: SPACE_ID,
-            summary: `整段新的 context.md <summary>，不含标签，最多 ${SPACE_CONTEXT_SUMMARY_MAX} 字符。和 sections 只给一个。`,
-            sections: '只改这几节，和 summary 只给一个。[{ heading, content }]：heading 是标题整行，按整行匹配，一节到下一个同级或更高级标题为止，传入的一节整段替换原节，要保留的旧条目和新内容一起写进去；content 为空删掉这一节；找不到的标题加在末尾。',
-            revision: '必填，取自最近一次 bunny_task_space_context_read 返回的 revision。',
-            end_turn: 'true 时写成功后立即结束这一轮；默认 false。',
+            summary: `Entire replacement for <summary> in context.md, without tags, up to ${SPACE_CONTEXT_SUMMARY_MAX} characters. Pass either summary or sections.`,
+            sections: 'Supply either sections or summary. Each {heading, content} replaces a section through the next heading of equal or higher level. Match the entire heading line and include any existing entries to keep. Empty content deletes the section. New headings are appended.',
+            revision: 'Required revision from the latest bunny_task_space_context_read.',
+            end_turn: 'End this turn after a successful write. Defaults to false.',
         },
     },
     { name: 'bunny_task_model_list', command: 'task model list', fields: {} },
     {
         name: 'bunny_task_model_set',
         command: 'task model set',
-        fields: { model: '用户选的模型名或在“其他”里填的内容，原样传。' },
+        fields: { model: 'Pass the model name the user selected or entered verbatim.' },
     },
 ];
 /** Every coordinator tool name, in the order the coordinator reads them. */
@@ -65,7 +65,7 @@ export function buildLocalBunnySpaceTools(agentAdapter, sessionAdapter) {
             // so grouping these under `bunny.task` costs the coordinator nothing.
             loading: 'default',
             namespace: BUNNY_TASK_NAMESPACE,
-            description: `${BUNNY_MAVIS_COMMAND_DOCS[spec.command].summary}仅 Bunny 可调用。`,
+            description: `${BUNNY_MAVIS_COMMAND_DOCS[spec.command].summary} Bunny only.`,
             schema: toolSchema(spec),
         };
         return {

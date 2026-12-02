@@ -18,7 +18,7 @@ import { FeishuPlatformAdapter } from '../transport/feishu/feishu-adapter.js';
 import { FeishuPendingThinkingStore } from '../transport/feishu/outbound/feishu-pending-thinking.js';
 import { LocalTelegramChannelStore, telegramClientId, } from '../transport/telegram/telegram-store.js';
 import { LocalTelegramChannelApi } from '../delivery/legacy-http/platform-api/telegram-api.js';
-import { TelegramPlatformAdapter } from '../transport/telegram/telegram-adapter.js';
+import { TelegramPlatformAdapter, } from '../transport/telegram/telegram-adapter.js';
 import { TelegramAttachmentDownloader } from '../transport/telegram/telegram-attachment-downloader.js';
 import { TelegramSender } from '../transport/telegram/outbound/telegram-sender.js';
 import { LocalWeChatChannelStore, wechatClientId } from '../transport/wechat/wechat-store.js';
@@ -29,6 +29,7 @@ import { stubWeChatRuntimeSdk } from '../transport/wechat/wechat-sdk-stub.js';
 import { restoreInboundLoops } from './restore.js';
 import { detach } from '../settle.js';
 import { IDLE_CHANNEL_TRANSPORT, } from '../ingress/channel-transport-status.js';
+import { createLostEntryNoticeGate, questionnaireAnswerEntryPolicyFor, resolveQuestionnaireCreatedAt, } from '../interaction/questionnaire-answer-entry.js';
 import { AgentContractHttpError } from '../delivery/legacy-http/agent-contract-error.js';
 import { imLogger as logger } from '@mavis/shared/local-runtime-logging/im-logger';
 /** WS dispatch surface shared by restore, bind-time and binding-changed starts. */
@@ -71,6 +72,76 @@ function buildFeishuResolvers(input, feishuAdapter, getOrCreateFeishuAdapter) {
     return { feishuWebhookDownloader, feishuWebhookQuotedMessageResolver, feishuBotNameResolver };
 }
 /**
+ * Register a delivered questionnaire card.
+ *
+ * A Feishu card action carries its own requestId, so every rendered card stays
+ * answerable from IM — an older card is not displaced by a newer ask, and the
+ * registrar runs the `per-questionnaire` answer-entry policy for it. Whether a
+ * submit is accepted is decided from the PERSISTED row by the card-action
+ * handler, not by "is this the newest ask".
+ *
+ * The pending entry is ALWAYS recorded, so the handler can resolve any visible
+ * card and answer its click with what the questionnaire service actually knows
+ * instead of a generic not-pending.
+ */
+function buildFeishuQuestionnaireRegistrar(scope) {
+    return async (rendered) => {
+        const createdAt = resolveQuestionnaireCreatedAt(rendered.request, scope.nowMs());
+        const decision = await scope.answerEntries.openForRender({
+            target: rendered.replyTarget,
+            requestId: rendered.request.id,
+            createdAt,
+            policy: questionnaireAnswerEntryPolicyFor(rendered.replyTarget.platform),
+            ...(scope.questionnaireStatePort ? { port: scope.questionnaireStatePort } : {}),
+        });
+        scope.pendingQuestionnaires.set(rendered.request.id, {
+            request: rendered.request,
+            clientName: rendered.clientName,
+            chatId: rendered.chatId,
+            ...(rendered.chatType ? { chatType: rendered.chatType } : {}),
+            messageId: rendered.messageId,
+            createdAtMs: createdAt,
+            replyTarget: rendered.replyTarget,
+        });
+        logger.info({
+            requestId: rendered.request.id,
+            messageId: rendered.messageId,
+            createdAt,
+            answerEntry: decision.kind,
+            ...(decision.kind === 'denied' ? { reason: decision.reason } : {}),
+            ...(decision.kind === 'granted' && decision.supersededRequestId
+                ? { supersededRequestId: decision.supersededRequestId }
+                : {}),
+        }, 'Feishu questionnaire rendered');
+    };
+}
+/**
+ * Optional Telegram adapter seams, hoisted out of the per-agent factory so the
+ * factory stays a thin cache (v2 lint complexity budget).
+ */
+function recordFeishuPermissionRendered(pendingPermissions, nowMs, clientName, rendered) {
+    pendingPermissions.set(rendered.renderable.requestId, {
+        renderable: rendered.renderable,
+        clientName,
+        chatId: rendered.chatId,
+        ...(rendered.chatType ? { chatType: rendered.chatType } : {}),
+        messageId: rendered.messageId,
+        createdAtMs: nowMs(),
+    });
+    logger.info({ requestId: rendered.renderable.requestId, messageId: rendered.messageId, source: 'adapter' }, 'Feishu permission rendered');
+}
+function telegramAdapterSeams(scope) {
+    return {
+        ...(scope.tokenVerifyFetcher ? { tokenVerifyFetcher: scope.tokenVerifyFetcher } : {}),
+        ...(scope.senderFactory ? { senderFactory: scope.senderFactory } : {}),
+        ...(scope.downloaderFactory ? { downloaderFactory: scope.downloaderFactory } : {}),
+        ...(scope.pollerFetcher ? { pollerFetcher: scope.pollerFetcher } : {}),
+        ...(scope.questionnaireStatePort
+            ? { questionnaireStatePort: scope.questionnaireStatePort }
+            : {}),
+    };
+}
+/**
  * Feishu arm: store, pending maps, adapter factory, WS start entrypoints and
  * the legacy Api instance. Extracted verbatim from the single v1
  * `createChannelApis` body (v2 lint size budget).
@@ -87,6 +158,12 @@ function buildFeishuArm(input) {
     const feishuWsClientsEnabled = feishuWsEnabled && input.adapterRegistry !== undefined;
     const feishuPendingQuestionnaires = new Map();
     const feishuPendingPermissions = new Map();
+    const registerFeishuQuestionnaire = buildFeishuQuestionnaireRegistrar({
+        answerEntries: input.answerEntries,
+        questionnaireStatePort: input.questionnaireStatePort,
+        nowMs: input.nowMs,
+        pendingQuestionnaires: feishuPendingQuestionnaires,
+    });
     // Shared per-inbound-message map of "🤔 思考中…" cards the WS dispatcher
     // renders, so an outbound send only ever PATCHes the card of the message it
     // answers — never a sibling that is still waiting in the queue.
@@ -105,16 +182,17 @@ function buildFeishuArm(input) {
             senderOptions: feishuSenderOptions,
             pendingThinkingStore: feishuPendingThinkingCards,
             pendingReactionStore: feishuPendingReactions,
-            onQuestionnaireRendered: ({ chatId, request, messageId }) => {
-                feishuPendingQuestionnaires.set(request.id, {
-                    request,
-                    clientName: feishuClientId(agentName),
-                    chatId,
-                    messageId,
-                    createdAtMs: input.nowMs(),
-                });
-                logger.info({ requestId: request.id, messageId, source: 'adapter' }, 'Feishu questionnaire rendered');
-            },
+            onQuestionnaireRendered: ({ chatId, chatType, request, messageId, replyTarget }) => registerFeishuQuestionnaire({
+                chatId,
+                ...(chatType ? { chatType } : {}),
+                request,
+                messageId,
+                clientName: feishuClientId(agentName),
+                replyTarget,
+            }),
+            // The pending map and the answer-entry registry are owned here, so the
+            // rebuild lives on the adapter this arm also builds.
+            restoreQuestionnaireAnswerEntry: (restore) => getOrCreateFeishuAdapter(agentName).restoreQuestionnaireAnswerEntry(restore),
             clientName: feishuClientId(agentName),
         });
         if (!record || !record.enabled || record.mode === 'mock')
@@ -155,26 +233,22 @@ function buildFeishuArm(input) {
                     detach(startBindingChangedFeishuWs(record.agentName));
                 }
             },
-            onQuestionnaireRendered: ({ chatId, request, messageId }) => {
-                feishuPendingQuestionnaires.set(request.id, {
-                    request,
-                    clientName,
-                    chatId,
-                    messageId,
-                    createdAtMs: input.nowMs(),
-                });
-                logger.info({ requestId: request.id, messageId, source: 'adapter' }, 'Feishu questionnaire rendered');
+            onQuestionnaireRendered: ({ chatId, chatType, request, messageId, replyTarget }) => registerFeishuQuestionnaire({
+                chatId,
+                ...(chatType ? { chatType } : {}),
+                request,
+                messageId,
+                clientName,
+                replyTarget,
+            }),
+            questionnaireInteraction: {
+                answerEntries: input.answerEntries,
+                pendingQuestionnaires: feishuPendingQuestionnaires,
+                ...(input.questionnaireStatePort
+                    ? { questionnaireStatePort: input.questionnaireStatePort }
+                    : {}),
             },
-            onPermissionRendered: ({ chatId, renderable, messageId }) => {
-                feishuPendingPermissions.set(renderable.requestId, {
-                    renderable,
-                    clientName,
-                    chatId,
-                    messageId,
-                    createdAtMs: input.nowMs(),
-                });
-                logger.info({ requestId: renderable.requestId, messageId, source: 'adapter' }, 'Feishu permission rendered');
-            },
+            onPermissionRendered: (rendered) => recordFeishuPermissionRendered(feishuPendingPermissions, input.nowMs, clientName, rendered),
         });
         const wsDownloader = adapter.buildAttachmentDownloader(input.dataDir);
         adapter.setWsAttachmentDownloader(wsDownloader);
@@ -237,16 +311,14 @@ function buildFeishuArm(input) {
             detach(startBindTimeFeishuWs(record.agentName));
         },
         pendingThinkingStore: feishuPendingThinkingCards,
-        onQuestionnaireRendered: ({ chatId, request, messageId, clientName }) => {
-            feishuPendingQuestionnaires.set(request.id, {
-                request,
-                clientName,
-                chatId,
-                messageId,
-                createdAtMs: input.nowMs(),
-            });
-            logger.info({ requestId: request.id, messageId, source: 'client' }, 'Feishu questionnaire rendered');
-        },
+        onQuestionnaireRendered: ({ chatId, chatType, request, messageId, clientName, replyTarget }) => registerFeishuQuestionnaire({
+            chatId,
+            ...(chatType ? { chatType } : {}),
+            request,
+            messageId,
+            clientName,
+            replyTarget,
+        }),
         quotedMessageResolver: feishuWebhookQuotedMessageResolver,
         botNameResolver: feishuBotNameResolver,
         // Every exact unbind removes its live adapter + exact runner edge. Do not
@@ -349,12 +421,14 @@ function buildTelegramArm(input) {
             // dispatcher and Telegram inbound stays dark in production.
             dispatchInbound: (message) => input.runner.dispatchInbound(message),
             onBindingChanged: (record) => telegramApi?.registerClient(record),
-            ...(input.telegramTokenVerifyFetcher || channelFetch
-                ? { tokenVerifyFetcher: input.telegramTokenVerifyFetcher ?? channelFetch }
-                : {}),
-            ...(createTelegramSender ? { senderFactory: createTelegramSender } : {}),
-            ...(createTelegramDownloader ? { downloaderFactory: createTelegramDownloader } : {}),
-            ...(channelFetch ? { pollerFetcher: channelFetch } : {}),
+            answerEntries: input.answerEntries,
+            ...telegramAdapterSeams({
+                tokenVerifyFetcher: input.telegramTokenVerifyFetcher ?? channelFetch,
+                senderFactory: createTelegramSender,
+                downloaderFactory: createTelegramDownloader,
+                pollerFetcher: channelFetch,
+                questionnaireStatePort: input.questionnaireStatePort,
+            }),
         });
         telegramAdapters.set(clientName, adapter);
         if (register)
@@ -443,6 +517,10 @@ function buildWeChatArm(input) {
             store: wechatStore,
             runner: input.runner,
             sdk: wechatSdk,
+            answerEntries: input.answerEntries,
+            ...(input.questionnaireStatePort
+                ? { questionnaireStatePort: input.questionnaireStatePort }
+                : {}),
         });
         wechatAdapters.set(clientName, adapter);
         if (register)
@@ -500,32 +578,18 @@ function buildWeChatArm(input) {
     return { wechatStore, wechatAdapters, getOrCreateWeChatAdapter, wechat };
 }
 export function createChannelApis(input) {
+    // ONE gate for the whole subsystem, installed before any arm registers an
+    // exact outbound client: every production outbound path (runner reply, host
+    // questionnaire delivery, legacy text send) then reserves, carries and
+    // commits or releases the one-time lost-entry notice the same way.
+    input.runner.clients.useLostEntryNotices(createLostEntryNoticeGate({
+        answerEntries: input.answerEntries,
+        ...(input.questionnaireStatePort ? { port: input.questionnaireStatePort } : {}),
+        nowMs: input.nowMs,
+    }));
     const feishuArm = buildFeishuArm(input);
     const { feishuStore, feishuPendingQuestionnaires, feishuPendingPermissions, registerFeishuClient, getOrCreateFeishuAdapter, feishuAdapter, startFeishuWs, feishu, } = feishuArm;
-    // NOTE: `feishu.registerClient()` used to run here for the default agentName.
-    // §5.6 makes outbound client registration lazy: an enabled persisted record
-    // registers its exact client through `restoreInboundLoops`, and a fresh bind
-    // registers through `onBindingChanged` / the API's own `registerClient`.
-    // Pre-registering for `input.agentName` would keep a client alive for an
-    // agent whose credential is disabled (or whose family lost the winner).
-    // NOTE: eager `void startFeishuWs()` used to sit here as the primary boot
-    // path, hardcoded to `input.agentName` (usually the default agent — e.g.
-    // `mavis`). It was made redundant once `restartInboundLoops()` below
-    // was introduced: restore now enumerates every persisted binding and
-    // dispatches `startFeishuWs(record.agentName)` per record — including
-    // agents whose name differs from `input.agentName` (e.g. a user with
-    // `agentName: main` on disk). Keeping the eager call around made two
-    // things worse:
-    //   1. When `input.agentName` didn't match any bound agentName it would
-    //      produce a misleading `Feishu WS start skipped {hasRecord:false}`
-    //      log line even though the store DID have a valid binding under a
-    //      different agentName, muddying diagnostics of "why didn't WS start".
-    //   2. When it DID match, restore would re-fire the same request in the
-    //      same tick — idempotent (the adapter dedups), but it also created
-    //      a phantom `feishu:<input.agentName>` adapter for the mismatched
-    //      case, which stays live in the adapter map with no owning binding.
-    // Restore is now the sole entrypoint; bind-time uses `onBindingChanged`,
-    // desktop-restart uses `restartInboundLoops`. See fix/feishu-store-load-race.
+    // §5.6: outbound client registration and WS startup are lazy (restore / bind only).
     const telegramArm = buildTelegramArm(input);
     const { telegramStore, getOrCreateTelegramAdapter, telegram } = telegramArm;
     // §5.6: no construction-time `telegram.registerClient()` for the default

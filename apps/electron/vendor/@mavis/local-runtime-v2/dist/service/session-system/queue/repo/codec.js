@@ -143,6 +143,7 @@ function isQuoted(value) {
 }
 function validMessageOptionals(value) {
     return (optionalBoolean(value.hideUserMessage) &&
+        optionalBoolean(value.remoteControl) &&
         [value.displayContent, value.queueItemId, value.source, value.clientIntent].every(optionalString));
 }
 function isChannelContext(value) {

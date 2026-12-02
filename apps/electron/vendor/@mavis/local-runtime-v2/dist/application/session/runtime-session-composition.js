@@ -1,5 +1,8 @@
+import { bunnyRootOwnsModelDefaults } from './bunny-root-participant.js';
 import { settleInBackground } from '../../service/plugin-system/index.js';
-import { isLocalSourceProvenanceEnabled } from '@mavis/config';
+import { servesDesktopClients } from './runtime-client-capabilities.js';
+import { createTaskSuggestionService } from './task-suggestion-application.js';
+import { isLocalSourceProvenanceEnabled, resolveEffectivePtc } from '@mavis/config';
 import { incrementMetric } from '@mavis/shared/local-runtime-logging/metrics';
 import { BUNNY_LIBRARY_ROOT_AGENTS, projectBunnyGreetingOrigin, bunnyTaskHistoryObserver, } from '../../service/bunny/index.js';
 import { CUSTOM_PROVIDER_ID_PREFIX, ModelAccessRelist, initializeModelSystem, freezeManagedQueueModel, resolveRequestedSessionModel, LocalModelProviderError, resolveBuiltinAgentModelGroup, previewAgentModelSelection, resolveEffectiveAgentModelSelection, AgentModelSelectionError, } from '../../service/model-system/index.js';
@@ -25,6 +28,9 @@ import { createRuntimeCompactionFactSink } from './runtime-compaction-facts.js';
 import { createSessionTitlePolicy } from './session-title-policy.js';
 import { describeError } from './turn-message-delivery.js';
 import { createQueueSubmissionRejectionDelivery, queryCollapseSteeringProjection, } from '../conversation/index.js';
+import { initializeSystemPromptOverride, } from '../../service/system-prompt-override/index.js';
+import { SystemPromptOverrideApplication } from './system-prompt-override-application.js';
+import { createProjectHistoryRepairOptions, createSessionBackfillDiagnostics, } from './session-startup-diagnostics.js';
 function createRuntimeToolCallModePolicy(input) {
     return createSessionToolCallModePolicy(input.modelConfig.read, input.logger, {
         ...(input.ptcDefault ? { ptcDefault: input.ptcDefault } : {}),
@@ -36,8 +42,10 @@ export function createProductionSessionComposition(input) {
     const visibleInput = { ...input, modelConfig: visible.port };
     const tuiProductPolicy = input.runtimeOwnerKind === 'tui';
     let executionSessionSystem;
+    const taskSuggestions = createTaskSuggestionService(input, () => executionSessionSystem);
     const baseProduct = createRuntimeAgentProduct({
         baseProduct: input.baseProduct,
+        taskSuggestions,
         agentService: input.agentService,
         ensureSessionAgentDefinition: async (sessionId) => {
             const sessionSystem = executionSessionSystem;
@@ -145,8 +153,12 @@ export function createProductionSessionComposition(input) {
     const pinService = createRuntimePinService(input, sessionSystem);
     sessionPin.bind(pinService);
     input.compatibility.bindSessionPinReader((sessionId) => pinService.isSessionPinned(sessionId));
-    preparation.bindSessionModelRepair(createSessionModelRepair(sessionSystem.sessions.records, input.logger, modelUpdatedFactSink(facts)));
+    preparation.bindSessionModelRepair({
+        ownsModelDefaults: bunnyRootOwnsModelDefaults,
+        ...createSessionModelRepair(sessionSystem.sessions.records, input.logger, modelUpdatedFactSink(facts)),
+    });
     preparation.bindTaskSessionBindings(sessionSystem.sessions.records);
+    preparation.bindCoordinatorScope(coordinatorSessionScope(sessionSystem.coordinatorOwnership));
     bindProjectAdditionalWorkspaceRoots({
         runtimeOwnerKind: input.runtimeOwnerKind,
         preparation,
@@ -184,6 +196,7 @@ export function createProductionSessionComposition(input) {
         ...(tuiProductPolicy ? { implicitCustomProviderThinking: true } : {}),
     });
     return {
+        taskSuggestions,
         product,
         preparation,
         modelSystem,
@@ -198,6 +211,43 @@ export function createProductionSessionComposition(input) {
         goal,
         goalPort,
         bindGoalCronOwnerReader,
+        ...composeSystemPromptOverride(input, product, preparation, sessionSystem),
+    };
+}
+/**
+ * The development System Prompt override, on the Electron owner only: every
+ * Turn's preparation reads the file, and the Developer Tools editor reads,
+ * writes and previews it. Other owners compose nothing.
+ */
+function composeSystemPromptOverride(input, product, preparation, sessionSystem) {
+    const service = initializeSystemPromptOverride({
+        dataDir: input.dataDir,
+        runtimeOwnerKind: input.runtimeOwnerKind,
+        config: () => product.preparation.configBuilder.config(),
+        coordinatorScope: coordinatorSessionScope(sessionSystem.coordinatorOwnership),
+        logger: input.logger,
+    });
+    if (!service)
+        return {};
+    preparation.bindPromptOverride(service);
+    return {
+        promptOverride: {
+            service,
+            application: new SystemPromptOverrideApplication({
+                service,
+                agents: product.agents,
+                preparation,
+                sessions: {
+                    readSession: (sessionId) => sessionSystem.sessions.repository.get(sessionId),
+                    hasHistory: async (sessionId) => (await sessionSystem.canonicalHistory.inspectActive(sessionId)).messages.length > 0,
+                    newConversationDefaults: () => ({
+                        workspaceDir: input.compatibility.workspace.defaultDirectory(),
+                        toolCallMode: resolveEffectivePtc(product.preparation.configBuilder.config()).mode,
+                    }),
+                },
+                ...(input.turnCapabilities ? { turnCapabilities: input.turnCapabilities } : {}),
+            }),
+        },
     };
 }
 /** Title generation for new Sessions. */
@@ -358,12 +408,12 @@ function createSessionModelSystem(input, product) {
     });
 }
 /**
- * The product owners (Electron, TUI) re-read their model-access providers' model lists hourly
- * (ModelAccessRelist); other owners have none.
+ * The product owners (Electron, the SSH app-server serving Desktop, TUI) re-read their
+ * model-access providers' model lists hourly (ModelAccessRelist); other owners have none.
  */
 function createModelAccessRelistLifecycle(input, modelSystem) {
     if (!input.modelAccess ||
-        (input.runtimeOwnerKind !== 'electron' && input.runtimeOwnerKind !== 'tui'))
+        (!servesDesktopClients(input.runtimeOwnerKind) && input.runtimeOwnerKind !== 'tui'))
         return undefined;
     const relist = new ModelAccessRelist({
         config: input.modelConfig.read,
@@ -444,8 +494,12 @@ async function freezeSessionQueueModel(input, sessionSystem, session, model) {
     const frozenModel = binding?.definition.definitionVersion === 2 ? binding.definition.model : undefined;
     // A Session without a model of its own takes one when its Turn starts; the global
     // default is not frozen into an automatic message here.
-    if (queuedTurnPinsSessionModel(session, model, frozenModel))
+    // A root with its own model policy keeps its admission-time snapshot for this
+    // message; queueing it must not persist the ordinary default onto the session.
+    if (!bunnyRootOwnsModelDefaults(session) &&
+        queuedTurnPinsSessionModel(session, model, frozenModel)) {
         return undefined;
+    }
     try {
         return freezeManagedQueueModel(input.modelConfig.read(), session, model, frozenModel);
     }
@@ -537,93 +591,6 @@ function reportQueueSubmissionRejectionWriteFailure(input, event) {
     };
     input.logger.warn(fields, 'channel model rejection display write failed');
     input.baseProduct.executor.reportFailure?.('channel-model-admission', `stage=display_write_failed;sessionId=${event.sessionId};clientRequestId=${event.clientRequestId ?? ''};dedupeKey=${event.dedupeKey ?? ''};error=${error}`);
-}
-function createSessionBackfillDiagnostics(input) {
-    return {
-        reportAgentDefinitionSkip: (entry) => {
-            input.logger.warn({
-                code: entry.code,
-                reason: entry.reason,
-                sessionId: entry.sessionId,
-                agentName: entry.agentName,
-                status: entry.status,
-                sessionKind: entry.sessionKind,
-            }, 'startup_backfill_agent_definition_skipped');
-            input.reportFailure?.('startup-backfill', `owner=session-system;stage=startup-backfill;reason=${entry.reason};code=${entry.code};sessionId=${entry.sessionId};agentName=${entry.agentName}`);
-        },
-    };
-}
-function createProjectHistoryRepairOptions(input) {
-    return {
-        rootProjectHistoryRepairDiagnostics: createRootProjectHistoryRepairDiagnostics({
-            logger: input.logger,
-        }),
-        legacyDefaultProjectHistoryRepairDiagnostics: createLegacyDefaultProjectHistoryRepairDiagnostics({ logger: input.logger }),
-        archivedProjectSidebarBaselineDiagnostics: createArchivedProjectSidebarBaselineDiagnostics({
-            logger: input.logger,
-        }),
-        getAgentOwnerIdentity: createAgentOwnerIdentityReader(input.agentService),
-    };
-}
-function createAgentOwnerIdentityReader(agentService) {
-    return async (agentName) => {
-        try {
-            const document = await agentService.getConfigDocument(`agent:${agentName}`);
-            return {
-                exactOwnerName: document.exactOwnerName,
-                ownerKind: document.ownerKind,
-                ...(document.ownerInstanceId ? { ownerInstanceId: document.ownerInstanceId } : {}),
-            };
-        }
-        catch {
-            // Historical repair is evidence-bound: an unreadable current owner is not proof.
-            return undefined;
-        }
-    };
-}
-function createRootProjectHistoryRepairDiagnostics(input) {
-    return {
-        reportSummary: (summary) => input.logger.info({
-            scanned: summary.scanned,
-            repaired: summary.repaired,
-            repairedSessionIds: summary.repairedSessionIds,
-            failed: summary.failed,
-            skipped: summary.skipped,
-        }, 'startup_root_project_history_repair_summary'),
-        reportFailure: (entry) => input.logger.warn({
-            stage: entry.stage,
-            error: entry.error,
-            ...(entry.sessionId ? { sessionId: entry.sessionId } : {}),
-            ...(entry.agentName ? { agentName: entry.agentName } : {}),
-        }, 'startup_root_project_history_repair_failed'),
-    };
-}
-function createLegacyDefaultProjectHistoryRepairDiagnostics(input) {
-    return {
-        reportSummary: (summary) => input.logger.info({
-            scanned: summary.scanned,
-            repaired: summary.repaired,
-            repairedSessionIds: summary.repairedSessionIds,
-            failed: summary.failed,
-            skipped: summary.skipped,
-        }, 'startup_legacy_default_project_history_repair_summary'),
-        reportFailure: (entry) => input.logger.warn({
-            stage: entry.stage,
-            reason: entry.reason,
-            ...(entry.sessionId ? { sessionId: entry.sessionId } : {}),
-            ...(entry.agentName ? { agentName: entry.agentName } : {}),
-        }, 'startup_legacy_default_project_history_repair_failed'),
-    };
-}
-function createArchivedProjectSidebarBaselineDiagnostics(input) {
-    return {
-        reportSummary: (summary) => {
-            if (!summary.applied)
-                return;
-            input.logger.info({ hiddenProjectIds: summary.hiddenProjectIds }, 'startup_archived_project_sidebar_baseline_applied');
-        },
-        reportFailure: (error) => input.logger.warn({ error }, 'startup_archived_project_sidebar_baseline_failed'),
-    };
 }
 function createRuntimePinService(input, sessionSystem) {
     return initializePinService({
@@ -772,5 +739,9 @@ async function resolveChannelSelection(input, agentName) {
             ...(selection.effort === undefined ? {} : { effort: selection.effort }),
         }
         : undefined;
+}
+/** A coordinator Agent's own Session or a task a coordinator assigned, judged without a read. */
+function coordinatorSessionScope(ownership) {
+    return (session) => ownership.standing(session) !== undefined;
 }
 //# sourceMappingURL=runtime-session-composition.js.map

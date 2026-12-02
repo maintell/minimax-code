@@ -47,7 +47,7 @@ export function createTurnPromptSuggestionCapture(input, prepared, options) {
     };
 }
 /** Narrows one accepted Turn to the composer-facing cases only. */
-export function readPromptSuggestionScope(input, prepared, capture, replyMessageId) {
+export function readPromptSuggestionScope(input, prepared, capture, outcome) {
     if (!capture ||
         prepared.caller !== 'chat' ||
         input.session.parentSessionId ||
@@ -62,7 +62,10 @@ export function readPromptSuggestionScope(input, prepared, capture, replyMessage
             interactionMode: input.session.interactionMode,
         },
         capture: capture.read(),
-        ...(replyMessageId ? { messageId: replyMessageId } : {}),
+        ...(outcome?.miniAppSuggestionMessageId
+            ? { miniAppSuggestionMessageId: outcome.miniAppSuggestionMessageId }
+            : {}),
+        ...(outcome?.replyMessageId ? { messageId: outcome.replyMessageId } : {}),
     };
 }
 /** Appends the capture Hooks without replacing any existing Hook. */
@@ -125,6 +128,9 @@ export class PromptSuggestionCommitRelay {
                 turnId: scope.turnId,
                 caller: scope.caller,
                 session: scope.session,
+                ...(scope.miniAppSuggestionMessageId
+                    ? { miniAppSuggestionMessageId: scope.miniAppSuggestionMessageId }
+                    : {}),
                 ...(scope.messageId ? { messageId: scope.messageId } : {}),
             }, scope.capture);
         }

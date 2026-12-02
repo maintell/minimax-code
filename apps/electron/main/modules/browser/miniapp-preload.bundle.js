@@ -10,6 +10,7 @@ var EMBEDDED_COMMENT_BRIDGE_API_KEY = "mavisEmbeddedBrowserBridge";
 var EMBEDDED_AGENT_CURSOR_BRIDGE_API_KEY = "mavisEmbeddedBrowserCursorBridge";
 var MAX_PENDING_COMMENT_MESSAGES = 256;
 var pendingMessages = [];
+var inFlightMessage = null;
 var drainPromise = null;
 var retryTimer = null;
 function scheduleRetry() {
@@ -24,6 +25,7 @@ function drainPendingMessages() {
   drainPromise = (async () => {
     while (pendingMessages.length > 0) {
       const pending = pendingMessages[0];
+      inFlightMessage = pending;
       try {
         const result = await import_electron.ipcRenderer.invoke(
           EMBEDDED_BROWSER_COMMENT_BRIDGE_EVENT,
@@ -38,6 +40,8 @@ function drainPendingMessages() {
       } catch {
         scheduleRetry();
         return;
+      } finally {
+        inFlightMessage = null;
       }
     }
   })().finally(() => {
@@ -47,7 +51,15 @@ function drainPendingMessages() {
 }
 import_electron.contextBridge.exposeInIsolatedWorld(EMBEDDED_COMMENT_WORLD_ID, EMBEDDED_COMMENT_BRIDGE_API_KEY, {
   emitCommentEvent(envelope) {
-    if (pendingMessages.length >= MAX_PENDING_COMMENT_MESSAGES) {
+    if (envelope.type === "mode-exited") {
+      const supersededIndex = pendingMessages.findIndex(
+        (pending) => pending !== inFlightMessage && pending.envelope.type === "mode-exited"
+      );
+      if (supersededIndex !== -1) {
+        const [superseded] = pendingMessages.splice(supersededIndex, 1);
+        superseded.resolve({ success: true, dropped: "superseded-comment-mode" });
+      }
+    } else if (pendingMessages.length >= MAX_PENDING_COMMENT_MESSAGES) {
       return Promise.resolve({ success: false, error: "Browser comment transport queue is full" });
     }
     return new Promise((resolve) => {
@@ -76,6 +88,7 @@ var import_electron2 = require("electron");
 var MINIAPP_HOST_ERROR_CODES = Object.freeze([
   "invalid_request",
   "not_permitted",
+  "permission_denied",
   "host_unavailable",
   "unsupported_source",
   "unsupported_target",
@@ -169,6 +182,38 @@ function parseMiniAppHostOpenResponse(value) {
   return result ? { success: true, result } : parseFailure(value);
 }
 
+// ../../packages/shared/dist/miniapp-permissions.js
+var MINIAPP_SWITCH_BY_CAPABILITY = Object.freeze({
+  "agent.run": "agent:run",
+  "session.read": "session:read"
+});
+var MINIAPP_CAPABILITY_BY_GROUP = Object.freeze({
+  agent: "agent.run",
+  session: "session.read"
+});
+var MINIAPP_CAPABILITY_BY_LEGACY_AGENT_ACCESS = Object.freeze({
+  "session.run": "agent.run",
+  "session.read": "session.read"
+});
+var MINIAPP_DEVICE_ACCESS_ITEMS = Object.freeze([
+  "microphone",
+  "camera",
+  "notifications"
+]);
+var MINIAPP_PERMISSION_DOMAINS = Object.freeze([
+  "agent",
+  "session",
+  "tool",
+  "device",
+  "host",
+  "connector"
+]);
+var MINIAPP_STORED_PERMISSION_KEY = Object.freeze({
+  "agent:run": "agent:session.run",
+  "session:read": "agent:session.read"
+});
+var MINIAPP_PERMISSION_ID_BY_STORED_KEY = new Map(Object.entries(MINIAPP_STORED_PERMISSION_KEY).map(([id, stored]) => [stored, id]));
+
 // ../../packages/shared/dist/miniapp-surface.js
 var MINIAPP_MEMORY_PROTECTIONS = Object.freeze([
   "visible",
@@ -232,6 +277,7 @@ var MINIAPP_SPEECH_MAX_AUDIO_BYTES = 16e6;
 var MINIAPP_SPEECH_FAILURE_CODES = [
   "invalid_request",
   "not_permitted",
+  "permission_denied",
   "audio_too_large",
   "busy",
   "runtime_unavailable",
@@ -294,39 +340,137 @@ function readMiniAppSpeechPartialMessage(value) {
   const { requestId, text } = value;
   return typeof requestId === "string" && requestId && typeof text === "string" ? { requestId, text } : null;
 }
-var MINIAPP_HOST_CAPABILITIES = Object.freeze([
+var MINIAPP_PAGE_CAPABILITIES = Object.freeze([
   "agent.agents",
+  "agent.answer",
+  "agent.cancel",
   "agent.create",
+  "agent.list",
   "agent.models",
   "agent.observe",
   "agent.open",
+  "agent.reply",
   "agent.run",
   "agent.session",
   "agent.sessions",
   "files.subscribe",
+  "host.composer.append",
   "host.navigation.getState",
   "host.navigation.open",
   "host.navigation.subscribe",
   "host.ui.getState",
   "host.ui.subscribe",
-  "hostConnector",
   "message.append",
+  "session.get",
+  "session.list",
+  "session.observe",
   "speech.transcribe",
   "tool",
   "tool.request",
-  "window"
+  "window",
+  "window.focus",
+  "window.getState",
+  "window.onDidChangeState",
+  "window.update"
 ]);
-function hasMiniAppHostCapability(name) {
-  return MINIAPP_HOST_CAPABILITIES.includes(name);
+var MINIAPP_NODE_CAPABILITIES = Object.freeze([
+  "agent.agents",
+  "agent.answer",
+  "agent.create",
+  "agent.list",
+  "agent.models",
+  "agent.observe",
+  "agent.reply",
+  "agent.run",
+  "agent.session",
+  "agent.sessions",
+  "connector",
+  "connector.call",
+  "connector.list",
+  "hostConnector",
+  "hostConnector.call",
+  "hostConnector.list",
+  "session.get",
+  "session.list",
+  "session.observe",
+  "tool",
+  "tool.call",
+  "tool.list",
+  "tool.request"
+]);
+function hasMiniAppCapability(surface, name) {
+  const list = surface === "page" ? MINIAPP_PAGE_CAPABILITIES : MINIAPP_NODE_CAPABILITIES;
+  return list.includes(name);
 }
-var MINIAPP_DEVICE_ACCESS_ITEMS = Object.freeze([
-  "microphone",
-  "camera",
-  "notifications"
-]);
+function hasMiniAppCapabilityOnAnySurface(name) {
+  return hasMiniAppCapability("page", name) || hasMiniAppCapability("node", name);
+}
+var MINIAPP_PAGE_ERROR_CODES = Object.freeze({
+  INVALID_ARGUMENTS: "invalid_request",
+  NOT_PERMITTED: "not_permitted",
+  PERMISSION_DENIED: "permission_denied",
+  BUSY: "busy",
+  SESSION_NOT_FOUND: "session_not_found",
+  REQUEST_NOT_FOUND: "request_not_found",
+  RUNTIME_UNAVAILABLE: "runtime_unavailable",
+  RESULT_UNKNOWN: "result_unknown",
+  CANCELLED: "cancelled",
+  TEXT_TOO_LARGE: "text_too_large",
+  AUDIO_TOO_LARGE: "audio_too_large",
+  USER_CANCELLED: "user_cancelled",
+  TARGET_UNAVAILABLE: "target_unavailable",
+  NOT_ALLOWED: "not_allowed",
+  HOST_UNAVAILABLE: "host_unavailable",
+  UNSUPPORTED_SOURCE: "unsupported_source",
+  UNSUPPORTED_TARGET: "unsupported_target",
+  TRANSCRIPTION_FAILED: "transcription_failed",
+  INLINE_MODE: "inline_mode"
+});
+var PAGE_CODE_BY_MESSAGE = new Map(Object.entries(MINIAPP_PAGE_ERROR_CODES).map(([code, message]) => [message, code]));
+function miniAppPageFailure(message, detail = {}) {
+  const { reason, retryable } = detail;
+  return {
+    code: PAGE_CODE_BY_MESSAGE.get(message) ?? message.toUpperCase(),
+    message,
+    ...reason !== void 0 ? { reason } : {},
+    ...retryable !== void 0 ? { retryable } : {}
+  };
+}
+function isMiniAppPageFailure(value) {
+  if (!value || typeof value !== "object")
+    return false;
+  const failure3 = value;
+  return typeof failure3.code === "string" && typeof failure3.message === "string";
+}
+var MINIAPP_DEPRECATIONS = Object.freeze({
+  "MINIAPP-DEP-001": { old: "agent.agents", replacement: "agent.list", since: "3.1.20" },
+  "MINIAPP-DEP-002": { old: "agent.sessions", replacement: "session.list", since: "3.1.20" },
+  "MINIAPP-DEP-003": { old: "agent.session", replacement: "session.get", since: "3.1.20" },
+  "MINIAPP-DEP-004": { old: "agent.observe", replacement: "session.observe", since: "3.1.20" },
+  "MINIAPP-DEP-005": {
+    old: "message.append",
+    replacement: "host.composer.append",
+    since: "3.1.20"
+  },
+  // The only retired name that is already absolute: it names a global, not a method.
+  "MINIAPP-DEP-006": {
+    old: "window.mcode.miniapp",
+    replacement: "window.miniapp",
+    since: "3.1.20",
+    absolute: true
+  },
+  "MINIAPP-DEP-007": { old: "hostConnector", replacement: "connector", since: "3.1.20" }
+});
+function miniAppDeprecationWarning(id, prefix) {
+  const entry = MINIAPP_DEPRECATIONS[id];
+  const absolute = "absolute" in entry;
+  const name = (value) => absolute ? value : `${prefix}${value}`;
+  return `[${id}] ${name(entry.old)} is deprecated and will be removed in a later MCode version; use ${name(entry.replacement)} instead.`;
+}
 var MINIAPP_AGENT_FAILURE_CODES = [
   "invalid_request",
   "not_permitted",
+  "permission_denied",
   "busy",
   "session_not_found",
   "runtime_unavailable",
@@ -336,6 +480,9 @@ var MINIAPP_AGENT_FAILURE_CODES = [
 ];
 function isMiniAppAgentBusyReason(value) {
   return value === "session_busy" || value === "queue_full";
+}
+function isMiniAppAgentFailureRetryable(failure3) {
+  return typeof failure3.retryable === "boolean" ? failure3.retryable : failure3.code === "runtime_unavailable";
 }
 var MINIAPP_AGENT_MAX_REQUEST_ID_LENGTH = 128;
 function isMiniAppAgentWhenBusy(value) {
@@ -814,10 +961,15 @@ function parseMiniAppAgentReplyResult(value) {
   return { ok: false, code: "result_unknown" };
 }
 function readMiniAppAgentFailure(response) {
-  const { code, reason } = response;
+  const { code, reason, retryable } = response;
   if (!isMiniAppAgentFailureCode(code))
     return { ok: false, code: "result_unknown" };
-  return code === "busy" && isMiniAppAgentBusyReason(reason) ? { ok: false, code, reason } : { ok: false, code };
+  return {
+    ok: false,
+    code,
+    ...code === "busy" && isMiniAppAgentBusyReason(reason) ? { reason } : {},
+    ...typeof retryable === "boolean" ? { retryable } : {}
+  };
 }
 function parseMiniAppAgentResultEnvelope(value, read) {
   if (value && typeof value === "object") {
@@ -851,7 +1003,11 @@ function parseMiniAppAgentObserveResult(value) {
   return response.ok === true ? { ok: true } : readReadFailure(response);
 }
 function readReadFailure(response) {
-  return response.ok === false && isMiniAppAgentFailureCode(response.code) ? { ok: false, code: response.code } : { ok: false, code: "runtime_unavailable" };
+  if (response.ok !== false || !isMiniAppAgentFailureCode(response.code)) {
+    return { ok: false, code: "runtime_unavailable" };
+  }
+  const { code, retryable } = response;
+  return { ok: false, code, ...typeof retryable === "boolean" ? { retryable } : {} };
 }
 function parseMiniAppAgentSessionsResult(value) {
   if (!value || typeof value !== "object")
@@ -1017,7 +1173,7 @@ var SUBSCRIBE = "miniapp:files-subscribe";
 var UNSUBSCRIBE = "miniapp:files-unsubscribe";
 var EVENT = "miniapp:files-event";
 var isRecord2 = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
-var failure = (code) => ({ code, message: code });
+var failure = (code) => miniAppPageFailure(code);
 function createMiniAppFilesAPI(environment) {
   const entries = /* @__PURE__ */ new Set();
   let ended = false;
@@ -1115,7 +1271,7 @@ var READ_TIMEOUT_MS = 1e4;
 var OPEN_TIMEOUT_MS = 65e3;
 var isRecord3 = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
 function failure2(code) {
-  return { code, message: code };
+  return miniAppPageFailure(code);
 }
 async function invoke(channel, payload, timeoutMs = READ_TIMEOUT_MS) {
   let timer;
@@ -1224,6 +1380,10 @@ function createMiniAppHostAPI(environment) {
     for (const dispose of [...subscriptions]) dispose();
   });
   return {
+    composer: {
+      // Only an individually confirmed draft append. Sent messages are never writable here.
+      append: (text) => environment.appendDraft(text)
+    },
     ui: {
       async getState() {
         if (ended) throw failure2("host_unavailable");
@@ -1266,6 +1426,7 @@ function createMiniAppHostAPI(environment) {
 var MINIAPP_COMPOSER_APPEND = "miniapp:composer-append";
 var MINIAPP_AGENT_RUN = "miniapp:agent-run";
 var MINIAPP_AGENT_CANCEL = "miniapp:agent-cancel";
+var MINIAPP_DEPRECATED_API = "miniapp:deprecated-api";
 var MINIAPP_AGENT_EVENT = "miniapp:agent-event";
 var MINIAPP_AGENT_REPLY = "miniapp:agent-reply";
 var MINIAPP_AGENT_ANSWER = "miniapp:agent-answer";
@@ -1282,11 +1443,11 @@ var MINIAPP_SPEECH_TRANSCRIBE = "miniapp:speech-transcribe";
 var MINIAPP_SPEECH_PARTIAL = "miniapp:speech-partial";
 var speechRequestSequence = 0;
 async function transcribeSpeech(input, options) {
-  if (!input || typeof input !== "object") throw new Error("invalid_request");
+  if (!input || typeof input !== "object") throw miniAppPageFailure("invalid_request");
   const { audio, format } = input;
-  if (!isMiniAppSpeechAudioFormat(format)) throw new Error("invalid_request");
+  if (!isMiniAppSpeechAudioFormat(format)) throw miniAppPageFailure("invalid_request");
   const read = readMiniAppSpeechAudio(audio);
-  if (!read.ok) throw new Error(read.code);
+  if (!read.ok) throw miniAppPageFailure(read.code);
   const samples = read.audio.byteLength === read.audio.buffer.byteLength ? read.audio : read.audio.slice();
   const requestId = `speech-${++speechRequestSequence}`;
   const onPartial = typeof options?.onPartial === "function" ? options.onPartial : void 0;
@@ -1308,13 +1469,13 @@ async function transcribeSpeech(input, options) {
       format: MINIAPP_SPEECH_AUDIO_FORMAT
     });
   } catch {
-    throw new Error("result_unknown");
+    throw miniAppPageFailure("result_unknown");
   } finally {
     if (onPartial) import_electron4.ipcRenderer.removeListener(MINIAPP_SPEECH_PARTIAL, listener);
   }
   const result = parseMiniAppSpeechTranscribeResponse(response);
-  if (!result) throw new Error("result_unknown");
-  if (!result.ok) throw new Error(result.code);
+  if (!result) throw miniAppPageFailure("result_unknown");
+  if (!result.ok) throw miniAppPageFailure(result.code);
   return result.result;
 }
 var agentRequestPrefix = Math.random().toString(36).slice(2, 10);
@@ -1355,7 +1516,7 @@ async function followAgentStream(input) {
       reply = await input.invoke();
     } catch {
       if (isSettled) return await settled;
-      throw new Error(input.lost);
+      throw agentFailureError(input.lost);
     }
     return await Promise.race([
       settled,
@@ -1381,9 +1542,9 @@ async function observeAgent(input, options) {
     requestId: fields.requestId ?? `${agentRequestPrefix}-${++agentRequestSequence}`
   });
   const onEvent = options?.onEvent;
-  if (!request || typeof onEvent !== "function") throw new Error("invalid_request");
+  if (!request || typeof onEvent !== "function") throw agentFailureError("invalid_request");
   const { requestId } = request;
-  if (inFlightAgentRequests.has(requestId)) throw new Error("busy");
+  if (inFlightAgentRequests.has(requestId)) throw agentFailureError("busy");
   inFlightAgentRequests.add(requestId);
   let response;
   try {
@@ -1399,35 +1560,55 @@ async function observeAgent(input, options) {
     inFlightAgentRequests.delete(requestId);
   }
   const result = parseMiniAppAgentObserveResult(response);
-  if (!result.ok) throw new Error(result.code);
+  if (!result.ok) throw agentFailureError(result);
+}
+function listAgents() {
+  return invokeAgentCall(MINIAPP_AGENT_AGENTS, {}, parseMiniAppAgentAgentsResult);
 }
 async function listAgentSessions() {
   let response;
   try {
     response = await import_electron4.ipcRenderer.invoke(MINIAPP_AGENT_SESSIONS);
   } catch {
-    throw new Error("runtime_unavailable");
+    throw agentFailureError("runtime_unavailable");
   }
   const result = parseMiniAppAgentSessionsResult(response);
-  if (!result.ok) throw new Error(result.code);
+  if (!result.ok) throw agentFailureError(result);
   return { sessions: result.sessions };
 }
 async function getAgentSession(sessionId) {
   const request = readMiniAppAgentSessionRequest(sessionId === void 0 ? {} : { sessionId });
-  if (!request) throw new Error("invalid_request");
+  if (!request) throw agentFailureError("invalid_request");
   let response;
   try {
     response = await import_electron4.ipcRenderer.invoke(MINIAPP_AGENT_SESSION, request);
   } catch {
-    throw new Error("runtime_unavailable");
+    throw agentFailureError("runtime_unavailable");
   }
   const result = parseMiniAppAgentSessionResult(response);
-  if (!result.ok) throw new Error(result.code);
-  if (!result.session && request.sessionId !== void 0) throw new Error("runtime_unavailable");
+  if (!result.ok) throw agentFailureError(result);
+  if (!result.session && request.sessionId !== void 0)
+    throw agentFailureError("runtime_unavailable");
   return result.session;
 }
+var deprecatedApiWarned = /* @__PURE__ */ new Set();
+function deprecatedAlias(id, replacement) {
+  return ((...args) => {
+    warnDeprecatedGlobal(id);
+    return replacement(...args);
+  });
+}
+function warnDeprecatedGlobal(id) {
+  if (deprecatedApiWarned.has(id)) return;
+  deprecatedApiWarned.add(id);
+  console.warn(miniAppDeprecationWarning(id, "window.miniapp."));
+  try {
+    import_electron4.ipcRenderer.send(MINIAPP_DEPRECATED_API, { id });
+  } catch {
+  }
+}
 async function invokeAgentTurn(channel, requestId, payload, options) {
-  if (inFlightAgentRequests.has(requestId)) throw new Error("busy");
+  if (inFlightAgentRequests.has(requestId)) throw agentFailureError("busy");
   const onEvent = typeof options?.onEvent === "function" ? options.onEvent : void 0;
   inFlightAgentRequests.add(requestId);
   const observe = onEvent !== void 0;
@@ -1447,7 +1628,7 @@ async function invokeAgentTurn(channel, requestId, payload, options) {
       try {
         response = await invoke2();
       } catch {
-        throw new Error("result_unknown");
+        throw agentFailureError("result_unknown");
       }
     }
   } finally {
@@ -1458,15 +1639,18 @@ async function invokeAgentTurn(channel, requestId, payload, options) {
   return result.result;
 }
 function agentFailureError(failure3) {
-  const error = new Error(failure3.code);
-  return failure3.reason ? Object.assign(error, { reason: failure3.reason }) : error;
+  const { code, reason, retryable } = typeof failure3 === "string" ? { code: failure3 } : failure3;
+  return miniAppPageFailure(code, {
+    ...reason ? { reason } : {},
+    retryable: isMiniAppAgentFailureRetryable({ code, retryable })
+  });
 }
 async function invokeAgentCall(channel, payload, parse) {
   let response;
   try {
     response = await import_electron4.ipcRenderer.invoke(channel, payload);
   } catch {
-    throw new Error("result_unknown");
+    throw agentFailureError("result_unknown");
   }
   const result = parse(response);
   if (!result.ok) throw agentFailureError(result);
@@ -1481,170 +1665,244 @@ var WINDOW_UPDATE_HIDDEN_FALLBACK_MS = 50;
 var windowGlobal = globalThis;
 if (process.isMainFrame) {
   const argv = Array.isArray(process.argv) ? process.argv : void 0;
-  const surfaceIdArgument = argv?.find(
-    (argument) => argument.startsWith(MINIAPP_SURFACE_ID_ARGUMENT_PREFIX)
-  );
-  const surfaceId = surfaceIdArgument ? surfaceIdArgument.slice(MINIAPP_SURFACE_ID_ARGUMENT_PREFIX.length) : "";
-  import_electron4.contextBridge.exposeInMainWorld("mcode", {
-    miniapp: {
-      message: {
-        // Only an individually confirmed draft append. Sent messages are never writable here.
-        async append(text) {
-          if (typeof text !== "string") {
-            throw new Error("invalid_request");
-          }
-          if (text.length > MINIAPP_COMPOSER_MAX_TEXT_LENGTH) {
-            throw new Error("text_too_large");
-          }
-          let response;
-          try {
-            response = await import_electron4.ipcRenderer.invoke(MINIAPP_COMPOSER_APPEND, { text });
-          } catch {
-            throw new Error("result_unknown");
-          }
-          const result = parseMiniAppComposerAppendResult(response);
-          if (!result) throw new Error("result_unknown");
-          if (!result.success) throw new Error(result.code);
-        }
+  const argument = (prefix) => argv?.find((value) => value.startsWith(prefix))?.slice(prefix.length);
+  const surfaceId = argument(MINIAPP_SURFACE_ID_ARGUMENT_PREFIX) ?? "";
+  const appendDraft = async (text) => {
+    if (typeof text !== "string") {
+      throw miniAppPageFailure("invalid_request");
+    }
+    if (text.length > MINIAPP_COMPOSER_MAX_TEXT_LENGTH) {
+      throw miniAppPageFailure("text_too_large");
+    }
+    let response;
+    try {
+      response = await import_electron4.ipcRenderer.invoke(MINIAPP_COMPOSER_APPEND, { text });
+    } catch {
+      throw miniAppPageFailure("result_unknown");
+    }
+    const result = parseMiniAppComposerAppendResult(response);
+    if (!result) throw miniAppPageFailure("result_unknown");
+    if (!result.success) throw miniAppPageFailure(result.code);
+  };
+  const miniapp = {
+    message: {
+      // Sent messages are never writable here; only an individually confirmed draft append.
+      append: deprecatedAlias("MINIAPP-DEP-005", appendDraft)
+    },
+    agent: {
+      // Identity is resolved by Main from this tab; the payload carries only text and session.
+      async run(input, options) {
+        const request = readMiniAppAgentRunRequest({
+          text: input?.text,
+          sessionId: input?.sessionId,
+          model: input?.model,
+          agent: input?.agent,
+          whenBusy: input?.whenBusy,
+          requestId: input?.requestId ?? `${agentRequestPrefix}-${++agentRequestSequence}`
+        });
+        if (!request) throw agentFailureError("invalid_request");
+        const { requestId, text, sessionId, model, agent, whenBusy } = request;
+        return invokeAgentTurn(
+          MINIAPP_AGENT_RUN,
+          requestId,
+          {
+            text,
+            ...sessionId !== void 0 ? { sessionId } : {},
+            ...model ? { model } : {},
+            ...agent !== void 0 ? { agent } : {},
+            ...whenBusy !== void 0 ? { whenBusy } : {}
+          },
+          options
+        );
       },
-      agent: {
-        // Identity is resolved by Main from this tab; the payload carries only text and session.
-        async run(input, options) {
-          const request = readMiniAppAgentRunRequest({
-            text: input?.text,
-            sessionId: input?.sessionId,
-            model: input?.model,
-            agent: input?.agent,
-            whenBusy: input?.whenBusy,
-            requestId: input?.requestId ?? `${agentRequestPrefix}-${++agentRequestSequence}`
-          });
-          if (!request) throw new Error("invalid_request");
-          const { requestId, text, sessionId, model, agent, whenBusy } = request;
-          return invokeAgentTurn(
-            MINIAPP_AGENT_RUN,
-            requestId,
-            {
-              text,
-              ...sessionId !== void 0 ? { sessionId } : {},
-              ...model ? { model } : {},
-              ...agent !== void 0 ? { agent } : {},
-              ...whenBusy !== void 0 ? { whenBusy } : {}
-            },
-            options
-          );
-        },
-        // AbortSignal cannot cross contextBridge, so cancellation is an explicit id-based call.
-        cancel(requestId) {
-          if (!inFlightAgentRequests.has(requestId)) return;
-          import_electron4.ipcRenderer.send(MINIAPP_AGENT_CANCEL, { requestId });
-        },
-        async reply(input) {
-          const request = readMiniAppAgentReplyRequest(input);
-          if (!request) throw new Error("invalid_request");
-          let response;
-          try {
-            response = await import_electron4.ipcRenderer.invoke(MINIAPP_AGENT_REPLY, request);
-          } catch {
-            throw new Error("result_unknown");
-          }
-          const result = parseMiniAppAgentReplyResult(response);
-          if (!result.ok) throw new Error(result.code);
-        },
-        async answer(input, options) {
-          const request = readMiniAppAgentAnswerRequest({
-            sessionId: input?.sessionId,
-            questionId: input?.questionId,
-            answers: input?.answers,
-            model: input?.model,
-            requestId: input?.requestId ?? `${agentRequestPrefix}-${++agentRequestSequence}`
-          });
-          if (!request) throw new Error("invalid_request");
-          const { requestId, sessionId, questionId, answers, model } = request;
-          return invokeAgentTurn(
-            MINIAPP_AGENT_ANSWER,
-            requestId,
-            { sessionId, questionId, answers, ...model ? { model } : {} },
-            options
-          );
-        },
-        // Shows one of this plugin's own sessions in the host chat's side panel.
-        async open(sessionId) {
-          const request = readMiniAppAgentOpenRequest({ sessionId });
-          if (!request) throw new Error("invalid_request");
-          let response;
-          try {
-            response = await import_electron4.ipcRenderer.invoke(MINIAPP_AGENT_OPEN, request);
-          } catch {
-            throw new Error("result_unknown");
-          }
-          const result = parseMiniAppAgentOpenResult(response);
-          if (!result.ok) throw new Error(result.code);
-        },
-        // The enabled models, the default, and the host chat's current model when there is one.
-        models() {
-          return invokeAgentCall(MINIAPP_AGENT_MODELS, {}, parseMiniAppAgentModelsResult);
-        },
-        agents() {
-          return invokeAgentCall(MINIAPP_AGENT_AGENTS, {}, parseMiniAppAgentAgentsResult);
-        },
-        // A session without a turn; `run({ sessionId })` continues it.
-        async create(input) {
-          const request = readMiniAppAgentCreateRequest(input ?? {});
-          if (!request) throw new Error("invalid_request");
-          return invokeAgentCall(MINIAPP_AGENT_CREATE, request, parseMiniAppAgentCreateResult);
-        },
-        // Need `session.read` for anything but this Mini App's own sessions.
-        observe: observeAgent,
-        sessions: listAgentSessions,
-        session: getAgentSession
+      // AbortSignal cannot cross contextBridge, so cancellation is an explicit id-based call.
+      cancel(requestId) {
+        if (!inFlightAgentRequests.has(requestId)) return;
+        import_electron4.ipcRenderer.send(MINIAPP_AGENT_CANCEL, { requestId });
       },
-      // Only `request`: listing and calling tools is Node `context.tool`.
-      tool: {
-        async request(names) {
-          if (windowGlobal.navigator?.userActivation?.isActive !== true) {
-            throw new Error("invalid_request");
-          }
-          if (!Array.isArray(names) || names.length === 0 || names.length > MINIAPP_TOOL_REQUEST_MAX_NAMES || !names.every((name) => typeof name === "string")) {
-            throw new Error("invalid_request");
-          }
-          let response;
-          try {
-            response = await import_electron4.ipcRenderer.invoke(MINIAPP_TOOL_REQUEST, { names: [...names] });
-          } catch {
-            throw new Error("result_unknown");
-          }
-          return readToolRequestResponse(response);
+      async reply(input) {
+        const request = readMiniAppAgentReplyRequest(input);
+        if (!request) throw agentFailureError("invalid_request");
+        let response;
+        try {
+          response = await import_electron4.ipcRenderer.invoke(MINIAPP_AGENT_REPLY, request);
+        } catch {
+          throw agentFailureError("result_unknown");
         }
+        const result = parseMiniAppAgentReplyResult(response);
+        if (!result.ok) throw agentFailureError(result);
       },
-      window: createMiniAppWindowHandle(surfaceId),
-      host: createMiniAppHostAPI({
-        isUserActivated: () => windowGlobal.navigator?.userActivation?.isActive === true,
-        onPageHide: (handler) => windowGlobal.addEventListener?.("pagehide", handler)
-      }),
-      files: createMiniAppFilesAPI({
-        onPageHide: (handler) => windowGlobal.addEventListener?.("pagehide", handler)
-      }),
-      // Requires `deviceAccess: ["microphone"]` and that switch on; Main decides per call.
-      speech: {
-        transcribe(input, options) {
-          return transcribeSpeech(input, options);
-        }
+      async answer(input, options) {
+        const request = readMiniAppAgentAnswerRequest({
+          sessionId: input?.sessionId,
+          questionId: input?.questionId,
+          answers: input?.answers,
+          model: input?.model,
+          requestId: input?.requestId ?? `${agentRequestPrefix}-${++agentRequestSequence}`
+        });
+        if (!request) throw agentFailureError("invalid_request");
+        const { requestId, sessionId, questionId, answers, model } = request;
+        return invokeAgentTurn(
+          MINIAPP_AGENT_ANSWER,
+          requestId,
+          { sessionId, questionId, answers, ...model ? { model } : {} },
+          options
+        );
       },
-      // Fixed per Host version; answers nothing about this Mini App's manifest or grants.
-      capabilities: {
-        has(name) {
-          return typeof name === "string" && hasMiniAppHostCapability(name);
+      // Shows one of this plugin's own sessions in the host chat's side panel.
+      async open(sessionId) {
+        const request = readMiniAppAgentOpenRequest({ sessionId });
+        if (!request) throw agentFailureError("invalid_request");
+        let response;
+        try {
+          response = await import_electron4.ipcRenderer.invoke(MINIAPP_AGENT_OPEN, request);
+        } catch {
+          throw agentFailureError("result_unknown");
         }
+        const result = parseMiniAppAgentOpenResult(response);
+        if (!result.ok) throw agentFailureError(result);
+      },
+      // The enabled models, the default, and the host chat's current model when there is one.
+      models() {
+        return invokeAgentCall(MINIAPP_AGENT_MODELS, {}, parseMiniAppAgentModelsResult);
+      },
+      list: listAgents,
+      /** @deprecated `agent.list`. */
+      agents: deprecatedAlias("MINIAPP-DEP-001", listAgents),
+      // A session without a turn; `run({ sessionId })` continues it.
+      async create(input) {
+        const request = readMiniAppAgentCreateRequest(input ?? {});
+        if (!request) throw agentFailureError("invalid_request");
+        return invokeAgentCall(MINIAPP_AGENT_CREATE, request, parseMiniAppAgentCreateResult);
+      },
+      /** @deprecated `session.observe`. */
+      observe: deprecatedAlias("MINIAPP-DEP-004", observeAgent),
+      /** @deprecated `session.list`. */
+      sessions: deprecatedAlias("MINIAPP-DEP-002", listAgentSessions),
+      /** @deprecated `session.get`. */
+      session: deprecatedAlias("MINIAPP-DEP-003", getAgentSession)
+    },
+    // The user's conversations; `session.read` for anything but this Mini App's own sessions.
+    session: {
+      list: listAgentSessions,
+      get: getAgentSession,
+      observe: observeAgent
+    },
+    // Only `request`: listing and calling tools is Node `context.tool`.
+    tool: {
+      async request(names) {
+        if (windowGlobal.navigator?.userActivation?.isActive !== true) {
+          throw miniAppPageFailure("invalid_request");
+        }
+        if (!Array.isArray(names) || names.length === 0 || names.length > MINIAPP_TOOL_REQUEST_MAX_NAMES || !names.every((name) => typeof name === "string")) {
+          throw miniAppPageFailure("invalid_request");
+        }
+        let response;
+        try {
+          response = await import_electron4.ipcRenderer.invoke(MINIAPP_TOOL_REQUEST, { names: [...names] });
+        } catch {
+          throw miniAppPageFailure("result_unknown");
+        }
+        return readToolRequestResponse(response);
+      }
+    },
+    window: createMiniAppWindowHandle(surfaceId),
+    host: createMiniAppHostAPI({
+      isUserActivated: () => windowGlobal.navigator?.userActivation?.isActive === true,
+      onPageHide: (handler) => windowGlobal.addEventListener?.("pagehide", handler),
+      appendDraft
+    }),
+    files: createMiniAppFilesAPI({
+      onPageHide: (handler) => windowGlobal.addEventListener?.("pagehide", handler)
+    }),
+    // Requires `deviceAccess: ["microphone"]` and that switch on; Main decides per call.
+    speech: {
+      transcribe(input, options) {
+        return transcribeSpeech(input, options);
+      }
+    },
+    // Fixed per Host version; answers nothing about this Mini App's manifest or grants.
+    capabilities: {
+      has(name) {
+        return typeof name === "string" && hasMiniAppCapability("page", name);
       }
     }
+  };
+  exposeMiniApp({
+    message: miniapp.message,
+    agent: miniapp.agent,
+    session: miniapp.session,
+    tool: miniapp.tool,
+    window: miniapp.window,
+    host: miniapp.host,
+    files: miniapp.files,
+    speech: miniapp.speech,
+    capabilities: miniapp.capabilities
   });
+}
+function exposeMiniApp(api) {
+  import_electron4.contextBridge.exposeInMainWorld("miniapp", api);
+  const legacy = {
+    ...api,
+    capabilities: {
+      has(name) {
+        return typeof name === "string" && hasMiniAppCapabilityOnAnySurface(name);
+      }
+    }
+  };
+  import_electron4.contextBridge.exposeInMainWorld("mcode", {
+    miniapp: warnOncePerMethod(legacy, "MINIAPP-DEP-006")
+  });
+}
+var LEGACY_FAILURE_NAMESPACES = /* @__PURE__ */ new Set(["host", "files"]);
+function warnOncePerMethod(api, id) {
+  const convert = (path, error) => {
+    if (!isMiniAppPageFailure(error)) return error;
+    const message = error.message === "permission_denied" ? "not_permitted" : error.message;
+    if (!LEGACY_FAILURE_NAMESPACES.has(path[0] ?? "")) {
+      return new Error(message);
+    }
+    return { code: message, message };
+  };
+  const convertArguments = (path, args) => {
+    const index = args.findIndex((arg) => typeof arg === "object" && arg !== null);
+    if (index < 0) return args;
+    const options = args[index];
+    const onError = options.onError;
+    if (typeof onError !== "function") return args;
+    const copy = [...args];
+    copy[index] = { ...options, onError: (error) => onError(convert(path, error)) };
+    return copy;
+  };
+  const settle = (path, result) => result instanceof Promise ? result.catch((error) => Promise.reject(convert(path, error))) : result;
+  const wrap = (value, path) => {
+    if (typeof value === "function") {
+      const call = value;
+      return function warnOnce(...args) {
+        warnDeprecatedGlobal(id);
+        try {
+          return settle(path, Reflect.apply(call, this, convertArguments(path, args)));
+        } catch (error) {
+          throw convert(path, error);
+        }
+      };
+    }
+    if (typeof value !== "object" || value === null) return value;
+    const copy = {};
+    for (const [name, entry] of Object.entries(value)) {
+      copy[name] = wrap(entry, [...path, name]);
+    }
+    return copy;
+  };
+  return wrap(api, []);
 }
 function readToolRequestResponse(response) {
   const value = response ?? {};
-  if (value.success === false && typeof value.code === "string") throw new Error(value.code);
+  if (value.success === false && typeof value.code === "string")
+    throw miniAppPageFailure(value.code);
   const permissions = value.permissions;
   if (value.success !== true || !permissions || typeof permissions !== "object" || !Object.values(permissions).every((verdict) => TOOL_PERMISSIONS.has(verdict))) {
-    throw new Error("result_unknown");
+    throw miniAppPageFailure("result_unknown");
   }
   return { ...permissions };
 }
@@ -1696,11 +1954,11 @@ function createMiniAppWindowHandle(surfaceId) {
     try {
       response = await import_electron4.ipcRenderer.invoke(channel, ...args);
     } catch {
-      throw new Error("result_unknown");
+      throw miniAppPageFailure("result_unknown");
     }
     const parsed = parseMiniAppWindowResult(response);
-    if (!parsed) throw new Error("result_unknown");
-    if (!parsed.success) throw new Error(parsed.code);
+    if (!parsed) throw miniAppPageFailure("result_unknown");
+    if (!parsed.success) throw miniAppPageFailure(parsed.code);
     return parsed.state;
   }
   async function dispatchUpdate(patch, userActivated) {
@@ -1731,17 +1989,17 @@ function createMiniAppWindowHandle(surfaceId) {
     }, WINDOW_STATE_POLL_INTERVAL_MS);
   }
   async function getState() {
-    if (!surfaceId) throw new Error("result_unknown");
+    if (!surfaceId) throw miniAppPageFailure("result_unknown");
     return invokeWindowIpc(MINIAPP_WINDOW_GET_STATE);
   }
   async function update(patch) {
-    if (!surfaceId) throw new Error("result_unknown");
+    if (!surfaceId) throw miniAppPageFailure("result_unknown");
     const parsed = parseMiniAppWindowPatch(patch);
-    if (!parsed.ok) throw new Error(parsed.code);
+    if (!parsed.ok) throw miniAppPageFailure(parsed.code);
     const validated = parsed.patch;
     const activated = hasActiveGesture();
     if (validated.mode !== void 0) {
-      if (!activated) throw new Error("not_permitted");
+      if (!activated) throw miniAppPageFailure("not_permitted");
       flushPendingFrame();
       return dispatchUpdate(validated, true);
     }
@@ -1757,12 +2015,12 @@ function createMiniAppWindowHandle(surfaceId) {
     });
   }
   async function focus() {
-    if (!surfaceId) throw new Error("result_unknown");
-    if (!hasActiveGesture()) throw new Error("not_permitted");
+    if (!surfaceId) throw miniAppPageFailure("result_unknown");
+    if (!hasActiveGesture()) throw miniAppPageFailure("not_permitted");
     await invokeWindowIpc(MINIAPP_WINDOW_FOCUS, { userActivated: true });
   }
   function onDidChangeState(listener) {
-    if (typeof listener !== "function") throw new Error("invalid_request");
+    if (typeof listener !== "function") throw miniAppPageFailure("invalid_request");
     const isFirstSubscriber = listeners.size === 0;
     listeners.add(listener);
     if (isFirstSubscriber) {

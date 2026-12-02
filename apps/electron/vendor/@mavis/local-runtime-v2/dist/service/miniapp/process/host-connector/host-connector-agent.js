@@ -1,4 +1,4 @@
-import { isMiniAppAgentPermissionDecision, isMiniAppAgentQuestionMode, readMiniAppAgentAnswers, readMiniAppAgentObserveTarget, readMiniAppAgentSessionDetail, readMiniAppAgentSessionList, } from '@mavis/shared/miniapp-surface';
+import { isMiniAppAgentPermissionDecision, isMiniAppAgentQuestionMode, miniAppPermissionVerdict, readMiniAppAgentAnswers, readMiniAppAgentObserveTarget, readMiniAppAgentSessionDetail, readMiniAppAgentSessionList, } from '@mavis/shared/miniapp-surface';
 import { isMiniAppAgentBusyReason, isMiniAppAgentWhenBusy, MINIAPP_AGENT_ERROR_CODES, MiniAppAgentError, } from '../../agent/contracts.js';
 import { readMiniAppAgentModelSelection } from '../../agent/model-selection.js';
 import { detach } from '../../../channel-system/settle.js';
@@ -7,6 +7,7 @@ import { HostConnectorProtocolError } from './host-connector-errors.js';
 import { hasExactKeys, isBoundedIdentifier, isRecord, } from './host-connector-wire.js';
 const AGENT_ERROR_MESSAGES = {
     NOT_PERMITTED: 'Mini App Agent access is not permitted',
+    PERMISSION_DENIED: 'The user switched this Agent permission off for the Mini App',
     BUSY: 'Mini App Agent is busy',
     SESSION_NOT_FOUND: 'Mini App Agent session was not found',
     INVALID_ARGUMENTS: 'Mini App Agent arguments are invalid',
@@ -342,9 +343,14 @@ export function createHostAgentSession(input) {
     /** Policy and lifecycle admission; answers the request itself when refused. */
     const admit = async (id) => {
         const gateway = input.gateway;
-        const refusal = !gateway || identity.agentPolicy?.kind !== 'allowlist'
-            ? agentWireError('NOT_PERMITTED')
-            : admissionError();
+        const declared = identity.agentPolicy?.kind === 'allowlist';
+        const refusal = (() => {
+            if (!declared)
+                return agentWireError(miniAppPermissionVerdict({ declared, enabled: false }));
+            if (!gateway)
+                return agentWireError('AGENT_UNAVAILABLE');
+            return admissionError();
+        })();
         if (refusal)
             await respondError(id, refusal);
         return refusal ? undefined : gateway;

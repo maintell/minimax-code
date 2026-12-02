@@ -44,6 +44,7 @@ export class BunnyStateTrace {
             cacheWriteTokens: 0,
             toolCalls: new Map(),
             deliveredTaskIds: [],
+            recallPointers: pointerCount(input.rendered.precheck),
             injection: input,
         });
         if (this.turns.size > MAX_TRACKED_TURNS)
@@ -78,7 +79,11 @@ export class BunnyStateTrace {
         if (stats)
             stats.toolCalls.set(tool, (stats.toolCalls.get(tool) ?? 0) + 1);
     }
-    /** Committed messages of a traced Turn: first output and usage. */
+    /**
+     * Messages a traced Turn appended to history: first output and usage. Only appends are
+     * counted. A replacement hands over the whole history again, earlier Turns included, so
+     * counting it would add their usage to this Turn's.
+     */
     committed(sessionId, turnId, messages) {
         const stats = this.turns.get(turnKey(sessionId, turnId));
         if (!stats)
@@ -105,8 +110,7 @@ export class BunnyStateTrace {
         const stats = this.turns.get(key);
         if (!stats)
             return undefined;
-        // What the Turn was given must be read before the injection is traced and dropped.
-        const recallPointers = pointerCount(stats.injection?.rendered.precheck);
+        const { recallPointers } = stats;
         // A Turn that never sent its main request still reports what it was given, first.
         this.emitInjection(facts.sessionId, facts.turnId);
         this.turns.delete(key);

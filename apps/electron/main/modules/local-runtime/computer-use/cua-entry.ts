@@ -23,6 +23,7 @@ if (parentPort) {
             exit: (code) => process.exit(code),
             onReady: () => parentPort.postMessage({ type: 'cua-ready', generation }),
             onPreviewTarget: (target) => parentPort.postMessage({ type: 'cua-preview-target', generation, target }),
+            onPreviewFrame: (frame) => parentPort.postMessage({ type: 'cua-preview-frame', generation, frame }),
             onOperation: ({ sessionId, turnId, requestId }, target) => parentPort.postMessage({
                 type: 'cua-operation',
                 generation,
@@ -39,6 +40,7 @@ if (parentPort) {
                 requestId,
             }),
             onRelease: (sessionId, turnId) => parentPort.postMessage({ type: 'cua-released', generation, sessionId, turnId }),
+            onShadowState: (state) => parentPort.postMessage({ type: 'cua-shadow-state', generation, state }),
             onActivityChange: (activeRequestCount) => parentPort.postMessage({
                 type: 'cua-activity',
                 version: 1,

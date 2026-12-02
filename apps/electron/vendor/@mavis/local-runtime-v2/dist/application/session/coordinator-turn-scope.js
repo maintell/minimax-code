@@ -9,13 +9,16 @@ export function scopeToCoordinatorSessions(extension, ownership) {
 /**
  * A coordinator's per-Turn extensions, judged without a read: the execution
  * reminder on every Session a coordinator assigned a task to, a coordinator
- * Agent's own Session included; the round budget on a coordinator Agent's own
- * Sessions.
+ * Agent's own Session included; the round budget and the first-lookup dispatch
+ * check on a coordinator Agent's own Sessions.
  */
 export function scopeCoordinatorTurnExtensions(ownership, extensions) {
     return [
         scopeAgentExtension(extensions.executionReminder, (turn) => ownership.isAssignedTask(turn.sessionId)),
         scopeToCoordinatorSessions(extensions.roundBudget, ownership),
+        ...(extensions.firstLookupDispatchCheck
+            ? [scopeToCoordinatorSessions(extensions.firstLookupDispatchCheck, ownership)]
+            : []),
     ];
 }
 /** Sessions whose Agent is remembered; each Session's Agent is fixed when it is created. */

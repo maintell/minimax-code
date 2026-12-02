@@ -1,5 +1,5 @@
 import { boundaryNotFound } from './history-mutation-error.js';
-import { assistantToolCallIds, createContinuationRecord, createHiddenContextBoundaryRecord, findHistoryArtifact, historyRecords, snapshotsBefore, toolResultCallId, unique, withoutSourceBackgroundReminders, withoutUnpairedToolCalls, } from './history-records.js';
+import { assistantToolCallIds, createContinuationRecord, createHiddenContextBoundaryRecord, findHistoryArtifact, findIndexedHistoryArtifact, historyRecords, indexedSnapshotsBefore, loadIndexedHistoryArtifact, snapshotsBefore, toolResultCallId, unique, withoutSourceBackgroundReminders, withoutUnpairedToolCalls, } from './history-records.js';
 /** Inclusive boundaries win over the legacy exclusive user boundary. */
 export function forkBoundary(input) {
     return input.throughMessageId ?? input.throughAssistantMessageId ?? input.beforeUserMessageId;
@@ -13,13 +13,33 @@ export function selectForkPrefix(input, source) {
     const artifact = findHistoryArtifact(source, boundary, Boolean(input.throughMessageId));
     if (!artifact)
         boundaryNotFound(boundary);
+    return {
+        source,
+        artifact,
+        boundary,
+        prefix: sliceSelectedPrefix(artifact.records, boundary, input),
+    };
+}
+export async function selectIndexedForkPrefix(input, source) {
+    const boundary = forkBoundary(input);
+    const located = findIndexedHistoryArtifact(source, boundary, Boolean(input.throughMessageId));
+    if (!located)
+        boundaryNotFound(boundary);
+    const artifact = await loadIndexedHistoryArtifact(source, located);
+    return {
+        source,
+        artifact,
+        boundary,
+        prefix: sliceSelectedPrefix(artifact.records, boundary, input),
+    };
+}
+function sliceSelectedPrefix(records, boundary, input) {
     const index = boundary
-        ? artifact.records.findIndex((record) => record.message_id === boundary)
-        : artifact.records.length;
+        ? records.findIndex((record) => record.message_id === boundary)
+        : records.length;
     if (index < 0)
         boundaryNotFound(boundary);
-    const prefix = withoutUnpairedToolCalls(withoutSourceBackgroundReminders(artifact.records.slice(0, forkPrefixEnd(artifact.records, index, input))));
-    return { source, artifact, boundary, prefix };
+    return withoutUnpairedToolCalls(withoutSourceBackgroundReminders(records.slice(0, forkPrefixEnd(records, index, input))));
 }
 function forkPrefixEnd(records, index, input) {
     if (input.throughMessageId)
@@ -46,12 +66,16 @@ function assistantBoundaryEnd(records, index) {
     return end;
 }
 export function planFork(input, selected) {
-    // Filter only the selected active prefix, including forks into an archive.
-    const snapshots = snapshotsBefore(selected.source, selected.artifact.generation);
+    return buildPlannedFork(input, selected.artifact.generation, selected.prefix, snapshotsBefore(selected.source, selected.artifact.generation));
+}
+export function planIndexedFork(input, selected) {
+    return buildPlannedFork(input, selected.artifact.generation, selected.prefix, indexedSnapshotsBefore(selected.source, selected.artifact.generation));
+}
+function buildPlannedFork(input, generation, prefix, snapshots) {
     return {
-        generation: selected.artifact.generation,
+        generation,
         active: [
-            ...selected.prefix,
+            ...prefix,
             ...(input.continuation
                 ? [createContinuationRecord(input.operationId, input.continuation)]
                 : []),
@@ -60,7 +84,7 @@ export function planFork(input, selected) {
                 : []),
         ],
         snapshots,
-        retainedTurnIds: unique(historyRecords(snapshots, selected.prefix).map((record) => record.turn_id)),
+        retainedTurnIds: unique(historyRecords(snapshots, prefix).map((record) => record.turn_id)),
     };
 }
 //# sourceMappingURL=fork-plan.js.map

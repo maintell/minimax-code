@@ -1,4 +1,6 @@
 import { PluginSystemError } from '../../errors.js';
+import { isPublicationSuperseded, officialPublicationOptions, } from '../../publication.js';
+import { deferred, ignoreFailure } from '../../plugin-system-helpers.js';
 const DEFAULT_AUTH_BARRIER_TIMEOUT_MS = 5_000;
 export function resolveOfficialPluginAuthState(auth) {
     if (auth?.authState === 'pending')
@@ -107,7 +109,7 @@ async function prepareOfficialFull(input) {
     await input.reconciler.reconcile(input.scope, input.shouldCommit);
     return undefined;
 }
-export async function prepareOfficialFullState(input) {
+async function prepareOfficialFullState(input) {
     if (!input.scope || !input.reconciler)
         return undefined;
     const startedAt = Date.now();
@@ -134,14 +136,14 @@ export async function prepareOfficialFullState(input) {
         return undefined;
     }
 }
-export function handleIncompleteOfficialSync(input) {
+function handleIncompleteOfficialSync(input) {
     if (input.trigger === 'startup') {
         input.scheduleRecovery();
         return;
     }
     throw new PluginSystemError('OFFICIAL_SYNC_INCOMPLETE', `official Plugin sync could not prepare ${input.failedPackageCount} package(s)`);
 }
-export async function decidePreparedOfficialSync(input) {
+async function decidePreparedOfficialSync(input) {
     if (input.unavailable) {
         await input.prepared?.abort();
         return 'complete';
@@ -158,7 +160,7 @@ export async function decidePreparedOfficialSync(input) {
     }
     return 'proceed';
 }
-export async function waitForOfficialPublication(input) {
+async function waitForOfficialPublication(input) {
     try {
         await input.completion;
         return 'complete';
@@ -166,6 +168,87 @@ export async function waitForOfficialPublication(input) {
     catch (error) {
         if (isSuperseded(error) && input.requestedScopeKey === input.currentScopeKey())
             return 'retry';
+        throw error;
+    }
+}
+export async function runOfficialSynchronizationAttempt(input) {
+    const expectedOfficialRevision = input.officialStateRevision();
+    const expectedLocalRevision = input.localStateRevision();
+    const prepared = await prepareOfficialFullState({
+        reconciler: input.reconciler,
+        scope: input.scope,
+        isCurrentScope: input.isCurrentScope,
+        signal: input.signal,
+        trigger: input.trigger,
+        record: input.recordMetric,
+        scheduleRecovery: input.scheduleRecovery,
+    });
+    const decision = await decidePreparedOfficialSync({
+        unavailable: input.isDisposed() || input.requestedScopeKey !== input.desiredScopeKey(),
+        forcePublication: input.forcePublication,
+        revisionChanged: expectedOfficialRevision !== input.officialStateRevision(),
+        cachedRestoreCurrent: input.cachedRestoreCurrent(),
+        prepared,
+    });
+    if (decision !== 'proceed') {
+        if (decision === 'complete' && prepared?.incomplete) {
+            handleIncompleteOfficialSync({
+                trigger: input.trigger,
+                failedPackageCount: prepared.failedPackageCount,
+                scheduleRecovery: input.scheduleRecovery,
+            });
+        }
+        return decision;
+    }
+    const publication = await prepareOfficialSyncPublication(input, prepared);
+    if (!publication)
+        return 'retry';
+    const queued = await input.enqueuePublication({
+        expectedOfficialRevision,
+        expectedLocalRevision,
+        next: publication.next,
+        publication: publication.pending,
+    });
+    if (!queued) {
+        await ignoreFailure(publication.pending.cancel?.());
+        return 'retry';
+    }
+    const outcome = await waitForOfficialPublication({
+        completion: publication.completion.promise,
+        requestedScopeKey: input.requestedScopeKey,
+        currentScopeKey: input.desiredScopeKey,
+    });
+    if (outcome !== 'complete')
+        return outcome;
+    input.invalidatePreview();
+    if (prepared?.incomplete) {
+        handleIncompleteOfficialSync({
+            trigger: input.trigger,
+            failedPackageCount: prepared.failedPackageCount,
+            scheduleRecovery: input.scheduleRecovery,
+        });
+        return 'complete';
+    }
+    input.markRecoverySucceeded();
+    return 'complete';
+}
+async function prepareOfficialSyncPublication(input, prepared) {
+    let next;
+    try {
+        next = await input.buildSnapshot(prepared);
+    }
+    catch (error) {
+        await prepared?.abort();
+        throw error;
+    }
+    const completion = deferred();
+    try {
+        const pending = await input.preparePublication(next, officialPublicationOptions(prepared, completion, () => new PluginSystemError('SCOPE_CHANGED', 'official Plugin identity changed')));
+        return { next, pending, completion };
+    }
+    catch (error) {
+        if (isPublicationSuperseded(error) && !input.isDisposed())
+            return undefined;
         throw error;
     }
 }

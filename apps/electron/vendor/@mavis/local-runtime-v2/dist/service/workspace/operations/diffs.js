@@ -1,6 +1,7 @@
 import { WorkspaceGitSnapshotChangedError } from '../contracts.js';
 import { gitDiffArgs, gitDiffScopes } from './changes.js';
 import { git, requireGitSuccess } from './git-process.js';
+import { normalizeGitActionPath } from './mutations.js';
 import { isKnownBinaryExtension, readWorkspaceFile } from './filesystem/workspace-path.js';
 export async function getWorkspaceFileDiff(manager, workspace, filePath, options = {}) {
     const scope = options.scope ?? 'all';
@@ -140,7 +141,7 @@ async function readWorkspaceTextFileFromGitIndex(workspace, filePath) {
         return undefined;
     let normalizedPath;
     try {
-        normalizedPath = normalizeGitPath(filePath);
+        normalizedPath = normalizeGitActionPath(filePath);
     }
     catch {
         return undefined;
@@ -241,19 +242,6 @@ function parseRawDiffPaths(raw) {
         }
     }
     return paths;
-}
-function normalizeGitPath(filePath) {
-    const normalized = filePath.trim().replace(/\\/gu, '/');
-    // Git emits repo-relative paths; reject POSIX ("/x") and Windows drive
-    // ("C:/x") absolute forms plus parent escapes before they reach callers.
-    if (!normalized ||
-        normalized.includes('\0') ||
-        normalized.startsWith('/') ||
-        /^[A-Za-z]:/u.test(normalized) ||
-        normalized.startsWith('../')) {
-        throw new Error(`Invalid git path: ${filePath}`);
-    }
-    return normalized;
 }
 function isTextContent(content) {
     return !/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F\uFFFD]/u.test(content);

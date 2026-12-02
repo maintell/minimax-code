@@ -368,6 +368,21 @@ export class DefaultMiniAppSupervisor {
             loopbackToken: runtime.loopbackToken,
         };
     }
+    servingToolGrant(pluginId) {
+        if (this.closed || this.disabled.has(pluginId) || this.quarantined.has(pluginId)) {
+            return undefined;
+        }
+        const generation = this.active.get(pluginId);
+        const runtime = generation?.accepting ? generation.runtime : undefined;
+        const processGeneration = generation?.view.processGeneration;
+        if (!runtime || !processGeneration || processGeneration !== runtime.processGeneration) {
+            return undefined;
+        }
+        return {
+            declared: generation.candidate.toolPolicy?.kind === 'allowlist',
+            processGeneration,
+        };
+    }
     prepareStop(pluginId, options = {}) {
         this.assertOpen();
         const existing = this.preparations.get(pluginId);

@@ -92,6 +92,7 @@ export async function createRuntimePromptSessionSupport(input) {
             promptSnapshots,
             globalInstructions,
             quotaAutoResume: quotaAutoResume.turnObserver,
+            ...(input.turnCapabilities ? { turnCapabilities: input.turnCapabilities } : {}),
         },
     }));
     return {

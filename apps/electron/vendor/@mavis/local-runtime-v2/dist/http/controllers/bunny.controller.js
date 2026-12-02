@@ -1,5 +1,5 @@
 import { AssignmentCursorError } from '../../service/assignment/index.js';
-import { isBunnyPermissionMode, BunnyBackupNotFoundError, BunnyTaskModelInvalidError, } from '../../service/bunny/index.js';
+import { isBunnyPermissionMode, BunnyBackupNotFoundError, BunnyTaskModelInvalidError, BunnyMessageReactionError, BunnyReadStateError, } from '../../service/bunny/index.js';
 import { WorkingStateError, } from '../../service/working-state/index.js';
 import { toAssignmentStateView } from '../../application/session/wire.js';
 import { BunnyControllerBase } from '../generated/bunny-controller-base.gen.js';
@@ -13,6 +13,8 @@ export class BunnyController extends BunnyControllerBase {
     trace;
     store;
     taskTelemetry;
+    messageReactions;
+    readStates;
     constructor(owners = {}) {
         super();
         this.bunny = owners.bunny;
@@ -21,6 +23,53 @@ export class BunnyController extends BunnyControllerBase {
         this.trace = owners.trace;
         this.store = owners.store;
         this.taskTelemetry = owners.taskTelemetry;
+        this.messageReactions = owners.messageReactions;
+        this.readStates = owners.readStates;
+    }
+    // Per-reply read state of Bunny's main conversation, one copy per (account, conversation).
+    async getBunnyReadState(_context, request) {
+        const readStates = this.requireOwner(this.readStates, 'BUNNY_UNAVAILABLE', BUNNY_UNAVAILABLE);
+        for (const [field, value] of [
+            ['user_id', request.userId],
+            ['session_id', request.sessionId],
+        ])
+            if (typeof value !== 'string' || !value.trim())
+                throw new AppError(400, 'INVALID_ARGUMENTS', `${field} is required`);
+        if (this.nothingStored())
+            return {};
+        return readStateErrors(() => {
+            const { state, sessionObservedThroughMs } = readStates.get(request.userId, request.sessionId);
+            return {
+                ...(state ? { state: toReadStateView(state) } : {}),
+                ...(sessionObservedThroughMs ? { sessionObservedThroughMs } : {}),
+            };
+        });
+    }
+    async saveBunnyReadState(_context, request) {
+        const readStates = this.requireOwner(this.readStates, 'BUNNY_UNAVAILABLE', BUNNY_UNAVAILABLE);
+        const saved = await readStateErrors(() => this.persisted('BUNNY_UNAVAILABLE', BUNNY_UNAVAILABLE, () => readStates.save(request)));
+        return { conflict: saved.conflict, state: toReadStateView(saved.state) };
+    }
+    // The user's emoji on Bunny's replies in its main conversation; stored and shown only for now.
+    async listBunnyMessageReactions(_context, request) {
+        const reactions = this.requireOwner(this.messageReactions, 'BUNNY_UNAVAILABLE', BUNNY_UNAVAILABLE);
+        if (typeof request.sessionId !== 'string' || !request.sessionId.trim())
+            throw new AppError(400, 'INVALID_ARGUMENTS', 'session_id is required');
+        if (this.nothingStored())
+            return { reactions: [] };
+        return { reactions: reactions.list(request.sessionId).map(toMessageReactionView) };
+    }
+    async setBunnyMessageReaction(_context, request) {
+        const reactions = this.requireOwner(this.messageReactions, 'BUNNY_UNAVAILABLE', BUNNY_UNAVAILABLE);
+        try {
+            const reaction = await this.persisted('BUNNY_UNAVAILABLE', BUNNY_UNAVAILABLE, () => reactions.set(request));
+            return reaction ? { reaction: toMessageReactionView(reaction) } : {};
+        }
+        catch (error) {
+            if (error instanceof BunnyMessageReactionError)
+                throw new AppError(error.status, error.code, error.message);
+            throw error;
+        }
     }
     // "近期约定": the user's side of the working-state ledger; every write is author=user.
     listWorkingStateEntries(_context, request) {
@@ -252,6 +301,27 @@ function toWorkingStateEntryView(entry) {
         updatedAtMs: entry.updatedAtMs,
         ...(entry.closedAtMs === undefined ? {} : { closedAtMs: entry.closedAtMs }),
     };
+}
+function toMessageReactionView(reaction) {
+    return {
+        messageId: reaction.messageId,
+        partId: reaction.partId,
+        emoji: reaction.emoji,
+        updatedAtMs: reaction.updatedAtMs,
+    };
+}
+function toReadStateView(state) {
+    return { stateJson: state.stateJson, revision: state.revision, updatedAtMs: state.updatedAtMs };
+}
+async function readStateErrors(run) {
+    try {
+        return await run();
+    }
+    catch (error) {
+        if (error instanceof BunnyReadStateError)
+            throw new AppError(error.status, error.code, error.message);
+        throw error;
+    }
 }
 /** A task model the Runtime cannot resolve is refused with its reason, not saved. */
 async function saveTaskModel(bunny, model) {

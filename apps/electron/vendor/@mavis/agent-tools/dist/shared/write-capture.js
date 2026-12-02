@@ -172,7 +172,9 @@ export function createCapturingWriteOperations(options = {}) {
     const captures = new Map();
     const operations = {
         realpath: (path) => fs.realpath(path),
-        mkdir: (dir) => fs.mkdir(dir, { recursive: true }).then(() => { }),
+        mkdir: fs.writesCreateParents
+            ? async () => { }
+            : (dir) => fs.mkdir(dir, { recursive: true }).then(() => { }),
         async writeFile(absolutePath, content) {
             let probe;
             try {

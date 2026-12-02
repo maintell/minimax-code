@@ -7,12 +7,147 @@ import path from "path";
 import { randomUUID } from "node:crypto";
 import { Notification, app, ipcMain } from "electron";
 import { IPC_CHANNELS } from "../config/constants";
-import { getMainWindow } from "../windows";
+import { getMainWindow, windowManager } from "../windows";
 import { isDev } from "../config/env";
 import { NotificationClickPayloadStore } from "./notification-click-payloads";
+const MAX_RETAINED_NOTIFICATIONS = 100;
+const ACTIVATION_DEDUP_WINDOW_MS = 2000;
+const MAX_RECENT_ACTIVATIONS = 100;
+const PENDING_CLICK_TTL_MS = 60000;
 const retainedNotifications = new Map();
+const recentlyActivatedIds = new Map();
+const windowsAwaitingLoad = new WeakSet();
 let payloadStore;
 let notificationRestorePromise = Promise.resolve();
+let pendingClick;
+let hasObservedInitialWindow = false;
+let windowCreatedListenerInstalled = false;
+function setPendingClick(payload) {
+    pendingClick = payload ? { payload, createdAt: Date.now() } : undefined;
+}
+function readValidPendingClick() {
+    if (!pendingClick)
+        return undefined;
+    if (Date.now() - pendingClick.createdAt > PENDING_CLICK_TTL_MS) {
+        pendingClick = undefined;
+        return undefined;
+    }
+    return pendingClick;
+}
+function sanitizeAndEscapeXml(value) {
+    let out = '';
+    for (const ch of value) {
+        const code = ch.codePointAt(0);
+        if (code === undefined)
+            continue;
+        const validXmlChar = code === 0x09 ||
+            code === 0x0a ||
+            code === 0x0d ||
+            (code >= 0x20 && code <= 0xd7ff) ||
+            (code >= 0xe000 && code <= 0xfffd) ||
+            (code >= 0x10000 && code <= 0x10ffff);
+        if (!validXmlChar)
+            continue;
+        switch (ch) {
+            case '&':
+                out += '&amp;';
+                break;
+            case '<':
+                out += '&lt;';
+                break;
+            case '>':
+                out += '&gt;';
+                break;
+            case '"':
+                out += '&quot;';
+                break;
+            case "'":
+                out += '&apos;';
+                break;
+            default:
+                out += ch;
+        }
+    }
+    return out;
+}
+/**
+ * 构建带显式 launch 参数的 Windows Toast XML，使通知进入系统通知中心或应用冷启动后，
+ * Electron 的 Notification.handleActivation 仍能根据 tag 找回对应会话跳转参数。
+ */
+export function buildWindowsToastXml(options) {
+    const launch = new URLSearchParams({ type: 'click', tag: options.id }).toString();
+    const textXml = !options.title || !options.body
+        ? `<text>${sanitizeAndEscapeXml(options.title || options.body || '[no message]')}</text>`
+        : `<text>${sanitizeAndEscapeXml(options.title)}</text><text>${sanitizeAndEscapeXml(options.body)}</text>`;
+    const imageXml = options.iconPath
+        ? `<image id="1" placement="appLogoOverride" hint-crop="none" src="${sanitizeAndEscapeXml(options.iconPath)}"/>`
+        : '';
+    const audioXml = options.silent ? '<audio silent="true"/>' : '';
+    return (`<toast launch="${sanitizeAndEscapeXml(launch)}" activationType="foreground">` +
+        '<visual><binding template="ToastGeneric">' +
+        textXml +
+        imageXml +
+        '</binding></visual>' +
+        audioXml +
+        '</toast>');
+}
+function parseWindowsActivationNotificationId(details) {
+    if (!details)
+        return { shouldHandle: false };
+    if (details.type && details.type !== 'click')
+        return { shouldHandle: false };
+    const rawArgs = typeof details.arguments === 'string' ? details.arguments.trim() : '';
+    if (!rawArgs)
+        return { shouldHandle: true };
+    const params = new URLSearchParams(rawArgs);
+    const launchType = params.get('type');
+    if (launchType && launchType !== 'click')
+        return { shouldHandle: false };
+    const tag = params.get('tag')?.trim();
+    return { shouldHandle: true, ...(tag ? { id: tag } : {}) };
+}
+function pruneRecentActivations(now) {
+    for (const [key, timestamp] of recentlyActivatedIds) {
+        if (now - timestamp > ACTIVATION_DEDUP_WINDOW_MS) {
+            recentlyActivatedIds.delete(key);
+        }
+    }
+}
+function wasRecentlyActivated(id) {
+    const now = Date.now();
+    pruneRecentActivations(now);
+    return recentlyActivatedIds.has(id);
+}
+function markRecentlyActivated(id) {
+    const now = Date.now();
+    pruneRecentActivations(now);
+    recentlyActivatedIds.set(id, now);
+    while (recentlyActivatedIds.size > MAX_RECENT_ACTIVATIONS) {
+        const oldest = recentlyActivatedIds.keys().next().value;
+        if (oldest === undefined)
+            return;
+        recentlyActivatedIds.delete(oldest);
+    }
+}
+function releaseNotification(id, options = {}) {
+    const entry = retainedNotifications.get(id);
+    if (entry) {
+        entry.detachListeners();
+        retainedNotifications.delete(id);
+    }
+    if (options.deletePayload !== false) {
+        payloadStore?.delete(id);
+    }
+}
+function trimRetainedNotifications() {
+    while (retainedNotifications.size > MAX_RETAINED_NOTIFICATIONS) {
+        const oldestId = retainedNotifications.keys().next().value;
+        if (oldestId === undefined)
+            return;
+        // 保留持久化 payload，交给 Notification.handleActivation 在通知中心点击时解析。
+        releaseNotification(oldestId, { deletePayload: false });
+    }
+}
 /**
  * 显示系统通知
  */
@@ -46,12 +181,16 @@ async function showNotification(options) {
         }
     }
     const id = `mavis-notification-${randomUUID()}`;
+    const toastXml = process.platform === 'win32'
+        ? buildWindowsToastXml({ id, title, body, iconPath, silent })
+        : undefined;
     const notification = new Notification({
         id,
         title,
         body,
         silent,
         ...(iconPath ? { icon: iconPath } : {}),
+        ...(toastXml ? { toastXml } : {}),
     });
     if (data)
         payloadStore?.put(id, data);
@@ -60,29 +199,171 @@ async function showNotification(options) {
 }
 function retainNotification(notification, data) {
     const id = notification.id;
-    retainedNotifications.set(id, notification);
-    const release = () => {
-        retainedNotifications.delete(id);
-        payloadStore?.delete(id);
+    retainedNotifications.get(id)?.detachListeners();
+    const onClick = () => {
+        if (wasRecentlyActivated(id)) {
+            releaseNotification(id);
+            return;
+        }
+        markRecentlyActivated(id);
+        const payload = data ?? payloadStore?.get(id);
+        releaseNotification(id);
+        activateAndDispatch(payload);
     };
-    notification.on('click', () => {
-        activateAndDispatch(data);
-        release();
-    });
-    notification.on('close', release);
-    notification.on('failed', release);
+    const onClose = (details) => {
+        // Windows 横幅展示约 5 秒超时进入系统通知中心时会触发 close(reason='timedOut')，
+        // 此时通知仍留在通知中心等待用户点击，不能提前释放引用或删除跳转参数。
+        if (process.platform === 'win32' && details?.reason === 'timedOut') {
+            return;
+        }
+        releaseNotification(id);
+    };
+    const onFailed = () => {
+        releaseNotification(id);
+    };
+    const detachListeners = () => {
+        notification.removeListener('click', onClick);
+        notification.removeListener('close', onClose);
+        notification.removeListener('failed', onFailed);
+    };
+    retainedNotifications.set(id, { notification, detachListeners });
+    trimRetainedNotifications();
+    notification.on('click', onClick);
+    notification.on('close', onClose);
+    notification.on('failed', onFailed);
 }
-function activateAndDispatch(data) {
-    const win = getMainWindow();
-    if (!win || win.isDestroyed())
+function isSignedOutWindow(win) {
+    const winId = win.id;
+    const type = (typeof winId === 'number' ? windowManager?.getTypeByWindowId?.(winId) : null) ??
+        windowManager?.getWindowType?.() ??
+        null;
+    return type === 'login' || type === 'onboarding';
+}
+function isWebContentsLoaded(webContents) {
+    if (webContents.isDestroyed())
+        return false;
+    if (typeof webContents.isLoading === 'function' && webContents.isLoading())
+        return false;
+    if (typeof webContents.getURL === 'function' && webContents.getURL() === '')
+        return false;
+    return true;
+}
+function focusWindow(win) {
+    if (win.isDestroyed())
         return;
     if (win.isMinimized())
         win.restore();
     win.show();
     win.focus();
-    if (data && !win.webContents.isDestroyed()) {
-        win.webContents.send(IPC_CHANNELS.NOTIFICATION_CLICK, data);
+}
+function flushPendingClickToWindow(win) {
+    const currentPending = readValidPendingClick();
+    if (!currentPending)
+        return;
+    if (win.isDestroyed() || win.webContents.isDestroyed())
+        return;
+    if (isSignedOutWindow(win)) {
+        setPendingClick(undefined);
+        return;
     }
+    if (win !== getMainWindow())
+        return;
+    if (!isWebContentsLoaded(win.webContents)) {
+        scheduleFlushWhenWindowLoads(win);
+        return;
+    }
+    setPendingClick(undefined);
+    win.webContents.send(IPC_CHANNELS.NOTIFICATION_CLICK, currentPending.payload);
+}
+function scheduleFlushWhenWindowLoads(win) {
+    if (win.isDestroyed() || win.webContents.isDestroyed())
+        return;
+    if (windowsAwaitingLoad.has(win))
+        return;
+    windowsAwaitingLoad.add(win);
+    const onLoaded = () => {
+        windowsAwaitingLoad.delete(win);
+        flushPendingClickToWindow(win);
+    };
+    const onClosed = () => {
+        windowsAwaitingLoad.delete(win);
+        win.webContents?.removeListener?.('did-finish-load', onLoaded);
+        // 主窗口在加载完成前即被关闭时同步清空暂存载荷，避免遗留到后续新建窗口或跨账号恢复；
+        // 非主窗口（如辅助弹窗）关闭时保留正在加载的主窗口暂存载荷。
+        const currentMain = getMainWindow();
+        if (!currentMain || currentMain === win || currentMain.isDestroyed()) {
+            setPendingClick(undefined);
+        }
+    };
+    win.webContents.once?.('did-finish-load', onLoaded);
+    win.once?.('closed', onClosed);
+}
+function setupWindowCreatedObserver() {
+    if (windowCreatedListenerInstalled || typeof app.on !== 'function')
+        return;
+    windowCreatedListenerInstalled = true;
+    app.on('browser-window-created', (_event, win) => {
+        hasObservedInitialWindow = true;
+        if (!readValidPendingClick())
+            return;
+        scheduleFlushWhenWindowLoads(win);
+    });
+}
+function activateAndDispatch(data) {
+    const win = getMainWindow();
+    if (!win || win.isDestroyed()) {
+        setPendingClick(data);
+        const capturedPending = pendingClick;
+        // 冷启动阶段 setupNotificationIPC 早于 auth-bootstrap 与 initial-window-activate，
+        // 由原启动流程建窗并在 did-finish-load 后补发；运行期若主窗口已不存在则主动重建。
+        if (hasObservedInitialWindow) {
+            void Promise.resolve(windowManager?.createInitialWindow?.()).catch((error) => {
+                console.warn('[Notification] Failed to recreate window for notification click:', error);
+                if (pendingClick === capturedPending) {
+                    setPendingClick(undefined);
+                }
+            });
+        }
+        return;
+    }
+    focusWindow(win);
+    if (isSignedOutWindow(win) || !data || win.webContents.isDestroyed()) {
+        setPendingClick(undefined);
+        return;
+    }
+    if (isWebContentsLoaded(win.webContents)) {
+        setPendingClick(undefined);
+        win.webContents.send(IPC_CHANNELS.NOTIFICATION_CLICK, data);
+        return;
+    }
+    setPendingClick(data);
+    scheduleFlushWhenWindowLoads(win);
+}
+function setupWindowsNotificationActivation() {
+    if (process.platform !== 'win32')
+        return;
+    // Electron 仅在首次访问 NotificationPresenter 时注册 Windows COM Toast Activator
+    // （CoRegisterClassObject）。冷启动由通知拉起时必须立即触发注册，否则系统 COM 激活会超时。
+    if (!Notification.isSupported())
+        return;
+    const handleActivation = Notification.handleActivation;
+    if (typeof handleActivation !== 'function')
+        return;
+    handleActivation.call(Notification, (details) => {
+        const parsed = parseWindowsActivationNotificationId(details);
+        if (!parsed.shouldHandle)
+            return;
+        if (!parsed.id) {
+            activateAndDispatch(undefined);
+            return;
+        }
+        if (wasRecentlyActivated(parsed.id))
+            return;
+        markRecentlyActivated(parsed.id);
+        const payload = payloadStore?.get(parsed.id);
+        releaseNotification(parsed.id);
+        activateAndDispatch(payload);
+    });
 }
 async function restoreDeliveredNotifications() {
     if (process.platform !== 'darwin')
@@ -106,7 +387,12 @@ async function restoreDeliveredNotifications() {
  * 设置通知 IPC 处理器
  */
 export function setupNotificationIPC() {
+    setPendingClick(undefined);
+    const existingWindow = getMainWindow();
+    hasObservedInitialWindow = Boolean(existingWindow && !existingWindow.isDestroyed());
     payloadStore = new NotificationClickPayloadStore(path.join(app.getPath('userData'), 'notification-click-payloads.json'));
+    setupWindowCreatedObserver();
+    setupWindowsNotificationActivation();
     ipcMain.handle(IPC_CHANNELS.NOTIFICATION_SHOW, async (_event, options) => {
         try {
             // Keep startup non-blocking while preventing history cleanup from racing a new delivery.

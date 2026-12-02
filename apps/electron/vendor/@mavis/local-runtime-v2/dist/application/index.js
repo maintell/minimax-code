@@ -4,7 +4,7 @@ export { createRuntimePluginHookAuthNotifier, createRuntimePluginHookConfig, } f
 export { AgentApplication, createAgentSessionPorts, createRuntimeAgentApplication, } from './agent/agent-application.js';
 export { createV2AgentExecutionSource } from './agent/execution-source.js';
 export { createV2AgentProfileSource, isCommandLineRuntimeOwner } from './agent/profile-source.js';
-export { createRuntimeBrowserUseComposition, ownsElectronRuntimeCapabilities, ownsScheduledRuntimeCapabilities, } from './agent/runtime-browser-use-composition.js';
+export { createRuntimeBrowserUseComposition, ownsElectronRuntimeCapabilities, ownsMemoryV2RuntimeCapabilities, ownsScheduledRuntimeCapabilities, } from './agent/runtime-browser-use-composition.js';
 export { bindImFollowUpHostPorts } from './channel/im-follow-up-host-ports.js';
 export { createRuntimePtcDefault } from './session/ptc-default-state.js';
 export { createGoalEvaluatorVerifier, } from './agent/goal-evaluator-verifier.js';

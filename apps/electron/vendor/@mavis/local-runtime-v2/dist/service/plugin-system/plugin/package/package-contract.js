@@ -29,6 +29,10 @@ const WINDOWS_RESERVED = new Set([
     ...Array.from({ length: 9 }, (_value, index) => `com${index + 1}`),
     ...Array.from({ length: 9 }, (_value, index) => `lpt${index + 1}`),
 ]);
+const DEFAULT_SIZE_LIMITS = {
+    maxFileBytes: PLUGIN_PACKAGE_V1_LIMITS.maxFileBytes,
+    maxTotalBytes: PLUGIN_PACKAGE_V1_LIMITS.maxTotalBytes,
+};
 export class PluginPackageContractError extends Error {
     code;
     detail;
@@ -52,16 +56,19 @@ export function validatePluginPortablePath(relativePath) {
  * Agent Plugins only require package paths to remain inside the Plugin root.
  * Keep the MiniMax marketplace's stricter cross-platform naming contract separate
  * so standards-compliant GitHub Plugins may contain ordinary names such as
- * `docs/(redirects)/guide.md` or non-ASCII assets.
+ * `docs/(redirects)/guide.md` or non-ASCII assets. Windows segment rules apply
+ * on win32 hosts, or on every host with `enforceWindowsNames` (Work Share,
+ * mirrored by archon_server `digest.PathPolicyAgentPlugin`).
  */
-function validateAgentPluginPath(relativePath) {
+function validateAgentPluginPath(relativePath, enforceWindowsNames) {
     assertContainedPathShape(relativePath);
     const segments = relativePath.split('/');
     if (segments.length > PLUGIN_PACKAGE_V1_LIMITS.maxPathSegments) {
         fail('PATH_TOO_DEEP', `${JSON.stringify(relativePath)} has too many segments`);
     }
-    for (const segment of segments)
-        assertContainedPathSegment(segment, relativePath);
+    for (const segment of segments) {
+        assertContainedPathSegment(segment, relativePath, enforceWindowsNames);
+    }
 }
 function assertPortablePathShape(relativePath) {
     if (!relativePath)
@@ -123,14 +130,14 @@ function assertContainedPathShape(relativePath) {
         fail('PATH_TOO_LONG', `${JSON.stringify(relativePath)} exceeds the path limit`);
     }
 }
-function assertContainedPathSegment(segment, relativePath) {
+function assertContainedPathSegment(segment, relativePath, enforceWindowsNames) {
     if (!segment || segment === '.' || segment === '..') {
         fail('PATH_TRAVERSAL', `${JSON.stringify(relativePath)} has an empty/dot segment`);
     }
     if (Buffer.byteLength(segment, 'utf8') > PLUGIN_PACKAGE_V1_LIMITS.maxSegmentBytes) {
         fail('SEGMENT_TOO_LONG', `${JSON.stringify(segment)} exceeds the segment limit`);
     }
-    if (process.platform !== 'win32')
+    if (!enforceWindowsNames && process.platform !== 'win32')
         return;
     if (/[<>:"|?*]/u.test(segment) || /[. ]$/u.test(segment)) {
         fail('HOST_PATH_UNSUPPORTED', `${JSON.stringify(segment)} is not supported on Windows`);
@@ -141,7 +148,8 @@ function assertContainedPathSegment(segment, relativePath) {
     }
 }
 export function computePluginContentDigest(entries, options = {}) {
-    const files = validateEntries(entries, true, options.pathPolicy ?? 'minimax-portable');
+    const pathRules = resolvePathRules(options);
+    const files = validateEntries(entries, true, pathRules, options.sizeLimits ?? DEFAULT_SIZE_LIMITS);
     for (const file of files) {
         if ((file.compression ?? 'store') !== 'store') {
             fail('UNSUPPORTED_COMPRESSION', `${JSON.stringify(file.path)} is not STORE`);
@@ -166,17 +174,19 @@ export function computePluginContentDigest(entries, options = {}) {
     };
 }
 export async function computePluginDirectoryDigest(root, options = {}) {
-    const pathPolicy = options.pathPolicy ?? 'minimax-portable';
+    const pathRules = resolvePathRules(options);
+    const sizeLimits = options.sizeLimits ?? DEFAULT_SIZE_LIMITS;
     const entries = [];
     await collectDirectoryEntries(root, '', entries, {
         entryCount: 0,
         fileCount: 0,
         totalBytes: 0,
-        pathPolicy,
+        pathRules,
+        sizeLimits,
         rejectHardlinks: options.rejectHardlinks === true,
         ...(options.exclude ? { skip: options.exclude } : {}),
     });
-    const files = validateEntries(entries, false, pathPolicy);
+    const files = validateEntries(entries, false, pathRules, sizeLimits);
     const hash = createContentHash(files.length);
     let totalBytes = 0;
     for (const file of files) {
@@ -193,6 +203,25 @@ export async function computePluginDirectoryDigest(root, options = {}) {
         fileCount: files.length,
         totalBytes,
     };
+}
+/**
+ * Collects the validated, digest-ordered regular files of a package directory.
+ * `skip` runs before any lstat, so skipped trees (e.g. `node_modules`) may hold
+ * symlinks or special files without failing the collection.
+ */
+export async function collectPluginPackageFiles(root, options) {
+    const pathRules = resolvePathRules(options);
+    const entries = [];
+    await collectDirectoryEntries(root, '', entries, {
+        entryCount: 0,
+        fileCount: 0,
+        totalBytes: 0,
+        pathRules,
+        sizeLimits: DEFAULT_SIZE_LIMITS,
+        rejectHardlinks: true,
+        ...(options.skip ? { skip: options.skip } : {}),
+    });
+    return validateEntries(entries, false, pathRules, DEFAULT_SIZE_LIMITS);
 }
 export async function computeMiniAppPackageDigests(root, artifacts, options = {}) {
     const includeOrdinaryContentDigest = options.includeOrdinaryContentDigest === true;
@@ -241,12 +270,15 @@ export async function computeMiniAppPackageDigests(root, artifacts, options = {}
 }
 async function collectMiniAppFiles(root, artifacts, options = {}) {
     const entries = [];
+    const pathRules = resolvePathRules({ pathPolicy: 'minimax-portable' });
     const artifactRoots = [...artifacts.client, ...artifacts.node];
+    const sizeLimits = options.sizeLimits ?? DEFAULT_SIZE_LIMITS;
     await collectDirectoryEntries(root, '', entries, {
         entryCount: 0,
         fileCount: 0,
         totalBytes: 0,
-        pathPolicy: 'minimax-portable',
+        pathRules,
+        sizeLimits,
         rejectHardlinks: options.rejectHardlinks === true,
         skip: (relativePath) => {
             if (!isMiniAppRuntimePayloadExcludedPath(relativePath))
@@ -257,7 +289,7 @@ async function collectMiniAppFiles(root, artifacts, options = {}) {
             return options.includeOrdinaryContentDigest !== true;
         },
     });
-    return validateEntries(entries, false, 'minimax-portable');
+    return validateEntries(entries, false, pathRules, sizeLimits);
 }
 export function pluginDigestCacheKey(contentDigest) {
     const match = CONTENT_DIGEST_PATTERN.exec(contentDigest);
@@ -512,17 +544,17 @@ async function holdsDirectoryDigest(root, contentDigest, options) {
         return false;
     }
 }
-function validateEntries(entries, requireContent, pathPolicy) {
+function validateEntries(entries, requireContent, pathRules, sizeLimits) {
     if (entries.length > PLUGIN_PACKAGE_V1_LIMITS.maxArchiveEntries) {
         fail('TOO_MANY_ENTRIES', `${entries.length} entries exceed the limit`);
     }
     const state = createEntryValidationState();
     for (const entry of entries)
-        validateEntry(entry, state, pathPolicy);
+        validateEntry(entry, state, pathRules, sizeLimits);
     if (state.files.length > PLUGIN_PACKAGE_V1_LIMITS.maxFiles) {
         fail('TOO_MANY_FILES', `${state.files.length} files exceed the limit`);
     }
-    if (state.totalBytes > PLUGIN_PACKAGE_V1_LIMITS.maxTotalBytes) {
+    if (state.totalBytes > sizeLimits.maxTotalBytes) {
         fail('TOTAL_SIZE_LIMIT', `${state.totalBytes} bytes exceed the package limit`);
     }
     assertNoPathTypeConflicts(state.kindsByPath);
@@ -539,8 +571,8 @@ function createEntryValidationState() {
         totalBytes: 0,
     };
 }
-function validateEntry(entry, state, pathPolicy) {
-    validatePackagePath(entry.path, pathPolicy);
+function validateEntry(entry, state, pathRules, sizeLimits) {
+    validatePackagePath(entry.path, pathRules);
     if (state.exactPaths.has(entry.path))
         fail('DUPLICATE_PATH', `duplicate ${entry.path}`);
     state.exactPaths.add(entry.path);
@@ -550,7 +582,7 @@ function validateEntry(entry, state, pathPolicy) {
     if (entry.kind === 'directory')
         return;
     const size = entrySize(entry);
-    assertEntrySize(entry.path, size);
+    assertEntrySize(entry.path, size, sizeLimits.maxFileBytes);
     state.files.push(entry);
     state.totalBytes += size;
 }
@@ -558,13 +590,29 @@ function registerPortablePrefixes(relativePath, prefixes) {
     const segments = relativePath.split('/');
     for (let index = 1; index <= segments.length; index += 1) {
         const prefix = segments.slice(0, index).join('/');
-        const key = prefix.normalize('NFC').toLocaleLowerCase('en-US');
+        const key = simpleLowerCase(prefix.normalize('NFC'));
         const prior = prefixes.get(key);
         if (prior !== undefined && prior !== prefix) {
             fail('CASE_COLLISION', `${prior} and ${prefix} collide`);
         }
         prefixes.set(key, prefix);
     }
+}
+/**
+ * Per-code-point simple lowercase mapping (UnicodeData), identical to Go's
+ * `strings.ToLower` used by archon_server. `toLowerCase` on a whole string is
+ * context sensitive (final sigma) and may expand (`İ` → `i̇`); per code point,
+ * the only unconditional expansion is `İ`, whose first code point is its
+ * simple mapping.
+ */
+function simpleLowerCase(value) {
+    if (/^[\x00-\x7f]*$/u.test(value))
+        return value.toLowerCase();
+    let lowered = '';
+    for (const character of value) {
+        lowered += String.fromCodePoint(character.toLowerCase().codePointAt(0) ?? 0);
+    }
+    return lowered;
 }
 function assertSupportedEntryKind(entry) {
     if (entry.kind === 'symlink')
@@ -575,11 +623,11 @@ function assertSupportedEntryKind(entry) {
         fail('SPECIAL_ENTRY_NOT_ALLOWED', `${entry.path} has kind ${entry.kind}`);
     }
 }
-function assertEntrySize(relativePath, size) {
+function assertEntrySize(relativePath, size, maxFileBytes) {
     if (!Number.isSafeInteger(size) || size < 0) {
         fail('INVALID_SIZE', `${relativePath} has an invalid size`);
     }
-    if (size > PLUGIN_PACKAGE_V1_LIMITS.maxFileBytes) {
+    if (size > maxFileBytes) {
         fail('FILE_TOO_LARGE', `${relativePath} exceeds the file limit`);
     }
 }
@@ -638,7 +686,7 @@ async function collectDirectoryEntries(root, relativeDirectory, output, limits) 
     }
 }
 async function inspectDirectoryEntry(root, relativePath, child, limits) {
-    validatePackagePath(relativePath, limits.pathPolicy);
+    validatePackagePath(relativePath, limits.pathRules);
     limits.entryCount += 1;
     if (limits.entryCount > PLUGIN_PACKAGE_V1_LIMITS.maxArchiveEntries) {
         fail('TOO_MANY_ENTRIES', `${limits.entryCount} entries exceed the limit`);
@@ -652,13 +700,20 @@ async function inspectDirectoryEntry(root, relativePath, child, limits) {
     }
     return inspectDirectoryFile(root, relativePath, limits);
 }
-function validatePackagePath(relativePath, policy) {
-    if (policy === 'unrestricted') {
+function resolvePathRules(options) {
+    return {
+        policy: options.pathPolicy ?? 'minimax-portable',
+        enforceWindowsNames: options.enforceWindowsNames === true,
+    };
+}
+function validatePackagePath(relativePath, rules) {
+    if (rules.policy === 'unrestricted') {
         assertContainedPathShape(relativePath);
         return;
     }
-    if (policy === 'agent-plugin')
-        validateAgentPluginPath(relativePath);
+    if (rules.policy === 'agent-plugin') {
+        validateAgentPluginPath(relativePath, rules.enforceWindowsNames);
+    }
     else
         validatePluginPortablePath(relativePath);
 }
@@ -671,13 +726,13 @@ async function inspectDirectoryFile(root, relativePath, limits) {
             fail('SPECIAL_ENTRY_NOT_ALLOWED', `${relativePath} is not a file`);
         if (stat.nlink > 1)
             fail('HARDLINK_NOT_ALLOWED', `${relativePath} is a hardlink`);
-        assertEntrySize(relativePath, stat.size);
+        assertEntrySize(relativePath, stat.size, limits.sizeLimits.maxFileBytes);
         limits.fileCount += 1;
         if (limits.fileCount > PLUGIN_PACKAGE_V1_LIMITS.maxFiles) {
             fail('TOO_MANY_FILES', `${limits.fileCount} files exceed the limit`);
         }
         limits.totalBytes += stat.size;
-        if (limits.totalBytes > PLUGIN_PACKAGE_V1_LIMITS.maxTotalBytes) {
+        if (limits.totalBytes > limits.sizeLimits.maxTotalBytes) {
             fail('TOTAL_SIZE_LIMIT', `${limits.totalBytes} bytes exceed the package limit`);
         }
         return { path: relativePath, kind: 'file', declaredSize: stat.size };

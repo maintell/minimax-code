@@ -112,6 +112,21 @@ export function captureControlsBounds(display, region, mode = 'scroll', area = d
             rect.y + rect.height <= crop.top - GAP + 0.5 ||
             rect.y >= crop.bottom + GAP - 0.5));
 }
+/** Keep scrolling controls reachable when the selection fills the work area. */
+export function captureControlsPlacement(display, area, workArea) {
+    const outside = captureControlsBounds(display, area.region, area.mode, workArea);
+    if (outside || area.mode !== 'scroll')
+        return { bounds: outside, protectedTopFraction: 0 };
+    const crop = cropBounds(display, area.region);
+    const { width, height } = SCROLL_BAR;
+    const x = Math.max(workArea.x, Math.min(Math.round((crop.left + crop.right - width) / 2), workArea.x + workArea.width - width));
+    const y = Math.max(workArea.y, Math.ceil(crop.top)) + GAP;
+    const bounds = { x, y, width, height };
+    if (!fits(workArea, bounds))
+        return { bounds: undefined, protectedTopFraction: 0 };
+    // The first frame is clean. Preserve its header while stitching new rows below the dock.
+    return { bounds, protectedTopFraction: (y + height + 1 - crop.top) / (crop.bottom - crop.top) };
+}
 /**
  * Live long-image preview beside the crop (right first, then left), bottom-aligned
  * with the crop so the stitched image grows upwards as in Feishu. It stays inside

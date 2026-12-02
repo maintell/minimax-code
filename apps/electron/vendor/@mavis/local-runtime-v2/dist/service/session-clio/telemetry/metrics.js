@@ -88,7 +88,7 @@ export function recordEvalUpload(metrics, request, outcome, durationMs) {
         // Do not retry or fail an eval request because telemetry failed.
     }
 }
-/** Raw eval snapshots may be dropped; count drops so a too-tight budget shows up. */
+/** Raw eval snapshots may be dropped; count drops so a too-tight budget or slow uplink shows up. */
 export function recordEvalSnapshotDropped(metrics, reason) {
     if (!metrics)
         return;

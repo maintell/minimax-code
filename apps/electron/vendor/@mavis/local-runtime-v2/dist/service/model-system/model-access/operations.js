@@ -6,6 +6,7 @@ import { withLLMRetry } from '@mavis/agent-core/pi-turn-runner';
 import { ModelAccessRequestError } from '../../model-access-extension/index.js';
 import { LocalModelProviderError, } from '../contracts.js';
 import { parseProviderId } from '../resolution/model-key.js';
+import { BYOK_FALLBACK_MODEL_LIMITS } from '../resolution/model-resolver-byok.js';
 import { isModelAccessApi, isModelProviderApi } from '../identity.js';
 import { openModelAccessCall, requireModelAccessAttempt } from './lifecycle.js';
 import { isModelAccessProvider, modelAccessProviderConfig, modelAccessUsageView, readModelAccessMetadata, } from './projection.js';
@@ -447,7 +448,7 @@ function probeModel(provider, model) {
         baseUrl: 'https://model-access.invalid',
         reasoning: false,
         input: ['text'],
-        contextWindow: model.contextWindow ?? 200_000,
+        contextWindow: model.contextWindow ?? BYOK_FALLBACK_MODEL_LIMITS.contextWindow,
         maxTokens: model.maxOutputTokens ?? 1_024,
         cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     };

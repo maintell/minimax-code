@@ -7,6 +7,7 @@ import { buildCompletedTerminalStatusEvent, buildAbortedTerminalStatusEvent, } f
 import { RespDataType } from '@mavis/agent-core/protocol/agent-message';
 import { RUNTIME_EVENT_SCHEMA, RuntimeEventStatus, RuntimeEventType } from '@mavis/protocol';
 import { turnYieldRunOptions } from '../execution/turn-execution-policy.js';
+import { forwardAbortSignals } from '../turn-yield/abort-forwarding.js';
 import { deriveLocalTurnRuntimeOutcome } from './turn-outcome.js';
 export function missingTurnToolMessage(toolName, childTools) {
     if (!childTools && toolName === 'run_code')
@@ -154,20 +155,12 @@ function toPiControlInput(input) {
             : {}),
     };
 }
+/**
+ * Aborts with the first of `signals` that aborts. The caller calls `release`
+ * once it is done with the signal, so no listener stays on the Turn signal
+ * after the attempt that needed it.
+ */
 export function combineAbortSignals(...signals) {
-    const controller = new AbortController();
-    signals.forEach((signal) => {
-        if (!signal || controller.signal.aborted)
-            return;
-        if (signal.aborted) {
-            controller.abort(signal.reason);
-            return;
-        }
-        signal.addEventListener('abort', () => {
-            if (!controller.signal.aborted)
-                controller.abort(signal.reason);
-        }, { once: true });
-    });
-    return controller.signal;
+    return forwardAbortSignals(signals);
 }
 //# sourceMappingURL=turn-runner-support.js.map

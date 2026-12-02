@@ -1,9 +1,15 @@
 import { backgroundTaskNotificationReceiptId } from '@mavis/agent-tools/desktop';
+import { isDeliveryDeferred } from '../../service/background-task/index.js';
 const TERMINAL_BACKGROUND_TASK_STATUSES = new Set(['succeeded', 'failed', 'canceled', 'lost']);
 /**
  * Derives each terminal Task's notification state from durable facts only: the Task row and
  * the Turn ingress receipt its delivery bound to the admitting Turn. User-stop suppression is
  * the one process-local input, and it can only end a notification, never start one.
+ *
+ * An open `deliveredAt` latch alone does not mean a notification is owed: a terminal writer
+ * can deliberately schedule none and leave the row unread for the next turn's background
+ * reminder. That row carries `metadata.deliveryDeferred` and is settled here, so it never
+ * pins its owner's Session activity to Running while it waits to be read.
  */
 export function createBackgroundTaskNotificationProjection(api) {
     let receipts;
@@ -50,6 +56,10 @@ function backgroundTaskNotificationState(api, task, binding) {
     if (task.deliveredAt !== undefined || api.backgroundTasks.isDeliverySuppressed(task.taskId)) {
         return { state: 'settled' };
     }
+    // A terminal write that deliberately scheduled no delivery owes nobody a notification,
+    // however long its result stays unread for the next turn's background reminder.
+    if (isDeliveryDeferred(task))
+        return { state: 'settled' };
     return { state: 'pending' };
 }
 //# sourceMappingURL=background-task-notifications.js.map

@@ -1,4 +1,6 @@
+import { UtilityStorageCleanupClient } from "./storage-cleanup-broker";
 import { UtilityPptPreviewQueryServer } from "./ppt-preview-query-broker";
+import { UtilityPluginAppearanceServer } from "./plugin-appearance-broker";
 import { UtilityPptPreviewRenderClient } from "./ppt-preview-render-broker";
 /**
  * Local-runtime utility process entry.
@@ -24,7 +26,7 @@ import { UtilityPptPreviewRenderClient } from "./ppt-preview-render-broker";
  */
 import dns from "dns";
 import { getHeapStatistics } from "node:v8";
-import { setConfigIssueReporter, getBunnyMissingPolicy } from "@mavis/config";
+import { setConfigIssueReporter } from "@mavis/config";
 import { DEFAULT_COLLECTION_POLICY } from "@mavis/shared/collection-policy";
 import { resolveProductBuildIdentity } from "@mavis/shared/product-build-identity";
 import { resolveLocalRuntimeV2DirectoryContract } from "../v2-paths";
@@ -33,6 +35,7 @@ import { startLocalRuntimeUtilityServer } from "./utility-server";
 import { UtilityBrowserBrokerClient } from "./browser-broker";
 import { UtilityDiagnosticsBrokerClient } from "./diagnostics-broker";
 import { UtilityAuthRecoveryBrokerClient } from "./auth-recovery-broker";
+import { UtilityNetworkProbeBrokerClient } from "./network-probe-broker";
 import { UtilityRemoteSessionBrokerClient } from "./remote-session-broker";
 import { UtilityMiniAppBrokerServer } from "./miniapp-broker";
 import { UtilityMiniAppSurfaceClient } from "./miniapp-surface-broker";
@@ -242,8 +245,10 @@ async function prepareRuntimeWithProxyFetch(init, brokers, proxyFetch, transferr
     let contextWindowUsageEnabled = init.contextWindowUsageEnabled !== false;
     let runawayGuardConfig = init.runawayGuardConfig ?? {};
     let promptSuggestionPolicy = init.promptSuggestionPolicy ?? {};
-    // No policy from main (an older main, or none yet): inside/prod packages fail closed.
-    let bunnyPolicy = init.bunnyPolicy ?? getBunnyMissingPolicy();
+    let advisorPolicy = init.advisorPolicy ?? {};
+    // No policy from main yet: Runtime's config boundary holds the missing policy of the package it
+    // resolves as, so inside, public prod and `productionParity` fail closed.
+    let bunnyPolicy = init.bunnyPolicy;
     let toolResultCompactionConfig = init.toolResultCompactionConfig ?? {};
     let bunnyContextConfig = init.bunnyContextConfig ?? {};
     // Main only ever sends a complete, validated policy. An older main that sends
@@ -317,7 +322,16 @@ async function prepareRuntimeWithProxyFetch(init, brokers, proxyFetch, transferr
         isContextWindowUsageEnabled: () => contextWindowUsageEnabled,
         getRunawayGuardConfig: () => runawayGuardConfig,
         getPromptSuggestionPolicy: () => promptSuggestionPolicy,
+        getAdvisorPolicy: () => advisorPolicy,
         ...electronDeviceOnlineOption(),
+        ...(brokers.networkProbe
+            ? (() => {
+                const probeClient = brokers.networkProbe;
+                return {
+                    probeHostReachable: (origin, signal) => probeClient.probe(origin, signal),
+                };
+            })()
+            : {}),
         getBunnyPolicy: () => bunnyPolicy,
         getToolResultCompactionConfig: () => toolResultCompactionConfig,
         getBunnyContextConfig: () => bunnyContextConfig,
@@ -332,7 +346,15 @@ async function prepareRuntimeWithProxyFetch(init, brokers, proxyFetch, transferr
                 event,
             });
         },
+        // The record's account is the owner; Main drops the event unless it is still signed in.
+        createMiniAppCreationObservationSink: (ownerUserId) => (event) => brokers.reportMiniAppCreationObservation({
+            type: 'runtime-miniapp-creation-observation',
+            ownerUserId,
+            event,
+        }),
         onPowerDemandChanged: brokers.reportPowerDemand,
+        onAgentShellDiscoveryChanged: brokers.reportAgentShellDiscovery,
+        ...(brokers.storageCleanup ? { storageCleanupHost: brokers.storageCleanup } : {}),
         ...(proxyFetch ? { fetchImpl: proxyFetch.fetch } : {}),
         ...(init.evalCapture
             ? {
@@ -420,6 +442,7 @@ async function prepareRuntimeWithProxyFetch(init, brokers, proxyFetch, transferr
     reportBootstrapProgress('sqlite-ready');
     await host.apiHost.ensureBuiltinAgents();
     brokers.pptQueries.bind(host.application?.pptPreview);
+    brokers.pluginAppearance.bind(host.application?.pluginAppearance);
     brokers.miniApp.bind(host.application?.miniApps, host.application?.miniAppAgent);
     brokers.miniAppTool.bind(host.application?.miniAppTools);
     return {
@@ -480,6 +503,9 @@ async function prepareRuntimeWithProxyFetch(init, brokers, proxyFetch, transferr
         setPromptSuggestionPolicy: (policy) => {
             promptSuggestionPolicy = policy;
         },
+        setAdvisorPolicy: (policy) => {
+            advisorPolicy = policy;
+        },
         setBunnyPolicy: (policy) => {
             bunnyPolicy = policy;
         },
@@ -495,9 +521,11 @@ async function prepareRuntimeWithProxyFetch(init, brokers, proxyFetch, transferr
         },
         shutdown: async () => {
             brokers.auth.close();
+            brokers.networkProbe?.close();
             brokers.browser.close();
             brokers.pptPreview?.close();
             brokers.pptQueries.close();
+            brokers.pluginAppearance.close();
             brokers.diagnostics.close();
             brokers.remoteSession.close();
             brokers.miniApp.close();
@@ -562,11 +590,16 @@ function diskLogErrorFields(err) {
 }
 const parentPort = process.parentPort;
 if (parentPort) {
+    const storageCleanup = new UtilityStorageCleanupClient((message) => parentPort.postMessage(message));
     const auth = new UtilityAuthRecoveryBrokerClient({
+        postMessage: (message) => parentPort.postMessage(message),
+    });
+    const networkProbe = new UtilityNetworkProbeBrokerClient({
         postMessage: (message) => parentPort.postMessage(message),
     });
     const pptPreview = new UtilityPptPreviewRenderClient((message) => parentPort.postMessage(message));
     const pptQueries = new UtilityPptPreviewQueryServer((message) => parentPort.postMessage(message));
+    const pluginAppearance = new UtilityPluginAppearanceServer((message) => parentPort.postMessage(message));
     const browser = new UtilityBrowserBrokerClient({
         postMessage: (message) => parentPort.postMessage(message),
     });
@@ -597,9 +630,12 @@ if (parentPort) {
             memoryMonitor.setOutputDirectory(resolveLocalRuntimeV2DirectoryContract(init.dataDir).diagnostics);
             const surface = await prepareRuntime(init, {
                 auth,
+                networkProbe,
                 browser,
+                storageCleanup,
                 pptPreview,
                 pptQueries,
+                pluginAppearance,
                 diagnostics,
                 computerUse,
                 remoteSession,
@@ -626,6 +662,14 @@ if (parentPort) {
                         // Product observation must not affect capture or search.
                     }
                 },
+                reportMiniAppCreationObservation: (message) => {
+                    try {
+                        parentPort.postMessage(message);
+                    }
+                    catch {
+                        // Product observation must not affect creation records.
+                    }
+                },
                 reportPowerDemand: (active) => {
                     try {
                         const message = { type: 'runtime-power-demand', active };
@@ -635,18 +679,35 @@ if (parentPort) {
                         // Power policy must not affect Turn or Scheduler behavior.
                     }
                 },
+                reportAgentShellDiscovery: (active) => {
+                    try {
+                        const message = {
+                            type: 'runtime-agent-shell-discovery',
+                            active,
+                        };
+                        parentPort.postMessage(message);
+                    }
+                    catch {
+                        // Diagnostics for a later recovery must not affect shell discovery.
+                    }
+                },
             }, ports);
             return {
                 ...surface,
                 shutdown: async () => {
+                    // Main stops accepting cleanup requests before asking this Runtime to drain.
+                    storageCleanup.close();
                     memoryMonitor.dispose();
                     await surface.shutdown();
                 },
             };
         },
-        handleMainMessage: (message) => auth.handleMessage(message) ||
+        handleMainMessage: (message) => storageCleanup.handleMessage(message) ||
+            auth.handleMessage(message) ||
+            networkProbe.handleMessage(message) ||
             pptPreview.handleMessage(message) ||
             pptQueries.handleMessage(message) ||
+            pluginAppearance.handleMessage(message) ||
             browser.handleMessage(message) ||
             diagnostics.handleMessage(message) ||
             computerUse.handleMessage(message) ||

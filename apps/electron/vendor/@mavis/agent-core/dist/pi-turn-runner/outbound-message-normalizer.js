@@ -1,4 +1,5 @@
 import { convertToLlm } from '@earendil-works/pi-coding-agent/messages';
+import { stripMiniAppSuggestionTags } from '@mavis/shared/miniapp-suggestion';
 import { imageDimensions } from './image-dimensions.js';
 import { limitRequestImages, resolveMaxImagesPerRequest } from './request-image-limit.js';
 import { projectUnsupportedMediaBlocks, resolveRequestMediaSupport, } from './request-media-support.js';
@@ -165,11 +166,30 @@ export function removeOrphanToolResults(messages) {
  * the original model/provider metadata for audit and replay.
  */
 export function normalizeOutboundMessagesForModel(messages, targetModel) {
-    return messages.map((message) => {
+    const prefixBound = hasThinkingPrefixBinding(targetModel);
+    return messages.flatMap((message) => {
         if (message.role !== 'assistant')
             return message;
-        return normalizeAssistantMessage(message, targetModel);
+        const normalized = normalizeAssistantMessage(message, targetModel);
+        // Keep the signed prefix intact, including during a later tool call.
+        if (prefixBound)
+            return normalized;
+        const projected = projectAssistantCardMetadata(normalized);
+        return projected !== normalized && projected.content.length === 0 ? [] : projected;
     });
+}
+function projectAssistantCardMetadata(message) {
+    let changed = false;
+    const content = message.content.flatMap((block) => {
+        if (block.type !== 'text')
+            return block;
+        const text = stripMiniAppSuggestionTags(block.text);
+        if (text === block.text)
+            return block;
+        changed = true;
+        return text.trim() ? { type: 'text', text } : [];
+    });
+    return changed ? { ...message, content } : message;
 }
 function normalizeAssistantMessage(message, targetModel) {
     const sameProviderAndApi = message.provider === targetModel.provider && message.api === targetModel.api;

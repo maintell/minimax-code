@@ -1,7 +1,9 @@
-const DEFAULT_READY_TIMEOUT_MS = 35000;
+import { computerUseBrokerReadyTimeoutMs } from "../computer-use/shadow-desktop-policy";
 /** Child-side request broker for lazily attaching the sibling CUA utility. */
 export class UtilityComputerUseBrokerClient {
-    constructor(port, timeoutMs = DEFAULT_READY_TIMEOUT_MS) {
+    constructor(port,
+    // Covers the CUA utility's own start deadline, longer while a background desktop is admitted.
+    timeoutMs = computerUseBrokerReadyTimeoutMs()) {
         this.port = port;
         this.timeoutMs = timeoutMs;
         this.ready = false;

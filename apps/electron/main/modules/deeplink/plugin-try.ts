@@ -1,11 +1,10 @@
 /**
- * `plugin/try?name=<plugin>` asks Desktop to open Home with that plugin
- * mentioned in the composer, ready for the user's task (sent by the Chrome
- * extension's how-to page). Like `workspace/open`, main keeps the latest
- * request until the main layout claims it, and drops it when signed out.
+ * The Chrome extension uses `plugin/try?name=<plugin>`. Other web pages can
+ * also send this URL. Main keeps one validated name, drops it when signed out,
+ * and lets the main layout claim it once.
  *
- * Any web page can fire this link, so only a well-formed plugin name is kept;
- * the renderer still mentions it only when the plugin is enabled locally.
+ * The renderer checks that the plugin is enabled locally. It opens a Mini App
+ * at the saved destination or pre-fills a regular plugin mention in Home.
  */
 import { app, ipcMain } from "electron";
 import { IPC_CHANNELS } from "../../config/constants";

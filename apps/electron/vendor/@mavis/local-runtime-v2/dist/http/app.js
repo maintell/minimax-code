@@ -16,10 +16,16 @@ import { abortAllComputerUse, snapshotComputerUseState, } from '../service/compu
 import { mountWorkspaceHtmlPreviewRoutes } from './routing/workspace-html-preview.js';
 import { mountBrowserTurnContextRoutes } from './routing/browser-turn-context.js';
 import { mountQuotaAutoResumeWakeRoute, } from './routing/quota-auto-resume-wake.js';
+import { mountStorageSmartCleanupRoutes } from './routing/storage-smart-cleanup.js';
 import { mountChannelCompatRoutes } from './routing/channel-compat.js';
 import { mountSidebarSectionsRoutes } from './routing/sidebar-sections.js';
+import { mountCompactionModelRoutes, } from './routing/compaction-model.js';
 import { mountBunnyMemoryDebugRoutes } from './routing/bunny-memory-debug.js';
 import { mountBunnyDebugRoutes } from './routing/bunny-debug.js';
+import { mountBunnyVariantRoutes } from './routing/bunny-variant.js';
+import { mountBunnyShadowRoutes } from './routing/bunny-shadow.js';
+import { mountBunnyFirstStepRoutes } from './routing/bunny-first-step.js';
+import { isRemoteControlRequest } from '../infra/transport/remote-control-request.js';
 export { createV2AgentRuntimeManagementPort } from './controllers/agent-runtime-port.js';
 export { createLocalRuntimeHost } from './host/initialize.js';
 export { cleanupFailedV1Startup, createV1RuntimeCompatibility, withAgentStorageScope, } from './host/composition.js';
@@ -71,17 +77,33 @@ function createFrontDoorAppDeps(deps, controllers, ownerCapabilities) {
         browserUse: deps.services?.browserUse,
         bunnyMemory: deps.services?.bunnyMemory,
         bunnyDebug: deps.services?.bunnyDebug,
-        ...(deps.services?.modelSystem?.oauth ? { codexOAuth: deps.services.modelSystem.oauth } : {}),
-        ...(deps.services?.agentFavorites ? { agentFavorites: deps.services.agentFavorites } : {}),
-        ...(deps.services?.sidebarTools ? { sidebarTools: deps.services.sidebarTools } : {}),
-        ...(deps.services?.uiRequestBroker ? { uiRequests: deps.services.uiRequestBroker } : {}),
-        ...(deps.services?.quotaAutoResume ? { quotaAutoResume: deps.services.quotaAutoResume } : {}),
+        bunnyVariant: deps.services?.bunnyVariant,
+        bunnyShadow: deps.services?.bunnyShadow,
+        bunnyFirstStep: deps.services?.bunnyFirstStep,
+        bunnyShadowGate: deps.services?.bunnyShadowGate,
+        storageSmartCleanup: deps.services?.storageSmartCleanup,
+        ...optionalFrontDoorAppDeps(deps),
+    };
+}
+/** The optional surfaces a composed front door carries only when its owner has them. */
+function optionalFrontDoorAppDeps(deps) {
+    return {
+        ...optionalServiceAppDeps(deps.services),
         ...(deps.onLegacyFallback ? { onLegacyFallback: deps.onLegacyFallback } : {}),
         ...(deps.computerUseClient ? { computerUseClient: deps.computerUseClient } : {}),
         ...(deps.computerUsePreferences ? { computerUsePreferences: deps.computerUsePreferences } : {}),
-        ...(deps.services?.channelSystem
-            ? { channelLegacyHttp: deps.services.channelSystem.legacyHttp }
-            : {}),
+    };
+}
+/** The optional surfaces that come from the assembled service set. */
+function optionalServiceAppDeps(services) {
+    return {
+        ...(services?.modelSystem?.oauth ? { codexOAuth: services.modelSystem.oauth } : {}),
+        ...(services?.agentFavorites ? { agentFavorites: services.agentFavorites } : {}),
+        ...(services?.sidebarTools ? { sidebarTools: services.sidebarTools } : {}),
+        ...(services?.compactionModel ? { compactionModel: services.compactionModel } : {}),
+        ...(services?.uiRequestBroker ? { uiRequests: services.uiRequestBroker } : {}),
+        ...(services?.quotaAutoResume ? { quotaAutoResume: services.quotaAutoResume } : {}),
+        ...(services?.channelSystem ? { channelLegacyHttp: services.channelSystem.legacyHttp } : {}),
     };
 }
 /** Projects the assembled service surface into explicit HTTP owner capabilities. */
@@ -109,6 +131,7 @@ export function ownerCapabilitiesForServices(services) {
         // Mount the Inspector only where it was actually composed; other hosts keep
         // falling through to the v1 fail-closed stubs.
         llmContextInspector: Boolean(services?.llmContextInspector),
+        systemPromptOverride: Boolean(services?.systemPromptOverride),
         preference: Boolean(services?.composerSendBehavior),
         agentShell: Boolean(services?.agentShell),
         mergeRequest: Boolean(services?.mergeRequest),
@@ -122,11 +145,17 @@ export function ownerCapabilitiesForServices(services) {
         // 其余宿主回落 v1 的 memory-v2-disabled 降级实现。
         memoryV2: Boolean(services?.memoryV2),
         goal: Boolean(services?.goal),
-        bunny: Boolean(services?.bunny ||
-            services?.assignments ||
-            services?.workingState ||
-            services?.bunnyTrace ||
-            services?.bunnyTaskTelemetry),
+        share: Boolean(services?.share),
+        bunny: [
+            services?.bunny,
+            services?.assignments,
+            services?.workingState,
+            services?.bunnyTrace,
+            services?.bunnyTaskTelemetry,
+            services?.bunnyMessageReactions,
+            services?.bunnyReadStates,
+        ].some(Boolean),
+        taskSuggestions: Boolean(services?.taskSuggestions),
         sessionActivity: Boolean(services?.sessionActivity),
     };
 }
@@ -162,10 +191,14 @@ function buildApp(deps) {
     mountBrowserTurnContextRoutes(app, deps.browserUse);
     mountBunnyMemoryDebugRoutes(app, deps.bunnyMemory);
     mountBunnyDebugRoutes(app, deps.bunnyDebug);
+    mountBunnyVariantRoutes(app, deps.bunnyVariant);
+    mountBunnyFirstStepRoutes(app, deps.bunnyFirstStep, deps.bunnyShadowGate);
+    mountBunnyShadowRoutes(app, deps.bunnyShadow, deps.bunnyShadowGate);
     if (deps.computerUseClient) {
         mountComputerUseRoutes(app, deps.computerUseClient);
     }
     mountQuotaAutoResumeWakeRoute(app, deps.quotaAutoResume);
+    mountStorageSmartCleanupRoutes(app, deps.storageSmartCleanup);
     app.get('/mavis/api/preferences/starred-agents', async (c) => {
         if (!deps.agentFavorites) {
             return c.json({
@@ -192,6 +225,9 @@ function buildApp(deps) {
     });
     mountSidebarSectionsRoutes(app, {
         ...(deps.sidebarTools ? { sections: deps.sidebarTools.sections } : {}),
+    });
+    mountCompactionModelRoutes(app, {
+        ...(deps.compactionModel ? { compactionModel: deps.compactionModel } : {}),
     });
     // The UI's reply to one `ui.request`. Hand-written like the starred-agents
     // routes above: it is a renderer callback, not a DesktopService method, so
@@ -303,17 +339,6 @@ function mountComputerUseRoutes(app, client) {
         client.release?.();
         return c.json({ ok: true, aborted });
     });
-}
-/**
- * Marks a request the Remote Control bridge forwarded from a paired controller.
- * Set by `@mavis/remote-control-bridge`'s command router; the same header is
- * read in `service/workspace/files/file-content.ts`.
- */
-const RC_REQUEST_SOURCE_HEADER = 'X-MCode-Request-Source';
-const RC_REQUEST_SOURCE_VALUE = 'remote-control';
-/** Whether this request came in over Remote Control rather than from this machine. */
-function isRemoteControlRequest(headers) {
-    return headers.get(RC_REQUEST_SOURCE_HEADER) === RC_REQUEST_SOURCE_VALUE;
 }
 /**
  * The UI's reply body. A failure keeps the code the UI reported so the tool

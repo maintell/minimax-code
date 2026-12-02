@@ -1,3 +1,4 @@
+import { join } from 'node:path';
 import { isManagedRuntime } from '@mavis/config';
 import { SkillEvolveService } from './evolve.service.js';
 import { LocalSkillHubStore } from './management/hub-api.js';
@@ -6,10 +7,13 @@ import { createHostedSkillReads } from './runtime/hosted-reader.js';
 import { resolveFeatureAwareBuiltinSkillNames } from './runtime/feature-owned-skills.js';
 import { readNativeSkill } from './runtime/native-reader.js';
 import { createLocalSkillRegistryProvider } from './registry/registry.js';
+import { officialHubLocationUris } from './registry/share-projection.js';
 import { createRuntimeSkillReads } from './runtime/reads.js';
 import { getBuiltinSkillsDirCandidates, isLocalBuiltinSkillEnabled, readLocalBuiltinSkill, } from './assets/builtin.js';
 import { seedBuiltinSkills } from './assets/seed-builtin.js';
 import { resolveBuiltinSkillsDir } from './registry/roots.js';
+/** Agents whose private Skills participate in Work Share conflict analysis. */
+const SHARE_CONFLICT_AGENT_NAMES = ['mavis', 'main'];
 export function initializeSkillSystem(options) {
     const provider = createLocalSkillRegistryProvider(options.configGetter, options.skillRegistryRoots === undefined ? undefined : () => options.skillRegistryRoots ?? [], options.registryDiagnostics, { enabledState: options.enabledState, readMcpServerNames: options.readMcpServerNames });
     const listeners = new Set();
@@ -97,6 +101,46 @@ export function initializeSkillSystem(options) {
         management,
         evolve: (input) => run(() => evolve.execute(input)),
         installedIdentities: () => run(() => hub.getInstalledIdentities()),
+        share: {
+            get globalSkillsRoot() {
+                return join(options.configGetter().dataDir, 'skills');
+            },
+            listEntries: () => run(async () => {
+                const seen = new Set();
+                const entries = [];
+                for (const agentName of SHARE_CONFLICT_AGENT_NAMES) {
+                    const scope = await readShareAgentScope(options, agentName);
+                    const scoped = await provider.listAllEntries({
+                        agentName: scope?.canonicalName ?? agentName,
+                        ...(scope?.compatibleNames ? { compatibleAgentNames: scope.compatibleNames } : {}),
+                    });
+                    for (const entry of scoped) {
+                        if (seen.has(entry.locationUri))
+                            continue;
+                        seen.add(entry.locationUri);
+                        entries.push({
+                            name: entry.name,
+                            description: entry.description,
+                            locationUri: entry.locationUri,
+                            skillDir: entry.skillDir,
+                            rootId: entry.rootId,
+                            rootKind: entry.rootKind,
+                            ...(entry.rootScope ? { rootScope: entry.rootScope } : {}),
+                        });
+                    }
+                }
+                return entries;
+            }),
+            hubInstalledLocationUris: () => run(async () => new Set((await hub.getInstalledGlobalMetadataByLocation()).keys())),
+            officialHubInstalledLocationUris: () => run(async () => officialHubLocationUris(await hub.getInstalledGlobalMetadataByLocation())),
+            forgetHubInstall: (name) => run(async () => {
+                await hub.uninstall(name);
+            }),
+            refreshAfterWrite: () => run(async () => {
+                await provider.refresh();
+                notifyRuntimeSkillsChanged();
+            }),
+        },
         ready: async () => {
             if (closed)
                 throw new Error('Skill runtime has been closed');
@@ -124,5 +168,14 @@ export function initializeSkillSystem(options) {
             return closePromise;
         },
     };
+}
+/** Missing Agents still contribute their configured default roots to conflict analysis. */
+async function readShareAgentScope(options, agentName) {
+    try {
+        return await options.resolveAgentReadScope?.(agentName);
+    }
+    catch {
+        return undefined;
+    }
 }
 //# sourceMappingURL=initialize.js.map

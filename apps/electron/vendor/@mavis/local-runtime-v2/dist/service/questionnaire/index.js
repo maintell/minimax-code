@@ -7,7 +7,10 @@ export { pluginPreparationToolInput, readPluginPreparation, } from './lifecycle/
 export { startQuestionnaireRecovery } from './recovery/recovery.js';
 export { copyPendingQuestionnaireForFork } from './orchestration/fork.js';
 export { classifyQuestionnaireReplyError } from './lifecycle/reply-outcome.js';
+export { questionnaireOwnerAgentName } from './lifecycle/request-lifecycle.js';
 export { OwnedActionDeferredError } from './lifecycle/owned-action-deferral.js';
+export { questionnaireState } from './response-mode/v2-state.js';
+export { isSameQuestionnaireReplyTarget } from './channel-origin.js';
 export { createLocalUserQuestionHost } from './ask-user.adapter.js';
 export { createAgentQuestionnaires } from './agent-questionnaires.js';
 //# sourceMappingURL=index.js.map

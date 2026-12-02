@@ -1,5 +1,6 @@
 import { REQUIRED_LIFECYCLE_MODULES } from "./application-modules";
 const lifecycleOwners = new Set(REQUIRED_LIFECYCLE_MODULES);
+const RESUME_HEALTH_OUTCOMES = new Set(['ok', 'timeout', 'ping_error', 'late_response']);
 const RENDERER_REASON_CLASSES = new Set([
     'clean-exit',
     'abnormal-exit',
@@ -191,6 +192,14 @@ export function createElectronLifecycleTelemetry(sink, logger) {
                 duration_ms: observation.durationMs,
                 incident_kind: rendererKind(observation.incident.kind),
                 reason_class: rendererReason(observation.incident.reason),
+            });
+        },
+        observeResumeHealth(observation) {
+            safeEnqueue(sink, 'app.resume_health_summary', {
+                outcome: RESUME_HEALTH_OUTCOMES.has(observation.outcome) ? observation.outcome : 'other',
+                ...(typeof observation.responseMs === 'number' && Number.isFinite(observation.responseMs)
+                    ? { response_ms: Math.max(0, Math.round(observation.responseMs)) }
+                    : {}),
             });
         },
     };

@@ -1,11 +1,90 @@
+import { ADVISOR_REVIEW_DEFAULT_EVERY_STEPS, ADVISOR_REVIEW_MAX_EVERY_STEPS, isAdvisorReviewEverySteps, } from '@mavis/shared/advisor-call';
 import { CUSTOM_PROVIDER_ID_PREFIX, MANAGED_MINIMAX_PROVIDER_ID, MINIMAX_API_PROVIDER_ID, listRouteModelIds, } from './model-availability.js';
-import { parseExplicitEnabled } from './prompt-suggestion-config.js';
 import { isLegacyManagedMinimaxProvider } from './provider-auth-mode.js';
+// The interval rules live in `@mavis/shared/advisor-call`, which the settings page reads too.
+export { ADVISOR_REVIEW_DEFAULT_EVERY_STEPS, ADVISOR_REVIEW_MAX_EVERY_STEPS, isAdvisorReviewEverySteps, } from '@mavis/shared/advisor-call';
 export function parseAdvisorConfigFields(raw) {
     return {
         defaultAdvisor: parseDefaultAdvisorConfig(raw.defaultAdvisor),
-        advisor: parseExplicitEnabled(raw.advisor),
+        advisor: parseAdvisorConfig(raw.advisor),
     };
+}
+/**
+ * Lenient: each field is kept only when it is valid, so an unset switch stays unset and a bad mode or
+ * interval falls back on its own without dropping the switch.
+ */
+function parseAdvisorConfig(raw) {
+    if (raw == null || typeof raw !== 'object' || Array.isArray(raw))
+        return {};
+    const record = raw;
+    return {
+        ...(typeof record.enabled === 'boolean' ? { enabled: record.enabled } : {}),
+        ...(isAdvisorMode(record.mode) ? { mode: record.mode } : {}),
+        ...(isAdvisorReviewEverySteps(record.reviewEverySteps)
+            ? { reviewEverySteps: record.reviewEverySteps }
+            : {}),
+    };
+}
+export function isAdvisorMode(value) {
+    return value === 'tool' || value === 'proactive';
+}
+/**
+ * Accepts the Apollo object (`default_mode`, `default_review_every_steps`, or their camelCase
+ * spelling). Missing or invalid fields mean "no override", like the prompt-suggestion policy: a
+ * malformed remote value never throws and never blocks the runtime from starting. `warn` hears of
+ * each value it drops, so a misconfigured Apollo key can be told apart from an absent one.
+ */
+export function parseAdvisorRemotePolicy(raw, warn = () => undefined) {
+    if (raw === undefined || raw === null)
+        return {};
+    if (typeof raw !== 'object' || Array.isArray(raw)) {
+        warn('agent_config.advisor is not an object; ignoring it');
+        return {};
+    }
+    const record = raw;
+    const defaultMode = record.default_mode ?? record.defaultMode;
+    const defaultReviewEverySteps = record.default_review_every_steps ?? record.defaultReviewEverySteps;
+    if (defaultMode !== undefined && !isAdvisorMode(defaultMode)) {
+        warn(`default_mode ${JSON.stringify(defaultMode)} is not "tool" or "proactive"; ignoring it`);
+    }
+    if (defaultReviewEverySteps !== undefined &&
+        !isAdvisorReviewEverySteps(defaultReviewEverySteps)) {
+        warn(`default_review_every_steps ${JSON.stringify(defaultReviewEverySteps)} is not an integer from 1 to ${ADVISOR_REVIEW_MAX_EVERY_STEPS}; ignoring it`);
+    }
+    return {
+        ...(isAdvisorMode(defaultMode) ? { defaultMode } : {}),
+        ...(isAdvisorReviewEverySteps(defaultReviewEverySteps) ? { defaultReviewEverySteps } : {}),
+    };
+}
+/**
+ * Per field: the user's own valid choice in config.yaml, else the remote default, else the
+ * built-in one (`tool`, every `ADVISOR_REVIEW_DEFAULT_EVERY_STEPS` steps). An explicit
+ * `advisor.enabled` is not a choice of mode. Reads any shape, since a runtime config or a policy
+ * may reach it unparsed.
+ */
+export function resolveAdvisorJoin(advisor, remote) {
+    const mode = advisor?.mode;
+    const every = advisor?.reviewEverySteps;
+    const remoteMode = remote?.defaultMode;
+    const remoteEvery = remote?.defaultReviewEverySteps;
+    return {
+        mode: isAdvisorMode(mode) ? mode : isAdvisorMode(remoteMode) ? remoteMode : 'tool',
+        reviewEverySteps: isAdvisorReviewEverySteps(every)
+            ? every
+            : isAdvisorReviewEverySteps(remoteEvery)
+                ? remoteEvery
+                : ADVISOR_REVIEW_DEFAULT_EVERY_STEPS,
+    };
+}
+/**
+ * The interval of proactive reviews, or undefined in tool mode. A config read through the host
+ * boundary already carries the effective mode and interval (`withEffectiveAdvisor`); any other
+ * config resolves with the built-in default. Reads any config shape, since a runtime config may
+ * reach it unparsed.
+ */
+export function resolveAdvisorReviewEverySteps(config) {
+    const join = resolveAdvisorJoin(config.advisor, undefined);
+    return join.mode === 'proactive' ? join.reviewEverySteps : undefined;
 }
 /**
  * The switch's value while the user has not chosen, read from the models this config offers, so

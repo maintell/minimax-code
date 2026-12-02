@@ -71,7 +71,7 @@ const EMBEDDED_COMMENT_COMPOSER_ICONS = {
         ],
     },
 };
-export let EMBEDDED_COMMENT_BRIDGE_VERSION = '2026-11-05-shift-enter-newline-v29';
+export let EMBEDDED_COMMENT_BRIDGE_VERSION = '2026-11-28-escape-mode-id-v31';
 export function buildEmbeddedCommentBridgeScript(options) {
     const allowSyntheticEventsForTests = options?.allowSyntheticEventsForTests === true;
     const isolateUiInShadowRoot = options?.isolateUiInShadowRoot !== false;
@@ -101,6 +101,7 @@ export function buildEmbeddedCommentBridgeScript(options) {
   window.__mavisEmbeddedBrowserCommentBridgeVersion = bridgeVersion;
 
   let enabled = false;
+  let modeId = null;
   let hovered = null;
   let activeElement = null;
   let activeRect = null;
@@ -3260,8 +3261,18 @@ export function buildEmbeddedCommentBridgeScript(options) {
     }
   };
   const handleSelectionKeyDown = (event) => {
-    if (event.key !== 'Escape' || !pointerGesture) return;
+    if (event.key !== 'Escape' || event.isComposing || event.repeat) return;
     if (!isTrustedUserEvent(event)) return;
+    if (!pointerGesture) {
+      // The composer and its dropdowns keep their existing first-Escape behavior.
+      if (!enabled || composer || event.defaultPrevented) return;
+      event.preventDefault();
+      event.stopPropagation();
+      setEnabled(false);
+      // Capture this round before the preload queues it behind screenshots.
+      post('mode-exited', { modeId });
+      return;
+    }
     event.preventDefault();
     event.stopPropagation();
     cancelledGesture = { pointerId: pointerGesture.pointerId };
@@ -3373,6 +3384,7 @@ export function buildEmbeddedCommentBridgeScript(options) {
     if (!data || typeof data !== 'object') return false;
     if (data.type === 'destroy') return destroyForTests();
     if (data.type === 'set-enabled') {
+      modeId = typeof data.modeId === 'string' ? data.modeId : null;
       if (typeof data.placeholder === 'string' && data.placeholder) {
         placeholderText = data.placeholder;
       }
@@ -3523,7 +3535,8 @@ export function normalizeCommentBridgeMessage(value) {
         parsed.type !== 'diagnostic' &&
         parsed.type !== 'ready' &&
         parsed.type !== 'props-preference' &&
-        parsed.type !== 'voice-request') {
+        parsed.type !== 'voice-request' &&
+        parsed.type !== 'mode-exited') {
         return null;
     }
     return {

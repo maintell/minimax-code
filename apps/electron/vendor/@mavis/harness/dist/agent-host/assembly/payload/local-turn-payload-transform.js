@@ -150,13 +150,23 @@ export function declaresAssignmentSnapshotReminder(input) {
 async function transformLocalTurnPayload(input) {
     if (!isRecord(input.payload))
         return undefined;
-    const changed = input.model.api === 'anthropic-messages'
-        ? await patchMessagesPayload({ ...input, payload: input.payload })
-        : false;
+    const changed = await patchProtocolPayload({ ...input, payload: input.payload });
     const requestPatchChanged = patchRequestPayload(input.payload, input.thinkingRequestPatch);
     const outputFormatChanged = patchOutputFormatPayload(input.payload, input.model, input.outputContract, input.jsonObjectOutputEnabled);
     assertRequestBodyFits(input.payload, input.maxRequestBodyBytes);
     return changed || requestPatchChanged || outputFormatChanged ? input.payload : undefined;
+}
+/** Patches that depend on the provider protocol's wire format. */
+async function patchProtocolPayload(input) {
+    if (input.model.api === 'anthropic-messages')
+        return patchMessagesPayload(input);
+    if (input.model.api === 'openai-completions') {
+        return patchCompletionsVideoPayload(input.payload, input.videoEnabled);
+    }
+    if (input.model.api === 'openai-responses') {
+        return patchResponsesVideoPayload(input.payload, input.videoEnabled);
+    }
+    return false;
 }
 /** The video, File API and thinking patches only the Messages protocol takes. */
 async function patchMessagesPayload(input) {
@@ -404,6 +414,93 @@ function patchVideoSource(block) {
         mutated = true;
     }
     return mutated;
+}
+/**
+ * pi-ai's Chat Completions transport writes every inline media block as an
+ * `image_url` part with the block's own MIME type, and providers reject a
+ * video there (`image data url media type "video/mp4" not supported`).
+ * Compatible providers such as MiniMax take the same data URL in a
+ * `video_url` part. Media from a tool result rides a follow-up user message,
+ * so walking every message's content covers it as well.
+ */
+function patchCompletionsVideoPayload(payload, enabled) {
+    if (!enabled || !Array.isArray(payload.messages))
+        return false;
+    let mutated = false;
+    for (const message of payload.messages) {
+        if (!isRecord(message) || !Array.isArray(message.content))
+            continue;
+        for (const part of message.content) {
+            mutated = patchCompletionsVideoPart(part) || mutated;
+        }
+    }
+    return mutated;
+}
+function patchCompletionsVideoPart(part) {
+    if (!isRecord(part) || part.type !== 'image_url' || !isRecord(part.image_url))
+        return false;
+    const url = videoDataUrl(part.image_url.url);
+    if (!url)
+        return false;
+    part.type = 'video_url';
+    part.video_url = { url };
+    delete part.image_url;
+    return true;
+}
+/**
+ * The Responses transport has the same gap: every inline media block becomes
+ * an `input_image` part. Compatible providers such as MiniMax take a video as
+ * an `input_video` part instead. Media from a tool result stays inside the
+ * `function_call_output` item's `output` list, so both places are walked.
+ */
+function patchResponsesVideoPayload(payload, enabled) {
+    if (!enabled || !Array.isArray(payload.input))
+        return false;
+    let mutated = false;
+    for (const item of payload.input) {
+        for (const part of responsesContentParts(item)) {
+            mutated = patchResponsesVideoPart(part) || mutated;
+        }
+    }
+    return mutated;
+}
+/** A message item's content, or a tool result item's output list. */
+function responsesContentParts(item) {
+    if (!isRecord(item))
+        return [];
+    if (Array.isArray(item.content))
+        return item.content;
+    if (item.type === 'function_call_output' && Array.isArray(item.output))
+        return item.output;
+    return [];
+}
+function patchResponsesVideoPart(part) {
+    if (!isRecord(part) || part.type !== 'input_image')
+        return false;
+    const imageUrl = isRecord(part.image_url) ? part.image_url.url : part.image_url;
+    const url = videoDataUrl(imageUrl);
+    if (!url)
+        return false;
+    part.type = 'input_video';
+    part.video_url = url;
+    delete part.image_url;
+    delete part.detail;
+    return true;
+}
+const DATA_URL_MEDIA_TYPE = /^data:([^;,]+)/i;
+/**
+ * The data URL to send as a video part, with a gateway-rejected MIME spelling
+ * replaced by its alias; undefined when the URL is not an inline video.
+ */
+function videoDataUrl(url) {
+    if (typeof url !== 'string')
+        return undefined;
+    const match = DATA_URL_MEDIA_TYPE.exec(url);
+    const mediaType = match?.[1]?.trim().toLowerCase();
+    if (!match || !mediaType?.startsWith('video/'))
+        return undefined;
+    const alias = GATEWAY_VIDEO_MEDIA_TYPE_ALIASES.get(mediaType);
+    return alias ? `data:${alias}${url.slice(match[0].length)}` : url;
 }
 function readThinkingVariants(capabilities) {
     const raw = readRecord(capabilities?.[OPENPLATFORM_THINKING_VARIANTS_CAPABILITY]);

@@ -1,5 +1,5 @@
 import path from 'node:path';
-import { readWindowsTrashExecution } from '@mavis/permission';
+import { readWindowsTrashExecution, windowsTrashRuntimeFileNames } from '@mavis/permission';
 import { logger } from '../../infra/logging/logger.js';
 /**
  * Host-side trash launcher metadata. Only Windows needs it: POSIX recoverable
@@ -11,7 +11,9 @@ export function buildLocalHostTrashRuntime(input) {
         platform: process.platform,
         readExecution: readWindowsTrashExecution,
         reportDiagnostic: (diagnostic) => logger.error({ ...diagnostic }, 'local_runtime.windows_trash_execution_failed'),
-        ...(input.dataDir ? { scriptPath: path.join(input.dataDir, 'bin', 'mavis-trash.js') } : {}),
+        ...(input.dataDir
+            ? { scriptPath: path.join(input.dataDir, 'bin', windowsTrashRuntimeFileNames().script) }
+            : {}),
     };
 }
 //# sourceMappingURL=host-trash-runtime.js.map

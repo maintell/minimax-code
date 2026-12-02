@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { createUserMessageId, } from '../../../session-system/index.js';
 import { detach, settleQuietly } from '../../../channel-system/settle.js';
 import { MiniAppAgentError } from '../contracts.js';
+import { abortError } from '../gateway-admission.js';
 import { modelSelectionFromQueue, modelSelectionFromRecord } from '../model-selection.js';
 import { ABORTED, abortQuietly, beforeDispatch, confirmCancelled, deliverChecked, emit, errorFields, finish, followOwnedTurn, outcomeUnknown, preDeliveryCheck, read, readField, rejectedTurn, resumeAfterStaleTerminal, settleAbortedTurn, TIMED_OUT, timeoutPromise, } from './turn-follow.js';
 import { watchRequeue } from './requeue-watch.js';
@@ -354,9 +355,8 @@ async function cancelWaiting(options, input, wait) {
         options.logger.warn({ stage: 'cancel-steer', sessionId, turnId: placement.turnId }, 'Mini App Agent cancelled a steer the running turn may still read');
         throw outcomeUnknown('Mini App Agent message was handed to the running turn and cannot be withdrawn');
     }
-    if (await removeQueued(options, sessionId, placement.itemId)) {
-        throw new MiniAppAgentError('REQUEST_CANCELLED', 'Mini App Agent run was cancelled');
-    }
+    if (await removeQueued(options, sessionId, placement.itemId))
+        throw abortError(input.signal);
     const { turnId } = placement;
     const abort = await options.turns.abort({ sessionId, turnId, reason: 'miniapp-cancelled' });
     const terminal = await settleAbortedTurn(options, sessionId, wait.source, turnId);

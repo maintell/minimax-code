@@ -701,7 +701,7 @@ const __ptcToJsonData = (root, label) => {
   };
   return { value: visit("", root, "$", 0), dropped, droppedCount };
 };
-const __ptcEncodeArgs = (args) => {
+const __ptcEncodeArgs = (args = {}) => {
   if (args === null || typeof args !== "object" || Array.isArray(args)) {
     throw new TypeError("PTC tool arguments must be an object.");
   }

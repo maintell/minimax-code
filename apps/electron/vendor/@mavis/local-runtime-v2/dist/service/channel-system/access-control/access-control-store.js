@@ -78,6 +78,17 @@ export class LocalAccessControlStore {
         return clonePolicy(stored ?? defaultAccessControl());
     }
     /**
+     * True when `${platform}:${clientName}` has an explicit policy entry stored
+     * in memory / on disk (including `{ allowedUsers: [] }`), false only when no
+     * policy entry has ever been written for that key.
+     */
+    async hasExplicitPolicy(platform, clientName) {
+        if (!isValidKey(platform, clientName))
+            return false;
+        await this.load();
+        return this.policies.has(buildAccessControlKey(platform, clientName));
+    }
+    /**
      * Upsert the policy. Empty `clientName` is rejected (no-op) to avoid
      * a silent global key. Unknown platforms are also rejected so a typo
      * (`Telegarm`) does not end up persisted under a misspelled key.
@@ -151,7 +162,7 @@ export class LocalAccessControlStore {
         const ownerSenderId = resolveOwnerSenderId
             ? await Promise.resolve(resolveOwnerSenderId(ctx.clientName))
             : undefined;
-        const result = evaluatePolicy(policy, ctx, ownerSenderId);
+        const result = evaluatePolicy(policy, ctx, ownerSenderId, input.skipMentionPolicy ? { skipMentionPolicy: true } : undefined);
         this.logDecision({ decision: result.decision, policy, ctx, result, ownerSenderId });
         return result;
     }

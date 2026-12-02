@@ -22,6 +22,7 @@ const MINIAPP_ERROR_MESSAGES = {
     permission_unknown: 'Mini App does not declare this permission',
     permission_failed: 'Mini App permission could not be changed',
     not_permitted: 'Mini App Agent access is not permitted',
+    permission_denied: 'Mini App Agent permission was denied',
     session_not_found: 'Mini App Agent session was not found',
     cancelled: 'Mini App Agent run was cancelled',
     result_unknown: 'Mini App Agent run result is unknown',
@@ -63,9 +64,6 @@ const AGENT_METHOD_TRAITS = {
 };
 function isAgentStreamMethod(method) {
     return isAgentMethod(method) && AGENT_METHOD_TRAITS[method].stream;
-}
-function isAgentReadMethod(method) {
-    return method === 'agent.sessions' || method === 'agent.session';
 }
 /** How a lost Agent settlement is reported; `undefined` for a surface method. */
 function lostAgentSettlementCode(method) {
@@ -424,7 +422,7 @@ export class MainMiniAppBrokerClient {
                 pending.reject(abortError());
             }
             else {
-                const error = miniAppError(value.code, value.busyReason);
+                const error = miniAppError(value.code, value.busyReason, value.retryable);
                 brokerFailureDiagnostics.set(error, Object.freeze({
                     brokerRequestId: value.requestId,
                     ...diagnostic,
@@ -623,11 +621,14 @@ export class UtilityMiniAppBrokerServer {
                 code,
                 errorName: error instanceof Error ? error.name : typeof error,
             });
-            this.postError(requestId, code, code === 'busy' ? normalizeBusyReason(error) : undefined, value.method === 'stop'
-                ? readStopErrorDiagnostic(error)
-                : isSurfaceOpenMethod(value.method)
-                    ? readBrokerErrorDiagnostic(error)
-                    : undefined);
+            this.postError(requestId, code, {
+                busyReason: code === 'busy' ? normalizeBusyReason(error) : undefined,
+                diagnostic: value.method === 'stop'
+                    ? readStopErrorDiagnostic(error)
+                    : isSurfaceOpenMethod(value.method)
+                        ? readBrokerErrorDiagnostic(error)
+                        : undefined,
+            });
         });
         return true;
     }
@@ -820,7 +821,7 @@ export class UtilityMiniAppBrokerServer {
         }, (error) => {
             if (!this.takePending(requestId, pending))
                 return;
-            this.postError(requestId, normalizeAgentReadErrorCode(error));
+            this.postAgentReadError(requestId, error);
         });
     }
     /** Only contract fields cross the port; a read changes nothing, so a malformed value is retryable. */
@@ -841,7 +842,7 @@ export class UtilityMiniAppBrokerServer {
         }, (error) => {
             if (!this.takePending(requestId, pending))
                 return;
-            this.postError(requestId, normalizeAgentReadErrorCode(error));
+            this.postAgentReadError(requestId, error);
         });
     }
     /** `event` is the allowlist copy of what the runtime emitted; null drops it. */
@@ -913,9 +914,21 @@ export class UtilityMiniAppBrokerServer {
     }
     postAgentError(requestId, error) {
         const code = normalizeAgentErrorCode(error);
-        this.postError(requestId, code, code === 'busy' ? normalizeAgentBusyReason(error) : undefined);
+        this.postError(requestId, code, {
+            busyReason: code === 'busy' ? normalizeAgentBusyReason(error) : undefined,
+            retryable: readAgentRetryable(error),
+        });
     }
-    postError(requestId, code, busyReason, diagnostic) {
+    /** An unrecognised read failure becomes `runtime_unavailable`, which is retryable. */
+    postAgentReadError(requestId, error) {
+        const code = normalizeAgentReadErrorCode(error);
+        const retryable = readAgentRetryable(error);
+        this.postError(requestId, code, {
+            retryable: retryable === undefined && code === 'runtime_unavailable' ? true : retryable,
+        });
+    }
+    postError(requestId, code, detail = {}) {
+        const { busyReason, retryable, diagnostic } = detail;
         try {
             this.target.postMessage({
                 type: 'miniapp-error',
@@ -923,6 +936,7 @@ export class UtilityMiniAppBrokerServer {
                 code,
                 message: MINIAPP_ERROR_MESSAGES[code],
                 ...(code === 'busy' && busyReason ? { busyReason } : {}),
+                ...(retryable !== undefined ? { retryable } : {}),
                 ...(diagnostic ? { diagnostic } : {}),
             });
         }
@@ -984,6 +998,13 @@ function normalizeAgentBusyReason(error) {
         : undefined;
     return isMiniAppAgentBusyReason(reason) ? reason : undefined;
 }
+/** The runtime `MiniAppAgentError.retryable`; anything but a boolean is not carried. */
+function readAgentRetryable(error) {
+    const retryable = error && typeof error === 'object' && 'retryable' in error
+        ? error.retryable
+        : undefined;
+    return typeof retryable === 'boolean' ? retryable : undefined;
+}
 /** Reads and observers change nothing: an unrecognised failure is retryable, never unknown. */
 function normalizeAgentReadErrorCode(error) {
     const code = normalizeAgentErrorCode(error);
@@ -1024,10 +1045,11 @@ function normalizeBusyReason(error) {
         : undefined;
     return busyReason === 'capacity_busy' || busyReason === 'operation_busy' ? busyReason : undefined;
 }
-function miniAppError(code, busyReason) {
+function miniAppError(code, busyReason, retryable) {
     return Object.assign(new Error(MINIAPP_ERROR_MESSAGES[code]), {
         code,
         ...(code === 'busy' && busyReason ? { busyReason } : {}),
+        ...(typeof retryable === 'boolean' ? { retryable } : {}),
     });
 }
 function abortError() {
@@ -1567,7 +1589,15 @@ function readBrokerResultMessage(value, method) {
 function isMiniAppBrokerErrorMessage(value, diagnostic, method) {
     if (!isRecord(value) || value.type !== 'miniapp-error')
         return false;
-    if (!hasOnlyKeys(value, ['type', 'requestId', 'code', 'message', 'busyReason', 'diagnostic'])) {
+    if (!hasOnlyKeys(value, [
+        'type',
+        'requestId',
+        'code',
+        'message',
+        'busyReason',
+        'retryable',
+        'diagnostic',
+    ])) {
         return false;
     }
     if (!isSafeBrokerRequestId(value.requestId))
@@ -1581,6 +1611,10 @@ function isMiniAppBrokerErrorMessage(value, diagnostic, method) {
         return false;
     if (Object.prototype.hasOwnProperty.call(value, 'busyReason') &&
         !(value.code === 'busy' && isBusyReasonFor(method, value.busyReason))) {
+        return false;
+    }
+    if (Object.prototype.hasOwnProperty.call(value, 'retryable') &&
+        !(isAgentMethod(method) && typeof value.retryable === 'boolean')) {
         return false;
     }
     return !Object.prototype.hasOwnProperty.call(value, 'diagnostic') || diagnostic !== undefined;

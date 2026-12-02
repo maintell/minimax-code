@@ -7,6 +7,7 @@ export async function createRuntimeInspector(options) {
         db: options.db,
         resolveSession: createInspectorSessionResolver(options.dataDir, () => sessionSystem),
         runtimeOwnerKind: options.runtimeOwnerKind,
+        ...(options.isCoordinatorAgent ? { isCoordinatorAgent: options.isCoordinatorAgent } : {}),
     });
     const inspector = composition ? await composition : undefined;
     return {

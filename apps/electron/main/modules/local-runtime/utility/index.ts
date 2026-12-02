@@ -1,3 +1,4 @@
+import { getDesktopStorageCleanup } from "../../storage-cleanup-electron";
 /**
  * Utility-process runtime wiring for Electron main.
  *
@@ -19,16 +20,17 @@
  *   RUNTIME_TRANSPORT_LOST is broadcast so renderers fail in-flight
  *   streams and re-request ports.
  */
-
-import { getBunnyMissingPolicy, getConfig } from "@mavis/config";
+import { getConfig } from "@mavis/config";
 import { DEFAULT_COLLECTION_POLICY } from "@mavis/shared/collection-policy";
 import logger from "../../../utils/logger";
 import { recordAuthRefreshExecutionGap } from "../../auth/refresh-environment";
 import { managedMiniAppAttentionSnapshot, subscribeManagedMiniAppAttention, destroyAllManagedMiniAppTabs } from "../../browser/embedded-browser-manager";
 import { MiniAppAttentionReporter } from "../../browser/miniapp-attention";
 import { enqueueElectronObservabilityEvent, isElectronObservabilityShuttingDown, getElectronObservabilityAppInstanceId } from "../../observability/outbox";
+import { MINIAPP_CREATION_STATE_EVENT, miniAppCreationOutboxPayload } from "../../observability/miniapp-creation";
 import { recordElectronStartupRuntimeReady } from "../../observability/startup-performance";
 import { setLocalWorkActive } from "../../power";
+import { pluginAppearanceStartupGate } from "../../plugin-appearance/startup-fault";
 import { resolveLocalRuntimeDataDir } from "../data-dir";
 import { notifyDataDirRuntimeReady, notifyDataDirRuntimeTerminalFailure, notifyDataDirRuntimeStartAttempt } from "../data-dir-relocation-guard";
 import { prepareLocalRuntimeNativeSqliteEnv } from "../native-sqlite-env";
@@ -55,6 +57,11 @@ configureUtilityRuntimeDiagnosticsLogger(logger);
 // it and receives the full snapshot when it becomes ready.
 const miniAppAttentionReporter = new MiniAppAttentionReporter(managedMiniAppAttentionSnapshot, reportMiniAppAttention);
 subscribeManagedMiniAppAttention(() => miniAppAttentionReporter.changed());
+/** Runtime observations are queued only for the account Main is signed in as right now. */
+function isSignedInAs(ownerUserId) {
+    const auth = hooks?.getAuthContext();
+    return (!!auth && typeof auth === 'object' && 'realUserID' in auth && auth.realUserID === ownerUserId);
+}
 export function registerUtilityRuntimeMainHooks(next) {
     hooks = next;
 }
@@ -289,10 +296,12 @@ function getManager() {
         ensureComputerUseReady: () => computerUseEnsureComputerUseUtilityStarted({
             canAcceptRuntimeChannel: () => manager?.canAcceptComputerUseChannel() ?? false,
             connectRuntimeChannel: (channel) => manager?.connectComputerUseChannel(channel) ?? false,
+            isEnglishLocale: () => hooks?.isEnglishLocale?.() ?? true,
         }),
         getRunawayGuardConfig: () => hooks?.getRunawayGuardConfig?.() ?? {},
         getPromptSuggestionPolicy: () => hooks?.getPromptSuggestionPolicy?.() ?? {},
-        getBunnyPolicy: () => hooks?.getBunnyPolicy?.() ?? getBunnyMissingPolicy(),
+        getAdvisorPolicy: () => hooks?.getAdvisorPolicy?.() ?? {},
+        getBunnyPolicy: () => hooks?.getBunnyPolicy?.(),
         getToolResultCompactionConfig: () => hooks?.getToolResultCompactionConfig?.() ?? {},
         getBunnyContextConfig: () => hooks?.getBunnyContextConfig?.() ?? {},
         getCollectionPolicy: () => hooks?.getCollectionPolicy?.() ?? DEFAULT_COLLECTION_POLICY,
@@ -317,18 +326,21 @@ function getManager() {
         onRuntimeHealthSample: (sample) => utilityRuntimeDiagnostics.recordHealth(sample),
         onSkillRegistryDiagnostic: (diagnostic) => utilityRuntimeDiagnostics.recordSkillRegistryDiagnostic(diagnostic),
         onWorkspaceIndexingObservation: ({ ownerUserId, event }) => {
-            const auth = hooks?.getAuthContext();
-            if (!auth ||
-                typeof auth !== 'object' ||
-                !('realUserID' in auth) ||
-                auth.realUserID !== ownerUserId)
+            if (!isSignedInAs(ownerUserId))
                 return;
             enqueueElectronObservabilityEvent('workspace_indexing.state', {
                 ...event,
                 owner_user_id: ownerUserId,
             });
         },
+        onMiniAppCreationObservation: ({ ownerUserId, event }) => {
+            if (!isSignedInAs(ownerUserId))
+                return;
+            enqueueElectronObservabilityEvent(MINIAPP_CREATION_STATE_EVENT, miniAppCreationOutboxPayload(event, ownerUserId));
+        },
         onRuntimePowerDemand: setLocalWorkActive,
+        storageCleanup: getDesktopStorageCleanup(),
+        beforeLaunch: () => pluginAppearanceStartupGate(),
         probeNetworkReachable: probeNetworkReachableViaMainNet,
         onRuntimeReady: () => {
             runtimeFailReason = null;
@@ -391,6 +403,7 @@ export async function ensureComputerUseUtilityStarted() {
     return computerUseEnsureComputerUseUtilityStarted({
         canAcceptRuntimeChannel: () => getManager().canAcceptComputerUseChannel(),
         connectRuntimeChannel: (channel) => getManager().connectComputerUseChannel(channel),
+        isEnglishLocale: () => hooks?.isEnglishLocale?.() ?? true,
     });
 }
 export async function proposeUtilityPptEdits(input, signal) {
@@ -402,6 +415,17 @@ export async function listUtilityPptArtifacts(sessionId) {
     if (isUtilityRuntimeStartBlocked())
         throw new Error('PPT preview runtime unavailable');
     return getManager().listPptArtifacts(sessionId);
+}
+/**
+ * The installed plugins' appearance (themes, fonts, page slots, settings), disabled plugins
+ * included, from the ready local runtime. Starts the runtime when it is not running; rejects
+ * when it cannot start. There is no push channel: call again after the runtime is ready and
+ * after plugin install, enable, disable, uninstall or update, and compare `revision`.
+ */
+export async function requestUtilityAppearanceList(signal) {
+    if (isUtilityRuntimeStartBlocked())
+        throw new Error('Plugin appearance runtime unavailable');
+    return getManager().requestAppearanceList(signal);
 }
 export async function requestUtilityMiniApp(method, pluginId, signal) {
     assertMiniAppRuntimeStartable();
@@ -576,6 +600,9 @@ export function setUtilityRuntimeRunawayGuardConfig(config) {
 }
 export function setUtilityRuntimePromptSuggestionPolicy(policy) {
     manager?.setPromptSuggestionPolicy(policy);
+}
+export function setUtilityRuntimeAdvisorPolicy(policy) {
+    manager?.setAdvisorPolicy(policy);
 }
 export function setUtilityRuntimeBunnyPolicy(policy) {
     manager?.setBunnyPolicy(policy);

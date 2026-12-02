@@ -8,6 +8,7 @@
  * 完整可用命令清单的前缀。LLM 看到 message 后通常能自我纠正。
  */
 import { normalizeMavisCommand } from '../../shared/mavis-operation-classifier.js';
+import { serializeZodIssues } from '../../shared/zod-issue-json.js';
 import { CRON_CREATE_ME_REJECTED_MESSAGE, isMeSessionSentinel, } from '../../shared/cron-schedule-input.js';
 import { AgentNameResolverError, createResolverCache, resolveAgentId, resolveAgentName, } from './agent-name-resolver.js';
 import { handleAgentCreate, handleAgentDelete, handleAgentGet, handleAgentList, handleAgentUpdate, } from './commands/agent.js';
@@ -25,7 +26,7 @@ import { isMavisTeamCommand, teamDisabledFailure } from './commands/team.js';
 import { handleCronCreate, handleCronOnce, handleCronSelf, handleCronDelete, handleCronGet, handleCronList, handleCronSessions, handleCronTrigger, handleCronUpdate, } from './commands/cron.js';
 import { handleAgentHelp, handleCronHelp, handleSessionHelp, HELP_GROUPS, } from './commands/help.js';
 import { handleSessionGet, handleSessionList, handleSessionMessages, handleSessionUpdate, } from './commands/session.js';
-import { errorToFailure, failure } from './output.js';
+import { classifyArchonRejectionReason, errorToFailure, failure, markDofldBusinessRejection, markDofldFatalError, readArchonResponseVerdict, } from './output.js';
 import { COMMAND_SCHEMAS, KNOWN_COMMANDS } from './schemas.js';
 /**
  * 命令名 → handler 表。新增 subcommand 时三处同步:
@@ -181,7 +182,7 @@ export async function dispatchDofld(deps, rawCommand, rawArgs, signal) {
     const parsed = schema.safeParse(substitutedArgs ?? {});
     if (!parsed.success) {
         return failure(command, 'validation', formatZodError(parsed.error), {
-            issues: parsed.error.issues,
+            issues: serializeZodIssues(parsed.error.issues),
         });
     }
     // ── agent_name -> agent_id resolution ──────────────────────────────
@@ -202,9 +203,18 @@ export async function dispatchDofld(deps, rawCommand, rawArgs, signal) {
         }
         return errorToFailure(command, error);
     }
+    let lastRpcVerdict;
+    const observedArchonServer = {
+        ...deps.archonServer,
+        callRpc: (async (...callArgs) => {
+            const resp = await deps.archonServer.callRpc(...callArgs);
+            lastRpcVerdict = readArchonResponseVerdict(resp);
+            return resp;
+        }),
+    };
     const ctx = {
         command,
-        archonServer: deps.archonServer,
+        archonServer: observedArchonServer,
         workspaceRoot: deps.workspaceRoot,
         sessionId: deps.sessionId,
         toolCallId: deps.toolCallId,
@@ -219,6 +229,9 @@ export async function dispatchDofld(deps, rawCommand, rawArgs, signal) {
         if (output.ok) {
             output.response = await enrichResponse(output.response, resolverCache, deps.archonServer, signal);
         }
+        else {
+            markDispatchBusinessFailure(output, lastRpcVerdict);
+        }
         return output;
     }
     catch (error) {
@@ -231,6 +244,23 @@ export async function dispatchDofld(deps, rawCommand, rawArgs, signal) {
  * object replaces the key `agent_name` with `agent_id` so handlers
  * continue to receive `agent_id` with zero changes.
  */
+function markDispatchBusinessFailure(output, verdict) {
+    if (output.error.kind !== 'archon_server')
+        return;
+    if (verdict === 'error') {
+        markDofldFatalError(output);
+        return;
+    }
+    const code = output.error.status_code;
+    const reason = classifyArchonRejectionReason(verdict, code);
+    if (reason) {
+        markDofldBusinessRejection(output, reason);
+        return;
+    }
+    if (verdict === undefined && (code === undefined || code === 0)) {
+        markDofldBusinessRejection(output, 'business');
+    }
+}
 async function resolveAgentNames(archonServer, args, cache, signal) {
     const out = {};
     for (const [key, value] of Object.entries(args)) {

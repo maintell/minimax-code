@@ -73,8 +73,12 @@ while [[ $# -gt 0 ]]; do
       esac
       shift 2 ;;
     -h|--help)
-      printf '%s\n' 'Usage: bash install-mcode-test.sh [--version EXACT_PREVIEW] [--prefix DIRECTORY] [--tarball FILE]' \
+      printf '%s\n' 'Usage: bash install-mcode-test.sh [--version preview|test|branch-NAME|EXACT_VERSION] [--prefix DIRECTORY] [--tarball FILE]' \
         'Default: install @minimax/code@preview into ~/.minimax-code and add mcode to PATH.' \
+        'preview is built for the staging backend and test for the test backend; an exact' \
+        'x.y.z-preview.N or x.y.z-beta.N version selects the matching channel.' \
+        'branch-NAME follows one branch tag published by a manual test release pipeline;' \
+        'it is built for the test backend.' \
         'Uses the public installer platform, Node bootstrap, checksum, native SQLite and activation checks.' \
         'A compatible private Node.js runtime is downloaded automatically when needed.' \
         'Logs: ~/.minimax-code-test-logs/latest.log (retained for 7 days).'
@@ -82,11 +86,37 @@ while [[ $# -gt 0 ]]; do
     *) printf 'error: Unknown option: %s\n' "$1" >&2; exit 1 ;;
   esac
 done
-[[ "$MCODE_TEST_VERSION" == preview || "$MCODE_TEST_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+-preview\.[0-9A-Za-z.-]+$ ]] || {
-  printf 'error: Use preview or an exact preview version.\n' >&2; exit 1;
+# The npm channel fixes the backend embedded in the package: @preview is built
+# for staging and @test for the test backend. The installation receipt keeps the
+# channel, so managed updates stay on the same backend.
+if [[ "$MCODE_TEST_VERSION" == preview || "$MCODE_TEST_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+-preview\.[0-9A-Za-z.-]+$ ]]; then
+  MCODE_TEST_CHANNEL='preview'
+  MCODE_TEST_PRERELEASE='preview'
+elif [[ "$MCODE_TEST_VERSION" == test || "$MCODE_TEST_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+-beta\.[0-9A-Za-z.-]+$ ]]; then
+  MCODE_TEST_CHANNEL='test'
+  MCODE_TEST_PRERELEASE='beta'
+elif [[ "$MCODE_TEST_VERSION" =~ ^branch-[a-z0-9]+(-[a-z0-9]+)*$ ]]; then
+  # A branch build is a test-backend beta; updates follow only that branch tag.
+  MCODE_TEST_CHANNEL="$MCODE_TEST_VERSION"
+  MCODE_TEST_PRERELEASE='beta'
+else
+  printf 'error: Use preview, test, a branch-NAME tag, or an exact preview or beta version.\n' >&2; exit 1;
+fi
+export MCODE_TEST_CHANNEL MCODE_TEST_PRERELEASE
+# Branch and test builds share one beta version sequence, so their versions say
+# nothing about which channel is wanted. Switching to or from a branch is an
+# explicit replacement and must not be refused as a downgrade.
+switches_branch_channel() {
+  "$NODE_EXECUTABLE" -e '
+    const fs = require("node:fs");
+    const installed = JSON.parse(fs.readFileSync(process.argv[1], "utf8")).distTag;
+    const requested = process.env.MCODE_TEST_CHANNEL;
+    const isBranch = (tag) => typeof tag === "string" && tag.startsWith("branch-");
+    process.exit(installed !== requested && (isBranch(installed) || isBranch(requested)) ? 0 : 1);
+  ' "$MCODE_INSTALL_DIR/install.json" 2>/dev/null
 }
 if [[ -n "$MCODE_TEST_TARBALL" ]]; then
-  [[ "$MCODE_TEST_VERSION" != preview ]] || { printf 'error: --tarball requires --version EXACT_PREVIEW.\n' >&2; exit 1; }
+  [[ "$MCODE_TEST_VERSION" != "$MCODE_TEST_CHANNEL" ]] || { printf 'error: --tarball requires --version EXACT_VERSION.\n' >&2; exit 1; }
   [[ -f "$MCODE_TEST_TARBALL" ]] || { printf 'error: The local package tarball does not exist.\n' >&2; exit 1; }
   MCODE_TEST_TARBALL="$(cd "$(dirname "$MCODE_TEST_TARBALL")" && pwd -P)/$(basename "$MCODE_TEST_TARBALL")"
 fi
@@ -104,6 +134,7 @@ set -euo pipefail
 MCODE_PACKAGE_NAME='@minimax/code'
 MCODE_INSTALL_DIR="${MCODE_INSTALL_DIR:-$HOME/.minimax-code}"
 MCODE_NO_MODIFY_PATH="${MCODE_NO_MODIFY_PATH:-}"
+MCODE_FORCE_MANAGED_NODE="${MCODE_FORCE_MANAGED_NODE:-}"
 MCODE_DOWNLOAD_MIRROR="${MCODE_DOWNLOAD_MIRROR:-}"
 
 MCODE_PACKAGE_VERSION=''
@@ -203,6 +234,7 @@ Usage:
 Environment overrides:
   MCODE_INSTALL_DIR         User install directory (default: ~/.minimax-code).
   MCODE_NO_MODIFY_PATH      Do not update the user's shell PATH when non-empty.
+  MCODE_FORCE_MANAGED_NODE  Always install and bind the isolated Node.js runtime.
   NO_COLOR                  Disable ANSI colors.
   MCODE_DOWNLOAD_MIRROR     Set to cn for npmmirror Node/npm/native downloads, or
                             global to explicitly select the official sources.
@@ -611,6 +643,11 @@ install_managed_node() {
 }
 
 select_node_runtime() {
+  if [[ -n "$MCODE_FORCE_MANAGED_NODE" ]]; then
+    log 'Skipping system Node.js (MCODE_FORCE_MANAGED_NODE is set)'
+    install_managed_node
+    return
+  fi
   local system_node system_npm system_version npm_version
   if have node && have npm; then
     system_node="$(command -v node)"
@@ -650,12 +687,12 @@ resolve_release() {
   MCODE_PACKAGE_VERSION="$($NODE_EXECUTABLE -e '
     const parsed = JSON.parse(process.argv[1]);
     const value = Array.isArray(parsed) && parsed.length === 1 ? parsed[0] : parsed;
-    if (typeof value !== "string" || !/^\d+\.\d+\.\d+-preview\.[0-9A-Za-z.-]+$/.test(value)) {
-      throw new Error("npm preview must resolve to an exact preview version");
+    if (typeof value !== "string" || !new RegExp("^\\d+\\.\\d+\\.\\d+-" + process.env.MCODE_TEST_PRERELEASE + "\\.[0-9A-Za-z.-]+$").test(value)) {
+      throw new Error("npm must resolve to an exact version of the requested channel");
     }
     process.stdout.write(value);
-  ' "$metadata")" || die 'npm preview metadata is invalid.'
-  [[ "$MCODE_TEST_VERSION" == preview || "$MCODE_PACKAGE_VERSION" == "$MCODE_TEST_VERSION" ]] || die 'The registry returned a different preview package version.'
+  ' "$metadata")" || die "npm $MCODE_TEST_CHANNEL metadata is invalid."
+  [[ "$MCODE_TEST_VERSION" == "$MCODE_TEST_CHANNEL" || "$MCODE_PACKAGE_VERSION" == "$MCODE_TEST_VERSION" ]] || die 'The registry returned a different package version.'
   log "Resolved ${MCODE_PACKAGE_NAME}@${MCODE_PACKAGE_VERSION}"
 }
 
@@ -727,6 +764,7 @@ remove_staged_conflicting_packages() {
 
 read_installed_version() {
   local release='' manifest
+  if switches_branch_channel; then return 1; fi
   if [[ -f "$MCODE_INSTALL_DIR/current" ]]; then
     release="$(tr -d '\r\n' <"$MCODE_INSTALL_DIR/current")"
   fi
@@ -738,7 +776,7 @@ read_installed_version() {
   "$NODE_EXECUTABLE" -e '
     const fs = require("node:fs");
     const manifest = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
-    if (manifest.name !== "@minimax/code" || !/^\d+\.\d+\.\d+-preview\.[0-9A-Za-z.-]+$/.test(manifest.version)) process.exit(1);
+    if (manifest.name !== "@minimax/code" || !new RegExp("^\\d+\\.\\d+\\.\\d+-" + process.env.MCODE_TEST_PRERELEASE + "\\.[0-9A-Za-z.-]+$").test(manifest.version)) process.exit(1);
     process.stdout.write(manifest.version);
   ' "$manifest" 2>/dev/null
 }
@@ -758,7 +796,7 @@ receipt_is_healthy() {
       value.releasesDirectory === "releases" && value.currentFile === "current" &&
       value.product === "minimax-code" &&
       value.updateOwner === "npm-prefix" && value.packageManager === "npm" &&
-      value.packageName === packageName && value.distTag === "preview" &&
+      value.packageName === packageName && value.distTag === process.env.MCODE_TEST_CHANNEL &&
       typeof value.registry === "string" && allowedRegistries.has(new URL(value.registry).href) &&
       typeof value.prefix === "string" && path.resolve(value.prefix) === path.resolve(prefix) &&
       typeof value.npmExecutable === "string" && fs.existsSync(value.npmExecutable);
@@ -776,7 +814,7 @@ legacy_receipt_is_healthy() {
     const value = JSON.parse(fs.readFileSync(file, "utf8"));
     const valid = value.schemaVersion === 1 && value.product === "minimax-code" &&
       value.updateOwner === "npm-prefix" && value.packageManager === "npm" &&
-      value.packageName === packageName && value.distTag === "preview" &&
+      value.packageName === packageName && value.distTag === process.env.MCODE_TEST_CHANNEL &&
       typeof value.prefix === "string" && path.resolve(value.prefix) === path.resolve(prefix) &&
       typeof value.npmExecutable === "string" && fs.existsSync(value.npmExecutable);
     process.exit(valid ? 0 : 1);
@@ -817,6 +855,19 @@ installed_toolchain_is_stable() {
   for field in nodeExecutable npmExecutable; do
     value="$(read_installed_executable "$field")" || return 1
     [[ "$(homebrew_stable_path "$value")" == "$value" ]] || return 1
+  done
+}
+
+installed_toolchain_is_managed() {
+  local runtime_root resolved_value field value
+  runtime_root="$(cd "$MCODE_INSTALL_DIR/runtime" 2>/dev/null && pwd -P)" || return 1
+  for field in nodeExecutable npmExecutable; do
+    value="$(read_installed_executable "$field")" || return 1
+    resolved_value="$(directory_resolved_path "$value")" || return 1
+    case "$resolved_value" in
+      "$runtime_root"/*) ;;
+      *) return 1 ;;
+    esac
   done
 }
 
@@ -881,6 +932,16 @@ compare_versions() {
   ' "$1" "$2"
 }
 
+# MCODE_FORCE_MANAGED_NODE is how Desktop repairs its own server package. That package may
+# follow a newer channel than this installer's target, so the repair keeps the installed version:
+# never downgrade it, and never leave it on an external or missing Node because the target is older.
+rebind_installed_version_with_managed_node() {
+  [[ "$INSTALLED_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || return 1
+  warn "Installed MCode ${INSTALLED_VERSION} is newer than ${MCODE_PACKAGE_VERSION}; repairing it in place with the isolated runtime."
+  MCODE_PACKAGE_VERSION="$INSTALLED_VERSION"
+  INSTALL_ACTION='repair'
+}
+
 classify_install_action() {
   local comparison current_manifest="$MCODE_INSTALL_DIR/lib/node_modules/@minimax/code/package.json"
   local current_launcher="$MCODE_INSTALL_DIR/bin/mcode" current_receipt="$MCODE_INSTALL_DIR/install.json"
@@ -888,11 +949,18 @@ classify_install_action() {
     comparison="$(compare_versions "$INSTALLED_VERSION" "$MCODE_PACKAGE_VERSION")"
     if [[ "$comparison" == '0' ]]; then
       INSTALL_ACTION='current'
-      if ! installed_toolchain_is_stable; then
+      if [[ -n "$MCODE_FORCE_MANAGED_NODE" ]] && ! installed_toolchain_is_managed; then
+        warn 'The installed launchers use an external Node.js runtime; repairing with the isolated runtime.'
+        INSTALL_ACTION='repair'
+      elif ! installed_toolchain_is_stable; then
         warn 'The installed launchers pin a Homebrew Cellar path that brew upgrade removes; repairing them.'
         INSTALL_ACTION='repair'
       fi
-    elif [[ "$comparison" == '1' ]]; then INSTALL_ACTION='ahead'
+    elif [[ "$comparison" == '1' ]]; then
+      INSTALL_ACTION='ahead'
+      if [[ -n "$MCODE_FORCE_MANAGED_NODE" ]] && ! installed_toolchain_is_managed; then
+        rebind_installed_version_with_managed_node || true
+      fi
     else INSTALL_ACTION='update'
     fi
     return
@@ -908,6 +976,9 @@ classify_install_action() {
 
   INSTALLED_VERSION="$(read_installed_version 2>/dev/null || true)"
   if [[ -n "$INSTALLED_VERSION" && "$(compare_versions "$INSTALLED_VERSION" "$MCODE_PACKAGE_VERSION")" == '1' ]]; then
+    if [[ -n "$MCODE_FORCE_MANAGED_NODE" ]] && rebind_installed_version_with_managed_node; then
+      return
+    fi
     die "Installed MCode $INSTALLED_VERSION could not be verified; refusing to repair it with older version $MCODE_PACKAGE_VERSION."
   fi
   if [[ -e "$current_manifest" || -e "$current_launcher" || -e "$current_receipt" ]]; then
@@ -1252,7 +1323,7 @@ write_install_receipt() {
       packageManager: "npm",
       packageName,
       registry: new URL(registry).href,
-      distTag: "preview",
+      distTag: process.env.MCODE_TEST_CHANNEL,
       npmExecutable,
       nodeExecutable,
       prefix,
@@ -1284,7 +1355,7 @@ main() {
   export PATH="$NODE_BIN:$PATH"
   detect_native_build_tools
   assert_no_legacy_install
-  stage 3 'Resolving the MCode preview release'
+  stage 3 "Resolving the MCode $MCODE_TEST_CHANNEL release"
   resolve_release
   stage 4 'Checking whether to install, update, repair, or skip'
   install_mcode

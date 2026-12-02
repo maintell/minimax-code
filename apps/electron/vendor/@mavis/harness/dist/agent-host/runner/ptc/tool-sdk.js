@@ -1,13 +1,13 @@
 import { isPtcMavisChildToolName, PTC_MAVIS_RUN_CODE_NOTE, readPtcMavisChildTarget, } from '@mavis/agent-tools/ptc';
 /**
- * Computer Use types (local-runtime-v2 service/computer-use/result). The ten
- * action tools share one type, computer_type and computer_app_activate only
- * extend it. Its comment also states the failure shape of the read tools, so
- * it is printed whenever any computer_* type is.
+ * Computer Use types (local-runtime-v2 service/computer-use/result and tools).
+ * The action tools share one type, computer_type, computer_app_activate and
+ * computer_key only extend it. Its comment also states the failure shape of
+ * the read tools, so it is printed whenever any computer_* type is.
  */
 const COMPUTER_ACTION_DATA = {
     name: 'ComputerActionData',
-    declaration: 'type ComputerActionData = { effect?: string; code?: string; route?: string; deliveryMode?: string; dispatched?: boolean; degradedReason?: string; escalation?: string; refusedRoutes?: Array<{ route: string; reason?: string }>; completion?: "not_started" | "completed" | "unknown" }; // driver strings, e.g. effect "confirmed", "unverifiable" or "refused", code "delivery_failed"; escalation is the recommended delivery mode; completion only when the call threw: whether the action ran. Other failed computer_* calls have only { code?, completion? }',
+    declaration: 'type ComputerActionData = { effect?: string; code?: string; route?: string; deliveryMode?: string; dispatched?: boolean; degradedReason?: string; escalation?: string; refusedRoutes?: Array<{ route: string; reason?: string }>; completion?: "not_started" | "completed" | "unknown"; hostDesktopFallback?: string; note?: string }; // driver strings, e.g. effect "confirmed", "unverifiable" or "refused", code "delivery_failed"; escalation is the recommended delivery mode; completion only when the call threw: whether the action ran; hostDesktopFallback, note: an internal window read fell back to the host desktop, note says what to do. Other failed computer_* calls have only { code?, completion? }',
 };
 const COMPUTER_SCREENSHOT = {
     name: 'ComputerScreenshot',
@@ -24,20 +24,21 @@ const COMPUTER_DATA_TYPES = {
         'computer_drag',
         'computer_set_value',
         'computer_select_text',
-        'computer_key',
         'computer_scroll',
         'computer_secondary_action',
         'computer_window_set_frame',
     ].map((name) => [name, COMPUTER_ACTION_DATA])),
     computer_type: computerType('ComputerTypeData', 'type ComputerTypeData = ComputerActionData & { deliveredChars?: number; requestedChars?: number; retryFromCharacter?: number };'),
     computer_app_activate: computerType('ComputerActivateData', 'type ComputerActivateData = ComputerActionData & { processActivated?: boolean; focusedWindowId?: number | null; frontProcessMatchesTarget?: boolean };'),
-    computer_app_state: computerType('AppStateData', 'type AppStateData = { pid?: number; windowId?: number; degradedReason?: string; elementCount?: number; filteredElementCount?: number; menuOmitted: boolean; treeTruncated: boolean; geometryConflict: boolean; backgroundRoutes?: Array<{ route: string; status: string; reason?: string }>; screenshot: ComputerScreenshot; elements: Array<{ index: number; role?: string; label?: string; value?: string | number | boolean; token?: string; depth?: number; enabled?: boolean; selected?: boolean; expanded?: boolean }> }; // only elements whose "- [index]" row is in output; token is its element_token; on failure { pid?, windowId?, degradedReason?, screenshot: { included: false } }', true),
-    computer_window_list: computerType('WindowListData', 'type WindowListData = { pid?: number; windows: Array<{ windowRef: string; windowId: number; title?: string; isOnScreen?: boolean; onCurrentSpace?: boolean | null; bounds?: { x: number; y: number; width: number; height: number } }> }; // bounds in desktop coordinates'),
+    computer_key: computerType('ComputerKeyData', 'type ComputerKeyData = ComputerActionData & { pressed?: number; requested?: number; failedPressCompletion?: "not_started" | "completed" | "unknown" }; // with repeat > 1: pressed, requested on success; a press failing after earlier presses took effect does not throw but returns isError with pressed (presses that took effect), requested and failedPressCompletion (the failed press) instead of completion; do not repeat the pressed ones'),
+    computer_app_state: computerType('AppStateData', 'type AppStateData = { pid?: number; windowId?: number; shadowDesktop?: true; note?: string; degradedReason?: string; elementCount?: number; filteredElementCount?: number; menuOmitted: boolean; treeTruncated: boolean; geometryConflict: boolean; backgroundRoutes?: Array<{ route: string; status: string; reason?: string }>; screenshot: ComputerScreenshot; elements: Array<{ index: number; role?: string; label?: string; value?: string | number | boolean; ref?: string; token?: string; depth?: number; enabled?: boolean; selected?: boolean; expanded?: boolean }> }; // only elements whose row is in output; token equals ref, a short id like e12 that stays valid across reads of this window; on failure { pid?, windowId?, degradedReason?, screenshot: { included: false } }', true),
+    computer_window_list: computerType('WindowListData', 'type WindowListData = { pid?: number; note?: string; windows: Array<{ windowRef: string; windowId: number; title?: string; isOnScreen?: boolean; onCurrentSpace?: boolean | null; bounds?: { x: number; y: number; width: number; height: number } }> }; // windowRef is a short ref like w1, pass it as window_ref; bounds in desktop coordinates; note: macOS, running app with no window: how to open one in the background'),
     computer_app_list: computerType('AppListData', 'type AppListData = { apps: Array<{ name: string; pid?: number; bundleId?: string; launchPath?: string; running?: boolean; active?: boolean }> } | { counts: { total: number; running: number; installedNotRunning: number }; running: Array<{ name: string; pid?: number; bundleId?: string }>; activeApps: Array<{ name: string; pid?: number; bundleId?: string }> } | { counts: { total: number; running: number; installedNotRunning: number }; page: { offset: number; limit: number; returned: number }; apps: Array<{ name: string; pid?: number; bundleId?: string; running: boolean }> }; // apps with name; running without it; page with scope installed or all'),
-    computer_app_launch: computerType('AppLaunchData', 'type AppLaunchData = { pid?: number; processRunning?: boolean; windowReadiness?: string; observedWindowIds?: number[]; observationComplete?: boolean; windows?: Array<{ windowRef?: string; windowId: number; title?: string }> };'),
-    computer_desktop_state: computerType('DesktopStateData', 'type DesktopStateData = { screenshot: ComputerScreenshot; screenWidth?: number; screenHeight?: number };', true),
+    computer_app_launch: computerType('AppLaunchData', 'type AppLaunchData = { pid?: number; shadowDesktop?: true; note?: string; processRunning?: boolean; windowReadiness?: string; observedWindowIds?: number[]; observationComplete?: boolean; windows?: Array<{ windowRef?: string; windowId: number; title?: string }> };'),
+    computer_desktop_state: computerType('DesktopStateData', 'type DesktopStateData = { screenshot: ComputerScreenshot; screenWidth?: number; screenHeight?: number; shadowDesktop?: true; note?: string; }; // note: what the model must do on the background desktop', true),
     computer_display_list: computerType('DisplayListData', 'type DisplayListData = { coordinateSpace?: string; matchesNativeWindowCoordinates?: boolean; cursor?: { x: number; y: number; displayId: string }; displays?: Array<{ id: string; label?: string; primary: boolean; internal: boolean; bounds: { x: number; y: number; width: number; height: number }; workArea: { x: number; y: number; width: number; height: number }; scaleFactor: number; rotation: number }> };'),
     computer_verify_state: computerType('VerifyStateData', 'type VerifyStateData = { predicates: Array<{ index: number; status: string; unknownReason?: string }>; screenshot?: ComputerScreenshot };', true),
+    computer_zoom: computerType('ZoomData', 'type ZoomData = { region: { x: number; y: number; width: number; height: number }; screenshot: { width: number; height: number }; image: { width: number; height: number; mimeType: string }; hostDesktopFallback?: string; note?: string }; // region in window screenshot pixels, clipped to the screenshot; image is the zoomed image: its point (zx, zy) is window screenshot pixel (region.x + zx * region.width / image.width, region.y + zy * region.height / image.height); hostDesktopFallback, note: the window read fell back to the host desktop, note says what to do'),
 };
 /**
  * `data` shapes of native tools (each agent-tools tool's programmatic data

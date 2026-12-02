@@ -93,7 +93,7 @@ export async function judgeMiniAppToolCall(ports, input) {
     if (rule === 'allow')
         return;
     if (rule === 'deny')
-        throw new MiniAppToolError('TOOL_NOT_PERMITTED');
+        throw new MiniAppToolError('PERMISSION_DENIED');
     const answer = ports.approvals
         ? await ports.approvals.request({
             mode: 'call',
@@ -107,7 +107,7 @@ export async function judgeMiniAppToolCall(ports, input) {
     if (decision === 'unavailable')
         throw new MiniAppToolError('TOOL_APPROVAL_REQUIRED');
     if (decision === 'deny')
-        throw new MiniAppToolError('TOOL_NOT_PERMITTED');
+        throw new MiniAppToolError('PERMISSION_DENIED');
     if (decision === 'allowAlways') {
         judgement.ruleWriteFailed = !(await rememberAllow(ports.permissions, target.name));
     }

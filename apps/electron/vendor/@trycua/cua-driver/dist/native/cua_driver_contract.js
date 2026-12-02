@@ -293,6 +293,40 @@ const FfiConverterTypeActionEvidence = (() => {
     ;
     return new FFIConverter();
 })();
+/**
+ * Generated factory for {@link ActionNextCall} record objects.
+ */
+export const ActionNextCall = (() => {
+    const defaults = () => ({});
+    const create = (() => {
+        return uniffiCreateRecord(defaults);
+    })();
+    return Object.freeze({
+        create,
+        new: create,
+        defaults: () => Object.freeze(defaults()),
+    });
+})();
+const FfiConverterTypeActionNextCall = (() => {
+    class FFIConverter extends AbstractFfiConverterByteArray {
+        read(from) {
+            return {
+                tool: FfiConverterString.read(from),
+                arguments: FfiConverterString.read(from)
+            };
+        }
+        write(value, into) {
+            FfiConverterString.write(value.tool, into);
+            FfiConverterString.write(value.arguments, into);
+        }
+        allocationSize(value) {
+            return FfiConverterString.allocationSize(value.tool) +
+                FfiConverterString.allocationSize(value.arguments);
+        }
+    }
+    ;
+    return new FFIConverter();
+})();
 export var ActionEffect;
 (function (ActionEffect) {
     ActionEffect[ActionEffect["Confirmed"] = 0] = "Confirmed";
@@ -392,7 +426,10 @@ const FfiConverterTypeActionResult = (() => {
                 evidence: FfiConverterOptionalSequenceTypeActionEvidence.read(from),
                 escalation: FfiConverterOptionalTypeActionEscalation.read(from),
                 summary: FfiConverterOptionalString.read(from),
-                error: FfiConverterOptionalTypeActionError.read(from)
+                error: FfiConverterOptionalTypeActionError.read(from),
+                hint: FfiConverterOptionalString.read(from),
+                nextCall: FfiConverterOptionalTypeActionNextCall.read(from),
+                fastPath: FfiConverterOptionalString.read(from)
             };
         }
         write(value, into) {
@@ -403,6 +440,9 @@ const FfiConverterTypeActionResult = (() => {
             FfiConverterOptionalTypeActionEscalation.write(value.escalation, into);
             FfiConverterOptionalString.write(value.summary, into);
             FfiConverterOptionalTypeActionError.write(value.error, into);
+            FfiConverterOptionalString.write(value.hint, into);
+            FfiConverterOptionalTypeActionNextCall.write(value.nextCall, into);
+            FfiConverterOptionalString.write(value.fastPath, into);
         }
         allocationSize(value) {
             return FfiConverterTypeActionEffect.allocationSize(value.effect) +
@@ -411,7 +451,10 @@ const FfiConverterTypeActionResult = (() => {
                 FfiConverterOptionalSequenceTypeActionEvidence.allocationSize(value.evidence) +
                 FfiConverterOptionalTypeActionEscalation.allocationSize(value.escalation) +
                 FfiConverterOptionalString.allocationSize(value.summary) +
-                FfiConverterOptionalTypeActionError.allocationSize(value.error);
+                FfiConverterOptionalTypeActionError.allocationSize(value.error) +
+                FfiConverterOptionalString.allocationSize(value.hint) +
+                FfiConverterOptionalTypeActionNextCall.allocationSize(value.nextCall) +
+                FfiConverterOptionalString.allocationSize(value.fastPath);
         }
     }
     ;
@@ -1033,6 +1076,42 @@ const FfiConverterTypeClipboardWriteOutput = (() => {
     return new FFIConverter();
 })();
 /**
+ * One cursor effect: `on`, `off`, or `default` (the style's own setting).
+ */
+export var CursorEffectSetting;
+(function (CursorEffectSetting) {
+    CursorEffectSetting[CursorEffectSetting["On"] = 0] = "On";
+    CursorEffectSetting[CursorEffectSetting["Off"] = 1] = "Off";
+    CursorEffectSetting[CursorEffectSetting["Default"] = 2] = "Default";
+})(CursorEffectSetting || (CursorEffectSetting = {}));
+const FfiConverterTypeCursorEffectSetting = (() => {
+    const ordinalConverter = FfiConverterInt32;
+    class FFIConverter extends AbstractFfiConverterByteArray {
+        read(from) {
+            switch (ordinalConverter.read(from)) {
+                case 1: return CursorEffectSetting.On;
+                case 2: return CursorEffectSetting.Off;
+                case 3: return CursorEffectSetting.Default;
+                default: throw new UniffiInternalError.UnexpectedEnumCase();
+            }
+        }
+        write(value, into) {
+            if (typeof value === "boolean")
+                value = value ? CursorEffectSetting.On : CursorEffectSetting.Off;
+            switch (value) {
+                case CursorEffectSetting.On: return ordinalConverter.write(1, into);
+                case CursorEffectSetting.Off: return ordinalConverter.write(2, into);
+                case CursorEffectSetting.Default: return ordinalConverter.write(3, into);
+                default: throw new UniffiInternalError.UnexpectedEnumCase();
+            }
+        }
+        allocationSize(value) {
+            return ordinalConverter.allocationSize(0);
+        }
+    }
+    return new FFIConverter();
+})();
+/**
  * Generated factory for {@link CursorMotionEffects} record objects.
  */
 export const CursorMotionEffects = (() => {
@@ -1050,26 +1129,26 @@ const FfiConverterTypeCursorMotionEffects = (() => {
     class FFIConverter extends AbstractFfiConverterByteArray {
         read(from) {
             return {
-                trail: FfiConverterOptionalBoolean.read(from),
-                glow: FfiConverterOptionalBoolean.read(from),
-                magnet: FfiConverterOptionalBoolean.read(from),
-                ripple: FfiConverterOptionalBoolean.read(from),
-                squish: FfiConverterOptionalBoolean.read(from)
+                trail: FfiConverterOptionalTypeCursorEffectSetting.read(from),
+                glow: FfiConverterOptionalTypeCursorEffectSetting.read(from),
+                magnet: FfiConverterOptionalTypeCursorEffectSetting.read(from),
+                ripple: FfiConverterOptionalTypeCursorEffectSetting.read(from),
+                squish: FfiConverterOptionalTypeCursorEffectSetting.read(from)
             };
         }
         write(value, into) {
-            FfiConverterOptionalBoolean.write(value.trail, into);
-            FfiConverterOptionalBoolean.write(value.glow, into);
-            FfiConverterOptionalBoolean.write(value.magnet, into);
-            FfiConverterOptionalBoolean.write(value.ripple, into);
-            FfiConverterOptionalBoolean.write(value.squish, into);
+            FfiConverterOptionalTypeCursorEffectSetting.write(value.trail, into);
+            FfiConverterOptionalTypeCursorEffectSetting.write(value.glow, into);
+            FfiConverterOptionalTypeCursorEffectSetting.write(value.magnet, into);
+            FfiConverterOptionalTypeCursorEffectSetting.write(value.ripple, into);
+            FfiConverterOptionalTypeCursorEffectSetting.write(value.squish, into);
         }
         allocationSize(value) {
-            return FfiConverterOptionalBoolean.allocationSize(value.trail) +
-                FfiConverterOptionalBoolean.allocationSize(value.glow) +
-                FfiConverterOptionalBoolean.allocationSize(value.magnet) +
-                FfiConverterOptionalBoolean.allocationSize(value.ripple) +
-                FfiConverterOptionalBoolean.allocationSize(value.squish);
+            return FfiConverterOptionalTypeCursorEffectSetting.allocationSize(value.trail) +
+                FfiConverterOptionalTypeCursorEffectSetting.allocationSize(value.glow) +
+                FfiConverterOptionalTypeCursorEffectSetting.allocationSize(value.magnet) +
+                FfiConverterOptionalTypeCursorEffectSetting.allocationSize(value.ripple) +
+                FfiConverterOptionalTypeCursorEffectSetting.allocationSize(value.squish);
         }
     }
     ;
@@ -1162,6 +1241,10 @@ export var CursorMotionTiming;
     CursorMotionTiming[CursorMotionTiming["Native"] = 0] = "Native";
     CursorMotionTiming[CursorMotionTiming["Fitts"] = 1] = "Fitts";
     CursorMotionTiming[CursorMotionTiming["Fixed"] = 2] = "Fixed";
+    CursorMotionTiming[CursorMotionTiming["Relaxed"] = 3] = "Relaxed";
+    CursorMotionTiming[CursorMotionTiming["Steady"] = 4] = "Steady";
+    CursorMotionTiming[CursorMotionTiming["Calm"] = 5] = "Calm";
+    CursorMotionTiming[CursorMotionTiming["Deliberate"] = 6] = "Deliberate";
 })(CursorMotionTiming || (CursorMotionTiming = {}));
 const FfiConverterTypeCursorMotionTiming = (() => {
     const ordinalConverter = FfiConverterInt32;
@@ -1171,6 +1254,10 @@ const FfiConverterTypeCursorMotionTiming = (() => {
                 case 1: return CursorMotionTiming.Native;
                 case 2: return CursorMotionTiming.Fitts;
                 case 3: return CursorMotionTiming.Fixed;
+                case 4: return CursorMotionTiming.Relaxed;
+                case 5: return CursorMotionTiming.Steady;
+                case 6: return CursorMotionTiming.Calm;
+                case 7: return CursorMotionTiming.Deliberate;
                 default: throw new UniffiInternalError.UnexpectedEnumCase();
             }
         }
@@ -1179,6 +1266,10 @@ const FfiConverterTypeCursorMotionTiming = (() => {
                 case CursorMotionTiming.Native: return ordinalConverter.write(1, into);
                 case CursorMotionTiming.Fitts: return ordinalConverter.write(2, into);
                 case CursorMotionTiming.Fixed: return ordinalConverter.write(3, into);
+                case CursorMotionTiming.Relaxed: return ordinalConverter.write(4, into);
+                case CursorMotionTiming.Steady: return ordinalConverter.write(5, into);
+                case CursorMotionTiming.Calm: return ordinalConverter.write(6, into);
+                case CursorMotionTiming.Deliberate: return ordinalConverter.write(7, into);
             }
         }
         allocationSize(value) {
@@ -2144,7 +2235,11 @@ const FfiConverterTypeGetSessionStateInput = (() => {
  */
 export const GetWindowStateInput = (() => {
     const defaults = () => ({
-        timeoutMs: undefined
+        timeoutMs: undefined,
+        treeFormat: undefined,
+        since: undefined,
+        verbose: undefined,
+        fullOutput: undefined
     });
     const create = (() => {
         return uniffiCreateRecord(defaults);
@@ -2170,7 +2265,11 @@ const FfiConverterTypeGetWindowStateInput = (() => {
                 maxDepth: FfiConverterOptionalUInt32.read(from),
                 maxDimension: FfiConverterOptionalUInt32.read(from),
                 maxImageDimension: FfiConverterOptionalUInt32.read(from),
-                timeoutMs: FfiConverterOptionalUInt32.read(from)
+                timeoutMs: FfiConverterOptionalUInt32.read(from),
+                treeFormat: FfiConverterOptionalString.read(from),
+                since: FfiConverterOptionalString.read(from),
+                verbose: FfiConverterOptionalBoolean.read(from),
+                fullOutput: FfiConverterOptionalBoolean.read(from)
             };
         }
         write(value, into) {
@@ -2186,6 +2285,10 @@ const FfiConverterTypeGetWindowStateInput = (() => {
             FfiConverterOptionalUInt32.write(value.maxDimension, into);
             FfiConverterOptionalUInt32.write(value.maxImageDimension, into);
             FfiConverterOptionalUInt32.write(value.timeoutMs, into);
+            FfiConverterOptionalString.write(value.treeFormat, into);
+            FfiConverterOptionalString.write(value.since, into);
+            FfiConverterOptionalBoolean.write(value.verbose, into);
+            FfiConverterOptionalBoolean.write(value.fullOutput, into);
         }
         allocationSize(value) {
             return FfiConverterUInt32.allocationSize(value.pid) +
@@ -2199,7 +2302,11 @@ const FfiConverterTypeGetWindowStateInput = (() => {
                 FfiConverterOptionalUInt32.allocationSize(value.maxDepth) +
                 FfiConverterOptionalUInt32.allocationSize(value.maxDimension) +
                 FfiConverterOptionalUInt32.allocationSize(value.maxImageDimension) +
-                FfiConverterOptionalUInt32.allocationSize(value.timeoutMs);
+                FfiConverterOptionalUInt32.allocationSize(value.timeoutMs) +
+                FfiConverterOptionalString.allocationSize(value.treeFormat) +
+                FfiConverterOptionalString.allocationSize(value.since) +
+                FfiConverterOptionalBoolean.allocationSize(value.verbose) +
+                FfiConverterOptionalBoolean.allocationSize(value.fullOutput);
         }
     }
     ;
@@ -4672,6 +4779,11 @@ const FfiConverterTypeWindowStateOutput = (() => {
                 degradedReason: FfiConverterOptionalString.read(from),
                 truncated: FfiConverterOptionalBoolean.read(from),
                 truncationReason: FfiConverterOptionalString.read(from),
+                truncationHint: FfiConverterOptionalString.read(from),
+                treeFormat: FfiConverterOptionalString.read(from),
+                since: FfiConverterOptionalString.read(from),
+                sinceStatus: FfiConverterOptionalString.read(from),
+                treeDiff: FfiConverterOptionalString.read(from),
                 screenshotWidth: FfiConverterOptionalUInt32.read(from),
                 screenshotHeight: FfiConverterOptionalUInt32.read(from),
                 screenshotScale: FfiConverterOptionalFloat64.read(from),
@@ -4699,6 +4811,11 @@ const FfiConverterTypeWindowStateOutput = (() => {
             FfiConverterOptionalString.write(value.degradedReason, into);
             FfiConverterOptionalBoolean.write(value.truncated, into);
             FfiConverterOptionalString.write(value.truncationReason, into);
+            FfiConverterOptionalString.write(value.truncationHint, into);
+            FfiConverterOptionalString.write(value.treeFormat, into);
+            FfiConverterOptionalString.write(value.since, into);
+            FfiConverterOptionalString.write(value.sinceStatus, into);
+            FfiConverterOptionalString.write(value.treeDiff, into);
             FfiConverterOptionalUInt32.write(value.screenshotWidth, into);
             FfiConverterOptionalUInt32.write(value.screenshotHeight, into);
             FfiConverterOptionalFloat64.write(value.screenshotScale, into);
@@ -4725,6 +4842,11 @@ const FfiConverterTypeWindowStateOutput = (() => {
                 FfiConverterOptionalString.allocationSize(value.degradedReason) +
                 FfiConverterOptionalBoolean.allocationSize(value.truncated) +
                 FfiConverterOptionalString.allocationSize(value.truncationReason) +
+                FfiConverterOptionalString.allocationSize(value.truncationHint) +
+                FfiConverterOptionalString.allocationSize(value.treeFormat) +
+                FfiConverterOptionalString.allocationSize(value.since) +
+                FfiConverterOptionalString.allocationSize(value.sinceStatus) +
+                FfiConverterOptionalString.allocationSize(value.treeDiff) +
                 FfiConverterOptionalUInt32.allocationSize(value.screenshotWidth) +
                 FfiConverterOptionalUInt32.allocationSize(value.screenshotHeight) +
                 FfiConverterOptionalFloat64.allocationSize(value.screenshotScale) +
@@ -4782,14 +4904,16 @@ const FfiConverterOptionalSequenceTypeActionEvidence = new FfiConverterOptional(
 const FfiConverterOptionalTypeActionEscalation = new FfiConverterOptional(FfiConverterTypeActionEscalation);
 // FfiConverter for ActionError | undefined
 const FfiConverterOptionalTypeActionError = new FfiConverterOptional(FfiConverterTypeActionError);
+// FfiConverter for ActionNextCall | undefined
+const FfiConverterOptionalTypeActionNextCall = new FfiConverterOptional(FfiConverterTypeActionNextCall);
 // FfiConverter for number | undefined
 const FfiConverterOptionalFloat64 = new FfiConverterOptional(FfiConverterFloat64);
 // FfiConverter for ClickButton | undefined
 const FfiConverterOptionalTypeClickButton = new FfiConverterOptional(FfiConverterTypeClickButton);
 // FfiConverter for Array<string>
 const FfiConverterSequenceString = new FfiConverterArray(FfiConverterString);
-// FfiConverter for boolean | undefined
-const FfiConverterOptionalBoolean = new FfiConverterOptional(FfiConverterBool);
+// FfiConverter for CursorEffectSetting | undefined
+const FfiConverterOptionalTypeCursorEffectSetting = new FfiConverterOptional(FfiConverterTypeCursorEffectSetting);
 // FfiConverter for CursorMotionStyle | undefined
 const FfiConverterOptionalTypeCursorMotionStyle = new FfiConverterOptional(FfiConverterTypeCursorMotionStyle);
 // FfiConverter for CursorMotionTiming | undefined
@@ -4806,6 +4930,8 @@ const FfiConverterOptionalTypeDesktopScope = new FfiConverterOptional(FfiConvert
 const FfiConverterOptionalUInt64 = new FfiConverterOptional(FfiConverterUInt64);
 // FfiConverter for Array<string> | undefined
 const FfiConverterOptionalSequenceString = new FfiConverterOptional(FfiConverterSequenceString);
+// FfiConverter for boolean | undefined
+const FfiConverterOptionalBoolean = new FfiConverterOptional(FfiConverterBool);
 // FfiConverter for CursorPointOutput | undefined
 const FfiConverterOptionalTypeCursorPointOutput = new FfiConverterOptional(FfiConverterTypeCursorPointOutput);
 // FfiConverter for Array<AppInfo>
@@ -4893,6 +5019,7 @@ export default Object.freeze({
         FfiConverterTypeActionEscalationTarget,
         FfiConverterTypeActionEvidence,
         FfiConverterTypeActionEvidenceKind,
+        FfiConverterTypeActionNextCall,
         FfiConverterTypeActionResult,
         FfiConverterTypeActionRoute,
         FfiConverterTypeActionTarget,
@@ -4907,6 +5034,7 @@ export default Object.freeze({
         FfiConverterTypeClipboardWriteInput,
         FfiConverterTypeClipboardWriteOutput,
         FfiConverterTypeCursorAction,
+        FfiConverterTypeCursorEffectSetting,
         FfiConverterTypeCursorMotionEffects,
         FfiConverterTypeCursorMotionEffectsOutput,
         FfiConverterTypeCursorMotionOutput,

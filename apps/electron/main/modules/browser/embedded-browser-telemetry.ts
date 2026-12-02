@@ -12,7 +12,6 @@ function guard(run) {
 }
 export function tabTelemetryContext(tab) {
     return {
-        rendererBackend: tab.backendSelection?.rendererBackend ?? 'web-contents-view',
         surfaceKind: tab.miniApp ? 'miniapp' : 'browser',
         presentation: tab.detachedWindow
             ? 'detached'
@@ -30,28 +29,22 @@ export function onTelemetryTabCreated(tab, timing) {
         tabStates.set(tab, {
             openedAt: timing.requestedAt,
             createMs: Math.max(0, now - timing.requestedAt),
-            coldWaitMs: timing.coldWaitMs,
             ...(timing.attachMs !== undefined ? { attachMs: timing.attachMs } : {}),
             restored: timing.restored,
             firstLoadStartedAt: now,
             firstLoadReported: false,
         });
-        browserTelemetry.tabOpened(tab.backendSelection?.rendererBackend);
+        browserTelemetry.tabOpened();
     });
 }
 /** A tab whose page could not be created never reaches onTelemetryTabCreated. */
 export function onTelemetryTabCreateFailed(context, timing) {
     guard(() => {
-        browserTelemetry.report('browser.tab_open', {
-            rendererBackend: context.rendererBackend,
-            surfaceKind: context.surfaceKind,
-            presentation: 'panel',
-        }, {
+        browserTelemetry.report('browser.tab_open', { surfaceKind: context.surfaceKind, presentation: 'panel' }, {
             result: 'create_failed',
             restored: timing.restored,
             create_ms: Math.max(0, Date.now() - timing.requestedAt),
-            ...(timing.coldWaitMs ? { cold_wait_ms: timing.coldWaitMs } : {}),
-        }, { cooldownKey: `create_failed:${context.rendererBackend}`, kind: 'error' });
+        }, { cooldownKey: 'create_failed', kind: 'error' });
     });
 }
 function reportTabOpen(tab, result) {
@@ -64,7 +57,6 @@ function reportTabOpen(tab, result) {
         url_scheme: browserUrlScheme(tab.url),
         restored: state.restored,
         ...(state.createMs !== undefined ? { create_ms: state.createMs } : {}),
-        ...(state.coldWaitMs ? { cold_wait_ms: state.coldWaitMs } : {}),
         ...(state.attachMs !== undefined ? { attach_ms: state.attachMs } : {}),
         ...(result === 'loaded' && state.firstLoadStartedAt !== undefined
             ? { first_load_ms: Math.max(0, Date.now() - state.firstLoadStartedAt) }
@@ -83,7 +75,7 @@ export function onTelemetryLoadFailed(tab, errorCode, url) {
     guard(() => {
         const state = tabStates.get(tab);
         const initial = Boolean(state && !state.firstLoadReported);
-        browserTelemetry.count(tab.backendSelection?.rendererBackend, 'load_failed_count');
+        browserTelemetry.count('load_failed_count');
         browserTelemetry.report('browser.load_failed', tabTelemetryContext(tab), { error_code: errorCode, url_scheme: browserUrlScheme(url), is_initial_load: initial }, { cooldownKey: `${tabKey(tab)}:${errorCode}`, kind: 'error', host: browserUrlHost(url) });
         if (initial)
             reportTabOpen(tab, 'failed');
@@ -93,17 +85,17 @@ export function onTelemetryTabDestroyed(tab, preserveLogicalTab) {
     guard(() => {
         reportTabOpen(tab, 'closed_before_load');
         if (!preserveLogicalTab)
-            browserTelemetry.tabClosed(tab.backendSelection?.rendererBackend);
+            browserTelemetry.tabClosed();
     });
 }
 export function onTelemetryTabSuspended(tab) {
-    guard(() => browserTelemetry.count(tab.backendSelection?.rendererBackend, 'suspend_count'));
+    guard(() => browserTelemetry.count('suspend_count'));
 }
 export function onTelemetryTabResumed(tab) {
-    guard(() => browserTelemetry.count(tab.backendSelection?.rendererBackend, 'resume_count'));
+    guard(() => browserTelemetry.count('resume_count'));
 }
 export function onTelemetryDetach(tab) {
-    guard(() => browserTelemetry.count(tab.backendSelection?.rendererBackend, 'detach_count'));
+    guard(() => browserTelemetry.count('detach_count'));
 }
 export function onTelemetryPageCrash(tab, details, agentOperationActive) {
     guard(() => {
@@ -112,7 +104,7 @@ export function onTelemetryPageCrash(tab, details, agentOperationActive) {
         if (reason === 'clean-exit' || observabilityOutbox.isElectronObservabilityShuttingDown?.())
             return;
         const state = tabStates.get(tab);
-        browserTelemetry.count(tab.backendSelection?.rendererBackend, 'crash_count');
+        browserTelemetry.count('crash_count');
         browserTelemetry.sampleResources('page-crash');
         browserTelemetry.report('browser.page_crash', tabTelemetryContext(tab), {
             reason,
@@ -130,7 +122,7 @@ export function bindTelemetryResponsiveness(tab, addListener, agentOperationActi
             const state = tabStates.get(tab);
             if (state)
                 state.unresponsiveAt = Date.now();
-            browserTelemetry.count(tab.backendSelection?.rendererBackend, 'unresponsive_count');
+            browserTelemetry.count('unresponsive_count');
             browserTelemetry.sampleResources('page-unresponsive');
             browserTelemetry.report('browser.page_unresponsive', tabTelemetryContext(tab), {
                 url_scheme: browserUrlScheme(tab.url),
@@ -144,17 +136,16 @@ export function bindTelemetryResponsiveness(tab, addListener, agentOperationActi
                 return;
             const duration = Math.max(0, Date.now() - state.unresponsiveAt);
             state.unresponsiveAt = undefined;
-            browserTelemetry.count(tab.backendSelection?.rendererBackend, 'unresponsive_total_ms', duration);
+            browserTelemetry.count('unresponsive_total_ms', duration);
             browserTelemetry.report('browser.page_recovered', tabTelemetryContext(tab), { unresponsive_ms: duration }, { cooldownKey: tabKey(tab), host: browserUrlHost(tab.url) });
         }));
     });
 }
 export function onTelemetryGuestRebuild(tab, trigger, result, durationMs) {
     guard(() => {
-        const backend = tab.backendSelection?.rendererBackend;
-        browserTelemetry.count(backend, 'rebuild_count');
+        browserTelemetry.count('rebuild_count');
         if (result === 'failed')
-            browserTelemetry.count(backend, 'rebuild_failed_count');
+            browserTelemetry.count('rebuild_failed_count');
         browserTelemetry.report('browser.guest_rebuild', tabTelemetryContext(tab), {
             trigger,
             result,
@@ -168,15 +159,5 @@ export function onTelemetryGuestRebuild(tab, trigger, result, durationMs) {
     });
 }
 export function onTelemetryAgentOperation(tab, tool, durationMs, ok) {
-    guard(() => browserTelemetry.agentOperation(tab?.backendSelection?.rendererBackend, tool, durationMs, ok, Boolean(tab && (tab.bounds.x < 0 || tab.bounds.y < 0))));
-}
-export function recordTelemetryCompatibility(backend, action) {
-    guard(() => {
-        if (action === 'nativeResizeRelay')
-            browserTelemetry.count(backend, 'resize_relay_count');
-        else if (action === 'overlayCapture')
-            browserTelemetry.count(backend, 'overlay_capture_count');
-        else if (action === 'nativeParking')
-            browserTelemetry.count(backend, 'parking_count');
-    });
+    guard(() => browserTelemetry.agentOperation(tool, durationMs, ok, Boolean(tab && (tab.bounds.x < 0 || tab.bounds.y < 0))));
 }

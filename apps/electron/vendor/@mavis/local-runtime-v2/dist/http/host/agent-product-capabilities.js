@@ -4,7 +4,7 @@ import { COMPUTER_USE_PLUGIN_ID } from '../../service/computer-use/index.js';
 import { LocalMatrixClient } from '../../service/matrix/index.js';
 import { createHookExtension } from '@mavis/agent-runtime';
 import { coordinatorSystemReminderAllowlist } from '@mavis/shared/agent-coordination';
-import { readTrustedAgentCoordination, } from '../../service/turn-system/index.js';
+import { readPromptOverrideTurnFacts, readTrustedAgentCoordination, } from '../../service/turn-system/index.js';
 /** Exposes only durable local attachment registration to v2 ingress owners. */
 export function createV1AttachmentRegistration(source) {
     const attachments = source.createHostedAgentCapabilities().attachments;
@@ -68,10 +68,14 @@ export function createV1AgentHostProductCapabilities(source, evalReporterFactory
             materializePrompt: hosted.websiteDeploy.materializeSources,
             reminders: {
                 buildBackground: hosted.reminders.buildBackground,
+                // Listed explicitly here, so a new reminder fact must be added to this
+                // object or it never reaches the preparer.
+                buildResumedTasks: hosted.reminders.buildResumedTasks,
                 buildSystem: (input) => {
                     const model = systemReminderModel(input.agentConfig);
                     // A coordinator with its own reminder set runs only the providers it allows.
                     const reminderAllowlist = coordinatorSystemReminderAllowlist(readTrustedAgentCoordination(input.agentConfig));
+                    const promptOverride = readPromptOverrideReminderFacts(input.agentConfig);
                     return hosted.reminders.buildSystem({
                         session: input.session,
                         resourceAgentName: input.agent.resourceAgentName ?? input.agent.agentName,
@@ -84,6 +88,7 @@ export function createV1AgentHostProductCapabilities(source, evalReporterFactory
                             : []).flatMap((skill) => isRecord(skill) && typeof skill.name === 'string' ? [skill.name] : []),
                         ...(input.sessionIdInContext ? { sessionIdInContext: true } : {}),
                         ...(reminderAllowlist ? { reminderAllowlist } : {}),
+                        ...promptOverride,
                         ...(model ? { model } : {}),
                     });
                 },
@@ -96,6 +101,8 @@ export function createV1AgentHostProductCapabilities(source, evalReporterFactory
                         return typeof taskId === 'string' ? [taskId] : [];
                     });
                 },
+                // Called by the Host after the announcing Turn is durably committed.
+                confirmResumedTaskReminders: hosted.reminders.confirmResumedTaskReminders,
             },
         },
         permission: hosted.permissions,
@@ -213,6 +220,18 @@ function createHostedReviewExtension(review) {
 function isRecord(value) {
     return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
+/**
+ * The development System Prompt override's effect on this Turn's system
+ * reminders, read from the AgentConfig the same build produced: the sources it
+ * leaves out, and memory off, which reads recall as off.
+ */
+function readPromptOverrideReminderFacts(agentConfig) {
+    const facts = readPromptOverrideTurnFacts(agentConfig);
+    return {
+        ...(facts.remindersOff.size > 0 ? { reminderDenylist: facts.remindersOff } : {}),
+        ...(facts.memoryOff ? { memoryOff: true } : {}),
+    };
+}
 function turnKey(context) {
     return `${context.sessionId}\0${context.turnId}`;
 }
@@ -279,6 +298,10 @@ export function createV1CanvasCompatibility(options) {
     return {
         createMatrixClient: () => new LocalMatrixClient({
             authContext: options.authContextGetter?.(),
+            ...(options.authContextGetter ? { authContextGetter: options.authContextGetter } : {}),
+            ...(options.authContextInvalidator
+                ? { authContextInvalidator: options.authContextInvalidator }
+                : {}),
             routingContextGetter: options.routingContextGetter,
             ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
         }),

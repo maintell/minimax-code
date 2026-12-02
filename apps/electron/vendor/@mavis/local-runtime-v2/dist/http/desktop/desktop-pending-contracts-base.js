@@ -11,6 +11,7 @@ export class DesktopPendingContractsBase extends DesktopWebsiteServiceBase {
     reportExtensionFallback = () => this.unimplementedGeneratedMethod('reportExtensionFallback');
     answerExtensionQuery = () => this.unimplementedGeneratedMethod('answerExtensionQuery');
     closeExtensionPane = () => this.unimplementedGeneratedMethod('closeExtensionPane');
+    runExtensionCommand = () => this.unimplementedGeneratedMethod('runExtensionCommand');
     subscribeExtensionStream = () => this.unimplementedGeneratedMethod('subscribeExtensionStream');
     restoreSessionWorktree = () => this.unimplementedGeneratedMethod('restoreSessionWorktree');
 }

@@ -47,7 +47,7 @@ var __runInitializers = (this && this.__runInitializers) || function (thisArg, i
     }
     return useValue ? value : void 0;
 };
-import { bindTool, withProgrammaticResult, } from '@mavis/agent-core/tools';
+import { bindTool, markToolRejection, withProgrammaticResult, } from '@mavis/agent-core/tools';
 import { ThinkingLevel } from '@mavis/protocol';
 import { isPtcChildCall } from '../../desktop/output-limit.js';
 import { normalizeMavisCommand } from '../../shared/mavis-operation-classifier.js';
@@ -99,7 +99,7 @@ let DofldTool = (() => {
                             : SESSION_TOOLS_MCP_INVOKE,
                     },
                 });
-                return { tool_name: 'mavis', text, content: [{ type: 'text', text }], isError: true };
+                return markToolRejection({ tool_name: 'mavis', text, content: [{ type: 'text', text }], isError: true }, 'validation');
             }
             if (normalized === 'session delete') {
                 const text = JSON.stringify({
@@ -111,7 +111,21 @@ let DofldTool = (() => {
                         message: 'Deleting a session is reserved for the user. Ask the user to delete it in the app, or archive it with session update (archived: true).',
                     },
                 });
-                return { tool_name: 'mavis', text, content: [{ type: 'text', text }], isError: true };
+                return markToolRejection({ tool_name: 'mavis', text, content: [{ type: 'text', text }], isError: true }, 'validation');
+            }
+            if (normalized === 'drive' || normalized.startsWith('drive ')) {
+                const text = JSON.stringify({
+                    ok: false,
+                    command: normalized,
+                    error: {
+                        kind: 'validation',
+                        code: 'DRIVE_TOOL_MOVED',
+                        message: isCallableInRunCode(ctx, 'space_list')
+                            ? 'Space (drive) files and folders moved to the standalone space_* tools: load the "space" skill, search for space_* with tool_search if needed, then call the chosen tool inside run_code, e.g. await tools.space_list(args).'
+                            : 'Space (drive) files and folders moved to the standalone space_* tools: load the "space" skill first, search for space_* with tool_search, and execute through mcp_invoke.',
+                    },
+                });
+                return markToolRejection({ tool_name: 'mavis', text, content: [{ type: 'text', text }], isError: true }, 'validation');
             }
             if (normalized.startsWith('cron ')) {
                 const text = JSON.stringify({
@@ -123,7 +137,7 @@ let DofldTool = (() => {
                             : 'Use self_reminder for task follow-up; discover Cron CRUD through tool_search and execute through mcp_invoke.',
                     },
                 });
-                return { tool_name: 'mavis', text, content: [{ type: 'text', text }], isError: true };
+                return markToolRejection({ tool_name: 'mavis', text, content: [{ type: 'text', text }], isError: true }, 'validation');
             }
             const command = normalizeMavisCommand(input.command);
             if (!CLOUD_MAVIS_COMMANDS.includes(command)) {
@@ -136,7 +150,7 @@ let DofldTool = (() => {
                         known_commands: CLOUD_MAVIS_COMMANDS,
                     },
                 });
-                return { tool_name: 'mavis', text, content: [{ type: 'text', text }], isError: true };
+                return markToolRejection({ tool_name: 'mavis', text, content: [{ type: 'text', text }], isError: true }, 'validation');
             }
             const currentModel = currentCloudCronModel(ctx);
             const output = await dispatchDofld({

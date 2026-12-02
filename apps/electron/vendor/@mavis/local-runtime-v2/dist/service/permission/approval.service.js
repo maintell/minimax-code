@@ -10,11 +10,12 @@ export class LocalPermissionApprovalService {
     requestStates = new Map();
     origins = new Map();
     /**
-     * Metrics-only Session kind per pending request, supplied by the caller at
-     * begin. The shown, reply and wait metrics all read this one entry, so one
-     * card never carries two kinds; an ask without it reports `unknown`.
+     * Metrics-only Session kind and asking layer per pending request, supplied
+     * by the caller at begin. The shown, reply and wait metrics all read this one
+     * entry, so one card never carries two kinds or sources; a missing label
+     * reports `unknown`.
      */
-    sessionKinds = new Map();
+    askLabels = new Map();
     constructor(deps) {
         this.deps = deps;
     }
@@ -55,8 +56,7 @@ export class LocalPermissionApprovalService {
         this.pendingPermissionRequests.set(requestId, record);
         this.requestStates.set(requestId, 'pending');
         this.origins.set(requestId, input.origin);
-        if (input.sessionKind)
-            this.sessionKinds.set(requestId, input.sessionKind);
+        this.askLabels.set(requestId, askMetricLabels(input));
         const promise = this.attachWaiter(record, signal);
         // An already-aborted signal removes the record before this point.
         if (this.pendingPermissionRequests.has(requestId)) {
@@ -92,7 +92,7 @@ export class LocalPermissionApprovalService {
             }
             try {
                 await this.persistReplyRules(record, decision);
-                emitAskReplyMetric(this.deps.metricsClient, decision, this.sessionKinds.get(requestId));
+                emitAskReplyMetric(this.deps.metricsClient, decision, this.labelsOf(requestId));
                 if (record.announced)
                     this.emitWait(record, 'replied');
                 this.settle(record, decision);
@@ -178,8 +178,11 @@ export class LocalPermissionApprovalService {
             waitMs: this.deps.nowMs() - record.createdAt,
             toolName: record.toolName,
             outcome,
-            sessionKind: this.sessionKinds.get(record.requestId),
+            labels: this.labelsOf(record.requestId),
         });
+    }
+    labelsOf(requestId) {
+        return this.askLabels.get(requestId) ?? {};
     }
     announce(record, permissionMode) {
         record.announced = true;
@@ -198,7 +201,7 @@ export class LocalPermissionApprovalService {
         emitAskShownMetric(this.deps.metricsClient, {
             mode,
             toolName: record.toolName,
-            sessionKind: this.sessionKinds.get(record.requestId),
+            labels: this.labelsOf(record.requestId),
         });
         const outbound = this.deps.channelPermissionOutbound;
         const origin = this.origins.get(record.requestId);
@@ -258,7 +261,7 @@ export class LocalPermissionApprovalService {
         this.requestStates.delete(record.requestId);
         this.pendingPermissionRequests.delete(record.requestId);
         this.origins.delete(record.requestId);
-        this.sessionKinds.delete(record.requestId);
+        this.askLabels.delete(record.requestId);
         for (const waiter of [...record.waiters])
             waiter.settle(decision);
         logger.info({ request_id: record.requestId, session_id: record.sessionId, decision }, 'permission.resolved');
@@ -302,6 +305,12 @@ function cloneRuleMatcher(matcher) {
     return {
         ...matcher,
         ...(matcher.kind === 'path' && matcher.actions ? { actions: [...matcher.actions] } : {}),
+    };
+}
+function askMetricLabels(input) {
+    return {
+        ...(input.sessionKind ? { sessionKind: input.sessionKind } : {}),
+        ...(input.askSource ? { source: input.askSource } : {}),
     };
 }
 /** Optional fields of an ask, present only when the caller supplied them. */

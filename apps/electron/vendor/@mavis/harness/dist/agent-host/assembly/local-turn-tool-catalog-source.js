@@ -1,4 +1,5 @@
 import { AGENT_PROFILE_COORDINATION_KEY, readAgentCoordinationConfig, } from '@mavis/shared/agent-coordination';
+import { readPromptOverrideTurnFacts } from '../preparation/prompt-override-turn-fields.js';
 export function createLocalTurnToolCatalogInput(context, desktopCapabilities, 
 /** See `LocalTurnToolCatalogBuildInput.sendsUserMessage`; a Turn states it on its context. */
 sendsUserMessage = true) {
@@ -12,6 +13,10 @@ sendsUserMessage = true) {
         resourceAgentName: readString(context.agentConfig, 'resourceAgentName') ?? context.agentName,
         ...(builtinCapabilities ? { builtinCapabilities } : {}),
         computerUseActive: context.agentConfig.computerUseActive === true,
+        ...(context.agentConfig.hostCapabilityNeedsTools === true
+            ? { hostCapabilityNeedsTools: true }
+            : {}),
+        ...(context.agentConfig.computerUseGrantable === true ? { computerUseGrantable: true } : {}),
         workspaceDir: context.workspaceDir,
         llmModel: readResolvedModel(context.model),
         effectivePluginSkills: readEffectivePluginSkills(context.agentConfig),
@@ -26,13 +31,15 @@ sendsUserMessage = true) {
 }
 /** Frozen per-Turn facts of the built AgentConfig that decide what this catalog offers. */
 function readTurnBindings(agentConfig) {
+    const remindersOff = [...readPromptOverrideTurnFacts(agentConfig).remindersOff];
     return {
         // The Session mode alone: the prompt prefix must not change with what started the Turn.
         ...(agentConfig.ptc_enabled === true ? { ptcEnabled: true } : {}),
-        ...(readAdvisorBinding(agentConfig.advisor) ? { advisorBound: true } : {}),
+        ...(readAdvisorToolBinding(agentConfig.advisor) ? { advisorBound: true } : {}),
         // A lightweight root sends no tools, so no Tool Search notice has anything to explain.
         ...(agentConfig.lightweightRoot === true ? { commitWindow: false } : {}),
         ...(agentConfig.isDefaultWorkspace === true ? { isDefaultWorkspace: true } : {}),
+        ...(remindersOff.length > 0 ? { remindersOff } : {}),
     };
 }
 function readEffectivePluginSkills(agentConfig) {
@@ -181,7 +188,7 @@ function isRecord(value) {
 export function readAdvisorBinding(value) {
     if (!isRecord(value))
         return undefined;
-    const { providerId, modelId, effort, contextWindow, maxOutputTokens } = value;
+    const { providerId, modelId, effort, contextWindow, maxOutputTokens, reviewEverySteps } = value;
     if (!isNonEmptyString(providerId) || !isNonEmptyString(modelId))
         return undefined;
     if (!isPositiveNumber(contextWindow) || !isPositiveNumber(maxOutputTokens))
@@ -192,7 +199,19 @@ export function readAdvisorBinding(value) {
         ...(isNonEmptyString(effort) ? { effort } : {}),
         contextWindow,
         maxOutputTokens,
+        ...(Number.isSafeInteger(reviewEverySteps) && reviewEverySteps > 0
+            ? { reviewEverySteps: reviewEverySteps }
+            : {}),
     };
+}
+/**
+ * The binding of a Turn that offers the `advisor` tool: an advisor in tool mode. In proactive mode
+ * (`reviewEverySteps`) the runtime consults the advisor itself and the main model gets no tool and
+ * no guidance on calling it.
+ */
+export function readAdvisorToolBinding(value) {
+    const binding = readAdvisorBinding(value);
+    return binding?.reviewEverySteps === undefined ? binding : undefined;
 }
 function isNonEmptyString(value) {
     return typeof value === 'string' && value.length > 0;

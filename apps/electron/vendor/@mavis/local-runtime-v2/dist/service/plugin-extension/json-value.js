@@ -1,3 +1,4 @@
+import { isPlainObject } from './contracts.js';
 import { ExtensionServiceError } from './errors.js';
 const MAX_DEPTH = 64;
 /** Serializes a value that must already be plain JSON; anything else is `ARGUMENT_INVALID`. */
@@ -7,8 +8,9 @@ export function toJsonText(value, what) {
     }
     return JSON.stringify(value);
 }
+/** `isPlainObject` plus the prototype check: a JSON object the main thread itself built. */
 export function isJsonObject(value) {
-    if (value === null || typeof value !== 'object' || Array.isArray(value))
+    if (!isPlainObject(value))
         return false;
     const proto = Object.getPrototypeOf(value);
     return proto === Object.prototype || proto === null;

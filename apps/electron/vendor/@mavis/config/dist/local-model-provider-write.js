@@ -76,7 +76,8 @@ function replaceRetiredDefaultModels(raw, provider) {
     }
     return replaced;
 }
-class LocalModelProviderConfigValidationError extends Error {
+/** A write the caller can fix by sending a valid value; the stored config is unchanged. */
+export class LocalModelProviderConfigValidationError extends Error {
     name = 'LocalModelProviderConfigValidationError';
 }
 class LocalModelProviderConfigWriteError extends Error {
@@ -152,6 +153,41 @@ export async function updateLocalModelSelection(input) {
             delete raw.defaultModelVariant;
         else
             raw.defaultModelVariant = input.variant;
+        return { write: true, value: undefined };
+    }).then(({ config }) => ({ config }));
+}
+/**
+ * Atomically replace the context-compaction model selection as one group: `model`,
+ * `modelVariant` and `modelThinking`. An absent `model` clears all three, which is what the
+ * settings row's Auto option writes; a model replaces the whole group, so a level the input
+ * leaves out is removed rather than kept from the previous model. The other `compaction`
+ * fields are left exactly as the user configured them.
+ */
+export async function updateLocalCompactionModel(input) {
+    const model = input.model?.trim() || undefined;
+    if (model !== undefined && !isModelKey(model))
+        throw new LocalModelProviderConfigValidationError('Invalid compaction model');
+    if (input.variant !== undefined && typeof input.variant !== 'string')
+        throw new LocalModelProviderConfigValidationError('Invalid compaction model variant');
+    const effort = input.thinking?.effort;
+    if (input.thinking !== undefined && (typeof effort !== 'string' || !effort.trim()))
+        throw new LocalModelProviderConfigValidationError('Invalid compaction model effort');
+    return withLockedConfig(async (raw) => {
+        const current = raw.compaction;
+        const compaction = current !== null && typeof current === 'object' && !Array.isArray(current)
+            ? { ...current }
+            : {};
+        delete compaction.model;
+        delete compaction.modelVariant;
+        delete compaction.modelThinking;
+        if (model !== undefined) {
+            compaction.model = model;
+            if (input.variant !== undefined)
+                compaction.modelVariant = input.variant;
+            if (effort !== undefined)
+                compaction.modelThinking = { effort: effort.trim() };
+        }
+        raw.compaction = compaction;
         return { write: true, value: undefined };
     }).then(({ config }) => ({ config }));
 }

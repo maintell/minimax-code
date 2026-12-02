@@ -6,7 +6,16 @@ import { isAgentNotFoundError, reportDeletedAgentBackfillSkip, } from './backfil
 import { SessionServiceError } from '../errors.js';
 import { isDefaultProjectWorkspace } from '../../shared/project-workspace.js';
 import { decideToolCallMode } from '../support/tool-call-mode.js';
-import { assertNativeMutation, assertPluginAgentTaskSession, assertTaskParent, createDefaultWorkspaceIdentity, errorMessage, internalDefaultWorkspaceIdentity, internalExplicitWorkspaceDir, resolveRequestedRunLocation, modelKey, nonEmpty, normalizeAppMode, normalizeSessionMutation, optionalModelVariant, sessionCaptureCandidate, sessionNotFound, taskAdvisorFor, taskMemoryPolicyFor, taskWorkspaceFor, toInternalMetadataCreateInput, toMetadataCreateInput, visibilityForInternalKind, visibilityForKind, whenPresent, } from './record-service-fields.js';
+import { assertNativeMutation, assertPluginAgentTaskSession, assertTaskParent, createDefaultWorkspaceIdentity, errorMessage, internalDefaultWorkspaceIdentity, internalExplicitWorkspaceDir, resolveRequestedRunLocation, modelKey, nonEmpty, normalizeAppMode, normalizeSessionMutation, optionalModelVariant, sessionCaptureCandidate, sessionNotFound, taskAdvisorFor, taskMemoryPolicyFor, taskProjectWorkspaceFor, taskWorkspaceFor, toInternalMetadataCreateInput, toMetadataCreateInput, visibilityForInternalKind, visibilityForKind, whenPresent, } from './record-service-fields.js';
+const RUNTIME_SESSION_ID_PATTERN = /^mvs_[0-9a-f]{32}$/u;
+/** The identity Runtime gives every Session it creates without a creator-supplied one. */
+export function createRuntimeSessionId() {
+    return `mvs_${randomUUID().replaceAll('-', '')}`;
+}
+/** Whether a creator-reserved Session identity has the shape {@link createRuntimeSessionId} returns. */
+export function isRuntimeSessionId(value) {
+    return RUNTIME_SESSION_ID_PATTERN.test(value);
+}
 export class SessionRecordService {
     deps;
     captureAgentShell;
@@ -17,7 +26,7 @@ export class SessionRecordService {
     taskAgentBindingCapture;
     constructor(deps) {
         this.deps = deps;
-        this.makeSessionId = deps.makeSessionId ?? (() => `mvs_${randomUUID().replaceAll('-', '')}`);
+        this.makeSessionId = deps.makeSessionId ?? createRuntimeSessionId;
         this.taskAgentBindingCapture = deps.taskAgentBindingCapture;
     }
     /** Bound by production composition only after Agent and ModelSystem are ready. */
@@ -180,13 +189,14 @@ export class SessionRecordService {
             parent,
             appMode,
         });
+        const projectWorkspaceDir = taskProjectWorkspaceFor(sessionKind, parent, input.projectWorkspaceDir);
         return {
             input,
             sessionId,
             requestedWorkspaceDir: workspace.workspaceDir,
             appMode,
             runLocation,
-            ...(input.projectWorkspaceDir ? { projectWorkspaceDir: input.projectWorkspaceDir } : {}),
+            ...whenPresent('projectWorkspaceDir', projectWorkspaceDir),
             taskWorkspace: workspace.taskWorkspace,
             isDefaultWorkspace,
             parentVisibility: parent?.visibility,
@@ -238,6 +248,7 @@ export class SessionRecordService {
             workspace,
             taskMemoryPolicy: taskMemoryPolicyFor(sessionKind, parent),
             taskAdvisor: taskAdvisorFor(sessionKind, parent),
+            ...whenPresent('projectWorkspaceDir', taskProjectWorkspaceFor(sessionKind, parent)),
             workspaceDir,
             isDefaultWorkspace,
             ...definition,

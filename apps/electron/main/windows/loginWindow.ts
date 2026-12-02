@@ -5,6 +5,7 @@
 import * as path from "path";
 import { app } from "electron";
 import { LOGIN_WINDOW_WIDTH, LOGIN_WINDOW_HEIGHT, MAIN_WINDOW_TITLE, isDev, PAGE_URLS } from "../config";
+import { isPackagedLaunchSmokeEnabled } from "../config/packaged-launch-smoke";
 import { setupLoginMenu } from "../modules/menu";
 import { waitForServer } from "../utils";
 import { getTitleBarStyle, getBackgroundColor, DEFAULT_SECURE_WEB_PREFERENCES } from "./utils";
@@ -31,8 +32,10 @@ export async function createLoginWindow(context) {
     recordElectronStartupMainMilestone('browser_window_created');
     context.setWindow(window);
     context.setWindowType('login');
-    // 窗口准备好后显示
+    // 窗口准备好后显示（打包冒烟模式下保持后台隐藏，不抢占宿主机焦点）
     window.once('ready-to-show', () => {
+        if (isPackagedLaunchSmokeEnabled())
+            return;
         window?.show();
         window?.focus();
     });

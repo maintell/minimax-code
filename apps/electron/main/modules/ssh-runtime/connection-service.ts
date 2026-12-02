@@ -8,12 +8,15 @@ import { discoverSshHosts } from "./host-discovery";
 import { sshCredentials, SshCredentialError, isValidSshPassword } from "./credentials.js";
 import { probeSshHost } from "./host-probe";
 import { setupRemoteMcodeCli } from "./cli-setup";
+import { stopRemoteService } from "./remote-service-control.js";
 import { SshConnectionOperations } from "./connection-operations.js";
 import { sshExecution } from "./ssh-execution.js";
 const defaultDependencies = {
     discoverHosts: discoverSshHosts,
     probeHost: (connection, options) => probeSshHost(connection, options),
-    setupCli: (connection, onVerifying) => setupRemoteMcodeCli(connection, undefined, { onVerifying }),
+    setupCli: (connection, onVerifying, options) => setupRemoteMcodeCli(connection, undefined, { ...options, onVerifying }),
+    stopService: (connection) => stopRemoteService(connection),
+    sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
     identityFileExists: async (path) => {
         try {
             return (await stat(path)).isFile();
@@ -24,6 +27,10 @@ const defaultDependencies = {
     },
     createId: randomUUID,
 };
+/** Times a restart waits out another probe or install holding the host's operation slot. */
+const RESTART_SLOT_ATTEMPTS = 3;
+const DRAIN_RECONNECT_ATTEMPTS = 4;
+const DRAIN_RECONNECT_DELAY_MS = 1500;
 /** Main-owned lifecycle for aliases explicitly enabled in the product. */
 export class SshConnectionService {
     constructor(repository, dependencies = defaultDependencies, projects, onCliSetupVerified, getReadyProbe, transport) {
@@ -34,6 +41,7 @@ export class SshConnectionService {
         this.getReadyProbe = getReadyProbe;
         this.transport = transport;
         this.operations = new SshConnectionOperations();
+        this.restarts = new Map();
     }
     get credentials() {
         return this.dependencies.credentials ?? sshCredentials;
@@ -285,6 +293,161 @@ export class SshConnectionService {
                 await this.onCliSetupVerified?.(alias, result.probe);
             return result;
         });
+    }
+    /**
+     * Automatic one-shot repair when the dedicated app-server package lost an external Node runtime
+     * before its background migration ran. Coordinates on the same per-host install slot without
+     * tearing down the in-flight connection attempt that requested it.
+     */
+    async repairDedicatedServer(alias, options) {
+        const connection = this.repository.get(alias);
+        if (!connection)
+            return { success: false, error: 'connection_not_found' };
+        if (!connection.enabled)
+            return { success: false, error: 'connection_disabled' };
+        return this.operations.install(alias, (verifying) => this.dependencies.setupCli(connection, verifying, options));
+    }
+    /**
+     * The way out when SSH works but the remote service does not: release this Desktop's
+     * transport, stop the remote app-server of this profile, then connect again so bootstrap
+     * starts the installed version. Shown as probing while it runs.
+     *
+     * A ready service drains first and a busy one is left alone. A drained service exits by
+     * itself, so nothing is stopped: by then another client may have started a new instance whose
+     * tasks were never checked. Without an answer nobody knows whether tasks are running, so
+     * stopping it takes the user's explicit `force`.
+     */
+    async restartService(value, options = {}) {
+        const alias = parseAlias(value);
+        if (!alias)
+            return { success: false, error: 'invalid_input' };
+        // The request is about the connection as the user saw it; a later edit must not retarget it.
+        const identity = this.repository.getIdentityRevision(alias);
+        // A second click joins the restart already running instead of reading as a failure.
+        const force = options.force === true;
+        const running = this.restarts.get(alias);
+        if (running && (running.force || !force))
+            return running.promise;
+        // A confirmed force must not be swallowed by a plain restart that is still checking: if that
+        // one ends without restarting (busy or unanswerable), the force runs after it.
+        const restart = running
+            ? running.promise.then((previous) => previous.success ? previous : this.restartServiceOnce(alias, { force: true }, identity))
+            : this.restartServiceOnce(alias, { force }, identity);
+        const entry = { force, promise: restart };
+        this.restarts.set(alias, entry);
+        try {
+            return await restart;
+        }
+        finally {
+            if (this.restarts.get(alias) === entry)
+                this.restarts.delete(alias);
+        }
+    }
+    async restartServiceOnce(alias, options, identity) {
+        // A probe or install in progress would swallow the restart work below; let it finish first.
+        await this.operations.settled(alias);
+        // Another window may disable, edit or remove the connection while this waits; then nothing
+        // more may happen to the host, least of all a stop with the old endpoint.
+        const changed = () => {
+            const current = this.repository.get(alias);
+            if (!current || this.repository.getIdentityRevision(alias) !== identity)
+                return { success: false, error: 'connection_not_found' };
+            return current.enabled ? null : { success: false, error: 'connection_disabled' };
+        };
+        const initial = changed();
+        if (initial)
+            return initial;
+        const connection = this.repository.get(alias);
+        const transport = this.transport;
+        if (!options.force) {
+            const prepared = await transport?.prepareHostRestart?.(alias);
+            if (!prepared)
+                return { success: false, error: 'force_required' };
+            if (!prepared.ready)
+                return {
+                    success: false,
+                    error: 'tasks_running',
+                    activeTurnCount: prepared.activeTurnCount,
+                };
+        }
+        const stale = changed();
+        if (stale)
+            return stale;
+        let result = { success: false, error: 'stop_failed' };
+        let ran = false;
+        const work = async () => {
+            ran = true;
+            if (transport)
+                await this.suspend(alias, transport);
+            const beforeStop = changed();
+            if (beforeStop) {
+                transport?.cancelSuspendHost?.(alias);
+                result = beforeStop;
+                return { alias, status: 'probe_failed' };
+            }
+            const stopped = options.force
+                ? await this.dependencies.stopService(connection)
+                : { success: true, stopped: true };
+            const afterStop = changed();
+            if (afterStop) {
+                transport?.cancelSuspendHost?.(alias);
+                // The stop already ran against the old identity; do not reconnect a changed connection.
+                result = afterStop;
+                return { alias, status: 'probe_failed' };
+            }
+            if (!stopped.success) {
+                result = stopped;
+                // The transport was released above; bring it back so the host is not left disconnected.
+                return transport
+                    ? await this.reconnect(alias, transport)
+                    : { alias, status: 'probe_failed' };
+            }
+            const probe = transport
+                ? options.force
+                    ? await this.reconnect(alias, transport)
+                    : await this.reconnectAfterDrain(alias, transport)
+                : { ...(await this.dependencies.probeHost(connection)), alias };
+            result = { ...stopped, probe };
+            return probe;
+        };
+        // Asking the service can take a while; a probe or install that started meanwhile holds the
+        // slot and `probe` would hand back its result without running the restart. Wait it out.
+        for (let attempt = 1;; attempt += 1) {
+            await this.operations.probe(alias, work);
+            if (ran || attempt >= RESTART_SLOT_ATTEMPTS)
+                return result;
+            await this.operations.settled(alias);
+            const busy = changed();
+            if (busy)
+                return busy;
+        }
+    }
+    /**
+     * A drained service is still exiting, and bootstrap can attach to it and fail in a way that
+     * stops automatic recovery. Retry from a clean host until the fresh instance answers.
+     */
+    async reconnectAfterDrain(alias, transport) {
+        for (let attempt = 1;; attempt += 1) {
+            await this.dependencies.sleep(DRAIN_RECONNECT_DELAY_MS);
+            const probe = await this.reconnect(alias, transport);
+            if (probe.status === 'ready' || attempt >= DRAIN_RECONNECT_ATTEMPTS)
+                return probe;
+            await this.suspend(alias, transport);
+        }
+    }
+    /**
+     * Tear the transport down for a restart. Prefer keeping the renderers' intent so projects that
+     * were open get fresh ports after the reconnect; `disconnectHost` would forget them.
+     */
+    suspend(alias, transport) {
+        return transport.suspendHost ? transport.suspendHost(alias) : transport.disconnectHost(alias);
+    }
+    /** A failed reconnect is a probe result, never a thrown error that hides a successful stop. */
+    async reconnect(alias, transport) {
+        await transport.resumeHost?.(alias);
+        return transport
+            .connectHost(alias)
+            .catch(() => ({ alias, status: 'probe_failed' }));
     }
     async probe(alias, options = {}) {
         const connection = this.repository.get(alias);

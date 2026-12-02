@@ -2,11 +2,23 @@ import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { resolveBunnyHomeDir } from '@mavis/shared/local-runtime-paths';
 import { settleInBackground } from '../../service/plugin-system/index.js';
+import { preForkConclusions, shadowShownTime } from '../../service/bunny-shadow/index.js';
 import { resolveBuiltinPromptAssetsDir } from '../../service/prompt-config/index.js';
 import { BUNNY_AGENT_NAME, BunnyTraceStore, markBunnyFirstUse, readPendingBunnyFirstUses, readBunnyWorklines, renderPrecheckPointers, } from '../../service/bunny/index.js';
 import { readGlobalConstraintExcerpt, } from '../../service/working-state/index.js';
 import { emergencyPayload, createEmergencyArtifacts, emergencyRebuildInEffect, FrozenTurnPrefixes, traceEmergency, } from '../../service/turn-system/index.js';
 import { AssignmentSnapshotService, createAssignmentExecutionReminderExtension, createAssignmentStateDelivery, DeliveryBaselineRepository, } from '../../service/assignment/index.js';
+/** Bunny's current main conversation: its unarchived root conversation that the root points to. */
+export async function isBunnyMainConversation(sessionSystem, sessionId) {
+    const session = await sessionSystem.repositories.sessions.get(sessionId);
+    if (session?.agentName !== BUNNY_AGENT_NAME ||
+        session.archived ||
+        session.sessionType !== 'root' ||
+        session.sessionKind !== 'conversation')
+        return false;
+    const root = await sessionSystem.sessions.root.getRootSessionByAgent(BUNNY_AGENT_NAME);
+    return root.sessionId === sessionId;
+}
 /** The execution reminder of Bunny-dispatched task sessions (spec 13.8). */
 export function createRuntimeAssignmentExecutionExtension(input) {
     return createAssignmentExecutionReminderExtension({
@@ -89,7 +101,7 @@ export function composeBunnyStateDelivery(input) {
     const snapshots = new AssignmentSnapshotService({
         sessions,
         tasks: input.sessionSystem.repositories.assignmentTasks,
-        view: input.stateView,
+        view: withShadowConclusions(input.stateView),
         baseline,
         worklines: {
             list: () => readBunnyWorklines(input.bunnyDb),
@@ -104,6 +116,8 @@ export function composeBunnyStateDelivery(input) {
             return read(sessionId, turnId);
         },
         nowMs: input.nowMs,
+        // Only a shadow host (BUNNY_SHADOW_RUN_DIR) has one: 现在 and the ages run from the fork turn.
+        ...shownTimeOption(input.nowMs),
         viewState: input.viewState,
         bunnyDir: resolveBunnyHomeDir(input.dataDir),
         ...(input.workingState
@@ -111,16 +125,7 @@ export function composeBunnyStateDelivery(input) {
             : {}),
         ...(precheck ? { precheck } : {}),
     });
-    const mainConversation = async (sessionId) => {
-        const session = await sessions.get(sessionId);
-        if (session?.agentName !== BUNNY_AGENT_NAME ||
-            session.archived ||
-            session.sessionType !== 'root' ||
-            session.sessionKind !== 'conversation')
-            return undefined;
-        const root = await input.sessionSystem.sessions.root.getRootSessionByAgent(BUNNY_AGENT_NAME);
-        return root.sessionId === sessionId ? sessionId : undefined;
-    };
+    const mainConversation = async (sessionId) => (await isBunnyMainConversation(input.sessionSystem, sessionId)) ? sessionId : undefined;
     const delivery = createAssignmentStateDelivery({
         snapshots,
         baseline,
@@ -161,6 +166,46 @@ export function composeBunnyStateDelivery(input) {
         })());
     };
     return { delivery, absorb };
+}
+function shownTimeOption(nowMs) {
+    const shownTime = shadowShownTime(nowMs);
+    return shownTime ? { shownTime } : {};
+}
+/**
+ * The task view Bunny reads, both for its state block and its compaction handoff headers: in a
+ * shadow host a pre-fork task the forked Bunny concluded there (accepted, never written) reads as
+ * concluded, as the real Bunny's would. Outside a shadow host the view is returned as is.
+ * @internal Exported only for focused tests.
+ */
+export function withShadowConclusions(view, conclusions = preForkConclusions()) {
+    if (!conclusions)
+        return view;
+    return {
+        read: async (...args) => {
+            const state = await view.read(...args);
+            return {
+                ...state,
+                tasks: state.tasks.map((task) => {
+                    const at = conclusions.concludedAt(task.session.sessionId);
+                    if (at === undefined || !task.assignment || task.assignment.completion)
+                        return task;
+                    return {
+                        ...task,
+                        assignment: {
+                            ...task.assignment,
+                            // What Bunny's own conclusion writes (AssignmentService closeReviewed).
+                            completion: {
+                                state: 'completed',
+                                by: 'assigner',
+                                at,
+                                reason: 'review_passed',
+                            },
+                        },
+                    };
+                }),
+            };
+        },
+    };
 }
 /** A skip is one handling of an optional part (emergency rebuild spec 2.4, 12.1). */
 const OPTIONAL_INJECTION = 'optional_injection';

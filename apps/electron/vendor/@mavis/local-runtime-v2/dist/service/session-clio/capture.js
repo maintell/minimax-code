@@ -5,6 +5,10 @@ const OUTBOX_CLAIM_LIMIT = 64;
 const OUTBOX_BATCH_STEPS = 16;
 /** Matches the existing eval report body ceiling for the shared gateway route. */
 const OUTBOX_BATCH_BYTES = 6 << 20;
+/** Shrunk byte ceiling once any record in the batch already failed an upload attempt. */
+const RETRY_OUTBOX_BATCH_BYTES = 128 * 1024;
+/** Bounds one single-flight outbox flush round so a slow Session never monopolizes the lane. */
+const MAX_FLUSH_ROUND_DURATION_MS = 120_000;
 const RETRY_BASE_MS = 30_000;
 const RETRY_MAX_MS = 30 * 60_000;
 /**
@@ -40,21 +44,33 @@ const SESSION_CLIO_OUTBOX_RETIRED_AT_MS = 253_402_300_799_999;
 export function createSessionClioCapture(options) {
     const lane = new KeyedOperationLane();
     let flushing;
+    let deferredFlushPending = false;
+    const detachedIdleFlushes = new WeakSet();
     // Every flush path funnels through this one single-flight promise. The tick
     // used to call the flush routine directly on its own lane, so a timer flush
     // and an explicit flush could claim the same rows concurrently: both would
     // send, both would defer, and one real failure burned two attempts of the
     // per-record delivery budget.
     const flushShared = () => {
+        deferredFlushPending = false;
         flushing ??= flushPendingOutbox();
         return flushing;
     };
+    options.registerIdleFlush?.(() => {
+        if (!deferredFlushPending || options.shouldDeferFlush?.())
+            return;
+        detachedIdleFlushes.add(flushShared());
+    });
     const capture = {
         admitQuery: (input) => run(input.sessionId, () => admitQuery(options, lane, input)),
         bindTurn: (input) => run(input.sessionId, () => bindTurn(options, lane, input)),
         finalizeTurn: (input) => run(input.sessionId, () => finalizeTurn(options, lane, input)),
         tick: async () => {
             await run('tick', () => tick(options, lane));
+            if (options.shouldDeferFlush?.()) {
+                deferredFlushPending = true;
+                return;
+            }
             await flushShared();
         },
         flushOutbox: flushShared,
@@ -256,42 +272,43 @@ async function flushOutbox(options) {
         nowMs: options.nowMs(),
         limit: OUTBOX_CLAIM_LIMIT,
     });
-    // A Session whose batch just failed must not have its later batches sent in
-    // the same round: records travel in seq order, and delivering past a failure
-    // would create exactly the hole the claim gate exists to prevent.
+    const roundStartedAtMs = options.nowMs();
+    let attemptedBatch = false;
     let failedSessionId;
     for (const batch of batchBySession(claimed)) {
+        if (attemptedBatch && options.nowMs() - roundStartedAtMs >= MAX_FLUSH_ROUND_DURATION_MS)
+            return;
         const first = batch[0];
         if (!first || first.sessionId === failedSessionId)
             continue;
-        // Re-check before every request: signing in as someone else mid-flush must
-        // not ship one identity's records under another's credentials.
-        if (options.identity.current()?.identityKey !== identity.identityKey)
+        attemptedBatch = true;
+        const stepOutcome = await deliverClaimedBatch(options, identity.identityKey, first, batch);
+        if (stepOutcome === 'stop')
             return;
-        const seqs = batch.map((record) => record.seq);
-        const result = await options.transport.send({
-            trajectoryId: first.trajectoryId,
-            captureOrigin: first.captureOrigin,
-            sessionId: first.sessionId,
-            records: batch,
-        });
-        if (result.status === 'skipped')
-            return;
-        if (result.status === 'sent') {
-            // Business success for exactly these records; a hole is never closed by a
-            // neighbour's acknowledgement.
-            options.store.deleteSent({
-                identityKey: identity.identityKey,
-                sessionId: first.sessionId,
-                seqs,
-            });
-            continue;
-        }
-        deferFailedBatch(options, { identityKey: identity.identityKey, batch, result });
-        if (!result.retryable)
-            return;
-        failedSessionId = first.sessionId;
+        if (stepOutcome === 'session_failed')
+            failedSessionId = first.sessionId;
     }
+}
+async function deliverClaimedBatch(options, identityKey, first, batch) {
+    // Re-check before every request: signing in as someone else mid-flush must
+    // not ship one identity's records under another's credentials.
+    if (options.identity.current()?.identityKey !== identityKey)
+        return 'stop';
+    const seqs = batch.map((record) => record.seq);
+    const result = await options.transport.send({
+        trajectoryId: first.trajectoryId,
+        captureOrigin: first.captureOrigin,
+        sessionId: first.sessionId,
+        records: batch,
+    });
+    if (result.status === 'skipped')
+        return 'stop';
+    if (result.status === 'sent') {
+        options.store.deleteSent({ identityKey, sessionId: first.sessionId, seqs });
+        return 'ok';
+    }
+    deferFailedBatch(options, { identityKey, batch, result });
+    return result.retryable ? 'session_failed' : 'stop';
 }
 /**
  * Defers a failed batch to its next attempt, or retires spent records for good.
@@ -414,10 +431,13 @@ function batchBySession(records) {
     for (const record of records) {
         const head = current[0];
         const bytes = Buffer.byteLength(record.payloadJson, 'utf8');
+        const byteLimit = head && (head.attempts > 0 || record.attempts > 0)
+            ? RETRY_OUTBOX_BATCH_BYTES
+            : OUTBOX_BATCH_BYTES;
         if (head &&
             (head.sessionId !== record.sessionId ||
                 current.length >= OUTBOX_BATCH_STEPS ||
-                currentBytes + bytes > OUTBOX_BATCH_BYTES)) {
+                currentBytes + bytes > byteLimit)) {
             batches.push(current);
             current = [];
             currentBytes = 0;

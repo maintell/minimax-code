@@ -1,4 +1,5 @@
-import { diagnosticAt, isFunctionWithBody, isInlineFunction, propertyNameText, unwrapExpression, } from './syntax.js';
+import { COMMAND_NAME_PATTERN, isReservedCommandName } from '@mavis/shared/plugin-extension';
+import { diagnosticAt, isFunctionWithBody, isInlineFunction, literalString, propertyNameText, unwrapExpression, } from './syntax.js';
 /**
  * `ctx` domains that also carry data, with their methods: `ctx.session.usage()` is a call,
  * `ctx.session.id` data. The compiler checks the methods against `ExtensionContext` both ways.
@@ -50,6 +51,7 @@ class CtxUsageWalker {
     input;
     t;
     calls = [];
+    commands = [];
     diagnostics = [];
     /** Functions the host runs later as their own Invocation. */
     callbacks;
@@ -68,7 +70,7 @@ class CtxUsageWalker {
         this.declareStatements(scope, this.input.sourceFile.statements);
         for (const statement of this.input.sourceFile.statements)
             this.visit(statement, scope);
-        return { calls: this.calls, diagnostics: this.diagnostics };
+        return { calls: this.calls, commands: this.commands, diagnostics: this.diagnostics };
     }
     report(code, node, detail) {
         this.diagnostics.push(diagnosticAt(code, this.input.sourceFile, node, detail));
@@ -291,7 +293,27 @@ class CtxUsageWalker {
             this.recordMcpCall(call);
             return;
         }
+        if (domain === 'command' && method === 'register') {
+            this.recordCommandRegister(call);
+            return;
+        }
         this.calls.push({ domain, method });
+    }
+    /** The command set is listed before install, so `name` is a literal checked here. */
+    recordCommandRegister(call) {
+        const [specArgument] = call.arguments;
+        const spec = specArgument && literalCommandSpec(this.t, specArgument);
+        if (!spec) {
+            this.report('EXTENSION_CALL_SHAPE_INVALID', specArgument ?? call, 'the argument of `ctx.command.register` must be a plain object literal with a literal `name`');
+            return;
+        }
+        this.calls.push({ domain: 'command', method: 'register' });
+        const problem = commandNameProblem(spec.command.name);
+        if (problem !== undefined) {
+            this.report('EXTENSION_COMMAND_NAME_INVALID', spec.nameNode, problem);
+            return;
+        }
+        this.commands.push(spec.command);
     }
     recordMcpCall(call) {
         const t = this.t;
@@ -309,6 +331,70 @@ class CtxUsageWalker {
             ...(tool && t.isStringLiteral(tool) ? { tool: tool.text } : {}),
         });
     }
+}
+const COMMAND_SPEC_FIELDS = new Set([
+    'name',
+    'description',
+    'argumentHint',
+]);
+function isCommandSpecField(field) {
+    return field !== undefined && COMMAND_SPEC_FIELDS.has(field);
+}
+/**
+ * The literal fields of a `ctx.command.register` spec: a plain object literal of `name`,
+ * `description` and `argumentHint` properties whose `name` is a string literal. Anything that could
+ * yield another name at run time (a spread, a computed key, an accessor, a method, `toJSON` or any
+ * other key) makes the spec unreadable. `description` and `argumentHint` are kept only when literal.
+ */
+function literalCommandSpec(t, argument) {
+    const object = unwrapExpression(t, argument);
+    if (!t.isObjectLiteralExpression(object))
+        return undefined;
+    const spec = commandSpecFields(t, object);
+    const name = spec?.fields.name;
+    if (name === undefined || spec?.nameNode === undefined)
+        return undefined;
+    const { description, argumentHint } = spec.fields;
+    return {
+        command: {
+            name,
+            ...(description === undefined ? {} : { description }),
+            ...(argumentHint === undefined ? {} : { argumentHint }),
+        },
+        nameNode: spec.nameNode,
+    };
+}
+/** The spec fields, or `undefined` when a property is not a plain spec field (see above). */
+function commandSpecFields(t, object) {
+    const fields = {};
+    let nameNode;
+    for (const property of object.properties) {
+        const field = plainSpecField(t, property);
+        if (field === undefined)
+            return undefined;
+        // A shorthand `description` is a value the scan cannot read; a shorthand `name` is no literal.
+        const initializer = t.isPropertyAssignment(property) ? property.initializer : undefined;
+        const value = initializer && literalString(t, initializer);
+        fields[field] = value;
+        if (field === 'name')
+            nameNode = value === undefined ? undefined : initializer;
+    }
+    return { fields, nameNode };
+}
+/** The spec field `property` sets, when it is a plain `key: value` or shorthand of a spec field. */
+function plainSpecField(t, property) {
+    if (!t.isPropertyAssignment(property) && !t.isShorthandPropertyAssignment(property)) {
+        return undefined;
+    }
+    const field = propertyNameText(t, property.name);
+    return isCommandSpecField(field) ? field : undefined;
+}
+/** Why `name` cannot be a command: the name rule or a built-in command; `undefined` when fine. */
+function commandNameProblem(name) {
+    if (!COMMAND_NAME_PATTERN.test(name)) {
+        return `"${name}" must match ${COMMAND_NAME_PATTERN.source}`;
+    }
+    return isReservedCommandName(name) ? `"/${name}" is a built-in command` : undefined;
 }
 /** A member of a data domain other than its methods (`ctx.session.usage`) is data. */
 function isDataRead(t, domain, domainBase) {

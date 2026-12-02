@@ -1,6 +1,6 @@
 // GENERATED FILE — DO NOT EDIT BY HAND.
 // Regenerate with: node scripts/generate-local-runtime-schema-snapshot.mjs
-// Source: sqlite_master after running ALL_MIGRATIONS (schema version 72).
+// Source: sqlite_master after running ALL_MIGRATIONS (schema version 75).
 //
 // Safe-mode startup replays these idempotent statements to backfill schema
 // structure when a migration is quarantined; the contract test in
@@ -165,7 +165,7 @@ export const SCHEMA_SNAPSHOT_STATEMENTS = [
     'CREATE INDEX IF NOT EXISTS idx_message_search_docs_session_row\n      ON local_runtime_message_search_docs(session_id, message_row_id)',
     "CREATE VIRTUAL TABLE IF NOT EXISTS local_runtime_message_search_fts USING fts5(\n      words,\n      chars,\n      tokenize = 'unicode61'\n    )",
     'CREATE TABLE IF NOT EXISTS local_runtime_message_search_state (\n      session_id TEXT PRIMARY KEY NOT NULL,\n      tokenizer_version TEXT NOT NULL,\n      backfilled_through_row_id INTEGER NOT NULL,\n      completed_at_ms INTEGER,\n      updated_at_ms INTEGER NOT NULL\n    )',
-    "CREATE TABLE IF NOT EXISTS local_runtime_miniapp_creations (\n      account_id TEXT NOT NULL,\n      deployment TEXT NOT NULL,\n      id TEXT NOT NULL,\n      plugin_id TEXT NOT NULL,\n      status TEXT NOT NULL,\n      session_id TEXT,\n      source_session_id TEXT,\n      recommendation_id TEXT,\n      requirements TEXT NOT NULL,\n      source_summary TEXT,\n      source_title TEXT,\n      source_captured_at_ms INTEGER,\n      workspace_dir TEXT,\n      error TEXT,\n      created_at_ms INTEGER NOT NULL,\n      PRIMARY KEY (account_id, deployment, id),\n      CONSTRAINT miniapp_creation_status CHECK (status IN ('building', 'waiting', 'ready', 'failed', 'interrupted')),\n      CONSTRAINT miniapp_creation_created_at CHECK (created_at_ms >= 0)\n    )",
+    "CREATE TABLE IF NOT EXISTS local_runtime_miniapp_creations (\n      account_id TEXT NOT NULL,\n      deployment TEXT NOT NULL,\n      id TEXT NOT NULL,\n      plugin_id TEXT NOT NULL,\n      status TEXT NOT NULL,\n      session_id TEXT,\n      source_session_id TEXT,\n      recommendation_id TEXT,\n      requirements TEXT NOT NULL,\n      source_summary TEXT,\n      source_title TEXT,\n      source_captured_at_ms INTEGER,\n      workspace_dir TEXT,\n      error TEXT,\n      created_at_ms INTEGER NOT NULL, status_observed INTEGER NOT NULL DEFAULT 1,\n      PRIMARY KEY (account_id, deployment, id),\n      CONSTRAINT miniapp_creation_status CHECK (status IN ('building', 'waiting', 'ready', 'failed', 'interrupted')),\n      CONSTRAINT miniapp_creation_created_at CHECK (created_at_ms >= 0)\n    )",
     'CREATE INDEX IF NOT EXISTS idx_miniapp_creations_status\n      ON local_runtime_miniapp_creations(account_id, deployment, status, created_at_ms DESC, id DESC)',
     'CREATE INDEX IF NOT EXISTS idx_miniapp_creations_plugin\n      ON local_runtime_miniapp_creations(account_id, deployment, plugin_id)',
     'CREATE INDEX IF NOT EXISTS idx_miniapp_creations_source_session\n      ON local_runtime_miniapp_creations(account_id, deployment, source_session_id)',
@@ -177,5 +177,11 @@ export const SCHEMA_SNAPSHOT_STATEMENTS = [
     'CREATE TABLE IF NOT EXISTS extension_preview_consents (\n      session_id TEXT NOT NULL,\n      plugin_id TEXT NOT NULL,\n      bound_digest TEXT NOT NULL,\n      updated_at_ms INTEGER NOT NULL,\n      PRIMARY KEY (session_id, plugin_id)\n    )',
     'CREATE TABLE IF NOT EXISTS local_runtime_skill_usage (\n      skill_key TEXT PRIMARY KEY,\n      use_count INTEGER NOT NULL DEFAULT 0 CHECK (use_count >= 0),\n      last_used_at_ms INTEGER NOT NULL DEFAULT 0,\n      first_seen_at_ms INTEGER NOT NULL\n    )',
     'CREATE TABLE IF NOT EXISTS local_runtime_v2_session_merge_requests (\n      session_id TEXT NOT NULL,\n      ref_key TEXT NOT NULL,\n      platform TEXT NOT NULL,\n      host TEXT NOT NULL,\n      project_path TEXT NOT NULL,\n      number INTEGER NOT NULL,\n      web_url TEXT NOT NULL,\n      source TEXT NOT NULL,\n      linked_at_ms INTEGER NOT NULL,\n      removed_at_ms INTEGER,\n      PRIMARY KEY (session_id, ref_key)\n    )',
+    'CREATE TABLE IF NOT EXISTS local_runtime_task_suggestions (\n        id TEXT PRIMARY KEY NOT NULL,\n        scope_id TEXT NOT NULL,\n        source_session_id TEXT NOT NULL,\n        source_turn_id TEXT NOT NULL,\n        source_call_id TEXT NOT NULL,\n        fingerprint TEXT NOT NULL,\n        revision INTEGER NOT NULL,\n        status TEXT NOT NULL,\n        record_json TEXT NOT NULL,\n        updated_at_ms INTEGER NOT NULL\n      )',
+    'CREATE UNIQUE INDEX IF NOT EXISTS idx_task_suggestions_call ON local_runtime_task_suggestions\n        (scope_id, source_session_id, source_turn_id, source_call_id)',
+    'CREATE UNIQUE INDEX IF NOT EXISTS idx_task_suggestions_fingerprint ON local_runtime_task_suggestions\n        (scope_id, fingerprint)',
+    'CREATE INDEX IF NOT EXISTS idx_task_suggestions_pending ON local_runtime_task_suggestions\n        (scope_id, status, updated_at_ms)',
+    'CREATE INDEX IF NOT EXISTS idx_task_suggestions_source ON local_runtime_task_suggestions\n        (scope_id, source_session_id, source_turn_id)',
+    "CREATE TABLE IF NOT EXISTS local_runtime_share_installation (\n      kind TEXT NOT NULL CHECK (kind IN ('plugin','skill')),\n      local_key TEXT NOT NULL,\n      share_code TEXT NOT NULL,\n      version_id TEXT NOT NULL,\n      content_digest TEXT NOT NULL,\n      sharer_profile_id TEXT NOT NULL,\n      installed_at_ms INTEGER NOT NULL,\n      PRIMARY KEY (kind, local_key)\n    )",
 ];
 //# sourceMappingURL=safe-mode-snapshot.js.map

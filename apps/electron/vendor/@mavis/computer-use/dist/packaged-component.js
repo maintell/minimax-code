@@ -2,32 +2,15 @@ import { constants } from 'node:fs';
 import { chmod, copyFile, lstat, mkdir, mkdtemp, readdir, rename, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { assertNoSymlink, componentInstallRoot, CUA_VERSION, discoverComponent, resolveProfileDataDir, } from './component.js';
-import { ComputerUseError, record } from './contracts.js';
+import { ComputerUseError } from './contracts.js';
 import { privateDirectory } from './desktop-lock.js';
+import { decodeReleaseDigests } from './release-token.js';
 const releasePrefix = 'minimax-cu-release-v1.';
 function releaseDigest(token, target) {
     try {
-        if (!token.startsWith(releasePrefix))
-            throw new Error();
-        const encoded = token.slice(releasePrefix.length);
-        if (!/^[A-Za-z0-9_-]+$/.test(encoded) || encoded.length > 2048)
-            throw new Error();
-        const bytes = Buffer.from(encoded, 'base64url');
-        if (bytes.toString('base64url') !== encoded)
-            throw new Error();
-        const digests = record(JSON.parse(bytes.toString('utf8')));
-        if (!digests ||
-            !Object.keys(digests).length ||
-            Object.entries(digests).some(([key, value]) => !/^(darwin|win32)-(arm64|x64)$/.test(key) ||
-                typeof value !== 'string' ||
-                !/^[a-f0-9]{64}$/.test(value)) ||
-            !Object.hasOwn(digests, target))
-            throw new Error();
-        const canonical = Object.fromEntries(Object.keys(digests)
-            .sort()
-            .map((key) => [key, digests[key]]));
-        if (JSON.stringify(canonical) !== bytes.toString('utf8'))
-            throw new Error();
+        const digests = decodeReleaseDigests(token, releasePrefix, /^(darwin|win32)-(arm64|x64)$/, 2048);
+        if (!Object.hasOwn(digests, target))
+            throw new Error('Missing release target.');
         return digests[target];
     }
     catch {
@@ -71,41 +54,46 @@ export async function prepareInstalledPackagedComponent(input) {
     await privateDirectory(parent);
     const root = path.join(parent, manifestSha256);
     const trusted = { root, manifestSha256 };
-    if (await exists(root)) {
-        await privateDirectory(root);
-        await verify(root);
+    return installVerifiedCopy(source, parent, root, async (candidate, installed) => {
+        if (installed)
+            await privateDirectory(candidate);
+        await verify(candidate);
         return trusted;
-    }
+    });
+}
+const renameConflicts = new Set(['EEXIST', 'ENOTEMPTY', 'EPERM', 'EACCES']);
+/**
+ * Activates a verified copy of `source` at the digest-named `root` inside `parent`. An existing
+ * root is reused only after verification. Otherwise the tree is copied into a private staging
+ * directory, verified and renamed into place; renaming a complete nonempty directory is atomic,
+ * and a concurrent winner's directory cannot be replaced on macOS or Windows, so it is verified
+ * and kept, never removed. `verify` receives `installed: false` only for the staging copy.
+ */
+export async function installVerifiedCopy(source, parent, root, verify) {
+    if (await exists(root))
+        return verify(root, true);
     const staging = await mkdtemp(path.join(parent, '.install-'));
     try {
         await copyTree(source, staging);
-        await verify(staging);
-        // Renaming a complete nonempty directory is atomic. A concurrent winner's nonempty
-        // directory cannot be replaced by rename on macOS or Windows; never remove it.
+        await verify(staging, false);
         try {
-            if (await exists(root)) {
-                await privateDirectory(root);
-                await verify(root);
-                return trusted;
-            }
+            if (await exists(root))
+                return await verify(root, true);
             await rename(staging, root);
         }
         catch (error) {
-            if (!['EEXIST', 'ENOTEMPTY', 'EPERM', 'EACCES'].includes(error.code ?? ''))
+            if (!renameConflicts.has(error.code ?? '') ||
+                !(await exists(root)))
                 throw error;
-            if (!(await exists(root)))
-                throw error;
-            await privateDirectory(root);
-            await verify(root);
         }
-        return trusted;
+        return await verify(root, true);
     }
     finally {
         // Only this invocation's staging directory is disposable; installed versions coexist.
         await rm(staging, { recursive: true, force: true });
     }
 }
-async function exists(file) {
+export async function exists(file) {
     try {
         await lstat(file);
         return true;
@@ -116,7 +104,7 @@ async function exists(file) {
         throw error;
     }
 }
-async function copyTree(source, destination) {
+export async function copyTree(source, destination) {
     for (const entry of await readdir(source)) {
         const from = path.join(source, entry);
         const to = path.join(destination, entry);

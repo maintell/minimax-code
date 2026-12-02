@@ -1,4 +1,5 @@
 import { messagesHaveSkillAvailabilityNotice } from '@mavis/agent-tools';
+import { resolveAdvisorReviewEverySteps } from '@mavis/config';
 import { readAdvisorSelection, } from '../../../model-system/index.js';
 import { ADVISOR_TOOL_NAME, isLocalTurnBuiltinToolAllowed, readAgentProfile, } from '@mavis/harness';
 import { LocalAgentConfigBuilder, } from './local-agent-config-builder.js';
@@ -40,6 +41,14 @@ export class LocalAgentPreparationService {
     bindTaskSessionBindings(bindings) {
         this.options.configBuilder.bindTaskSessionBindings(bindings);
     }
+    /** Late-bound System Prompt override; see `LocalAgentConfigBuilder.bindPromptOverride`. */
+    bindPromptOverride(reader) {
+        this.options.configBuilder.bindPromptOverride(reader);
+    }
+    /** Late-bound coordinator Session judge; see `LocalAgentConfigBuilder.bindCoordinatorScope`. */
+    bindCoordinatorScope(scope) {
+        this.options.configBuilder.bindCoordinatorScope(scope);
+    }
     /** Late-bound Project folder reader; absent keeps the single-folder behavior. */
     bindAdditionalWorkspaceRoots(read) {
         this.options.configBuilder.bindAdditionalWorkspaceRoots(read);
@@ -77,6 +86,10 @@ export class LocalAgentPreparationService {
             ...input,
             isSessionFirstTurn: input.isSessionFirstTurn ?? false,
         });
+    }
+    /** The next Turn's system prompt, built without running a Turn; see the builder. */
+    previewSystemPrompt(input) {
+        return this.options.configBuilder.previewSystemPrompt(input);
     }
     resolveModel(input) {
         return this.options.modelResolver.resolveModel(input);
@@ -128,9 +141,14 @@ export class LocalAgentPreparationService {
         if (!isLocalTurnBuiltinToolAllowed(ADVISOR_TOOL_NAME, readAgentProfile(agentConfig))) {
             return undefined;
         }
-        const read = readAdvisorSelection(this.options.configBuilder.readRuntimeConfig(), stored);
+        const config = this.options.configBuilder.readRuntimeConfig();
+        const read = readAdvisorSelection(config, stored);
         this.reportAdvisorRead(input, read);
-        return read.advisor;
+        if (!read.advisor)
+            return undefined;
+        // Proactive mode: the runtime reviews every N steps and the main model gets no tool.
+        const reviewEverySteps = resolveAdvisorReviewEverySteps(config);
+        return reviewEverySteps === undefined ? read.advisor : { ...read.advisor, reviewEverySteps };
     }
     /** The stored selection was not used as written: say so, since the UI cannot see it. */
     reportAdvisorRead(input, read) {

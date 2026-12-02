@@ -2,6 +2,7 @@ import { POSIX_TRASH_EXECUTION, readPosixTrashExecution, rewritePosixRm, } from 
 import { snapshotPermissionEffectiveInput, snapshotPermissionInput } from './effective-input.js';
 import { resolvePermissionPath } from './path-resolver.js';
 import { isNonRecursiveWindowsRm, readWindowsTrashExecution } from './windows-trash-execution.js';
+import { isMavisTrashProgramName } from './windows-trash-launcher.js';
 import { isRmCommand, parseRmTargets, resolveRmCommandPaths } from './tools/bash-permission.js';
 import { splitCommand } from './tools/bash-split.js';
 import { shellTokenize, shellTokenizeWithMetadata } from './tools/shell-tokenize.js';
@@ -296,7 +297,7 @@ function readRecoverableDeleteTargets(input, shell) {
     const targets = splitCommand(command).flatMap((segment) => {
         const tokens = shellTokenize(segment);
         const executable = readExecutableBasename(segment, tokens[0]);
-        if (executable !== 'mavis-trash' && executable !== 'mavis-trash.cmd')
+        if (!isMavisTrashProgramName(executable.replace(/\.cmd$/, '')))
             return [];
         const executableToken = shellTokenizeWithMetadata(segment)[0];
         return executableToken

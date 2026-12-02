@@ -23,9 +23,19 @@ export function normalizeAbortSource(value) {
         case 'input_safety':
         case 'output_safety':
         case 'lifecycle':
+        case 'abort_requested':
+        case 'lease_stale':
             return value;
         default:
             return 'unknown';
     }
+}
+/**
+ * Whether an abort stops a run to yield it: a later run of the same Turn
+ * continues it, so it is no cancellation. The host aborts such a run with an
+ * Error of this name (`TurnYieldStop` in harness turn-yield-control.ts).
+ */
+export function isRunYieldAbort(reason) {
+    return reason instanceof Error && reason.name === 'TurnYieldStop';
 }
 //# sourceMappingURL=types.js.map

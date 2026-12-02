@@ -1,10 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { createComputerUseClient, ComputerUseError } from "@mavis/computer-use";
-import { prepareDesktopComputerUseComponent } from "./packaged-component";
-import { createPreviewTargetPublisher } from "./cua-preview-target";
+import { prepareDesktopShadowHost, prepareDesktopComputerUseComponent } from "./packaged-component";
+import { extractPreviewResultFrame, createPreviewTargetPublisher } from "./cua-preview-target";
 import { createCuaDisplayReader } from "./cua-displays";
 import { createCuaOverlayTargetTracker } from "./cua-overlay-target";
 import { createCuaStructuredLogger } from "./cua-logging";
+import { shadowDesktopEnabled, SHADOW_ADMISSION_TIMEOUT_MS, shadowDesktopTitle, CUA_LANGUAGE_ENV } from "./shadow-desktop-policy";
 // Existing callers and mapping tests use this entry; execution is shared with TUI.
 export { mapRequestToCuaTool, validateClickAction } from "@mavis/computer-use/mapping";
 
@@ -18,12 +19,22 @@ export async function startCuaUtilityServer(input) {
     const overlayTargets = createCuaOverlayTargetTracker();
     const active = new Map();
     input.parentPort.start?.();
+    const shadowDesktop = shadowDesktopEnabled();
+    const shadowHost = await prepareDesktopShadowHost(input.dataDir);
+    if (shadowHost.errorCode && (shadowDesktop || shadowHost.errorCode !== 'shadow_host_missing'))
+        logger.warn('shadow_desktop', { outcome: 'host_unavailable', errorCode: shadowHost.errorCode });
     const client = createComputerUseClient({
         dataDir: input.dataDir,
         ...(await prepareDesktopComputerUseComponent(input.dataDir)),
         ownerId: `desktop:${process.pid}:${randomUUID()}`,
         sdkRuntimeDirectory: __dirname,
         logger,
+        // The verified host also restores a crashed host's registry override when the flag is off.
+        ...(shadowHost.hostExecutable ? { shadowHostExecutable: shadowHost.hostExecutable } : {}),
+        // On by default on Windows: drive a background desktop instead of the user's own and fall
+        // back to the physical desktop when this machine cannot run one.
+        ...(shadowDesktop ? { shadowDesktop: shadowDesktopOptions() } : {}),
+        onShadowState: input.onShadowState,
         readDisplays: createCuaDisplayReader(input.parentPort, input.generation),
         onActivityChange: input.onActivityChange,
         onOperation: (request) => input.onOperation?.(request, overlayTargets.targetFor(request.requestId)),
@@ -37,14 +48,32 @@ export async function startCuaUtilityServer(input) {
             input.onRelease?.(sessionId, turnId);
         },
         async onResult({ request, payload, result }) {
-            if (!stopped)
-                overlayTargets.noteResult(request, payload, result);
+            if (stopped)
+                return;
+            overlayTargets.noteResult(request, payload, result);
+            if (process.platform === 'darwin' && input.onPreviewFrame) {
+                const frame = extractPreviewResultFrame(request, payload, result);
+                if (frame)
+                    input.onPreviewFrame(frame);
+            }
         },
         async onMapped({ runtime, request, payload, signal }) {
             if (stopped || signal.aborted)
                 return;
             overlayTargets.noteMapped(request, payload);
-            if (!input.onPreviewTarget || process.platform !== 'darwin')
+            if (!input.onPreviewTarget)
+                return;
+            if (process.platform === 'win32') {
+                // The shadow desktop is captured by its host, never by this Desktop app or the driver.
+                if (client.shadow?.active)
+                    input.onPreviewTarget({
+                        sessionId: request.sessionId,
+                        turnId: request.turnId,
+                        kind: 'shadow',
+                    });
+                return;
+            }
+            if (process.platform !== 'darwin')
                 return;
             if (!preview ||
                 previewOwner?.generation !== runtime.generation ||
@@ -154,10 +183,61 @@ export async function startCuaUtilityServer(input) {
             overlayTargets.forget(request.requestId);
         });
     };
+    const answerShadowRequest = async (message) => {
+        const requestId = message.requestId;
+        if (typeof requestId !== 'string' || message.generation !== input.generation)
+            return;
+        const reply = (body) => {
+            try {
+                input.parentPort.postMessage({
+                    type: 'cua-shadow-response',
+                    generation: input.generation,
+                    requestId,
+                    ...body,
+                });
+            }
+            catch {
+                /* Main closed the control port. */
+            }
+        };
+        const shadow = client.shadow;
+        try {
+            if (stopped || !shadow)
+                return reply({ result: null });
+            if (message.action === 'rearm')
+                return reply({ result: shadow.rearm() });
+            // Everything else answers only the session that controls the desktop when it runs.
+            const sessionId = message.sessionId;
+            if (typeof sessionId !== 'string' || !sessionId)
+                return reply({ error: 'bad_request' });
+            if (message.action === 'frame') {
+                const maxEdge = message.maxEdge;
+                if (typeof maxEdge !== 'number' || !Number.isSafeInteger(maxEdge))
+                    return reply({ error: 'bad_request' });
+                return reply({ result: await shadow.frame(sessionId, maxEdge) });
+            }
+            if (message.action === 'takeover')
+                return reply({ result: await shadow.takeover(sessionId) });
+            if (message.action === 'release')
+                return reply({ result: await shadow.release(sessionId) });
+            if (message.action === 'hold')
+                return reply({ result: shadow.hold(sessionId) });
+            reply({ error: 'bad_request' });
+        }
+        catch (error) {
+            reply({
+                error: error instanceof ComputerUseError ? error.code : 'computer_shadow_request_failed',
+            });
+        }
+    };
     input.parentPort.on('message', ({ data, ports }) => {
         if (!data || typeof data !== 'object')
             return;
         const message = data;
+        if (message.type === 'cua-shadow-request') {
+            void answerShadowRequest(data);
+            return;
+        }
         if (message.type === 'cua-shutdown') {
             shutdown();
             return;
@@ -200,4 +280,15 @@ export async function startCuaUtilityServer(input) {
         input.exit?.(1);
     }
     return { releaseLease };
+}
+/** Development only: `MINIMAX_CU_SHADOW_IDLE_MS` shortens the idle logoff, never below 10 s. */
+function shadowDesktopOptions() {
+    const raw = process.env.MINIMAX_CU_SHADOW_IDLE_MS;
+    const value = raw && /^\d+$/.test(raw) ? Number(raw) : undefined;
+    return {
+        admissionTimeoutMs: SHADOW_ADMISSION_TIMEOUT_MS,
+        // Fixed for this utility's lifetime; a language change applies from the next CUA start.
+        title: shadowDesktopTitle(process.env[CUA_LANGUAGE_ENV]),
+        ...(value && value >= 10000 ? { idleTimeoutMs: value } : {}),
+    };
 }

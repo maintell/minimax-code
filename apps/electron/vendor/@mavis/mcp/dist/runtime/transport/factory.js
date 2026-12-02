@@ -11,6 +11,7 @@ export function createTransport(config, options) {
                 fetchImpl: options?.fetchImpl,
                 authorizer: options?.authorizer,
                 onAuthRequired: options?.onAuthRequired,
+                standaloneSseLimiter: options?.standaloneSseLimiter,
             });
     }
 }

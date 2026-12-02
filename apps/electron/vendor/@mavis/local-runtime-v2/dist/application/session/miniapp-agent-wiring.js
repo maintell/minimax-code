@@ -1,5 +1,6 @@
+import { MINIAPP_API_VERSION } from '@mavis/shared/miniapp-surface';
 import { ownsElectronRuntimeCapabilities } from '../agent/runtime-browser-use-composition.js';
-import { settleInBackground } from '../../service/plugin-system/index.js';
+import { laterHostVersion, settleInBackground } from '../../service/plugin-system/index.js';
 import { createMiniAppAgentGateway, createMiniAppAgentSessionPorts, resolveMiniAppRoot, } from '../../service/miniapp/index.js';
 import { resolvePluginServiceLogger } from './plugin-service-logger.js';
 /** Created before the turn system: its permission gate consults the gateway's listeners. */
@@ -58,11 +59,15 @@ async function classifyToolCallSession(input, hold) {
     else
         input.memory.recordAttention(hold.pluginId);
 }
-/** Only the Electron owner runs Mini Apps, so only its app version gates `engines.mcode`. */
+/**
+ * Only the Electron owner runs Mini Apps, so only its app version gates `engines.mcode`. The
+ * version is raised to the contract this build carries: a preview build whose app version lags
+ * the release that first ships the contract still runs every Mini App written for it.
+ */
 export function miniAppHostVersion(options) {
     const version = ownsElectronRuntimeCapabilities(options.runtimeOwnerKind)
         ? options.compatibility.plugin.appVersion
         : undefined;
-    return version ? { miniAppHostVersion: version } : {};
+    return version ? { miniAppHostVersion: laterHostVersion(version, MINIAPP_API_VERSION) } : {};
 }
 //# sourceMappingURL=miniapp-agent-wiring.js.map

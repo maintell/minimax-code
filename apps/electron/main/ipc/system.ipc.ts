@@ -14,8 +14,9 @@ import { ensureDefaultProjectDir } from "../utils/default-project-dir";
 import { importEsm } from "../utils/import-esm";
 import { IPC_CHANNELS } from "../config/constants";
 import { LOCAL_DESKTOP_RUNTIME_ID } from "@mavis/shared/desktop-runtime";
+import { BROWSER_RENDERER_BACKEND } from "@mavis/shared/browser-telemetry";
 import { isInternalBuild } from "../config/env";
-import { uploadToOSS } from "../modules/oss";
+import { settleWithin, uploadToOSS } from "../modules/oss";
 import { getUserInfo } from "./storage.ipc";
 import { getMainWindow } from "../windows/mainWindow";
 import { syncWindowBackgroundColors } from "../windows/utils";
@@ -401,6 +402,13 @@ function formatArchiveDate(date) {
     const day = String(date.getDate()).padStart(2, '0');
     return `${year}${month}${day}`;
 }
+/** 设置页上传日志的总超时（含取预签名地址），与反馈日志队列一致。 */
+const UPLOAD_LOG_TIMEOUT_MS = 15 * 60000;
+/**
+ * 到点请求还没结束（取消没生效）时再多等这么久就直接按失败返回，不让设置页一直转圈。
+ * 被放手的请求可能还在后台跑，它的结果不再使用。
+ */
+const UPLOAD_LOG_WATCHDOG_MS = UPLOAD_LOG_TIMEOUT_MS + 60000;
 /**
  * 上传日志到 OSS
  * 可在主进程中直接调用
@@ -485,9 +493,15 @@ export async function uploadLog(extraFiles) {
         await writeDiagnosticArchive(zipFilePath, bundle);
         // 上传到 OSS
         logger.info(`[UploadLog] Uploading to OSS: ${zipFilePath}`);
-        const uploadResult = await uploadToOSS({
-            file_path: zipFilePath,
-        }, true);
+        const controller = new AbortController();
+        const uploadResult = await settleWithin(uploadToOSS({ file_path: zipFilePath }, true, {
+            timeoutMs: UPLOAD_LOG_TIMEOUT_MS,
+            signal: controller.signal,
+        }), UPLOAD_LOG_WATCHDOG_MS, () => {
+            controller.abort();
+            logger.warn(`[UploadLog] Upload did not finish within ${UPLOAD_LOG_WATCHDOG_MS / 60000} minutes`);
+            return { success: 0, err_msg: 'Upload timed out' };
+        });
         // 删除本地 zip 文件
         try {
             await fs.promises.unlink(zipFilePath);
@@ -512,8 +526,7 @@ export async function uploadLog(extraFiles) {
         return { success: false, error: error instanceof Error ? error.message : String(error) };
     }
 }
-const FEEDBACK_CATEGORIES = new Set(['general', 'browser', 'plugin']);
-const BROWSER_CONTEXT_BACKENDS = new Set(['web-contents-view', 'webview']);
+const FEEDBACK_CATEGORIES = new Set(['general', 'browser', 'plugin', 'safety']);
 const BROWSER_CONTEXT_SURFACES = new Set(['browser', 'miniapp']);
 /** Renderer-supplied feedback metadata is untrusted: keep bounded enum/number fields only. */
 export function sanitizeFeedbackMetadata(data) {
@@ -524,9 +537,6 @@ export function sanitizeFeedbackMetadata(data) {
     if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
         const input = raw;
         const context = {};
-        if (typeof input.rendererBackend === 'string' &&
-            BROWSER_CONTEXT_BACKENDS.has(input.rendererBackend))
-            context.rendererBackend = input.rendererBackend;
         if (typeof input.surfaceKind === 'string' && BROWSER_CONTEXT_SURFACES.has(input.surfaceKind))
             context.surfaceKind = input.surfaceKind;
         if (typeof input.urlScheme === 'string' && /^[a-z]{1,16}$/.test(input.urlScheme))
@@ -534,7 +544,7 @@ export function sanitizeFeedbackMetadata(data) {
         if (Number.isSafeInteger(input.tabId))
             context.tabId = input.tabId;
         if (Object.keys(context).length)
-            result.browser_context = context;
+            result.browser_context = { rendererBackend: BROWSER_RENDERER_BACKEND, ...context };
     }
     return result;
 }
@@ -544,6 +554,7 @@ export let FEEDBACK_ISSUE_CATEGORY = {
     APP_ISSUE: 5,
     SUGGESTION: 6,
     MESSAGE_DISLIKE: 7,
+    SAFETY_REVIEW: 9,
 };
 const FEEDBACK_TICKET_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/u;
 const MAX_FEEDBACK_ID_LENGTH = 256;
@@ -595,7 +606,7 @@ export function sanitizeFeedbackLogRequest(raw) {
     };
 }
 /**
- * 这份反馈带不带会话内容：会话问题、消息点踩带；不带类型的入口（浏览器问题）指定了会话时也带，
+ * 这份反馈带不带会话内容：会话问题、消息点踩、安审拦截反馈带；不带类型的入口（浏览器问题）指定了会话时也带，
  * 保持原来的内容；App 问题、意见建议即使传了会话 ID 也不带。
  */
 function feedbackSessionId(request) {
@@ -603,7 +614,8 @@ function feedbackSessionId(request) {
         return undefined;
     return request.category === undefined ||
         request.category === FEEDBACK_ISSUE_CATEGORY.SESSION_ISSUE ||
-        request.category === FEEDBACK_ISSUE_CATEGORY.MESSAGE_DISLIKE
+        request.category === FEEDBACK_ISSUE_CATEGORY.MESSAGE_DISLIKE ||
+        request.category === FEEDBACK_ISSUE_CATEGORY.SAFETY_REVIEW
         ? request.sessionId
         : undefined;
 }
@@ -664,10 +676,12 @@ options = {}) {
     };
     await fs.promises.mkdir(outputDir, { recursive: true });
     // 只拍明确属于本机 runtime 的会话：SSH 会话的 ID 不该拿去本机按 ID 找工作区。
+    // 消息点踩只收集会话；安审拦截反馈只核对对话是否误拦，弹窗也只告知上传会话和日志，都不带代码快照。
     const wantsSnapshot = isInternalBuild &&
         !!localSessionId &&
         request.conversationSource === LOCAL_DESKTOP_RUNTIME_ID &&
-        request.category !== FEEDBACK_ISSUE_CATEGORY.MESSAGE_DISLIKE;
+        request.category !== FEEDBACK_ISSUE_CATEGORY.MESSAGE_DISLIKE &&
+        request.category !== FEEDBACK_ISSUE_CATEGORY.SAFETY_REVIEW;
     // 日志是反馈的基础：磁盘快满时主动不拍快照。查不到可用空间时照常拍，装包失败还有下面的兜底。
     const freeBytes = wantsSnapshot
         ? await fs.promises.statfs(outputDir).then((stats) => stats.bavail * stats.bsize, () => Number.POSITIVE_INFINITY)

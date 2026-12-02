@@ -4,7 +4,7 @@ import { isLLMRequestStoppedMessage } from './llm-retry.js';
 import { llmCallPreemptedNotice } from './llm-preemption.js';
 import { immediateSendBatchId } from './outbound-message-normalizer.js';
 import { replaceAssistantText } from './replace-text.js';
-import { failureReason } from './terminal.js';
+import { failureReason, toNonPlatformTurnFailureKind } from './terminal.js';
 /** Bounds a turn-failure hook that keeps asking to recover. */
 const MAX_TURN_FAILURE_RECOVERIES = 4;
 export async function emitRunning(turn) {
@@ -142,8 +142,9 @@ export function subscribeEvents(agent, turn, history, nowMs) {
             turn.recovery.used = false;
         // A follow-up is sent only once every hook has kept this response: a later
         // retry or failure discards it, and the follow-up would ask about a reply
-        // the model never sees again.
-        let followUpPrompt;
+        // the model never sees again. Every hook that asked for one has already
+        // acted on asking, so all their prompts go out together, in hook order.
+        const followUpPrompts = [];
         for (const hook of turn.hooks.afterLLM) {
             let decision;
             try {
@@ -195,7 +196,7 @@ export function subscribeEvents(agent, turn, history, nowMs) {
                 const final = event.message.stopReason !== 'error' &&
                     !event.message.content.some((block) => block.type === 'toolCall');
                 if (final)
-                    followUpPrompt ??= decision.prompt;
+                    followUpPrompts.push(decision.prompt);
                 continue;
             }
             if (decision.type === 'recover') {
@@ -223,18 +224,19 @@ export function subscribeEvents(agent, turn, history, nowMs) {
             return isEmptyAssistantResponse(event.message) ? 'discard' : 'emit';
         }
         if (event.message.stopReason !== 'error') {
-            if (followUpPrompt !== undefined) {
+            if (followUpPrompts.length > 0) {
                 agent.followUp({
                     role: 'user',
-                    content: [{ type: 'text', text: followUpPrompt }],
+                    content: followUpPrompts.map((text) => ({ type: 'text', text })),
                     timestamp: Date.now(),
                 });
             }
             return 'emit';
         }
         const errorMessage = event.message.errorMessage ?? '';
-        const normalized = turn.metrics.getLLMFailureObservation()?.normalized;
-        const recovered = await recoverTurnFailure(event.message, { kind: 'provider_error', errorMessage, ...(normalized ? { normalized } : {}) }, failureReason(errorMessage, normalized), errorMessage);
+        const observation = turn.metrics.getLLMFailureObservation();
+        const normalized = observation?.normalized;
+        const recovered = await recoverTurnFailure(event.message, { kind: 'provider_error', errorMessage, ...(normalized ? { normalized } : {}) }, failureReason(errorMessage, normalized, toNonPlatformTurnFailureKind(observation?.metricKind)), errorMessage);
         return recovered ? 'discard' : 'emit';
     };
     /**
@@ -405,7 +407,7 @@ export function subscribeEvents(agent, turn, history, nowMs) {
                     ? 'mid-turn'
                     : 'exit';
                 const steering = [
-                    ...((await turn.input.getSteeringMessages?.(workClosed ? { boundary, workClosed } : { boundary })) ?? []),
+                    ...((await turn.input.getSteeringMessages?.(workClosed ? { boundary, workClosed } : { boundary, resendBatch: resending })) ?? []),
                 ];
                 if (resending &&
                     boundary === 'mid-turn' &&

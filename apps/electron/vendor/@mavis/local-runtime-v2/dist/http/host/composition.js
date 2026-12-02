@@ -144,6 +144,7 @@ export function createV1RuntimeCompatibility(bridges, factories = { createQuesti
             deleteAgentCronTasks: (agentName) => agentCleanup.deleteAgentCronTasks(agentName),
             workspaceIndexingEnabled: ports.workspaceIndexing.isEnabled,
             composerSendBehavior: ports.composerSendBehavior,
+            miniAppSuggestionAccountPreference: ports.miniAppSuggestionAccountPreference,
             skillEnabledState: ports.skillEnabledState,
             runLegacyImCredentialMigration: ports.runLegacyImCredentialMigration,
             cliSunsetNotice: ports.cliSunsetNotice,
@@ -166,6 +167,9 @@ export function createV1RuntimeCompatibility(bridges, factories = { createQuesti
                 bindQuestionnaireGoalProbe: (probe) => {
                     host.apiHost.isQuestionnaireGoalActive = probe;
                 },
+                bindQuestionnaireTaskChannel: (resolve) => {
+                    host.apiHost.questionnaireTaskChannel = resolve;
+                },
                 goalHost: createV1GoalHostCapabilities(host),
                 sandbox: {
                     eval: host.evalReporterFactory,
@@ -175,9 +179,7 @@ export function createV1RuntimeCompatibility(bridges, factories = { createQuesti
                         });
                     },
                 },
-                managedWorktrees: new ManagedWorktreeService({
-                    listRunningWorktreeDirs,
-                }),
+                managedWorktrees: new ManagedWorktreeService({ listRunningWorktreeDirs }),
                 listRunningWorktreeDirs,
                 workspaceIndexing,
                 workspaceLocalActions,
@@ -253,7 +255,10 @@ export function createV1RuntimeCompatibility(bridges, factories = { createQuesti
                 },
                 sessionV2: createV1SessionCompatibility(host),
                 commerce: createV1CommerceCompatibility(api),
-                canvas: createV1CanvasCompatibility(api),
+                canvas: createV1CanvasCompatibility({
+                    ...api,
+                    authContextInvalidator: options.authContextInvalidator,
+                }),
                 sessionHandoff: createV1SessionHandoffCompatibility(hostedCloudHandoff, options),
                 workspace: {
                     prepareSessionStart: (sessionId) => api.prepareWorkspaceIndexingForSessionStart(sessionId),
@@ -494,12 +499,13 @@ function createPeripheralApplication(host, notifications, mergeRequests) {
             },
         },
         backgroundTasks: {
-            list: async ({ ownerSessionId, statuses, kinds, undeliveredOnly, limit, includeNotification, }) => {
+            list: async ({ ownerSessionId, statuses, kinds, undeliveredOnly, excludeDeliveryDeferred, limit, includeNotification, }) => {
                 const { items } = await host.apiHost.backgroundTaskService.list({
                     ownerSessionId,
                     ...(statuses ? { statuses: [...statuses] } : {}),
                     ...(kinds ? { kinds: [...kinds] } : {}),
                     ...(undeliveredOnly !== undefined ? { undeliveredOnly } : {}),
+                    ...(excludeDeliveryDeferred !== undefined ? { excludeDeliveryDeferred } : {}),
                     limit: Math.min(Math.max(1, limit ?? 50), 100),
                     orderBy: 'updated_at',
                     order: 'desc',

@@ -1,9 +1,9 @@
 import { matchesEmbeddedBrowserShortcutAction } from "./embedded-browser-host-shortcut";
 /**
  * Find-in-page for Browser tabs, driven by the renderer's shared Cmd/Ctrl+F
- * bar. Chromium paints and scrolls the matches inside the page itself, so this
- * works the same for a WebContentsView page and a `<webview>` guest: both are
- * a WebContents in Main. Only the latest request of a tab is reported back.
+ * bar. Chromium paints and scrolls the matches inside the page itself; the
+ * `<webview>` guest is a WebContents in Main. Only the latest request of a tab
+ * is reported back.
  */
 /** Longer queries are not useful for page find and would bloat IPC traffic. */
 export let MAX_FIND_IN_PAGE_TEXT_LENGTH = 1000;

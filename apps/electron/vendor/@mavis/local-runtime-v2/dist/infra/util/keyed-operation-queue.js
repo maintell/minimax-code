@@ -1,5 +1,12 @@
 export class KeyedOperationQueue {
     operations = new Map();
+    /**
+     * Keys with an operation running or queued. A key is dropped as soon as its
+     * chain drains, so this only ever counts keys with work in flight.
+     */
+    get size() {
+        return this.operations.size;
+    }
     async run(key, operation) {
         const previous = this.operations.get(key) ?? Promise.resolve();
         const current = this.runAfter(previous, operation);

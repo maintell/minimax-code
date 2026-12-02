@@ -1,0 +1,140 @@
+import { withProgrammaticResult, } from '@mavis/agent-core/tools';
+import { isComputerUseEnabled, snapshotComputerUseState } from '../state.js';
+const COMPUTER_USE_FAILURE_STREAK_LIMIT = 5;
+const MAX_TRACKED_SESSIONS = 256;
+const RECOVERY_EXHAUSTED_CODE = 'computer_recovery_exhausted';
+const FAILURE_STREAK_STOP_GUIDANCE = `${COMPUTER_USE_FAILURE_STREAK_LIMIT} consecutive Computer Use calls failed in this turn without recovery. Stop calling computer_* tools, do not wait or poll for the application to recover, and report the problem to the user.`;
+const FAILURE_STREAK_REFUSAL = `${RECOVERY_EXHAUSTED_CODE}: ${FAILURE_STREAK_STOP_GUIDANCE} The action was not started.`;
+function turnFailureKey(ctx) {
+    return `${ctx.turnId ?? ''}:${snapshotComputerUseState().lastChangedAtMs}`;
+}
+function isAbortOrDisableError(error, signal) {
+    if (signal?.aborted)
+        return true;
+    const code = error !== null && typeof error === 'object' ? Reflect.get(error, 'code') : undefined;
+    if (code === 'computer_aborted' || code === 'computer_disabled')
+        return true;
+    return (error instanceof Error &&
+        (error.message === 'computer_aborted' || error.message === 'computer_disabled'));
+}
+/**
+ * Pre-dispatch refusals that only direct the model to re-observe or try background input first.
+ * Counting them as target failures would let a 5th call land on a redirect and block the recovery
+ * call it asks for on the 6th.
+ */
+const PREREQUISITE_REDIRECT_CODES = new Set([
+    'computer_observation_required',
+    'computer_target_changed',
+    'computer_generation_mismatch',
+    'screenshot_context_missing',
+    'computer_foreground_requires_background_attempt',
+]);
+function leadingRedirectCode(line) {
+    const code = /^([a-z][a-z0-9_]*)(?::|$|\s)/u.exec(line.trimStart())?.[1];
+    return code && PREREQUISITE_REDIRECT_CODES.has(code) ? code : undefined;
+}
+function batchRedirectCode(block) {
+    if (!block.startsWith('Stopped at action '))
+        return undefined;
+    const failedLine = block.split('\n').at(-1) ?? '';
+    const detail = /^\d+\.\s+[a-z_]+\s+failed:\s+(.*)$/u.exec(failedLine)?.[1];
+    return detail ? leadingRedirectCode(detail) : undefined;
+}
+function redirectCodeFromText(text) {
+    for (const block of text.split('\n\n')) {
+        const trimmed = block.trim();
+        const found = leadingRedirectCode(trimmed) ?? batchRedirectCode(trimmed);
+        if (found)
+            return found;
+    }
+    return undefined;
+}
+function isPrerequisiteRedirect(input) {
+    if (input.pressed !== undefined)
+        return false;
+    if (input.completion !== undefined && input.completion !== 'not_started')
+        return false;
+    const code = typeof input.code === 'string' && input.code.length > 0
+        ? input.code
+        : redirectCodeFromText(input.text);
+    return code !== undefined && PREREQUISITE_REDIRECT_CODES.has(code);
+}
+function recordTurnFailure(streaks, sessionId, turnKey) {
+    const current = streaks.get(sessionId);
+    const failures = (current?.turnKey === turnKey ? current.failures : 0) + 1;
+    if (!current && streaks.size >= MAX_TRACKED_SESSIONS) {
+        const oldest = streaks.keys().next().value;
+        if (oldest !== undefined)
+            streaks.delete(oldest);
+    }
+    streaks.set(sessionId, { turnKey, failures });
+    return failures;
+}
+function exhaustedResult(name) {
+    return withProgrammaticResult({
+        tool_name: name,
+        text: FAILURE_STREAK_REFUSAL,
+        content: [{ type: 'text', text: FAILURE_STREAK_REFUSAL }],
+        isError: true,
+    }, { data: { code: RECOVERY_EXHAUSTED_CODE, completion: 'not_started' } });
+}
+function annotateFailureResult(input, turnKey, result) {
+    if (!result.isError) {
+        input.streaks.delete(input.ctx.sessionId);
+        return result;
+    }
+    if (!isComputerUseEnabled() || input.signal?.aborted)
+        return result;
+    const data = result.programmatic?.data;
+    if (isPrerequisiteRedirect({
+        code: data?.code,
+        completion: data?.completion,
+        pressed: data?.pressed,
+        text: result.text,
+    })) {
+        return result;
+    }
+    if (recordTurnFailure(input.streaks, input.ctx.sessionId, turnKey) <
+        COMPUTER_USE_FAILURE_STREAK_LIMIT) {
+        return result;
+    }
+    const text = `${result.text}\n\n${FAILURE_STREAK_STOP_GUIDANCE}`;
+    const guided = {
+        ...result,
+        text,
+        content: [{ type: 'text', text }, ...result.content.slice(1)],
+    };
+    return result.programmatic ? withProgrammaticResult(guided, result.programmatic) : guided;
+}
+function recordThrownFailure(input, turnKey, error) {
+    const objectError = error !== null && typeof error === 'object' ? error : undefined;
+    if (isAbortOrDisableError(error, input.signal) ||
+        isPrerequisiteRedirect({
+            code: objectError ? Reflect.get(objectError, 'code') : undefined,
+            completion: objectError ? Reflect.get(objectError, 'completion') : undefined,
+            text: error instanceof Error ? error.message : '',
+        })) {
+        return;
+    }
+    const failures = recordTurnFailure(input.streaks, input.ctx.sessionId, turnKey);
+    if (failures >= COMPUTER_USE_FAILURE_STREAK_LIMIT && error instanceof Error) {
+        error.message = `${error.message}\n\n${FAILURE_STREAK_STOP_GUIDANCE}`;
+    }
+}
+export async function withTurnFailureGuard(input, execute) {
+    if (!isComputerUseEnabled() || input.signal?.aborted)
+        return execute();
+    const turnKey = turnFailureKey(input.ctx);
+    const existing = input.streaks.get(input.ctx.sessionId);
+    if (existing?.turnKey === turnKey && existing.failures >= COMPUTER_USE_FAILURE_STREAK_LIMIT) {
+        return exhaustedResult(input.name);
+    }
+    try {
+        return annotateFailureResult(input, turnKey, await execute());
+    }
+    catch (error) {
+        recordThrownFailure(input, turnKey, error);
+        throw error;
+    }
+}
+//# sourceMappingURL=failure-guard.js.map

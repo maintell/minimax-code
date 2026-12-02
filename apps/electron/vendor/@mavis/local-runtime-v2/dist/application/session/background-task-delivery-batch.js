@@ -14,6 +14,9 @@ export function createDeliveryTaskPreview(task) {
         createdAt: task.createdAt,
         updatedAt: task.updatedAt,
         ...(task.endedAt === undefined ? {} : { endedAt: task.endedAt }),
+        // `metadata` and `parentTaskId` stay out of the notification budget: a round
+        // the user resumed never reaches this notice, because its terminal write
+        // schedules no delivery and leaves it for the next turn's background reminder.
         ...(task.description
             ? { description: truncateUtf8(task.description, MAX_DESCRIPTION_BYTES) }
             : {}),

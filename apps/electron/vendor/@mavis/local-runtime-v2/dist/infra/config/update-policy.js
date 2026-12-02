@@ -1,4 +1,4 @@
-import { isAskUserContextPolicy, isAskUserPolicy, isPluginRecommendationPluginName, isWorktreeKeepCount, PLUGIN_RECOMMENDATION_DISMISSED_MAX, } from '@mavis/config';
+import { isAdvisorMode, isAdvisorReviewEverySteps, isAskUserContextPolicy, isAskUserPolicy, isPluginRecommendationPluginName, isWorktreeKeepCount, PLUGIN_RECOMMENDATION_DISMISSED_MAX, } from '@mavis/config';
 import { LocalConfigValidationError } from './raw-config.js';
 // BYOK trees ('minimax_api', 'custom_provider') are intentionally excluded
 // from both whitelists below: they hold plaintext API keys and must only be
@@ -24,6 +24,7 @@ const LOCAL_CONFIG_MUTABLE_FIELDS = new Set([
     'agents',
     'dataContribution',
     'askUser',
+    'taskSuggestion',
     'promptSuggestion',
     'quotaAutoResume',
     'nextStepBox',
@@ -31,6 +32,7 @@ const LOCAL_CONFIG_MUTABLE_FIELDS = new Set([
     'bunny',
     'pluginRecommendation',
     'subagent',
+    'smartCleanup',
     'productionParity',
 ]);
 // Roots whose child keys are open-ended (model ids, agent names, beta flags…).
@@ -52,6 +54,7 @@ const EXACT_DOTTED_MUTABLE_ROOTS = new Set([
     'review',
     'dataContribution',
     'askUser',
+    'taskSuggestion',
     'promptSuggestion',
     'quotaAutoResume',
     'nextStepBox',
@@ -59,6 +62,7 @@ const EXACT_DOTTED_MUTABLE_ROOTS = new Set([
     'bunny',
     'pluginRecommendation',
     'subagent',
+    'smartCleanup',
 ]);
 // `askUser.enabled` 刻意不在白名单里：它决定是否给模型 ask_user 工具，属于
 // 运维开关，只能改 config.yaml；设置页只写三个提问策略。
@@ -72,14 +76,18 @@ const EXACT_DOTTED_MUTABLE_FIELDS = new Set([
     'review.turnDiffCard',
     'dataContribution.enabled',
     ...ASK_USER_POLICY_FIELDS,
+    'taskSuggestion.enabled',
     'promptSuggestion.enabled',
     'quotaAutoResume.enabled',
     'nextStepBox.enabled',
     'advisor.enabled',
+    'advisor.mode',
+    'advisor.reviewEverySteps',
     'bunny.enabled',
     'pluginRecommendation.enabled',
     'pluginRecommendation.dismissedPlugins',
     'subagent.maxConcurrentPerSession',
+    'smartCleanup.enabled',
 ]);
 const LOCAL_PERMISSION_MODES = new Set([
     'default',
@@ -190,6 +198,10 @@ const LOCAL_CONFIG_VALUE_VALIDATORS = new Map([
     ],
     ['defaultModelVariant', (value) => validateModelVariant(value)],
     [
+        'taskSuggestion.enabled',
+        (value) => validateBoolean(value, 'taskSuggestion.enabled must be a boolean'),
+    ],
+    [
         'promptSuggestion.enabled',
         (value) => validateBoolean(value, 'promptSuggestion.enabled must be a boolean'),
     ],
@@ -204,6 +216,8 @@ const LOCAL_CONFIG_VALUE_VALIDATORS = new Map([
         (value) => validateBoolean(value, 'nextStepBox.enabled must be a boolean'),
     ],
     ['advisor.enabled', (value) => validateBoolean(value, 'advisor.enabled must be a boolean')],
+    ['advisor.mode', (value) => validateAdvisorMode(value)],
+    ['advisor.reviewEverySteps', (value) => validateAdvisorReviewEverySteps(value)],
     [
         'pluginRecommendation.enabled',
         (value) => validateBoolean(value, 'pluginRecommendation.enabled must be a boolean'),
@@ -227,9 +241,18 @@ const LOCAL_CONFIG_VALUE_VALIDATORS = new Map([
         (value, field) => validateEnabledOnlyConfigRecord(field, requireConfigRecord(field, value)),
     ],
     [
-        'advisor',
+        'taskSuggestion',
         (value, field) => validateEnabledOnlyConfigRecord(field, requireConfigRecord(field, value)),
     ],
+    [
+        'smartCleanup.enabled',
+        (value) => validateBoolean(value, 'smartCleanup.enabled must be a boolean'),
+    ],
+    [
+        'smartCleanup',
+        (value, field) => validateEnabledOnlyConfigRecord(field, requireConfigRecord(field, value)),
+    ],
+    ['advisor', (value, field) => validateAdvisorConfigRecord(requireConfigRecord(field, value))],
     ['subagent.maxConcurrentPerSession', (value) => validateSubagentMaxConcurrentPerSession(value)],
     ['subagent', (value, field) => validateSubagentConfigRecord(requireConfigRecord(field, value))],
     [
@@ -265,7 +288,7 @@ function validateModelVariant(value) {
 function validateDataContributionConfigRecord(value) {
     return validateEnabledOnlyConfigRecord('dataContribution', value);
 }
-/** Sections that hold only the user's `enabled` choice (dataContribution, promptSuggestion, nextStepBox, advisor). */
+/** Sections that hold only the user's `enabled` choice (dataContribution, promptSuggestion, nextStepBox, taskSuggestion). */
 export function validateEnabledOnlyConfigRecord(field, value) {
     const invalidKey = Object.keys(value).find((key) => key !== 'enabled');
     if (invalidKey) {
@@ -277,6 +300,36 @@ export function validateEnabledOnlyConfigRecord(field, value) {
         };
     }
     return {};
+}
+const ADVISOR_CONFIG_KEYS = new Set(['enabled', 'mode', 'reviewEverySteps']);
+/** The advisor section: the switch and how the advisor joins the work. */
+export function validateAdvisorConfigRecord(value) {
+    const invalidKey = Object.keys(value).find((key) => !ADVISOR_CONFIG_KEYS.has(key));
+    if (invalidKey) {
+        throw new LocalConfigValidationError(`Local runtime cannot update config field "advisor.${invalidKey}"`);
+    }
+    const has = (key) => Object.prototype.hasOwnProperty.call(value, key);
+    return {
+        ...(has('enabled')
+            ? {
+                enabled: validateBoolean(value.enabled, `Invalid advisor.enabled "${String(value.enabled)}"`),
+            }
+            : {}),
+        ...(has('mode') ? { mode: validateAdvisorMode(value.mode) } : {}),
+        ...(has('reviewEverySteps')
+            ? { reviewEverySteps: validateAdvisorReviewEverySteps(value.reviewEverySteps) }
+            : {}),
+    };
+}
+function validateAdvisorMode(value) {
+    if (isAdvisorMode(value))
+        return value;
+    throw new LocalConfigValidationError(`Invalid advisor.mode "${String(value)}": expected "tool" or "proactive"`);
+}
+function validateAdvisorReviewEverySteps(value) {
+    if (isAdvisorReviewEverySteps(value))
+        return value;
+    throw new LocalConfigValidationError(`Invalid advisor.reviewEverySteps "${String(value)}": expected an integer from 1 to 1000`);
 }
 /** The Bunny beta switch only stores the user's explicit `enabled` choice. */
 export function validateBunnyConfigRecord(value) {

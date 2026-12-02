@@ -251,6 +251,9 @@ export function createDesktopServiceClient(options) {
         closeExtensionPane(req, callOptions) {
             return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.closeExtensionPane, req, callOptions);
         },
+        runExtensionCommand(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.runExtensionCommand, req, callOptions);
+        },
         packShareWork(req, callOptions) {
             return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.packShareWork, req, callOptions);
         },
@@ -490,6 +493,18 @@ export function createDesktopServiceClient(options) {
         },
         ackBunnyTaskTelemetry(req, callOptions) {
             return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.ackBunnyTaskTelemetry, req, callOptions);
+        },
+        listBunnyMessageReactions(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.listBunnyMessageReactions, req, callOptions);
+        },
+        setBunnyMessageReaction(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.setBunnyMessageReaction, req, callOptions);
+        },
+        getBunnyReadState(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.getBunnyReadState, req, callOptions);
+        },
+        saveBunnyReadState(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.saveBunnyReadState, req, callOptions);
         },
         listAgents(req, callOptions) {
             return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.listAgents, req, callOptions);
@@ -1337,6 +1352,33 @@ export function createDesktopServiceClient(options) {
         searchMergeRequestLinkCandidates(req, callOptions) {
             return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.searchMergeRequestLinkCandidates, req, callOptions);
         },
+        cancelMergeRequestAutoMerge(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.cancelMergeRequestAutoMerge, req, callOptions);
+        },
+        updateMergeRequestNote(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.updateMergeRequestNote, req, callOptions);
+        },
+        deleteMergeRequestNote(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.deleteMergeRequestNote, req, callOptions);
+        },
+        addMergeRequestDiffComment(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.addMergeRequestDiffComment, req, callOptions);
+        },
+        submitMergeRequestReview(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.submitMergeRequestReview, req, callOptions);
+        },
+        discardMergeRequestReview(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.discardMergeRequestReview, req, callOptions);
+        },
+        revokeMergeRequestApproval(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.revokeMergeRequestApproval, req, callOptions);
+        },
+        getGitHubStar(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.getGitHubStar, req, callOptions);
+        },
+        addGitHubStar(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.addGitHubStar, req, callOptions);
+        },
         resolveAnnotationTarget(req, callOptions) {
             return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.resolveAnnotationTarget, req, callOptions);
         },
@@ -1448,8 +1490,35 @@ export function createDesktopServiceClient(options) {
         getMiniAppCreation(req, callOptions) {
             return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.getMiniAppCreation, req, callOptions);
         },
+        reviewMiniAppSuggestion(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.reviewMiniAppSuggestion, req, callOptions);
+        },
+        dismissMiniAppSuggestion(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.dismissMiniAppSuggestion, req, callOptions);
+        },
+        cancelMiniAppSuggestion(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.cancelMiniAppSuggestion, req, callOptions);
+        },
         listMiniAppLaunchpad(req, callOptions) {
             return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.listMiniAppLaunchpad, req, callOptions);
+        },
+        listTaskSuggestions(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.listTaskSuggestions, req, callOptions);
+        },
+        updateTaskSuggestion(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.updateTaskSuggestion, req, callOptions);
+        },
+        getSystemPromptOverride(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.getSystemPromptOverride, req, callOptions);
+        },
+        putSystemPromptOverride(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.putSystemPromptOverride, req, callOptions);
+        },
+        deleteSystemPromptOverride(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.deleteSystemPromptOverride, req, callOptions);
+        },
+        previewSystemPrompt(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.previewSystemPrompt, req, callOptions);
         },
         streamEcho(req, callOptions) {
             return invokeHttpSse(options, DESKTOP_SERVICE_SSE_CONTRACTS.streamEcho, req, callOptions);

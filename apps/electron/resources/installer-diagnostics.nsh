@@ -64,4 +64,9 @@
     Pop $0
   FunctionEnd
   !undef MAVIS_LOG_FUNCTION
+  !ifndef BUILD_UNINSTALLER
+    !ifmacrodef customInstallerFunctions
+      !insertmacro customInstallerFunctions
+    !endif
+  !endif
 !macroend

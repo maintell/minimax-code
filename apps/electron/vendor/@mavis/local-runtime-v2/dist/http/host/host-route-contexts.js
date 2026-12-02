@@ -16,7 +16,37 @@ import { agentHomeDirectories } from '../../application/session/agent-homes.js';
 // cutover deletes. `resolveLocalRuntimeLocale` is the surviving byte-identical
 // implementation.
 import { resolveLocalRuntimeLocale } from '../../infra/config/locale.js';
+import { servesDesktopClients } from '../../application/session/runtime-client-capabilities.js';
 const questionnaireOwnedActionBindings = new WeakMap();
+/**
+ * One RUNTIME-INTERNAL committed-questionnaire-state hub per host.
+ *
+ * The public `questionnaire.state` global event carries no skip reason (only
+ * the IM adapters read it, and a shared product event may only carry fields a
+ * product front end consumes). This hub is where the reason travels instead,
+ * in the SAME notification as the state it explains, so an IM surface can never
+ * see the state first and the reason later.
+ *
+ * Per-host for the same reason as the sync-wait table below: questionnaire deps
+ * are rebuilt on every call, so the hub has to outlive any single deps object.
+ */
+const questionnaireStateHubs = new WeakMap();
+function questionnaireStateHubFor(host) {
+    let handlers = questionnaireStateHubs.get(host);
+    if (!handlers) {
+        handlers = new Set();
+        questionnaireStateHubs.set(host, handlers);
+    }
+    return handlers;
+}
+/** Subscribe half of the hub; the returned function detaches this handler. */
+export function subscribeHostQuestionnaireStates(host, handler) {
+    const handlers = questionnaireStateHubFor(host);
+    handlers.add(handler);
+    return () => {
+        handlers.delete(handler);
+    };
+}
 /**
  * One AskUser v2 sync-wait table per host. Questionnaire deps (and the
  * service instances built from them) are recreated per call, but the ask_user
@@ -112,6 +142,9 @@ export function createHostRouteContext(host) {
         get hasQueuedUserInputSinceProbe() {
             return host.hasQueuedUserInputSinceProbe;
         },
+        get activeTurnChannelProbe() {
+            return host.activeTurnChannelProbe;
+        },
         get runtimeConversation() {
             return host.runtimeConversation;
         },
@@ -125,8 +158,8 @@ export function createHostRouteContext(host) {
         getRuntimeOwnerKind: () => host.getRuntimeOwnerKind?.() ?? 'runtime',
         emitBusEvent: (type, payload) => host.emitBusEvent(type, payload),
         publishGlobalEvent: (event) => host.publishGlobalEvent(event),
-        deliverQuestionnaireAskToChannel(record) {
-            return host.deliverQuestionnaireAskToChannel?.(record);
+        deliverQuestionnaireAskToChannel(record, deliveryReason) {
+            return host.deliverQuestionnaireAskToChannel?.(record, deliveryReason);
         },
     };
 }
@@ -160,12 +193,20 @@ export function buildQuestionnaireServiceDeps(host) {
         isGoalActive: (sessionId) => host.isQuestionnaireGoalActive?.(sessionId) ?? Promise.resolve(false),
         hasPendingUserSteering: (sessionId) => host.hasPendingUserSteeringProbe?.(sessionId) ?? false,
         hasQueuedUserInputSince: async (sessionId, sinceMs) => (await host.hasQueuedUserInputSinceProbe?.(sessionId, sinceMs)) ?? false,
-        // AskUser v2 is a Desktop protocol: only the electron-owned runtime creates
-        // sync/async questionnaires. CLI/TUI-owned runtimes keep the legacy
-        // turn-ending lifecycle; IM Turns are excluded per call by channel context.
-        ...(host.getRuntimeOwnerKind?.() === 'electron' ? { responseModeEnabled: true } : {}),
+        // AskUser v2 is a Desktop protocol: the Electron-owned runtime and the SSH
+        // app-server (served to Desktop) create sync/async questionnaires. CLI/TUI-owned
+        // runtimes keep the legacy turn-ending lifecycle. An IM-originated Turn inside the
+        // Desktop runtime asks a v2 questionnaire like any other Turn.
+        ...(servesDesktopClients(host.getRuntimeOwnerKind?.()) ? { responseModeEnabled: true } : {}),
         syncWaits: syncWaitsFor(host),
         asyncCountdownReleases: asyncCountdownReleasesFor(host),
+        // Runtime-internal committed-state channel (see the hub above): the public
+        // questionnaire.state event stays free of the skip reason.
+        emitQuestionnaireState: (input) => {
+            for (const handler of [...questionnaireStateHubFor(host)])
+                handler(input);
+        },
+        subscribeQuestionnaireState: (handler) => subscribeHostQuestionnaireStates(host, handler),
         // Drives the queue drain after a questionnaire dismiss so messages the
         // user enqueued while the ask_user card was pending get promoted instead
         // of stalling in SQLite. Dismiss injects no synthetic turn by design
@@ -185,7 +226,7 @@ export function buildQuestionnaireServiceDeps(host) {
             : {}),
         ...(host.deliverQuestionnaireAskToChannel
             ? {
-                onQuestionnaireAsk: (record) => host.deliverQuestionnaireAskToChannel(record),
+                onQuestionnaireAsk: (record, deliveryReason) => host.deliverQuestionnaireAskToChannel(record, deliveryReason),
             }
             : {}),
     };
@@ -195,6 +236,11 @@ export function buildQuestionnaireServiceDeps(host) {
         isOriginTurnRunning: {
             enumerable: true,
             get: () => host.isQuestionnaireOriginTurnRunning,
+        },
+        // Bound after the Turn and Channel owners exist, so read it per call.
+        activeTurnChannelProbe: {
+            enumerable: true,
+            get: () => host.activeTurnChannelProbe,
         },
         workOwner: { enumerable: true, get: () => host.questionnaireWorkOwner },
         autoReplyScheduler: {

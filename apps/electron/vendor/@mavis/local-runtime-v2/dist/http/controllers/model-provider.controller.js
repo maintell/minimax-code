@@ -2,7 +2,7 @@ import { LocalModelProviderError, readPersistedLocalModelThinkingSelection, } fr
 import { advisorViewToInput } from '../../application/session/model-provider-advisor.js';
 import { AppError } from '../errors.js';
 import { ModelProviderControllerBase } from '../generated/model-provider-controller-base.gen.js';
-import { toApiKeyInfo, toApiKeyProbe, toByokPresetModelInput, toCandidateView, toModelInfo, toModelInputView, toModelStatus, toProviderInfo, } from './model-provider-mappers.js';
+import { toApiKeyInfo, toApiKeyProbe, toByokPresetModelInput, toCandidateView, toDiscoveredModel, toModelInfo, toModelInputView, toModelStatus, toProviderInfo, } from './model-provider-mappers.js';
 export class ModelProviderController extends ModelProviderControllerBase {
     facade;
     constructor(facade) {
@@ -285,12 +285,6 @@ function toTestResp(outcome) {
         success: outcome.ok,
         status: toModelStatus(outcome.status),
         ...(outcome.keyLabel ? { keyLabel: outcome.keyLabel } : {}),
-    };
-}
-function toDiscoveredModel(model) {
-    return {
-        modelId: model.modelId,
-        ...(model.displayName ? { displayName: model.displayName } : {}),
     };
 }
 //# sourceMappingURL=model-provider.controller.js.map

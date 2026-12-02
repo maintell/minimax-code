@@ -2,8 +2,9 @@ import { EXTENSION_DIAGNOSTICS, isExtensionErrorCode } from '../sdk/diagnostics.
 /**
  * `fix` for host-side codes outside the SDK table (three.md §2.2 format: every
  * diagnostic the agent sees carries an actionable fix).
+ * @internal Exported only for the diagnostics test, which holds every entry to a producer.
  */
-const HOST_FIXES = {
+export const HOST_FIXES = {
     thrown: 'The hook threw: fix the error named in `message`, then run `extension test` or `extension preview` again.',
     timeout: 'Synchronous code ran past the time limit: remove busy loops and long synchronous work from the hook.',
     aborted: 'The hook was aborted; await `ctx` calls inside the hook instead of leaving them detached.',
@@ -15,6 +16,14 @@ const HOST_FIXES = {
     EXTENSION_WORKER_CRASHED: 'The extension worker restarted: look for unbounded loops or memory growth in the hooks.',
     EXTENSION_REQUEST_INVALID: 'Check the failure named in `message`: verify session facts are available, or check the site, handle, slot, key and matcher fields.',
     EXTENSION_SERVICE_FAILED: 'A host service rejected the call: check the arguments of the `ctx` call named in `message`.',
+    EXTENSION_OBSERVE_FAILED: 'The observe event could not be delivered: read the error named in `message`; a payload that cannot be read fails the hook before it runs, and user skill names that cannot be read only leave `ctx.command.register` unchecked against them.',
+    EXTENSION_BREAKER_RESET: 'The session breaker was reset because the user asked again: nothing to fix if the plugin was repaired; otherwise fix the hook that tripped it.',
+    EXTENSION_HOST_CLOSED: 'The extension host is not running: the plugin is loading, restarting or leaving the session; try again after it activates.',
+    EXTENSION_REALM_NOT_LOADED: 'The plugin realm is gone: the worker restarted; run `preview` again or wait for the installed version to load.',
+    'console.dropped': 'Too many console lines this minute: log less per hook, or keep the output that matters.',
+    'toast.dropped': 'More than 6 toasts a minute: show one summary toast instead of one per event.',
+    THEME_PALETTE_ADJUSTED: 'The palette was applied with corrections: to keep your own colors, set a text color that reads at 4.5:1 on its surface in `colors` (or a surface it separates from) and run `extension preview` again; a line that falls back to the host default means that anchor was not set.',
+    EXTENSION_QUERY_UNKNOWN: 'The window answered a question the host had already settled: nothing to fix in the plugin, and a late answer is ignored.',
     TREE_INVALID: 'Return only catalog elements with token props; the renderer falls back on invalid subtrees.',
 };
 /** Fix text for any code the host or validator reports; `undefined` for console lines. */

@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { MANAGED_PROVIDER_API_KEY_PLACEHOLDER } from '../token-counter-adapters/managed-login.js';
 const RETRY_DELAY_MS = 60_000;
 const MAX_RETRY_DELAY_MS = 30 * 60_000;
 /** A missing endpoint is conclusive after one answer. */
@@ -20,64 +21,100 @@ const REQUEST_CONTEXT_HEADERS = new Set([
     'traceparent',
     'tracestate',
 ]);
+const MANAGED_ROTATING_AUTH_HEADERS = new Set(['authorization', 'token']);
+const MANAGED_OAUTH_SCOPE_MARKER = '<managed-oauth>';
 /** Failure state belongs to the configured counter, independent of tool schemas. */
 export class RemoteTokenCounterFailures {
     nowMs;
-    states = new Map();
+    credentialStates = new Map();
+    transientStates = new Map();
     constructor(nowMs = Date.now) {
         this.nowMs = nowMs;
     }
     scope(ctx, adapterId, counterUrl = ctx.model.baseUrl) {
-        // Hash credentials instead of retaining them in cache keys or logs. Model,
-        // endpoint and credential edits get a fresh probe without restarting Runtime.
-        return createHash('sha256')
-            .update(JSON.stringify({
+        const normalizedHeaders = Object.entries(ctx.headers ?? {})
+            .map(([key, value]) => [key.toLowerCase(), value])
+            .filter(([key]) => !REQUEST_CONTEXT_HEADERS.has(key))
+            .sort(([left], [right]) => left.localeCompare(right));
+        const credential = hashScope({
             adapterId,
             api: ctx.model.api,
             provider: ctx.model.provider,
             model: ctx.model.id,
             counterUrl,
             apiKey: ctx.apiKey,
-            headers: Object.entries(ctx.headers ?? {})
-                .map(([key, value]) => [key.toLowerCase(), value])
-                .filter(([key]) => !REQUEST_CONTEXT_HEADERS.has(key))
-                .sort(([left], [right]) => left.localeCompare(right)),
-        }))
-            .digest('hex');
+            headers: normalizedHeaders,
+        });
+        const isManagedOAuth = ctx.apiKey === MANAGED_PROVIDER_API_KEY_PLACEHOLDER &&
+            normalizedHeaders.some(([key]) => MANAGED_ROTATING_AUTH_HEADERS.has(key));
+        if (!isManagedOAuth) {
+            return { credential, transient: credential };
+        }
+        const transient = hashScope({
+            adapterId,
+            api: ctx.model.api,
+            provider: ctx.model.provider,
+            model: ctx.model.id,
+            counterUrl,
+            apiKey: ctx.apiKey,
+            headers: normalizedHeaders.map(([key, value]) => MANAGED_ROTATING_AUTH_HEADERS.has(key) ? [key, MANAGED_OAUTH_SCOPE_MARKER] : [key, value]),
+        });
+        return { credential, transient };
     }
     fallbackReason(scope) {
-        const state = this.states.get(scope);
-        if (!state)
-            return undefined;
-        if (state.disabledReason)
-            return state.disabledReason;
-        return this.nowMs() < state.retryAfterMs ? 'counter_cooldown' : undefined;
+        const credentialState = this.credentialStates.get(scope.credential);
+        if (credentialState?.disabledReason)
+            return credentialState.disabledReason;
+        const now = this.nowMs();
+        if (credentialState && now < credentialState.retryAfterMs)
+            return 'counter_cooldown';
+        const transientState = this.transientStates.get(scope.transient);
+        return transientState && now < transientState.retryAfterMs ? 'counter_cooldown' : undefined;
     }
     succeeded(scope) {
         // An older in-flight success must not reopen an explicitly rejected route.
-        if (!this.states.get(scope)?.disabledReason)
-            this.states.delete(scope);
+        if (this.credentialStates.get(scope.credential)?.disabledReason)
+            return;
+        this.credentialStates.delete(scope.credential);
+        this.transientStates.delete(scope.transient);
     }
     failed(scope, status, retryAfter) {
-        const previous = this.states.get(scope);
-        if (previous?.disabledReason)
+        const previousCredential = this.credentialStates.get(scope.credential);
+        if (previousCredential?.disabledReason)
             return;
-        const failures = (previous?.failures ?? 0) + 1;
         const requestRejections = status !== undefined && REQUEST_REJECTED_STATUSES.has(status)
-            ? (previous?.requestRejections ?? 0) + 1
+            ? (previousCredential?.requestRejections ?? 0) + 1
             : 0;
         const disabledReason = rejectionReason(status, requestRejections);
         const now = this.nowMs();
+        if (disabledReason || requestRejections > 0) {
+            const failures = (previousCredential?.failures ?? 0) + 1;
+            const backoffMs = Math.min(RETRY_DELAY_MS * 2 ** (failures - 1), MAX_RETRY_DELAY_MS);
+            this.credentialStates.set(scope.credential, {
+                failures,
+                requestRejections,
+                retryAfterMs: now + Math.max(backoffMs, retryDelay(retryAfter, now)),
+                ...(disabledReason ? { disabledReason } : {}),
+            });
+            return;
+        }
+        // Non-400/422 outcomes reset consecutive validation-rejection counts.
+        this.credentialStates.delete(scope.credential);
         // Transient failures never stop a configuration: a supported endpoint must
         // recover after an outage, so the delay is bounded instead.
+        const previousTransient = this.transientStates.get(scope.transient);
+        const failures = (previousTransient?.failures ?? 0) + 1;
         const backoffMs = Math.min(RETRY_DELAY_MS * 2 ** (failures - 1), MAX_RETRY_DELAY_MS);
-        this.states.set(scope, {
+        this.transientStates.set(scope.transient, {
             failures,
-            requestRejections,
             retryAfterMs: now + Math.max(backoffMs, retryDelay(retryAfter, now)),
-            ...(disabledReason ? { disabledReason } : {}),
         });
     }
+}
+function hashScope(payload) {
+    // Hash credentials instead of retaining them in cache keys or logs. Model,
+    // endpoint and credential edits get a fresh probe without restarting Runtime.
+    return createHash('sha256').update(JSON.stringify(payload)).digest('hex');
 }
 function rejectionReason(status, requestRejections) {
     if (status === undefined)

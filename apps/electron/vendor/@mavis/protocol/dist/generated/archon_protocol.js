@@ -239,6 +239,7 @@ export var HarnessYieldReason;
 (function (HarnessYieldReason) {
     HarnessYieldReason[HarnessYieldReason["APPROVAL_HOLD"] = 3] = "APPROVAL_HOLD";
     HarnessYieldReason[HarnessYieldReason["USER_INPUT_HOLD"] = 4] = "USER_INPUT_HOLD";
+    HarnessYieldReason[HarnessYieldReason["DRAIN"] = 5] = "DRAIN";
 })(HarnessYieldReason || (HarnessYieldReason = {}));
 export var HarnessAbortResult;
 (function (HarnessAbortResult) {

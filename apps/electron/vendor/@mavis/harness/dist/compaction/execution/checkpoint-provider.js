@@ -260,11 +260,7 @@ function checkpointControlMessage(text, projected) {
 }
 /** Checkpoint protocol as the system prompt, no tools: shares nothing with the main request. */
 function buildIsolatedCheckpointRequest(options, input, protocol = CHECKPOINT_SYSTEM_PROMPT) {
-    const outbound = projectCheckpointMessages(options, input.messages);
-    // The isolated request has its own system prompt and no tools, so thinking
-    // bound to the main conversation's prefix can no longer verify. The
-    // shared-prefix request repeats that prefix and keeps its thinking.
-    const projected = hasThinkingPrefixBinding(options.model) ? withoutThinking(outbound) : outbound;
+    const projected = projectIsolatedCheckpointMessages(options, input.messages);
     return {
         systemPrompt: protocol,
         messages: [
@@ -272,6 +268,64 @@ function buildIsolatedCheckpointRequest(options, input, protocol = CHECKPOINT_SY
             checkpointControlMessage(buildCheckpointControl(input.instructions), projected),
         ],
     };
+}
+function projectIsolatedCheckpointMessages(options, messages) {
+    // Read the filtered history before model projection rewrites sibling-replayed
+    // assistant messages to `options.model.id`.
+    const request = options.projectRequestMessages?.(messages) ?? messages;
+    // The isolated request has its own system prompt and no tools: a prefix-bound
+    // model drops all thinking, while a non-prefix-bound model keeps its own
+    // thinking and drops only signed thinking replayed from another model.
+    if (hasThinkingPrefixBinding(options.model)) {
+        const outbound = projectAgentMessagesForModel(request, options.model).messages;
+        return dropEmptiedAssistantMessages(outbound, withoutThinking(outbound));
+    }
+    const tagged = tagCrossModelSignedThinking(request, options.model.id);
+    const outbound = projectAgentMessagesForModel(tagged.messages, options.model).messages;
+    return tagged.blocks ? stripTaggedThinking(outbound, tagged.blocks) : outbound;
+}
+function tagCrossModelSignedThinking(messages, targetModelId) {
+    let blocks;
+    const tagged = messages.map((message) => {
+        if (!isCrossModelAssistantWithSignedThinking(message, targetModelId))
+            return message;
+        blocks ??= new Set();
+        const target = blocks;
+        const content = message.content.map((block) => {
+            if (!isSignedThinkingBlock(block))
+                return block;
+            const copy = { ...block };
+            target.add(copy);
+            return copy;
+        });
+        return { ...message, content };
+    });
+    return blocks ? { messages: tagged, blocks } : { messages };
+}
+function isCrossModelAssistantWithSignedThinking(message, targetModelId) {
+    if (message.role !== 'assistant' || message.model === targetModelId)
+        return false;
+    return Array.isArray(message.content) && message.content.some(isSignedThinkingBlock);
+}
+function isSignedThinkingBlock(block) {
+    if (!block || typeof block !== 'object')
+        return false;
+    if (Reflect.get(block, 'type') !== 'thinking')
+        return false;
+    const signature = Reflect.get(block, 'thinkingSignature');
+    return typeof signature === 'string' && signature.length > 0;
+}
+function stripTaggedThinking(messages, blocks) {
+    const stripped = messages.map((message) => {
+        if (message.role !== 'assistant' || !message.content.some((block) => blocks.has(block))) {
+            return message;
+        }
+        return { ...message, content: message.content.filter((block) => !blocks.has(block)) };
+    });
+    return dropEmptiedAssistantMessages(messages, stripped);
+}
+function dropEmptiedAssistantMessages(before, after) {
+    return after.filter((message, index) => message === before[index] || message.role !== 'assistant' || message.content.length > 0);
 }
 /** The main request's prefix followed by the control message that carries the protocol. */
 function buildSharedPrefixCheckpointRequest(options, prefix, input, protocol) {

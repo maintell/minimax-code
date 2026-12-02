@@ -3,10 +3,14 @@ import { realpath } from 'node:fs/promises';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { MINIAPP_LOOPBACK_HEALTH_PATH, MINIAPP_LOOPBACK_TOKEN_HEADER, hasMiniAppHostCapability, isMiniAppAgentAccess, } from '../../contracts.js';
+import { isMiniAppAgentCapability, miniAppPermissionVerdict, } from '@mavis/shared/miniapp-surface';
+import { MINIAPP_LOOPBACK_HEALTH_PATH, MINIAPP_LOOPBACK_TOKEN_HEADER, hasMiniAppCapability, miniAppDeprecationWarning, } from '../../contracts.js';
 import { MINIAPP_AGENT_MAX_CONCURRENCY } from '../../agent/contracts.js';
 import { boundMiniAppRuntimeErrorText } from '../../errors.js';
-import { createMiniAppHostConnectorRuntimeClient, } from '../host-connector/host-connector.js';
+import { createMiniAppDeprecationReporter, createMiniAppHostConnectorRuntimeClient, } from '../host-connector/host-connector.js';
+import { agentClientError } from '../host-connector/host-connector-agent.js';
+import { connectorNotGrantedClientError } from '../host-connector/host-connector-errors.js';
+import { toolClientError } from '../host-connector/host-connector-tool.js';
 const MAX_LOG_MESSAGE_LENGTH = 4 * 1024;
 const runnerObservations = new Set();
 const MINIAPP_LISTEN_PORT_ERROR_CODES = new Set([
@@ -36,9 +40,9 @@ export async function startMiniAppModule(init, options = {}) {
     const resolveRealPath = options.resolveRealPath ?? realpath;
     const packageRoot = await resolveRealPath(init.packageRoot);
     const start = await loadStartFunction(init, packageRoot, resolveRealPath, options.loadModule);
-    const clients = hostOwnedClients(init, options);
-    const abortController = new AbortController();
     const logger = createLogger(options.emit);
+    const clients = hostOwnedClients(init, options, options.deprecation ?? createMiniAppDeprecationReporter(deprecationWarner(options.emit)));
+    const abortController = new AbortController();
     const context = Object.freeze({
         pluginId: init.pluginId,
         pluginRoot: packageRoot,
@@ -47,7 +51,7 @@ export async function startMiniAppModule(init, options = {}) {
         listen: Object.freeze({ ...init.listen }),
         signal: abortController.signal,
         logger,
-        capabilities: Object.freeze({ has: (name) => hasMiniAppHostCapability(name) }),
+        capabilities: Object.freeze({ has: (name) => hasMiniAppCapability('node', name) }),
         ...clients,
     });
     let result;
@@ -92,27 +96,89 @@ function assertAgentAvailable(init, create) {
     }
 }
 /**
- * The Host-owned clients of a module context, from the manifest grants alone (a permission
- * switched off later still leaves the client in place; its calls are refused).
+ * Every namespace is present. The manifest decides which calls reach the Host, where the user's
+ * switches are checked. The deprecated `hostConnector` alias wraps whatever `connector` receives.
  */
-function hostOwnedClients(init, factories) {
+function hostOwnedClients(init, factories, deprecation) {
     assertConnectorAvailable(init, factories.createHostConnector);
     assertAgentAvailable(init, factories.createAgent);
     assertToolAvailable(init, factories.createTool);
     const identity = { pluginId: init.pluginId, processGeneration: init.processGeneration };
-    const hostConnector = factories.createHostConnector?.({
+    const connector = factories.createHostConnector?.({
         ...identity,
         policy: init.hostConnectorPolicy,
-    });
+    }) ?? refusingClient(CONNECTOR_CLIENT_METHODS, connectorNotGrantedClientError);
     const agent = factories.createAgent?.({ ...identity, policy: init.agentPolicy });
+    const session = agent
+        ? factories.createSession?.({ ...identity, policy: init.agentPolicy })
+        : undefined;
     const tool = needsToolClient(init)
         ? factories.createTool?.({ ...identity, policy: init.toolPolicy })
         : undefined;
     return {
-        ...(hostConnector ? { hostConnector } : {}),
-        ...(agent ? { agent } : {}),
-        ...(tool ? { tool } : {}),
+        agent: agent ??
+            refusingClient(AGENT_CLIENT_METHODS, () => agentClientError(miniAppPermissionVerdict({ declared: false, enabled: false }))),
+        session: session ??
+            refusingClient(SESSION_CLIENT_METHODS, () => agentClientError(miniAppPermissionVerdict({ declared: false, enabled: false }))),
+        tool: tool ??
+            refusingClient(TOOL_CLIENT_METHODS, () => toolClientError(miniAppPermissionVerdict({ declared: false, enabled: false }))),
+        connector,
+        // The old name stays present, so `'hostConnector' in context` keeps answering true; its
+        // methods warn once, then reach the same client.
+        hostConnector: deprecatedClient(connector, 'MINIAPP-DEP-007', deprecation),
     };
+}
+const AGENT_CLIENT_METHODS = {
+    run: true,
+    reply: true,
+    answer: true,
+    models: true,
+    list: true,
+    agents: true,
+    create: true,
+    observe: true,
+    sessions: true,
+    session: true,
+};
+const SESSION_CLIENT_METHODS = {
+    list: true,
+    get: true,
+    observe: true,
+};
+const TOOL_CLIENT_METHODS = {
+    list: true,
+    call: true,
+    request: true,
+};
+const CONNECTOR_CLIENT_METHODS = {
+    list: true,
+    call: true,
+};
+/**
+ * The client a module gets for a namespace its manifest does not grant: every method rejects with
+ * the code the Host would answer, as the page's namespace does, and none opens the IPC channel.
+ */
+function refusingClient(methods, refusal) {
+    const client = {};
+    for (const name of Object.keys(methods))
+        client[name] = () => Promise.reject(refusal());
+    return Object.freeze(client);
+}
+/** A copy of `client` whose methods all report `id` through the shared reporter. */
+function deprecatedClient(client, id, deprecation) {
+    const copy = {};
+    for (const [name, value] of Object.entries(client)) {
+        copy[name] =
+            typeof value === 'function'
+                ? deprecation.once(id, value)
+                : value;
+    }
+    return copy;
+}
+/** The one line a module's log prints for a retired name; the page prints the same line. */
+function deprecationWarner(emit) {
+    const logger = createLogger(emit);
+    return (id) => logger.warn(miniAppDeprecationWarning(id, 'context.'));
 }
 /** Client factories over one lazily opened `miniapp:connector` channel, for any role. */
 function channelClientFactories(init, channel) {
@@ -120,7 +186,9 @@ function channelClientFactories(init, channel) {
         ...(init.hostConnectorPolicy.kind === 'allowlist'
             ? { createHostConnector: () => channel().client }
             : {}),
-        ...(init.agentPolicy.kind === 'allowlist' ? { createAgent: () => channel().agent } : {}),
+        ...(init.agentPolicy.kind === 'allowlist'
+            ? { createAgent: () => channel().agent, createSession: () => channel().session }
+            : {}),
         ...(needsToolClient(init) ? { createTool: () => channel().tool } : {}),
     };
 }
@@ -287,9 +355,10 @@ async function dispatchOperation(operation, processPort, complete) {
     }
 }
 async function startWithIpcConnector(init, emit, transport) {
+    const deprecation = createMiniAppDeprecationReporter(deprecationWarner(emit));
     let connector;
     const channel = () => {
-        connector ??= createMiniAppHostConnectorRuntimeClient({ transport });
+        connector ??= createMiniAppHostConnectorRuntimeClient({ transport, deprecation });
         return connector;
     };
     const closeConnector = () => {
@@ -300,6 +369,7 @@ async function startWithIpcConnector(init, emit, transport) {
     try {
         const running = await startMiniAppModule(init, {
             emit,
+            deprecation,
             ...channelClientFactories(init, channel),
         });
         return {
@@ -507,7 +577,7 @@ function isAgentPolicy(value) {
         : value.kind === 'allowlist' &&
             hasExactKeys(value, ['kind', 'capabilities', 'maxConcurrent']) &&
             Array.isArray(value.capabilities) &&
-            value.capabilities.every(isMiniAppAgentAccess) &&
+            value.capabilities.every(isMiniAppAgentCapability) &&
             isAgentConcurrency(value.maxConcurrent);
 }
 function isAgentConcurrency(value) {

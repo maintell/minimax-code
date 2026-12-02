@@ -4,11 +4,16 @@ import { posix } from "node:path";
 import { HostRuntimeRecovery } from "./host-runtime-recovery.js";
 import { RemoteAccountAuthorization } from "./remote-account-authorization";
 import { sshProjectIdFromRuntimeId, sshProjectRuntimeId } from "@mavis/shared/desktop-runtime";
+import { sshFailureAutoRepairsOnce } from "@mavis/shared/ssh-failure-catalog";
 import { RUNTIME_FAILED_CHANNEL, RUNTIME_TRANSPORT_LOST_CHANNEL } from "../local-runtime/utility/control";
 import { isSafeAbsoluteRemotePath, resolveSshRuntimeTarget } from "./config";
+import { SshRuntimeError } from "./errors";
 import { PROJECT_RUNTIME_STATUS_CHANNEL } from "./project-runtime-channels";
+import { isDedicatedAppServerLauncherPath } from "./ssh-command";
 import { SshRuntimeManager } from "./ssh-runtime-manager";
 /** One host connection, with isolated project/renderer MessagePorts and stores. */
+/** How long a restart waits to reach a service it is not connected to before asking to force. */
+export let PREPARE_RESTART_CONNECT_TIMEOUT_MS = 20000;
 export class ProjectRuntimeRegistry {
     constructor(options) {
         this.options = options;
@@ -18,11 +23,14 @@ export class ProjectRuntimeRegistry {
         this.hostCreations = new Map();
         this.hostFailures = new Map();
         this.renderers = new SshRendererBindings();
+        /** Hosts torn down for a service restart; no connection may start until resumed. */
+        this.suspendedHosts = new Set();
         this.authorizations = new Map();
         this.stopped = false;
         this.hostRevisions = new Map();
         this.connectOptions = new Map();
         this.verifiedMcodePaths = new Map();
+        this.autoRepairedHosts = new Set();
         this.activeRuntimes = new Map();
         this.readyProbes = new Map();
         this.hostWorkspaces = new Map();
@@ -41,37 +49,106 @@ export class ProjectRuntimeRegistry {
                 getDaemonInstanceId: (manager) => manager.getDaemonInstanceId?.() ?? null,
                 getRuntimeFeatures: (manager) => manager.getRuntimeFeatures?.() ?? [],
                 run: async (context) => {
+                    // A restart is stopping this host's service; connecting now would reach the old one.
+                    if (this.suspendedHosts.has(host))
+                        throw Object.assign(new Error('SSH host is restarting.'), {
+                            code: 'host_connection_disposed',
+                        });
                     const connection = this.options.connections.get(host);
                     if (!connection?.enabled)
                         throw Object.assign(new Error('SSH connection disabled.'), {
                             code: 'ssh_connection_disabled',
                         });
                     context.setPhase('probing');
-                    const manager = await this.createHostManager(connection, this.hostWorkspaces.get(host) ?? '/', context);
-                    if (!manager)
-                        throw Object.assign(new Error(this.hostFailures.get(host)?.message ?? 'SSH host is unavailable.'), {
-                            code: this.hostFailures.get(host)?.code ?? 'ssh_probe_failed',
-                        });
-                    const cancel = () => {
-                        void this.stopManager(manager);
+                    const connectOnce = async () => {
+                        const manager = await this.createHostManager(connection, this.hostWorkspaces.get(host) ?? '/', context);
+                        if (!manager)
+                            throw Object.assign(new Error(this.hostFailures.get(host)?.message ?? 'SSH host is unavailable.'), {
+                                code: this.hostFailures.get(host)?.code ?? 'ssh_probe_failed',
+                            });
+                        const cancel = () => {
+                            void this.stopManager(manager);
+                        };
+                        context.signal.addEventListener('abort', cancel, { once: true });
+                        try {
+                            context.signal.throwIfAborted();
+                            await manager.connect();
+                            context.signal.throwIfAborted();
+                            const probe = manager.getHostProbe?.();
+                            if (probe) {
+                                this.readyProbes.set(host, probe);
+                                if (probe.mcodePath && isDedicatedAppServerLauncherPath(probe.mcodePath)) {
+                                    this.verifiedMcodePaths.set(host, probe.mcodePath);
+                                    this.options.connections.setMcodePath(host, probe.mcodePath);
+                                }
+                            }
+                            return manager;
+                        }
+                        catch (error) {
+                            await this.disposeManager(host, manager);
+                            throw error;
+                        }
+                        finally {
+                            context.signal.removeEventListener('abort', cancel);
+                        }
                     };
-                    context.signal.addEventListener('abort', cancel, { once: true });
+                    let connected;
                     try {
-                        context.signal.throwIfAborted();
-                        await manager.connect();
-                        context.signal.throwIfAborted();
-                        const probe = manager.getHostProbe?.();
-                        if (probe)
-                            this.readyProbes.set(host, probe);
-                        return manager;
+                        connected = await connectOnce();
                     }
                     catch (error) {
-                        await this.disposeManager(host, manager);
-                        throw error;
+                        if (!this.options.repairDedicatedServer ||
+                            this.autoRepairedHosts.has(host) ||
+                            context.signal.aborted ||
+                            this.suspendedHosts.has(host) ||
+                            !isAutoRepairableDedicatedServerFailure(error)) {
+                            throw error;
+                        }
+                        this.options.logger?.info(`[SshRuntime] repairing the dedicated app-server package on ${host} (${error.code})`);
+                        // Claim the one repair before running it. A repair that reports success but leaves
+                        // the runtime unusable must stop on the catalog's update action, not reinstall on
+                        // every reconnect. Only a repair that did not finish releases the claim.
+                        this.autoRepairedHosts.add(host);
+                        // The repair downloads a Node runtime and reinstalls the package over SSH, which
+                        // takes minutes on a slow host. Keep the attempt's stall watchdog armed meanwhile,
+                        // otherwise the 60 s no-progress limit cancels the repair it is waiting for. The
+                        // attempt's total budget still applies.
+                        const repairProgress = setInterval(() => context.noteProgress(), 1000);
+                        repairProgress.unref?.();
+                        let repair;
+                        try {
+                            repair = await this.options.repairDedicatedServer(host, {
+                                ...this.connectOptions.get(host),
+                                signal: context.signal,
+                                attemptId: context.attemptId,
+                            });
+                        }
+                        catch (repairError) {
+                            if (context.signal.aborted || isUnfinishedRepair(repairError))
+                                this.autoRepairedHosts.delete(host);
+                            throw repairError;
+                        }
+                        finally {
+                            clearInterval(repairProgress);
+                        }
+                        if (context.signal.aborted) {
+                            this.autoRepairedHosts.delete(host);
+                            context.signal.throwIfAborted();
+                        }
+                        if (!repair.success) {
+                            if (isUnfinishedRepair({ code: repair.error }))
+                                this.autoRepairedHosts.delete(host);
+                            throw error;
+                        }
+                        if (repair.probe?.mcodePath && isSafeAbsoluteRemotePath(repair.probe.mcodePath)) {
+                            this.verifiedMcodePaths.set(host, repair.probe.mcodePath);
+                            this.options.connections.setMcodePath(host, repair.probe.mcodePath);
+                        }
+                        connected = await connectOnce();
                     }
-                    finally {
-                        context.signal.removeEventListener('abort', cancel);
-                    }
+                    // A healthy connection ends this failure episode; a later breakage may repair again.
+                    this.autoRepairedHosts.delete(host);
+                    return connected;
                 },
                 onReady: (manager) => {
                     void this.authorizeHost(host);
@@ -257,6 +334,16 @@ export class ProjectRuntimeRegistry {
     }
     /** Configuration/install changes preserve active project demand, not old resources. */
     async reconfigureHost(host) {
+        this.autoRepairedHosts.delete(host);
+        await this.suspendHost(host);
+        await this.resumeHost(host);
+    }
+    /**
+     * Tear down the host transport but keep which renderers want each project, so `resumeHost`
+     * delivers them fresh ports. `releaseHost` forgets those renderers; a service restart must not.
+     */
+    async suspendHost(host) {
+        this.suspendedHosts.add(host);
         this.recovery.reset(host);
         this.hostRevisions.set(host, (this.hostRevisions.get(host) ?? 0) + 1);
         this.hostFailures.delete(host);
@@ -267,11 +354,26 @@ export class ProjectRuntimeRegistry {
         const previous = this.hostManagers.get(host);
         if (previous)
             await this.disposeManager(host, previous);
+        for (const [runtimeId] of this.renderers.entries()) {
+            const id = sshProjectIdFromRuntimeId(runtimeId);
+            if (id && this.options.repository.getRuntimeTarget(id)?.host === host)
+                this.managerCreations.delete(runtimeId);
+        }
+    }
+    /**
+     * Restore the demand of the renderers kept by `suspendHost` and connect again, from a clean
+     * controller: anything a renderer started while suspended is discarded first.
+     */
+    async resumeHost(host) {
+        this.suspendedHosts.delete(host);
+        this.recovery.reset(host);
+        const stray = this.hostManagers.get(host);
+        if (stray)
+            await this.disposeManager(host, stray);
         for (const [runtimeId, targets] of this.renderers.entries()) {
             const id = sshProjectIdFromRuntimeId(runtimeId);
             if (!id || this.options.repository.getRuntimeTarget(id)?.host !== host)
                 continue;
-            this.managerCreations.delete(runtimeId);
             if (!this.options.connections.get(host)?.enabled)
                 continue;
             for (const rendererId of targets.keys())
@@ -302,8 +404,14 @@ export class ProjectRuntimeRegistry {
         for (const [runtimeId, candidate] of this.managers)
             if (candidate === manager)
                 this.managers.delete(runtimeId);
+        // Single retirement order for every teardown path (health loss, failed
+        // connect, replacement, release): stop() synchronously tells each bound
+        // renderer its transport is gone, then the bindings are forgotten. The
+        // reverse order released the renderer ports silently, leaving chats stuck
+        // "generating" until the connection was removed and re-added.
+        const stopping = this.stopManager(manager);
         this.renderers.forgetManager(manager);
-        await this.stopManager(manager);
+        await stopping;
     }
     publishHostStatus(host, snapshot) {
         this.options.onHostSnapshot?.(host, snapshot, this.getReadyProbe(host));
@@ -380,6 +488,40 @@ export class ProjectRuntimeRegistry {
     fetchMedia(runtimeId, request) {
         return this.files.fetchMedia(runtimeId, request);
     }
+    /**
+     * One HTTP request to a project's Runtime over its SSH connection, holding a host operation lease
+     * while it runs. Used for HTML preview resources served to this machine's browsers.
+     */
+    /**
+     * The data directory the project's host Runtime reported when it connected (connecting first if
+     * needed). Undefined when the project is unknown or its MCode predates the report.
+     */
+    async getRuntimeDataDir(runtimeId) {
+        const release = this.retainOperation(runtimeId);
+        try {
+            const manager = await this.getOrCreateManager(runtimeId);
+            return manager?.getRemoteEnvironmentPaths?.()?.dataDir;
+        }
+        finally {
+            release();
+        }
+    }
+    async fetchRuntime(runtimeId, request) {
+        const release = this.retainOperation(runtimeId);
+        try {
+            const manager = await this.getOrCreateManager(runtimeId);
+            if (!manager) {
+                return new Response(JSON.stringify({ error: 'project_runtime_unavailable' }), {
+                    status: 503,
+                    headers: { 'Content-Type': 'application/json' },
+                });
+            }
+            return await manager.fetch(request);
+        }
+        finally {
+            release();
+        }
+    }
     /** Persisted projects and whether their host is connected now; never creates connection demand. */
     listSessionProjects() {
         return this.options.repository.list().map((project) => {
@@ -418,6 +560,9 @@ export class ProjectRuntimeRegistry {
     }
     readWorkspaceFileBytes(...args) {
         return this.files.readWorkspaceFileBytes(...args);
+    }
+    streamWorkspaceFile(...args) {
+        return this.files.streamWorkspaceFile(...args);
     }
     projectIdForWorkspace(runtimeId, workspaceDir) {
         return this.files.projectIdForWorkspace(runtimeId, workspaceDir);
@@ -597,6 +742,7 @@ export class ProjectRuntimeRegistry {
     }
     async releaseProject(projectId) {
         const runtimeId = `ssh-project:${projectId}`;
+        const releasedTarget = this.options.repository.getRuntimeTarget(projectId);
         for (const [rendererId, activeRuntime] of this.activeRuntimes) {
             if (activeRuntime === runtimeId)
                 this.setActiveRuntime(rendererId, null);
@@ -605,6 +751,17 @@ export class ProjectRuntimeRegistry {
         const existing = this.managers.get(runtimeId);
         this.managerCreations.delete(runtimeId);
         this.managers.delete(runtimeId);
+        if (releasedTarget) {
+            const remainingOnHost = this.options.repository
+                .list()
+                .find((item) => item.id !== projectId && item.host === releasedTarget.host);
+            if (remainingOnHost) {
+                this.hostWorkspaces.set(releasedTarget.host, remainingOnHost.workspaceDir);
+            }
+            else {
+                this.hostWorkspaces.delete(releasedTarget.host);
+            }
+        }
         const targets = [...this.renderers.entries()].find(([id]) => id === runtimeId)?.[1];
         for (const [rendererId, target] of targets ?? []) {
             target.send(RUNTIME_TRANSPORT_LOST_CHANNEL, { reasonCode: 'runtime_connection_stopped' });
@@ -637,10 +794,35 @@ export class ProjectRuntimeRegistry {
             return;
         await this.reconfigureHost(host);
     }
+    /** Drain the ready service of this host; null when it cannot be asked. */
+    async prepareHostRestart(host) {
+        // Not connected here does not mean the service is unresponsive: it may have recovered and
+        // still run tasks. Try once, bounded, before the caller falls back to a forced stop.
+        if (!this.hostManagers.get(host)?.isReady()) {
+            const connected = this.retryHost(host).then(() => true, () => false);
+            const timedOut = new Promise((resolve) => {
+                const timer = setTimeout(() => resolve(false), PREPARE_RESTART_CONNECT_TIMEOUT_MS);
+                timer.unref?.();
+            });
+            if (!(await Promise.race([connected, timedOut])))
+                return null;
+        }
+        const manager = this.hostManagers.get(host);
+        if (!manager?.isReady())
+            return null;
+        return (await manager.prepareRestart?.()) ?? null;
+    }
+    /** Lift a suspension without connecting, for a restart that stopped early. */
+    cancelSuspendHost(host) {
+        this.suspendedHosts.delete(host);
+    }
     async releaseHost(host, removedProjectIds) {
+        // Disabling or removing a connection ends any restart that suspended it.
+        this.suspendedHosts.delete(host);
         this.connectOptions.delete(host);
         this.recovery.reset(host);
         this.verifiedMcodePaths.delete(host);
+        this.autoRepairedHosts.delete(host);
         this.readyProbes.delete(host);
         this.hostFailures.delete(host);
         // Connection removal supplies a snapshot of the mappings it actually
@@ -678,6 +860,7 @@ export class ProjectRuntimeRegistry {
         this.hostManagers.clear();
         this.hostFailures.clear();
         this.verifiedMcodePaths.clear();
+        this.autoRepairedHosts.clear();
         await Promise.all(managers.map((manager) => this.stopManager(manager)));
         await Promise.all([...this.cleanups]);
     }
@@ -731,7 +914,12 @@ export class ProjectRuntimeRegistry {
         const revision = this.hostRevisions.get(host) ?? 0;
         const creation = (async () => {
             // Installation belongs to the host, not to the date a project was added.
-            const verifiedPath = this.verifiedMcodePaths.get(host) ?? connection.mcodePath;
+            // Persisted paths from older Desktop releases may point at the user's standalone CLI;
+            // only a dedicated app-server launcher skips in-session discovery.
+            const persistedDedicatedPath = connection.mcodePath && isDedicatedAppServerLauncherPath(connection.mcodePath)
+                ? connection.mcodePath
+                : undefined;
+            const verifiedPath = this.verifiedMcodePaths.get(host) ?? persistedDedicatedPath;
             const currentConnection = this.options.connections.get(host);
             if (!currentConnection?.enabled ||
                 JSON.stringify(currentConnection.endpoint) !== JSON.stringify(connection.endpoint))
@@ -754,6 +942,7 @@ export class ProjectRuntimeRegistry {
                     if (phase === 'starting')
                         executionOptions?.onSshVerified?.();
                 },
+                onStartProgress: () => context.noteProgress(),
                 executionOptions,
                 onLost: (error) => {
                     if (this.hostManagers.get(host) === manager)
@@ -782,3 +971,23 @@ export class ProjectRuntimeRegistry {
     }
 }
 
+/**
+ * The failure catalog decides which codes allow an unattended repair; this only limits it to the
+ * Desktop-owned server package. A user's own CLI is never reinstalled without a click.
+ */
+function isAutoRepairableDedicatedServerFailure(error) {
+    if (!(error instanceof SshRuntimeError) || !sshFailureAutoRepairsOnce(error.code))
+        return false;
+    const mcodePath = error.details?.mcodePath;
+    return !mcodePath || isDedicatedAppServerLauncherPath(mcodePath);
+}
+/** A cancelled or timed-out repair never finished, so it does not use up the host's one repair. */
+function isUnfinishedRepair(error) {
+    if (error instanceof Error && error.name === 'AbortError')
+        return true;
+    const code = error?.code;
+    return (code === 'cancelled' ||
+        code === 'ssh_cancelled' ||
+        code === 'command_timeout' ||
+        code === 'ssh_command_timeout');
+}

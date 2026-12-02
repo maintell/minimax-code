@@ -13,7 +13,7 @@ import { logger } from "../utils";
 import { scheduleMcodeToolsAuthorization, clearMcodeToolsAuthorization } from "../modules/mcode-tools";
 import { resolveAccountOnboardingInstallCohort, resolveDesktopOnboardingMode } from "../windows/accountOnboardingEligibility";
 import { DEFAULT_DESKTOP_TYPOGRAPHY, getDesktopTypographySnapshot, desktopTypographyEquals } from "../modules/desktop-typography";
-import { DEFAULT_DESKTOP_APPEARANCE_STATE, getDesktopAppearanceState, desktopAppearanceStatesEqual, mergeDesktopAppearancePatch, emitDesktopAppearanceCommitted } from "../modules/desktop-appearance";
+import { DEFAULT_DESKTOP_APPEARANCE_STATE, getDesktopAppearanceState, emitDesktopAppearanceCommitted, desktopAppearanceStatesEqual, mergeDesktopAppearancePatch } from "../modules/desktop-appearance";
 import { OFFLINE_USER_ID, buildOfflineUser, configureOfflineIdentity, isOffline } from "../modules/connectivity/offline-mode";
 /**
  * 根据国内/海外版本和环境区分存储配置名称
@@ -79,10 +79,12 @@ const defaultConfig = {
     earlyAccessUpdateEnabled: false,
     webLinkOpenDestination: 'embedded',
     localLinkOpenDestination: 'embedded',
+    mergeRequestLinkOpenDestination: 'panel',
     fileLineWrapEnabled: true,
     fileOpenInNewTabEnabled: true,
     fileOpenWithEnhancedEnabled: false,
     contextWindowUsageEnabled: true,
+    shareLinkClipboardDetectionEnabled: true,
     uiBaseFontSize: DEFAULT_DESKTOP_TYPOGRAPHY.uiBaseFontSize,
     codeFontSize: DEFAULT_DESKTOP_TYPOGRAPHY.codeFontSize,
     appearance: DEFAULT_DESKTOP_APPEARANCE_STATE,
@@ -122,17 +124,27 @@ const store = new electronStore({
         tokens: {},
         mainWindowState: null,
         miniAppWindowBounds: {},
+        pluginAppearance: null,
     },
 });
 let appearanceSyncRevision = 0;
-// electron-store exposes defaults without necessarily writing them to disk. Persist the
-// first-launch cohort before later user/config writes make the store look pre-existing.
+// Stores created before the cohort existed keep a localStorageConfig without it. Persist the
+// cohort once, before later user/config writes make the store look pre-existing.
+// This runs while the main entry is still being required (before the single-instance lock), so
+// it must not write on every launch and must not abort startup: on Windows the atomic rename
+// fails with EPERM while another process holds the config file.
 const initialLocalStorageConfig = store.get('localStorageConfig') || {};
-store.set('localStorageConfig', {
-    ...initialLocalStorageConfig,
-    accountOnboardingInstallCohort: initialLocalStorageConfig.accountOnboardingInstallCohort ??
-        defaultLocalStorageConfig.accountOnboardingInstallCohort,
-});
+if (initialLocalStorageConfig.accountOnboardingInstallCohort === undefined) {
+    try {
+        store.set('localStorageConfig', {
+            ...initialLocalStorageConfig,
+            accountOnboardingInstallCohort: defaultLocalStorageConfig.accountOnboardingInstallCohort,
+        });
+    }
+    catch (error) {
+        logger.warn(`[Storage] install cohort write failed: ${String(error)}`);
+    }
+}
 /**
  * 读取上次退出时的主窗口几何状态（未记录时为 null）。
  * 返回原始值，由调用方负责校验与越界兜底。
@@ -161,6 +173,39 @@ export function getStoredMiniAppWindowBounds(pluginId) {
 export function setStoredMiniAppWindowBounds(pluginId, bounds) {
     const all = store.get('miniAppWindowBounds') || {};
     store.set('miniAppWindowBounds', { ...all, [pluginId]: bounds });
+}
+/** 插件外观配置的原始值（由 plugin-appearance 模块规范化）。 */
+export function getStoredPluginAppearance() {
+    return store.get('pluginAppearance') ?? null;
+}
+export function setStoredPluginAppearance(value) {
+    store.set('pluginAppearance', value);
+}
+let desktopAppearancePluginBridge = null;
+export function setDesktopAppearancePluginBridge(bridge) {
+    desktopAppearancePluginBridge = bridge;
+}
+function buildDesktopAppearanceSnapshot(config, syncRevision) {
+    const appearance = getDesktopAppearanceState(config);
+    let plugin;
+    try {
+        plugin = desktopAppearancePluginBridge?.snapshot(appearance);
+    }
+    catch (error) {
+        logger.warn(`[Storage] plugin appearance snapshot failed: ${String(error)}`);
+    }
+    return {
+        ...appearance,
+        typography: getDesktopTypographySnapshot(config),
+        syncRevision,
+        ...(plugin ? { plugin } : {}),
+    };
+}
+/** 插件外观的生效内容变化时（启用、停用、更新），向所有窗口重新广播外观快照。 */
+export function broadcastDesktopAppearanceSnapshot() {
+    const snapshot = buildDesktopAppearanceSnapshot(getDesktopConfig(), ++appearanceSyncRevision);
+    emitDesktopAppearanceCommitted(snapshot);
+    return snapshot;
 }
 /**
  * 获取 tokens
@@ -411,6 +456,11 @@ export function getDesktopConfig() {
         config.localLinkOpenDestination = defaultConfig.localLinkOpenDestination;
         changed = true;
     }
+    if (config.mergeRequestLinkOpenDestination !== 'panel' &&
+        config.mergeRequestLinkOpenDestination !== 'browser') {
+        config.mergeRequestLinkOpenDestination = defaultConfig.mergeRequestLinkOpenDestination;
+        changed = true;
+    }
     if (typeof config.fileOpenInNewTabEnabled !== 'boolean') {
         config.fileOpenInNewTabEnabled = defaultConfig.fileOpenInNewTabEnabled;
         changed = true;
@@ -430,6 +480,10 @@ export function getDesktopConfig() {
     // opt-out, while migrating missing or invalid legacy values to true.
     if (config.contextWindowUsageEnabled !== true && config.contextWindowUsageEnabled !== false) {
         config.contextWindowUsageEnabled = defaultConfig.contextWindowUsageEnabled;
+        changed = true;
+    }
+    if (typeof config.shareLinkClipboardDetectionEnabled !== 'boolean') {
+        config.shareLinkClipboardDetectionEnabled = defaultConfig.shareLinkClipboardDetectionEnabled;
         changed = true;
     }
     const typography = getDesktopTypographySnapshot(config);
@@ -465,13 +519,17 @@ export function setDesktopConfig(config) {
         : mergeDesktopAppearancePatch(previousAppearance, config.appearance);
     const nextConfig = { ...mergedConfig, ...nextTypography, appearance: nextAppearance };
     store.set('config', nextConfig);
-    const appearanceChanged = !desktopTypographyEquals(previousTypography, nextTypography) ||
-        !desktopAppearanceStatesEqual(previousAppearance, nextAppearance);
-    const appearanceSnapshot = {
-        ...nextAppearance,
-        typography: nextTypography,
-        syncRevision: appearanceChanged ? ++appearanceSyncRevision : appearanceSyncRevision,
-    };
+    const appearanceStateChanged = !desktopAppearanceStatesEqual(previousAppearance, nextAppearance);
+    const appearanceChanged = !desktopTypographyEquals(previousTypography, nextTypography) || appearanceStateChanged;
+    if (appearanceStateChanged && desktopAppearancePluginBridge) {
+        try {
+            desktopAppearancePluginBridge.reconcile(previousAppearance, nextAppearance);
+        }
+        catch (error) {
+            logger.warn(`[Storage] plugin appearance reconcile failed: ${String(error)}`);
+        }
+    }
+    const appearanceSnapshot = buildDesktopAppearanceSnapshot(nextConfig, appearanceChanged ? ++appearanceSyncRevision : appearanceSyncRevision);
     if (appearanceChanged) {
         emitDesktopAppearanceCommitted(appearanceSnapshot);
     }
@@ -501,7 +559,10 @@ export function clearDesktopConfig() {
         earlyAccessUpdateEnabled: current.earlyAccessUpdateEnabled ?? defaultConfig.earlyAccessUpdateEnabled,
         webLinkOpenDestination: current.webLinkOpenDestination ?? defaultConfig.webLinkOpenDestination,
         localLinkOpenDestination: current.localLinkOpenDestination ?? defaultConfig.localLinkOpenDestination,
+        mergeRequestLinkOpenDestination: current.mergeRequestLinkOpenDestination ?? defaultConfig.mergeRequestLinkOpenDestination,
         fileLineWrapEnabled: current.fileLineWrapEnabled ?? defaultConfig.fileLineWrapEnabled,
+        shareLinkClipboardDetectionEnabled: current.shareLinkClipboardDetectionEnabled ??
+            defaultConfig.shareLinkClipboardDetectionEnabled,
         uiBaseFontSize: current.uiBaseFontSize ?? defaultConfig.uiBaseFontSize,
         codeFontSize: current.codeFontSize ?? defaultConfig.codeFontSize,
         appearance: current.appearance ?? defaultConfig.appearance,
@@ -677,13 +738,7 @@ export function setupStorageIPC(options = {}) {
         event.returnValue = config.language || (isEn ? 'en' : 'zh');
     });
     ipcMain.on(IPC_CHANNELS.STORAGE_GET_DESKTOP_APPEARANCE_SYNC, (event) => {
-        const config = getDesktopConfig();
-        const snapshot = {
-            ...getDesktopAppearanceState(config),
-            typography: getDesktopTypographySnapshot(config),
-            syncRevision: appearanceSyncRevision,
-        };
-        event.returnValue = snapshot;
+        event.returnValue = buildDesktopAppearanceSnapshot(getDesktopConfig(), appearanceSyncRevision);
     });
     // Token 相关
     ipcMain.handle(IPC_CHANNELS.STORAGE_GET_TOKENS, () => {

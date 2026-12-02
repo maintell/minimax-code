@@ -5,6 +5,7 @@ import { TextDecoder } from 'node:util';
 import { structuredPatch } from 'diff';
 import { BRAND } from '@mavis/config';
 import { collectMediaOutputPaths } from './media-output-paths.js';
+import { shellTokenize } from './shell-tokenize.js';
 const MAX_TEXT_SNAPSHOT_BYTES = 2 * 1024 * 1024;
 const MAX_CAPTURE_PATHS_PER_TOOL = 64;
 const MAX_CAPTURE_TOTAL_TEXT_BYTES = MAX_TEXT_SNAPSHOT_BYTES * 2;
@@ -275,6 +276,15 @@ export class LocalTurnFileChangeCaptureService {
     async finishPendingTurn(sessionId, turnId, status) {
         await this.store.markTurnFinalized(sessionId, turnId, status);
         await this.store.markOtherPendingTurnsFinalized(sessionId, turnId, 'superseded');
+        // Tool snapshots are read only while their Turn is pending. Clearing the Session's terminal
+        // Turns, one batch per finalization, also covers Turns superseded by begin(). A cleanup
+        // failure must not fail the settled Turn; storage retention deletes the rows later.
+        try {
+            await this.store.deleteTerminalToolCaptures(sessionId);
+        }
+        catch (err) {
+            this.options.reportFailure?.(sessionId, `local_turn_diff_tool_cleanup_failed:${err instanceof Error ? err.message : String(err)}`);
+        }
     }
     clearToolProgress(sessionId, turnId) {
         const prefix = turnId ? toolProgressKey(sessionId, turnId, '') : `${sessionId}\u0000`;
@@ -909,56 +919,5 @@ function isFilteredRelativePath(filePath) {
         return true;
     }
     return TURN_FILE_CHANGE_FILTER_PREFIXES.some((prefix) => normalized.startsWith(prefix));
-}
-function shellTokenize(input) {
-    const tokens = [];
-    let current = '';
-    let quote;
-    let escaped = false;
-    const flush = () => {
-        if (current.length > 0)
-            tokens.push(current);
-        current = '';
-    };
-    for (let index = 0; index < input.length; index += 1) {
-        const ch = input[index];
-        if (escaped) {
-            current += ch;
-            escaped = false;
-            continue;
-        }
-        if (ch === '\\' && quote !== "'") {
-            const continuationLength = shellContinuationLength(input, index);
-            if (continuationLength > 0) {
-                index += continuationLength;
-                continue;
-            }
-            escaped = true;
-            continue;
-        }
-        if (isShellQuoteBoundary(ch, quote)) {
-            quote = quote ? undefined : ch;
-            continue;
-        }
-        if (isShellWhitespace(ch) && !quote) {
-            flush();
-            continue;
-        }
-        current += ch;
-    }
-    flush();
-    return tokens;
-}
-function shellContinuationLength(input, index) {
-    if (input[index + 1] === '\n')
-        return 1;
-    return input[index + 1] === '\r' && input[index + 2] === '\n' ? 2 : 0;
-}
-function isShellQuoteBoundary(ch, quote) {
-    return (ch === "'" || ch === '"') && (!quote || quote === ch);
-}
-function isShellWhitespace(ch) {
-    const code = ch.charCodeAt(0);
-    return code === 32 || (code >= 9 && code <= 13);
 }
 //# sourceMappingURL=file-changes.js.map

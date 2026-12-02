@@ -1,4 +1,4 @@
-import { appendFile, mkdir, open, stat, writeFile } from 'node:fs/promises';
+import { appendFile, lstat, mkdir, open, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 const DEFAULT_OUTPUT_READ_LIMIT_BYTES = 64 * 1024;
 const UTF8_RANGE_ALIGNMENT_BYTES = 6;
@@ -64,6 +64,53 @@ export class FsLocalTaskOutputStore {
                 throw error;
         }
     }
+    /**
+     * Deletes the task's output directory without following symlinks. `removed` is true once
+     * nothing is left at the path, a missing directory included. A symlink, any other entry type, or
+     * a failed removal (EBUSY/EPERM while a file is open on Windows) keeps the path for a later try,
+     * and so does a directory or direct file modified at or after `unchangedSinceMs`. `bytes` sums
+     * the regular files directly inside the removed directory.
+     */
+    async remove(taskId, options = {}) {
+        // Writes reject ids outside the pattern, so no directory can exist for them.
+        if (!TASK_ID_PATTERN.test(taskId))
+            return { removed: true, bytes: 0 };
+        const root = this.outputRoot();
+        const rootKind = await entryKind(root);
+        if (rootKind !== 'directory')
+            return { removed: rootKind === 'missing', bytes: 0 };
+        const dir = path.join(root, taskId);
+        const dirKind = await entryKind(dir);
+        if (dirKind !== 'directory')
+            return { removed: dirKind === 'missing', bytes: 0 };
+        const files = await directFiles(dir);
+        if (options.unchangedSinceMs !== undefined && files.changedAtMs >= options.unchangedSinceMs) {
+            return { removed: false, bytes: 0 };
+        }
+        try {
+            await rm(dir, { recursive: true, force: true, maxRetries: 3 });
+            return { removed: true, bytes: files.bytes };
+        }
+        catch {
+            return { removed: false, bytes: 0 };
+        }
+    }
+    /** Names of the plain task directories in the output root; none when the root is not one. */
+    async listTaskIds() {
+        const root = this.outputRoot();
+        if ((await entryKind(root)) !== 'directory')
+            return [];
+        let entries;
+        try {
+            entries = await readdir(root, { withFileTypes: true });
+        }
+        catch {
+            return [];
+        }
+        return entries
+            .filter((entry) => entry.isDirectory() && TASK_ID_PATTERN.test(entry.name))
+            .map((entry) => entry.name);
+    }
     outputFile(taskId) {
         return path.join(this.taskDir(taskId), 'output.log');
     }
@@ -73,8 +120,49 @@ export class FsLocalTaskOutputStore {
     taskDir(taskId) {
         if (!TASK_ID_PATTERN.test(taskId))
             throw new Error(`Invalid local background task id: ${taskId}`);
-        return path.join(resolveDataDir(this.dataDir), 'background-tasks', taskId);
+        return path.join(this.outputRoot(), taskId);
     }
+    outputRoot() {
+        return path.join(resolveDataDir(this.dataDir), 'background-tasks');
+    }
+}
+async function entryKind(target) {
+    try {
+        return (await lstat(target)).isDirectory() ? 'directory' : 'other';
+    }
+    catch (error) {
+        const code = error.code;
+        return code === 'ENOENT' || code === 'ENOTDIR' ? 'missing' : 'other';
+    }
+}
+/**
+ * Sizes of the regular files directly inside `dir`, and the latest change of the directory or
+ * any of them. A directory that cannot be read counts as just changed.
+ */
+async function directFiles(dir) {
+    let entries;
+    let changedAtMs;
+    try {
+        changedAtMs = (await lstat(dir)).mtimeMs;
+        entries = await readdir(dir, { withFileTypes: true });
+    }
+    catch {
+        return { bytes: 0, changedAtMs: Number.POSITIVE_INFINITY };
+    }
+    let bytes = 0;
+    for (const entry of entries) {
+        if (!entry.isFile())
+            continue;
+        try {
+            const info = await lstat(path.join(dir, entry.name));
+            bytes += info.size;
+            changedAtMs = Math.max(changedAtMs, info.mtimeMs);
+        }
+        catch {
+            // A file that vanished meanwhile frees nothing more.
+        }
+    }
+    return { bytes, changedAtMs };
 }
 async function readUtf8Range(file, offset, limitBytes) {
     let handle;

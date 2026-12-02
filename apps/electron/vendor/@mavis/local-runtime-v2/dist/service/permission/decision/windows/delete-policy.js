@@ -4,7 +4,7 @@
  * Windows path-safety pass. Native deletion disables only the rewrite.
  */
 import path from 'node:path';
-import { commandHasExecutedHeredocBody, findHeredocBodies, gitBashCommandName, isRmCommand, matchHardBlockedBash, parseWindowsNativeDelete, readBashCommand, splitCommand, unwrapBashCommandWrappers, unwrapCommandWrappers, } from '@mavis/permission';
+import { commandHasExecutedHeredocBody, findHeredocBodies, gitBashCommandName, isMavisTrashProgramName, isRmCommand, matchHardBlockedBash, parseWindowsNativeDelete, readBashCommand, splitCommand, unwrapBashCommandWrappers, unwrapCommandWrappers, } from '@mavis/permission';
 import { readBashSubstitutions } from '../git-bash/bash-substitutions.js';
 import { expandWindowsCommandSurfaces, hasWindowsWriteRedirection, parseWindowsShellFamily, splitWindowsCommandSegments, } from './command-surfaces.js';
 import { hasWindowsWriteOrDeleteCommand } from './write-targets.js';
@@ -58,10 +58,10 @@ function isMavisTrashExecutable(command) {
     const executable = readLeadingExecutable(command);
     if (!executable)
         return false;
-    return (path.win32
+    return isMavisTrashProgramName(path.win32
         .basename(executable)
         .replace(/\.(?:cmd|bat|exe)$/i, '')
-        .toLowerCase() === 'mavis-trash');
+        .toLowerCase());
 }
 export function isRecoverableDeleteInsideWorkspace(targets, workspaceDir, additionalWorkspaceDirs = []) {
     const workspaces = [workspaceDir, ...additionalWorkspaceDirs].map((root) => path.win32
@@ -144,11 +144,11 @@ export function hasUntrustedMavisTrashExecutable(command, launcherPath, posix = 
 /**
  * Every delete-like segment in a compound Windows command must independently
  * resolve to a safe deletion path — either a bare `rm` that the engine will
- * rewrite into `mavis-trash <path>` further down the pipeline, or the exact
- * canonical `mavis-trash.cmd` absolute path emitted by that rewrite.
+ * rewrite into `mavis-trash <path>` further down the pipeline, or this
+ * runtime's exact canonical launcher absolute path emitted by that rewrite.
  *
  * Without a per-segment audit, a compound command like
- *   "<dataDir>\bin\mavis-trash.cmd" -- .\a && unlink .\b
+ *   "<dataDir>\bin\mavis-trash-<runtime id>.cmd" -- .\a && unlink .\b
  * would sneak the `unlink` permanent delete past the boundary because the
  * only trash surface (segment 1) satisfies the trusted-launcher check, and
  * `unlink` is not in the row-anchored windows-delete hard-regex nor the

@@ -58,15 +58,16 @@ function appStateData(input, structured) {
         geometryConflict: input.geometryConflict,
         ...(routes.length > 0 ? { backgroundRoutes: routes } : {}),
         screenshot: screenshotData(structured, input.image),
-        elements: shownElements(structured.elements, input.text),
+        elements: shownElements(structured.elements, input.text, input.refs),
     };
 }
 /**
  * Only elements whose `- [index]` row is in the output; an omitted menu
- * subtree has no rows left, so it drops out here too. A label, value or token
- * is kept only when that row shows it.
+ * subtree has no rows left, so it drops out here too. A label or value is kept
+ * only when that row shows it. `token` is the row's ref, so programs written
+ * as "act on e.token" get an id that survives later reads.
  */
-function shownElements(elements, text) {
+function shownElements(elements, text, refs) {
     if (!Array.isArray(elements))
         return [];
     const rows = new Map();
@@ -80,7 +81,7 @@ function shownElements(elements, text) {
         const row = Number.isInteger(index) ? rows.get(index) : undefined;
         if (row === undefined)
             return [];
-        const token = stringValue(element.element_token);
+        const ref = refs?.get(index);
         return [
             definedFields({
                 index,
@@ -89,7 +90,8 @@ function shownElements(elements, text) {
                 value: typeof element.value === 'string'
                     ? quotedIn(row, element.value)
                     : annotatedValue(row, element.value),
-                token: token && row.includes(`element_token=${JSON.stringify(token)}`) ? token : undefined,
+                ref,
+                token: ref,
                 depth: numberValue(element.depth),
                 enabled: booleanValue(element.enabled),
                 selected: booleanValue(element.selected),
@@ -132,7 +134,10 @@ function windowListData(structured, text) {
     if (!Array.isArray(structured.windows))
         return {};
     return {
-        ...definedFields({ pid: positiveInteger(structured.pid) }),
+        ...definedFields({
+            pid: positiveInteger(structured.pid),
+            note: listedWithoutWindow(structured) ? WINDOWLESS_LAUNCH_NOTE : undefined,
+        }),
         windows: structured.windows.filter(isRecord).flatMap((window) => {
             const windowId = positiveInteger(window.window_id ?? window.windowId);
             const windowRef = stringValue(window.window_ref);
@@ -151,6 +156,24 @@ function windowListData(structured, text) {
         }),
     };
 }
+/** A macOS launch that left the app running with no window to observe or address. */
+export function launchedWithoutWindow(structured) {
+    if (process.platform !== 'darwin')
+        return false;
+    const state = isRecord(structured.launch_state) ? structured.launch_state : {};
+    return (state.process_running === true &&
+        state.window_readiness !== 'observed' &&
+        Array.isArray(structured.windows) &&
+        structured.windows.length === 0);
+}
+/** A macOS window_list for a running pid that reported an empty window array. */
+export function listedWithoutWindow(structured) {
+    return (process.platform === 'darwin' &&
+        positiveInteger(structured.pid) !== undefined &&
+        Array.isArray(structured.windows) &&
+        structured.windows.length === 0);
+}
+export const WINDOWLESS_LAUNCH_NOTE = 'The app is running with no window. Open one in the background with computer_key: pid only, key "n", modifiers ["cmd"], then computer_window_list. Do not create a file or pass urls to get a window: that brings the app to the front.';
 function appLaunchData(structured, text) {
     const state = isRecord(structured.launch_state) ? structured.launch_state : {};
     const observation = isRecord(structured.observation) ? structured.observation : {};
@@ -177,6 +200,7 @@ function appLaunchData(structured, text) {
                 ];
             })
             : undefined,
+        note: launchedWithoutWindow(structured) ? WINDOWLESS_LAUNCH_NOTE : undefined,
     });
 }
 function displayListData(structured, text) {

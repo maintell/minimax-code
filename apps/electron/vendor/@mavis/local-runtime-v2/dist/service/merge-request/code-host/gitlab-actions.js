@@ -3,14 +3,14 @@
  * link lookups. Threads are mapped here because both the details read and the
  * thread writes return them in one shape.
  */
-import { asBoolean, asNumber, asRecord, asString, callApi, definedFields, gqlStringList, jsonBody, limitBody, mutationPayload, nodesOf, parseTimeMs, rankCandidates, readPatch, recordsOf, relabelFailure, runGraphql, } from './adapter.js';
+import { asBoolean, asNumber, asRecord, asString, callApi, definedFields, gqlStringList, jsonBody, mutationPayload, noteBody, nodesOf, parseTimeMs, rankCandidates, readPatch, recordsOf, relabelFailure, runGraphql, } from './adapter.js';
 import { CodeHostRequestError } from './cli-runner.js';
 import { mergeRequestWebUrl, parseMergeRequestUrl } from './urls.js';
 /** A note as the details read it and the thread writes return it. */
-export const GITLAB_NOTE_FIELDS = 'id body createdAt url author { username name } position { filePath newLine oldLine } ' +
-    'userPermissions { resolveNote createNote }';
+export const GITLAB_NOTE_FIELDS = 'id body bodyHtml createdAt url author { username name bot } position { filePath newLine oldLine } ' +
+    'userPermissions { resolveNote createNote adminNote }';
 /** A whole thread; its notes include system notes, which the mapping leaves out. */
-const THREAD_FIELDS = `id resolved resolvable notes(first: 100) { nodes { ${GITLAB_NOTE_FIELDS} system } }`;
+export const GITLAB_THREAD_FIELDS = `id resolved resolvable notes(first: 100) { nodes { ${GITLAB_NOTE_FIELDS} system } }`;
 /** The IDL promises at most this many notes per thread. */
 const NOTES_PER_THREAD = 100;
 /**
@@ -71,8 +71,8 @@ export function gitLabThreads(notes) {
         return mapped ? [mapped] : [];
     });
 }
-/** A Discussion node read with THREAD_FIELDS. */
-function toDiscussion(node) {
+/** A Discussion node read with GITLAB_THREAD_FIELDS. */
+export function gitLabDiscussion(node) {
     const notes = nodesOf(node?.['notes']).filter((note) => note['system'] !== true);
     const thread = node ? toThread(node, notes) : undefined;
     if (!thread)
@@ -109,16 +109,21 @@ function positionOf(note) {
 }
 function toNote(node) {
     const author = asRecord(node['author']);
+    // adminNote is GitLab's one right to both edit and delete a note.
+    const canAdmin = asBoolean(asRecord(node['userPermissions'])?.['adminNote']);
     return {
         id: lastSegment(asString(node['id'])) ?? '',
         ...definedFields({
             authorLogin: asString(author?.['username']),
             authorName: asString(author?.['name']),
         }),
-        ...limitBody(node['body']),
+        ...noteBody(node['body'], node['bodyHtml']),
         ...definedFields({
             createdAtMs: parseTimeMs(node['createdAt']),
             webUrl: asString(node['url']),
+            authorBot: asBoolean(author?.['bot']),
+            canEdit: canAdmin,
+            canDelete: canAdmin,
         }),
     };
 }
@@ -138,14 +143,14 @@ export function gitLabState(value) {
 function projectApiPath(projectPath) {
     return `projects/${encodeURIComponent(projectPath)}`;
 }
-function mergeRequestApiPath(ref) {
+export function gitLabMergeRequestPath(ref) {
     return `${projectApiPath(ref.projectPath)}/merge_requests/${String(ref.number)}`;
 }
 function graphql(ref, query, context) {
     return runGraphql(context.call, ref.host, query, context.nowMs());
 }
 /** One merge request's fields, or not_found when the account cannot see it. */
-async function readMergeRequest(ref, fields, context) {
+export async function readGitLabMergeRequest(ref, fields, context) {
     const { data } = await graphql(ref, `query { project(fullPath: ${JSON.stringify(ref.projectPath)}) { mergeRequest(iid: "${String(ref.number)}") { ${fields} } } }`, context);
     const node = asRecord(asRecord(data['project'])?.['mergeRequest']);
     if (!node)
@@ -156,7 +161,7 @@ async function readMergeRequest(ref, fields, context) {
 async function readChanges(ref, context) {
     // The diff head is the version the diffs endpoint lists, which the source branch can be ahead of.
     const [head, { items, overflow }] = await Promise.all([
-        readMergeRequest(ref, 'diffHeadSha diffStatsSummary { fileCount }', context),
+        readGitLabMergeRequest(ref, 'diffHeadSha diffStatsSummary { fileCount }', context),
         readDiffItems(ref, context.call),
     ]);
     const files = items.slice(0, DIFF_FILES_LIMIT).map(toFileChange);
@@ -175,7 +180,7 @@ async function readDiffItems(ref, call) {
         if (!(error instanceof CodeHostRequestError) || error.kind !== 'not_found')
             throw error;
         // GitLab before 15.7 has no diffs endpoint; its predecessor answers in one response.
-        const body = asRecord(jsonBody(await callApi(call, { host: ref.host, path: `${mergeRequestApiPath(ref)}/changes` })));
+        const body = asRecord(jsonBody(await callApi(call, { host: ref.host, path: `${gitLabMergeRequestPath(ref)}/changes` })));
         return { items: recordsOf(body?.['changes']), overflow: body?.['overflow'] === true };
     }
 }
@@ -211,7 +216,7 @@ async function readNextDiffPages(ref, call, first) {
 async function readDiffPage(ref, call, page) {
     const response = await callApi(call, {
         host: ref.host,
-        path: `${mergeRequestApiPath(ref)}/diffs?per_page=${String(DIFFS_PER_PAGE)}&page=${String(page)}`,
+        path: `${gitLabMergeRequestPath(ref)}/diffs?per_page=${String(DIFFS_PER_PAGE)}&page=${String(page)}`,
     });
     return { items: recordsOf(jsonBody(response)), headers: response.headers };
 }
@@ -260,15 +265,15 @@ const MERGE_REFUSALS = [
     { statuses: [405, 406, 409, 422], kind: 'not_mergeable' },
 ];
 /**
- * Merges with the merge request's own squash setting and never asks for an
- * automatic merge. GitLab answers 200 only once it merged.
+ * Merges now with the merge request's own squash setting; GitLab answers 200 only
+ * once it merged. Auto-merge goes through review/gitlab-auto-merge.ts instead.
  */
 async function merge(ref, input, context) {
     try {
         await callApi(context.call, {
             host: ref.host,
             method: 'PUT',
-            path: `${mergeRequestApiPath(ref)}/merge`,
+            path: `${gitLabMergeRequestPath(ref)}/merge`,
             fields: {
                 sha: input.expectedHeadSha,
                 ...(input.deleteSourceBranch === undefined
@@ -290,7 +295,7 @@ async function explainRefusal(ref, input, failure, context) {
     if (!(failure instanceof CodeHostRequestError) || failure.kind !== 'not_mergeable')
         return failure;
     try {
-        const head = asString((await readMergeRequest(ref, 'diffHeadSha', context))['diffHeadSha']);
+        const head = asString((await readGitLabMergeRequest(ref, 'diffHeadSha', context))['diffHeadSha']);
         if (head && head !== input.expectedHeadSha)
             return new CodeHostRequestError('head_changed', 'New commits arrived after the merge was confirmed');
     }
@@ -328,7 +333,7 @@ async function post(host, path, call) {
     }
 }
 async function readHeadPipelineId(ref, context) {
-    const node = await readMergeRequest(ref, 'headPipeline { id }', context);
+    const node = await readGitLabMergeRequest(ref, 'headPipeline { id }', context);
     const id = lastSegment(asString(asRecord(node['headPipeline'])?.['id']));
     return id && /^\d+$/u.test(id) ? id : undefined;
 }
@@ -344,7 +349,7 @@ async function reply(ref, input, context) {
     return createNote(ref, {
         query: 'mutation($noteable: NoteableID!, $discussion: DiscussionID!, $body: String!) { ' +
             'createNote(input: {noteableId: $noteable, discussionId: $discussion, body: $body}) { ' +
-            `errors note { discussion { ${THREAD_FIELDS} } } } }`,
+            `errors note { discussion { ${GITLAB_THREAD_FIELDS} } } } }`,
         variables: { noteable, discussion, body: input.body },
     }, context);
 }
@@ -353,7 +358,7 @@ async function comment(ref, body, context) {
     return createNote(ref, {
         query: 'mutation($noteable: NoteableID!, $body: String!) { ' +
             'createNote(input: {noteableId: $noteable, body: $body}) { ' +
-            `errors note { discussion { ${THREAD_FIELDS} } } } }`,
+            `errors note { discussion { ${GITLAB_THREAD_FIELDS} } } } }`,
         variables: { noteable, body },
     }, context);
 }
@@ -363,16 +368,16 @@ async function createNote(ref, document, context) {
     // A body of quick actions only runs them and keeps no note.
     if (!note)
         throw new CodeHostRequestError('upstream', 'GitLab ran the quick actions and kept no comment');
-    return toDiscussion(asRecord(note['discussion']));
+    return gitLabDiscussion(asRecord(note['discussion']));
 }
 async function resolve(ref, input, context) {
     const outcome = await graphql(ref, {
         query: 'mutation($id: DiscussionID!, $resolve: Boolean!) { ' +
             'discussionToggleResolve(input: {id: $id, resolve: $resolve}) { ' +
-            `errors discussion { ${THREAD_FIELDS} } } }`,
+            `errors discussion { ${GITLAB_THREAD_FIELDS} } } }`,
         variables: { id: discussionGid(input.discussionId), resolve: input.resolved },
     }, context);
-    return toDiscussion(asRecord(mutationPayload(outcome, 'discussionToggleResolve')['discussion']));
+    return gitLabDiscussion(asRecord(mutationPayload(outcome, 'discussionToggleResolve')['discussion']));
 }
 function discussionGid(discussionId) {
     if (!DISCUSSION_ID.test(discussionId))
@@ -381,7 +386,7 @@ function discussionGid(discussionId) {
 }
 /** The merge request's global id, which createNote takes instead of the project and iid. */
 async function readNoteableId(ref, context) {
-    const id = asString((await readMergeRequest(ref, 'id', context))['id']);
+    const id = asString((await readGitLabMergeRequest(ref, 'id', context))['id']);
     if (!id)
         throw new CodeHostRequestError('not_found', 'GitLab has no such merge request');
     return id;
@@ -405,14 +410,22 @@ async function update(ref, input, context) {
         await callApi(context.call, {
             host: ref.host,
             method: 'PUT',
-            path: mergeRequestApiPath(ref),
+            path: gitLabMergeRequestPath(ref),
             fields,
         });
     }
     if (change.draft !== undefined && change.title === undefined)
         await setDraft(ref, change.draft, context);
+    await updateReviewers(ref, change, context);
+}
+/** Adds, takes off, then asks again: someone added and asked again in one change gets both. */
+async function updateReviewers(ref, change, context) {
     if (change.addReviewers && change.addReviewers.length > 0)
-        await addReviewers(ref, change.addReviewers, context);
+        await setReviewers(ref, { usernames: change.addReviewers, mode: 'APPEND' }, context);
+    if (change.removeReviewers && change.removeReviewers.length > 0)
+        await setReviewers(ref, { usernames: change.removeReviewers, mode: 'REMOVE' }, context);
+    if (change.rerequestReviewers && change.rerequestReviewers.length > 0)
+        await rerequestReviews(ref, change.rerequestReviewers, context);
 }
 /** The title with GitLab's draft prefix added or removed; unchanged when the state is unknown. */
 function draftTitle(title, draft) {
@@ -432,11 +445,34 @@ async function setDraft(ref, draft, context) {
     mutationPayload(outcome, 'mergeRequestSetDraft');
 }
 /** Usernames go into the query as string literals: glab takes no list variable in a JSON body. */
-async function addReviewers(ref, usernames, context) {
+async function setReviewers(ref, change, context) {
     const outcome = await graphql(ref, 'mutation { mergeRequestSetReviewers(input: {' +
         `projectPath: ${JSON.stringify(ref.projectPath)}, iid: "${String(ref.number)}", ` +
-        `reviewerUsernames: ${gqlStringList(usernames)}, operationMode: APPEND}) { errors } }`, context);
+        `reviewerUsernames: ${gqlStringList(change.usernames)}, operationMode: ${change.mode}}) { errors } }`, context);
     mutationPayload(outcome, 'mergeRequestSetReviewers');
+}
+/**
+ * Asks reviewers to look again. mergeRequestReviewerRereview takes a user's global
+ * id, which the merge request's reviewer list holds; only a reviewer can be asked.
+ */
+async function rerequestReviews(ref, usernames, context) {
+    const node = await readGitLabMergeRequest(ref, 'reviewers(first: 100) { nodes { id username } }', context);
+    const ids = new Map(nodesOf(node['reviewers']).flatMap((user) => {
+        const login = asString(user['username']);
+        const id = asString(user['id']);
+        return login && id ? [[login.toLowerCase(), id]] : [];
+    }));
+    for (const username of usernames) {
+        const userId = ids.get(username.toLowerCase());
+        if (!userId)
+            throw new CodeHostRequestError('invalid', `${username} is not a reviewer of this merge request`);
+        const outcome = await graphql(ref, {
+            query: 'mutation($project: ID!, $iid: String!, $user: UserID!) { ' +
+                'mergeRequestReviewerRereview(input: {projectPath: $project, iid: $iid, userId: $user}) { errors } }',
+            variables: { project: ref.projectPath, iid: String(ref.number), user: userId },
+        }, context);
+        mutationPayload(outcome, 'mergeRequestReviewerRereview');
+    }
 }
 // ---- Reviewers and project defaults ----
 /** Active project members, people only: project and group access tokens are bot users. */

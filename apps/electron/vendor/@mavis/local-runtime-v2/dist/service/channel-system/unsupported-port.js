@@ -62,6 +62,9 @@ export function buildNoChannelCapabilityPort(input) {
             logger.warn({ sessionId, agentName, mode: 'no-im' }, 'Questionnaire IM delivery unavailable: host has no IM capability');
             return 'unavailable';
         },
+        // No IM capability means no entry to rebuild either; recovery sends nothing
+        // on every platform anyway.
+        restoreQuestionnaireAnswerEntry: async () => 'unavailable',
         sendChannelText: async ({ ctx }) => {
             // The cron delivery port gates on isChannelConfigured() first, so this
             // only fires on a race/misuse; keep the stable no-client contract.

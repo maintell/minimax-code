@@ -1,10 +1,12 @@
+import { MiniAppSuggestionApplication } from './miniapp-suggestion-application.js';
 import { getRuntimeBuildEnv, getRuntimeRegion } from '@mavis/config';
-import { createMiniAppLaunchpadService } from './miniapp-launchpad-application.js';
+import { createMiniAppLaunchpadService, miniAppAccountId, } from './miniapp-launchpad-application.js';
 import { LaunchpadApplication } from './launchpad-application.js';
 import { ModelFavoritesPreference } from '../../service/model-system/index.js';
 import { composeProcessLocalApplication } from './process-local-composition.js';
 import { readLocalInstructionSources, createMiniAppIdeasCompletion, } from '../../service/turn-system/index.js';
 import { createRuntimeConversationApplication } from '../conversation/runtime-conversation-application.js';
+import { createRuntimeTaskChildResume } from '../conversation/task-child-resume-composition.js';
 import { RemoteMessageDelivery } from '../conversation/remote-message-delivery.js';
 import { ComposerSendBehaviorPreference, } from '../../service/session-system/index.js';
 import { UndeliveredSideMessages, } from '../conversation/undelivered-side-messages.js';
@@ -36,11 +38,24 @@ export function createRuntimeUserApplications(input) {
         noteUserMessageAccepted: input.noteUserMessageAccepted,
         metrics: input.options.metrics,
         queryCollapseKeys: input.queryCollapseKeys,
+        taskChildResume: createRuntimeTaskChildResume({
+            taskHost: input.options.compatibility.extensionTaskHost,
+            messages: input.sessionSystem.messages.repository,
+            inspection: () => input.owners.turnSystem.inspection,
+            isSessionDeleting: (sessionId) => input.sessionSystem.sessions.deletion.isDeleting(sessionId),
+        }),
     });
     const launchpad = new LaunchpadApplication({
         db: input.options.db,
         deployment: `${getRuntimeRegion()}-${getRuntimeBuildEnv()}`,
         publish: input.publish,
+        suggestions: new MiniAppSuggestionApplication({
+            db: input.options.db,
+            quality: input.owners.turnSystem.turns.miniAppQuality,
+            messages: input.sessionSystem.messages.repository,
+            sessions: input.sessionSystem.sessions.repository,
+        }),
+        createMiniAppCreationObservationSink: input.options.createMiniAppCreationObservationSink,
         suggestIdeas: input.miniAppIdeaModel
             ? {
                 complete: createMiniAppIdeasCompletion(input.miniAppIdeaModel, (id) => input.sessionSystem.sessions.repository.get(id)),
@@ -57,6 +72,7 @@ export function createRuntimeUserApplications(input) {
     });
     return {
         launchpad,
+        refreshMiniAppSuggestionAccount: () => launchpad.setSuggestionAccount(miniAppAccountId(input.options.compatibility.plugin.authContextGetter())),
         services: {
             conversation,
             /** Messages from sessions on other devices (SendRemoteMessage); `auto` follows the composer. */
@@ -110,6 +126,7 @@ export function createRuntimeProcessLocalApplication(input) {
             },
         }),
         ...(input.pptPreview ? { pptPreview: input.pptPreview } : {}),
+        ...(owners.plugin.appearance ? { pluginAppearance: owners.plugin.appearance } : {}),
     };
 }
 //# sourceMappingURL=runtime-user-applications.js.map

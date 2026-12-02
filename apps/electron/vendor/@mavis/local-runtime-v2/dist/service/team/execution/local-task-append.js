@@ -2,8 +2,8 @@ import { randomUUID } from 'node:crypto';
 import { ConversationTurnRejectedError, isRuntimeConversationShutdownError, isRuntimeConversationUnavailableError, } from '@mavis/conversation-contract';
 import { createBackgroundTaskId, isTerminalTaskStatus, } from '../../../infra/legacy-db/background-task-contracts.js';
 import { taskIdFromTurnId, taskTurnId, isSubagentConcurrencyLimitRejection, localTaskAdmissionFailure, readTaskOccupancy, SUBAGENT_CONCURRENCY_LIMIT_ERROR_CODE, } from '../../background-bash/index.js';
-import { isLocalDirectTaskPurpose } from '../../session-system/index.js';
-import { admitAppendActivation, createAppendTaskRow, persistActivatedAppendAdmissionFailure, registerAppendCompletion, } from './local-task-append-lifecycle.js';
+import { isDirectTaskChildSession } from './direct-task-child.js';
+import { AppendRowPersistError, confirmOwnerFollowedAppend, findOwnerSubagentTask, markOwnerFollowedAppend, openAppendActivation, unmarkOwnerFollowedAppend, } from './local-task-append-lifecycle.js';
 /**
  * Failure contract of `task_append`. The code/status pair is what the desktop
  * tool renders back to the model, so it stays stable and enumerated.
@@ -76,8 +76,21 @@ async function appendLocalTask(args) {
     const candidateTaskId = createBackgroundTaskId();
     const requestedTurnId = taskTurnId(candidateTaskId);
     let admittedTaskId;
-    let createdCandidateTaskRow = false;
-    let admission;
+    // The row a steered `preDelivery` joined and the owner-followed mark this call
+    // wrote on it, kept so the mark can be settled once the call resolves.
+    let joined;
+    // Claim, row and terminal write are the shared append activation; this caller
+    // keeps only the Turn-id mapping check and its own error contract.
+    const activation = openAppendActivation({
+        host,
+        taskId: candidateTaskId,
+        turnId: requestedTurnId,
+        sourceTask,
+        childSessionId,
+        ownerSessionId: toolCtx.sessionId,
+        ...(toolCtx.turnId ? { parentTurnId: toolCtx.turnId } : {}),
+        ...(toolCtx.toolCallId ? { toolCallId: toolCtx.toolCallId } : {}),
+    });
     let steered;
     try {
         steered = await steerChild({
@@ -95,6 +108,20 @@ async function appendLocalTask(args) {
                             childSessionId,
                             sourceTaskId,
                         });
+                        // A round the user is driving from the child Session ends without
+                        // waking anybody; this call told the owner to wait for the wake-up,
+                        // so the round it joined has to deliver one after all.
+                        const markedAtMs = await markOwnerFollowedAppend({
+                            host,
+                            taskId: admittedTaskId,
+                            childSessionId,
+                            turnId,
+                        });
+                        joined = {
+                            taskId: admittedTaskId,
+                            turnId,
+                            ...(markedAtMs !== undefined ? { markedAtMs } : {}),
+                        };
                         return;
                     }
                     // The activation admission has not registered a controller yet. A
@@ -102,43 +129,31 @@ async function appendLocalTask(args) {
                     if (turnId !== requestedTurnId || taskIdFromTurnId(turnId) !== candidateTaskId) {
                         throw appendError(`task_append could not map the activated Turn back to a task: ${turnId}`, { status: 409, code: 'TASK_APPEND_ACTIVE_TURN_UNMAPPED', taskId: sourceTaskId });
                     }
-                    // Claimed before the row exists, so a Session stop cascade can stop it.
-                    admission = admitAppendActivation(host, candidateTaskId, childSessionId);
                     try {
-                        await createAppendTaskRow({
-                            host,
-                            taskId: candidateTaskId,
-                            turnId: requestedTurnId,
-                            sourceTask,
-                            childSessionId,
-                            toolCtx,
-                        });
-                        createdCandidateTaskRow = true;
-                        admittedTaskId = candidateTaskId;
+                        await activation.accept();
                     }
                     catch (error) {
-                        admission.release('row_persist_failed');
-                        host.matrixLogger?.warn({ sessionId: childSessionId, turnId: requestedTurnId }, `task_append could not persist task ${candidateTaskId} before Turn delivery: ${error instanceof Error ? error.message : String(error)}`);
-                        throw appendError(`task_append could not persist its task row before Turn delivery: ${error instanceof Error ? error.message : String(error)}`, { status: 500, code: 'TASK_APPEND_PERSIST_FAILED', taskId: sourceTaskId });
+                        // Only a row that could not be persisted is this caller's 500; a
+                        // claim the Runtime refused (shutdown) keeps its own contract.
+                        if (!(error instanceof AppendRowPersistError))
+                            throw error;
+                        throw appendError(`task_append could not persist its task row before Turn delivery: ${error.message}`, { status: 500, code: 'TASK_APPEND_PERSIST_FAILED', taskId: sourceTaskId });
                     }
+                    admittedTaskId = candidateTaskId;
                 },
             },
         });
     }
     catch (error) {
-        if (createdCandidateTaskRow) {
-            await persistActivatedAppendAdmissionFailure({
-                host,
-                taskId: candidateTaskId,
-                childSessionId,
-                turnId: requestedTurnId,
-                error,
-            });
-        }
-        // After the terminal write above, the order the cascade's re-read relies on.
-        admission?.release('activation_failed');
+        // The steer never reached the marked row — `ingress.steer` rejects any
+        // undelivered answer — so the promise of a wake-up goes with it.
+        await settleOwnerFollowedMark({ host, joined, childSessionId });
+        await activation.fail(error);
         throw error;
     }
+    // A steered `preDelivery` that then fell back to a new round marked a row this
+    // call did not join; only a steered answer naming that same Turn keeps the mark.
+    await settleOwnerFollowedMark({ host, joined, childSessionId, steered });
     if (steered.mode === 'duplicate') {
         return {
             taskId: await resolveActiveTaskId(host, steered.turnId, {
@@ -160,15 +175,7 @@ async function appendLocalTask(args) {
         });
     }
     if (steered.mode === 'activated') {
-        registerAppendCompletion({
-            host,
-            taskId: admittedTaskId,
-            turnId: steered.turnId,
-            childSessionId,
-            completion: steered.completion,
-            sourceTask,
-            admission,
-        });
+        activation.registerCompletion({ turnId: steered.turnId, completion: steered.completion });
     }
     return {
         taskId: admittedTaskId,
@@ -176,6 +183,32 @@ async function appendLocalTask(args) {
         subSessionId: childSessionId,
         subTurnId: steered.turnId,
     };
+}
+/**
+ * Settles the owner-followed mark of the row a steered `preDelivery` joined. When
+ * the steer landed on that same Turn the mark is confirmed as this call's own, so
+ * another call that marked the row and then failed cannot take it back. Otherwise
+ * the mark is taken back, but only if this call wrote it: a mark left on a round
+ * nothing steered into would wake the owner once more for a round the user is
+ * already reading, while a mark another call wrote still promises that call's
+ * wake-up.
+ */
+async function settleOwnerFollowedMark(input) {
+    const { host, joined, childSessionId, steered } = input;
+    if (!joined)
+        return;
+    const round = { host, taskId: joined.taskId, childSessionId, turnId: joined.turnId };
+    if (steered?.mode === 'steered' && steered.turnId === joined.turnId) {
+        await confirmOwnerFollowedAppend({ ...round, markedAtMs: joined.markedAtMs });
+        return;
+    }
+    if (joined.markedAtMs === undefined)
+        return;
+    await unmarkOwnerFollowedAppend({
+        ...round,
+        markedAtMs: joined.markedAtMs,
+        reason: steered ? `steer_${steered.mode}_${steered.turnId}` : 'steer_rejected',
+    });
 }
 function requireAppendConversation(host, sourceTaskId) {
     if (!host.runtimeConversation) {
@@ -242,10 +275,7 @@ async function getChildSession(conversation, childSessionId, sourceTaskId) {
  * describe a caller-owned, unarchived direct task child.
  */
 function requireDirectTaskChild(child, toolCtx, sourceTaskId) {
-    const isDirectTaskChild = child.parentSessionId === toolCtx.sessionId &&
-        child.sessionType === 'branch' &&
-        child.sessionKind === 'task' &&
-        isLocalDirectTaskPurpose(child.purpose);
+    const isDirectTaskChild = child.parentSessionId === toolCtx.sessionId && isDirectTaskChildSession(child);
     if (!isDirectTaskChild) {
         throw appendError(`Task child session is not a direct task child of this session: ${child.sessionId}`, { status: 409, code: 'TASK_CHILD_INVALID', taskId: sourceTaskId });
     }
@@ -298,24 +328,52 @@ async function steerChild(args) {
 function appendIdempotencyKey(toolCtx) {
     return `task-append:${toolCtx.turnId}:${toolCtx.toolCallId ?? randomUUID()}`;
 }
+/** The statuses a live append round can be in; `isMappableActiveTask` allows no others. */
+const ACTIVE_TASK_STATUSES = ['queued', 'running', 'stopping'];
+/** Bound on the terminal-inclusive `subTurnId` walk; past it the Turn is unmappable. */
+const TERMINAL_SUBTURN_LOOKUP_MAX_PAGES = 20;
+/** The ownership checks a candidate row must pass, whichever lookup found it. */
+function isMappableActiveTask(task, context) {
+    return (task !== undefined &&
+        task.ownerSessionId === context.toolCtx.sessionId &&
+        task.kind === 'subagent' &&
+        task.metadata?.childSessionId === context.childSessionId &&
+        (context.allowTerminal === true || !isTerminalTaskStatus(task.status)));
+}
+/**
+ * The row that recorded this exact Turn as its own round. Needed because a
+ * user-resumed round may run under the client's Turn id, which carries no
+ * `turn_task_bg_` prefix to decode. Scoped to the caller's own subagent rows and
+ * re-checked by `isMappableActiveTask`, so a row of another Session or child can
+ * never be reached through this path.
+ */
+async function findTaskBySubTurnId(host, turnId, context) {
+    const match = await findOwnerSubagentTask(host, context.toolCtx.sessionId, (task) => task.metadata?.subTurnId === turnId && isMappableActiveTask(task, context), 
+    // A live mapping only ever names a row that has not ended, so the terminal
+    // rows — the bulk of an owner's history — are left out by the repository
+    // instead of being read, decoded and sorted page after page. The terminal
+    // fallback is the one walk that still has to see them, and it is bounded.
+    context.allowTerminal === true
+        ? { maxPages: TERMINAL_SUBTURN_LOOKUP_MAX_PAGES }
+        : { statuses: ACTIVE_TASK_STATUSES });
+    return match?.taskId;
+}
 /**
  * §7.2/§7.3: the returned Turn id is only a reversible index. The task row read
  * by primary key stays authoritative, and a Turn that cannot be mapped to a
  * runnable task row of this caller and child is rejected rather than guessed.
+ * A Turn whose id is not the `turn_task_bg_` form falls back to the row that
+ * recorded it in `metadata.subTurnId`, under the very same ownership checks.
  */
 async function resolveActiveTaskId(host, turnId, context) {
     const activeTaskId = taskIdFromTurnId(turnId);
     const activeTask = activeTaskId ? await host.backgroundTaskService.get(activeTaskId) : undefined;
-    const mapped = activeTaskId !== undefined &&
-        activeTask !== undefined &&
-        activeTask.ownerSessionId === context.toolCtx.sessionId &&
-        activeTask.kind === 'subagent' &&
-        activeTask.metadata?.childSessionId === context.childSessionId &&
-        (context.allowTerminal || !isTerminalTaskStatus(activeTask.status));
-    if (!mapped || activeTaskId === undefined) {
-        throw appendError(`task_append could not map the active Turn to a task of this session: ${turnId}`, { status: 409, code: 'TASK_APPEND_ACTIVE_TURN_UNMAPPED', taskId: context.sourceTaskId });
-    }
-    return activeTaskId;
+    if (activeTaskId !== undefined && isMappableActiveTask(activeTask, context))
+        return activeTaskId;
+    const bySubTurnId = await findTaskBySubTurnId(host, turnId, context);
+    if (bySubTurnId)
+        return bySubTurnId;
+    throw appendError(`task_append could not map the active Turn to a task of this session: ${turnId}`, { status: 409, code: 'TASK_APPEND_ACTIVE_TURN_UNMAPPED', taskId: context.sourceTaskId });
 }
 function toAppendFailure(error, sourceTaskId, occupancy) {
     if (error instanceof LocalTaskAppendError)

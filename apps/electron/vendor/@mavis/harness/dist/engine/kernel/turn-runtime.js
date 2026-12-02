@@ -38,6 +38,8 @@ function createToolCatalogSource(options) {
                 llmModel: input.llmModel,
                 effectivePluginSkills: input.effectivePluginSkills,
                 userText: input.userText,
+                hostCapabilityNeedsTools: input.hostCapabilityNeedsTools === true,
+                ...(input.computerUseGrantable === true ? { computerUseGrantable: true } : {}),
                 ptc: options.ptc,
                 writePtcReturnArtifact: options.writePtcReturnArtifact,
                 // The one receipt store this Runtime shares: the gate below, the preload
@@ -127,6 +129,7 @@ function turnToolCatalogFacts(input) {
         ...(input.agentProfile ? { agentProfile: input.agentProfile } : {}),
         ...(input.ptcEnabled ? { ptcEnabled: true } : {}),
         ...(input.advisorBound ? { advisorBound: true } : {}),
+        ...(input.remindersOff?.length ? { remindersOff: input.remindersOff } : {}),
     };
 }
 /** Host policy and capabilities shared by every Turn. */

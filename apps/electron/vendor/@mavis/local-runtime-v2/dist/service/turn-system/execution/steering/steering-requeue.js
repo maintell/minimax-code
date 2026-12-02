@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { basename } from 'node:path';
+import { isSameQuestionnaireReplyTarget } from '../../../questionnaire/index.js';
 import { createUserMessageId, isQueueMessageSource } from '../../../session-system/index.js';
 import { isTeardownDurableSteeringProducer } from '@mavis/harness';
 import { queueModelFromAgentHost } from '../../agent-host/index.js';
@@ -42,7 +43,7 @@ export function createSteeringRequeue(options) {
                 return;
             }
             const committed = await persistRequeue(options, retry.batch, retry.messages);
-            if (committed > 0) {
+            if (committed) {
                 pending.delete(key);
                 markSettled(settled, retry.batch, key);
                 // Only the exit-close lane wakes dispatch. A teardown batch that fell
@@ -317,42 +318,57 @@ function withoutCommitted(messages, committedIdentities) {
     });
 }
 async function persistRequeue(options, batch, messages) {
-    let committed = 0;
     try {
         const session = await options.queue.requireMutableSession(batch.sessionId);
-        const input = withImOrigin(toBatchRequeueInput(batch, session.agentName, messages), messages);
-        const result = await options.queue.enqueue(input);
-        if (result === undefined)
+        const groups = requeueGroups(batch, messages);
+        // `queuePlacement: 'front'` prepends, so the groups go in last-first and the
+        // batch lands back in its original send order.
+        const ordered = [...groups].reverse();
+        const inputs = ordered.map((group) => withGroupOrigin(toGroupRequeueInput(batch, session.agentName, group), group));
+        // One transaction for the whole split: either every group is durable in send
+        // order, or nothing is persisted and the batch stays on the pending/drain
+        // retry lanes — the same all-or-nothing shape an unsplit batch has today.
+        // Enqueueing group by group would expose an already written suffix to a
+        // claim while the earlier groups still live only in memory, and the retry
+        // would then replay a claimed row into a unique-key conflict.
+        //
+        // The Stop-shaped pause is written in that same transaction, after every
+        // item: an abort that pauses settlement — a user stop, or leaving the
+        // conversation (TUI `/clear`, switching Sessions), which still stops the
+        // live Turn — must not leave any member visible without its pause.
+        // Settlement may have judged the pause over an empty queue before this
+        // detached requeue landed, and a member claimable in that window would
+        // auto-dispatch the instruction the user just stopped or walked away from.
+        // `pausesQueueOnAbort` is the predicate settlement uses, so the two
+        // decisions cannot diverge, and exit-close batches never carry an
+        // abortReason so the wake lane is unaffected.
+        const persisted = await options.queue.enqueueBatch({
+            inputs,
+            ...(pausesQueueOnAbort(batch.abortReason)
+                ? {
+                    pause: {
+                        sessionId: batch.sessionId,
+                        cause: 'user-stop',
+                        triggerTurnId: batch.turnId,
+                    },
+                }
+                : {}),
+        });
+        if (persisted.length !== inputs.length) {
             throw new Error('Immediate-send batch enqueue rejected');
-        // An abort that pauses settlement — a user stop, or leaving the conversation
-        // (TUI `/clear`, switching Sessions), which still stops the live Turn — must
-        // leave the queue paused when its steering falls back to the queue, exactly
-        // like settling over pending items: settlement may have judged the pause with
-        // an empty queue before this detached requeue landed, and without the pause a
-        // later wake (e.g. a dependency release) would auto-dispatch an instruction
-        // the user just stopped or walked away from. `pausesQueueOnAbort` is the
-        // predicate settlement uses, so the two decisions cannot diverge. Exit-close
-        // batches never carry an abortReason, so the wake lane is unaffected. A pause
-        // failure keeps this persist uncommitted so the batch stays on the
-        // pending/drain retry lanes — the enqueued row is durable and a retried
-        // enqueue of the same identity is absorbed by the queue's clientRequestId
-        // replay / itemId restore, so the replay costs one write and buys back the
-        // lost pause. Pausing real queued items at settlement stays with the
-        // execution coordinator.
-        if (pausesQueueOnAbort(batch.abortReason)) {
-            await options.queue.pauseIfPending({
-                sessionId: batch.sessionId,
-                cause: 'user-stop',
-                triggerTurnId: batch.turnId,
-            });
         }
-        committed = 1;
-        options.logger?.info?.({
-            ...laneLogFields(batch, messages),
-            route: 'requeue',
-            source: input.source,
-            channelContext: input.message.channelContext !== undefined,
-        }, 'Unconsumed steering returned to the Session queue');
+        for (const [index, group] of ordered.entries()) {
+            const input = inputs[index];
+            options.logger?.info?.({
+                ...laneLogFields(batch, group.messages),
+                route: 'requeue',
+                source: input.source,
+                channelContext: input.message.channelContext !== undefined,
+                memberCount: group.messages.length,
+                groupCount: groups.length,
+            }, 'Unconsumed steering returned to the Session queue');
+        }
+        return true;
     }
     catch (error) {
         // Keep this admitted batch in memory for a later hand-off/drain retry.
@@ -363,41 +379,29 @@ async function persistRequeue(options, batch, messages) {
             producerIds: messages.map((message) => message.producerId),
             error: `${error}`,
         }, 'Aborted Turn steering could not be returned to the Session queue');
+        return false;
     }
-    return committed;
 }
-function batchIdentity(batch, messages) {
+/**
+ * One requeue group's durable identity. An unsplit batch keeps exactly the
+ * historical value; a split batch folds the group's ordinal in so two groups of
+ * the same Turn can never collide on one `clientRequestId` (which would make a
+ * later group's enqueue replay an earlier group's row instead of inserting its own).
+ */
+function batchIdentity(batch, messages, ordinal) {
     return `steer-batch:${createHash('sha256')
         .update(JSON.stringify([
         batch.sessionId,
         batch.turnId,
         messages.map((message) => [message.producerId, message.idempotencyKey]),
+        ...(ordinal === undefined ? [] : [ordinal]),
     ]))
         .digest('hex')}`;
 }
-function toBatchRequeueInput(batch, agentName, messages) {
-    const id = batchIdentity(batch, messages);
-    const members = messages.map((message) => {
-        const input = toRequeueInput(batch.sessionId, agentName, message);
-        const messageKey = message.messageKey ?? `steer:${message.producerId}:${message.idempotencyKey}`;
-        return {
-            message: input.message,
-            userMessageId: message.userMessageId ?? createUserMessageId({ sessionId: batch.sessionId, messageKey }),
-            messageKey,
-            ...(message.unstartedFromTurnIds?.length
-                ? { unstartedFromTurnIds: message.unstartedFromTurnIds }
-                : {}),
-            unconsumedFromTurnIds: [...new Set([...(message.unconsumedFromTurnIds ?? []), batch.turnId])],
-            ...(message.queueClaim ? { queueClaim: message.queueClaim } : {}),
-            createdAt: message.createdAt ?? Date.now(),
-            ...(message.sourceMessageId ? { sourceMessageId: message.sourceMessageId } : {}),
-            provenance: {
-                ...message.provenance,
-                source: isQueueMessageSource(message.provenance.source) ? message.provenance.source : 'api',
-            },
-            ...(input.model ? { model: input.model } : {}),
-        };
-    });
+function toGroupRequeueInput(batch, agentName, group) {
+    const id = group.identity;
+    const messages = group.messages;
+    const members = messages.map((message) => toRequeueMember(batch, agentName, group, message));
     const first = members[0];
     const model = [...members].reverse().find((member) => member.model)?.model;
     return {
@@ -412,44 +416,182 @@ function toBatchRequeueInput(batch, agentName, messages) {
         ...(model ? { model } : {}),
     };
 }
+/** The identity, claim and timing facts one requeued member keeps. */
+function requeueMemberIdentity(batch, message) {
+    const messageKey = message.messageKey ?? `steer:${message.producerId}:${message.idempotencyKey}`;
+    return {
+        userMessageId: message.userMessageId ?? createUserMessageId({ sessionId: batch.sessionId, messageKey }),
+        messageKey,
+        ...(message.unstartedFromTurnIds?.length
+            ? { unstartedFromTurnIds: message.unstartedFromTurnIds }
+            : {}),
+        unconsumedFromTurnIds: [...new Set([...(message.unconsumedFromTurnIds ?? []), batch.turnId])],
+        ...(message.queueClaim ? { queueClaim: message.queueClaim } : {}),
+        createdAt: message.createdAt ?? Date.now(),
+        ...(message.sourceMessageId ? { sourceMessageId: message.sourceMessageId } : {}),
+    };
+}
+function toRequeueMember(batch, agentName, group, message) {
+    // Every member keeps its own channel context on its own message: the canonical
+    // input of the next Turn is built from the member message, not from the member
+    // provenance, so a provenance-only context would be lost. A group with no IM
+    // origin gets none, so a desktop batch cannot answer in a member's chat.
+    const input = toRequeueInput(batch.sessionId, agentName, message, group.origin ? memberChannelContext(message) : undefined);
+    return {
+        message: input.message,
+        ...requeueMemberIdentity(batch, message),
+        provenance: {
+            ...message.provenance,
+            source: isQueueMessageSource(message.provenance.source) ? message.provenance.source : 'api',
+        },
+        ...(input.model ? { model: input.model } : {}),
+    };
+}
 /**
- * Where the requeued batch replies. When every member came from the same IM
- * chat (merged `channel-steer` follow-ups) it keeps that channel source and
- * context, so the follow-up Turn answers in IM like an IM submit would. Any
- * other batch, including a mixed one, keeps the composer / Mini App source.
+ * Splits one discard into the Queue items it must become.
+ *
+ * Only a batch that carries an IM AskUser v2 answer is split, and only by
+ * consecutive reply target: such an answer must reach its own chat/thread
+ * instead of riding a batch whose envelope would broadcast desktop input to
+ * IM (or an IM answer to the desktop). Every other batch — including a batch
+ * of merged `channel-steer` follow-ups — keeps the historical single-item
+ * projection, mixed or not.
  */
-function withImOrigin(input, messages) {
-    const origin = sharedChannelOrigin(messages);
-    if (!origin)
-        return input;
+function requeueGroups(batch, messages) {
+    if (!messages.some(isImQuestionnaireAnswer)) {
+        return [
+            {
+                identity: batchIdentity(batch, messages),
+                messages,
+                origin: sharedChannelOrigin(messages),
+            },
+        ];
+    }
+    const groups = [];
+    for (const message of messages) {
+        const target = memberChannelContext(message);
+        const current = groups.at(-1);
+        if (current && isSameTarget(current.target, target)) {
+            current.messages.push(message);
+            continue;
+        }
+        groups.push({ messages: [message], ...(target ? { target } : {}) });
+    }
+    const split = groups.length > 1;
+    return groups.map((group, ordinal) => ({
+        identity: batchIdentity(batch, group.messages, split ? ordinal : undefined),
+        messages: group.messages,
+        origin: sharedChannelOrigin(group.messages),
+    }));
+}
+/** An AskUser v2 answer whose questionnaire record carried an IM origin. */
+function isImQuestionnaireAnswer(message) {
+    return (message.provenance.source === 'questionnaire' && memberChannelContext(message) !== undefined);
+}
+/**
+ * The Queue-level IM origin of one member, from the same projection an IM
+ * submit uses. AskUser v2 answers carry it on the message; IM follow-ups
+ * carry it on both the message and the provenance.
+ *
+ * The message's own context is the base, because that is the carrier the
+ * answer delivery writes and the only one that holds the optional reply fields
+ * (thread, source message, context token, channel aliases):
+ * `toQueueChannelContext` reads those from the provenance alone, and otherwise
+ * spreads the whole `sourceContext` — which for an answer is where the answer
+ * origin lives, and an origin is not a channel field. The projection still
+ * decides the identity fields and whether the member has a usable IM target
+ * at all, so an incomplete context yields no origin rather than a partial one.
+ */
+function memberChannelContext(message) {
+    const identity = toQueueChannelContext({
+        input: message.message,
+        provenance: message.provenance,
+    });
+    const own = message.message.channelContext;
+    if (!identity || !own)
+        return identity;
+    return {
+        ...own,
+        platform: identity.platform,
+        chatType: identity.chatType,
+        chatId: identity.chatId,
+        senderId: identity.senderId,
+        clientName: identity.clientName,
+        ...(identity.targetAgentId ? { targetAgentId: identity.targetAgentId } : {}),
+    };
+}
+function isSameTarget(left, right) {
+    if (!left || !right)
+        return left === right;
+    // The ONE reply-target rule (platform + client + chat + normalized thread, a
+    // blank thread being the conversation root), shared with the questionnaire
+    // answer routing and the persisted lookup.
+    return isSameQuestionnaireReplyTarget(left, right);
+}
+/**
+ * Where a requeued group replies. When every member came from the same IM chat
+ * the group keeps that channel source and context, so the follow-up Turn answers
+ * in IM like an IM submit would; an AskUser v2 answer keeps `questionnaire`
+ * instead, so it is never replayed as an ordinary IM message. Any other group,
+ * including a mixed one, keeps the composer / Mini App source and no IM target.
+ */
+function withGroupOrigin(input, group) {
+    const origin = group.origin;
+    if (!origin) {
+        // No shared IM target: a single-member group would otherwise still carry
+        // its own context onto the envelope and answer in IM for a desktop batch.
+        if (input.message.channelContext === undefined)
+            return input;
+        const { channelContext: _dropped, ...message } = input.message;
+        void _dropped;
+        return { ...input, message };
+    }
     return {
         ...input,
         source: origin.source,
         message: { ...input.message, channelContext: origin.channelContext },
     };
 }
+/**
+ * The one reply target of a requeue group, checked member by member.
+ *
+ * Merged `channel-steer` follow-ups keep their channel source; an AskUser v2
+ * answer keeps `questionnaire`, which routing already resolves back to its IM
+ * chat, so a requeued answer never poses as an ordinary IM message. A group
+ * that cannot name one source and one chat has no IM origin at all.
+ */
 function sharedChannelOrigin(messages) {
-    const source = messages[0]?.provenance.source;
-    if (!source?.startsWith('channel:') || !isQueueMessageSource(source))
+    const source = sharedOriginSource(messages);
+    if (!source)
         return undefined;
-    const contexts = messages.map((message) => message.provenance.source === source
-        ? toQueueChannelContext({ input: message.message, provenance: message.provenance })
-        : undefined);
+    const contexts = messages.map(memberChannelContext);
     const [firstContext] = contexts;
     // The latest IM event carries the freshest reply context (message id, token).
     const latestContext = contexts.at(-1);
     if (!firstContext ||
         !latestContext ||
-        contexts.some((context) => !context || !isSameChat(context, firstContext))) {
+        contexts.some((context) => !context || !isSameQuestionnaireReplyTarget(context, firstContext))) {
         return undefined;
     }
     return { source, channelContext: latestContext };
 }
-function isSameChat(left, right) {
-    return (left.platform === right.platform &&
-        left.clientName === right.clientName &&
-        left.chatId === right.chatId &&
-        (left.threadId ?? '') === (right.threadId ?? ''));
+/**
+ * The envelope source of a group whose every member belongs to IM: one shared
+ * `channel:*` source, plus AskUser v2 answers, and nothing else. A composer,
+ * Mini App or machine member has no IM envelope to contribute.
+ */
+function sharedOriginSource(messages) {
+    const sources = new Set(messages.map((message) => message.provenance.source));
+    const channelSources = [...sources].filter((source) => source.startsWith('channel:'));
+    const hasAnswer = sources.has('questionnaire');
+    if (channelSources.length > 1)
+        return undefined;
+    if (sources.size !== channelSources.length + (hasAnswer ? 1 : 0))
+        return undefined;
+    if (hasAnswer)
+        return 'questionnaire';
+    const [only] = channelSources;
+    return only !== undefined && isQueueMessageSource(only) ? only : undefined;
 }
 /**
  * Requeued user steering is the user's own composer input, except a batch of only Mini App text:
@@ -457,6 +599,15 @@ function isSameChat(left, right) {
  */
 function requeueSource(messages) {
     return messages.every((message) => message.provenance.source === 'miniapp') ? 'miniapp' : 'api';
+}
+/**
+ * Dispatch reads the Remote Control mark only from the queued message, so a turn sent from the
+ * phone stays one when it runs again: no card the phone cannot show. A merged batch is the phone's
+ * only when every member came from it: a message typed on this computer means the user is here, so
+ * that turn may still stop for the card.
+ */
+function remoteControlMark(remote) {
+    return remote ? { remoteControl: true } : {};
 }
 function batchQueueMessage(members) {
     if (members.length === 1)
@@ -467,6 +618,7 @@ function batchQueueMessage(members) {
         ...(members.some((member) => member.message.computerUse?.enable === true)
             ? { computerUse: { enable: true } }
             : {}),
+        ...remoteControlMark(members.every((member) => member.message.remoteControl === true)),
         hideUserMessage: members.every((member) => member.message.hideUserMessage === true),
         ...(members.some((member) => member.message.displayContent !== undefined)
             ? {
@@ -498,32 +650,36 @@ async function wakeQueueAfterRelease(options, batch) {
         // The requeued items are durable; a later Queue wake retries dispatch.
     }
 }
-function toRequeueInput(sessionId, agentName, message) {
-    const input = message.message;
-    const delivery = message.delivery;
-    const origin = message.provenance.sourceContext?.origin ?? input.origin;
+function toRequeueInput(sessionId, agentName, message, channelContext) {
     return {
         session: { sessionId, agentName },
         ...toRequeueIdentity(message),
         source: 'api',
         queuePlacement: 'front',
-        message: {
-            content: input.text,
-            attachments: (input.attachments ?? []).flatMap(toRequeueAttachment),
-            ...(input.computerUse ? { computerUse: { ...input.computerUse } } : {}),
-            ...(delivery?.hideUserMessage !== undefined
-                ? { hideUserMessage: delivery.hideUserMessage }
-                : {}),
-            ...(delivery?.displayContent !== undefined
-                ? { displayContent: delivery.displayContent }
-                : {}),
-            ...(delivery?.displayAttachments ? { displayAttachments: delivery.displayAttachments } : {}),
-            ...(origin !== undefined ? { origin } : {}),
-            ...(input.quotedMessage ? { quotedMessage: { ...input.quotedMessage } } : {}),
-        },
+        message: toRequeueMessage(message, channelContext),
         // Activation-only delivery stripped the explicit model before the join;
         // the requeued follow-up query must restore the user's choice.
-        ...toRequeueModel(message.requeueModel ?? input.model),
+        ...toRequeueModel(message.requeueModel ?? message.message.model),
+    };
+}
+/** One requeued steer's Queue message, carrying its own IM reply target. */
+function toRequeueMessage(message, channelContext) {
+    const input = message.message;
+    const delivery = message.delivery;
+    const origin = message.provenance.sourceContext?.origin ?? input.origin;
+    return {
+        content: input.text,
+        attachments: (input.attachments ?? []).flatMap(toRequeueAttachment),
+        ...(channelContext ? { channelContext: { ...channelContext } } : {}),
+        ...(input.computerUse ? { computerUse: { ...input.computerUse } } : {}),
+        ...(delivery?.hideUserMessage !== undefined
+            ? { hideUserMessage: delivery.hideUserMessage }
+            : {}),
+        ...(delivery?.displayContent !== undefined ? { displayContent: delivery.displayContent } : {}),
+        ...(delivery?.displayAttachments ? { displayAttachments: delivery.displayAttachments } : {}),
+        ...(origin !== undefined ? { origin } : {}),
+        ...(input.quotedMessage ? { quotedMessage: { ...input.quotedMessage } } : {}),
+        ...remoteControlMark(message.provenance.sourceContext?.remoteControl === true),
     };
 }
 /**

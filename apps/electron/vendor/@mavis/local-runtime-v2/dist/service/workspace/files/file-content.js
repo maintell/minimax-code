@@ -8,6 +8,7 @@ import { officePreviewByteLimit } from '@mavis/shared/office-preview-limits';
 import { TEXT_PREVIEW_TOO_LARGE } from '@mavis/shared/text-preview-limits';
 import { OfficePreviewSizeError, readOfficePreviewFile } from './preview/office-preview-read.js';
 import { MAX_OPEN_FORMAT_PREVIEW_BYTES, readOpenFormatFile } from './preview/open-format-read.js';
+import { isRemoteControlRequest } from '../../../infra/transport/remote-control-request.js';
 import { json, requiredQuery, resolveWorkspacePath, BINARY_EXTENSIONS, TEXT_EXTENSIONS, } from './file-api-shared.js';
 const FATAL_UTF8_DECODER = new TextDecoder('utf-8', { fatal: true });
 // Keep aligned with UI open-format-policy.ts. Text diagrams and RFC 822 mail
@@ -16,8 +17,6 @@ const OPEN_FORMAT_BINARY_EXTENSIONS = new Set('zip rar 7z tar gz tgz bz2 xz ttf 
     .split(' ')
     .map((extension) => `.${extension}`));
 const OPEN_FORMAT_MIME_TYPE = 'application/octet-stream';
-const RC_REQUEST_SOURCE_HEADER = 'X-MCode-Request-Source';
-const RC_REQUEST_SOURCE_VALUE = 'remote-control';
 const RC_FILE_CONTENT_MAX_BYTES_HEADER = 'X-MCode-Remote-Control-File-Content-Max-Bytes';
 const DEFAULT_RC_FILE_CONTENT_MAX_BYTES = 10 * 1024 * 1024;
 const PREVIEW_BINARY_MIME_TYPES = new Map([
@@ -292,7 +291,7 @@ function oversizedPreviewOutcome(error, kind = 'office') {
     };
 }
 export async function remoteControlFileContentLimitResponse(headers, workspace, filePath, { metrics, route }) {
-    if (headers.get(RC_REQUEST_SOURCE_HEADER) !== RC_REQUEST_SOURCE_VALUE)
+    if (!isRemoteControlRequest(headers))
         return undefined;
     const absolute = await resolveWorkspacePath(workspace, filePath);
     if (!absolute)
@@ -309,9 +308,8 @@ export async function remoteControlFileContentLimitResponse(headers, workspace, 
     return remoteControlFileSizeLimitResponse(headers, info.size, metrics, route);
 }
 function remoteControlFileSizeLimitResponse(headers, sizeBytes, metrics, route) {
-    if (!headers || headers.get(RC_REQUEST_SOURCE_HEADER) !== RC_REQUEST_SOURCE_VALUE) {
+    if (!headers || !isRemoteControlRequest(headers))
         return undefined;
-    }
     const maxBytes = readPositiveIntegerHeader(headers, RC_FILE_CONTENT_MAX_BYTES_HEADER) ??
         DEFAULT_RC_FILE_CONTENT_MAX_BYTES;
     if (sizeBytes <= maxBytes)

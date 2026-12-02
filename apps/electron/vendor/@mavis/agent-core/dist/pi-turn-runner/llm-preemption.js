@@ -6,9 +6,6 @@ export function createLLMCallPreemption(options) {
         ...(options?.onResponseDiscarded ? { onResponseDiscarded: options.onResponseDiscarded } : {}),
         ...(options?.onResendFallback ? { onResendFallback: options.onResendFallback } : {}),
         ...(options?.wakeReasons ? { wakeReasons: options.wakeReasons } : {}),
-        ...(options?.interruptedUserMessage
-            ? { interruptedUserMessage: options.interruptedUserMessage }
-            : {}),
         ...(options?.deliversOnToolStart ? { deliversOnToolStart: options.deliversOnToolStart } : {}),
         request: () => target?.preempt() ?? 'not-streaming',
         bind(next) {
@@ -30,7 +27,6 @@ const LLM_CALL_PREEMPTED_AFTER_DELIVERY_NOTICE = 'Your previous response was int
     'Calls that had not started did not run. Tool results that appear earlier in this ' +
     'conversation did complete.';
 const MAX_SUMMARY_BLOCK_CHARS = 800;
-const MAX_INTERRUPTED_MESSAGE_CHARS = 1200;
 const MAX_SUMMARY_CHARS = 2400;
 /** The work a non-user wake reason stands for; an unknown reason is shown as it is. */
 const INTERRUPTED_WORK = {
@@ -41,6 +37,21 @@ const INTERRUPTED_WORK = {
     peer: 'a message from another session',
 };
 export function llmCallPreemptedNotice(input) {
+    if (!input.delivered &&
+        input.wakeReasons?.length &&
+        input.wakeReasons.every((reason) => reason === 'user' || reason === 'user_answer')) {
+        return {
+            role: 'custom',
+            customType: LLM_CALL_PREEMPTED_CUSTOM_TYPE,
+            content: [
+                LLM_CALL_PREEMPTED_NOTICE,
+                // The steered user message carries the host's own "respond first" reminder.
+                'Read the new user message and continue.',
+            ].join('\n\n'),
+            display: false,
+            timestamp: input.timestamp,
+        };
+    }
     const draft = input.discardedSummary
         ? 'What the discarded response was generating (your own unfinished draft, not a new ' +
             `request):\n<discarded_response>\n${input.discardedSummary}\n</discarded_response>`
@@ -51,31 +62,11 @@ export function llmCallPreemptedNotice(input) {
         content: [
             input.delivered ? LLM_CALL_PREEMPTED_AFTER_DELIVERY_NOTICE : LLM_CALL_PREEMPTED_NOTICE,
             owedToUser(input),
-            ...interruptedWork(input.interruptedUserMessage),
             ...(draft ? [draft] : []),
         ].join('\n\n'),
         display: false,
         timestamp: input.timestamp,
     };
-}
-/**
- * The earlier user message next to the new one: what it asked for is checked
- * against what the conversation shows was done, so finished work is not
- * repeated and unfinished work is not dropped.
- */
-function interruptedWork(message) {
-    const text = message?.trim();
-    if (!text)
-        return [];
-    const quoted = clipTo(text, MAX_INTERRUPTED_MESSAGE_CHARS).replaceAll('</interrupted_user_message>', '<\\/interrupted_user_message>');
-    return [
-        'Before the new message you were working on this earlier user message:\n' +
-            `<interrupted_user_message>\n${quoted}\n</interrupted_user_message>\n` +
-            'Check each thing it asked for against what this conversation shows was done. Do not ' +
-            'repeat what is done. Do what is not done yet, including calls in the discarded draft, ' +
-            'which did not run, unless the new message changes or cancels them. Then answer the new ' +
-            'message.',
-    ];
 }
 /** What the model still owes the user before it answers the message that interrupted it. */
 function owedToUser(input) {
@@ -130,7 +121,7 @@ const PREEMPTED = Symbol('llm-call-preempted');
  * half-written tool call. The event handler discards that response by
  * identity and the next steering poll resends.
  */
-export function withLLMCallPreemption(inner, state, nowMs, readWakeReasons, readInterruptedUserMessage) {
+export function withLLMCallPreemption(inner, state, nowMs, readWakeReasons) {
     const base = inner ?? streamSimple;
     return (async (model, context, options) => {
         const controller = new AbortController();
@@ -142,7 +133,6 @@ export function withLLMCallPreemption(inner, state, nowMs, readWakeReasons, read
             callerSignal?.addEventListener('abort', onCallerAbort, { once: true });
         delete state.deliveredInCall;
         const wakeReasons = readWakeReasons?.();
-        const interruptedUserMessage = readInterruptedUserMessage?.();
         let partial;
         let finished = false;
         let preempted = false;
@@ -196,7 +186,6 @@ export function withLLMCallPreemption(inner, state, nowMs, readWakeReasons, read
             state.discarded = {
                 ...(discardedSummary ? { discardedSummary } : {}),
                 ...(wakeReasons ? { wakeReasons } : {}),
-                ...(interruptedUserMessage ? { interruptedUserMessage } : {}),
                 ...(state.deliveredInCall ? { delivered: true } : {}),
             };
             return message;

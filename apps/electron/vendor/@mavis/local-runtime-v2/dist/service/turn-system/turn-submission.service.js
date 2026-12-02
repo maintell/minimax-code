@@ -227,6 +227,7 @@ function toQueueMessage(input) {
         ...(input.clientIntent ? { clientIntent: input.clientIntent } : {}),
         ...(input.provenance.source === 'code_review' ? { source: 'code_review' } : {}),
         ...(channelContext ? { channelContext } : {}),
+        ...(input.provenance.sourceContext?.remoteControl === true ? { remoteControl: true } : {}),
     };
 }
 function toQueueDeliveryMetadata(input) {

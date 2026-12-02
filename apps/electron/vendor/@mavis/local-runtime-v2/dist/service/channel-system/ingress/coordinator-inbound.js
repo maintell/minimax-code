@@ -1,10 +1,13 @@
 /**
  * Coordinator (Bunny) IM admission. A Connection bound to Bunny routes into
- * Bunny's single main conversation, so its inbound surface is deliberately
- * narrower than an ordinary Agent's:
+ * Bunny's single main conversation. On platforms whose binding carries a
+ * creator proof (see {@link coordinatorRequiresCreatorProof}) its inbound
+ * surface is deliberately narrower than an ordinary Agent's:
  *   - only the Bot owner's direct (p2p) messages are admitted; group traffic
  *     never reaches the main conversation (a mention gets a short notice,
  *     anything else is dropped silently);
+ * Telegram has no creator proof and is admitted like an ordinary Agent instead.
+ * On every platform:
  *   - `/new` / `/clear` never create a replacement conversation;
  *   - admitted text carries a one-line origin header so Bunny can tell the
  *     message came from an IM channel rather than the desktop composer.
@@ -18,11 +21,48 @@ export function isCoordinatorAgentName(agentName) {
     return isBunnyAgentName(agentName);
 }
 /**
+ * Platforms whose Bunny binding stores a registration proof of the Bot creator:
+ * Feishu keeps the app-registration `open_id`, WeChat the scanning account's
+ * `ilink_user_id`. Only these run the creator + p2p gate below.
+ *
+ * Telegram is deliberately absent. A BotFather token says nothing about who
+ * owns the bot and the Telegram binding stores no creator (`telegram-store.ts`),
+ * so the creator gate could only ever deny. Product decision (2026-11-23): until
+ * such a proof exists, a Telegram Connection bound to Bunny is admitted exactly
+ * like an ordinary Agent's — Access Control policy, first-DM owner bootstrap and
+ * allow-list, AC group gates — and its replies are delivered like an ordinary
+ * Agent's. Those mechanisms are not identity proof, so IM Computer Use grants
+ * stay unavailable on Telegram. Re-adding Telegram here once a creator proof is
+ * stored restores the strict gate without touching the Telegram transport.
+ */
+const COORDINATOR_CREATOR_PROOF_PLATFORMS = new Set([
+    'feishu',
+    'wechat',
+]);
+/** Whether a coordinator route on `platform` must pass the Bot-creator gate. */
+export function coordinatorRequiresCreatorProof(platform) {
+    return COORDINATOR_CREATOR_PROOF_PLATFORMS.has(platform);
+}
+/**
+ * Inbound gate for a coordinator route. On a creator-proof platform it is the
+ * owner + p2p gate below; on Telegram it admits here, because the ordinary
+ * Agent gates (Access Control + first-DM owner) already ran in preflight.
+ */
+export async function gateCoordinatorInbound(ctx, lane, checkCreator) {
+    if (!coordinatorRequiresCreatorProof(ctx.platform))
+        return undefined;
+    return denyCoordinatorInbound({
+        ctx,
+        lane,
+        checkCreator: checkCreator ? (context) => checkCreator(context, 'inbound') : undefined,
+    });
+}
+/**
  * Owner + p2p gate for a coordinator route. Returns the terminal inbound
  * result when the message must not enter the main conversation, undefined
  * when it may proceed. Missing registration proof fails closed.
  */
-export async function denyCoordinatorInbound(input) {
+async function denyCoordinatorInbound(input) {
     const { ctx, lane, checkCreator } = input;
     const zh = channelPrefersZh(ctx.platform);
     if (!isP2pChat(ctx.chatType)) {
@@ -75,19 +115,25 @@ const PLATFORM_LABEL_EN = {
     wechat: 'WeChat',
 };
 /**
- * One-line origin header prepended to an admitted coordinator message. It is
- * built only after {@link denyCoordinatorInbound} admitted the message, and
- * that gate (by open_id) admits only the verified Bot creator's direct
- * messages, so the sender is always the owner. The platform sender id stays
- * out of the conversation text; the Turn's channelContext still carries it.
+ * One-line origin header prepended to an admitted coordinator message. On a
+ * creator-proof platform it is built only after {@link denyCoordinatorInbound}
+ * admitted the message, and that gate admits only the verified Bot creator's
+ * direct messages, so the sender is the owner. Elsewhere (Telegram) the
+ * ordinary Agent gates admitted it, which proves no identity, so the header
+ * says the sender is unverified instead of claiming the owner. The platform
+ * sender id stays out of the conversation text; the Turn's channelContext
+ * still carries it.
  */
 function coordinatorOriginHeader(ctx) {
+    const verified = coordinatorRequiresCreatorProof(ctx.platform);
     if (channelPrefersZh(ctx.platform)) {
         const chat = isP2pChat(ctx.chatType) ? '私聊' : '群聊';
-        return `[来自${PLATFORM_LABEL_ZH[ctx.platform]} · ${chat} · 发送者：本人]`;
+        const sender = verified ? '本人' : '未验证身份';
+        return `[来自${PLATFORM_LABEL_ZH[ctx.platform]} · ${chat} · 发送者：${sender}]`;
     }
     const chat = isP2pChat(ctx.chatType) ? 'direct message' : 'group chat';
-    return `[From ${PLATFORM_LABEL_EN[ctx.platform]} · ${chat} · sender: owner]`;
+    const sender = verified ? 'owner' : 'unverified';
+    return `[From ${PLATFORM_LABEL_EN[ctx.platform]} · ${chat} · sender: ${sender}]`;
 }
 export function withCoordinatorOrigin(ctx, text) {
     return `${coordinatorOriginHeader(ctx)}\n${text}`;

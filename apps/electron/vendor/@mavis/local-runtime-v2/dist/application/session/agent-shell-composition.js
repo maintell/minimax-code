@@ -2,7 +2,11 @@ import { initializeAgentShellService, bindAgentShellService, } from '../../servi
 export function composeAgentShell(input) {
     const { db, nowMs, composition, bindPermissions, sandboxOperationsFactory } = input;
     const { sessionSystem, preparation } = composition;
-    const agentShell = initializeAgentShellService({ db, nowMs });
+    const agentShell = initializeAgentShellService({
+        db,
+        nowMs,
+        onDiscoveryActivityChanged: input.onDiscoveryActivityChanged,
+    });
     bindAgentShellService(agentShell, {
         sessions: (id) => sessionSystem.sessions.repository.get(id),
         records: sessionSystem.sessions.records,

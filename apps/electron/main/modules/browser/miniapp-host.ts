@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { parseMiniAppHostPublishedState, readMiniAppHostOpenTarget, parseMiniAppHostOpenResponse } from "@mavis/shared/miniapp-surface";
+import { parseMiniAppHostPublishedState, readMiniAppHostOpenTarget, parseMiniAppHostOpenResponse, miniAppPermissionVerdict, MINIAPP_PAGE_ERROR_CODES } from "@mavis/shared/miniapp-surface";
 const MAX_PAGE_SUBSCRIPTIONS = 64;
 const fail = (code) => ({ success: false, code });
 function record(value) {
@@ -32,7 +32,7 @@ export class MiniAppHostBroker {
                 page.navigationRevision = -1;
                 for (const subscription of [...page.subscriptions.values()]) {
                     if (subscription.module === 'navigation')
-                        this.endSubscription(page, subscription, 'not_permitted');
+                        this.endSubscription(page, subscription, 'permission_denied');
                 }
             }
         });
@@ -292,32 +292,33 @@ export class MiniAppHostBroker {
         if (!page.source.isCurrent())
             return 'host_unavailable';
         if (this.options.isNavigationRevoking(page.source.pluginId))
-            return 'not_permitted';
+            return 'permission_denied';
         if (!allowHidden && !page.source.isVisible())
             return 'not_permitted';
-        let enabled = false;
-        let unavailable = false;
+        let grant;
         try {
             const pluginId = page.source.pluginId;
             let read = permissionReads?.get(pluginId);
             if (!read || read.epoch !== epoch) {
-                read = { epoch, result: this.options.isNavigationEnabled(pluginId) };
+                read = { epoch, result: this.options.readNavigationGrant(pluginId) };
                 permissionReads?.set(pluginId, read);
             }
-            enabled = await read.result;
+            grant = await read.result;
         }
         catch {
-            unavailable = true;
+            // A missing grant result is unavailable after the page and revocation checks.
         }
         if (!page.source.isCurrent() || this.pages.get(page.source.page) !== page)
             return 'host_unavailable';
         if (this.options.isNavigationRevoking(page.source.pluginId) ||
-            epoch !== (this.permissionEpochs.get(page.source.pluginId) ?? 0) ||
-            (!allowHidden && !page.source.isVisible()))
+            epoch !== (this.permissionEpochs.get(page.source.pluginId) ?? 0))
+            return 'permission_denied';
+        if (!allowHidden && !page.source.isVisible())
             return 'not_permitted';
-        if (unavailable)
+        if (!grant)
             return 'host_unavailable';
-        return enabled ? null : 'not_permitted';
+        const verdict = miniAppPermissionVerdict(grant);
+        return verdict ? MINIAPP_PAGE_ERROR_CODES[verdict] : null;
     }
     async deliver(page, subscription, permissionReads) {
         const revision = ++subscription.pendingRevision;

@@ -1,7 +1,7 @@
 import { Agent, executeToolCall, } from '@earendil-works/pi-agent-core';
 import { projectAgentMessagesForModel } from './outbound-message-normalizer.js';
 import { resolveMaxImagesPerRequest } from './request-image-limit.js';
-import { failureReason } from './terminal.js';
+import { contentReviewFailureReason, failureReason, toNonPlatformTurnFailureKind, } from './terminal.js';
 import { stripVideoAudioForModel } from './video-audio-strip.js';
 import { omitUnsampleableVideosForModel, PROVIDER_MAX_VIDEOS_PER_REQUEST, PROVIDER_VIDEO_SAMPLE_FPS, } from './video-sampling-guard.js';
 import { newRuntimeTool } from './tools.js';
@@ -163,7 +163,8 @@ function resolveMissingTool(turn, toolCall) {
     });
     if (runtimeTool?.def.name !== toolCall.name)
         return undefined;
-    return newRuntimeTool(runtimeTool, turn.input.toolConfig.context, () => turn.bridge.getActiveAssistantMessageId());
+    turn.metrics?.registerResolvedTool(runtimeTool);
+    return newRuntimeTool(runtimeTool, turn.input.toolConfig.context, () => turn.bridge.getActiveAssistantMessageId(), undefined, (toolCallId, reason) => turn.metrics?.markToolCallRejected(toolCallId, reason));
 }
 /**
  * Pi ends its loop on a provider error, so a response an afterLlmCall hook
@@ -211,14 +212,15 @@ export async function runAgent(agent, turn, convergeAtIdle, emit) {
         }
         if (turn.contentReview.outcome) {
             // 不走 LLM 错误分类：分类结果的 message 可能取自原始错误，只用网关给的中性文案结束。
-            return { kind: 'failed', message: turn.contentReview.message ?? '' };
+            return contentReviewFailureReason(turn.contentReview.message ?? '');
         }
         // A turn-failure hook restored the failure its recovery replaced: the
         // Turn reports that one, not the host error of the repeated call.
         if (turn.recovery.restoredFailure)
             return turn.recovery.restoredFailure.termination;
         if (agent.state.errorMessage && !turn.requestStoppedBeforeSend) {
-            return failureReason(agent.state.errorMessage, turn.metrics.getLLMFailureObservation()?.normalized);
+            const observation = turn.metrics.getLLMFailureObservation();
+            return failureReason(agent.state.errorMessage, observation?.normalized, toNonPlatformTurnFailureKind(observation?.metricKind));
         }
         return undefined;
     }
@@ -242,6 +244,8 @@ async function startAgent(agent, turn, startMode, emit) {
             return agent.continue();
         case 'resume-tool-calls':
             return resumePendingToolCalls(agent, turn, emit);
+        case 'settle-interrupted-tool-calls':
+            return settleInterruptedToolCalls(agent, turn, emit);
         default:
             return agent.prompt([
                 ...(turn.input.beforeUserMessages ?? []),
@@ -283,6 +287,59 @@ async function resumePendingToolCalls(agent, turn, emit) {
     }
     await emit({ type: 'turn_end', message: assistant, toolResults });
     if (turn.input.signal?.aborted || stopsAgent(outcomes))
+        return;
+    await agent.continue();
+}
+const INTERRUPTED_TOOL_CALL_CODE = 'TOOL_CALL_INTERRUPTED_BY_RUN_RESTART';
+const INTERRUPTED_TOOL_CALL_MESSAGE = 'This tool call was interrupted because the run executing it stopped (instance restart or failure). Its result is unknown and it may already have had side effects. Do not replay it automatically; check the current state first when the outcome matters.';
+/**
+ * Settles the tool calls of the last assistant message that have no result
+ * yet: the run executing them stopped, so nobody knows whether they finished.
+ * Each gets an error result saying so, with its original id, instead of being
+ * dropped or run again; then the loop continues and the model decides. The
+ * `tool_execution_end` closes the call's live card; the result enters the
+ * transcript before its `message_end`, so the Host receives it as a
+ * `messageDelta` exactly like a tool batch result.
+ */
+async function settleInterruptedToolCalls(agent, turn, emit) {
+    const { assistant, pending, settled } = pendingToolCalls(agent.state.messages);
+    const anchor = turn.input.resumeAssistantMessageId;
+    if (anchor) {
+        turn.bridge.resumeAssistantMessage({ msgId: anchor, assistant, toolResults: settled });
+    }
+    const toolResults = [];
+    for (const toolCall of pending) {
+        if (turn.input.signal?.aborted)
+            return;
+        const result = {
+            content: [{ type: 'text', text: INTERRUPTED_TOOL_CALL_MESSAGE }],
+            details: { interrupted: { code: INTERRUPTED_TOOL_CALL_CODE, outcome_unknown: true } },
+        };
+        await emit({
+            type: 'tool_execution_end',
+            toolCallId: toolCall.id,
+            toolName: toolCall.name,
+            result,
+            isError: true,
+        });
+        // The recorder listens to the Agent, which never sees events emitted here.
+        turn.metrics.recordInterruptedToolCall('run_restart');
+        const message = {
+            role: 'toolResult',
+            toolCallId: toolCall.id,
+            toolName: toolCall.name,
+            content: result.content,
+            details: result.details,
+            isError: true,
+            timestamp: Date.now(),
+        };
+        agent.state.messages.push(message);
+        await emit({ type: 'message_start', message });
+        await emit({ type: 'message_end', message });
+        toolResults.push(message);
+    }
+    await emit({ type: 'turn_end', message: assistant, toolResults });
+    if (turn.input.signal?.aborted)
         return;
     await agent.continue();
 }

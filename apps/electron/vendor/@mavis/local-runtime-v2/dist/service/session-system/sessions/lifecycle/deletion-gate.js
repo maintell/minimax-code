@@ -33,6 +33,20 @@ export class SessionDeletionGate {
     complete(sessionId) {
         this.deleting.delete(sessionId);
     }
+    /**
+     * Point-in-time read of the same deletion facts admission rejects on. Reserves
+     * nothing; a caller uses it to avoid starting work a deleting Session owns.
+     */
+    isDeleting(sessionId) {
+        if (this.deleting.has(sessionId))
+            return true;
+        const lock = this.options.db
+            .select({ ownerKind: sessionLocks.ownerKind })
+            .from(sessionLocks)
+            .where(eq(sessionLocks.sessionId, sessionId))
+            .get();
+        return isDeletionOwnerKind(lock?.ownerKind);
+    }
     turnRejection(db, sessionId) {
         if (!sessionExists(db, sessionId))
             return 'invalid-session';

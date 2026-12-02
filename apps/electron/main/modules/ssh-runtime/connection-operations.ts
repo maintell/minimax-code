@@ -78,6 +78,15 @@ export class SshConnectionOperations {
     isInstalling(alias) {
         return this.installs.has(alias);
     }
+    /** Resolves once no probe or install for `alias` is running (their result is ignored). */
+    async settled(alias) {
+        for (;;) {
+            const running = this.installs.get(alias) ?? this.probes.get(alias);
+            if (!running)
+                return;
+            await Promise.resolve(running).catch(() => undefined);
+        }
+    }
     /** Keep async validation from changing a removed, replaced, or now-busy connection. */
     checkpoint(alias) {
         const token = this.tokens.get(alias) ?? {};

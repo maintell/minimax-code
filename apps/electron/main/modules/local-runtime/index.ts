@@ -1,7 +1,7 @@
 import { DEFAULT_COLLECTION_POLICY, parseCollectionPolicy } from "@mavis/shared/collection-policy";
 import { createCollectionPolicyMatcher } from "@mavis/shared/collection-policy/matcher";
 import { resolveSessionClioCaptureEnabled } from "@mavis/shared/session-clio";
-import { parseRunawayGuardOverride, parsePromptSuggestionRemotePolicy, parseBunnyRemotePolicy, getBunnyMissingPolicy } from "@mavis/config";
+import { parseRunawayGuardOverride, parsePromptSuggestionRemotePolicy, parseAdvisorRemotePolicy, parseBunnyRemotePolicy } from "@mavis/config";
 import { randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 import { existsSync } from "node:fs";
@@ -27,7 +27,7 @@ import { resolveLocalRuntimeLaunchPlan } from "./test-data-isolation";
 import { pcm16LeToWav, consumeAmadeusAsrSse } from "./amadeus-asr";
 import { resolveAmadeusProxyBaseURL, issueAmadeusProxySessionToken, postAmadeusProxyWav } from "./asr-proxy-http";
 import { routeProjectRuntimeMediaRequest } from "../protocol/project-runtime-media";
-import { setUtilityRuntimeRoutingContext, ensureUtilityRuntimeStarted, getUtilityRuntimeStartupToken, stopUtilityRuntime, isUtilityRuntimeReady, getUtilityRuntimeTerminalFailure, getUtilityRuntimeFailReason, fetchViaUtilityRuntime, setUtilityRuntimeAuthContext, setUtilityRuntimeContextWindowUsageEnabled, setUtilityRuntimeRunawayGuardConfig, setUtilityRuntimePromptSuggestionPolicy, setUtilityRuntimeBunnyPolicy, setUtilityRuntimeToolResultCompactionConfig, setUtilityRuntimeBunnyContextConfig, setUtilityRuntimeCollectionPolicy, registerUtilityRuntimeMainHooks } from "./utility";
+import { setUtilityRuntimeRoutingContext, ensureUtilityRuntimeStarted, getUtilityRuntimeStartupToken, stopUtilityRuntime, isUtilityRuntimeReady, getUtilityRuntimeTerminalFailure, getUtilityRuntimeFailReason, fetchViaUtilityRuntime, setUtilityRuntimeAuthContext, setUtilityRuntimeContextWindowUsageEnabled, setUtilityRuntimeRunawayGuardConfig, setUtilityRuntimePromptSuggestionPolicy, setUtilityRuntimeAdvisorPolicy, setUtilityRuntimeBunnyPolicy, setUtilityRuntimeToolResultCompactionConfig, setUtilityRuntimeBunnyContextConfig, setUtilityRuntimeCollectionPolicy, registerUtilityRuntimeMainHooks } from "./utility";
 export { ensureComputerUseUtilityStarted } from "./utility";
 
 export { releaseComputerUseLease } from "./utility";
@@ -55,12 +55,13 @@ let swimLaneListenerRegistered = false;
 let contextWindowUsageEnabled = true;
 let runawayGuardConfig = {};
 let promptSuggestionPolicy = {};
+/** Apollo advisor join-mode default; empty until the renderer pushes one, which keeps the built-in. */
+let advisorPolicy = {};
 /**
  * Apollo Bunny rollout (default, UID allowlist, buckets); undefined until the renderer pushes
- * one. Until then Runtime gets `getBunnyMissingPolicy()`: inside and public prod packages fail
- * closed (kill switch on), every other package keeps the empty policy and its build default.
- * Resolved on read, not at module load, because packaged build flags reach `process.env` only
- * once the bundled env file is applied.
+ * one. Runtime is handed exactly that: while it is undefined, Runtime's config boundary holds the
+ * missing policy of the package it resolves as (inside, public prod and `productionParity` fail
+ * closed), so main never guesses the build facts here.
  */
 let bunnyPolicy;
 let toolResultCompactionConfig = {};
@@ -1004,6 +1005,11 @@ export function setLocalRuntimePromptSuggestionPolicy(value) {
     promptSuggestionPolicy = parsePromptSuggestionRemotePolicy(value);
     setUtilityRuntimePromptSuggestionPolicy(promptSuggestionPolicy);
 }
+/** Stores the validated Apollo advisor join-mode default for live updates and Utility restarts. */
+export function setLocalRuntimeAdvisorPolicy(value) {
+    advisorPolicy = parseAdvisorRemotePolicy(value, (message) => logger_1.default.warn(`[LocalRuntime] Advisor policy: ${message}`));
+    setUtilityRuntimeAdvisorPolicy(advisorPolicy);
+}
 /** Stores the validated Apollo Bunny rollout for live updates and Utility restarts. */
 export function setLocalRuntimeBunnyPolicy(value) {
     bunnyPolicy = parseBunnyRemotePolicy(value, (message) => logger_1.default.warn(`[LocalRuntime] Bunny policy: ${message}`));
@@ -1288,7 +1294,8 @@ registerUtilityRuntimeMainHooks({
     getContextWindowUsageEnabled: () => contextWindowUsageEnabled,
     getRunawayGuardConfig: () => runawayGuardConfig,
     getPromptSuggestionPolicy: () => promptSuggestionPolicy,
-    getBunnyPolicy: () => bunnyPolicy ?? getBunnyMissingPolicy(),
+    getAdvisorPolicy: () => advisorPolicy,
+    getBunnyPolicy: () => bunnyPolicy,
     getToolResultCompactionConfig: () => toolResultCompactionConfig,
     getBunnyContextConfig: () => bunnyContextConfig,
     getCollectionPolicy: () => collectionPolicy,

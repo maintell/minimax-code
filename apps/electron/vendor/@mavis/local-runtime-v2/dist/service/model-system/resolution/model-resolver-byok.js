@@ -1,11 +1,20 @@
 import { resolveProviderCredential, minimaxApiModels, getRuntimeRegion } from '@mavis/config';
+import { formatModelKey, parseSourceQualifiedModelKey } from './model-key.js';
 import { mergeProviderHeaders } from '../connectivity/provider-request.js';
 import { enabledApiKeys, resolveApiKeyValue } from '../byok-keys/key-list.js';
 import { isModelProviderApi, MINIMAX_API_PROVIDER_ID, MODEL_ACCESS_PROVIDER_KIND, } from '../identity.js';
-const BYOK_FALLBACK_MODEL_LIMITS = {
-    contextWindow: 200_000,
+export const BYOK_FALLBACK_MODEL_LIMITS = {
+    contextWindow: 512_000,
     maxTokens: 16_384,
 };
+export const BYOK_FALLBACK_CONTEXT_WINDOW = BYOK_FALLBACK_MODEL_LIMITS.contextWindow;
+export const CODEX_OAUTH_FALLBACK_CONTEXT_WINDOW = 282_000;
+export function isCodexOAuthProviderConfig(config) {
+    return Boolean(config &&
+        (config.api === 'openai-codex-responses' ||
+            config.kind === 'oauth' ||
+            config.options?.authMode === 'oauth'));
+}
 const MESSAGES_API_COMPAT_PATH = '\x61\x6e\x74\x68\x72\x6f\x70\x69\x63';
 export function planMinimaxApiResolution(input) {
     const config = input.byok?.minimax_api;
@@ -48,11 +57,36 @@ export function planCustomProviderResolution(input) {
         provider: input.provider,
         api: resolveCustomProviderApi(config.api),
         ...credentials,
-        ...customProviderLimits(modelConfig),
+        ...customProviderLimits(modelConfig, config),
         ...(configHeaders ? { configHeaders } : {}),
         ...(modelCompat ? { modelCompat } : {}),
         ...(modelConfig.reasoning === true ? { thinkingCapable: true } : {}),
     };
+}
+/**
+ * The `provider/model` a configured key resolves to, when that differs from the key itself.
+ *
+ * An OAuth custom provider runs under its bare provider key (see
+ * `resolveCustomProviderCredentials`), so `custom_provider:openai-codex/gpt-5.1` really runs as
+ * `openai-codex/gpt-5.1` and anything comparing against a resolved model has to use that form.
+ * Every other provider keeps its configured key.
+ *
+ * `undefined` when the two routes cannot be told apart: a same-named entry of the `provider`
+ * tree is a different route — its own endpoint and credentials — that resolves to the same
+ * runtime key, so reporting one would call two models the same.
+ */
+export function resolveRuntimeModelKey(input) {
+    const parsed = parseSourceQualifiedModelKey(input.modelKey);
+    if (!parsed || parsed.source !== 'custom_provider')
+        return undefined;
+    const config = input.customProviders?.[parsed.providerKey];
+    if (!config)
+        return undefined;
+    if (config.kind !== 'oauth' && config.options?.authMode !== 'oauth')
+        return undefined;
+    if (input.providers?.[parsed.providerKey] !== undefined)
+        return undefined;
+    return formatModelKey(parsed.providerKey, parsed.modelId);
 }
 /**
  * Owned bindings are routed before this point. An extension entry reaching
@@ -112,9 +146,12 @@ function resolveEnabledApiKeys(config, provider) {
         throw firstError;
     return keys;
 }
-function customProviderLimits(modelConfig) {
+function customProviderLimits(modelConfig, config) {
     return {
-        contextWindow: modelConfig.limit?.context ?? BYOK_FALLBACK_MODEL_LIMITS.contextWindow,
+        contextWindow: modelConfig.limit?.context ??
+            (isCodexOAuthProviderConfig(config)
+                ? CODEX_OAUTH_FALLBACK_CONTEXT_WINDOW
+                : BYOK_FALLBACK_MODEL_LIMITS.contextWindow),
         maxTokens: byokEffectiveOutputLimit(modelConfig),
     };
 }

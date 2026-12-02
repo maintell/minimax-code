@@ -16,6 +16,7 @@ import { OfficialPluginReconciler } from './plugin/runtime/official-reconciler.j
 import { PluginRegistryClient } from './plugin/runtime/registry-client.js';
 import { SqlitePluginRepository } from './plugin/runtime/repository.js';
 import { PluginSnapshotBuilder } from './plugin/runtime/snapshot-builder.js';
+import { createPluginAppearanceSource } from './plugin/appearance/list.js';
 import { PluginSystem } from './plugin-system.js';
 import { normalizedPluginName } from './plugin-system-helpers.js';
 /** Assembles Plugin/App state over public host ports and existing v2 MCP/Skill owners. */
@@ -60,6 +61,9 @@ export function initializePluginService(dependencies, turnCapabilities, onPlugin
         baseUrl: resolvePluginCloudBaseUrl(),
         fetchImpl: dependencies.fetchImpl,
         authContextGetter: dependencies.authContextGetter,
+        ...(dependencies.authContextInvalidator
+            ? { authContextInvalidator: dependencies.authContextInvalidator }
+            : {}),
         appVersion: dependencies.appVersion,
         previewSecret: process.env.PREVIEW_SECRET,
         lane: process.env.MAVIS_PLUGIN_CLOUD_LANE,
@@ -86,6 +90,7 @@ export function initializePluginService(dependencies, turnCapabilities, onPlugin
     });
     const system = new PluginSystem({
         onPluginDeactivated,
+        onLocalPluginRemoved: dependencies.onLocalPluginRemoved,
         onOfficialPluginRevoked: dependencies.onOfficialPluginRevoked,
         onCapabilitiesChanged: dependencies.onCapabilitiesChanged,
         mcpNames: dependencies.mcp.getRuntimeNameRegistry(),
@@ -142,6 +147,7 @@ export function initializePluginService(dependencies, turnCapabilities, onPlugin
     let closePromise;
     return {
         plugin,
+        appearance: createPluginAppearanceSource(system),
         mcp: dependencies.mcp,
         mcpAuthPort: createPluginMcpAuthPort({
             get currentSnapshot() {
@@ -164,6 +170,7 @@ export function initializePluginService(dependencies, turnCapabilities, onPlugin
             system.authContextChanged();
         },
         enabledHookPluginNames: () => new Set((system.currentSnapshot.turnCapabilities.hooks ?? []).map((handler) => handler.pluginName)),
+        workShare: createPluginWorkSharePort(dependencies.dataDir, cloudTransport, system),
         pluginMcpCalls,
         sessionPreviews: sessionOverlays,
         installedExtensions: system.installedExtensions,
@@ -197,6 +204,16 @@ export function initializePluginService(dependencies, turnCapabilities, onPlugin
             })();
             return closePromise;
         },
+    };
+}
+/** Work Share packs and installs local plugins through the same cloud transport and installer. */
+function createPluginWorkSharePort(dataDir, cloudTransport, system) {
+    return {
+        cloudTransport,
+        importRoot: path.join(dataDir, 'v2', 'plugin-import'),
+        pluginsRoot: path.join(dataDir, 'plugins'),
+        installSharedPlugin: (input) => system.installSharedPlugin(input),
+        listInstalledLocalPlugins: () => system.localInstaller.listInstalled(),
     };
 }
 /** Desktop's archon_biz origin for the current region/build; NEXT_PUBLIC_DOMAIN_URL overrides. */
@@ -268,6 +285,7 @@ function effectivePluginLookups(system) {
             return plugin.source === 'OFFICIAL' ? 'official' : 'installed';
         },
         effectivePluginDisplayName: (pluginName) => effective(pluginName)?.displayName,
+        sessionSkillNames: (sessionId) => system.sessionSnapshot(sessionId).turnCapabilities.skills.map((skill) => skill.name),
         sessionPluginAgents: (sessionId) => system.sessionSnapshot(sessionId).turnCapabilities.agents ?? [],
     };
 }

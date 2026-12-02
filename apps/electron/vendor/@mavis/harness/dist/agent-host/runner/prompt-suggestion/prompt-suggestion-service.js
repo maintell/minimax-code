@@ -1,6 +1,8 @@
+import { capturedCompletion, completionText, isTextCompletion } from './captured-completion.js';
 import { isTurnClosedByTerminatingTools } from '@mavis/agent-core/tools';
 import { readNextStepCard } from '@mavis/shared/next-step';
-import { composeStreamFn, } from '@mavis/agent-core/pi-turn-runner';
+import { TASK_SUGGESTION_TOOL_NAME, } from '@mavis/shared/task-suggestions';
+import {} from '@mavis/agent-core/pi-turn-runner';
 import { buildRecentConversationPrompt, latestUserText } from './recent-context.js';
 import { evaluatePromptSuggestionPolicy, PROMPT_SUGGESTION_VERSION, promptSuggestionInstruction, } from './prompt-suggestion-policy.js';
 /** One suggestion at a time per Session, and only a few across the process. */
@@ -27,6 +29,8 @@ export function createPromptSuggestionCapture(resolved, payloadFactory, contentR
     let prepared;
     let finalAssistant;
     let nextStepCard = false;
+    /** Saved anywhere in the Turn, so earlier model calls keep them. */
+    const taskSuggestionTitles = [];
     /** Tool results of the final assistant message only; a newer message resets them. */
     let finalToolResults = [];
     return {
@@ -48,6 +52,11 @@ export function createPromptSuggestionCapture(resolved, payloadFactory, contentR
             if (input.toolCall.name === 'wrap_up' && !input.isError) {
                 nextStepCard = Boolean(readNextStepCard(input.result)?.ask);
             }
+            if (input.toolCall.name === TASK_SUGGESTION_TOOL_NAME && !input.isError) {
+                const title = savedTaskSuggestionTitle(input.result);
+                if (title)
+                    taskSuggestionTitles.push(title);
+            }
             return undefined;
         },
         read() {
@@ -58,12 +67,26 @@ export function createPromptSuggestionCapture(resolved, payloadFactory, contentR
                     finalAssistant,
                     payloadFactory,
                     nextStepCard,
+                    ...(taskSuggestionTitles.length
+                        ? { taskSuggestionTitles: [...taskSuggestionTitles] }
+                        : {}),
                     closedByTerminatingTool: isTurnClosedByTerminatingTools(finalAssistant, finalToolResults),
                     ...(contentReviewRequired !== undefined ? { contentReviewRequired } : {}),
                 }
                 : undefined;
         },
     };
+}
+/**
+ * A call whose work is in a card carries that card's title in its details: the card it saved, or
+ * the card that already held the same work. A call that saved nothing has none.
+ */
+function savedTaskSuggestionTitle(result) {
+    const details = resultDetails(result);
+    const title = typeof details === 'object' && details !== null
+        ? details.title
+        : undefined;
+    return typeof title === 'string' && title.trim() ? title : undefined;
 }
 function resultDetails(result) {
     return typeof result === 'object' && result !== null
@@ -540,24 +563,12 @@ async function generatePromptSuggestion(capture, signal) {
         messages: [
             {
                 role: 'user',
-                content: buildRecentConversationPrompt(capture.prepared.messages, capture.finalAssistant, instruction),
+                content: buildRecentConversationPrompt(capture.prepared.messages, capture.finalAssistant, instruction, capture.taskSuggestionTitles),
                 timestamp: Date.now(),
             },
         ],
     };
-    const transform = capture.payloadFactory(signal);
-    // Same thinking level as the main Turn's last call, mapped the way the main
-    // runner maps it: `off` sends no reasoning option.
-    const thinkingLevel = capture.prepared.thinkingLevel;
-    const response = await composeStreamFn(capture.resolved)(capture.prepared.model, context, {
-        ...(thinkingLevel && thinkingLevel !== 'off' ? { reasoning: thinkingLevel } : {}),
-        apiKey: capture.resolved.apiKey,
-        headers: capture.resolved.headers,
-        maxRetries: 0,
-        signal,
-        onPayload: async (payload, model) => (await transform(payload, model)) ?? payload,
-    });
-    return response.result();
+    return capturedCompletion({ ...capture, model: capture.prepared.model, thinkingLevel: capture.prepared.thinkingLevel }, context, signal);
 }
 function normalizeSuggestion(text) {
     return text.toLowerCase().replace(/[\p{P}\s]/gu, '');
@@ -584,14 +595,9 @@ function isAbstention(text) {
  * rejected.
  */
 function validatePromptSuggestion(message, previousUserText) {
-    if (message.stopReason !== 'stop' ||
-        message.errorMessage ||
-        message.content.some((part) => part.type !== 'text' && part.type !== 'thinking'))
+    if (!isTextCompletion(message))
         return { abstained: false };
-    const text = message.content
-        .map((part) => (part.type === 'text' ? part.text : ''))
-        .join('')
-        .trim();
+    const text = completionText(message).trim();
     // Task complete or no useful next step yields nothing, never filler.
     if (!text || isAbstention(text))
         return { abstained: true };

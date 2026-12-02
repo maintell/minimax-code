@@ -92,4 +92,15 @@ function reportLegacyCustomAgentMaterializationAgent(event) {
     }
     logger.info(fields, 'V2 legacy Custom Agent materialization');
 }
+export function reportLegacySessionRecovery(result) {
+    if (result.recoveredLegacySessionCount <= 0 && result.degradedLegacySessionCount <= 0)
+        return;
+    logger.warn(result, 'local-runtime-v2 recovered or degraded malformed Session records before migration');
+}
+export function reportProjectMigrationRecovery(result) {
+    if (result.recoveredProjectPreferenceCount <= 0 && result.skippedSessionProjectRepairCount <= 0) {
+        return;
+    }
+    logger.warn(result, 'local-runtime-v2 skipped malformed Project migration data');
+}
 //# sourceMappingURL=runtime-agent-startup-reporting.js.map

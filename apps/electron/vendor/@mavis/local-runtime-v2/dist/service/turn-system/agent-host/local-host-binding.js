@@ -19,6 +19,26 @@ export function createLocalRunScopes(compaction, turnControl) {
     };
 }
 /**
+ * `createLocalRunScopes` lifts only the lease-scoped callbacks. The force-release probe is
+ * lease-independent, so it is re-attached here for the run fence that drops every late write of
+ * a Turn ended by force (context reset spec 3.2).
+ */
+export function withForceReleaseProbe(scopes, turnControl) {
+    const isForceReleased = turnControl.isForceReleased?.bind(turnControl);
+    if (!isForceReleased)
+        return scopes;
+    return {
+        compaction: scopes.compaction,
+        run: (lease, beforeCapabilityCapture) => {
+            const run = scopes.run(lease, beforeCapabilityCapture);
+            return {
+                ...run,
+                host: { ...run.host, control: { ...run.host.control, isForceReleased } },
+            };
+        },
+    };
+}
+/**
  * Desktop Turn control answers in-process. Each call runs synchronously when
  * invoked and its result is wrapped in an already-settled Promise, so every
  * Host critical section stays atomic.
@@ -29,6 +49,7 @@ function liftLocalTurnControl(control) {
             ((waiting) => control.setBackgroundTaskWaiting?.(waiting)),
         setComputerUseAvailable: control.setComputerUseAvailable &&
             ((available) => control.setComputerUseAvailable?.(available)),
+        hasPreemptingUserSteering: control.hasPreemptingUserSteering?.bind(control),
         steeringSignal: control.steeringSignal && (() => control.steeringSignal?.()),
         drainSteering: async () => control.drainSteering(),
         ackSteering: async (messages) => control.ackSteering(messages),

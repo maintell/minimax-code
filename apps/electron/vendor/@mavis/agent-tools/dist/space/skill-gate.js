@@ -1,3 +1,4 @@
+import { markToolRejection, } from '@mavis/agent-core/tools';
 /** Matches the `name` in the space SKILL.md frontmatter. */
 export const SPACE_SKILL_NAME = 'space';
 /**
@@ -74,11 +75,11 @@ export function spaceSkillRequiredResult(toolName, skillName) {
     const text = `${toolName} did not run: the "${skillName}" skill is not loaded in this session. ` +
         `Call the skill tool with name "${skillName}" first, then call ${toolName} again. ` +
         'Nothing was read and nothing in Space changed.';
-    return {
+    return markToolRejection({
         tool_name: toolName,
         text,
         content: [{ type: 'text', text }],
         details: { ok: false, code: 'SKILL_REQUIRED', skill: skillName },
-    };
+    }, 'validation');
 }
 //# sourceMappingURL=skill-gate.js.map

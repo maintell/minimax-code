@@ -5,7 +5,8 @@ import { createForkWorktreeAdapter } from './infra/git/fork-worktree-adapter.js'
 import { createRuntimePowerDemand } from './infra/power-demand/index.js';
 import { createProcessLocalRuntimeOwnerIdentity, createRuntimeOwnerIdentity, } from './infra/runtime-owner/index.js';
 import { Scheduler } from './infra/scheduler/index.js';
-import { pruneTransientStorage } from './infra/storage-retention/index.js';
+import { createStorageSmartCleanupService, createSqliteBackupRetentionPolicy, } from './infra/storage-retention/sqlite-backup-expiry.js';
+import { createLogRetentionPolicy, createStorageRetentionRunner, } from './infra/storage-retention/index.js';
 export async function createBackgroundRuntime(options) {
     const runtimeOwnerIdentity = options.dataDir
         ? await createRuntimeOwnerIdentity({ dataDir: options.dataDir })
@@ -44,12 +45,8 @@ export async function createBackgroundRuntime(options) {
     let closePromise;
     let heapUsageMetrics;
     const maintenanceTasks = [];
-    if (options.dataDir) {
-        maintenanceTasks.push({
-            name: 'transient-storage-retention',
-            run: () => prunePostReadyTransientStorage(options),
-        });
-    }
+    const retention = createRetentionRunner(options);
+    const maintenanceStop = new AbortController();
     const close = () => {
         closePromise ??= closeBackgroundInfrastructure();
         return closePromise;
@@ -67,6 +64,11 @@ export async function createBackgroundRuntime(options) {
             throw new Error('Background maintenance already started');
         maintenanceTasks.push({ name, run: task });
     };
+    const registerRetentionPolicy = (policy) => {
+        if (maintenancePromise)
+            throw new Error('Background maintenance already started');
+        retention.register(policy);
+    };
     const startMaintenance = () => {
         maintenancePromise ??= runDeferredMaintenance();
     };
@@ -75,7 +77,15 @@ export async function createBackgroundRuntime(options) {
         await runMaintenanceTasks();
     }
     async function runMaintenanceTasks() {
-        await Promise.all(maintenanceTasks.map(async ({ name, run }) => {
+        const smartCleanupOff = options.isStorageCleanupEnabled?.() === false;
+        const tasks = [...maintenanceTasks];
+        if (smartCleanupOff) {
+            options.logger?.info({ maintenance: ['storage-retention'] }, 'local-runtime-v2 storage retention skipped: smart cleanup is off');
+        }
+        else {
+            tasks.push({ name: 'storage-retention', run: () => retention.run(maintenanceStop.signal) });
+        }
+        await Promise.all(tasks.map(async ({ name, run }) => {
             try {
                 await run();
             }
@@ -85,6 +95,7 @@ export async function createBackgroundRuntime(options) {
         }));
     }
     async function stopBackgroundInfrastructure() {
+        maintenanceStop.abort();
         try {
             heapUsageMetrics?.stop();
             if (scheduler)
@@ -92,6 +103,9 @@ export async function createBackgroundRuntime(options) {
         }
         finally {
             eventBus.close();
+            // Retention ends its current batch once aborted; every task logs its own failure.
+            await maintenancePromise;
+            await retention.drain();
         }
     }
     async function closeBackgroundInfrastructure() {
@@ -149,24 +163,51 @@ export async function createBackgroundRuntime(options) {
         reportActiveTurnCount: (count) => powerDemand.setActiveTurnCount(count),
         start,
         registerMaintenance,
+        registerRetentionPolicy,
         startMaintenance,
+        ...dataDirSmartCleanup(options, retention, maintenanceStop.signal),
         stop,
         close,
     };
 }
-function deferMaintenance() {
-    return new Promise((resolve) => setImmediate(resolve));
-}
-async function prunePostReadyTransientStorage(options) {
+/** "Clean up now" exists only for a Runtime that owns a data directory. */
+function dataDirSmartCleanup(options, retention, stopSignal) {
     if (!options.dataDir)
-        return;
-    const retention = await pruneTransientStorage({
-        dataDir: options.dataDir,
+        return {};
+    return {
+        storageSmartCleanup: {
+            ...createStorageSmartCleanupService({
+                dataDir: options.dataDir,
+                backupToKeep: options.backupToKeep,
+                ...(options.logger ? { logger: options.logger } : {}),
+            }),
+            run: (signal, protectedSessionIds) => retention.run(signal ? AbortSignal.any([stopSignal, signal]) : stopSignal, 'manual', protectedSessionIds),
+        },
+    };
+}
+/** The single post-ready retention pass; diagnostic logs are always part of it. */
+function createRetentionRunner(options) {
+    const retention = createStorageRetentionRunner({
+        ...(options.storageCleanupHost ? { hostCleanup: options.storageCleanupHost } : {}),
+        ...(options.readStorageRetentionSettings
+            ? { readSettings: options.readStorageRetentionSettings }
+            : {}),
+        ...(options.reclaimDatabaseSpace ? { reclaimSpace: options.reclaimDatabaseSpace } : {}),
+        ...(options.metrics ? { metrics: options.metrics } : {}),
+        ...(options.logger ? { logger: options.logger } : {}),
         ...(options.nowMs ? { nowMs: options.nowMs } : {}),
     });
-    if (retention.logFilesDeleted <= 0 && !retention.retiredContextDebugDeleted) {
-        return;
+    if (options.dataDir) {
+        retention.register(createLogRetentionPolicy(options.dataDir));
+        retention.register(createSqliteBackupRetentionPolicy({
+            dataDir: options.dataDir,
+            backupToKeep: options.backupToKeep,
+            ...(options.logger ? { logger: options.logger } : {}),
+        }));
     }
-    options.logger?.info({ ...retention }, 'local-runtime-v2 transient storage retention completed');
+    return retention;
+}
+function deferMaintenance() {
+    return new Promise((resolve) => setImmediate(resolve));
 }
 //# sourceMappingURL=background-runtime.js.map

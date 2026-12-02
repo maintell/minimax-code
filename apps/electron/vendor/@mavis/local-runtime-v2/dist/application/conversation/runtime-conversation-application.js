@@ -1,11 +1,13 @@
 import { createConversationApplication, DirectSendDeliveryService, QueueSteerWorkflow, TurnContinuationDeliveryService, } from './index.js';
 export function createRuntimeConversationApplication(options) {
+    const taskChildResume = options.taskChildResume;
     const directSend = new DirectSendDeliveryService({
         turns: options.turnSystem.turns,
         queue: options.sessionSystem.queue.committed,
         stream: options.sessionSystem.stream,
         activation: options.sessionSystem.sessions.activation,
         workspaceGate: { prepareForSessionStart: options.prepareForSessionStart },
+        ...(taskChildResume ? { taskChildResume } : {}),
     });
     const queueSteer = new QueueSteerWorkflow({
         queue: options.sessionSystem.queue.committed,
@@ -14,9 +16,11 @@ export function createRuntimeConversationApplication(options) {
         stream: options.sessionSystem.stream,
         activation: options.sessionSystem.sessions.activation,
         workspaceGate: { prepareForSessionStart: options.prepareForSessionStart },
+        ...(taskChildResume ? { taskChildResume } : {}),
     });
     const continuation = new TurnContinuationDeliveryService({
         turns: options.turnSystem.turns,
+        ...(taskChildResume ? { taskChildResume } : {}),
         stream: options.sessionSystem.stream,
         queryCollapse: {
             resolve: (sessionId, turnId) => options.queryCollapseKeys.queryKeyForContinuation(sessionId, turnId),

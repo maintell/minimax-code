@@ -1,6 +1,7 @@
-import { and, eq, inArray, gte, lte, isNull } from 'drizzle-orm';
+import { and, asc, eq, gt, inArray, gte, lt, lte, isNull, isNotNull, notExists, notInArray, or, } from 'drizzle-orm';
+import { sessions } from '../../../infra/db/schema/sessions.js';
 import { backgroundTasks as table } from '../../../infra/db/schema/background-tasks.js';
-import { TaskAlreadyExistsError, TaskNotFoundError, InvalidTaskStatusTransitionError, canTransitionTaskStatus, isTerminalTaskStatus, } from '@mavis/background-task/local';
+import { TaskAlreadyExistsError, TaskNotFoundError, InvalidTaskStatusTransitionError, canTransitionTaskStatus, isTerminalTaskStatus, TERMINAL_TASK_STATUSES, } from '@mavis/background-task/local';
 import { matchesQuery, getOrderValue } from './task-query.js';
 /** State transitions and visibility are committed against the same row. */
 export class BackgroundTaskRepository {
@@ -115,6 +116,48 @@ export class BackgroundTaskRepository {
             return { ...current, isDeleted: true, updatedAt };
         }, { behavior: 'immediate' });
     }
+    /**
+     * Ids of terminal tasks, soft-deleted ones included, in id order after `afterTaskId`. With
+     * `expiredBeforeMs`, only disposable Bash tasks delivered before it, hidden Bash tasks that ended
+     * before it, or terminal tasks whose owner was deleted. An undelivered result stays for the
+     * next Turn's background reminder until its Session is deleted.
+     */
+    async listSettledTaskIds(query) {
+        return this.db
+            .select({ taskId: table.taskId })
+            .from(table)
+            .where(and(inArray(table.status, [...TERMINAL_TASK_STATUSES]), query.protectedSessionIds?.size
+            ? notInArray(table.ownerSessionId, [...query.protectedSessionIds])
+            : undefined, query.ownerSessionId === undefined
+            ? undefined
+            : eq(table.ownerSessionId, query.ownerSessionId), query.expiredBeforeMs === undefined
+            ? undefined
+            : expiredBefore(this.db, query.expiredBeforeMs), query.afterTaskId === undefined ? undefined : gt(table.taskId, query.afterTaskId)))
+            .orderBy(asc(table.taskId))
+            .limit(query.limit)
+            .all()
+            .map((row) => row.taskId);
+    }
+    /** The subset of `taskIds` that still has a row, whatever its status. */
+    async existingTaskIds(taskIds) {
+        if (taskIds.length === 0)
+            return new Set();
+        const rows = this.db
+            .select({ taskId: table.taskId })
+            .from(table)
+            .where(inArray(table.taskId, [...taskIds]))
+            .all();
+        return new Set(rows.map((row) => row.taskId));
+    }
+    /** Deletes the given rows that are terminal and returns how many it deleted. */
+    async deleteSettled(taskIds) {
+        if (taskIds.length === 0)
+            return 0;
+        return this.db
+            .delete(table)
+            .where(and(inArray(table.taskId, [...taskIds]), inArray(table.status, [...TERMINAL_TASK_STATUSES])))
+            .run().changes;
+    }
     async updateStatus(taskId, status, reason) {
         return this.patch(taskId, {
             status,
@@ -123,6 +166,27 @@ export class BackgroundTaskRepository {
                 : {}),
         });
     }
+}
+function expiredBefore(db, cutoffMs) {
+    return or(
+    // Only Bash tasks are disposable while their Session still exists. Subagent and other
+    // task rows remain the handles for continuation, history badges and Goal accounting.
+    and(eq(table.kind, 'bash'), or(lt(table.deliveredAtMs, cutoffMs), and(isNotNull(table.deliveredAtMs), eq(table.isDeleted, true), endedBefore(cutoffMs)))), and(notExists(
+    // A deleted owner cannot receive an undelivered terminal result.
+    // This is a correlated existence check; the task's end time still controls retention.
+    db
+        .select({ sessionId: sessions.sessionId })
+        .from(sessions)
+        .where(eq(sessions.sessionId, table.ownerSessionId))), endedBefore(cutoffMs)));
+}
+/**
+ * Terminal writers record `ended_at_ms`, but older rows and status-only patches lack it. Those fall
+ * back to their last update: the terminal write and every write after it stamp the time they ran,
+ * so it is never earlier than the real end and can only delay deletion. `created_at_ms` could
+ * precede the end.
+ */
+function endedBefore(cutoffMs) {
+    return or(lt(table.endedAtMs, cutoffMs), and(isNull(table.endedAtMs), lt(table.updatedAtMs, cutoffMs)));
 }
 function values(task) {
     return {

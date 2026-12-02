@@ -6,7 +6,7 @@ export { PluginPostInstallActionType, PluginPostInstallBrowser, PluginPostInstal
 export { QuestionnairePurpose, QuestionnaireReopenReason, } from './generated/desktop-service/types.js';
 export { SandboxFilesystemMode, SandboxNetworkMode, SandboxLocalAccess, SandboxState, SandboxActivation, } from './generated/desktop-service/types.js';
 export { AgentShellFamily, AgentShellPreference } from './generated/desktop-service/types.js';
-export { FeedbackCategory, FeedbackDiagnosticLogStatus, } from './generated/desktop-service/types.js';
-export { CodeHostCliState, CodeHostPlatform, MergeRequestBlocker, MergeRequestCandidateReason, MergeRequestCheckStatus, MergeRequestCleanupBlocker, MergeRequestFileChangeKind, MergeRequestLinkSource, MergeRequestMergeMethod, MergeRequestReviewState, MergeRequestState, MergeRequestStateEvent, MergeRequestStatus, } from './generated/desktop-service/types.js';
+export { WorkShareKind, WorkShareStatus, WorkShareCreateResult, WorkSharePackDiagnosticCode, WorkShareConflictKind, FeedbackCategory, FeedbackDiagnosticLogStatus, } from './generated/desktop-service/types.js';
+export { CodeHostCliState, CodeHostPlatform, GitHubStarState, MergeRequestBlocker, MergeRequestCandidateReason, MergeRequestCheckStatus, MergeRequestCleanupBlocker, MergeRequestFileChangeKind, MergeRequestLinkSource, MergeRequestMergeMethod, MergeRequestReviewEvent, MergeRequestReviewState, MergeRequestState, MergeRequestStateEvent, MergeRequestStatus, } from './generated/desktop-service/types.js';
 export { HTTP_SERVICE_BIZ_ID_HEADER, HttpServiceTimeoutError, HttpStatusError, } from './runtime/index.js';
 //# sourceMappingURL=index.js.map

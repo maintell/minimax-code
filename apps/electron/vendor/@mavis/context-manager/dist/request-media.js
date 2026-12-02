@@ -2,6 +2,7 @@ import { isContextOverflow, } from '@earendil-works/pi-ai';
 import { formatDimensionNote, ImageProcessorUnavailableError, resizeImage, } from '@earendil-works/pi-coding-agent/image-resize';
 import { isLLMContextOverflowMessage, isLLMImageLimitMessage, isLLMRequestTooLargeMessage, listRequestImages, replaceRequestImages, resolveMaxImagesPerRequest, } from '@mavis/agent-core/pi-turn-runner';
 import { recordImageEncodedContent } from '@mavis/agent-core/tools';
+import { acquireImageDecode, isImageDecodeDeferral, } from './image-decode-gate.js';
 /** Strictest known per-image provider limit, in base64 bytes. */
 export const PROVIDER_IMAGE_MAX_BASE64_BYTES = 5 * 1024 * 1024;
 // Request body budget assumed when the host declares none; matches the
@@ -127,11 +128,13 @@ export const DEFAULT_REQUEST_IMAGE_ENCODING = {
  * already fits, is not an image, or the image processor cannot load. Returns
  * `'undecodable'` when the image processor cannot decode the data: the caller
  * must not send it, because history replays it into every later request and
- * the provider rejects each one.
+ * the provider rejects each one. Returns an `ImageDecodeDeferral` when the
+ * process-wide decode limits (`configureImageDecoding`) keep the image from
+ * being decoded now; it was not checked, so the caller must not send it either.
  */
 export async function encodeRequestImage(bytes, mimeType, encoding = DEFAULT_REQUEST_IMAGE_ENCODING) {
     const encoded = await encodeImage(bytes, mimeType, encoding);
-    return encoded === 'undecodable' ? encoded : encoded?.image;
+    return encoded === 'undecodable' || isImageDecodeDeferral(encoded) ? encoded : encoded?.image;
 }
 /** `encodeRequestImage` with the encoded size and its note on the original size. */
 export async function encodeRequestImageDetails(bytes, mimeType, encoding = DEFAULT_REQUEST_IMAGE_ENCODING) {
@@ -146,11 +149,14 @@ const IMAGE_PROCESSOR_UNAVAILABLE_NOTE = '[Image omitted: image processing runti
  * image over the limits is replaced with `IMAGE_PROCESSOR_UNAVAILABLE_NOTE`
  * when the image processor cannot load, as the Read tool did, and an image it
  * cannot decode is replaced with a note, so its bytes never enter history.
+ * An image the decode limits defer is replaced with a note too, naming a
+ * smaller copy to read instead.
  *
  * The returned array is marked with what happened to each changed image
  * (recordImageEncodedContent), so PTC can report a native read's image as
  * resized or omitted instead of as rewritten by an unknown hook. Output with
- * an undecodable image is not marked: there is no image state to report.
+ * an undecodable or deferred image is not marked: there is no image state to
+ * report.
  */
 export async function encodeRequestImageBlocks(blocks, encoding = DEFAULT_REQUEST_IMAGE_ENCODING) {
     const encoded = await Promise.all(blocks.map((block) => encodeImageBlock(block, encoding)));
@@ -158,7 +164,7 @@ export async function encodeRequestImageBlocks(blocks, encoding = DEFAULT_REQUES
         return undefined;
     const output = encoded.flatMap(({ blocks: next }) => next);
     const facts = encoded.flatMap(({ fact }) => (fact ? [fact] : []));
-    if (!facts.includes('undecodable')) {
+    if (!facts.some((fact) => typeof fact === 'string')) {
         recordImageEncodedContent(blocks, output, facts);
     }
     return output;
@@ -181,6 +187,10 @@ async function encodeImageBlock(block, encoding) {
         const text = `[Image omitted: the ${mimeType} data (${bytes.length} bytes) could not be decoded; it may be corrupt, truncated, or in an unsupported format.]`;
         return { blocks: [{ type: 'text', text }], fact: 'undecodable' };
     }
+    if (isImageDecodeDeferral(encodedImage)) {
+        const text = deferredImageNote(mimeType, bytes.length, encodedImage, encoding);
+        return { blocks: [{ type: 'text', text }], fact: 'deferred' };
+    }
     if (!encodedImage)
         return { blocks: [block] };
     const image = { ...block, ...encodedImage.image };
@@ -195,11 +205,22 @@ async function encodeImageBlock(block, encoding) {
         ? { blocks: [image, { type: 'text', text: encodedImage.dimensionNote }], fact }
         : { blocks: [image], fact };
 }
+/** Points the agent at a copy small enough to decode, or at a later read. */
+function deferredImageNote(mimeType, byteLength, deferral, encoding) {
+    const smaller = `save a copy scaled down to at most ${encoding.maxWidth}x${encoding.maxHeight} px inside the workspace and read that copy`;
+    if (deferral.deferred === 'image_too_large_to_decode') {
+        const size = deferral.width !== undefined && deferral.height !== undefined
+            ? `${deferral.width}x${deferral.height} px`
+            : `${byteLength} bytes`;
+        return `[Image omitted: the ${mimeType} image (${size}) is too large for the server to decode. To view it, ${smaller}.]`;
+    }
+    return `[Image omitted: the server is too busy to decode this ${mimeType} image right now. Read it again later, or ${smaller}.]`;
+}
 async function encodeImage(bytes, mimeType, encoding) {
     const encoded = await encodeImageOrUnavailable(bytes, mimeType, encoding);
     if (encoded === PROCESSOR_UNAVAILABLE || encoded === undefined)
         return undefined;
-    if (encoded === 'undecodable')
+    if (encoded === 'undecodable' || isImageDecodeDeferral(encoded))
         return encoded;
     const { image, width, height, dimensionNote } = encoded;
     return { image, width, height, ...(dimensionNote ? { dimensionNote } : {}) };
@@ -208,6 +229,9 @@ const PROCESSOR_UNAVAILABLE = Symbol('image processor unavailable');
 async function encodeImageOrUnavailable(bytes, mimeType, encoding) {
     if (!mimeType.toLowerCase().startsWith('image/'))
         return undefined;
+    const lease = await acquireImageDecode(bytes);
+    if (isImageDecodeDeferral(lease))
+        return lease;
     try {
         const resized = await resizeImage(bytes, mimeType, {
             maxWidth: encoding.maxWidth,
@@ -233,6 +257,9 @@ async function encodeImageOrUnavailable(bytes, mimeType, encoding) {
     }
     catch (error) {
         return error instanceof ImageProcessorUnavailableError ? PROCESSOR_UNAVAILABLE : undefined;
+    }
+    finally {
+        lease.release();
     }
 }
 function countedBytes(image) {

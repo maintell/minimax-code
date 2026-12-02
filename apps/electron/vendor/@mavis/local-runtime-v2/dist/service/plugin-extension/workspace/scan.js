@@ -1,14 +1,14 @@
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
-import { ELEMENT_CATALOG } from '@mavis/shared/plugin-extension';
+import { commandNameKey, ELEMENT_CATALOG } from '@mavis/shared/plugin-extension';
 import { analyzeCtxUsage } from './ctx-usage.js';
-import { analyzeRegistration } from './registration.js';
+import { analyzeRegistration, unregisteredCommandHooks } from './registration.js';
 import { StateCollector } from './state.js';
 import { diagnosticAt, findJsxPragmaDiagnostics, loadTypeScript, parseSource } from './syntax.js';
 const CALLBACK_PROPS = new Set(Object.values(ELEMENT_CATALOG).flatMap((spec) => spec.callbacks));
 /**
- * preview ② syntax-level scan (three.md §2.2): entries, `hooks:`, `calls:` and `state:` from
- * the source, without a type checker and without running plugin code.
+ * preview ② syntax-level scan (three.md §2.2): entries, `hooks:`, `calls:`, slash commands and
+ * `state:` from the source, without a type checker and without running plugin code.
  */
 export async function scanExtensionSources(input) {
     const typescript = await loadTypeScript();
@@ -24,22 +24,26 @@ export async function scanExtensionSources(input) {
     const registration = analyzeRegistration(typescript, await parse(input.entry), input.siteTable);
     const diagnostics = [...registration.diagnostics];
     const calls = [];
+    const registered = [];
     for (const file of input.files) {
         const sourceFile = await parse(file);
         const usage = analyzeCtxUsage(usageInput(typescript, sourceFile, file === input.entry, registration));
         calls.push(...usage.calls);
+        registered.push(...usage.commands);
         diagnostics.push(...usage.diagnostics);
     }
     const state = new StateCollector(typescript);
     for (const file of new Set([...input.files, ...(input.stateFiles ?? [])])) {
         state.collect(await parse(file));
     }
-    diagnostics.push(...state.diagnostics, ...shadowingWarnings(registration));
+    const commands = summarizeCommands(registered);
+    diagnostics.push(...state.diagnostics, ...shadowingWarnings(registration), ...unregisteredCommandHooks(registration, commands));
     return {
         entries: registration.entries,
         bindings: registration.bindings,
         hooks: registration.hooks,
         calls: summarizeCalls(calls),
+        commands,
         state: state.fields,
         diagnostics: sortDiagnostics(diagnostics),
     };
@@ -103,5 +107,17 @@ function toScannedCall(call, serverWide) {
         ...(tool === undefined ? {} : { tool }),
         label: tool === undefined ? `${name}(${call.server})` : `${name}(${call.server}, ${tool})`,
     };
+}
+/** One line per command, by its key, in the order first registered; the first one describes it. */
+function summarizeCommands(registered) {
+    const byKey = new Map();
+    for (const command of registered) {
+        const key = commandNameKey(command.name);
+        if (byKey.has(key))
+            continue;
+        const hint = command.argumentHint === undefined ? '' : ` ${command.argumentHint}`;
+        byKey.set(key, { ...command, label: `/${command.name}${hint}` });
+    }
+    return [...byKey.values()];
 }
 //# sourceMappingURL=scan.js.map

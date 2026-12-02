@@ -1,7 +1,7 @@
 /** The gateway's session reads and observers: `sessions`, `session` and `observe`. */
 import { readMiniAppAgentObserveTarget } from '@mavis/shared/miniapp-surface';
 import { MINIAPP_AGENT_MAX_OBSERVERS_PER_PLUGIN, MiniAppAgentError, } from './contracts.js';
-import { AUDIT_MESSAGE, BUSY_MESSAGES, allowsRead, allowsRunOrRead, authorize, notPermitted, readRefused, reject, unavailable, } from './gateway-admission.js';
+import { AUDIT_MESSAGE, BUSY_MESSAGES, allowsRead, allowsRunOrRead, accessOf, authorize, readRefused, reject, refuse, unavailable, } from './gateway-admission.js';
 import { isId } from './gateway-input.js';
 export function endObservers(state, pluginId, permission) {
     const observers = state.observers.get(pluginId);
@@ -22,7 +22,8 @@ function auditRead(state, caller, fields) {
 }
 /**
  * The Mini App's own session is readable with either capability; any other session needs
- * `session.read` (NOT_PERMITTED otherwise, whether or not it exists) and must be a visible root.
+ * `session.read` and must be a visible root. Missing or switched-off access is refused
+ * regardless of whether the session exists.
  */
 async function readableSession(state, admitted, caller, sessionId) {
     let view;
@@ -44,18 +45,43 @@ async function readableSession(state, admitted, caller, sessionId) {
 /**
  * Re-checks an admission after an await, before anything reaches the caller: its arena must
  * still be the one admitted (a released or replaced generation gets nothing more, retryable
- * AGENT_UNAVAILABLE) and the access must still be on (NOT_PERMITTED once switched off).
+ * AGENT_UNAVAILABLE) and the access must still be on (PERMISSION_DENIED once switched off).
  */
 function confirmAdmission(state, caller, admitted, permits) {
     if (state.arenas.get(caller.pluginId) !== admitted.arena) {
         throw reject(state, caller, new MiniAppAgentError('AGENT_UNAVAILABLE', 'Mini App Agent caller is out of date', true), { reason: 'arena-released' });
     }
-    if (!permits(admitted.has))
-        throw notPermitted(state, caller, 'switched-off');
+    if (!permits(admitted.has)) {
+        throw refuse(state, caller, 'PERMISSION_DENIED', 'switched-off');
+    }
 }
 /** The Mini App's own session is readable with either access; any other needs `session.read`. */
 function readRule(view, caller) {
     return view.ownerPluginId === caller.pluginId ? allowsRunOrRead : allowsRead;
+}
+/**
+ * The refusal code of a read must name the grant the target needs, not an unrelated switch: when
+ * the union gate fails while `session.read` is undeclared, a target that cannot be the caller's
+ * own refuses as `NOT_PERMITTED` (declare `session.read`), while the caller's own session keeps
+ * naming the switched-off `agent.run`. `session.read` declared is `PERMISSION_DENIED` either way.
+ */
+function readRefusalRule(access, own) {
+    return own === false && !access.declared('session.read') ? allowsRead : allowsRunOrRead;
+}
+async function targetOwnership(state, caller, access, sessionId) {
+    // The lookup can only change the code when the union gate already fails and the two rules
+    // disagree: `session.read` undeclared while `agent.run` is declared.
+    if (sessionId === undefined || allowsRunOrRead(access.has))
+        return undefined;
+    if (access.declared('session.read') || !access.declared('agent.run'))
+        return undefined;
+    try {
+        const view = await state.ports?.findSession(sessionId);
+        return view?.ownerPluginId === caller.pluginId;
+    }
+    catch {
+        return undefined;
+    }
 }
 export async function listSessions(state, caller) {
     const admitted = authorize(state, caller, allowsRead);
@@ -70,13 +96,23 @@ export async function listSessions(state, caller) {
     auditRead(state, caller, { operation: 'sessions', count: sessions.length });
     return { sessions };
 }
+/** Admits a session read with the refusal code its target earns. */
+async function admitRead(state, caller, requested) {
+    const access = accessOf(state, caller);
+    // No id reads the host chat (or every session), never the caller's own: it refuses with the
+    // read grant's code.
+    const own = requested === undefined
+        ? false
+        : access && (await targetOwnership(state, caller, access, requested));
+    return authorize(state, caller, allowsRunOrRead, access ? readRefusalRule(access, own) : allowsRunOrRead);
+}
 export async function getSession(state, caller, input) {
-    const admitted = authorize(state, caller, allowsRunOrRead);
     // Like `models().host`, the host chat comes from the tab Main resolved, never from the page.
     const forHost = input?.sessionId === undefined && caller.source === 'page';
+    const sessionId = forHost ? caller.hostSessionId : input?.sessionId;
+    const admitted = await admitRead(state, caller, input?.sessionId);
     if (forHost && caller.hostSessionId === undefined)
         return undefined;
-    const sessionId = forHost ? caller.hostSessionId : input?.sessionId;
     if (!isId(sessionId)) {
         throw reject(state, caller, new MiniAppAgentError('INVALID_ARGUMENTS', 'Mini App Agent session needs a sessionId'));
     }
@@ -98,9 +134,9 @@ export async function getSession(state, caller, input) {
 }
 /** Checks arguments and read access of one `observe` call before it takes a slot. */
 async function admitObserver(state, caller, input, options) {
-    const admitted = authorize(state, caller, allowsRunOrRead);
     const target = readMiniAppAgentObserveTarget(input);
     const sessionId = target && 'sessionId' in target ? target.sessionId : undefined;
+    const admitted = await admitRead(state, caller, sessionId);
     const onEvent = options?.onEvent;
     if (!target || (sessionId !== undefined && !isId(sessionId)) || typeof onEvent !== 'function') {
         throw reject(state, caller, new MiniAppAgentError('INVALID_ARGUMENTS', 'Mini App Agent observe needs onEvent and either a sessionId or all: true'));

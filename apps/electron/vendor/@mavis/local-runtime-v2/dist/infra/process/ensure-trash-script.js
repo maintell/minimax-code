@@ -11,27 +11,35 @@
  * fell back to `/bin/rm` — hard-deleting the user's files.
  *
  * - macOS / Linux: seeds a POSIX bash script at `mavis-trash` (0o755).
- * - Windows: seeds a Node.js script at `mavis-trash.js` plus a `.cmd`
- *   launcher `mavis-trash.cmd`, so the permission pipeline can invoke
- *   `mavis-trash <paths>` uniformly across platforms.
+ * - Windows: seeds this runtime's own Node.js script plus CMD and Git Bash
+ *   launchers (`mavis-trash-<runtime id>.*`). Launchers embed the runtime
+ *   executable, and Desktop and the npm CLI share one data directory, so a
+ *   shared name would let each runtime overwrite the other's trusted launcher.
+ *   The shared `mavis-trash.js/.cmd` set is seeded for manual use on PATH
+ *   only when missing or abandoned, so a not-yet-upgraded runtime that still
+ *   trusts it keeps working; the permission pipeline never trusts it.
  *
  * Idempotent: only rewrites when the on-disk content differs from the
  * bundled string (so restarts don't churn the file mtime).
  */
-import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync, } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import path from 'node:path';
+import { isRuntimeMavisTrashProgramName } from '@mavis/permission';
 import { TRASH_SCRIPT_CONTENT } from './trash-script.js';
-import { TRASH_BASH_LAUNCHER_CONTENT, TRASH_CMD_LAUNCHER_CONTENT, TRASH_SCRIPT_WIN_CONTENT, } from './trash-script-win.js';
-export function ensureTrashScript(dataDir, platform = process.platform) {
+import { buildTrashBashLauncherContent, buildTrashCmdLauncherContent, buildWindowsTrashRuntimeFiles, TRASH_SCRIPT_WIN_CONTENT, WINDOWS_TRASH_RUNTIME_FILES, } from './trash-script-win.js';
+export function ensureTrashScript(dataDir, platform = process.platform, runtimeExecutable = process.execPath) {
     const binDir = path.join(dataDir, 'bin');
     mkdirSync(binDir, { recursive: true });
     const isWin = platform === 'win32';
     if (isWin) {
-        seedFileIfChanged(path.join(binDir, 'mavis-trash.js'), TRASH_SCRIPT_WIN_CONTENT);
-        seedFileIfChanged(path.join(binDir, 'mavis-trash.cmd'), TRASH_CMD_LAUNCHER_CONTENT);
-        seedFileIfChanged(path.join(binDir, 'mavis-trash'), TRASH_BASH_LAUNCHER_CONTENT);
+        const runtimeFiles = buildWindowsTrashRuntimeFiles(runtimeExecutable);
+        for (const file of [runtimeFiles.script, runtimeFiles.cmdLauncher, runtimeFiles.bashLauncher]) {
+            seedFileIfChanged(path.join(binDir, file.name), file.content);
+        }
+        seedSharedWindowsTrashFiles(binDir, runtimeExecutable);
+        pruneUninstalledRuntimeTrashFiles(binDir, runtimeFiles.bashLauncher.name);
     }
     else {
         seedFileIfChanged(path.join(binDir, 'mavis-trash'), TRASH_SCRIPT_CONTENT, 0o755);
@@ -47,13 +55,102 @@ export function clearTrashRuntimeCache(dataDir, platform = process.platform) {
     else
         trashRuntimeCache.delete(`${platform}:${dataDir}`);
 }
-/** Check exact bundled bytes on every Git Bash deletion; never trust PATH or mtime. */
+/**
+ * Check this runtime's exact Git Bash launcher bytes on every deletion; never
+ * trust PATH, mtime, or the shared launcher another runtime may have written.
+ */
 export function isGitBashTrashLauncherTrusted(dataDir) {
+    const launcher = WINDOWS_TRASH_RUNTIME_FILES.bashLauncher;
     try {
-        return (readFileSync(path.join(dataDir, 'bin', 'mavis-trash'), 'utf8') === TRASH_BASH_LAUNCHER_CONTENT);
+        return readFileSync(path.join(dataDir, 'bin', launcher.name), 'utf8') === launcher.content;
     }
     catch {
         return false;
+    }
+}
+const BASH_LAUNCHER_EXECUTABLE = /^ELECTRON_RUN_AS_NODE=1 exec '((?:[^']|'\\'')*)' /m;
+/**
+ * Remove launcher sets whose runtime executable no longer exists, such as an
+ * uninstalled Node.js version. A running runtime's executable always exists,
+ * so its files are never removed. Best effort: failures never block startup.
+ */
+function pruneUninstalledRuntimeTrashFiles(binDir, ownBashLauncher) {
+    let entries;
+    try {
+        entries = readdirSync(binDir);
+    }
+    catch {
+        return;
+    }
+    for (const entry of entries) {
+        if (entry === ownBashLauncher || !isRuntimeMavisTrashProgramName(entry))
+            continue;
+        const executable = readBashLauncherExecutable(path.join(binDir, entry));
+        if (executable === undefined || existsSync(executable))
+            continue;
+        for (const name of [`${entry}.cmd`, `${entry}.js`, entry]) {
+            try {
+                unlinkSync(path.join(binDir, name));
+            }
+            catch {
+                // Already gone or locked; the next startup retries.
+            }
+        }
+    }
+}
+const CMD_LAUNCHER_EXECUTABLE = /^"((?:[^"]|"")*)" "%~dp0mavis-trash\.js" %\*\r?$/m;
+/**
+ * Seed the shared `mavis-trash` names for manual use on PATH without taking
+ * them over from another runtime. A runtime released before per-runtime
+ * launchers still trusts these exact files, so a shared launcher is only
+ * written when it is missing, unreadable, or its executable is gone. Once both
+ * shared launchers belong to this runtime, no other runtime trusts the shared
+ * script either, so it is refreshed to the current version.
+ */
+function seedSharedWindowsTrashFiles(binDir, runtimeExecutable) {
+    const ownsCmd = seedLauncherIfAbandoned(path.join(binDir, 'mavis-trash.cmd'), buildTrashCmdLauncherContent(runtimeExecutable), readCmdLauncherExecutable);
+    const ownsBash = seedLauncherIfAbandoned(path.join(binDir, 'mavis-trash'), buildTrashBashLauncherContent(runtimeExecutable), readBashLauncherExecutable);
+    const scriptPath = path.join(binDir, 'mavis-trash.js');
+    if (ownsCmd && ownsBash)
+        seedFileIfChanged(scriptPath, TRASH_SCRIPT_WIN_CONTENT);
+    else if (!existsSync(scriptPath))
+        writeFileSync(scriptPath, TRASH_SCRIPT_WIN_CONTENT);
+}
+/** Returns whether the launcher now holds this runtime's content. */
+function seedLauncherIfAbandoned(launcherPath, content, readExecutable) {
+    if (existsSync(launcherPath)) {
+        let current;
+        try {
+            current = readFileSync(launcherPath, 'utf8');
+        }
+        catch {
+            current = undefined;
+        }
+        if (current === content)
+            return true;
+        const executable = readExecutable(launcherPath);
+        if (executable !== undefined && existsSync(executable))
+            return false;
+    }
+    writeFileSync(launcherPath, content);
+    return true;
+}
+function readCmdLauncherExecutable(launcherPath) {
+    try {
+        const match = CMD_LAUNCHER_EXECUTABLE.exec(readFileSync(launcherPath, 'utf8'));
+        return match?.[1]?.replaceAll('""', '"').replaceAll('%%', '%');
+    }
+    catch {
+        return undefined;
+    }
+}
+function readBashLauncherExecutable(launcherPath) {
+    try {
+        const match = BASH_LAUNCHER_EXECUTABLE.exec(readFileSync(launcherPath, 'utf8'));
+        return match?.[1]?.replaceAll("'\\''", "'");
+    }
+    catch {
+        return undefined;
     }
 }
 function sha256(value) {
@@ -98,8 +195,9 @@ function inspectPosixTrashRuntime(dataDir, platform) {
     }
 }
 function inspectWindowsTrashRuntime(dataDir, probe) {
-    const scriptPath = path.join(dataDir, 'bin', 'mavis-trash.js');
-    const launcherPath = path.join(dataDir, 'bin', 'mavis-trash.cmd');
+    const { script, cmdLauncher } = WINDOWS_TRASH_RUNTIME_FILES;
+    const scriptPath = path.join(dataDir, 'bin', script.name);
+    const launcherPath = path.join(dataDir, 'bin', cmdLauncher.name);
     const cacheKey = `win32:${dataDir}`;
     let phase = 'read-script';
     try {
@@ -116,8 +214,8 @@ function inspectWindowsTrashRuntime(dataDir, probe) {
         if (cached && cached.scriptHash === scriptHash && cached.launcherHash === launcherHash) {
             return cached.verdict;
         }
-        const scriptMatchesBundled = scriptContent === TRASH_SCRIPT_WIN_CONTENT;
-        const launcherMatchesBundled = launcherContent === TRASH_CMD_LAUNCHER_CONTENT;
+        const scriptMatchesBundled = scriptContent === script.content;
+        const launcherMatchesBundled = launcherContent === cmdLauncher.content;
         if (!scriptMatchesBundled || !launcherMatchesBundled) {
             const verdict = {
                 available: false,

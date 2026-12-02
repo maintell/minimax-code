@@ -46,7 +46,7 @@ export async function projectLocalAgentReferencesForModel(input) {
     }
     return result.content;
 }
-function resolveAgentMentionSurface(agentConfig) {
+export function resolveAgentMentionSurface(agentConfig) {
     const profile = agentConfig.agent_profile;
     if (!profile || typeof profile !== 'object' || Array.isArray(profile))
         return 'direct-subagent';

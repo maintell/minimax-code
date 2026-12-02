@@ -140,10 +140,11 @@ export async function callApi(call, request) {
         '--method',
         request.method ?? 'GET',
     ];
-    const { result, response } = isLong(fields)
+    const body = request.json ?? (isLong(fields) ? fields : undefined);
+    const { result, response } = body
         ? await call([...head, '-H', JSON_BODY, request.path, '--input', '-'], {
             include: true,
-            stdin: JSON.stringify(fields),
+            stdin: JSON.stringify(body),
         })
         : await call([...head, request.path, ...fieldArgs(fields)], { include: true });
     return response ?? { headers: {}, body: result.stdout };
@@ -315,7 +316,10 @@ export function parseTimeMs(value) {
  * @internal Exported only for focused tests.
  */
 export const NOTE_BODY_LIMIT = 65_536;
-/** A note body cut to NOTE_BODY_LIMIT characters; `bodyTruncated` marks a cut. */
+/**
+ * A note body cut to NOTE_BODY_LIMIT characters; `bodyTruncated` marks a cut.
+ * @internal Exported only for focused tests.
+ */
 export function limitBody(value) {
     const text = asString(value);
     if (!text)
@@ -323,6 +327,30 @@ export function limitBody(value) {
     if (text.length <= NOTE_BODY_LIMIT)
         return { body: text };
     return { body: cutText(text, NOTE_BODY_LIMIT), bodyTruncated: true };
+}
+/**
+ * How much of the platforms' own HTML rendering (GitLab bodyHtml / descriptionHtml,
+ * GitHub bodyHTML) the runtime passes on, in characters. HTML runs about two to
+ * three times the size of its Markdown; past these the client renders the Markdown.
+ * @internal Exported only for focused tests.
+ */
+export const NOTE_HTML_LIMIT = 256 * 1024;
+export const DESCRIPTION_HTML_LIMIT = 2 * 1024 * 1024;
+/** The platform's HTML when it is within `limit` characters; cut HTML would not render. */
+export function limitHtml(value, limit) {
+    const html = asString(value);
+    return html && html.length <= limit ? html : undefined;
+}
+/**
+ * A note's Markdown cut to NOTE_BODY_LIMIT, with the platform's HTML rendering of it
+ * when the Markdown is whole: the HTML of a longer note would show text the cut dropped.
+ */
+export function noteBody(body, html) {
+    const limited = limitBody(body);
+    if (limited.body === undefined || limited.bodyTruncated)
+        return limited;
+    const bodyHtml = limitHtml(html, NOTE_HTML_LIMIT);
+    return bodyHtml ? { ...limited, bodyHtml } : limited;
 }
 /** The first `length` characters without splitting a surrogate pair. */
 function cutText(text, length) {
@@ -389,8 +417,9 @@ export async function probeCli(cli, accountPattern, host, call) {
     const { result } = await call(['auth', 'status', '--hostname', host], { raw: true });
     const text = `${result.stdout}\n${result.stderr}`;
     const base = { installed: true, ...(version ? { version } : {}) };
-    if (result.exitCode === 0) {
-        const login = accountPattern.exec(text)?.[1];
+    const login = result.exitCode === 0 ? accountPattern.exec(text)?.[1] : undefined;
+    // glab 1.36 exits 0 for a host it holds no login for, and says so only in words.
+    if (result.exitCode === 0 && (login || !looksUnauthenticated(text))) {
         return { ...base, auth: 'ready', ...(login ? { accountLogin: login } : {}) };
     }
     if (looksUnauthenticated(text)) {

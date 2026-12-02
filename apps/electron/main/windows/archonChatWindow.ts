@@ -19,7 +19,9 @@ import { recordElectronStartupMainMilestone } from "../modules/observability/sta
 import { readMainWindowStartupState, attachMainWindowStatePersistence } from "../modules/window-state";
 import { createDesktopRendererWindow } from "./desktopRendererWindow";
 import { WINDOWS_TITLEBAR_HEIGHT, installWindowsTitlebar } from "./windows-titlebar";
+import { attachShareLinkClipboardDetection } from "../modules/share-link/clipboard-detection";
 import { browserGuestRegistry } from "../modules/browser/browser-guest-registry.js";
+import { attachPluginBootOverlay, notifyPluginBootRuntimeResult } from "../modules/plugin-appearance/pages";
 let primaryRendererIncidentHandler;
 /** Register the lifecycle-owned observer for every primary Archon renderer. */
 export function setPrimaryRendererIncidentHandler(handler) {
@@ -93,7 +95,10 @@ export async function createArchonChatWindow(context) {
     installWindowsTitlebar(window);
     context.setWindowType('archon');
     attachMainWindowStatePersistence(window);
+    attachShareLinkClipboardDetection(window);
     primaryRendererIncidentHandler?.(window);
+    // Plugin boot screen: only on the first main window load after launch (spec 4.1).
+    attachPluginBootOverlay(window, 'main');
     // Production: daemon API proxy handled by app:// protocol handler (modules/protocol)
     // Dev mode: Next.js rewrites in next.config.js forward /mavis/* → 127.0.0.1:15321
     // Show window when ready
@@ -133,6 +138,7 @@ export async function createArchonChatWindow(context) {
         return PAGE_URLS.ARCHON_CHAT;
     };
     waitForLocalRuntime().then((healthy) => {
+        notifyPluginBootRuntimeResult(healthy);
         if (window?.isDestroyed?.())
             return;
         if (healthy) {

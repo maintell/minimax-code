@@ -162,6 +162,9 @@ function buildRemoteCountContext(input, stage) {
             ? { cacheRetention: input.streamOptions.cacheRetention }
             : {}),
         ...(input.streamOptions?.reasoning ? { thinkingLevel: input.streamOptions.reasoning } : {}),
+        ...(input.fetchFn
+            ? { fetchFn: input.fetchFn }
+            : {}),
         // Intentionally omit the generation AbortSignal: diagnostics start after
         // terminal and must remain a detached, non-blocking sidecar.
     };

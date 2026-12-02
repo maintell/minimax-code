@@ -8,6 +8,7 @@
  */
 import { isOffline, neutralProxyResult } from "../modules/connectivity/offline-mode";
 import { ipcMain, net } from "electron";
+import { CERT_RELOAD_MAX_RETRIES, isChromiumCertReloadError, delayBeforeCertReloadRetry, CERT_RELOAD_RETRY_BASE_MS } from "../modules/local-runtime/electron-net-fetch";
 import { getCategoryLogger } from "../utils/logger";
 import { getStandardUserAgent } from "../utils/tool";
 import { DOMAIN_URL, OPEN_PLATFORM_API_ORIGIN, IPC_CHANNELS } from "../config/constants";
@@ -338,12 +339,7 @@ async function performProxyNetFetch(sender, debugEmitter, input) {
         })
         : undefined;
     try {
-        const response = await net.fetch(input.url, {
-            method: input.method,
-            signal: input.signal,
-            headers: { ...input.headers },
-            ...(input.body !== undefined ? { body: input.body } : {}),
-        });
+        const response = await fetchProxyWithCertReloadRetry(input);
         debugAttempt?.responseStart(response);
         return { response, ...(debugAttempt ? { debugAttempt } : {}) };
     }
@@ -355,6 +351,31 @@ async function performProxyNetFetch(sender, debugEmitter, input) {
             debugAttempt?.error('net_fetch_failed', 'request', unknownErrorMessage(error));
         }
         throw error;
+    }
+}
+async function fetchProxyWithCertReloadRetry(input) {
+    const normalizedMethod = input.method.toUpperCase();
+    const idempotent = normalizedMethod === 'GET' || normalizedMethod === 'HEAD';
+    for (let attempt = 0;; attempt += 1) {
+        try {
+            return await net.fetch(input.url, {
+                method: input.method,
+                signal: input.signal,
+                headers: { ...input.headers },
+                ...(input.body !== undefined ? { body: input.body } : {}),
+            });
+        }
+        catch (error) {
+            if (!idempotent ||
+                attempt >= CERT_RELOAD_MAX_RETRIES ||
+                input.signal.aborted ||
+                !isChromiumCertReloadError(error)) {
+                throw error;
+            }
+            if (!(await delayBeforeCertReloadRetry(CERT_RELOAD_RETRY_BASE_MS * 2 ** attempt, input.signal))) {
+                throw new DOMException('The operation was aborted.', 'AbortError');
+            }
+        }
     }
 }
 async function drainDiscardedProxyResponse(response, debugAttempt) {

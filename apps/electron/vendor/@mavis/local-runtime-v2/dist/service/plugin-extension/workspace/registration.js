@@ -1,4 +1,4 @@
-import { isUiRenderSite, UI_RENDER_EVENT, UI_RENDER_MATCHER_FIELDS, } from '@mavis/shared/plugin-extension';
+import { ABOVE_PROMPT_SITE, commandNameKey, isHostOnlySite, isUiRenderSite, UI_RENDER_EVENT, UI_RENDER_MATCHER_FIELDS, } from '@mavis/shared/plugin-extension';
 import { createExtensionDiagnostic, } from '../sdk/diagnostics.js';
 import { isObserveEventName, observeEventSpec, } from '../sdk/contracts/events.js';
 import { diagnosticAt, isFunctionWithBody, isInlineFunction, literalString, propertyNameText, unwrapExpression, } from './syntax.js';
@@ -20,6 +20,7 @@ class RegistrationReader {
     entries = [];
     bindings = [];
     hooks = [];
+    commandHooks = [];
     diagnostics = [];
     seenIds = new Set();
     drawnSites = new Set();
@@ -48,6 +49,7 @@ class RegistrationReader {
             entries: this.entries,
             bindings: this.bindings,
             hooks: this.hooks,
+            commandHooks: this.commandHooks,
             diagnostics: this.diagnostics,
         };
     }
@@ -88,7 +90,7 @@ class RegistrationReader {
             return;
         }
         const site = slot === undefined ? undefined : this.siteTable.get(slot);
-        if (site && !isUiRenderSite(site)) {
+        if (site && !isUiRenderSite(site) && !isHostOnlySite(site)) {
             this.readSiteCall(call, site);
             return;
         }
@@ -98,12 +100,13 @@ class RegistrationReader {
         }
         this.reportUnsupported(call, slot, site);
     }
-    /** A `ui.render` site is a place, not an event: it is drawn by `ui.render`. */
+    /**
+     * A `ui.render` site is a place, not an event: it is drawn by `ui.render`. A host-only site is
+     * the host's own answer and takes no hook at all.
+     */
     reportUnsupported(call, slot, site) {
         const args = call.arguments;
-        const detail = site
-            ? `${site.slot} is drawn by on('${UI_RENDER_EVENT}', ${uiRenderMatcherText(site)}, hook)`
-            : (slot ?? 'event name must be a string literal');
+        const detail = site ? this.siteHookHint(site) : (slot ?? 'event name must be a string literal');
         this.report('EXTENSION_EVENT_UNSUPPORTED', args[0] ?? call, detail);
         if (args.length > 1)
             this.addHookRole(args[args.length - 1], false);
@@ -140,11 +143,12 @@ class RegistrationReader {
         if (!drawing || !this.claimDrawing(drawing.site, drawing.matcher, matcherNode))
             return;
         const { site, matcher } = drawing;
-        // Every `ui.render` drawing is a layer of its site's chain: one that never calls `next` hides
-        // every layer after it, on every site alike, so it is warned like any layered hook.
+        // A `ui.render` drawing is a layer of its site's chain: one that never calls `next` hides every
+        // layer after it, so it is warned. An `above-prompt` hook draws only its own row: without
+        // `next` it hides no other plugin, so it is not.
         const role = hook && this.hookRoles.get(hook);
         if (role)
-            this.hookRoles.set(hook, { ...role, layered: true });
+            this.hookRoles.set(hook, { ...role, layered: site.slot !== ABOVE_PROMPT_SITE });
         this.hooks.push({
             slot: UI_RENDER_EVENT,
             matcher,
@@ -160,12 +164,23 @@ class RegistrationReader {
             });
         }
     }
-    /** The literal `{ site, ... }` of a `ui.render` call and the site it names, or a diagnostic. */
-    readUiRenderMatcher(node) {
-        const drawn = this.siteTable.slots.flatMap((slot) => {
+    siteHookHint(site) {
+        if (isHostOnlySite(site)) {
+            const drawn = siteList(this.uiRenderSites());
+            return `${site.slot} is answered by the host; on('${UI_RENDER_EVENT}', { site }, hook) draws ${drawn}`;
+        }
+        return `${site.slot} is drawn by on('${UI_RENDER_EVENT}', ${uiRenderMatcherText(site)}, hook)`;
+    }
+    /** The sites `ui.render` draws; a host-only site is never one of them. */
+    uiRenderSites() {
+        return this.siteTable.slots.flatMap((slot) => {
             const spec = this.siteTable.get(slot);
             return spec && isUiRenderSite(spec) ? [spec] : [];
         });
+    }
+    /** The literal `{ site, ... }` of a `ui.render` call and the site it names, or a diagnostic. */
+    readUiRenderMatcher(node) {
+        const drawn = this.uiRenderSites();
         const base = UI_RENDER_MATCHER_FIELDS.map((field) => field.name);
         const extra = [...new Set(drawn.flatMap((spec) => spec.matcherFields.map((f) => f.name)))];
         const matcher = this.readMatcher(node, { fields: [...base, ...extra], required: base });
@@ -173,7 +188,7 @@ class RegistrationReader {
             return undefined;
         const site = this.siteTable.get(matcher.site);
         if (!site || !isUiRenderSite(site)) {
-            this.report('EXTENSION_MATCHER_INVALID', node, `unknown site "${matcher.site}"; use ${drawn.map((spec) => `'${spec.slot}'`).join(', ')}`);
+            this.report('EXTENSION_MATCHER_INVALID', node, `unknown site "${matcher.site}"; use ${siteList(drawn)}`);
             return undefined;
         }
         return this.fitsSiteMatcher(site, matcher, node) ? { site, matcher } : undefined;
@@ -235,12 +250,23 @@ class RegistrationReader {
         if (!declaresId)
             this.bindings.push({ slot: site.slot, matcher });
     }
-    /** `on(event, hook)` observes every occurrence; `tool.*` also take `on(event, matcher, hook)`. */
+    /**
+     * `on(event, hook)` observes every occurrence; `tool.*` and `ui.close` also take
+     * `on(event, matcher, hook)`, and `command.run` only that form.
+     */
     readObserveCall(call, event) {
         const spec = observeEventSpec(event);
         const fields = spec.matcherFields.map((field) => field.name);
+        const required = spec.matcherFields
+            .filter((field) => field.required)
+            .map((field) => field.name);
         const args = call.arguments;
         this.addHookRole(args[args.length - 1], false);
+        if (args.length === 2 && required.length > 0) {
+            const expected = `{ ${required.join(', ')} }`;
+            this.report('EXTENSION_MATCHER_INVALID', call, `expected on('${event}', ${expected}, hook)`);
+            return;
+        }
         if (args.length === 2) {
             this.hooks.push({ slot: event, label: event });
             return;
@@ -253,12 +279,17 @@ class RegistrationReader {
             this.report('EXTENSION_MATCHER_INVALID', call, `${event} takes no matcher`);
             return;
         }
-        const matcher = this.readMatcher(args[1], {
-            fields,
-            required: spec.matcherFields.filter((field) => field.required).map((field) => field.name),
-        });
-        if (matcher)
-            this.hooks.push({ slot: event, matcher, label: formatHook(event, matcher) });
+        const matcher = this.readMatcher(args[1], { fields, required });
+        if (!matcher)
+            return;
+        this.hooks.push({ slot: event, matcher, label: formatHook(event, matcher) });
+        if (event === COMMAND_RUN_EVENT && matcher.command !== undefined) {
+            this.commandHooks.push({
+                command: matcher.command,
+                node: args[1],
+                sourceFile: this.sourceFile,
+            });
+        }
     }
     addHookRole(node, isRender, layered = false) {
         if (!node)
@@ -328,6 +359,20 @@ class RegistrationReader {
         matcher[name] = literal;
         return true;
     }
+}
+function siteList(sites) {
+    return sites.map((spec) => `'${spec.slot}'`).join(', ');
+}
+const COMMAND_RUN_EVENT = 'command.run';
+/**
+ * A `command.run` hook answers only a command its module registers: the scan has to find a
+ * `ctx.command.register` with that literal `name`, compared without case as the host does.
+ */
+export function unregisteredCommandHooks(registration, commands) {
+    const registered = new Set(commands.map((command) => commandNameKey(command.name)));
+    return registration.commandHooks
+        .filter((hook) => !registered.has(commandNameKey(hook.command)))
+        .map((hook) => diagnosticAt('EXTENSION_MATCHER_INVALID', hook.sourceFile, hook.node, `no \`ctx.command.register\` in this module names "${hook.command}"`));
 }
 /** `{ site: 'pane', id }` as the author writes it. */
 function uiRenderMatcherText(site) {

@@ -1,13 +1,14 @@
-import { createHash, randomBytes } from 'node:crypto';
-import { readdir, readFile, readlink, realpath, lstat, stat, rename, unlink, mkdir, open, } from 'node:fs/promises';
+import { randomBytes } from 'node:crypto';
+import { mkdir, open, readdir, readFile, rename, stat, unlink } from 'node:fs/promises';
 import { constants } from 'node:fs';
-import { homedir } from 'node:os';
-import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 'node:path';
+import { dirname, extname, isAbsolute, join } from 'node:path';
 import { TextDecoder } from 'node:util';
 import { OFFICE_PREVIEW_TOO_LARGE, officePreviewByteLimit, } from '@mavis/shared/office-preview-limits';
-import { git } from '../git-process.js';
-import { decodeWorkspaceText, isPathInside, isWorkspaceFileBinary, resolveWorkspaceWritePath, } from './workspace-path.js';
-export const DEFAULT_MAX_INLINE_FILE_BYTES = 10 * 1024 * 1024;
+import { decodeWorkspaceText, isWorkspaceFileBinary } from './workspace-path.js';
+import { clamp, decodeBase64Content, DEFAULT_MAX_INLINE_FILE_BYTES, digest, existingPath, existingRoot, HIDDEN_DIRS, nonNegativeInteger, optional, optionalFileAccess, resolveWorkspaceFileWritePath, revisionForPath, statRevision, toRelativePath, withFileAccessErrors, WorkspaceFileError, } from './file-access.js';
+export { DEFAULT_MAX_INLINE_FILE_BYTES, existingRoot, resolveWorkspaceFileWritePath, WorkspaceFileError, } from './file-access.js';
+export { getFileSystemGitInfo, listFileSystemDirectories, listWorkspaceSearchCandidates, searchWorkspaceFiles, } from './file-search.js';
+export { WorkspaceFileUploads } from './file-uploads.js';
 const PREVIEW_MIME_TYPES = new Map([
     ['.aac', 'audio/aac'],
     ['.avif', 'image/avif'],
@@ -38,30 +39,6 @@ const PREVIEW_MIME_TYPES = new Map([
     ['.xlsx', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'],
     ['.xlsm', 'application/vnd.ms-excel.sheet.macroEnabled.12'],
 ]);
-const HIDDEN_DIRS = new Set([
-    '.cache',
-    '.git',
-    '.next',
-    '.pnpm-store',
-    '.turbo',
-    '.venv',
-    '.worktree',
-    '.worktrees',
-    '__pycache__',
-    'build',
-    'coverage',
-    'dist',
-    'node_modules',
-    'out',
-]);
-export class WorkspaceFileError extends Error {
-    code;
-    name = 'WorkspaceFileError';
-    constructor(code, message) {
-        super(message);
-        this.code = code;
-    }
-}
 function readTreeEntry(input) {
     const { root, directory, entry, includeHidden } = input;
     // Do not follow links while producing a workspace tree.  A symlink can
@@ -158,7 +135,11 @@ export async function readWorkspaceFile(workspace, filePath, options = {}, maxIn
     const available = Math.max(0, info.size - offset);
     const bytesToRead = Math.min(available, requestedLength, maxBytes);
     const truncated = offset + bytesToRead < info.size;
-    const { bytes, classificationBytes, revision } = await readFileSnapshot(target, info, offset, bytesToRead);
+    const { bytes, classificationBytes, revision } = await readFileSnapshot(target, info, {
+        offset,
+        length: bytesToRead,
+        fixed: options.length !== undefined,
+    });
     const extension = extname(filePath).toLowerCase();
     // Preview formats preserve original bytes; other files retain BOM/encoding-aware classification.
     const binary = PREVIEW_MIME_TYPES.has(extension) ||
@@ -182,7 +163,7 @@ export async function saveWorkspaceFile(input) {
         throw new WorkspaceFileError('NOT_A_FILE', 'Workspace path is not a file');
     }
     if (input.expectedRevision !== undefined) {
-        const currentRevision = currentInfo ? await revisionForPath(target, currentInfo) : undefined;
+        const currentRevision = currentInfo ? await revisionForPath(target) : undefined;
         if (input.expectedRevision !== currentRevision) {
             throw new WorkspaceFileError('REVISION_CONFLICT', 'Workspace file revision does not match');
         }
@@ -200,9 +181,7 @@ export async function saveWorkspaceFile(input) {
     });
     // The committed bytes already provide the small-file revision. Reopening
     // would unnecessarily demand read permission on a valid write-only target.
-    const revision = bytes.length <= DEFAULT_MAX_INLINE_FILE_BYTES
-        ? digest(bytes)
-        : await revisionForPath(target, await stat(target));
+    const revision = bytes.length <= DEFAULT_MAX_INLINE_FILE_BYTES ? digest(bytes) : await revisionForPath(target);
     return { ok: true, revision };
 }
 async function replaceFileContent(target, bytes, mode) {
@@ -225,51 +204,6 @@ async function replaceFileContent(target, bytes, mode) {
     finally {
         await optional(() => unlink(temp));
     }
-}
-/** Canonical write identity used by the Runtime-owned file service. */
-export async function resolveWorkspaceFileWritePath(workspace, filePath) {
-    const root = await existingRoot(workspace);
-    let target = await resolveWorkspaceWritePath(workspace, filePath);
-    const links = new Set();
-    for (;;) {
-        if (!target)
-            throw new WorkspaceFileError('PATH_TRAVERSAL', 'Path traversal denied');
-        const current = target;
-        const info = await optionalFileAccess(() => lstat(current));
-        if (!info?.isSymbolicLink())
-            return target;
-        if (links.has(target) || links.size >= 40) {
-            throw new WorkspaceFileError('INVALID_REQUEST', 'Too many symbolic links');
-        }
-        links.add(target);
-        // Rename must replace the destination file, preserving the link itself.
-        // Resolve missing destinations too, while keeping every parent inside the root.
-        const destination = await withFileAccessErrors(() => readlink(current));
-        target = await resolveWorkspaceWritePath(root, resolve(dirname(target), destination));
-    }
-}
-export async function searchWorkspaceFiles(workspace, query, limit = 50, includeDirectories = false) {
-    const needle = query.trim().toLowerCase();
-    if (!needle || limit <= 0)
-        return [];
-    const root = await existingRoot(workspace);
-    const candidates = includeDirectories
-        ? await listWorkspaceSearchCandidates(root, true)
-        : ((await gitSearchCandidates(root)) ?? (await fsSearchCandidates(root))).filter(isSearchablePath);
-    const rootPath = `${root.replaceAll('\\', '/').replace(/\/$/u, '')}/`;
-    const rootName = `${basename(root)}/`;
-    if (includeDirectories && scorePath(rootName, needle) !== undefined) {
-        candidates.push(rootPath);
-    }
-    return candidates
-        .map((filePath) => ({
-        filePath,
-        score: scorePath(filePath === rootPath ? rootName : filePath, needle),
-    }))
-        .filter((item) => item.score !== undefined)
-        .sort((a, b) => a.score - b.score || a.filePath.localeCompare(b.filePath))
-        .slice(0, clamp(limit, 1, 200, 50))
-        .map((item) => item.filePath);
 }
 /**
  * Host-scope by design: previews are keyed by absolute path because message
@@ -295,105 +229,13 @@ export async function previewWorkspaceFile(filePath, maxInlineFileBytes = DEFAUL
     const bytes = await withFileAccessErrors(() => readFile(filePath));
     return { contentBase64: bytes.toString('base64'), mimeType, sizeBytes: bytes.byteLength };
 }
-/**
- * Host-scope by design: backs the workspace picker, which must browse
- * directories before any workspace exists. Same trust model as
- * {@link previewWorkspaceFile}.
- */
-export async function listFileSystemDirectories(input) {
-    const root = resolveHostPath(input.directory ?? homedir());
-    const maxDepth = clamp(input.maxdepth, 1, 10, input.query ? 8 : 1);
-    const offset = clamp(input.offset, 0, Number.MAX_SAFE_INTEGER, 0);
-    const limit = clamp(input.limit, 1, 200, 50);
-    const needle = (input.query ?? '').toLowerCase();
-    const entries = [];
-    await walkDirectories(root, maxDepth, { hideDotFiles: Boolean(input.hideDotFiles ?? true) }, async (absolute, entry, depth) => {
-        // The V1 directory picker returns children of the requested directory;
-        // the walk never visits the root itself.
-        if (!entry.isDirectory() || depth > maxDepth)
-            return;
-        const rel = relative(root, absolute);
-        if (input.hideDotFiles !== false && basename(absolute).startsWith('.'))
-            return;
-        if (!needle ||
-            rel.toLowerCase().includes(needle) ||
-            basename(absolute).toLowerCase().includes(needle)) {
-            entries.push({ relative: rel ? `${rel}/` : absolute, absolute, type: 'dir' });
-        }
-    });
-    entries.sort((a, b) => a.relative.localeCompare(b.relative));
-    return { entries: entries.slice(offset, offset + limit), total: entries.length };
-}
-/** Host-scope by design: probes picker candidates. See {@link previewWorkspaceFile}. */
-export async function getFileSystemGitInfo(path) {
-    const resolvedPath = resolveHostPath(path);
-    const gitPath = join(resolvedPath, '.git');
-    const info = await optional(() => stat(gitPath));
-    if (!info)
-        return { isGitWorkspace: false, isInsideWorktree: false, hasHead: false };
-    const probe = await git(['rev-parse', '--is-inside-work-tree'], resolvedPath);
-    const isInsideWorktree = info.isFile();
-    const hasHead = (await git(['rev-parse', '--verify', 'HEAD'], resolvedPath)).code === 0;
-    return {
-        isGitWorkspace: probe.stdout.trim() === 'true' || info.isDirectory(),
-        isInsideWorktree,
-        hasHead,
-    };
-}
-export async function existingRoot(workspace) {
-    if (!workspace.trim()) {
-        throw new WorkspaceFileError('WORKSPACE_NOT_FOUND', 'Workspace directory is unavailable');
-    }
-    try {
-        const root = await realpath(resolveHostPath(workspace));
-        const info = await stat(root);
-        if (!info.isDirectory())
-            throw new Error('not directory');
-        return root;
-    }
-    catch (error) {
-        rethrowFileAccessDenied(error);
-        throw new WorkspaceFileError('WORKSPACE_NOT_FOUND', 'Workspace directory is unavailable');
-    }
-}
-async function existingPath(root, child) {
-    const lexical = isAbsolute(child) ? resolveHostPath(child) : resolve(root, child);
-    const lexicalInside = isPathInside(root, lexical);
-    const target = await optionalFileAccess(() => realpath(lexical));
-    if (target) {
-        if (isPathInside(root, target))
-            return target;
-        // A lexically-contained symlink may resolve outside the workspace. Keep
-        // the old read semantics (treat it as unavailable) without exposing the
-        // target path; an absolute path that was already outside is traversal.
-        if (lexicalInside)
-            return undefined;
-        throw new WorkspaceFileError('PATH_TRAVERSAL', 'Path traversal denied');
-    }
-    if (lexicalInside)
-        return undefined;
-    // `/tmp` and similar aliases can differ from the canonical workspace root
-    // (for example `/var/...` vs `/private/var/...` on macOS). Resolve the
-    // existing parent before rejecting an absolute path so an in-workspace
-    // alias remains usable even when the leaf itself is missing.
-    const parent = await optionalFileAccess(() => realpath(dirname(lexical)));
-    if (parent && isPathInside(root, parent))
-        return undefined;
-    throw new WorkspaceFileError('PATH_TRAVERSAL', 'Path traversal denied');
-}
-async function revisionForPath(path, info) {
-    if (!info.isFile() || info.size > DEFAULT_MAX_INLINE_FILE_BYTES) {
-        return `stat:${info.size}:${Math.trunc(info.mtimeMs)}:${info.ino}`;
-    }
-    // Failure is not evidence of empty content. Tree projection may omit an
-    // inaccessible/deleted entry; direct metadata and save callers see the error.
-    const bytes = await withFileAccessErrors(() => readFile(path));
-    return digest(bytes);
-}
-async function readFileSnapshot(filePath, info, offset, length) {
+async function readFileSnapshot(filePath, info, { offset, length, fixed }) {
     // Small files use the same buffer for content and revision, including ranged reads.
     const complete = info.size <= DEFAULT_MAX_INLINE_FILE_BYTES;
-    const content = await readRange(filePath, complete ? 0 : offset, complete ? info.size : length);
+    // Taken before reading; the read is rejected below if the file changes after `info`.
+    const largeRevision = complete ? undefined : await largeFileRevision(filePath, info);
+    const read = { offset: complete ? 0 : offset, length: complete ? info.size : length };
+    const content = await readRange(filePath, read.offset, read.length);
     const bytes = complete ? content.subarray(offset, offset + length) : content;
     let classificationBytes = bytes;
     if (offset !== 0 || bytes.length < Math.min(info.size, 8_000)) {
@@ -401,22 +243,46 @@ async function readFileSnapshot(filePath, info, offset, length) {
             ? content.subarray(0, 8_000)
             : await readRange(filePath, 0, Math.min(info.size, 8_000));
     }
-    await assertFileReadUnchanged(filePath, info, content.length, complete ? info.size : length);
+    await assertFileReadUnchanged(filePath, info, { ...read, content }, fixed);
     return {
         bytes,
         classificationBytes,
-        revision: complete ? digest(content) : await revisionForPath(filePath, info),
+        revision: largeRevision ?? digest(content),
     };
 }
-async function assertFileReadUnchanged(filePath, before, bytesRead, expectedLength) {
+/**
+ * The revision of a large file, from a second stat that must still describe `info`: the caller
+ * reports `info.size`, and an append between the two stats would otherwise pair that old length
+ * with a revision that already covers the appended bytes, letting a later save drop them. Size is
+ * compared exactly and identity at the precision `info` has; a same-size rewrite in between changes the mtime or ctime and is
+ * rejected by `assertFileReadUnchanged`.
+ */
+async function largeFileRevision(filePath, info) {
+    const current = await withFileAccessErrors(() => stat(filePath, { bigint: true }));
+    // `info` holds dev and ino as numbers, already rounded above 2^53; compare them at that precision
+    // so a large identity (common on Windows) does not look like a different file.
+    if (current.size !== BigInt(info.size) ||
+        Number(current.dev) !== info.dev ||
+        Number(current.ino) !== info.ino) {
+        throw new WorkspaceFileError('REVISION_CONFLICT', 'Workspace file changed while being read');
+    }
+    return statRevision(current);
+}
+async function assertFileReadUnchanged(filePath, before, read, fixedRange) {
     const after = await optionalFileAccess(() => stat(filePath));
-    if (!after ||
-        after.dev !== before.dev ||
-        after.ino !== before.ino ||
-        after.size !== before.size ||
-        after.mtimeMs !== before.mtimeMs ||
-        after.ctimeMs !== before.ctimeMs ||
-        bytesRead !== expectedLength) {
+    // A caller-bounded range is a snapshot of the bytes that existed before the read: an append on
+    // the same inode leaves them intact, so growth passes once a re-read of the range matches byte
+    // for byte. This catches a rewrite that overlaps the read; a rewrite finished before the first
+    // read returns consistent bytes with the pre-read revision, so a later save conflicts instead.
+    // Whole-file reads, truncation and replacement stay strict.
+    const stamp = (info) => info && `${info.size}:${info.mtimeMs}:${info.ctimeMs}`;
+    const sameFile = after?.dev === before.dev && after?.ino === before.ino;
+    const grown = fixedRange && !!after && after.size > before.size;
+    const unchanged = sameFile &&
+        read.content.length === read.length &&
+        (stamp(after) === stamp(before) ||
+            (grown && (await readRange(filePath, read.offset, read.length)).equals(read.content)));
+    if (!unchanged) {
         throw new WorkspaceFileError('REVISION_CONFLICT', 'Workspace file changed while being read');
     }
 }
@@ -452,187 +318,6 @@ function decodeCursor(cursor, snapshotId) {
     catch {
         throw new WorkspaceFileError('INVALID_REQUEST', 'Invalid or stale file tree cursor');
     }
-}
-function digest(value) {
-    return `sha256:${createHash('sha256').update(value).digest('hex')}`;
-}
-function clamp(value, min, max, fallback) {
-    if (value === undefined || !Number.isFinite(value))
-        return fallback;
-    return Math.min(max, Math.max(min, Math.trunc(value)));
-}
-function nonNegativeInteger(value, name) {
-    if (value === undefined)
-        return 0;
-    if (!Number.isSafeInteger(value) || value < 0)
-        throw new WorkspaceFileError('INVALID_REQUEST', `${name} must be a non-negative integer`);
-    return value;
-}
-function toRelativePath(root, path) {
-    const value = relative(root, path).split('\\').join('/');
-    return value || '.';
-}
-async function gitSearchCandidates(root, signal) {
-    const [tracked, deleted] = await Promise.all([
-        git(['ls-files', '-co', '--exclude-standard', '-z'], root, { signal }),
-        git(['ls-files', '-d', '-z'], root, { signal }),
-    ]);
-    if (tracked.code !== 0 || deleted.code !== 0)
-        return undefined;
-    const deletedSet = new Set(deleted.stdout.split('\0').filter(Boolean));
-    return Array.from(new Set(tracked.stdout.split('\0').filter((path) => path && !deletedSet.has(path))));
-}
-async function searchGitChildDirectories(root, directory) {
-    const entries = (await optional(() => readdir(directory, { withFileTypes: true }))) ?? [];
-    if (directory !== root && entries.some((entry) => entry.name === '.git')) {
-        return [];
-    }
-    return entries
-        .filter((entry) => entry.isDirectory() && !shouldSkipWalkEntry(entry, false))
-        .map((entry) => `${toRelativePath(root, join(directory, entry.name))}/`);
-}
-export async function listWorkspaceSearchCandidates(root, includeDirectories, options = {}) {
-    const [gitCandidates, directories] = await Promise.all([
-        (async () => {
-            const paths = await gitSearchCandidates(root, options.signal);
-            const files = paths?.filter(isSearchablePath);
-            if (files)
-                options.onBatch?.(files);
-            return files;
-        })(),
-        includeDirectories
-            ? (async () => {
-                const repository = await git(['rev-parse', '--is-inside-work-tree'], root, options);
-                return repository.code === 0 && repository.stdout.trim() === 'true'
-                    ? searchGitDirectoryCandidates(root, options)
-                    : undefined;
-            })()
-            : undefined,
-    ]);
-    // Non-Git files and directories share one walk. Git inventories still run in parallel.
-    if (!gitCandidates) {
-        const files = await fsSearchCandidates(root, includeDirectories && !directories, options);
-        return directories ? [...files, ...directories] : files;
-    }
-    return [...gitCandidates, ...(directories ?? [])];
-}
-async function searchGitDirectoryCandidates(root, options = {}) {
-    const result = [];
-    let pending = [root];
-    // Bound keyword search to six directory levels; empty-query browsing
-    // remains available for navigating deeper directories.
-    for (let depth = 0; depth < 6 && pending.length > 0; depth += 1) {
-        options.signal?.throwIfAborted();
-        const children = [];
-        // Bound filesystem concurrency instead of serializing every directory's I/O.
-        // Keep nested repository roots selectable without checking their descendants
-        // against the parent repository's ignore rules (Git rejects submodule paths).
-        for (let offset = 0; offset < pending.length; offset += 32) {
-            const batches = await Promise.all(pending
-                .slice(offset, offset + 32)
-                .map((directory) => searchGitChildDirectories(root, directory)));
-            for (const batch of batches)
-                children.push(...batch);
-        }
-        if (children.length === 0)
-            break;
-        const checked = await git(['check-ignore', '--stdin', '-z'], root, {
-            input: `${children.join('\0')}\0`,
-            signal: options.signal,
-        });
-        // Exit 1 means no matches. On failure do not expose possibly ignored directories.
-        if (checked.code !== 0 && checked.code !== 1)
-            break;
-        const ignored = new Set(checked.stdout.split('\0').filter(Boolean));
-        const visible = children.filter((path) => !ignored.has(path));
-        result.push(...visible);
-        options.onBatch?.(visible);
-        pending = visible.map((path) => join(root, path));
-    }
-    return result;
-}
-async function fsSearchCandidates(root, includeDirectories = false, options = {}) {
-    const result = [];
-    await walkDirectories(root, 20, { hideDotFiles: true, signal: options.signal }, async (absolute, entry, depth) => {
-        let candidate;
-        if (entry.isFile()) {
-            const rel = toRelativePath(root, absolute);
-            if (isSearchablePath(rel))
-                candidate = rel;
-        }
-        else if (includeDirectories && entry.isDirectory() && depth <= 6) {
-            candidate = `${toRelativePath(root, absolute)}/`;
-        }
-        if (candidate) {
-            result.push(candidate);
-            options.onBatch?.([candidate]);
-        }
-    });
-    return result;
-}
-/**
- * Visits descendants of `root` using Dirent types only (as V1 did). Never
- * stat each entry: inside Electron that opens user `.asar` files as archives,
- * walks into them and keeps the file locked on Windows until process exit.
- */
-async function walkDirectories(root, maxDepth, options, visit) {
-    let pending = [root];
-    for (let depth = 0; depth < maxDepth && pending.length > 0; depth += 1) {
-        const children = [];
-        // Cap concurrent reads across the whole level, including wide directory trees.
-        for (let offset = 0; offset < pending.length; offset += 32) {
-            await Promise.all(pending.slice(offset, offset + 32).map(async (directory) => {
-                options.signal?.throwIfAborted();
-                const entries = (await optional(() => readdir(directory, { withFileTypes: true }))) ?? [];
-                for (const entry of entries) {
-                    if (shouldSkipWalkEntry(entry, options.hideDotFiles))
-                        continue;
-                    const absolute = join(directory, entry.name);
-                    await visit(absolute, entry, depth + 1);
-                    if (entry.isDirectory())
-                        children.push(absolute);
-                }
-            }));
-        }
-        pending = children;
-    }
-}
-function shouldSkipWalkEntry(entry, hideDotFiles) {
-    if (entry.isSymbolicLink() || entry.name === '.git')
-        return true;
-    if (hideDotFiles && entry.name.startsWith('.'))
-        return true;
-    return HIDDEN_DIRS.has(entry.name);
-}
-function isSearchablePath(filePath) {
-    return filePath
-        .split(/[\\/]/u)
-        .filter(Boolean)
-        .every((segment) => !HIDDEN_DIRS.has(segment));
-}
-function scorePath(filePath, needle) {
-    const normalized = filePath.toLowerCase();
-    const name = basename(normalized);
-    const stem = name.slice(0, name.length - extname(name).length);
-    const index = normalized.indexOf(needle);
-    if (index < 0)
-        return undefined;
-    const nameIndex = name.indexOf(needle);
-    const segments = normalized.split('/').filter(Boolean);
-    const tie = normalized.length * 0.001;
-    const depth = Math.max(0, segments.length - 1);
-    if (name === needle)
-        return tie;
-    if (stem === needle)
-        return 5 + tie;
-    if (name.startsWith(needle))
-        return 10 + name.length + tie;
-    if (nameIndex >= 0)
-        return 20 + nameIndex + name.length + tie;
-    const segment = segments.findIndex((item) => item.startsWith(needle));
-    if (segment >= 0)
-        return 40 + segment + depth + tie;
-    return 80 + index + depth + tie;
 }
 function readLength(options) {
     return options.length === undefined
@@ -700,72 +385,6 @@ function decodeSaveContent(input) {
         return decodeBase64Content(input.content ?? '', input.encoding);
     }
     throw new WorkspaceFileError('INVALID_REQUEST', `Unsupported content encoding: ${input.encoding}`);
-}
-function decodeBase64Content(value, encoding, explicit = false) {
-    if (explicit && encoding !== undefined && encoding !== 'base64') {
-        throw new WorkspaceFileError('INVALID_REQUEST', 'contentBase64 requires base64 encoding');
-    }
-    if (!isValidBase64(value)) {
-        throw new WorkspaceFileError('INVALID_REQUEST', 'Invalid base64 content');
-    }
-    return Buffer.from(value, 'base64');
-}
-function isValidBase64(value) {
-    if (value.length % 4 === 1 || !/^[A-Za-z0-9+/]*={0,2}$/u.test(value))
-        return false;
-    const decoded = Buffer.from(value, 'base64').toString('base64');
-    return decoded === value || (value.indexOf('=') < 0 && decoded.replace(/=+$/u, '') === value);
-}
-async function optional(operation) {
-    try {
-        return await operation();
-    }
-    catch {
-        return undefined;
-    }
-}
-function rethrowFileAccessDenied(error) {
-    if (error !== null &&
-        typeof error === 'object' &&
-        'code' in error &&
-        (error.code === 'EACCES' || error.code === 'EPERM')) {
-        throw new WorkspaceFileError('FILE_ACCESS_DENIED', 'Permission denied while accessing workspace file');
-    }
-}
-async function withFileAccessErrors(operation) {
-    try {
-        return await operation();
-    }
-    catch (error) {
-        rethrowFileAccessDenied(error);
-        throw error;
-    }
-}
-// Requested paths must distinguish denied access from absence. Tree/search
-// traversal and best-effort cleanup deliberately retain optional() semantics.
-async function optionalFileAccess(operation) {
-    try {
-        return await operation();
-    }
-    catch (error) {
-        rethrowFileAccessDenied(error);
-        return undefined;
-    }
-}
-function resolveHostPath(input) {
-    let value = input.startsWith('~') ? join(homedir(), input.slice(1)) : input;
-    // Keep parity with the V1 path utility for Git Bash callers on Windows.
-    // `path.resolve('/c/Users/...')` otherwise treats `c` as a directory on the
-    // current drive instead of the requested Windows drive.
-    if (process.platform === 'win32') {
-        const msysMatch = value.match(/^\/([a-zA-Z])(\/.*)?$/u);
-        if (msysMatch) {
-            const drive = (msysMatch[1] ?? '').toUpperCase();
-            const rest = msysMatch[2]?.replace(/\//g, '\\') ?? '\\';
-            value = `${drive}:${rest}`;
-        }
-    }
-    return resolve(value);
 }
 function hasParentTraversalSegment(value) {
     return value.split(/[\\/]+/u).some((segment) => segment === '..');

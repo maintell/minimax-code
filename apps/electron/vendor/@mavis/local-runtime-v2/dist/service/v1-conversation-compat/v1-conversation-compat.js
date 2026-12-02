@@ -141,11 +141,12 @@ export class V1ConversationCompatibilityService {
             });
             return result.status === 'aborted' || result.status === 'released';
         },
-        interruptTurn: async ({ sessionId, reason, turnId }) => {
+        interruptTurn: async ({ sessionId, reason, turnId, initiator }) => {
             const result = await this.options.turns.abort({
                 sessionId,
                 reason,
                 ...(turnId ? { turnId } : {}),
+                ...(initiator ? { initiator } : {}),
             });
             // `released` means the Turn was claimed but had not started executing;
             // either way it is gone, which is what the caller asked for.

@@ -9,7 +9,7 @@ import { normalizeProviderBaseUrl } from '../connectivity/provider-request.js';
 import { isModelAccessApi, isModelProviderApi, MANAGED_MINIMAX_PROVIDER_ID, MINIMAX_API_PROVIDER_ID, OPENAI_CODEX_PROVIDER_ID, } from '../identity.js';
 import { parseProviderId } from './model-key.js';
 import { isMiniMaxM3ModelId, isMiniMaxM3ThinkingMode, isThinkingEffortDisabled, modelLimitsFromConfig, readSelectedThinkingEffort, resolveByokThinkingProtocol, supportsJsonObjectOutput, } from './model-ref.js';
-import { planCustomProviderResolution, planMinimaxApiResolution, readStringRecord, } from './model-resolver-byok.js';
+import { BYOK_FALLBACK_MODEL_LIMITS, planCustomProviderResolution, planMinimaxApiResolution, readStringRecord, } from './model-resolver-byok.js';
 import { buildLocalProviderHeaders, createManagedAuthRetryFetch, modelCallRouteView, readAgentHeaderId, stripUrlCredentials, turnPhaseHeaderFor, } from './model-resolver-helpers.js';
 import { hasOpenPlatformThinkingVariants } from './openplatform-thinking.js';
 import { withByokErrorAttribution } from './byok-error-attribution.js';
@@ -91,7 +91,8 @@ export class LocalModelResolver {
             api,
             apiKey: '',
             baseUrl: 'https://model-access.invalid',
-            contextWindow: positive(committed?.limit?.context) || fallback.contextWindow,
+            contextWindow: positive(committed?.limit?.context) ||
+                (fallback.fromCatalog ? fallback.contextWindow : BYOK_FALLBACK_MODEL_LIMITS.contextWindow),
             maxTokens: positive(committed?.limit?.output) || fallback.maxTokens,
             managedProvider: false,
             byokProvider: false,

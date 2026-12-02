@@ -205,7 +205,7 @@ async function checkFileOpenBeforeLaunch(pluginId, fileOpen, requestLaunch, sign
     if (!resolveMiniAppFileOpen(summary, fileOpen))
         throw fileOpenMismatchError();
 }
-/** Resolves private launch coordinates in Main and commits the managed native Browser tab. */
+/** Resolves private launch coordinates in Main and commits the managed Browser tab. */
 export async function openManagedMiniAppSurface(input, dependencies = {
     isEnabled: () => getConfig().beta.filePanelBrowser === true,
     requestLaunch: requestUtilityMiniApp,
@@ -265,7 +265,7 @@ export async function openManagedMiniAppSurface(input, dependencies = {
             // opens it. Decided on the record read above, not on whatever is left after the launch.
             if (input.keepSleepingTab && sleeping)
                 return sleeping.summary;
-            // Opening the native tab is the commit point. Once it succeeds the visible
+            // Opening the managed tab is the commit point. Once it succeeds the visible
             // side effect is authoritative even if cancellation races with completion.
             const tab = await dependencies.openTab({
                 sessionId: input.sessionId,
@@ -277,6 +277,7 @@ export async function openManagedMiniAppSurface(input, dependencies = {
                 runId: result.launch.runId,
                 loopbackToken: result.launch.loopbackToken,
                 ...(result.launch.window ? { window: result.launch.window } : {}),
+                ...(input.windowMode ? { windowMode: input.windowMode } : {}),
                 signal,
                 ...(input.isGenerationCurrent ? { isGenerationCurrent: input.isGenerationCurrent } : {}),
                 readCredential: () => readRunningMiniAppCredential(input.pluginId, dependencies),
@@ -339,7 +340,7 @@ function assertGenerationCurrent(isGenerationCurrent) {
         current = isGenerationCurrent();
     }
     catch {
-        // A broken generation probe cannot authorize a native surface commit.
+        // A broken generation probe cannot authorize a managed surface commit.
     }
     if (!current) {
         throw Object.assign(new Error('Mini App Utility generation is unavailable'), {

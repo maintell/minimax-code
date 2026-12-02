@@ -1,3 +1,6 @@
+import { normalizeWorkShareCode } from "@mavis/shared/work-share";
+/** `${protocol}://share?code=<CODE>` opens a shared plugin / skill. */
+export let SHARE_DEEP_LINK_ACTION = 'share';
 const SUPPORTED_PROTOCOL_RE = /^minimax(?:-cn)?(?:-test|-staging)?:$/;
 const SENSITIVE_DEEP_LINK_PARAMS = new Set([
     'access_token',
@@ -40,6 +43,13 @@ export function parseDeepLink(url) {
         const carriesCredential = [...parsed.searchParams.keys()].some((key) => SENSITIVE_DEEP_LINK_PARAMS.has(key.toLowerCase()));
         if (carriesCredential)
             return null;
+        // `share?code=<CODE>` only carries a Crockford share code; anything else is ignored.
+        if (action === SHARE_DEEP_LINK_ACTION) {
+            const code = normalizeWorkShareCode(params.code);
+            if (!code)
+                return null;
+            params.code = code;
+        }
         return { action, params, rawUrl: url };
     }
     catch {

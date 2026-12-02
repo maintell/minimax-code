@@ -10,7 +10,7 @@ export function setupMiniAppHostIPC() {
     const switches = createUtilityMiniAppPermissionSwitches();
     const broker = new MiniAppHostBroker({
         manager: getEmbeddedBrowserManager(),
-        isNavigationEnabled: (pluginId) => switches.readEnabled(pluginId, 'host:navigation.read'),
+        readNavigationGrant: (pluginId) => switches.readPermissionState(pluginId, 'host:navigation.read'),
         isNavigationRevoking: isMiniAppNavigationRevoking,
         sendEvent: (frame, event) => frame.send(IPC_CHANNELS.MINIAPP_HOST_EVENT, event),
         sendOpen: (frame, request) => frame.send(IPC_CHANNELS.MINIAPP_HOST_OPEN_REQUEST, request),

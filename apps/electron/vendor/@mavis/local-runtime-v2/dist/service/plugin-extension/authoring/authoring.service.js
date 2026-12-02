@@ -77,6 +77,7 @@ export class ExtensionAuthoringService {
                 : {}),
             runtime: {
                 traces: host.traces.slice(-MAX_TRACES).map(({ sessionId: _session, ...trace }) => trace),
+                sites: this.deps.fallbacks(request.sessionId, request.pluginId),
                 diagnostics: findings.slice(-MAX_DIAGNOSTICS).map(runtimeDiagnostic),
                 console: consoleLines.slice(-MAX_DIAGNOSTICS).map((entry) => ({
                     at: entry.at,

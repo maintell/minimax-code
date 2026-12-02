@@ -198,14 +198,31 @@ export class LocalChannelPermissionBridge {
         const pending = this.pending.get(key);
         if (!pending)
             return null;
-        if ((await this.options.canDeliverToChannel?.(ctx, pending.request.sessionId)) === false)
-            return null;
         const adapter = this.options.adapterRegistry.getForContext(ctx);
         if (!adapter?.parsePermissionReply)
             return null;
-        let reply;
+        const reply = await this.decodePendingReply(adapter, raw, pending);
+        if (!reply)
+            return null;
+        const denial = await this.authorizeMatchedReply(ctx, pending);
+        if (denial) {
+            const handledCallback = await adapter.rejectPermissionCallback?.({
+                ctx,
+                raw,
+                pending,
+                kind: denial.kind,
+            });
+            return handledCallback
+                ? { unauthorized: true, requestId: pending.requestId, reason: denial.reason }
+                : null;
+        }
+        await adapter.acknowledgePermissionReply?.({ raw, pending, behavior: reply.behavior });
+        this.pending.delete(key);
+        return { requestId: pending.requestId, behavior: reply.behavior };
+    }
+    async decodePendingReply(adapter, raw, pending) {
         try {
-            reply = await adapter.parsePermissionReply({ raw, pending });
+            return (await adapter.parsePermissionReply?.({ raw, pending, acknowledge: false })) ?? null;
         }
         catch (err) {
             this.warn('permission parseReply failed', {
@@ -214,10 +231,18 @@ export class LocalChannelPermissionBridge {
             });
             return null;
         }
-        if (!reply)
-            return null;
-        this.pending.delete(key);
-        return { requestId: pending.requestId, behavior: reply.behavior };
+    }
+    async authorizeMatchedReply(ctx, pending) {
+        if ((await this.options.canDeliverToChannel?.(ctx, pending.request.sessionId)) === false) {
+            return { allowed: false, kind: 'coordinator', reason: 'channel-delivery-denied' };
+        }
+        if (!this.options.authorizeAction)
+            return undefined;
+        const verdict = await this.options.authorizeAction({
+            ctx,
+            targetSessionId: pending.request.sessionId,
+        });
+        return verdict.allowed ? undefined : verdict;
     }
     /** Drop a pending entry once its reply has been resolved/dismissed elsewhere. */
     forget(platform, clientName, chatId) {
@@ -266,6 +291,7 @@ function legacyBindingTarget(binding, origin) {
         // Matching never looks at threadId.
         ctx: {
             ...bindingToContext(binding),
+            ...(origin.chatType ? { chatType: origin.chatType } : {}),
             ...(origin.threadId ? { threadId: origin.threadId } : {}),
         },
         source: 'legacy_binding',
@@ -287,7 +313,7 @@ function legacyBindingTarget(binding, origin) {
 function originToContext(origin, platform) {
     return {
         platform,
-        chatType: 'p2p',
+        chatType: origin.chatType || 'p2p',
         chatId: origin.chatId,
         senderId: '',
         clientName: origin.clientName,

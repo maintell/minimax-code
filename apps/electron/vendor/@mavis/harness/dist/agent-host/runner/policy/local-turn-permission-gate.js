@@ -65,6 +65,7 @@ export class LocalTurnPermissionGate {
             decision = {
                 behavior: 'ask',
                 reason: SIDE_SESSION_APPROVAL_REASON,
+                askSource: 'side_session',
                 ...(decision.executionPlan ? { executionPlan: decision.executionPlan } : {}),
             };
         }
@@ -130,6 +131,7 @@ export class LocalTurnPermissionGate {
         const approval = await this.requestApproval(input, request, {
             behavior: 'ask',
             reason: SIDE_SESSION_APPROVAL_REASON,
+            askSource: 'side_session',
         });
         if (approval === CONFIRMATION_UNAVAILABLE) {
             return this.confirmationUnavailable(input, request, { side_session: true });
@@ -420,6 +422,7 @@ export class LocalTurnPermissionGate {
             ...ptcApprovalContext(input.toolContext),
             ...(decision.permissionMode ? { permissionMode: decision.permissionMode } : {}),
             ...(input.sessionKind ? { sessionKind: input.sessionKind } : {}),
+            ...(decision.askSource ? { askSource: decision.askSource } : {}),
         });
     }
     /** Windows-only, per-Turn handshake; no command or permission check runs in its batch. */
@@ -501,6 +504,7 @@ function toApprovalDecision(decision, preToolPermission) {
     return {
         behavior: 'ask',
         reason: preToolPermission.reason ?? 'Plugin Hook requested approval.',
+        askSource: 'plugin_hook',
         ...(decision.executionPlan ? { executionPlan: decision.executionPlan } : {}),
     };
 }

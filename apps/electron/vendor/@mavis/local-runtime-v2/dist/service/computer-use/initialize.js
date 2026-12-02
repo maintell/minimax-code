@@ -1,6 +1,6 @@
 import { isComputerUseEnabled, setComputerUseEnabled, } from './state.js';
 import { resolveComputerUseSelection, createComputerUsePluginRevocationHandler, } from './session-selection.js';
-import { buildComputerUseRuntimeTools } from './tools.js';
+import { buildComputerUseRuntimeTools, } from './tools.js';
 import { readComputerUseDefault } from './default-preference.js';
 /** The official Plugin whose Binding admits Computer Use in harness preflight. */
 export const COMPUTER_USE_PLUGIN_ID = 'computer-use@official';
@@ -48,6 +48,9 @@ function computerUsePluginCapabilitiesChanged(client) {
 /** Composes the V2-owned Computer Use catalog without leaking it into V1 compatibility. */
 export function initializeComputerUseProductCapabilities(input) {
     const preferences = input.preferences;
+    // Tools are rebuilt every turn; the foreground gate's record of refused background input lives here.
+    const backgroundAttempts = new Map();
+    const failureStreaks = new Map();
     return {
         turnRuntimeFacts: {
             computerUsePluginId: COMPUTER_USE_PLUGIN_ID,
@@ -111,7 +114,7 @@ export function initializeComputerUseProductCapabilities(input) {
                 // Driver admission is resolved once in preflight for explicit and default selections.
                 // Re-probing here would turn a best-effort default into a fatal chat setup failure.
                 const computerTools = input.client && toolInput.computerUseActive
-                    ? buildComputerUseRuntimeTools(input.client, input.readSessionTitle)
+                    ? buildComputerUseRuntimeTools(input.client, input.readSessionTitle, backgroundAttempts, failureStreaks)
                     : [];
                 return {
                     ...sources,

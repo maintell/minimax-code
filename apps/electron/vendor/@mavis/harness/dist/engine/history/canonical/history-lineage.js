@@ -1,6 +1,7 @@
 import { boundaryNotFound, HistoryMutationError } from '../history-mutation-error.js';
 import { semanticHistoryRevision, withoutHistoryArtifact, } from './canonical-record.js';
 const EXTERNAL_USER_ID = /^msg-user-v1-.+$/u;
+const EMPTY_RECORDS = Object.freeze([]);
 /** A lineage the rules cannot trust. Host readers raise the storage codes. */
 export class HistoryLineageError extends Error {
     code;
@@ -55,25 +56,112 @@ export async function resolveHistoryLineage(source) {
 /**
  * Runs every check of `resolveHistoryLineage` with the same result and errors, but
  * drops each archive once its revision, parent pointer and external user identities
- * are read, so at most one archive is held at a time. For writes that only place
- * or verify archives; Rewind, Fork and exports read the records.
+ * are read, so at most one archive is held at a time.
  */
 export async function verifyHistoryLineage(source) {
-    const walk = await walkHistoryLineage(source, ({ entry, revision, records }) => ({
+    const verified = await scanVerifiedLineage(source, ({ entry, revision, records }) => ({
         entry,
         revision,
-        // `readReachableParent` hashed the whole archive, so its identities hash without error.
         users: [...externalUsers(records)],
     }));
+    return {
+        activeGeneration: verified.links.length,
+        chain: verified.links.map(({ entry, revision }, generation) => ({
+            entry,
+            generation,
+            revision,
+        })),
+        orphans: verified.orphans,
+    };
+}
+/**
+ * Same streaming checks and O(1)-archive memory bound as `verifyHistoryLineage`,
+ * additionally retaining each archive's envelope identities and leading summary id.
+ */
+export async function indexHistoryLineage(source) {
+    const indexed = await indexVerifiedHistoryLineage(source);
+    return {
+        activeGeneration: indexed.activeGeneration,
+        chain: indexed.chain.map(({ users: _users, ...link }) => link),
+        orphans: indexed.orphans,
+    };
+}
+export async function indexVerifiedHistoryLineage(source) {
+    const verified = await scanVerifiedLineage(source, ({ entry, revision, records }) => {
+        const first = records[0];
+        const summaryId = first?.message.role === 'compactionSummary' ? first.message_id : undefined;
+        return {
+            entry,
+            revision,
+            ...(summaryId === undefined ? {} : { summaryId }),
+            records: records.map(({ message_id, turn_id }) => ({ message_id, turn_id })),
+            users: [...externalUsers(records)],
+        };
+    });
+    return {
+        activeGeneration: verified.links.length,
+        chain: verified.links.map((link, generation) => ({ ...link, generation })),
+        orphans: verified.orphans,
+    };
+}
+/**
+ * Validates a staged active history and its already-verified ancestor chain
+ * `0..generation - 1` with the exact lineage and external-user errors of
+ * `resolveHistoryLineage`, without re-reading archive records.
+ */
+export function assertIndexedStagedLineage(codec, keptLinks, archives, plan) {
+    assertSequentialArchives(keptLinks, archives, plan.generation);
+    const entries = archives.map((archive) => codec.archiveEntry({ ...archive, records: EMPTY_RECORDS }));
+    const claimed = codec.storedGeneration?.(plan.active);
+    const pointer = codec.parentOf(plan.active, claimed, entries);
+    verifyStagedParentLink(entries, archives, pointer, plan.generation);
+    validateExternalUserLineage([
+        ...keptLinks.map(({ users }, generation) => ({ generation, users })),
+        { generation: plan.generation, users: externalUsers(plan.active) },
+    ]);
+}
+function assertSequentialArchives(keptLinks, archives, generation) {
+    if (archives.length !== generation ||
+        keptLinks.length !== generation ||
+        archives.some((archive, index) => archive.generation !== index)) {
+        throw new Error('Staged canonical history generation is not reachable');
+    }
+}
+function verifyStagedParentLink(entries, archives, pointer, generation) {
+    if (generation === 0) {
+        if (pointer !== undefined) {
+            throw new Error('Staged canonical history generation is not reachable');
+        }
+        return;
+    }
+    if (!pointer)
+        throw new Error('Staged canonical history generation is not reachable');
+    const entry = parentEntry(entries, pointer);
+    if (entry.regular === false)
+        throw new HistoryLineageError('unsafe-artifact');
+    if (entry !== entries[generation - 1]) {
+        throw new Error('Staged canonical history generation is not reachable');
+    }
+    const expectedArchive = archives[generation - 1];
+    if (!expectedArchive)
+        throw new Error('Staged canonical history generation is not reachable');
+    assertPointerMatchesArchive(pointer, expectedArchive);
+}
+function assertPointerMatchesArchive(pointer, archive) {
+    if (pointer.generation !== undefined && pointer.generation !== archive.generation) {
+        throw new HistoryLineageError('invalid-generation-marker');
+    }
+    if (pointer.revision !== undefined && pointer.revision !== archive.revision) {
+        throw new HistoryLineageError('artifact-revision-mismatch');
+    }
+}
+async function scanVerifiedLineage(source, keep) {
+    const walk = await walkHistoryLineage(source, keep);
     validateExternalUserLineage([
         ...walk.links.map(({ users }, generation) => ({ generation, users })),
         { generation: walk.links.length, users: externalUsers(source.active) },
     ]);
-    return {
-        activeGeneration: walk.links.length,
-        chain: walk.links.map(({ entry, revision }, generation) => ({ entry, generation, revision })),
-        orphans: walk.orphans,
-    };
+    return walk;
 }
 /** Reachable parents oldest first, each reduced by `keep` before the next one is read. */
 async function walkHistoryLineage(source, keep) {
@@ -83,9 +171,10 @@ async function walkHistoryLineage(source, keep) {
     const reached = new Set();
     const links = [];
     while (pointer) {
-        const link = await readReachableParent(source, entries, pointer, reached);
+        let link = await readReachableParent(source, entries, pointer, reached);
         links.unshift(keep(link));
         pointer = source.codec.parentOf(link.records, pointer.generation, entries);
+        link = undefined;
     }
     return { links, orphans: entries.filter((entry) => !reached.has(entry)) };
 }
@@ -97,7 +186,7 @@ async function readReachableParent(source, entries, pointer, reached) {
         throw new HistoryLineageError('invalid-generation-marker');
     reached.add(entry);
     const records = await source.readArchive(entry);
-    const revision = semanticHistoryRevision(records);
+    const revision = source.verifiedRevision?.(entry) ?? semanticHistoryRevision(records);
     if (pointer.revision !== undefined && revision !== pointer.revision) {
         throw new HistoryLineageError('artifact-revision-mismatch');
     }
@@ -168,6 +257,22 @@ export function locateHistoryMessage(source, messageId) {
         const record = artifact.records[index];
         if (record) {
             return { generation: artifact.generation, index, record, archived: artifact.archived };
+        }
+    }
+    return boundaryNotFound(messageId);
+}
+/** Same lookup and duplicate-id check as `locateHistoryMessage` over indexed archives. */
+export function locateIndexedHistoryMessage(source, messageId) {
+    const artifacts = [
+        { generation: source.activeGeneration, records: source.active, archived: false },
+        ...[...source.snapshots]
+            .sort((left, right) => left.generation - right.generation)
+            .map(({ generation, records }) => ({ generation, records, archived: true })),
+    ];
+    for (const artifact of artifacts) {
+        const index = uniqueIndex(artifact.records, messageId);
+        if (index >= 0) {
+            return { generation: artifact.generation, index, archived: artifact.archived };
         }
     }
     return boundaryNotFound(messageId);

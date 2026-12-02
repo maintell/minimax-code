@@ -4,9 +4,12 @@ import { createCanonicalAgentHostSteeringInput, createCanonicalAgentHostUserInpu
 import { createBackgroundTaskHostMetadata } from '../history/background/host-metadata.js';
 import { assertAgentHostCapabilityAvailable } from '../empty-dependencies.js';
 import { messagesCarrySessionId } from '../compaction/session-identity.js';
+import { escapeXmlAttribute } from '../xml-attribute.js';
 import { prepareLocalInlineMedia, } from '../preparation/inline-media.js';
 import { projectLocalAgentReferencesForModel, } from '../preparation/agent-prompt-surface.js';
 import { buildSpaceReferenceAttachmentBody, isNativeAssetNodeId, } from '../preparation/system-prompt/prompt-blocks.js';
+import { buildSlashSkillReminder, modelCapabilities, optionalReminderBlock, } from '../preparation/system-prompt/reminder-blocks.js';
+import { buildResumedTasksReminder, } from '../history/background/resumed-task-reminder.js';
 /**
  * V2-owned projection from admitted input facts into runner-ready message
  * metadata. Concrete storage/reminder owners supply raw facts; this class owns
@@ -39,6 +42,7 @@ export class LocalTurnInputPreparer {
         });
         const attachmentBlock = buildAttachmentReminder(attachments, selectedMedia.inlinedKeys, capabilities, selectedMedia);
         const skillBlock = buildSlashSkillReminder(canonicalUserInput, input.preparation.agentConfig);
+        const resumed = await this.prepareResumedTasksReminder(input);
         const channelContext = canonicalUserInput.messages.find((message) => message.channelContext)?.channelContext;
         const agentKind = await this.classifyAgentKind(input.session);
         const coordinator = input.receiverIsCoordinator === true;
@@ -74,11 +78,21 @@ export class LocalTurnInputPreparer {
             caller: mapCaller(input.provenance.source, channelContext),
             ...(agentKind ? { agentKind } : {}),
             browserAssets: toBrowserAssets(attachments),
-            reminderBlocks: [systemBlock, attachmentBlock, skillBlock].filter((block) => Boolean(block)),
+            reminderBlocks: [systemBlock, attachmentBlock, skillBlock, resumed.block].filter((block) => Boolean(block)),
+            ...(resumed.taskIds.length > 0 ? { resumedTaskReminderIds: resumed.taskIds } : {}),
             loadBackgroundReminder: async () => validateBackgroundReminder(await this.options.reminders.buildBackground({ session: input.session })),
             ...(channelContext ? { channelContext } : {}),
             ...(system.diagnostic !== undefined ? { systemReminderDiagnostic: system.diagnostic } : {}),
         };
+    }
+    /** This Turn's resumed-task reminder block and the rounds it announced. */
+    async prepareResumedTasksReminder(input) {
+        return buildResumedTasksReminder({
+            build: this.options.reminders.buildResumedTasks,
+            session: input.session,
+            ...(input.executionMode ? { executionMode: input.executionMode } : {}),
+            ...(this.options.logger ? { logger: this.options.logger } : {}),
+        });
     }
     /** The host's `agentKind` classification; never fails the Turn. */
     async classifyAgentKind(session) {
@@ -264,14 +278,14 @@ export class LocalTurnInputPreparer {
             attachmentIndex,
             messageIndex: input.messageIndexOffset + messageIndex,
         })));
-        if (raw.every((entry) => isReferenceOnlyAttachment(entry.attachment)))
+        if (raw.every((entry) => isNonMaterializedAttachment(entry.attachment)))
             return raw;
         const assets = this.options.assets;
         assertAgentHostCapabilityAvailable('attachment-materializer', typeof assets?.materialize === 'function');
         if (!assets) {
             throw new TypeError('Attachment materializer is unavailable.');
         }
-        return Promise.all(raw.map(async (entry) => isReferenceOnlyAttachment(entry.attachment)
+        return Promise.all(raw.map(async (entry) => isNonMaterializedAttachment(entry.attachment)
             ? entry
             : {
                 ...entry,
@@ -303,8 +317,14 @@ function toBrowserAssets(attachments) {
  * local source: the agent only gets its asset reference line and downloads it
  * by node id. A legacy `cs_` item is an ordinary attachment.
  */
+function isUnavailableAttachment(attachment) {
+    return (Boolean(attachment.error?.trim()) && !attachment.filePath?.trim() && !attachment.dataUrl?.trim());
+}
 function isReferenceOnlyAttachment(attachment) {
-    return isNativeAssetNodeId(attachment.driveNodeId);
+    return !isUnavailableAttachment(attachment) && isNativeAssetNodeId(attachment.driveNodeId);
+}
+function isNonMaterializedAttachment(attachment) {
+    return isReferenceOnlyAttachment(attachment) || isUnavailableAttachment(attachment);
 }
 /** Align batch accounting with the v1 hosted attachment classifier before materialization. */
 const SUPPORTED_NATIVE_IMAGE_PATH = /\.(?:jpe?g|png|gif|webp)$/iu;
@@ -409,22 +429,71 @@ function buildAttachmentReminder(entries, inlinedKeys, capabilities, mediaNotes 
         rejectedReasons: mediaNotes.rejectedReasons ?? new Map(),
         inlineCount: 0,
     };
-    const lines = entries.map((entry) => entry.prepared
-        ? preparedAttachmentElement(entry, entry.prepared, context)
-        : referenceOnlyAttachmentElement(entry));
+    const lines = entries.map((entry) => renderAttachmentElement(entry, context));
     return [
         '<system-reminder>',
-        ...(entries.some((entry) => entry.prepared)
-            ? [
-                'The user provided local attachments for this turn. Use the exact file paths below and do not guess filenames.',
-                'Attachments marked inline="true" are also attached to this message as media, in the order listed.',
-            ]
-            : [
-                'The user provided Space items for this turn. They have no local copies; do not guess file paths.',
-            ]),
+        ...attachmentReminderLeadLines(entries),
         ...lines,
         '</system-reminder>',
     ].join('\n');
+}
+function renderAttachmentElement(entry, context) {
+    if (entry.prepared)
+        return preparedAttachmentElement(entry, entry.prepared, context);
+    if (isUnavailableAttachment(entry.attachment))
+        return unavailableAttachmentElement(entry);
+    return referenceOnlyAttachmentElement(entry);
+}
+function attachmentReminderLeadLines(entries) {
+    if (entries.some((entry) => entry.prepared)) {
+        return [
+            'The user provided local attachments for this turn. Use the exact file paths below and do not guess filenames.',
+            'Attachments marked inline="true" are also attached to this message as media, in the order listed.',
+        ];
+    }
+    if (entries.some((entry) => isReferenceOnlyAttachment(entry.attachment))) {
+        return [
+            'The user provided Space items for this turn. They have no local copies; do not guess file paths.',
+        ];
+    }
+    return [
+        'The user provided attachments for this turn that have no local workspace copies; do not guess file paths.',
+    ];
+}
+function unavailableAttachmentElement(entry) {
+    const { attachment } = entry;
+    const mimeType = (attachment.mimeType ?? '').trim();
+    const kind = teardownAttachmentKind(attachment, mimeType);
+    const mime = mimeType ? ` mime="${escapeXmlAttribute(mimeType)}"` : '';
+    return [
+        `<attachment name="${escapeXmlAttribute(attachment.fileName?.trim() || 'attachment')}"${mime} message_index="${entry.messageIndex + 1}" kind="${kind}" inline="false" status="unavailable">`,
+        ...unavailableAttachmentLines(attachment, mimeType, kind),
+        '</attachment>',
+    ].join('\n');
+}
+function unavailableAttachmentLines(attachment, mimeType, kind) {
+    if (attachment.error?.trim() === 'space_fallback') {
+        if (isNativeAssetNodeId(attachment.driveNodeId)) {
+            const ref = buildSpaceReferenceAttachmentBody({
+                folder: false,
+                mimeType,
+                image: kind === 'image',
+                driveNodeId: attachment.driveNodeId,
+                drivePath: attachment.drivePath,
+                sizeBytes: attachment.sizeBytes,
+            });
+            return [
+                ...ref.lines.slice(0, -1),
+                "This attachment was not pre-downloaded into the workspace, but it was saved to the user's Space. Do not guess or fabricate its contents. Load the space skill and use space_download with its node_id to download it into the workspace when its contents are needed.",
+            ];
+        }
+        return [
+            "This attachment was not pre-downloaded into the workspace, but it was saved to the user's Space. Do not guess or fabricate its contents. Load the space skill, use space_search with this attachment's file name to locate it in Space, and download it into the workspace with space_download when its contents are needed.",
+        ];
+    }
+    return [
+        'This attachment was not retrieved properly and has no local or Space copy. Do not guess or fabricate its contents. Let the user know that the attachment was not received properly and suggest uploading it again.',
+    ];
 }
 function preparedAttachmentElement(entry, prepared, context) {
     const key = attachmentKey(entry.messageIndex, prepared);
@@ -436,7 +505,7 @@ function preparedAttachmentElement(entry, prepared, context) {
     const rejectedReason = inlined ? undefined : context.rejectedReasons.get(key);
     const inlineIndex = inlined ? context.inlineCount : undefined;
     return [
-        `<attachment name="${escapeAttribute(prepared.fileName)}" mime="${escapeAttribute(prepared.mimeType)}" path="${escapeAttribute(prepared.filePath)}" message_index="${entry.messageIndex + 1}" kind="${prepared.kind}" inline="${inline}">`,
+        `<attachment name="${escapeXmlAttribute(prepared.fileName)}" mime="${escapeXmlAttribute(prepared.mimeType)}" path="${escapeXmlAttribute(prepared.filePath)}" message_index="${entry.messageIndex + 1}" kind="${prepared.kind}" inline="${inline}">`,
         rejectedReason === undefined
             ? attachmentWorkflowInstruction(prepared.kind, inlineIndex, context.capabilities)
             : rejectedMediaInstruction(prepared.kind, rejectedReason),
@@ -457,10 +526,10 @@ function referenceOnlyAttachmentElement(entry) {
         drivePath: attachment.drivePath,
         sizeBytes: attachment.sizeBytes,
     });
-    const mime = mimeType ? ` mime="${escapeAttribute(mimeType)}"` : '';
+    const mime = mimeType ? ` mime="${escapeXmlAttribute(mimeType)}"` : '';
     const kind = body.folder ? 'folder' : fileKind;
     return [
-        `<attachment name="${escapeAttribute(attachment.fileName?.trim() || 'attachment')}"${mime} message_index="${entry.messageIndex + 1}" kind="${kind}" inline="false">`,
+        `<attachment name="${escapeXmlAttribute(attachment.fileName?.trim() || 'attachment')}"${mime} message_index="${entry.messageIndex + 1}" kind="${kind}" inline="false">`,
         ...body.lines,
         '</attachment>',
     ].join('\n');
@@ -544,7 +613,7 @@ export function prepareSteeringTeardownCanonicalInput(input) {
     const inline = [];
     canonical.messages.forEach((message, messageIndex) => {
         (message.attachments ?? []).forEach((attachment, attachmentIndex) => {
-            if (isReferenceOnlyAttachment(attachment)) {
+            if (isNonMaterializedAttachment(attachment)) {
                 entries.push({ attachment, attachmentIndex, messageIndex });
                 return;
             }
@@ -618,54 +687,6 @@ function teardownInlineImage(attachment) {
         return undefined;
     return { type: 'image', data, mimeType: match[1].toLowerCase() };
 }
-function modelCapabilities(agentConfig) {
-    return readRecord(readRecord(agentConfig.model)?.capabilities);
-}
-function buildSlashSkillReminder(canonical, agentConfig) {
-    const skills = Array.isArray(agentConfig.skills) ? agentConfig.skills : [];
-    const names = skills
-        .map((skill) => readString(readRecord(skill), 'name'))
-        .filter((name) => name !== undefined);
-    let name;
-    for (const message of canonical.messages) {
-        const requested = /^\/([A-Za-z0-9][A-Za-z0-9._-]*(?::[A-Za-z0-9][A-Za-z0-9._-]*)?)(?:\s|$)/u.exec(message.text.trimStart())?.[1];
-        if (!requested)
-            continue;
-        name = names.find((candidate) => candidate.toLowerCase() === requested.toLowerCase());
-        if (name)
-            break;
-    }
-    return name
-        ? [
-            '<system-reminder>',
-            `The user referenced the \`${name}\` skill via \`/${name}\`.`,
-            'Treat this as an explicit request to use that skill, not as plain slash-command text.',
-            '',
-            `Before responding, call the \`skill\` tool with \`name: "${name}"\` to load the full SKILL.md instructions, then follow that skill exactly.`,
-            'Do NOT respond based on the description in `<available_skills>` alone — the description only summarizes when to use it; the SKILL.md contains the actual workflow, constraints, and required outputs.',
-            '',
-            "If after loading the skill you genuinely need clarification, ask AFTER you've read the skill, not before.",
-            '</system-reminder>',
-        ].join('\n')
-        : '';
-}
-function optionalReminderBlock(owner, content) {
-    const block = content.trim();
-    if (!block)
-        return '';
-    if (!isCompleteReminderBlock(block)) {
-        throw new TypeError(`Local Turn ${owner} reminder owner must return one complete <system-reminder> block or an empty string.`);
-    }
-    return block;
-}
-function isCompleteReminderBlock(content) {
-    const opening = '<system-reminder>';
-    const closing = '</system-reminder>';
-    if (!content.startsWith(opening) || !content.endsWith(closing))
-        return false;
-    const body = content.slice(opening.length, -closing.length);
-    return Boolean(body.trim()) && !/<\s*\/?\s*system-reminder(?=[\s/>])/iu.test(body);
-}
 function mapCaller(source, channelContext) {
     if (source === 'cron')
         return 'cron';
@@ -674,21 +695,5 @@ function mapCaller(source, channelContext) {
     if (channelContext || source.startsWith('channel:'))
         return 'channel_feishu';
     return 'chat';
-}
-function escapeAttribute(value) {
-    return value
-        .replaceAll('&', '&amp;')
-        .replaceAll('"', '&quot;')
-        .replaceAll('<', '&lt;')
-        .replaceAll('>', '&gt;');
-}
-function readRecord(value) {
-    return value && typeof value === 'object' && !Array.isArray(value)
-        ? value
-        : undefined;
-}
-function readString(value, key) {
-    const candidate = value?.[key];
-    return typeof candidate === 'string' && candidate ? candidate : undefined;
 }
 //# sourceMappingURL=local-turn-input-preparation.js.map

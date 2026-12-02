@@ -1,3 +1,4 @@
+import { stripBunnyLinks } from '@mavis/shared/bunny-links';
 import { collectMessageAssetItems, stripDeliverAssetsWrappers } from '@mavis/shared/asset-markup';
 import { isOrdinaryQuestionnaireResponseOrigin } from '@mavis/shared/questionnaire';
 import { readTaskReport, taskReportBodies } from '../../../coordinator-text/index.js';
@@ -47,7 +48,7 @@ function isQuestionnaireAnswer(message) {
 }
 /** Bunny's words as shown: asset markup becomes attachment documents instead. */
 function assistantText(content) {
-    return stripDeliverAssetsWrappers(content).replace(MEDIA_TAG, '');
+    return stripBunnyLinks(stripDeliverAssetsWrappers(content).replace(MEDIA_TAG, ''));
 }
 function userDocuments(message) {
     if (message.kind != null && !USER_KINDS.has(message.kind))

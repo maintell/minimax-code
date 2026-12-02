@@ -243,21 +243,92 @@ function isOpenOnBranch(snapshot, repo) {
  * read earlier, whose own time decides when they are read again.
  */
 function joinDetails(snapshot, details, held) {
-    return details
-        ? withDetails(snapshot, details)
-        : { ...snapshot, ...detailFieldsOf(held?.snapshot) };
+    if (details)
+        return withDetails(snapshot, details);
+    const carried = { ...snapshot, ...detailFieldsOf(held?.snapshot) };
+    const withViewer = withViewerFacts(carried, carriedViewer(snapshot, held?.snapshot));
+    return withAutoMergeHistory(withViewer, carriedHistory(snapshot, held?.snapshot));
 }
 function withDetails(snapshot, details) {
-    return {
+    const next = {
         ...snapshot,
         jobs: details.jobs,
         discussions: details.discussions,
         ...definedFields({
-            description: details.description,
             reviewers: details.reviewers,
             commits: details.commits,
+            pendingComments: details.pendingComments,
         }),
     };
+    if (details.description !== undefined) {
+        // A description and the platform's HTML of it are replaced together, so a
+        // description whose HTML was left out never shows the HTML of an older text.
+        next.description = details.description;
+        if (details.descriptionHtml === undefined)
+            delete next.descriptionHtml;
+        else
+            next.descriptionHtml = details.descriptionHtml;
+    }
+    const withViewer = withViewerFacts(next, details.viewer);
+    return withAutoMergeHistory(withViewer, details.autoMergeHistory);
+}
+/**
+ * Whether the account may approve and has approved, where a platform reads them
+ * with details only (GitLab, to keep its summaries cheap). A newer detail read
+ * wins over what the snapshot held; a platform whose summary says so (GitHub)
+ * sends no such details.
+ */
+function withViewerFacts(snapshot, viewer) {
+    if (!viewer)
+        return snapshot;
+    const canApprove = viewer.canApprove ?? snapshot.permissions?.canApprove;
+    const viewerApproved = viewer.approved ?? snapshot.viewerApproved;
+    return {
+        ...snapshot,
+        ...(canApprove === undefined ? {} : { permissions: { ...snapshot.permissions, canApprove } }),
+        ...(viewerApproved === undefined ? {} : { viewerApproved }),
+    };
+}
+/** What an earlier detail read said about the account, where the new summary says nothing. */
+function carriedViewer(snapshot, held) {
+    if (!held)
+        return undefined;
+    return definedFields({
+        canApprove: snapshot.permissions?.canApprove === undefined ? held.permissions?.canApprove : undefined,
+        approved: snapshot.viewerApproved === undefined ? held.viewerApproved : undefined,
+    });
+}
+/**
+ * The summary's auto-merge with what the details add: a pause only while it is
+ * off and who turned it on only while it is on, so an older detail read never
+ * contradicts a newer summary.
+ */
+function withAutoMergeHistory(snapshot, history) {
+    const autoMerge = snapshot.autoMerge;
+    if (!autoMerge || !history)
+        return snapshot;
+    if (autoMerge.enabled) {
+        const enabledByLogin = history.enabledByLogin ?? autoMerge.enabledByLogin;
+        return enabledByLogin === undefined
+            ? snapshot
+            : { ...snapshot, autoMerge: { ...autoMerge, enabledByLogin } };
+    }
+    return history.pausedForNewCommits
+        ? { ...snapshot, autoMerge: { ...autoMerge, pausedForNewCommits: true } }
+        : snapshot;
+}
+/** What an earlier detail read added to auto-merge, while it still describes the same state. */
+function carriedHistory(snapshot, held) {
+    const before = held?.autoMerge;
+    const now = snapshot.autoMerge;
+    if (!before || !now || before.enabled !== now.enabled)
+        return undefined;
+    // A summary that names who turned it on (GitHub) keeps its own answer.
+    if (now.enabled)
+        return now.enabledByLogin === undefined
+            ? definedFields({ enabledByLogin: before.enabledByLogin })
+            : undefined;
+    return definedFields({ pausedForNewCommits: before.pausedForNewCommits });
 }
 function detailFieldsOf(snapshot) {
     if (!snapshot)
@@ -266,8 +337,10 @@ function detailFieldsOf(snapshot) {
         jobs: snapshot.jobs,
         discussions: snapshot.discussions,
         description: snapshot.description,
+        descriptionHtml: snapshot.descriptionHtml,
         reviewers: snapshot.reviewers,
         commits: snapshot.commits,
+        pendingComments: snapshot.pendingComments,
     });
 }
 /** Keeps a Map used as an LRU within bounds by dropping its oldest entries. */

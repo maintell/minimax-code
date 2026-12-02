@@ -1,6 +1,8 @@
 import { lstat, readdir, realpath } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
+import { settleInBackground } from '../../../infra/async/settle.js';
 import { commitExists, countCommits, gitFailureMessage, isCommitSha, runGit, } from './git-command.js';
+import { setIgnoredDirectoriesAside } from './ignored-directories.js';
 const MEASURE_BUDGET_MS = 1_000;
 /** Stops counting a tree this large even when the clock still allows it. */
 const MEASURE_MAX_ENTRIES = 200_000;
@@ -20,10 +22,14 @@ export class WorktreeCleanup {
     constructor(options) {
         this.options = options;
     }
-    /** Checks every condition and reports each one that fails; never throws. */
-    async prepare(target) {
+    /**
+     * Checks every condition and reports each one that fails; never throws.
+     * `measure: false` leaves out the disk space, which only a dialog shows:
+     * counting it takes up to a second.
+     */
+    async prepare(target, options = {}) {
         try {
-            return await this.inspect(target);
+            return await this.inspect(target, options.measure !== false);
         }
         catch (error) {
             return {
@@ -42,9 +48,11 @@ export class WorktreeCleanup {
         if (!plan.available || !mainCheckout || !plan.worktreePath || !plan.branch) {
             return { worktreeRemoved: false, branchDeleted: false, issues: plan.issues };
         }
+        const aside = await setIgnoredDirectoriesAside(this.options.git, plan.worktreePath, mainCheckout, this.options.nowMs());
         // Without --force git refuses a worktree that gained changes or a lock since the plan was made.
         const removed = await runGit(this.options.git, ['worktree', 'remove', '--', plan.worktreePath], mainCheckout, REMOVE_TIMEOUT_MS);
         if (removed.code !== 0) {
+            await aside.restore();
             return {
                 worktreeRemoved: false,
                 branchDeleted: false,
@@ -53,6 +61,7 @@ export class WorktreeCleanup {
                 ],
             };
         }
+        settleInBackground(aside.discard());
         // -D because a squash or rebase merge leaves the branch unmerged in git's eyes; the
         // plan already checked that it holds nothing the merge request does not.
         const deleted = await runGit(this.options.git, ['branch', '-D', plan.branch], mainCheckout);
@@ -65,7 +74,7 @@ export class WorktreeCleanup {
         }
         return { worktreeRemoved: true, branchDeleted: true };
     }
-    async inspect(target) {
+    async inspect(target, measure) {
         const located = await this.locate(target.workspaceDir);
         if ('message' in located)
             return unavailable(located.message);
@@ -85,7 +94,7 @@ export class WorktreeCleanup {
             ...lockIssues(own),
         ];
         const available = issues.length === 0;
-        const sizeBytes = available ? await this.measure(own.path) : undefined;
+        const sizeBytes = available && measure ? await this.measure(own.path) : undefined;
         return {
             plan: {
                 available,

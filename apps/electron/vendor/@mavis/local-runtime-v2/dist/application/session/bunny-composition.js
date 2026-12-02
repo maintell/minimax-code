@@ -2,13 +2,14 @@ import { BUNNY_AGENT_NAME, isBunnyAgentName } from '@mavis/shared/agent-avatar';
 import { isBunnyVerdictGateEnabledInConfig } from '@mavis/config';
 import { assignmentTaskId, createMainSessionIndex, sweepSessionOrphans, } from '../../service/session-system/index.js';
 import { assistantReplyProgress, isUserSourcedWakeReason, } from '../../service/turn-system/index.js';
-import { initializeBunny, createBunnyResetData, createBunnyFeedbackReport, createBunnyRoundBudgetObserver, recordingBunnyTraceSink, BunnyTelemetry, BunnyTraceStore, BunnyWorklineService, markBunnyFirstUse, } from '../../service/bunny/index.js';
+import { initializeBunny, createBunnyResetData, bunnyMessageReactionResetOwner, bunnyReadStateResetOwner, createBunnyFeedbackReport, createBunnyRoundBudgetObserver, recordingBunnyTraceSink, BunnyTelemetry, BunnyTraceStore, bunnyTraceJournalFromEnv, BunnyWorklineService, markBunnyFirstUse, } from '../../service/bunny/index.js';
 import { createRuntimeGlobalEventWriter } from '../events.js';
-import { initializeAssignments, clearDeliveryBaselines, createAssignmentFacts, exportDeliveryBaselines, ownContextState, ownGoalState, readAssignmentAssets, resolveApprovalProject, sessionCreateProject, spaceContextKey, } from '../../service/assignment/index.js';
+import { initializeAssignments, clearDeliveryBaselines, createAssignmentFacts, exportDeliveryBaselines, ownContextState, ownGoalState, readAssignmentAssets, refuseSend, resolveApprovalProject, sessionCreateProject, spaceContextKey, } from '../../service/assignment/index.js';
 import { SPACE_CONTEXT_NOTICE_HINT } from '../../service/coordinator-text/index.js';
 import { toAssignmentStateView } from './wire.js';
 import { BunnyTurnSilenceObserver } from './bunny-turn-silence.js';
 import { createBunnyBackgroundReplyChannel } from './bunny-background-reply-channel.js';
+import { createBunnyTaskAskChannel } from './bunny-task-ask-channel.js';
 import { scopeCoordinatorTurnObservers, scopeCoordinatorTurnTiming, } from './coordinator-turn-scope.js';
 import { bindLateBunnyState, composeBunnyStateDelivery, } from './assignment-snapshot-product.js';
 import { clearWorkingStateLedger, exportWorkingStateLedger, } from '../../service/working-state/index.js';
@@ -316,7 +317,8 @@ export function bindLateBunnyOwners(ownership, timing = {}) {
             throw new Error('Bunny owners are not bound');
         return owners;
     };
-    const traceStore = new BunnyTraceStore();
+    // A Bunny shadow run (dev/test only) also appends the trace to disk so it outlives the process.
+    const traceStore = new BunnyTraceStore(Date.now, bunnyTraceJournalFromEnv());
     const telemetry = new BunnyTelemetry({
         trace: recordingBunnyTraceSink(traceStore, timing.trajectory),
         ...(timing.metrics ? { metrics: timing.metrics } : {}),
@@ -415,12 +417,13 @@ function composeBunnyFeedback(options, sessionSystem, owners, nowMs) {
  * Runtime default.
  */
 /**
- * Whether config.yaml turns the async review gate on, read from the model-system view of the
+ * Whether config.yaml leaves the async review gate on, read from the model-system view of the
  * runtime config.
  *
  * The `bunny` section is not part of that view, so the value is widened in here; the rule itself
  * lives in `@mavis/config` with the two other readers, so the three cannot drift. A host that
- * injects no runtime config leaves the gate off, which is today's behaviour.
+ * injects no runtime config still gets the gate on, because the reader's default is on and only
+ * an explicit `bunny.verdictGate: false` turns it off.
  */
 function readBunnyVerdictGate(config) {
     return isBunnyVerdictGateEnabledInConfig(config);
@@ -467,6 +470,10 @@ function composeBunnyResetData(options, sessionSystem, owners) {
                 snapshot: () => exportDeliveryBaselines(options.bunnyDb),
                 clear: clearDeliveryBaselines,
             },
+            // The emoji belong to the main conversation the reset archives; a restore copies them back.
+            bunnyMessageReactionResetOwner(options.bunnyDb),
+            // Read states belong to the main conversation the reset archives, like its emoji.
+            bunnyReadStateResetOwner(options.bunnyDb),
         ],
     });
 }
@@ -554,6 +561,18 @@ function bindBunnyRootParticipant(sessionSystem, owners, logger, remote) {
         remote,
     }));
 }
+/** Task grant ports: the selection store, with the channel creator check for IM grants. */
+function assignmentComputerUseGrants(options) {
+    if (!options.computerUseGrants)
+        return {};
+    const verify = options.verifyCoordinatorChannelCreator;
+    return {
+        computerUseGrants: {
+            ...options.computerUseGrants,
+            ...(verify ? { verifyChannelSender: verify } : {}),
+        },
+    };
+}
 export function composeBunnyOwners(options, sessionSystem, owners, nowMs) {
     const logger = resolvePluginServiceLogger(options.logger);
     const remoteModelDefaults = () => options.getBunnyModelDefaults?.();
@@ -606,6 +625,13 @@ export function composeBunnyOwners(options, sessionSystem, owners, nowMs) {
         agents: {
             displayName: async (name) => (await options.agentService.get(name)).displayName,
             currentRoot: async (name) => (await sessionSystem.sessions.root.getRootSessionByAgent(name)).sessionId,
+            // `mavis`, or `main` on an install upgraded from a version that never seeded `mavis`
+            // (MCT-202611-A95KOAXJ). Any other Agent is used as named.
+            taskAgent: async (named) => {
+                const requested = named?.trim() || options.agentService.defaultExecutionAgentName;
+                const primary = await options.agentService.resolvePrimaryExecutionIdentity(requested);
+                return primary?.executionOwnerName ?? requested;
+            },
         },
         facts: createAssignmentFacts({
             sessions: sessionSystem,
@@ -616,9 +642,10 @@ export function composeBunnyOwners(options, sessionSystem, owners, nowMs) {
         events: options.eventBus,
         logger,
         nowMs,
-        // Off unless config.yaml sets bunny.verdictGate: a task Bunny dispatched a review for
+        // On unless config.yaml sets bunny.verdictGate: false: a task Bunny dispatched a review for
         // may only be concluded once that review reported a verdict and Bunny read it.
         verdictGate: () => readBunnyVerdictGate(owners.modelConfig?.()),
+        ...assignmentComputerUseGrants(options),
     }, (status) => publish({
         type: 'assignment.updated',
         payload: { assignment: toAssignmentStateView(status) },
@@ -632,6 +659,8 @@ export function composeBunnyOwners(options, sessionSystem, owners, nowMs) {
             messages: sessionSystem.repositories.messages,
         }),
     });
+    // A task Bunny dispatched from an IM chat asks the user in that chat too, not only on the desktop.
+    options.compatibility.bindQuestionnaireTaskChannel?.(createBunnyTaskAskChannel({ tasks: sessionSystem.repositories.assignmentTasks, logger }));
     const bunnyState = composeBunnyState(options, sessionSystem, owners, {
         stateView: assignments.stateView,
         viewState: () => bunny.viewState(),
@@ -669,6 +698,7 @@ export function composeBunnyOwners(options, sessionSystem, owners, nowMs) {
         }, (action, reason) => options.telemetry?.assignmentCalled(action, reason), (turnId) => options.userInputTurns?.trigger?.(turnId) ?? 'unknown'),
         isBunnyTask: (sessionId) => sessionSystem.repositories.assignmentTasks.assignerOf(sessionId) === BUNNY_AGENT_NAME,
         confirmBunnyTask: (sessionId) => sessionSystem.repositories.assignmentTasks.storedAssignerOf(sessionId) === BUNNY_AGENT_NAME,
+        refuseTaskSend: async (sessionId) => refuseSend(await sessionSystem.repositories.assignmentTasks.get(sessionId)),
     });
     return {
         services: {

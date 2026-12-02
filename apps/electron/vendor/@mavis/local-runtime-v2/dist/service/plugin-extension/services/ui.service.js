@@ -1,8 +1,9 @@
+import { TOAST_TEXT_MAX } from '@mavis/shared/plugin-extension';
 import { validateSuggestionText } from '../sdk/prompt-suggestion.js';
+import { isPlainObject } from '../contracts.js';
 import { ExtensionServiceError } from '../errors.js';
 import { EXTENSION_QUOTAS, PerPluginRateLimiter } from './quota.js';
 const TOAST_TONES = new Set(['secondary', 'success', 'warning', 'danger']);
-const MAX_TOAST_LENGTH = 500;
 /** A pane id is the plugin's own key; a title is one tab label. */
 const MAX_PANE_ID_LENGTH = 200;
 const MAX_PANE_TITLE_LENGTH = 200;
@@ -111,7 +112,7 @@ export class ExtensionUiService {
                 type: 'ui.toast',
                 sessionId,
                 pluginId,
-                text: text.slice(0, MAX_TOAST_LENGTH),
+                text: text.slice(0, TOAST_TEXT_MAX),
                 ...(tone ? { tone } : {}),
             });
         });
@@ -123,7 +124,7 @@ export class ExtensionUiService {
      */
     async open(callId, options) {
         await this.deps.boundary.run({ callId, domain: 'ui', method: 'open' }, async (invocation) => {
-            const { id, title, focus } = (isObject(options) ? options : {});
+            const { id, title, focus } = (isPlainObject(options) ? options : {});
             if (!isPaneId(id) ||
                 typeof title !== 'string' ||
                 title.trim().length === 0 ||
@@ -212,9 +213,6 @@ export class ExtensionUiService {
             throw new ExtensionServiceError('PROMPT_READ_UNAVAILABLE', 'the composer did not answer in time');
         });
     }
-}
-function isObject(value) {
-    return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 function isPaneId(value) {
     return typeof value === 'string' && value.trim().length > 0 && value.length <= MAX_PANE_ID_LENGTH;

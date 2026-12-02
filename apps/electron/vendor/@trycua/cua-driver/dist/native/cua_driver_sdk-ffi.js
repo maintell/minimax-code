@@ -272,6 +272,16 @@ const DEFINITIONS = {
             ret: FfiType.Void,
             hasRustCallStatus: true,
         },
+        "uniffi_cua_driver_sdk_fn_clone_cursortrajectory": {
+            args: [FfiType.Handle],
+            ret: FfiType.Handle,
+            hasRustCallStatus: true,
+        },
+        "uniffi_cua_driver_sdk_fn_free_cursortrajectory": {
+            args: [FfiType.Handle],
+            ret: FfiType.Void,
+            hasRustCallStatus: true,
+        },
         "uniffi_cua_driver_sdk_fn_clone_driveractivityobserver": {
             args: [FfiType.Handle],
             ret: FfiType.Handle,
@@ -372,6 +382,21 @@ const DEFINITIONS = {
             ret: FfiType.RustBuffer,
             hasRustCallStatus: true,
         },
+        "uniffi_cua_driver_sdk_fn_func_cursor_click_effects": {
+            args: [FfiType.RustBuffer, FfiType.Float64, FfiType.Float64, FfiType.Float64],
+            ret: FfiType.RustBuffer,
+            hasRustCallStatus: true,
+        },
+        "uniffi_cua_driver_sdk_fn_func_cursor_motion_spec_for_style": {
+            args: [FfiType.RustBuffer, FfiType.RustBuffer],
+            ret: FfiType.RustBuffer,
+            hasRustCallStatus: true,
+        },
+        "uniffi_cua_driver_sdk_fn_func_default_cursor_motion_params": {
+            args: [],
+            ret: FfiType.RustBuffer,
+            hasRustCallStatus: true,
+        },
         "uniffi_cua_driver_sdk_fn_func_open_mac_os_screen_recording_settings": {
             args: [],
             ret: FfiType.Void,
@@ -379,6 +404,16 @@ const DEFINITIONS = {
         },
         "uniffi_cua_driver_sdk_fn_func_open_mcp_driver_channel": {
             args: [FfiType.Handle, FfiType.RustBuffer],
+            ret: FfiType.Handle,
+            hasRustCallStatus: true,
+        },
+        "uniffi_cua_driver_sdk_fn_func_plan_cursor_move": {
+            args: [FfiType.RustBuffer, FfiType.RustBuffer],
+            ret: FfiType.Handle,
+            hasRustCallStatus: true,
+        },
+        "uniffi_cua_driver_sdk_fn_func_plan_cursor_spec": {
+            args: [FfiType.RustBuffer, FfiType.RustBuffer],
             ret: FfiType.Handle,
             hasRustCallStatus: true,
         },
@@ -802,6 +837,56 @@ const DEFINITIONS = {
             ret: FfiType.Handle,
             hasRustCallStatus: false,
         },
+        "uniffi_cua_driver_sdk_fn_method_cursortrajectory_arrival_t": {
+            args: [FfiType.Handle],
+            ret: FfiType.Float64,
+            hasRustCallStatus: true,
+        },
+        "uniffi_cua_driver_sdk_fn_method_cursortrajectory_duration": {
+            args: [FfiType.Handle],
+            ret: FfiType.Float64,
+            hasRustCallStatus: true,
+        },
+        "uniffi_cua_driver_sdk_fn_method_cursortrajectory_effect_frame": {
+            args: [FfiType.Handle, FfiType.Float64, FfiType.Int8],
+            ret: FfiType.RustBuffer,
+            hasRustCallStatus: true,
+        },
+        "uniffi_cua_driver_sdk_fn_method_cursortrajectory_effects": {
+            args: [FfiType.Handle],
+            ret: FfiType.RustBuffer,
+            hasRustCallStatus: true,
+        },
+        "uniffi_cua_driver_sdk_fn_method_cursortrajectory_linger": {
+            args: [FfiType.Handle],
+            ret: FfiType.Float64,
+            hasRustCallStatus: true,
+        },
+        "uniffi_cua_driver_sdk_fn_method_cursortrajectory_sample_at": {
+            args: [FfiType.Handle, FfiType.Float64],
+            ret: FfiType.RustBuffer,
+            hasRustCallStatus: true,
+        },
+        "uniffi_cua_driver_sdk_fn_method_cursortrajectory_samples": {
+            args: [FfiType.Handle],
+            ret: FfiType.RustBuffer,
+            hasRustCallStatus: true,
+        },
+        "uniffi_cua_driver_sdk_fn_method_cursortrajectory_snap_t": {
+            args: [FfiType.Handle],
+            ret: FfiType.RustBuffer,
+            hasRustCallStatus: true,
+        },
+        "uniffi_cua_driver_sdk_fn_method_cursortrajectory_target": {
+            args: [FfiType.Handle],
+            ret: FfiType.RustBuffer,
+            hasRustCallStatus: true,
+        },
+        "uniffi_cua_driver_sdk_fn_method_cursortrajectory_target_known": {
+            args: [FfiType.Handle],
+            ret: FfiType.Int8,
+            hasRustCallStatus: true,
+        },
         "uniffi_cua_driver_sdk_fn_method_driveractivityobserver_on_activity": {
             args: [FfiType.Handle, FfiType.RustBuffer],
             ret: FfiType.Void,
@@ -828,6 +913,11 @@ const DEFINITIONS = {
             hasRustCallStatus: true,
         },
         "uniffi_cua_driver_sdk_fn_method_embeddedcuadriverhost_connection": {
+            args: [FfiType.Handle],
+            ret: FfiType.RustBuffer,
+            hasRustCallStatus: true,
+        },
+        "uniffi_cua_driver_sdk_fn_method_embeddedcuadriverhost_last_diagnostics": {
             args: [FfiType.Handle],
             ret: FfiType.RustBuffer,
             hasRustCallStatus: true,
@@ -932,12 +1022,37 @@ const DEFINITIONS = {
             ret: FfiType.UInt16,
             hasRustCallStatus: false,
         },
+        "uniffi_cua_driver_sdk_checksum_func_cursor_click_effects": {
+            args: [],
+            ret: FfiType.UInt16,
+            hasRustCallStatus: false,
+        },
+        "uniffi_cua_driver_sdk_checksum_func_cursor_motion_spec_for_style": {
+            args: [],
+            ret: FfiType.UInt16,
+            hasRustCallStatus: false,
+        },
+        "uniffi_cua_driver_sdk_checksum_func_default_cursor_motion_params": {
+            args: [],
+            ret: FfiType.UInt16,
+            hasRustCallStatus: false,
+        },
         "uniffi_cua_driver_sdk_checksum_func_open_mac_os_screen_recording_settings": {
             args: [],
             ret: FfiType.UInt16,
             hasRustCallStatus: false,
         },
         "uniffi_cua_driver_sdk_checksum_func_open_mcp_driver_channel": {
+            args: [],
+            ret: FfiType.UInt16,
+            hasRustCallStatus: false,
+        },
+        "uniffi_cua_driver_sdk_checksum_func_plan_cursor_move": {
+            args: [],
+            ret: FfiType.UInt16,
+            hasRustCallStatus: false,
+        },
+        "uniffi_cua_driver_sdk_checksum_func_plan_cursor_spec": {
             args: [],
             ret: FfiType.UInt16,
             hasRustCallStatus: false,
@@ -1362,6 +1477,56 @@ const DEFINITIONS = {
             ret: FfiType.UInt16,
             hasRustCallStatus: false,
         },
+        "uniffi_cua_driver_sdk_checksum_method_cursortrajectory_arrival_t": {
+            args: [],
+            ret: FfiType.UInt16,
+            hasRustCallStatus: false,
+        },
+        "uniffi_cua_driver_sdk_checksum_method_cursortrajectory_duration": {
+            args: [],
+            ret: FfiType.UInt16,
+            hasRustCallStatus: false,
+        },
+        "uniffi_cua_driver_sdk_checksum_method_cursortrajectory_effect_frame": {
+            args: [],
+            ret: FfiType.UInt16,
+            hasRustCallStatus: false,
+        },
+        "uniffi_cua_driver_sdk_checksum_method_cursortrajectory_effects": {
+            args: [],
+            ret: FfiType.UInt16,
+            hasRustCallStatus: false,
+        },
+        "uniffi_cua_driver_sdk_checksum_method_cursortrajectory_linger": {
+            args: [],
+            ret: FfiType.UInt16,
+            hasRustCallStatus: false,
+        },
+        "uniffi_cua_driver_sdk_checksum_method_cursortrajectory_sample_at": {
+            args: [],
+            ret: FfiType.UInt16,
+            hasRustCallStatus: false,
+        },
+        "uniffi_cua_driver_sdk_checksum_method_cursortrajectory_samples": {
+            args: [],
+            ret: FfiType.UInt16,
+            hasRustCallStatus: false,
+        },
+        "uniffi_cua_driver_sdk_checksum_method_cursortrajectory_snap_t": {
+            args: [],
+            ret: FfiType.UInt16,
+            hasRustCallStatus: false,
+        },
+        "uniffi_cua_driver_sdk_checksum_method_cursortrajectory_target": {
+            args: [],
+            ret: FfiType.UInt16,
+            hasRustCallStatus: false,
+        },
+        "uniffi_cua_driver_sdk_checksum_method_cursortrajectory_target_known": {
+            args: [],
+            ret: FfiType.UInt16,
+            hasRustCallStatus: false,
+        },
         "uniffi_cua_driver_sdk_checksum_method_driveractivityobserver_on_activity": {
             args: [],
             ret: FfiType.UInt16,
@@ -1388,6 +1553,11 @@ const DEFINITIONS = {
             hasRustCallStatus: false,
         },
         "uniffi_cua_driver_sdk_checksum_method_embeddedcuadriverhost_connection": {
+            args: [],
+            ret: FfiType.UInt16,
+            hasRustCallStatus: false,
+        },
+        "uniffi_cua_driver_sdk_checksum_method_embeddedcuadriverhost_last_diagnostics": {
             args: [],
             ret: FfiType.UInt16,
             hasRustCallStatus: false,

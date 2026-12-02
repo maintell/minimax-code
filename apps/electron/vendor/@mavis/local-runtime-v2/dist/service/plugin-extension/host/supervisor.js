@@ -353,7 +353,7 @@ export class WorkerSlot {
 function invocationError(error) {
     if (error.code === 'timeout')
         return new LayerAborted(EXPIRED);
-    return new LayerError(error.code, error.message, error.fromInner === true);
+    return new LayerError(error.code, error.message, error.fromInner === true, error.refused === true);
 }
 async function terminateQuietly(worker) {
     try {

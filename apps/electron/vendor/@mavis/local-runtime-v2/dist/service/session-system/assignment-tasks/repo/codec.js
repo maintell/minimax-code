@@ -1,3 +1,4 @@
+import { REVIEW_STOPPED, VERDICT_REVIEW_GAVE_UP } from '../../../coordinator-text/index.js';
 import { readVerdictFacts, verdictFactsOf, } from './verdict-storage.js';
 const VIA = ['create', 'send'];
 const COMPLETION_STATES = ['completed', 'cancelled', 'taken_over'];
@@ -79,6 +80,7 @@ function decodeCompletion(row, where, details) {
         at: required(row.completionAtMs, `${where}.completion_at_ms`),
         ...(details?.completionReason ? { reason: details.completionReason } : {}),
         ...(details?.completionAutomatic ? { automatic: true } : {}),
+        ...(details?.completionReReviewed ? { reReviewed: true } : {}),
         ...(row.completionSummary === null ? {} : { summary: row.completionSummary }),
         ...(details?.completionArtifacts ? { artifacts: [...details.completionArtifacts] } : {}),
         ...(details?.successorSessionId ? { successorSessionId: details.successorSessionId } : {}),
@@ -177,12 +179,14 @@ export function projectTaskFacts(events) {
 export function taskDetails(assignment) {
     const reason = assignment?.completion?.reason;
     const automatic = assignment?.completion?.automatic;
+    const reReviewed = assignment?.completion?.reReviewed;
     const artifacts = assignment?.completion?.artifacts;
     const successor = assignment?.completion?.successorSessionId;
     const reviewError = assignment?.reviewError;
     return {
         ...(reason ? { completionReason: reason } : {}),
         ...(automatic ? { completionAutomatic: true } : {}),
+        ...(reReviewed ? { completionReReviewed: true } : {}),
         ...(artifacts?.length ? { completionArtifacts: [...artifacts] } : {}),
         ...(successor ? { successorSessionId: successor } : {}),
         ...(reviewError
@@ -191,6 +195,7 @@ export function taskDetails(assignment) {
                     reportKey: reviewError.reportKey,
                     reason: reviewError.reason,
                     at: reviewError.at,
+                    ...(reviewError.stopped ? { stopped: true } : {}),
                 },
             }
             : {}),
@@ -206,6 +211,7 @@ function readDetails(value) {
         return undefined;
     const reason = Reflect.get(value, 'completionReason');
     const automatic = Reflect.get(value, 'completionAutomatic');
+    const reReviewed = Reflect.get(value, 'completionReReviewed');
     const artifacts = readArtifacts(Reflect.get(value, 'completionArtifacts'));
     const successor = Reflect.get(value, 'successorSessionId');
     const reviewError = Reflect.get(value, 'reviewError');
@@ -216,6 +222,7 @@ function readDetails(value) {
                 completionReason: requireMember(String(reason), COMPLETION_REASONS, 'task.details_set.completionReason'),
             }),
         ...(automatic === true ? { completionAutomatic: true } : {}),
+        ...(reReviewed === true ? { completionReReviewed: true } : {}),
         ...(artifacts?.length ? { completionArtifacts: artifacts } : {}),
         ...(typeof successor === 'string' && successor ? { successorSessionId: successor } : {}),
         ...(reviewError === undefined ? {} : { reviewError: readReviewError(reviewError) }),
@@ -234,9 +241,34 @@ function readReviewError(value) {
     const reportKey = field('reportKey');
     const reason = field('reason');
     const at = field('at');
+    const stopped = field('stopped');
     if (typeof reportKey !== 'string' || typeof reason !== 'string' || typeof at !== 'number')
         throw new Error('task.details_set.reviewError is malformed');
-    return { reportKey, reason, at };
+    return {
+        reportKey,
+        reason,
+        at,
+        ...(stopped === true || stoppedHeadline(reason) ? { stopped: true } : {}),
+    };
+}
+/**
+ * Whether a stored give-up reason is one the user stopped, for records written before the
+ * `stopped` fact existed.
+ *
+ * Both give-up paths used to write only a reason, and both led it with their own stopped headline:
+ * the report path with `REVIEW_STOPPED`, the verdict path with `VERDICT_REVIEW_GAVE_UP.stopped`. A
+ * record like that reads back today with no `stopped`, which is exactly the fact the conclusion
+ * path needs to refuse concluding a task the user deliberately stopped checking — so an upgraded
+ * runtime would let Bunny close it on its own reading. Reading the headline back here keeps every
+ * reader of a stored reason agreeing with what the user was told on the card.
+ *
+ * Only the first line is read, and only as a prefix: the headline is followed on that same line by
+ * the way out, and a diagnostic detail may follow on a line of its own. No other give-up headline
+ * starts with either string, so a review that merely failed is never mistaken for a stopped one.
+ */
+function stoppedHeadline(reason) {
+    const headline = reason.split('\n', 1)[0] ?? '';
+    return headline.startsWith(REVIEW_STOPPED) || headline.startsWith(VERDICT_REVIEW_GAVE_UP.stopped);
 }
 export function sameReviewRetries(left, right) {
     return left?.reportKey === right?.reportKey && left?.count === right?.count;

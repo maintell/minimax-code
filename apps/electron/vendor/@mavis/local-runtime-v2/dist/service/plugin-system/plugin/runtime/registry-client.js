@@ -1,5 +1,6 @@
 import { InstalledPluginSource, PluginInstallationPolicy, PluginShowcaseMediaType, } from '@mavis/thrift-gen/generated/desktop-service/types';
 import { PluginSystemCloudTransport, PluginSystemCloudTransportError, } from '../../cloud-transport.js';
+import { APPEARANCE_ARCHIVE_MAX_BYTES } from '../appearance/size-limits.js';
 const CLOUD_BASE = '/minimax-cloud/api/v1';
 const ARCHIVE_SHA = /^[0-9a-f]{64}$/u;
 const CONTENT_DIGEST = /^sha256-tree-v1:[0-9a-f]{64}$/u;
@@ -85,8 +86,13 @@ export class PluginRegistryClient {
             expiresAtMs,
         };
     }
+    /**
+     * Downloads an official package archive. The manifest is inside it, so the download gets the
+     * same bound as the archive read (`materializeOfficialPluginArchive`), which then applies the
+     * limits the package actually gets.
+     */
     downloadToFile(url, targetPath, signal) {
-        return this.transport.downloadToFile(url, targetPath, signal);
+        return this.transport.downloadToFile(url, targetPath, signal, APPEARANCE_ARCHIVE_MAX_BYTES);
     }
 }
 function marketplaceQuery(req) {

@@ -6,7 +6,7 @@ import lockfile from 'proper-lockfile';
 import { PluginSystemError } from '../../errors.js';
 import { findEnabledCachedPackage, normalizedPluginName, settleInBackground, } from '../../plugin-system-helpers.js';
 import { computeMiniAppPackageDigests, materializeContentAddressedDirectory, pluginDigestCacheKey, } from '../package/package-contract.js';
-import { readLinkedPluginPackage, readMiniMaxPlugin, scanLocalPluginPackages, } from '../package/package-readers.js';
+import { readLinkedPluginPackage, pluginPackageSizeLimits, readMiniMaxPlugin, scanLocalPluginPackages, } from '../package/package-readers.js';
 import { pluginIdFromInstallDirectory } from '../local/install-directory.js';
 import { PluginLinkRegistry, unavailableLinkedPackage, } from '../local/plugin-links.js';
 import { WorkspaceMiniAppStorage, } from './miniapp/workspace-storage.js';
@@ -198,8 +198,10 @@ export class PluginPackageStorage {
             const { miniapp, ...plugin } = await readMiniMaxPlugin(packageRoot, { source: 'OFFICIAL' });
             if (!miniapp)
                 return plugin;
+            const sizeLimits = pluginPackageSizeLimits(plugin);
             const digests = await computeMiniAppPackageDigests(plugin.rootPath, miniapp.artifacts, {
                 rejectHardlinks: true,
+                ...(sizeLimits ? { sizeLimits } : {}),
             });
             return {
                 ...plugin,
@@ -281,12 +283,15 @@ export class PluginPackageStorage {
         }
     }
     async ensureHookPackage(cacheRoot, entry) {
+        const sizeLimits = pluginPackageSizeLimits(entry.plugin);
         const materialized = await materializeContentAddressedDirectory({
             parent: cacheRoot,
             stagingPrefix: `.tmp-${String(process.pid)}-${hookProcessInstanceId}-`,
             expectedDigest: entry.contentDigest,
             digestOptions: {
                 pathPolicy: entry.plugin.manifestKind === 'MINIMAX' ? 'minimax-portable' : 'agent-plugin',
+                // Must match the scan digest, which an appearance package computes with its own limits.
+                ...(sizeLimits ? { sizeLimits } : {}),
             },
             populate: async (stagingRoot) => {
                 await rmdir(stagingRoot);

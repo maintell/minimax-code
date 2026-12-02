@@ -9,26 +9,32 @@ const DEFAULT_PROJECT_REFUSAL = '默认项目没有目录，不能用作 project
 /**
  * The project a session_create `project` names: the one registered project whose
  * name, as project_list shows it, is the reference; else assignment_create's match
- * by directory name, by path or by a directory inside a project. The default
- * project (`is_default` in project_list) has no directory, so naming it, when
- * nothing else matched, fails like an unknown project with the reason. Every miss
- * lists the candidates by the names project_list shows.
+ * by directory name, by path or by a directory inside a project. It runs in the
+ * directory the project registered, while `projectDir` stays the comparison key the
+ * approvals were saved against. The default project (`is_default` in project_list)
+ * has no directory, so naming it, when nothing else matched, fails like an unknown
+ * project with the reason. Every miss lists the candidates by the names project_list
+ * shows.
  */
 export async function sessionCreateProject(projects, reference) {
     const wanted = reference.trim();
-    const names = await projectNames(projects);
-    const named = [...names].flatMap(([dir, name]) => (name === wanted ? [dir] : []));
+    const registered = await registeredProjects(projects);
+    const named = [...registered].flatMap(([dir, project]) => project.name === wanted ? [{ dir, project }] : []);
     const [only] = named;
     if (named.length === 1 && only)
-        return { projectDir: only, projectName: path.basename(only), directory: only };
+        return {
+            projectDir: only.dir,
+            projectName: path.basename(only.dir),
+            directory: only.project.workspaceDir,
+        };
     try {
-        return await projects.project(wanted);
+        return registeredDirectory(registered, await projects.project(wanted));
     }
     catch (error) {
         if (!(error instanceof Error) || !('candidates' in error))
             throw error;
         const candidates = (await projects.candidateProjectDirs()).map((dir) => ({
-            name: names.get(dir) ?? path.basename(dir),
+            name: registered.get(dir)?.name ?? path.basename(dir),
             path: dir,
         }));
         const refusal = DEFAULT_PROJECT_REFERENCES.has(wanted)
@@ -38,18 +44,35 @@ export async function sessionCreateProject(projects, reference) {
     }
 }
 /**
- * project_list's name for each registered project directory, keyed as the
- * candidates are: the name the user gave it, else its folder name.
+ * project_list's name and registered directory for each registered project, keyed
+ * as the candidates are. The key stays the comparison directory, so matching,
+ * de-duplication and the saved approvals are unchanged; the directory the project
+ * registered is kept beside it, because on Windows the key is folded and a session
+ * running in it would open a second project for the same folder.
  */
-async function projectNames(projects) {
-    const names = new Map();
+async function registeredProjects(projects) {
+    const registered = new Map();
     for (const { displayName, workspaceDir } of await projects.projects()) {
         if (!workspaceDir)
             continue;
         const dir = normalizeProjectDir(workspaceDir);
-        names.set(dir, displayName || path.basename(dir));
+        registered.set(dir, { name: displayName || path.basename(dir), workspaceDir });
     }
-    return names;
+    return registered;
+}
+/**
+ * The same correction for the assignment match: it reports the comparison key as
+ * the directory of a project root, so a registered root whose directory differs
+ * from its key, as a Windows path with capitals does, is put back. A directory
+ * inside a project keeps the one it resolved to, and a directory no registered
+ * project claims is left as it is.
+ */
+function registeredDirectory(registered, target) {
+    const key = normalizeProjectDir(target.projectDir);
+    if (normalizeProjectDir(target.directory) !== key)
+        return target;
+    const project = registered.get(key);
+    return project ? { ...target, directory: project.workspaceDir } : target;
 }
 /**
  * The directory the hosted project approval asks about, read from the tool's

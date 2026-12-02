@@ -10,6 +10,8 @@ const PROBE_TIMEOUT_MS = 3_000;
  * all is waited out as offline.
  */
 const FETCH_PROBE_TIMEOUT_MS = 15_000;
+const CERT_RELOAD_PROBE_RETRIES = 2;
+const CERT_RELOAD_RETRY_BASE_MS = 150;
 /** Connect failures that mean no route to the endpoint, not a refusing endpoint. */
 const UNREACHABLE_CONNECT_CODES = new Set([
     'ENETUNREACH',
@@ -27,6 +29,15 @@ const UNREACHABLE_CONNECT_CODES = new Set([
  * a manual redirect; kept as a fallback for such a host fetch.
  */
 const ENDPOINT_ANSWERED_MESSAGE = /ECONNREFUSED|ERR_CONNECTION_REFUSED|ERR_INVALID_REDIRECT|Redirect was cancelled/u;
+/**
+ * Chromium aborts in-flight TLS sockets and HTTP/2 sessions locally with
+ * ERR_CERT_DATABASE_CHANGED / ERR_CERT_VERIFIER_CHANGED whenever the OS
+ * notifies it that the system certificate store changed. That abort originates
+ * inside the local TLS verifier reloading certificates, never an offline link.
+ */
+const LOCAL_CERT_RELOAD_MESSAGE = /\bnet::(?:ERR_CERT_DATABASE_CHANGED|ERR_CERT_VERIFIER_CHANGED)\b/u;
+const CHROMIUM_NET_ERROR_TOKEN = /\bnet::ERR_[A-Z0-9_]{1,64}\b/u;
+const SAFE_SYSTEM_ERROR_CODE = /^[A-Z][A-Z0-9_]{1,63}$/u;
 /**
  * Whether any non-loopback interface holds a routable address. Link-local
  * addresses (169.254/16, fe80::/10) appear while a link is still negotiating
@@ -65,37 +76,122 @@ function defaultPort(protocol) {
  * VPN, read live), the environment proxy dispatcher in the TUI. Any HTTP
  * answer, whatever its status (a redirect included), means the endpoint is reachable. A connection
  * the endpoint refuses means the device reached it and the endpoint itself is
- * down; a refusing proxy port means the route is down. Any other transport
- * failure, or no answer in time, means offline.
+ * down; a refusing proxy port means the route is down. A local Chromium
+ * certificate-store reload abort is retried briefly and never misclassified as
+ * offline. Any other transport failure, or no answer in time, means offline.
  */
-export function createFetchConnectivityProbe(fetchImpl) {
-    return async (endpoint, signal) => {
-        // A cancelled caller no longer needs a verdict; online keeps it out of any wait.
-        if (signal?.aborted)
-            return 'online';
-        const controller = new AbortController();
-        const onAbort = () => controller.abort();
-        signal?.addEventListener('abort', onAbort, { once: true });
-        const timer = setTimeout(() => controller.abort(), FETCH_PROBE_TIMEOUT_MS);
+export function createFetchConnectivityProbe(fetchImpl, options = {}) {
+    const probe = async (endpoint, signal) => (await probeEndpointViaFetch(fetchImpl, endpoint, signal, options)).verdict;
+    return Object.assign(probe, {
+        withOutcome: (endpoint, signal) => probeEndpointViaFetch(fetchImpl, endpoint, signal, options),
+    });
+}
+async function probeEndpointViaFetch(fetchImpl, endpoint, signal, options = {}) {
+    // A cancelled caller no longer needs a verdict; online keeps it out of any wait.
+    if (signal?.aborted)
+        return { verdict: 'online' };
+    const controller = new AbortController();
+    let timedOut = false;
+    const onAbort = () => controller.abort();
+    signal?.addEventListener('abort', onAbort, { once: true });
+    const timer = setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+    }, FETCH_PROBE_TIMEOUT_MS);
+    const retryBaseMs = options.certReloadRetryBaseMs ?? CERT_RELOAD_RETRY_BASE_MS;
+    try {
+        return await runFetchProbeAttempts({
+            fetchImpl,
+            endpoint,
+            attemptSignal: controller.signal,
+            callerSignal: signal,
+            isTimedOut: () => timedOut,
+            retryBaseMs,
+        });
+    }
+    finally {
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', onAbort);
+    }
+}
+async function runFetchProbeAttempts(ctx) {
+    for (let attempt = 0;; attempt += 1) {
         try {
             // A HEAD answer carries no body to drain.
-            await fetchImpl(endpoint.origin, {
+            await ctx.fetchImpl(ctx.endpoint.origin, {
                 method: 'HEAD',
                 redirect: 'manual',
-                signal: controller.signal,
+                signal: ctx.attemptSignal,
             });
-            return 'online';
+            return { verdict: 'online' };
         }
         catch (error) {
-            if (signal?.aborted)
-                return 'online';
-            return (await endpointAnswered(error, endpoint)) ? 'online' : 'offline';
+            const outcome = await settleProbeAttemptError(ctx, error, attempt);
+            if (outcome !== 'retry')
+                return outcome;
         }
-        finally {
+    }
+}
+async function settleProbeAttemptError(ctx, error, attempt) {
+    if (ctx.callerSignal?.aborted)
+        return { verdict: 'online' };
+    if (!ctx.isTimedOut() && isLocalCertReloadError(error)) {
+        if (attempt < CERT_RELOAD_PROBE_RETRIES) {
+            const waited = await waitAbortable(ctx.retryBaseMs * 2 ** attempt, ctx.attemptSignal);
+            if (waited)
+                return 'retry';
+        }
+        if (!ctx.isTimedOut())
+            return { verdict: 'online' };
+    }
+    if (await endpointAnswered(error, ctx.endpoint))
+        return { verdict: 'online' };
+    const probeError = extractProbeErrorCode(error, ctx.isTimedOut());
+    return probeError ? { verdict: 'offline', probeError } : { verdict: 'offline' };
+}
+function isLocalCertReloadError(error) {
+    for (let current = error, depth = 0; current && depth < 4; depth += 1) {
+        const { message, cause } = current;
+        if (typeof message === 'string' && LOCAL_CERT_RELOAD_MESSAGE.test(message))
+            return true;
+        current = cause;
+    }
+    return false;
+}
+function extractProbeErrorCode(error, timedOut) {
+    if (timedOut)
+        return 'timeout';
+    for (let current = error, depth = 0; current && depth < 4; depth += 1) {
+        const { code, message, cause } = current;
+        if (typeof message === 'string') {
+            const chromiumMatch = CHROMIUM_NET_ERROR_TOKEN.exec(message);
+            if (chromiumMatch)
+                return chromiumMatch[0];
+        }
+        if (typeof code === 'string' && SAFE_SYSTEM_ERROR_CODE.test(code)) {
+            return code;
+        }
+        current = cause;
+    }
+    return undefined;
+}
+function waitAbortable(delayMs, signal) {
+    if (signal.aborted)
+        return Promise.resolve(false);
+    if (delayMs <= 0)
+        return Promise.resolve(true);
+    return new Promise((resolve) => {
+        const onAbort = () => {
             clearTimeout(timer);
-            signal?.removeEventListener('abort', onAbort);
-        }
-    };
+            resolve(false);
+        };
+        const timer = setTimeout(() => {
+            signal.removeEventListener('abort', onAbort);
+            resolve(true);
+        }, delayMs);
+        timer.unref?.();
+        signal.addEventListener('abort', onAbort, { once: true });
+    });
 }
 /**
  * Node reports ECONNREFUSED with the refused address and port on the error or

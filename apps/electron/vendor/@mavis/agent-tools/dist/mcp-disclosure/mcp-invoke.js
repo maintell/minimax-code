@@ -1,5 +1,5 @@
 import { Type } from '@sinclair/typebox';
-import { defineRuntimeTool, repairRuntimeToolInput, validateRuntimeToolInput, } from '@mavis/agent-core/tools';
+import { defineRuntimeTool, markToolRejection, repairRuntimeToolInput, validateRuntimeToolInput, } from '@mavis/agent-core/tools';
 import { TOOL_SEARCH_MAX_RESULT_BYTES } from './bounded-tool-search.js';
 const METADATA = new WeakMap();
 const MCP_INVOKE_METADATA = Symbol('mavis.mcp-invoke.metadata');
@@ -37,8 +37,9 @@ export function createMcpInvokeTool(registry, referenceRegistry = new Map()) {
             if (authorized)
                 metadata.authorizedInputs.delete(input);
             const resolution = authorized ?? metadata.resolve(input);
-            if (resolution.kind === 'error')
-                return errorResult(resolution.message);
+            if (resolution.kind === 'error') {
+                return markToolRejection(errorResult(resolution.message), 'validation');
+            }
             if (resolution.selectorKind === 'tool_ref' && !authorized) {
                 return errorResult('Host-bound tool_ref execution was not admitted by the Host policy pipeline.');
             }

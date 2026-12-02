@@ -1,4 +1,5 @@
 import path from "node:path";
+import { BROWSER_RENDERER_BACKEND, BROWSER_RECORDED_RENDERER_BACKENDS } from "@mavis/shared/browser-telemetry";
 import { readSystemSessionEndEvidence } from "../modules/observability/system-session-end";
 const CRASH_DUMP_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 const CRASH_DUMP_INCIDENT_LOOKBACK_MS = 5000;
@@ -15,7 +16,6 @@ const CRASH_DUMP_INCIDENT_LOOKBACK_MS = 5000;
 const UNCLEAN_SESSION_CRASH_SOURCE = 'unclean_previous_session';
 const MAX_MARKER_APP_VERSION_LENGTH = 32;
 const MAX_MARKER_APP_INSTANCE_ID_LENGTH = 64;
-const BROWSER_BACKENDS = new Set(['webview', 'web-contents-view']);
 function isCrashDumpName(fileName) {
     return path.extname(fileName).toLowerCase() === '.dmp';
 }
@@ -120,7 +120,7 @@ export class CrashEvidence {
                     app_instance_id: this.dependencies.appInstanceId,
                     app_version: this.dependencies.appVersion,
                     ...this.systemSessionEnd,
-                    ...(this.browserBackend ? { browser_backend: this.browserBackend } : {}),
+                    browser_backend: BROWSER_RENDERER_BACKEND,
                 };
                 this.dependencies.fileSystem.writeTextFileSync(markerPath, JSON.stringify(this.currentSessionMarker));
             }
@@ -200,24 +200,6 @@ export class CrashEvidence {
         }
     }
     /**
-     * Records the Browser page backend chosen for this launch, so a native crash
-     * reported by the next launch can be attributed to webview or native pages.
-     */
-    recordBrowserBackend(backend) {
-        try {
-            if (this.quitStarted || !BROWSER_BACKENDS.has(backend))
-                return;
-            this.browserBackend = backend;
-            if (!this.currentSessionMarker)
-                return;
-            this.currentSessionMarker.browser_backend = backend;
-            this.dependencies.fileSystem.writeTextFileSync(this.dependencies.getSessionMarkerFilePath(), JSON.stringify(this.currentSessionMarker));
-        }
-        catch {
-            this.safeWarn({ msg: '[CrashEvidence] Failed to persist browser backend' });
-        }
-    }
-    /**
      * Bounded read of the dead session's marker. Every field is independently
      * optional: a marker written by an older build, or one truncated by the
      * crash itself, still yields whatever remains usable. Unparseable content
@@ -238,7 +220,9 @@ export class CrashEvidence {
         const appInstanceId = marker?.app_instance_id;
         const browserBackend = marker?.browser_backend;
         const result = {
-            ...(typeof browserBackend === 'string' && BROWSER_BACKENDS.has(browserBackend)
+            // The marker may come from an older build that still hosted pages natively.
+            ...(typeof browserBackend === 'string' &&
+                BROWSER_RECORDED_RENDERER_BACKENDS.has(browserBackend)
                 ? { browserBackend }
                 : {}),
             systemSessionEnd: marker && typeof marker === 'object' ? readSystemSessionEndEvidence(marker) : undefined,

@@ -15,7 +15,7 @@ export class LaunchpadApplication {
         this.store = initializeMiniAppLaunchpad(options.db, options.deployment, (accountId) => publishBestEffort(options.publish, {
             type: 'miniapp.launchpad.updated',
             payload: { accountId },
-        }));
+        }), options.createMiniAppCreationObservationSink);
         if (options.suggestIdeas)
             this.ideas = new MiniAppIdeas(options.applications, options.suggestIdeas.complete, options.suggestIdeas.readUserInputs, async (accountId, candidates) => this.store.linkedSessionIds(accountId, candidates));
         this.creation = new MiniAppCreationWorkflow(this.store, options);
@@ -43,6 +43,13 @@ export class LaunchpadApplication {
             return { ok: false, code: 'unavailable' };
         const { command, accountId } = request;
         try {
+            if (command.action === 'suggestion-expose' ||
+                command.action === 'suggestion-dismiss' ||
+                command.action === 'suggestion-cancel')
+                return await (this.options.suggestions?.request(accountId, command) ?? {
+                    ok: false,
+                    code: 'unavailable',
+                });
             if (command.action === 'creation-ideas') {
                 if (!this.ideas)
                     return { ok: false, code: 'unavailable' };
@@ -62,8 +69,12 @@ export class LaunchpadApplication {
         }
     }
     async read(accountId, command, state) {
-        if (await this.creation.reconcile(accountId, state))
-            await this.store.write(accountId, state);
+        const repaired = await this.creation.reconcile(accountId, state);
+        if (repaired.changed || repaired.confirmed.size > 0)
+            await this.store.write(accountId, state, {
+                unobserved: repaired.guessed,
+                confirmed: repaired.confirmed,
+            });
         if (command.action === 'list')
             return {
                 ok: true,
@@ -90,10 +101,14 @@ export class LaunchpadApplication {
             throw new Error('invalid_request');
         return { ok: true, creation };
     }
+    setSuggestionAccount(accountId) {
+        this.options.suggestions?.setActiveAccount(accountId);
+    }
     async close() {
         this.closed = true;
         this.ideas?.close();
         this.creation.close();
+        await this.options.suggestions?.close();
     }
 }
 function creationSelection(command) {

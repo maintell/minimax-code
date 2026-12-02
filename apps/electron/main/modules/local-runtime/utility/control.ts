@@ -1,5 +1,7 @@
+import { MINIAPP_CREATION_OBSERVATION_KEYS, parseMiniAppCreationObservation } from "@mavis/shared/miniapp-launchpad";
 import { isCollectionPolicy } from "@mavis/shared/collection-policy";
 import { parseWorkspaceIndexingObservation } from "../../observability/workspace-indexing";
+import { isOutboxOwnerUserId } from "../../observability/owner";
 import { ELECTRON_BROWSER_PUBLIC_ACTIONS } from "../../browser/electron-browser-route-policy";
 /** IPC channel used to deliver a transport MessagePort to a renderer. */
 export let RUNTIME_TRANSPORT_PORT_CHANNEL = 'runtime:transport-port';
@@ -304,6 +306,10 @@ function isUtilityPromptSuggestionPolicy(value) {
     return isRecord(value) && !Array.isArray(value);
 }
 /** Same lenient envelope check as the prompt-suggestion policy; Main parses fields. */
+function isUtilityAdvisorPolicy(value) {
+    return isRecord(value) && !Array.isArray(value);
+}
+/** Same lenient envelope check as the prompt-suggestion policy; Main parses fields. */
 function isUtilityBunnyPolicy(value) {
     return isRecord(value) && !Array.isArray(value);
 }
@@ -349,6 +355,7 @@ export function isUtilityControlMessage(value) {
                 'bunnyContextConfig',
                 'runawayGuardConfig',
                 'promptSuggestionPolicy',
+                'advisorPolicy',
                 'bunnyPolicy',
                 'startupExecutionPolicy',
                 'collectionPolicy',
@@ -379,6 +386,7 @@ export function isUtilityControlMessage(value) {
                     isUtilityRunawayGuardConfig(value.runawayGuardConfig)) &&
                 (value.promptSuggestionPolicy === undefined ||
                     isUtilityPromptSuggestionPolicy(value.promptSuggestionPolicy)) &&
+                (value.advisorPolicy === undefined || isUtilityAdvisorPolicy(value.advisorPolicy)) &&
                 (value.bunnyPolicy === undefined || isUtilityBunnyPolicy(value.bunnyPolicy)) &&
                 (value.collectionPolicy === undefined || isCollectionPolicy(value.collectionPolicy)) &&
                 (value.contextWindowUsageEnabled === undefined ||
@@ -403,6 +411,8 @@ export function isUtilityControlMessage(value) {
             return hasMessageKeys(value, ['type', 'config']) && isUtilityRunawayGuardConfig(value.config);
         case 'runtime-prompt-suggestion-policy':
             return (hasMessageKeys(value, ['type', 'policy']) && isUtilityPromptSuggestionPolicy(value.policy));
+        case 'runtime-advisor-policy':
+            return hasMessageKeys(value, ['type', 'policy']) && isUtilityAdvisorPolicy(value.policy);
         case 'runtime-bunny-policy':
             return hasMessageKeys(value, ['type', 'policy']) && isUtilityBunnyPolicy(value.policy);
         case 'runtime-tool-result-compaction-config':
@@ -460,6 +470,13 @@ function isWorkspaceIndexingObservationMessage(value) {
         hasMessageKeys(value.event, ['stage', 'outcome', 'timestampMs'], ['kind', 'durationMs', 'fileCount', 'totalBytes']) &&
         parseWorkspaceIndexingObservation(value.event) !== undefined);
 }
+function isMiniAppCreationObservationMessage(value) {
+    return (hasMessageKeys(value, ['type', 'ownerUserId', 'event']) &&
+        isOutboxOwnerUserId(value.ownerUserId) &&
+        isRecord(value.event) &&
+        hasMessageKeys(value.event, [...MINIAPP_CREATION_OBSERVATION_KEYS]) &&
+        parseMiniAppCreationObservation(value.event) !== undefined);
+}
 export function isUtilityStatusMessage(value) {
     if (!isRecord(value))
         return false;
@@ -484,7 +501,10 @@ export function isUtilityStatusMessage(value) {
             return (hasMessageKeys(value, ['type', 'event']) && isSkillRegistryDiagnosticEvent(value.event));
         case 'runtime-workspace-indexing-observation':
             return isWorkspaceIndexingObservationMessage(value);
+        case 'runtime-miniapp-creation-observation':
+            return isMiniAppCreationObservationMessage(value);
         case 'runtime-power-demand':
+        case 'runtime-agent-shell-discovery':
             return hasMessageKeys(value, ['type', 'active']) && typeof value.active === 'boolean';
         case 'runtime-network-fallback-unhealthy':
             return hasMessageKeys(value, ['type', 'origin']) && isNetworkProbeOrigin(value.origin);
@@ -723,6 +743,20 @@ export function isAuthRecoveryErrorMessage(value) {
         value.type === 'auth-recovery-error' &&
         isSafeBrokerRequestId(value.requestId) &&
         value.message === 'Desktop auth recovery failed');
+}
+export function isNetworkProbeRequestMessage(value) {
+    return (isRecord(value) &&
+        hasMessageKeys(value, ['type', 'requestId', 'origin']) &&
+        value.type === 'network-probe-request' &&
+        isSafeBrokerRequestId(value.requestId) &&
+        isNetworkProbeOrigin(value.origin));
+}
+export function isNetworkProbeResultMessage(value) {
+    return (isRecord(value) &&
+        hasMessageKeys(value, ['type', 'requestId'], ['reachable']) &&
+        value.type === 'network-probe-result' &&
+        isSafeBrokerRequestId(value.requestId) &&
+        (value.reachable === undefined || typeof value.reachable === 'boolean'));
 }
 function isDatabaseMigrationObservation(value) {
     if (!isRecord(value))

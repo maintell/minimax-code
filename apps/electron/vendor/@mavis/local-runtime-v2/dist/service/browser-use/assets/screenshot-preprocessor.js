@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { encodeRequestImageDetails } from '@mavis/context-manager';
+import { encodeRequestImageDetails, isImageDecodeDeferral, } from '@mavis/context-manager';
 import { parseImageDimensionsFromBytes } from '@mavis/shared/image-dimensions';
 const MAX_POST_ACTION_VISUAL_DEDUP_SESSIONS = 128;
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
@@ -61,8 +61,7 @@ async function prepareScreenshot(screenshot, encoding) {
     const result = encoding
         ? await encodeRequestImageDetails(captured, capturedMime, encoding)
         : undefined;
-    // An undecodable capture stays as is; the host encoder replaces it in the tool result.
-    const encoded = result === 'undecodable' ? undefined : result;
+    const encoded = usableEncoding(result);
     const bytes = encoded ? Buffer.from(encoded.image.data, 'base64') : captured;
     const mimeType = encoded?.image.mimeType ?? capturedMime;
     const size = encoded ?? parseImageDimensionsFromBytes(captured);
@@ -79,6 +78,10 @@ async function prepareScreenshot(screenshot, encoding) {
             ...(encoding ? { visualBudget: encoding } : {}),
         },
     };
+}
+/** An undecodable or deferred capture stays as is; the host encoder handles it in the tool result. */
+function usableEncoding(result) {
+    return result === 'undecodable' || isImageDecodeDeferral(result) ? undefined : result;
 }
 function screenshotMimeType(bytes) {
     if (bytes.subarray(0, 8).equals(PNG_SIGNATURE))

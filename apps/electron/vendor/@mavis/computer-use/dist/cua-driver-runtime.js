@@ -19,22 +19,32 @@ export function cuaDriverModuleSpecifier(runtimeDirectory) {
     return '@trycua/cua-driver';
 }
 export async function createCuaDriverRuntime(input) {
-    if (!['darwin', 'win32'].includes(process.platform))
+    const embedded = input.embedded === true;
+    if (!embedded && !['darwin', 'win32'].includes(process.platform))
         throw new ComputerUseError('computer_platform_unsupported', 'Computer Use is unavailable on this OS.');
-    if (!input.endpoint)
+    if (embedded && process.platform !== 'linux')
+        throw new ComputerUseError('computer_platform_unsupported', 'The embedded driver runtime is Linux only.');
+    if (!embedded && !input.endpoint)
         throw new ComputerUseError('computer_endpoint_required', 'An owned explicit endpoint is required.');
+    if (embedded && input.pid !== process.pid)
+        throw new ComputerUseError('computer_component_identity_mismatch', 'The embedded driver must belong to this host process.');
     const specifier = input.sdkRuntimeDirectory
         ? cuaDriverModuleSpecifier(input.sdkRuntimeDirectory)
         : '@trycua/cua-driver';
     const { CuaDriver } = await importEsm(specifier);
-    const driver = CuaDriver.connect(input.endpoint);
+    const driver = embedded ? CuaDriver.create() : CuaDriver.connect(input.endpoint);
     let supportsSessionTitle = false;
     try {
         const metadata = await driver.metadata();
         if (metadata.driverVersion !== CUA_VERSION ||
             metadata.contractVersion !== '0.8.0' ||
-            metadata.pid !== input.pid) {
-            throw new ComputerUseError('computer_component_version_mismatch', 'SDK connection metadata does not match the owned 0.34.1 daemon.');
+            metadata.pid !== input.pid ||
+            // Only the in-process driver asserts `embedded`; the standalone path keeps its
+            // original version/contract/pid proof unchanged.
+            (embedded && metadata.embedded !== true)) {
+            throw new ComputerUseError('computer_component_version_mismatch', embedded
+                ? 'Embedded driver metadata does not match the pinned 0.47.9 runtime in this process.'
+                : 'SDK connection metadata does not match the owned 0.47.9 daemon.');
         }
         supportsSessionTitle = await discoverSessionTitleSupport(driver);
     }
@@ -43,6 +53,11 @@ export async function createCuaDriverRuntime(input) {
         throw error;
     }
     let closed = false;
+    // In-process drain proof: the first shutdown outcome is final. A rejected shutdown means a
+    // native call may still be running, so every later shutdown rejects too (the desktop lock
+    // stays held until this process exits) and the handle is not destroyed under it. A caller
+    // that stopped waiting on a slow shutdown retries by awaiting this same native call.
+    let embeddedShutdown;
     return {
         generation: input.generation,
         driverVersion: CUA_VERSION,
@@ -55,6 +70,11 @@ export async function createCuaDriverRuntime(input) {
             });
         },
         async shutdown() {
+            if (embedded) {
+                closed = true;
+                embeddedShutdown ??= driver.shutdown().then(() => driver.uniffiDestroy?.());
+                return embeddedShutdown;
+            }
             if (closed)
                 return;
             closed = true;

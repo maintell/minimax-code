@@ -4,6 +4,7 @@ import { describeError } from './turn-message-delivery.js';
 export function createRuntimeAuthRecoveryNotifier(input) {
     const notifyContextChanged = createRuntimePromptAuthNotifier(input.notifyPluginContextChanged, input.promptConfig);
     return async (authState) => {
+        input.refreshMiniAppSuggestionAccount?.();
         await notifyContextChanged(authState);
         if (input.mode !== 'desktop' || authState !== 'authenticated' || input.isClosed())
             return;

@@ -1,10 +1,10 @@
 import { ipcRenderer } from "electron";
-import { isMiniAppFileOpen, isMiniAppHostErrorCode } from "@mavis/shared/miniapp-surface";
+import { miniAppPageFailure, isMiniAppFileOpen, isMiniAppHostErrorCode } from "@mavis/shared/miniapp-surface";
 const SUBSCRIBE = 'miniapp:files-subscribe';
 const UNSUBSCRIBE = 'miniapp:files-unsubscribe';
 const EVENT = 'miniapp:files-event';
 const isRecord = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
-const failure = (code) => ({ code, message: code });
+const failure = (code) => miniAppPageFailure(code);
 /**
  * One Main subscription per document, shared by every page listener. Main replays what it queued
  * once per page subscribe, when the first listener attaches; every listener present when that

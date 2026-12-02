@@ -97,7 +97,7 @@ OUTPUT
   Failure: { ok: false, command, error: { kind: "validation"|"archon_server"|"workspace"|"unknown", message: string, ...details } }
   Help:    { ok: true, command, response: { group, summary, commands: [{ command, summary, args: [...], examples: [...] }] } }
 
-ID fields (node_id, ...) are always JSON strings to preserve snowflake int64 precision — never pass them as numbers.`;
+ID fields (task_id, template_id, ...) are always JSON strings to preserve snowflake int64 precision — never pass them as numbers.`;
 const CLOUD_PTC_TOP_LEVEL_COMMANDS = `Subcommand in "<group> <action>" form:
 agent create — Create an agent.
 agent help — Show agent command details and examples.`;

@@ -147,7 +147,7 @@ function restoreTurnSkillReceipts(input, nativeTools) {
     });
 }
 export function buildLocalTurnToolCatalog(input) {
-    const options = resolveMcpDisclosureOptions(input.config, input.env);
+    const options = withoutOverriddenCatalog(resolveMcpDisclosureOptions(input.config, input.env), input.remindersOff);
     // Decided before disclosure: it picks the call wording and the deferral threshold
     // (PTC Turns keep `thresholdPct`; non-PTC Turns use `deferBudgetTokens`).
     const ptc = isPtcTurnEnabled(input.ptcEnabled === true);
@@ -193,8 +193,11 @@ export function buildLocalTurnToolCatalog(input) {
             ? { hostCapabilityRegistry: input.hostCapabilityRegistry }
             : {}),
         ...(input.userText !== undefined ? { userText: input.userText } : {}),
+        hostCapabilityNeedsTools: input.hostCapabilityNeedsTools === true,
+        computerUseGrantable: input.computerUseGrantable === true,
         ...(desktopCapabilities ? { capabilities: desktopCapabilities } : {}),
         ...(ptc ? { ptc: true } : {}),
+        ...pluginAgentRosterField(input.remindersOff),
         metricsClient: input.metricsClient,
         ...toolSearch.mergeInput,
     });
@@ -243,6 +246,20 @@ export function buildLocalTurnToolCatalog(input) {
 }
 function hostPromptBlocks(promptBlocks, catalog) {
     return promptBlocks?.({ tools: catalog.tools, childTools: catalog.childTools }) ?? [];
+}
+/**
+ * A development prompt override that leaves `deferred-tool-catalog` out sends
+ * neither the catalog nor the per-turn hint that replaces it; deferral itself
+ * and `tool_search` stay as configured.
+ */
+function withoutOverriddenCatalog(options, remindersOff) {
+    if (!remindersOff?.includes('deferred-tool-catalog'))
+        return options;
+    return { ...options, catalog: false, systemHint: false };
+}
+/** A development prompt override that leaves `plugin-agents` out drops the roster. */
+function pluginAgentRosterField(remindersOff) {
+    return remindersOff?.includes('plugin-agents') ? { pluginAgentRoster: false } : {};
 }
 /** Native tools that load on demand and survived this Turn's capability filters. */
 function deferredBuiltinToolNames(plan) {

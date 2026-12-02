@@ -4,6 +4,7 @@ import { readOfficialMcpFile } from '../../mcp/config.js';
 import { readPluginSkill } from '../../skill/reader.js';
 import { canonicalizePluginRoot, readPluginJsonObject, resolvePluginFile, } from './filesystem.js';
 import { readMiniMaxPluginAgents } from './agent/minimax.js';
+import { readOptionalAppearanceContribution, } from '../appearance/reader.js';
 import { readOptionalMiniAppContribution } from './miniapp/reader.js';
 import { PluginPackageContractError } from './package-contract.js';
 import { ignoredManifestFieldDiagnostics, PluginReaderError, readerFail } from './reader-errors.js';
@@ -51,7 +52,12 @@ const MANIFEST_FIELDS = new Set([
     'hooks',
     'hostBindings',
     'agents',
+    // Work Share reads and normalizes this display-only metadata from the verified
+    // archive. It does not add any executable capability to the package reader.
+    'showcase',
     'postInstall',
+    // `appearance/appearance.json`; a client without this field ignores it (spec 1.5).
+    'appearance',
 ]);
 /** The manifest `name` rule; a name that passes it is also a safe path segment. */
 export function isMiniMaxPluginName(name) {
@@ -92,6 +98,7 @@ export async function readMiniMaxPluginPackage(packageRoot, options) {
     });
     const miniapp = await readOptionalMiniAppContribution(root.path, mcpServers.map((server) => server.name));
     assertRequiredMiniApp(miniapp, options.requireMiniApp);
+    const appearanceResult = await readOptionalAppearanceContribution(root, value.appearance);
     const postInstall = readPostInstall(value.postInstall, options.source);
     const capabilityCount = apps.length +
         mcpServers.length +
@@ -100,7 +107,7 @@ export async function readMiniMaxPluginPackage(packageRoot, options) {
         hookResult.hooks.length +
         agentResult.agents.length;
     const declaredHooks = options.extensionCandidate && manifest.hooks.length > 0 ? manifest.hooks : undefined;
-    assertExecutableCapability(capabilityCount, [miniapp, extensionResult.extension, declaredHooks], appResult.diagnostics);
+    assertExecutableCapability(capabilityCount, [miniapp, extensionResult.extension, declaredHooks, appearanceResult.appearance], appResult.diagnostics);
     return {
         source: options.source,
         manifestKind: 'MINIMAX',
@@ -124,6 +131,7 @@ export async function readMiniMaxPluginPackage(packageRoot, options) {
         ...(extensionResult.extension ? { extension: extensionResult.extension } : {}),
         ...(agentResult.agents.length > 0 ? { agents: agentResult.agents } : {}),
         ...(miniapp ? { miniapp } : {}),
+        ...appearanceFields(appearanceResult),
         ...optionalPostInstall(postInstall.action),
         diagnostics: [
             ...appResult.diagnostics,
@@ -131,6 +139,7 @@ export async function readMiniMaxPluginPackage(packageRoot, options) {
             ...hookResult.diagnostics,
             ...extensionResult.diagnostics,
             ...agentResult.diagnostics,
+            ...appearanceResult.diagnostics,
             ...ignoredManifestFieldDiagnostics(value, MANIFEST_FIELDS),
         ],
     };
@@ -416,6 +425,13 @@ const POST_INSTALL_BROWSER_HOSTS = {
     chrome: 'chromewebstore.google.com',
     edge: 'microsoftedge.microsoft.com',
 };
+/** The appearance keys of the package; an absent one contributes no key. */
+function appearanceFields(result) {
+    return {
+        ...(result.appearance ? { appearance: result.appearance } : {}),
+        ...(result.declarationValid ? { appearanceDeclarationValid: true } : {}),
+    };
+}
 /** An absent action contributes no key, so every projection stays exact-optional. */
 function optionalPostInstall(action) {
     return action ? { postInstall: action } : {};

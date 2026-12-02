@@ -57,4 +57,27 @@ export function createComputerUsePluginRevocationHandler(preferences) {
         }
     };
 }
+export function createComputerUseTaskGrantStore(facts) {
+    const resolve = facts?.resolveComputerUseSelection?.bind(facts);
+    if (!resolve)
+        return undefined;
+    return {
+        save: async (sessionId) => {
+            try {
+                if (await resolve({ sessionId, selection: true }))
+                    return true;
+            }
+            catch {
+                // Driver not ready or the store failed: clear below.
+            }
+            try {
+                await resolve({ sessionId, selection: false });
+            }
+            catch {
+                // Clearing is best effort; the grant is refused either way.
+            }
+            return false;
+        },
+    };
+}
 //# sourceMappingURL=session-selection.js.map

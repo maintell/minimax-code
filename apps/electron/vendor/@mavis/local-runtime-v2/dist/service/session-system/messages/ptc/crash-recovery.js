@@ -18,6 +18,7 @@ export async function recoverPtcCrashState(options, input) {
     const terminalFacts = input.terminalFacts ?? [];
     const terminalFactsBySession = groupTerminalFacts(terminalFacts);
     const recoveredTurnIds = [];
+    const deferredSessionIds = [];
     const summary = { sessions: 0, programs: 0, closed_calls: 0 };
     const outcomes = {};
     for (const sessionId of new Set([
@@ -28,9 +29,12 @@ export async function recoverPtcCrashState(options, input) {
             sessionId,
             processStartedAtMs: input.processStartedAtMs,
             terminalFacts: terminalFactsBySession.get(sessionId) ?? [],
+            failOnAppendError: input.failOnAppendError === true,
         });
         summary.sessions += 1;
         outcomes[recovered.outcome] = (outcomes[recovered.outcome] ?? 0) + 1;
+        if (recovered.outcome === 'append_error')
+            deferredSessionIds.push(sessionId);
         if (recovered.outcome !== 'recovered')
             continue;
         recoveredTurnIds.push(recovered.turnId);
@@ -38,7 +42,10 @@ export async function recoverPtcCrashState(options, input) {
         summary.closed_calls += recovered.closedCalls;
     }
     logPtcCrashRecovery(summary, outcomes, recoveredTurnIds);
-    return { recoveredTurnIds };
+    return {
+        recoveredTurnIds,
+        ...(deferredSessionIds.length > 0 ? { deferredSessionIds } : {}),
+    };
 }
 /**
  * At most one `ptc crash recovery` line per recovery call, written only when
@@ -51,10 +58,27 @@ export async function recoverPtcCrashState(options, input) {
  * `no_pending_round` write nothing.
  */
 function logPtcCrashRecovery(summary, outcomes, recoveredTurnIds) {
-    if ((outcomes.recovered ?? 0) === 0 && (outcomes.unmatched ?? 0) === 0)
+    if (!hasReportableOutcome(outcomes))
         return;
     try {
         logger.info({ ...summary, recovered_turn_ids: recoveredTurnIds, outcomes }, 'ptc crash recovery');
+    }
+    catch {
+        // Diagnostics must not affect startup recovery.
+    }
+}
+function hasReportableOutcome(outcomes) {
+    return ((outcomes.recovered ?? 0) > 0 ||
+        (outcomes.unmatched ?? 0) > 0 ||
+        (outcomes.history_error ?? 0) > 0 ||
+        (outcomes.append_error ?? 0) > 0);
+}
+function warnSkippedHistoryRecovery(sessionId, error) {
+    try {
+        logger.warn({
+            sessionId,
+            error: error instanceof Error ? error.message : String(error),
+        }, 'PTC crash recovery skipped canonical history operation');
     }
     catch {
         // Diagnostics must not affect startup recovery.
@@ -65,50 +89,97 @@ async function recoverSessionPtcCrashState(options, input) {
     const parents = findPtcParents(listed.messages);
     if (parents.length === 0)
         return { outcome: 'no_ptc_parent' };
-    const pendingRound = findPendingCanonicalRound((await options.history.readActive(input.sessionId)).messages);
+    const activeMessages = await readActiveMessagesForRecovery(options.history, input.sessionId);
+    if (!activeMessages)
+        return { outcome: 'history_error' };
+    const pendingRound = findPendingCanonicalRound(activeMessages);
     if (!pendingRound || pendingRound.calls.length === 0)
         return { outcome: 'no_pending_round' };
-    const pendingParentIds = new Set(pendingRound.calls.filter((call) => call.name === 'run_code').map((call) => call.id));
-    const candidates = parents.filter((parent) => pendingParentIds.has(parent.id));
-    const matched = matchParentsToRecoveredTurn(candidates, input.terminalFacts);
-    const turnId = matched[0]?.turnId ?? input.terminalFacts[0]?.turnId;
-    if (matched.length === 0 || !turnId)
+    const matchedTurn = resolveMatchedRecoveryTurn(parents, pendingRound, input.terminalFacts);
+    if (!matchedTurn)
         return { outcome: 'unmatched' };
-    const parentIds = new Set(matched.map((parent) => parent.id));
+    const { turnId, parentIds, completedAtMs } = resolveRecoveryCompletion(matchedTurn, input);
     const detailsByParent = collectPtcDetails(listed.messages, parentIds);
-    const completedAtMs = input.terminalFacts.find((fact) => fact.turnId === turnId)?.completedAtMs ??
-        input.processStartedAtMs;
-    const closedCards = await persistRecoveredDisplayFacts(options.messages, {
+    if (pendingRound.abandoned) {
+        const closedCards = await persistRecoveredDisplayFacts(options.messages, {
+            sessionId: input.sessionId,
+            turnId,
+            messages: listed.messages,
+            parentIds,
+            detailsByParent,
+        });
+        return closedCards === 0
+            ? { outcome: 'no_pending_round' }
+            : { outcome: 'recovered', turnId, programs: parentIds.size, closedCalls: 0 };
+    }
+    const appended = await appendSyntheticRecoveryResults(options.history, {
         sessionId: input.sessionId,
         turnId,
-        messages: listed.messages,
+        completedAtMs,
+        pendingCalls: pendingRound.calls,
         parentIds,
         detailsByParent,
+        failOnAppendError: input.failOnAppendError,
     });
-    if (pendingRound.abandoned) {
-        // Nothing goes into canonical history, so a later pass finds the same
-        // round; once its cards are closed there is nothing left to recover.
-        if (closedCards === 0)
-            return { outcome: 'no_pending_round' };
-        return { outcome: 'recovered', turnId, programs: parentIds.size, closedCalls: 0 };
+    if (appended.outcome === 'recovered') {
+        await persistRecoveredDisplayFacts(options.messages, {
+            sessionId: input.sessionId,
+            turnId,
+            messages: listed.messages,
+            parentIds,
+            detailsByParent,
+        });
     }
-    const syntheticResults = pendingRound.calls.map((call) => call.name === 'run_code' && parentIds.has(call.id)
-        ? recoveredRunCodeToolResult(call.id, detailsByParent.get(call.id) ?? emptyPtcDetails())
+    return appended;
+}
+async function readActiveMessagesForRecovery(history, sessionId) {
+    try {
+        return (await history.readActive(sessionId)).messages;
+    }
+    catch (error) {
+        warnSkippedHistoryRecovery(sessionId, error);
+        return undefined;
+    }
+}
+function resolveMatchedRecoveryTurn(parents, pendingRound, terminalFacts) {
+    const pendingParentIds = new Set(pendingRound.calls.filter((call) => call.name === 'run_code').map((call) => call.id));
+    const candidates = parents.filter((parent) => pendingParentIds.has(parent.id));
+    const matched = matchParentsToRecoveredTurn(candidates, terminalFacts);
+    const turnId = matched[0]?.turnId ?? terminalFacts[0]?.turnId;
+    return matched.length > 0 && turnId ? { turnId, matched } : undefined;
+}
+function resolveRecoveryCompletion(matchedTurn, input) {
+    const { turnId, matched } = matchedTurn;
+    const completedAtMs = input.terminalFacts.find((fact) => fact.turnId === turnId)?.completedAtMs ??
+        input.processStartedAtMs;
+    return { turnId, parentIds: new Set(matched.map((parent) => parent.id)), completedAtMs };
+}
+async function appendSyntheticRecoveryResults(history, input) {
+    const syntheticResults = input.pendingCalls.map((call) => call.name === 'run_code' && input.parentIds.has(call.id)
+        ? recoveredRunCodeToolResult(call.id, input.detailsByParent.get(call.id) ?? emptyPtcDetails())
         : interruptedToolResult(call.id, call.name));
-    await options.history.append({
-        sessionId: input.sessionId,
-        turnId,
-        reason: 'messageDelta',
-        messages: syntheticResults.map((result) => ({ ...result, timestamp: completedAtMs })),
-        operation: {
-            id: `ptc-crash-recovery:${turnId}`,
-            kind: 'ptc-crash-recovery',
-        },
-    });
+    try {
+        await history.append({
+            sessionId: input.sessionId,
+            turnId: input.turnId,
+            reason: 'messageDelta',
+            messages: syntheticResults.map((result) => ({ ...result, timestamp: input.completedAtMs })),
+            operation: {
+                id: `ptc-crash-recovery:${input.turnId}`,
+                kind: 'ptc-crash-recovery',
+            },
+        });
+    }
+    catch (error) {
+        if (input.failOnAppendError)
+            throw error;
+        warnSkippedHistoryRecovery(input.sessionId, error);
+        return { outcome: 'append_error' };
+    }
     return {
         outcome: 'recovered',
-        turnId,
-        programs: parentIds.size,
+        turnId: input.turnId,
+        programs: input.parentIds.size,
         closedCalls: syntheticResults.length,
     };
 }

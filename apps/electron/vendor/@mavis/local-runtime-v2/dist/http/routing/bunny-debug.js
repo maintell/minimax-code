@@ -1,5 +1,6 @@
 import { getRuntimeBuildEnv } from '@mavis/config';
 import { BunnyDebugError, } from '../../service/bunny/index.js';
+import { readBunnyRouteBody } from './bunny-body.js';
 const PREFIX = '/mavis/api/developer/bunny-debug';
 /**
  * Developer Tools Bunny reset endpoints. Only dev and test builds answer; a
@@ -11,7 +12,7 @@ export function mountBunnyDebugRoutes(app, service) {
             return context.json({ error: 'Not found' }, 404);
         if (!service)
             return context.json({ error: 'Bunny debug unavailable' }, 503);
-        const body = await readBody(context);
+        const body = await readBunnyRouteBody(context);
         try {
             return context.json((await action(service, body)));
         }
@@ -31,14 +32,5 @@ export function mountBunnyDebugRoutes(app, service) {
             throw new BunnyDebugError('spaceId is required', 400);
         return owner.deleteSpace(body.spaceId);
     }));
-}
-async function readBody(context) {
-    try {
-        const body = await context.req.json();
-        return body && typeof body === 'object' ? body : {};
-    }
-    catch {
-        return {};
-    }
 }
 //# sourceMappingURL=bunny-debug.js.map

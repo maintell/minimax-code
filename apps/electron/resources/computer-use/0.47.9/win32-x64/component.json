@@ -1,0 +1,24 @@
+{
+  "schemaVersion": 1,
+  "version": "0.47.9",
+  "brandRevision": 1,
+  "platform": "win32",
+  "arch": "x64",
+  "bundleId": "com.minimax.computer-use",
+  "executablePath": "minimax-computer-use.exe",
+  "sha256": "71005507cfe07d5c2ddff9dd350a8f7434182819adb3afdde8d58a2df14810a9",
+  "files": {
+    "LICENSE": "c0779290c1d4783169aa3dbfb55feb505e563ef8a004bbf55298ceffcfbda8d9",
+    "THIRD_PARTY_NOTICES.md": "5860ee54b73d3d84f8af8a3c3fc996739755297d91e259314416378548ee8f6d",
+    "build-provenance.json": "f8d82ad34db5ae8c62b33862b2ef4e3bfdbfa1ae4a0af63de9b9ab3a7a9815d0",
+    "candidate.json": "2f703148573a9347c15042d212884bd718d91f8fbba80ddb3ea1ab5fdd8476ed",
+    "cua-cursor-theme.exe": "81dc48d4a429d2fc1cf61e55249bbfe939d72a83bad70619282cedee69a88f49",
+    "cua_driver_abi.h": "e952620e41ac81b2d900886c7b0a24ebc6268a4edb8df88cc9971ae34af4ba0d",
+    "cua_driver_node_runtime.node": "617c0276110edea4b26bcf57cf58e5c8a2ad6d57fe94cdb4a46c45e4b6a26268",
+    "cua_driver_sdk.dll": "53f6144483cd07dcb1c85770175f66a59a57672b45ac7e4da4873a8e6ec63763",
+    "minimax-computer-use-uia.exe": "ecf32bab240199c87e9c47235cb029e9752b2c7a0f474d9ae327a8e4da4927da",
+    "minimax-computer-use.exe": "71005507cfe07d5c2ddff9dd350a8f7434182819adb3afdde8d58a2df14810a9"
+  },
+  "updateSource": "minimax-managed",
+  "sourceCommit": "dd8b95bde9a14808c9d2cc908cbdd3bf3f524bf9"
+}

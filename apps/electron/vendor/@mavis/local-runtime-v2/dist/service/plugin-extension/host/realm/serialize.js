@@ -1,5 +1,14 @@
-import { checkRenderTreeLimits, isHandle } from '@mavis/shared/plugin-extension';
+import { checkRenderTreeLimits, checkSvgContract, isHandle, svgSourcePropFault, } from '@mavis/shared/plugin-extension';
+import { createExtensionDiagnostic } from '../../sdk/diagnostics.js';
 import { callbackProps, errorPlaceholder } from '../render/tree-guard.js';
+/** The hook's whole answer is refused; `wire` is the failure its layer reports. */
+export class AnswerRefused extends Error {
+    wire;
+    constructor(wire) {
+        super(wire.message);
+        this.wire = wire;
+    }
+}
 class InvalidSubtree extends Error {
 }
 class TreeTooLarge extends Error {
@@ -13,13 +22,19 @@ export function serializeOutput(value, scope) {
     catch (error) {
         if (!(error instanceof TreeTooLarge))
             throw error;
-        return { tree: errorPlaceholder(scope.pluginId, error.message), own: [] };
+        return {
+            tree: errorPlaceholder(scope.pluginId, error.message),
+            own: [],
+            limitExceeded: error.message,
+        };
     }
     const violation = checkRenderTreeLimits(tree, scope.limits);
     if (violation) {
+        const message = `tree exceeds ${violation.kind} limit`;
         return {
-            tree: errorPlaceholder(scope.pluginId, `tree exceeds ${violation.kind} limit`),
+            tree: errorPlaceholder(scope.pluginId, message),
             own: [],
+            limitExceeded: message,
         };
     }
     return { tree, own: [...state.own] };
@@ -72,6 +87,7 @@ function elementNode(value, depth, state) {
         if (typeof type !== 'string')
             throw new InvalidSubtree('element without a type');
         const props = elementProps(type, value.props, state);
+        checkDrawing(type, props.source, state.scope.svgScene);
         const children = Array.isArray(value.children)
             ? childNodes(value.children, depth + 1, state)
             : [];
@@ -88,6 +104,31 @@ function elementNode(value, depth, state) {
             throw error;
         return errorPlaceholder(state.scope.pluginId, error.message);
     }
+}
+/**
+ * On vector-scene sites (`svgScene === true`, i.e. `backdrop`), checks `Svg.source` against
+ * `checkSvgContract` and refuses the hook's answer with `EXTENSION_SVG_REFUSED` on violation.
+ * Non-scene sites (`above-prompt`, `above-prompt-list`, `pane`) skip markup scanning and rely on
+ * the prop contract (`svgSourcePropFault` / `createRenderTreeValidator`) plus isolated `<img>`
+ * rendering. A `source` that is no string or has an `svgSourcePropFault` breaks the prop contract,
+ * which the tree validator answers (`TREE_INVALID` in a test, `invalid-svg` in the window); an
+ * oversized one is not scanned either.
+ */
+function checkDrawing(type, source, svgScene) {
+    if (!svgScene || type !== 'Svg' || typeof source !== 'string')
+        return;
+    if (svgSourcePropFault(source) !== undefined)
+        return;
+    const result = checkSvgContract(source);
+    if (result.ok)
+        return;
+    const code = 'EXTENSION_SVG_REFUSED';
+    const detail = result.detail === undefined ? result.reason : `${result.reason} (${result.detail})`;
+    throw new AnswerRefused({
+        code,
+        message: createExtensionDiagnostic(code, { detail }).message,
+        refused: true,
+    });
 }
 function elementProps(type, props, state) {
     if (props === undefined || props === null)
@@ -112,8 +153,10 @@ function handleProp(type, name, prop, state) {
             state.own.add(own);
             return { plugin: state.scope.pluginId, handle: own };
         }
-        // Another plugin's handle; the main thread checks it came from this layer's `next`.
-        if (isHandle(prop) && prop.plugin !== state.scope.pluginId) {
+        // Another plugin's handle, or (on `above-prompt-list`) this plugin's own Step 1 row handle
+        // arriving through `next`. It is not this call's `own`: the main thread checks it came from
+        // this layer's `next`.
+        if (isHandle(prop) && (prop.plugin !== state.scope.pluginId || state.scope.allowOwnWireHandles)) {
             return { plugin: prop.plugin, handle: prop.handle };
         }
     }

@@ -1,6 +1,6 @@
 import path from 'node:path';
 import { EXTENSION_DEV_ROOT_SEGMENTS } from '@mavis/permission';
-import { createSiteTable } from '@mavis/shared/plugin-extension';
+import { BACKDROP_DEFAULT_APPEARANCE, BACKDROP_SITE, commandNameKey, createSiteTable, THEME_SITE, } from '@mavis/shared/plugin-extension';
 import { isObserveEventName, matchesObserveHook, } from './sdk/contracts/events.js';
 import { settleInBackground } from '../../infra/async/settle.js';
 import { logger } from '../../infra/logging/logger.js';
@@ -13,6 +13,7 @@ import { isJsonObject, toJsonText } from './json-value.js';
 import { ExtensionHost } from './host/host.js';
 import { createNodeWorkerFactory } from './host/supervisor.js';
 import { InstalledExtensionTier } from './installed-tier.js';
+import { activationIdOf, HostInvocationTable } from './host/invocation-table.js';
 import { ExtensionLifecycle } from './lifecycle.js';
 import { ExtensionTurnObserver } from './turn-observer.js';
 import { ExtensionActivations } from './preview/activations.js';
@@ -24,13 +25,15 @@ import { ExtensionPreviewService } from './preview/preview.service.js';
 import { ExtensionTurnEnd } from './preview/turn-end.js';
 import { CallBoundary, loggerAuditSink } from './services/call-boundary.js';
 import { ExtensionMcpCallService } from './services/mcp/call.service.js';
-import { ExtensionAgentService } from './services/agent.service.js';
-import { ExtensionModelCompleteService } from './services/model-complete.service.js';
+import { ExtensionCommandService } from './services/command.service.js';
+import { ExtensionAgentService } from './services/model/agent.service.js';
+import { ExtensionModelCompleteService } from './services/model/model-complete.service.js';
 import { createLocalMcpPermissionDecider } from './services/mcp/permission.adapter.js';
 import { ExtensionQueryService } from './services/query.service.js';
 import { ExtensionSessionUsageService } from './services/session-usage.service.js';
 import { ExtensionStateService } from './services/state.service.js';
 import { ExtensionStoreService } from './services/store.service.js';
+import { ExtensionThemeService, backdropPaletteOf, backdropPropsOf, } from './services/theme.service.js';
 import { ExtensionPaneRoster, ExtensionUiService } from './services/ui.service.js';
 import { ExtensionRendererSurfaceService } from './renderer-surface.js';
 import { computeExtensionSourceDigest, discardExtensionCandidates } from './workspace/candidate.js';
@@ -47,6 +50,13 @@ export function initializePluginExtension(options, overrides = {}) {
     const invocations = new HostInvocationTable();
     const panes = new ExtensionPaneRoster();
     const audit = overrides.audit ?? loggerAuditSink;
+    // The renderer holds the sites' props; a bare invalidation is enough to make it ask again. The
+    // backdrop redraws its scene and style, the `theme` instance answers the palette.
+    const invalidateTheme = (sessionId) => {
+        for (const site of [BACKDROP_SITE, THEME_SITE]) {
+            stream.emit({ type: 'invalidate', sessionId, slot: site, key: site });
+        }
+    };
     const services = createCtxServices({
         options,
         overrides,
@@ -55,7 +65,10 @@ export function initializePluginExtension(options, overrides = {}) {
         boundary: new CallBoundary(invocations, audit),
         invocations,
         diagnose: (entry) => host.diagnose(entry),
+        runHook: (request) => host.runHook(request),
         nowMs,
+        invalidateTheme,
+        themeDecided: (sessionId, pluginId) => host.themeDecided(sessionId, pluginId),
         listensToMeasure: (sessionId) => measureListenerSignature(hostSync, sessionId),
         dispatchMeasure: (sessionId, payload) => {
             // Installed records reach a session the renderer has not listed yet.
@@ -69,12 +82,12 @@ export function initializePluginExtension(options, overrides = {}) {
         workerFactory: createNodeWorkerFactory(overrides.workerEntry),
         log: logger,
     });
-    const hostSync = new HostActivationSync(host, activations, (sessionId, identity) => services.store.disposeActivation(activationIdOf(sessionId, identity)), 
-    // Open windows close the tabs now; a window that subscribes later gets the roster's snapshot.
-    (sessionId, pluginId) => {
-        for (const { id } of panes.withdraw(sessionId, pluginId)) {
-            stream.emit({ type: 'ui.close', sessionId, pluginId, id });
-        }
+    const hostSync = new HostActivationSync(host, activations, {
+        starting: (sessionId, record) => startActivation(services, sessionId, record),
+        dispose: (sessionId, identity) => disposeActivation(services, activationIdOf(sessionId, identity)),
+        // Open windows close the tabs now; a window that subscribes later gets the roster's snapshot.
+        // Withdrawn, disabled or uninstalled: the theme that plugin set goes with it.
+        withdrawn: (sessionId, pluginId) => closeWithdrawnPlugin({ panes, stream, theme: services.theme }, sessionId, pluginId),
     });
     const validate = (request) => validateExtensionSource({ ...request, candidatesRoot, siteTable });
     const bindings = new PreviewBindingService(options.db, nowMs);
@@ -117,8 +130,11 @@ export function initializePluginExtension(options, overrides = {}) {
         listActivations: (sessionId) => hostSync.list(sessionId),
         subscribe,
         panes,
+        commands: services.commands,
         audit,
         answerQuery: (input) => services.query.answer(input),
+        backdropTheme: (sessionId) => backdropThemeFacts(services.theme, options.names, sessionId),
+        invalidateTheme,
         sessionExists: options.sessionExists,
         nowMs,
     });
@@ -141,6 +157,7 @@ export function initializePluginExtension(options, overrides = {}) {
         sourceDigest: computeExtensionSourceDigest,
         host,
         sites: siteTable,
+        fallbacks: (sessionId, pluginId) => surface.fallbacks(sessionId, pluginId),
         testWorker: { factory: createTestWorkerFactory(overrides.testWorkerEntry) },
         preview: createExtensionPreviewPort({
             preview,
@@ -154,15 +171,7 @@ export function initializePluginExtension(options, overrides = {}) {
         installedTier,
         devDirectories,
         store: services.store.kv,
-        deleteSessionState: async (sessionId) => {
-            findings.deleteSession(sessionId);
-            surface.deleteSession(sessionId);
-            services.query.abortSession(sessionId);
-            hostSync.deleteSession(sessionId);
-            services.state.deleteSession(sessionId);
-            services.session.deleteSession(sessionId);
-            await services.store.kv.discardSession(sessionId);
-        },
+        deleteSessionState: (sessionId) => discardSessionState({ services, surface, hostSync, findings }, sessionId),
         sessionExists: options.sessionExists,
         candidatesRoot,
         discardCandidates: (roots) => discardExtensionCandidates(candidatesRoot, roots),
@@ -233,68 +242,25 @@ function registersObserveEvent(activation) {
     return (activation.compiled !== undefined &&
         activation.scan.hooks.some((hook) => isObserveEventName(hook.slot)));
 }
+/** An activation that declares no command has nothing to prepare, and reads no roster. */
+function startActivation(services, sessionId, record) {
+    const declared = new Set(record.scan.commands.map(({ name }) => commandNameKey(name)));
+    if (declared.size === 0)
+        return Promise.resolve();
+    return services.commands.startActivation({
+        activationId: activationIdOf(sessionId, record),
+        pluginId: record.pluginId,
+        sessionId,
+        declares: (key) => declared.has(key),
+    });
+}
 /**
- * The host stamps a numeric call id and full identity on each `ctx` call; the `ctx` services
- * resolve string call ids through this table. Entries live until the Invocation's signal aborts,
- * and store listeners registered here receive the `store-change` launches.
+ * An activation left its session: withdraw, disable, uninstall, a new revision of the plugin, or
+ * the session's deletion. Its store subscriptions and its commands go with it.
  */
-class HostInvocationTable {
-    active = new Map();
-    storeListeners = new Map();
-    listenerSeq = 0;
-    track(identity) {
-        const callId = String(identity.callId);
-        if (this.active.has(callId) || identity.signal.aborted)
-            return callId;
-        this.active.set(callId, {
-            callId,
-            kind: identity.kind,
-            origin: originOf(identity, identity),
-            signal: identity.signal,
-        });
-        identity.signal.addEventListener('abort', () => this.active.delete(callId), { once: true });
-        return callId;
-    }
-    addStoreListener(listener) {
-        this.listenerSeq += 1;
-        this.storeListeners.set(this.listenerSeq, listener);
-        return this.listenerSeq;
-    }
-    removeStoreListener(handle) {
-        this.storeListeners.delete(handle);
-    }
-    lookup(callId) {
-        const invocation = this.active.get(callId);
-        return invocation ? { status: 'active', invocation } : { status: 'unknown' };
-    }
-    launch(request) {
-        this.storeListeners.get(request.handle)?.({
-            key: request.change.key,
-            value: request.change.value,
-        });
-    }
-}
-function originOf(activation, site) {
-    return {
-        pluginId: activation.pluginId,
-        source: activation.source,
-        tier: activation.tier,
-        artifactDigest: site.artifactDigest,
-        activationId: activationIdOf(activation.sessionId, {
-            pluginId: activation.pluginId,
-            tier: activation.tier,
-            source: activation.source,
-            artifactDigest: site.artifactDigest,
-        }),
-        sessionId: activation.sessionId,
-        slot: site.slot ?? '',
-        key: site.key ?? '',
-    };
-}
-/** One activation of a session: the same content under another tier or source is another. */
-function activationIdOf(sessionId, identity) {
-    const { pluginId, tier, source, artifactDigest } = identity;
-    return JSON.stringify([sessionId, pluginId, tier, source, artifactDigest]);
+function disposeActivation(services, activationId) {
+    services.store.disposeActivation(activationId);
+    services.commands.disposeActivation(activationId);
 }
 /** Every stream event goes to the extra sink, then to each subscriber. */
 function createStreamHub(extra) {
@@ -319,6 +285,54 @@ function createStreamHub(extra) {
         };
     };
     return { stream, subscribe, clear: () => listeners.clear() };
+}
+/**
+ * A session's theme as the renderer surface answers it: the props every backdrop layer compares and
+ * the blur, dim and glass its own layer is styled with, and the palette the host-only `theme` instance
+ * answers, at the session's revision. No record means the user's wallpaper and the app's palette.
+ */
+function backdropThemeFacts(theme, names, sessionId) {
+    const record = theme.record(sessionId);
+    const palette = backdropPaletteOf(record);
+    const displayName = record ? names.effectivePluginDisplayName(record.owner) : undefined;
+    return {
+        props: backdropPropsOf(record),
+        appearance: {
+            blur: record?.backdrop.blur ?? BACKDROP_DEFAULT_APPEARANCE.blur,
+            dim: record?.backdrop.dim ?? BACKDROP_DEFAULT_APPEARANCE.dim,
+            ...(record?.backdrop.glass === undefined ? {} : { glass: record.backdrop.glass }),
+        },
+        theme: {
+            plugin: record?.owner ?? '',
+            ...(displayName ? { displayName } : {}),
+            ...(palette ? { palette } : {}),
+            ...(record?.scheme ? { scheme: record.scheme } : {}),
+        },
+        revision: theme.revision(sessionId),
+    };
+}
+/**
+ * A plugin that is withdrawn, disabled or uninstalled loses its surfaces: open windows close its
+ * tabs now, and the theme it set goes with it.
+ */
+function closeWithdrawnPlugin(owner, sessionId, pluginId) {
+    for (const { id } of owner.panes.withdraw(sessionId, pluginId)) {
+        owner.stream.emit({ type: 'ui.close', sessionId, pluginId, id });
+    }
+    owner.theme.reclaim(sessionId, pluginId);
+}
+/** A deleted session leaves nothing behind: findings, surface, query, host and every `ctx` store. */
+async function discardSessionState(owner, sessionId) {
+    owner.findings.deleteSession(sessionId);
+    owner.surface.deleteSession(sessionId);
+    owner.services.query.abortSession(sessionId);
+    // Before the host lets go of the activations, so their disposal publishes nothing.
+    owner.services.commands.deleteSession(sessionId);
+    owner.hostSync.deleteSession(sessionId);
+    owner.services.state.deleteSession(sessionId);
+    owner.services.session.deleteSession(sessionId);
+    owner.services.theme.deleteSession(sessionId);
+    await owner.services.store.kv.discardSession(sessionId);
 }
 function createCtxServices(input) {
     const { options, overrides, boundary, diagnose, nowMs } = input;
@@ -360,6 +374,22 @@ function createCtxServices(input) {
             query,
             diagnose,
             nowMs,
+        }),
+        theme: new ExtensionThemeService({
+            boundary,
+            invalidateTheme: input.invalidateTheme,
+            decided: input.themeDecided,
+            diagnose: (entry) => diagnose(entry),
+        }),
+        commands: new ExtensionCommandService({
+            boundary,
+            host: { runHook: input.runHook },
+            // A plugin skill's runtime name is what the composer offers: its `<plugin>:` prefix drops.
+            skillsOf: (sessionId) => options.names.sessionSkillNames(sessionId).map((name) => ({ name })),
+            ...(options.userSkillNames ? { userSkillNames: options.userSkillNames } : {}),
+            displayNameOf: (pluginId) => options.names.effectivePluginDisplayName(pluginId),
+            emit: (event) => input.stream.emit(event),
+            diagnose,
         }),
     };
 }
@@ -424,6 +454,8 @@ const CALL_HANDLERS = {
     'ui.toast': (services, callId, [message, opts]) => done(services.ui.toast(callId, text(message), isJsonObject(opts) ? opts : undefined)),
     'ui.open': (services, callId, [options]) => done(services.ui.open(callId, options ?? null)),
     'ui.close': (services, callId, [id]) => done(services.ui.close(callId, id ?? null)),
+    'theme.set': (services, callId, [arg]) => done(services.theme.set(callId, arg ?? null)),
+    'theme.clear': (services, callId) => done(services.theme.clear(callId)),
     'prompt.fill': (services, callId, [args]) => {
         const mode = field(args, 'mode');
         return services.ui.fill(callId, {
@@ -434,6 +466,8 @@ const CALL_HANDLERS = {
     'prompt.suggest': (services, callId, [args]) => services.ui.suggest(callId, args),
     'prompt.read': (services, callId) => services.ui.read(callId),
     'session.usage': async (services, callId) => JSON.parse(toJsonText(await services.session.usage(callId), 'session usage')),
+    'command.register': async (services, callId, [spec]) => services.commands.register(callId, spec ?? null),
+    'command.list': async (services, callId) => JSON.parse(toJsonText(await services.commands.list(callId), 'command list')),
 };
 function field(value, name) {
     return isJsonObject(value) ? value[name] : undefined;

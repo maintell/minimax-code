@@ -115,6 +115,16 @@ export function createExtensionTesting(driver) {
             await entry.driver.completeAgent(completion);
             await refresh(entry);
         },
+        listCommands: (site) => record(site).driver.command.list(),
+        runCommand: async (site, name, args) => {
+            const entry = record(site);
+            try {
+                return await entry.driver.command.run(name, args);
+            }
+            finally {
+                await refresh(entry);
+            }
+        },
         unmount,
         test: (name, fn) => {
             if (typeof name !== 'string' || typeof fn !== 'function') {

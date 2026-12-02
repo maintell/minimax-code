@@ -651,7 +651,12 @@ export function createRuntimeTransportFetch(options) {
                             });
                         }
                         const portLost = portLostRequestIds?.has(id) === true;
-                        failBody(new Error(frame.message || 'runtime_transport_stream_error'), {
+                        // Keep the transport code on a body that fails after response-start, so the request
+                        // layer can tell a dropped SSH connection from a server failure, as it does for the
+                        // synthesized 502 before response-start.
+                        failBody(Object.assign(new Error(frame.message || 'runtime_transport_stream_error'), {
+                            code: frame.code ?? DEFAULT_ERROR_CODE,
+                        }), {
                             type: frame.code === ABORTED_ERROR_CODE ? 'abort' : 'error',
                             reasonCode: diagnosticReasonFromStreamError(frame, portLost),
                         });

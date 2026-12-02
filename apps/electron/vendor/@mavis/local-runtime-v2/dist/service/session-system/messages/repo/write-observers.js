@@ -9,17 +9,38 @@ const NONE = [];
  */
 export class MessageWriteObservers {
     observers;
+    listeners = new Map();
     bySession = new Map();
     constructor(observers = NONE) {
         this.observers = observers;
     }
+    watch(sessionId, listener) {
+        const listeners = this.listeners.get(sessionId) ?? new Set();
+        listeners.add(listener);
+        this.listeners.set(sessionId, listeners);
+        return () => {
+            listeners.delete(listener);
+            if (!listeners.size)
+                this.listeners.delete(sessionId);
+        };
+    }
     written(tx, sessionId, messageId) {
+        for (const listener of this.listeners.get(sessionId) ?? [])
+            listener(messageId);
         for (const observer of this.of(tx, sessionId))
             observer.written(tx, { sessionId, messageId });
     }
     deleted(tx, deletion) {
         if (deletion.messageIds?.length === 0)
             return;
+        for (const listener of this.listeners.get(deletion.sessionId) ?? []) {
+            if (deletion.messageIds) {
+                for (const messageId of deletion.messageIds)
+                    listener(messageId);
+            }
+            else
+                listener();
+        }
         for (const observer of this.of(tx, deletion.sessionId))
             observer.deleted(tx, deletion);
         if (deletion.sessionDataDeleted)

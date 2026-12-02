@@ -3,7 +3,21 @@ import { pathToFileURL } from "node:url";
 import { BrowserWindow } from "electron";
 import { registerTransparentWindow } from "../../windows/utils";
 import { browserGuestRegistry } from "./browser-guest-registry.js";
+function defaultWebviewHostAssets() {
+    return {
+        preload: path.join(__dirname, 'webview-host-preload.js'),
+        html: path.join(__dirname, '../../../webview-host/index.html'),
+    };
+}
 export function createMiniAppWebviewWindow(options) {
+    return createWebviewHostWindow(options, defaultWebviewHostAssets());
+}
+/**
+ * The window that hosts Browser and Mini App `<webview>` guests. The app uses
+ * the built assets next to this module; the Electron smokes, which run from a
+ * bundle in a temporary directory, pass the assets they built.
+ */
+export function createWebviewHostWindow(options, assets) {
     const window = new BrowserWindow({
         ...options,
         webPreferences: {
@@ -12,14 +26,14 @@ export function createMiniAppWebviewWindow(options) {
             sandbox: true,
             webSecurity: true,
             webviewTag: true,
-            preload: path.join(__dirname, 'webview-host-preload.js'),
+            preload: assets.preload,
         },
     });
     // getBackgroundColor() drops alpha, so theme sync would paint a declared
     // transparent pop-out with the Host theme color unless it is registered.
     if (options.transparent === true)
         registerTransparentWindow(window);
-    const file = path.join(__dirname, '../../../webview-host/index.html');
+    const file = assets.html;
     const url = pathToFileURL(file).href;
     browserGuestRegistry.install(window, (candidate) => candidate === url, 'miniapp_window');
     window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));

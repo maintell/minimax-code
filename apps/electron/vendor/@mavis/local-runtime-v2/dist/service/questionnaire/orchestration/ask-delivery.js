@@ -20,7 +20,7 @@ export function emitQuestionnaireAsk(deps, record, deliveryReason = 'created') {
             deliveryReason,
         },
     });
-    const delivery = deps.onQuestionnaireAsk?.(record);
+    const delivery = deps.onQuestionnaireAsk?.(record, deliveryReason);
     settleInBackground(reportAskDeliveryFailure(deps, record, delivery));
 }
 async function reportAskDeliveryFailure(deps, record, delivery) {

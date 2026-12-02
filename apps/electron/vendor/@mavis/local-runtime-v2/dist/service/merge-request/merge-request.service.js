@@ -55,14 +55,16 @@ export class MergeRequestService {
         const repo = await this.resolveRepo(session.workspaceDir, force);
         const detailRefs = input.detailRefs ?? [];
         const detailKeys = new Set(detailRefs.map(mergeRequestKey));
-        const request = panelRequest(links, repo, detailRefs);
-        const hosts = hostsOf(links, repo);
+        const viewed = await this.viewable(detailRefs, links, repo);
+        const request = panelRequest(links, repo, detailRefs, viewed);
+        const hosts = hostsOf(links, repo, viewed);
         // CLI checks do not depend on the answer, so they run alongside it.
         const statuses = this.hostStatuses(hosts);
         const { served, refreshing } = await this.serve(sessionId, request, force);
+        const hostStatuses = await statuses;
         const answer = {
-            mergeRequests: this.views(links, repo, detailKeys),
-            hosts: await statuses,
+            mergeRequests: byAuthor(this.views(links, repo, detailKeys, viewed), accountsOf(hostStatuses)),
+            hosts: hostStatuses,
             ...(repo ? { repo } : {}),
             pollAfterMs: this.options.gateway.pollAfterMs(hosts.keys(), this.refreshMs()),
             ...(refreshing ? { refreshing: true } : {}),
@@ -96,29 +98,27 @@ export class MergeRequestService {
         await this.loaded;
         const now = this.options.nowMs();
         const targets = await this.badgeTargets(sessionIds, now);
-        const request = this.staleRequest(targets, now);
-        if (!request.isEmpty()) {
-            // A list icon with nothing to show waits for the platform; one that has an
-            // older answer shows it and is refreshed behind it.
-            if (this.memory.covers(request))
-                this.refreshBadgesInBackground(request, targets);
-            else
-                await this.fetch(request, { priority: 'background', cacheTtlMs: BADGE_FRESH_MS });
-        }
         const hosts = new Map();
-        const badges = [];
-        for (const target of targets) {
+        for (const target of targets)
             for (const [host, platform] of hostsOf(target.links, undefined))
                 hosts.set(host, platform);
-            const badge = this.badge(target);
-            if (badge)
-                badges.push(badge);
-        }
+        const request = this.staleRequest(targets, now);
+        // A list icon with nothing to show waits for the platform; one that has an
+        // older answer shows it and is refreshed behind it.
+        const covered = request.isEmpty() || this.memory.covers(request);
+        if (!covered)
+            await this.fetch(request, { priority: 'background', cacheTtlMs: BADGE_FRESH_MS });
+        // Which account each host is logged in to, as its last CLI check found. List icons
+        // never wait on `glab / gh auth status`; without a check every one counts as the account's own.
+        const accounts = this.cachedAccounts(hosts);
+        if (covered && !request.isEmpty())
+            this.refreshBadgesInBackground(request, targets, accounts);
+        const badges = targets.flatMap((target) => this.badge(target, accounts) ?? []);
         return { badges, pollAfterMs: this.options.gateway.pollAfterMs(hosts.keys(), BADGE_POLL_MS) };
     }
     async jobLog(sessionId, ref, jobId, options = {}) {
         const session = await this.requireSession(sessionId);
-        await this.assertVisible(sessionId, session, ref);
+        await this.checkAccess(sessionId, session, ref);
         const key = mergeRequestKey(ref);
         const findJob = () => {
             const snapshot = this.memory.snapshot(key);
@@ -144,12 +144,15 @@ export class MergeRequestService {
         }
     }
     // ---- Read port for actions that change a merge request (merge-request-actions.ts) ----
-    /** The Session asking about `ref`; throws unless the ref is linked to it or in its repository. */
+    /**
+     * The Session asking about `ref`, and whether `ref` is its own. Throws unless the ref
+     * is linked to it, in its repository, or on a host whose CLI is ready, as one opened
+     * from a link is.
+     */
     async requireVisible(sessionId, ref) {
         await this.loaded;
         const session = await this.requireSession(sessionId);
-        await this.assertVisible(sessionId, session, ref);
-        return session;
+        return { session, own: await this.checkAccess(sessionId, session, ref) };
     }
     /** The newest snapshot held for `ref`, with details when they were read. */
     snapshotOf(ref) {
@@ -183,32 +186,53 @@ export class MergeRequestService {
         await this.loaded;
         const session = await this.requireSession(sessionId);
         const key = mergeRequestKey(ref);
+        const repo = await this.resolveRepo(session.workspaceDir, false);
+        // Judged before the read: once merged, the branch no longer has it open.
+        const wasCurrent = repo !== undefined && this.memory.currentBranchKey(repo) === key;
         const request = new FetchRequest();
         request.add(ref, options.details === true);
         await this.fetch(request, { priority: 'user', cacheTtlMs: 0, force: true });
         for (const id of new Set([sessionId, ...this.options.links.sessionsLinking(ref)]))
             this.options.publish(id, 'changed');
-        // Changing a merge request from this Session's panel ties it to the Session, as
-        // pushing to it does. A link the user removed stays removed.
-        this.options.links.record({
-            sessionId,
-            ref,
-            webUrl: this.snapshotOf(ref)?.webUrl ?? mergeRequestWebUrl(ref),
-            source: 'branch',
-            linkedAtMs: this.options.nowMs(),
-        });
-        const repo = await this.resolveRepo(session.workspaceDir, false);
+        // Changing the current branch's merge request from this Session's panel ties it to
+        // the Session, as pushing to it does; a linked one is tied already. One only opened
+        // from a link stays unlinked, and a link the user removed stays removed.
+        if (wasCurrent) {
+            this.options.links.record({
+                sessionId,
+                ref,
+                webUrl: this.snapshotOf(ref)?.webUrl ?? mergeRequestWebUrl(ref),
+                source: 'branch',
+                linkedAtMs: this.options.nowMs(),
+            });
+        }
         const current = repo !== undefined && this.memory.currentBranchKey(repo) === key;
+        return this.view(this.sessionCard(sessionId, ref, current), options.details === true ? new Set([key]) : new Set());
+    }
+    /** How the Session shows `ref` now: as its current branch's, as linked, or as only viewed. */
+    sessionCard(sessionId, ref, current) {
+        const key = mergeRequestKey(ref);
         const stored = this.options.links
             .listActive([sessionId])
             .find((link) => mergeRequestKey(link.ref) === key);
-        return this.view({
+        if (!current && !stored)
+            return this.viewedCard(ref);
+        return {
             ref,
             webUrl: stored?.webUrl ?? this.snapshotOf(ref)?.webUrl ?? mergeRequestWebUrl(ref),
-            linkSource: current ? 'current_branch' : (stored?.source ?? 'manual'),
-            removable: !current,
+            linkSource: current ? 'current_branch' : (stored?.source ?? 'viewed'),
+            removable: !current && stored !== undefined,
             ...(stored ? { linkedAtMs: stored.linkedAtMs } : {}),
-        }, options.details === true ? new Set([key]) : new Set());
+        };
+    }
+    /** A merge request the Session only views: shown in the answer that asks for it, never removable. */
+    viewedCard(ref) {
+        return {
+            ref,
+            webUrl: this.snapshotOf(ref)?.webUrl ?? mergeRequestWebUrl(ref),
+            linkSource: 'viewed',
+            removable: false,
+        };
     }
     async link(sessionId, url) {
         await this.requireSession(sessionId);
@@ -426,16 +450,22 @@ export class MergeRequestService {
         }
         return request;
     }
-    badge(target) {
-        // A merge request whose status could not be read stays off the list; the
-        // panel shows its card and why it could not be read.
-        const views = this.views(target.links, undefined, new Set()).filter((view) => view.status !== 'unknown');
+    /**
+     * The list icon and its hover card. The card lists every merge request of the
+     * Session in the panel's order, so one the account only reviews keeps its row;
+     * the icon shows the first of the account's own, or the first one when the
+     * Session holds only others'. A merge request whose status could not be read
+     * stays off the list; the panel shows its card and why it could not be read.
+     */
+    badge(target, accounts) {
+        const views = byAuthor(this.views(target.links, undefined, new Set()).filter((view) => view.status !== 'unknown'), accounts);
         const first = views[0];
         if (!first)
             return undefined;
+        const shown = views.find((view) => !isOthers(view, accounts)) ?? first;
         return {
             sessionId: target.sessionId,
-            status: first.status,
+            status: shown.status,
             items: views.map((view) => ({
                 ref: view.ref,
                 status: view.status,
@@ -515,7 +545,7 @@ export class MergeRequestService {
      * Refreshes stale list icons behind the answer and tells only the Sessions
      * whose icon changed, so one round does not wake every visible row.
      */
-    refreshBadgesInBackground(request, targets) {
+    refreshBadgesInBackground(request, targets, accounts) {
         if (this.badgeRefresh)
             return;
         const now = this.options.nowMs();
@@ -523,14 +553,14 @@ export class MergeRequestService {
             ageMs(this.badgeRefreshStartedAtMs, now) < BADGE_FRESH_MS)
             return;
         this.badgeRefreshStartedAtMs = now;
-        const before = new Map(targets.map((target) => [target.sessionId, badgeSignature(this.badge(target))]));
-        this.badgeRefresh = this.runBadgeRefresh(request, targets, before);
+        const before = new Map(targets.map((target) => [target.sessionId, badgeSignature(this.badge(target, accounts))]));
+        this.badgeRefresh = this.runBadgeRefresh(request, { targets, accounts }, before);
     }
-    async runBadgeRefresh(request, targets, before) {
+    async runBadgeRefresh(request, round, before) {
         try {
             await this.fetch(request, { priority: 'background', cacheTtlMs: BADGE_FRESH_MS });
-            for (const target of targets) {
-                if (badgeSignature(this.badge(target)) !== before.get(target.sessionId))
+            for (const target of round.targets) {
+                if (badgeSignature(this.badge(target, round.accounts)) !== before.get(target.sessionId))
                     this.options.publish(target.sessionId, 'refreshed');
             }
         }
@@ -545,7 +575,7 @@ export class MergeRequestService {
     async flushCache() {
         await this.memory.flush();
     }
-    views(links, repo, detailKeys) {
+    views(links, repo, detailKeys, viewed = []) {
         const views = new Map();
         const currentKey = repo ? this.memory.currentBranchKey(repo) : undefined;
         const current = currentKey ? this.memory.snapshot(currentKey) : undefined;
@@ -569,6 +599,11 @@ export class MergeRequestService {
                     removable: true,
                     linkedAtMs: link.linkedAtMs,
                 }, detailKeys));
+        }
+        for (const ref of viewed) {
+            const key = mergeRequestKey(ref);
+            if (!views.has(key))
+                views.set(key, this.view(this.viewedCard(ref), detailKeys));
         }
         return [...views.values()].sort((a, b) => compareForDisplay({
             status: a.status,
@@ -599,17 +634,59 @@ export class MergeRequestService {
             ...(snapshot ? { snapshot } : {}),
         };
     }
-    async assertVisible(sessionId, session, ref) {
-        const key = mergeRequestKey(ref);
-        if (this.options.links.listActive([sessionId]).some((link) => mergeRequestKey(link.ref) === key))
-            return;
-        const repo = await this.resolveRepo(session.workspaceDir, false);
+    /**
+     * How the Session may reach `ref`, the one rule for reading and changing it. Its
+     * own: linked to it or in its repository, decided without asking any CLI. Viewed:
+     * any other merge request, as opened from a link, while the CLI is ready for its
+     * host. None: past that, and that host is not asked anything.
+     */
+    async accessOf(ref, linked, repo) {
+        if (linked.has(mergeRequestKey(ref)))
+            return 'own';
         if (repo && sameProject(ref, repo))
-            return;
-        throw new MergeRequestError('MERGE_REQUEST_NOT_LINKED', 'The merge request is not linked to this session');
+            return 'own';
+        return (await this.cliReady(ref)) ? 'viewed' : 'none';
+    }
+    /** Whether `ref` is the Session's own (true) or only viewed (false); throws past that. */
+    async checkAccess(sessionId, session, ref) {
+        const linked = new Set(this.options.links.listActive([sessionId]).map((link) => mergeRequestKey(link.ref)));
+        const access = await this.accessOf(ref, linked, await this.resolveRepo(session.workspaceDir, false));
+        if (access === 'none') {
+            throw new MergeRequestError('MERGE_REQUEST_NOT_LINKED', 'The merge request is not linked to this session');
+        }
+        return access === 'own';
+    }
+    /**
+     * The merge requests the client asked for that are not linked to the Session, by
+     * {@link accessOf}: read and shown in this answer only, and nothing about them is
+     * stored. One of the Session's repository is read as it always was, without waiting
+     * on a CLI check.
+     */
+    async viewable(detailRefs, links, repo) {
+        const linked = new Set(links.map((link) => mergeRequestKey(link.ref)));
+        const unlinked = detailRefs.filter((ref) => !linked.has(mergeRequestKey(ref)));
+        const access = await Promise.all(unlinked.map((ref) => this.accessOf(ref, linked, repo)));
+        return unlinked.filter((_, index) => access[index] !== 'none');
+    }
+    /**
+     * Whether glab / gh is logged in to this host now, by its own login check: the
+     * answer Settings shows and a conversation link asks before it opens the panel.
+     */
+    async cliReady(at) {
+        return (await this.options.gateway.status(at.platform, at.host)).cliState === 'ready';
     }
     async hostStatuses(hosts) {
         return Promise.all([...hosts].map(([host, platform]) => this.options.gateway.status(platform, host)));
+    }
+    /** The account of each host as its last CLI check found, lowercased; no check runs. */
+    cachedAccounts(hosts) {
+        const accounts = new Map();
+        for (const [host, platform] of hosts) {
+            const login = this.options.gateway.cachedAccountLogin(platform, host);
+            if (login)
+                accounts.set(host, login.toLowerCase());
+        }
+        return accounts;
     }
     async requireSession(sessionId) {
         const session = await this.options.getSession(sessionId);
@@ -648,11 +725,44 @@ export class MergeRequestService {
             ...(remote.branch ? { branch: remote.branch } : {}),
             ...(remote.headSha ? { headSha: remote.headSha } : {}),
             ...(remote.defaultBranch ? { defaultBranch: remote.defaultBranch } : {}),
+            ...(remote.pathPrefix !== undefined ? { pathPrefix: remote.pathPrefix } : {}),
         };
     }
     refreshMs() {
         return this.options.limits().refreshIntervalSec * 1_000;
     }
+}
+/** The account each host's CLI is logged in to, lowercased, where the CLI says. */
+function accountsOf(statuses) {
+    return new Map(statuses.flatMap((status) => status.accountLogin ? [[status.host, status.accountLogin.toLowerCase()]] : []));
+}
+/**
+ * Someone else opened it and this Session does not drive it. The Session drives
+ * the merge request of its current branch and the ones its agent created, so
+ * those count as its own whoever opened them. An unknown author or account
+ * counts as the account's own too.
+ */
+function isOthers(view, accounts) {
+    if (view.linkSource === 'current_branch' || view.linkSource === 'created')
+        return false;
+    const author = view.snapshot?.authorLogin?.toLowerCase();
+    const account = accounts.get(view.ref.host);
+    return author !== undefined && account !== undefined && author !== account;
+}
+/**
+ * The account's open merge requests first (see isOthers), then the open ones it
+ * only reviews, then the finished ones; each group keeps the display order.
+ */
+function byAuthor(views, accounts) {
+    const group = (view) => {
+        if (view.status === 'merged' || view.status === 'closed')
+            return 2;
+        return isOthers(view, accounts) ? 1 : 0;
+    };
+    return views
+        .map((view, index) => ({ view, index, group: group(view) }))
+        .sort((a, b) => a.group - b.group || a.index - b.index)
+        .map(({ view }) => view);
 }
 /** What a list icon shows, to tell whether a refresh changed it. */
 function badgeSignature(badge) {

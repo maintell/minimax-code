@@ -22,6 +22,8 @@ import { buildPermissionKeyboard, decodePermissionCallback } from './telegram-ke
 import { LocalTelegramPollWire } from './telegram-poll-wire.js';
 import { IDLE_CHANNEL_TRANSPORT, } from '../../ingress/channel-transport-status.js';
 import { TelegramQuestionnaireRuntime } from './questionnaire/telegram-questionnaire-runtime.js';
+import { ChannelTypingGate, ImQuestionnaireAnswerEntryRegistry, } from '../../interaction/questionnaire-answer-entry.js';
+import { unauthorizedInteractiveActionText } from '../../interaction/questionnaire-display.js';
 import { SingleReplyQuote, TelegramSender, toTelegramReplyAnchor, } from './outbound/telegram-sender.js';
 import { imLogger as logger } from '@mavis/shared/local-runtime-logging/im-logger';
 /**
@@ -52,13 +54,23 @@ export class TelegramPlatformAdapter {
     /** Long-poll wire; null when no inbound dispatcher is wired or bind hasn't fired. */
     pollWire = null;
     questionnaires;
+    answerEntries;
     /**
-     * Per-chat typing-refresh timers. Telegram clears a chat action after ~5 s,
-     * so a turn-long indicator must re-send on a timer until {@link notifyTurnEnd}
-     * stops it. Parity with the historical TelegramChannelClient typing path
-     * and with `LocalWeChatChannelAdapter.typingTimers`.
+     * Typing refresh plus the chats a waiting sync questionnaire holds silent.
+     * Telegram clears a chat action after ~5 s, so a turn-long indicator re-sends
+     * on a timer; the gate owns that timer and this adapter only supplies the Bot
+     * API edge. Shared implementation with the WeChat adapter.
      */
-    typingTimers = new Map();
+    typingGate = new ChannelTypingGate({
+        push: (chatId) => detach(this.pushTyping(chatId)),
+    });
+    /**
+     * Bot API edge per chat for the typing pushes, resolved when the Turn starts
+     * so a detached refresh never re-reads the binding. Telegram has no "cancel
+     * typing" action, so the gate is wired without one and the last chat action
+     * simply expires.
+     */
+    typingSenderByChat = new Map();
     constructor(options) {
         this.options = options;
         this.defaultAgentName = options.defaultAgentName ?? 'mavis';
@@ -71,7 +83,14 @@ export class TelegramPlatformAdapter {
                     dataDir: () => options.store.getDataDir(),
                     scopeDirName: input.scopeDirName,
                 }));
-        this.questionnaires = new TelegramQuestionnaireRuntime((ctx) => this.resolveQuestionnaireSender(ctx));
+        this.answerEntries = options.answerEntries ?? new ImQuestionnaireAnswerEntryRegistry();
+        this.questionnaires = new TelegramQuestionnaireRuntime({
+            resolveSender: (ctx) => this.resolveQuestionnaireSender(ctx),
+            answerEntries: this.answerEntries,
+            ...(options.questionnaireStatePort
+                ? { questionnaireStatePort: options.questionnaireStatePort }
+                : {}),
+        });
     }
     /**
      * Verify the bot token via `getMe` and persist the binding. The token
@@ -186,10 +205,9 @@ export class TelegramPlatformAdapter {
         }, 'Telegram poller shutdown requested (intentional)');
         this.pollWire?.stop();
         this.pollWire = null;
-        for (const timer of this.typingTimers.values()) {
-            clearInterval(timer);
-        }
-        this.typingTimers.clear();
+        // No refresh timer and no questionnaire pause may survive teardown.
+        this.typingGate.reset();
+        this.typingSenderByChat.clear();
     }
     startPollerBestEffort(botToken) {
         // Detached on purpose: poller startup must not block bind/restore.
@@ -301,26 +319,25 @@ export class TelegramPlatformAdapter {
      */
     async sendMessage(input) {
         const outbound = prepareChannelOutboundMessage(input);
-        const agentName = agentNameForCtx(outbound.ctx, this.defaultAgentName);
-        const record = await this.options.store.get(agentName);
-        const id = `telegram:${outbound.ctx.chatId}:${Date.now()}`;
-        if (!isUsableTelegramBinding(record)) {
-            return { id, status: 'error', error: 'Telegram binding is not configured' };
-        }
-        if (!outbound.ctx.chatId) {
-            return { id, status: 'error', error: 'ctx.chatId is required' };
-        }
-        const sender = this.senderFactory(record.botToken);
+        const edge = await this.resolveOutboundEdge(outbound.ctx);
+        if ('error' in edge)
+            return edge.error;
+        const { id, sender } = edge;
         try {
             // Quote the inbound message this reply answers; one quote per reply, so
             // the first thing actually sent carries it.
             const quote = new SingleReplyQuote(toTelegramReplyAnchor(outbound.ctx.sourceMessageId));
             const text = outbound.text?.trim() ?? '';
             if (outbound.questionnaire) {
-                await this.questionnaires.sendInitial({
-                    ctx: outbound.ctx,
-                    request: outbound.questionnaire,
-                    sender,
+                await this.typingGate.sendWithPausedTyping({
+                    chatId: outbound.ctx.chatId,
+                    requestId: outbound.questionnaire.id,
+                    ask: outbound.questionnaire,
+                    send: () => this.questionnaires.sendInitial({
+                        ctx: outbound.ctx,
+                        request: outbound.questionnaire,
+                        sender,
+                    }),
                 });
             }
             else if (text) {
@@ -332,6 +349,19 @@ export class TelegramPlatformAdapter {
         catch (err) {
             return { id, status: 'error', error: err instanceof Error ? err.message : String(err) };
         }
+    }
+    /** Resolve the Bot API edge for an outbound, or the error result to return. */
+    async resolveOutboundEdge(ctx) {
+        const agentName = agentNameForCtx(ctx, this.defaultAgentName);
+        const record = await this.options.store.get(agentName);
+        const id = `telegram:${ctx.chatId}:${Date.now()}`;
+        if (!isUsableTelegramBinding(record)) {
+            return { error: { id, status: 'error', error: 'Telegram binding is not configured' } };
+        }
+        if (!ctx.chatId) {
+            return { error: { id, status: 'error', error: 'ctx.chatId is required' } };
+        }
+        return { id, sender: this.senderFactory(record.botToken) };
     }
     /**
      * Optional `downloadAttachment` — proxies to `TelegramAttachmentDownloader`
@@ -452,10 +482,33 @@ export class TelegramPlatformAdapter {
         }
         return {};
     }
+    /**
+     * Restart recovery: rebuild the questionnaire pending for a message this chat
+     * already has on screen. Delegates to the runtime that owns `pendingByChat`,
+     * so a recovered ask and a freshly rendered one share one accumulator map.
+     */
+    async restoreQuestionnaireAnswerEntry(input) {
+        await this.questionnaires.restoreQuestionnaireAnswerEntry(input);
+    }
     async tryHandleQuestionnaireReply(input) {
         return this.questionnaires.tryHandleReply(input);
     }
+    /**
+     * Project a committed `questionnaire.state` onto a rendered questionnaire.
+     * Narrow by contract: requestId + state, no chat target. Best-effort and
+     * display-only — the questionnaire service stays authoritative.
+     */
+    async applyQuestionnaireState(input) {
+        // A committed state can end a wait this surface never saw answered.
+        this.typingGate.projectQuestionnaireState(input.state);
+        await this.questionnaires.applyQuestionnaireState(input);
+    }
     async settleQuestionnaireReply(input) {
+        // Any settled outcome except a retry ends this ask's wait, so the typing
+        // pause lifts before the runtime settles the rendered message.
+        if (input.outcome.status !== 'retryable') {
+            this.typingGate.resumeWait({ requestId: input.requestId, reason: 'im_reply_settled' });
+        }
         await this.questionnaires.settleReply(input);
     }
     async resolveQuestionnaireSender(ctx) {
@@ -482,18 +535,49 @@ export class TelegramPlatformAdapter {
      * failures are swallowed; they never suppress the decoded reply.
      */
     async parsePermissionReply(input) {
-        const raw = isRecord(input.raw) ? input.raw : {};
-        const update = isRecord(raw.update) ? raw.update : raw;
-        const callbackQuery = isRecord(update.callback_query) ? update.callback_query : undefined;
+        const callbackQuery = readTelegramCallbackQuery(input.raw);
         if (!callbackQuery || typeof callbackQuery.data !== 'string')
             return null;
         const decoded = decodePermissionCallback(callbackQuery.data);
-        if (!decoded)
+        if (!decoded || decoded.requestId !== input.pending.requestId)
             return null;
-        if (decoded.requestId !== input.pending.requestId)
-            return null;
-        await this.acknowledgePermissionReply(callbackQuery, input.pending, decoded.decision);
+        if (input.acknowledge !== false) {
+            await this.acknowledgePermissionQuery(callbackQuery, input.pending, decoded.decision);
+        }
         return { behavior: decoded.decision };
+    }
+    async acknowledgePermissionReply(input) {
+        const callbackQuery = readTelegramCallbackQuery(input.raw);
+        if (!callbackQuery)
+            return;
+        await this.acknowledgePermissionQuery(callbackQuery, input.pending, input.behavior);
+    }
+    async rejectPermissionCallback(input) {
+        const callbackQuery = readTelegramCallbackQuery(input.raw);
+        if (!callbackQuery)
+            return false;
+        if (input.kind === 'access_control') {
+            await this.answerUnauthorizedCallbackQuery(callbackQuery, input.pending);
+        }
+        return true;
+    }
+    async answerUnauthorizedCallbackQuery(callbackQuery, pending) {
+        const callbackQueryId = typeof callbackQuery.id === 'string' ? callbackQuery.id : undefined;
+        if (!callbackQueryId)
+            return;
+        try {
+            const agentName = agentNameForAdapter(pending.clientName, this.defaultAgentName);
+            const record = await this.options.store.get(agentName);
+            if (!isUsableTelegramBinding(record))
+                return;
+            const sender = this.senderFactory(record.botToken);
+            await sender.answerCallbackQuery(callbackQueryId, {
+                text: unauthorizedInteractiveActionText(),
+            });
+        }
+        catch (err) {
+            logger.warn({ err, requestId: pending.requestId }, 'Telegram permission unauthorized answerCallbackQuery failed');
+        }
     }
     /**
      * Best-effort UX acknowledgement for a decoded permission click: toast via
@@ -502,7 +586,7 @@ export class TelegramPlatformAdapter {
      * keyboard dropped so a settled ask cannot be clicked again). Every
      * failure is swallowed — feedback must never block the reply resolution.
      */
-    async acknowledgePermissionReply(callbackQuery, pending, decision) {
+    async acknowledgePermissionQuery(callbackQuery, pending, decision) {
         try {
             const agentName = agentNameForAdapter(pending.clientName, this.defaultAgentName);
             const record = await this.options.store.get(agentName);
@@ -541,45 +625,46 @@ export class TelegramPlatformAdapter {
      * ~5 s, so we refresh slightly before that. Mirrors the historical
      * `TelegramChannelClient.notifyTurnStart` and the WeChat adapter's
      * implementation so both platforms behave identically.
+     *
+     * A chat whose sync questionnaire is still waiting stays silent; see
+     * {@link ChannelTypingGate}.
      */
     async notifyTurnStart(ctx) {
-        const agentName = agentNameForCtx(ctx, this.defaultAgentName);
-        const record = await this.options.store.get(agentName);
-        if (!isUsableTelegramBinding(record))
-            return;
         if (!ctx.chatId)
             return;
-        const sender = this.senderFactory(record.botToken);
-        const chatId = ctx.chatId;
-        const fire = async () => {
-            try {
-                await sender.sendChatAction(chatId, 'typing');
-            }
-            catch {
-                // best-effort: typing never surfaces to the turn.
-            }
-        };
-        detach(fire());
-        if (this.typingTimers.has(chatId))
-            return;
-        const timer = setInterval(() => detach(fire()), 4000);
-        if (typeof timer.unref === 'function')
-            timer.unref();
-        this.typingTimers.set(chatId, timer);
+        const agentName = agentNameForCtx(ctx, this.defaultAgentName);
+        const record = await this.options.store.get(agentName);
+        if (isUsableTelegramBinding(record)) {
+            this.typingSenderByChat.set(ctx.chatId, this.senderFactory(record.botToken));
+        }
+        else {
+            this.typingSenderByChat.delete(ctx.chatId);
+        }
+        this.typingGate.noteTurnStart(ctx.chatId);
     }
     /**
      * Stop the typing-refresh timer armed by {@link notifyTurnStart}. Telegram
      * has no explicit "cancel typing" action — letting the last sent action
-     * expire is the contract — so we only clear the timer here. Best-effort.
+     * expire is the contract — so the gate only clears the timer here.
+     * Best-effort.
      */
     async notifyTurnEnd(ctx) {
         if (!ctx.chatId)
             return;
-        const timer = this.typingTimers.get(ctx.chatId);
-        if (!timer)
+        this.typingSenderByChat.delete(ctx.chatId);
+        await this.typingGate.noteTurnEnd(ctx.chatId);
+    }
+    /** One best-effort `sendChatAction('typing')` through the chat's bound bot. */
+    async pushTyping(chatId) {
+        const sender = this.typingSenderByChat.get(chatId);
+        if (!sender)
             return;
-        clearInterval(timer);
-        this.typingTimers.delete(ctx.chatId);
+        try {
+            await sender.sendChatAction(chatId, 'typing');
+        }
+        catch {
+            // best-effort: typing never surfaces to the turn.
+        }
     }
 }
 /**
@@ -638,6 +723,11 @@ function formatPermissionText(renderable) {
 }
 function isRecord(value) {
     return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+function readTelegramCallbackQuery(rawValue) {
+    const raw = isRecord(rawValue) ? rawValue : {};
+    const update = isRecord(raw.update) ? raw.update : raw;
+    return isRecord(update.callback_query) ? update.callback_query : undefined;
 }
 /** Short human label for a decoded permission decision (toast text). */
 function permissionDecisionLabel(decision) {

@@ -52,8 +52,18 @@ export function createSessionSystemCanonicalHistoryProvider(options) {
     const locations = options.locations ??
         createSessionHistoryLocationResolver({ dataDir: options.dataDir, sessions: options.sessions });
     const verifiedRecovery = new WeakMap();
+    let beforeSettledRead;
     return {
-        read: (sessionId) => inLane(sessionId, () => readSnapshot(sessionId, false)),
+        bindBeforeSettledRead: (hook) => {
+            beforeSettledRead = hook;
+        },
+        read: (sessionId) => readSettledSnapshot({
+            sessionId,
+            beforeSettledRead,
+            inLane,
+            detectPendingRunCode: () => hasPendingRunCodeInSession(sessionId),
+            readSettled: () => readSnapshot(sessionId, false),
+        }),
         readActive: (sessionId) => inLane(sessionId, () => readSnapshot(sessionId, true)),
         inspectActive: (sessionId) => inLane(sessionId, () => inspectActiveSnapshot(sessionId)),
         readSegment: (sessionId) => inLane(sessionId, async () => {
@@ -143,6 +153,10 @@ export function createSessionSystemCanonicalHistoryProvider(options) {
             return result;
         }),
     };
+    async function hasPendingRunCodeInSession(sessionId) {
+        const paths = await ensureInitialized(sessionId);
+        return hasTrailingPendingRunCode(await files.readEnvelopesStrict(paths.messages));
+    }
     async function readSnapshot(sessionId, allowPendingToolCallTail) {
         const paths = await ensureInitialized(sessionId);
         const decoded = await files.readEnvelopesStrict(paths.messages);
@@ -184,6 +198,38 @@ export function createSessionSystemCanonicalHistoryProvider(options) {
         const notify = () => options.activity?.notify(sessionId);
         return { files, paths: () => ensureInitialized(sessionId), notify };
     }
+}
+async function readSettledSnapshot(input) {
+    if (input.beforeSettledRead &&
+        (await input.inLane(input.sessionId, input.detectPendingRunCode))) {
+        await input.beforeSettledRead(input.sessionId);
+    }
+    return input.inLane(input.sessionId, input.readSettled);
+}
+function hasTrailingPendingRunCode(records) {
+    const completedToolCalls = new Set();
+    for (let index = records.length - 1; index >= 0; index -= 1) {
+        const message = records[index]?.message;
+        if (!message)
+            return false;
+        if (message.role === 'toolResult') {
+            if (typeof message.toolCallId === 'string')
+                completedToolCalls.add(message.toolCallId);
+            continue;
+        }
+        return (message.role === 'assistant' && hasUnansweredRunCodeCall(message.content, completedToolCalls));
+    }
+    return false;
+}
+function hasUnansweredRunCodeCall(content, completedToolCalls) {
+    if (!Array.isArray(content))
+        return false;
+    return content.some((part) => Boolean(part) &&
+        typeof part === 'object' &&
+        Reflect.get(part, 'type') === 'toolCall' &&
+        Reflect.get(part, 'name') === 'run_code' &&
+        typeof Reflect.get(part, 'id') === 'string' &&
+        !completedToolCalls.has(Reflect.get(part, 'id')));
 }
 /** The handoff header a context reset leaves as the whole active history (context reset spec 4.1). */
 function resetEnvelope(input) {

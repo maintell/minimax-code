@@ -43,6 +43,22 @@ export function assertPluginAgentTaskSession(session, pluginAgent) {
 export function taskWorkspaceFor(sessionKind, parent) {
     return sessionKind === 'task' ? parent?.workspaceDir : undefined;
 }
+/**
+ * A Task keeps the registered Project its parent belongs to, so a sub Agent working in the
+ * parent's sub directory still reads the Project root's instructions. A parent running in a
+ * worktree reads them from the worktree root, which the child does not record; the child then
+ * keeps reading its working directory alone. A Project the creator names wins.
+ */
+export function taskProjectWorkspaceFor(sessionKind, parent, requested) {
+    if (requested)
+        return requested;
+    if (sessionKind !== 'task' || !parent?.projectWorkspaceDir)
+        return undefined;
+    const location = parent.runLocation;
+    if (location && location.mode !== 'current')
+        return undefined;
+    return parent.projectWorkspaceDir;
+}
 export function taskMemoryPolicyFor(sessionKind, parent) {
     return sessionKind === 'task' ? effectiveSessionMemoryPolicy(parent?.memoryPolicy) : undefined;
 }
@@ -264,6 +280,7 @@ function internalIdentityFields(context) {
         title: input.title ?? null,
         titleSource: input.titleSource ?? (input.title?.trim() ? 'auto' : 'default'),
         parentSessionId: input.parentSessionId ?? null,
+        ...whenPresent('projectWorkspaceDir', context.projectWorkspaceDir),
     };
 }
 function internalMetadataFields(context, sessionType) {

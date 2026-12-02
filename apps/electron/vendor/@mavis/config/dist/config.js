@@ -1,13 +1,16 @@
+import { parseMiniAppSuggestionConfig } from './miniapp-suggestion-config.js';
 import { MINIMAX_FIRST_RUN_DEFAULT_MODEL_ID, MINIMAX_MODELS } from './minimax-model-catalog.js';
 import { QUOTA_AUTO_RESUME_DEFAULTS, parseQuotaAutoResumeConfig, } from './quota-auto-resume-config.js';
 import { parseMergeRequestsConfig } from './merge-requests-config.js';
+import { AGENT_STOP_DETECTOR_DEFAULTS, parseAgentStopDetectorConfig, } from './agent-stop-detector-config.js';
 import fs from 'node:fs';
 import { isDeepStrictEqual } from 'node:util';
 import { configFileSignature } from './config-file-signature.js';
 import { createSectionFallback } from './config-section-fallback.js';
+import { COMPACTION_CONFIG_DEFAULTS, parseCompactionConfig, } from './compaction-config.js';
 import { parseContextManagementConfig } from './context-management-config.js';
 import { fileSha256, reportConfigIssues, readConfigFileForResolve, holdsOnlyDefaults, readConfigTextWithSha256, snapshotConfigFile, textSha256, trackConfigFileLifecycle, withWholeFileFallback, } from './config-file-state.js';
-import { parseNotificationsConfig, parsePluginsConfig, readableForbiddenPlugins, parseStartupRecoveryFault, } from './config-section-parsers.js';
+import { parseNotificationsConfig, parsePluginsConfig, parsePluginAppearanceStartupFault, readableForbiddenPlugins, parseStartupRecoveryFault, } from './config-section-parsers.js';
 import { restrictConfigFileSync, writePrivateConfigFileSync } from './private-config-file.js';
 import { parseConfigText, serializeConfigPreservingComments, } from './comment-preserving-config-write.js';
 import { resolveRunawayGuardConfig } from './runaway-guard-config.js';
@@ -40,6 +43,7 @@ import { parseAdvisorConfigFields } from './advisor-config.js';
 import { parsePluginRecommendationConfig } from './plugin-recommendation-config.js';
 import { TOOL_RESULT_COMPACTION_DEFAULTS, parseToolResultCompactionConfig, } from './tool-result-compaction-config.js';
 import { parseMcpToolSearchConfig } from './mcp-tool-search-config.js';
+import { parseStorageRetentionConfig, } from './storage-retention-config.js';
 import { REQUEST_MEDIA_DEFAULTS, parseRequestMediaConfig, } from './request-media-config.js';
 import { BROWSER_CONFIG_DEFAULTS, parseBrowserConfig, } from './browser-config.js';
 import { parseSandboxConfig, SANDBOX_CONFIG_DEFAULTS, } from './sandbox-config.js';
@@ -223,7 +227,10 @@ export const BETA_FEATURE_DEFS = {
     modelAccess: { defaultVisibility: 'internal', configurableVisibility: 'internal' },
     advisor: { defaultVisibility: 'online', configurableVisibility: 'online' },
     reviewStatus: { defaultVisibility: 'internal', configurableVisibility: 'internal' },
-    inlineActions: { defaultVisibility: 'internal', configurableVisibility: 'internal' },
+    // On outside the public production build: it decides the default `compaction.modelMode`
+    // (`cache_expired` when on, `off` when off) and gates the settings row. An explicit
+    // `compaction.modelMode` in config.yaml always wins over the default this resolves.
+    compactionModel: { defaultVisibility: 'test', configurableVisibility: 'online' },
 };
 assertBetaFeatureDefinitions(BETA_FEATURE_DEFS);
 function getBetaFeatureChannel(context) {
@@ -728,10 +735,7 @@ const DEFAULTS = {
         enabled: true,
         activeSessionLookbackHours: 12,
     },
-    agentStop: {
-        debounceMs: 500,
-        maxActiveSpanMs: 30 * 60 * 1000, // 30 min
-    },
+    agentStop: { ...AGENT_STOP_DETECTOR_DEFAULTS },
     asr: { ...ASR_DEFAULTS }, // Cloud ASR master switch only. Seed / Qwen client providers and their WS bridge were retired; Amadeus uses the authenticated HTTP+SSE proxy from Web/Electron. Legacy `asr.mode` / `asr.proxyBaseUrl` / `asr.primaryProvider` / `asr.fallbackProvider` / `asr.{seed,qwen}.*` are dropped on parse with a warn.
     skills: DEFAULT_SKILLS_CONFIG,
     askUser: { ...ASK_USER_CONFIG_DEFAULTS },
@@ -740,6 +744,7 @@ const DEFAULTS = {
         // Default ON. See `SessionTitleConfig`.
         enabled: true,
     },
+    taskSuggestion: {}, // Unset: the effective default is resolved with the remote policy.
     miniAppSuggestion: { enabled: true },
     promptSuggestion: {
     // Unset: the effective default is resolved with the remote policy.
@@ -778,13 +783,13 @@ const DEFAULTS = {
     },
     runawayGuard: { enabled: true, bunnyRoundBudgetBlock: false },
     toolResultCompaction: { ...TOOL_RESULT_COMPACTION_DEFAULTS },
+    compaction: { modelMode: 'off', ...COMPACTION_CONFIG_DEFAULTS },
     requestMedia: { ...REQUEST_MEDIA_DEFAULTS },
     agentRuntime: {
         // Single source of truth lives in `./agent-runtime-config.ts` so the
         // default and the union type cannot drift.
         defaultFramework: DEFAULT_AGENT_RUNTIME_FRAMEWORK,
     },
-    logRetentionDays: 3,
     ...parseWorktreeConfig({}),
     review: {
         mode: 'subagent',
@@ -932,6 +937,7 @@ export function getConfig() {
     return _cached;
 }
 export function resolveConfigFromRaw(raw, dataDir) {
+    const storageRetention = parseStorageRetentionConfig(raw);
     // A section parser that rejects its input must not take the whole config down:
     // a single bad value would otherwise stop every runtime from starting, and a
     // restart reads the same file again. The section falls back to its default and
@@ -1037,6 +1043,7 @@ export function resolveConfigFromRaw(raw, dataDir) {
         skipParentDeathGuard: raw.skipParentDeathGuard === true,
         diagnostics: section('diagnostics', (source) => parseDiagnosticsConfig(source.diagnostics)),
         ...section('startupRecoveryFault', (source) => parseStartupRecoveryFault(source.startupRecoveryFault)),
+        ...section('pluginAppearanceStartupFault', (source) => parsePluginAppearanceStartupFault(source.pluginAppearanceStartupFault)),
         permissionMode: typeof raw.permissionMode === 'string' &&
             ['default', 'bypassPermissions', 'auto', 'off'].includes(raw.permissionMode)
             ? raw.permissionMode
@@ -1090,6 +1097,7 @@ export function resolveConfigFromRaw(raw, dataDir) {
         bunny: section('bunny', (source) => parseBunnyConfig(source)),
         plugins: failClosed('plugins', (source) => parsePluginsConfig(source.plugins), () => ({ forbidden: readableForbiddenPlugins(raw.plugins), onlyOfficial: true })),
         pluginRecommendation: section('pluginRecommendation', (source) => parsePluginRecommendationConfig(source)),
+        taskSuggestion: section('taskSuggestion', (source) => parseExplicitEnabled(source.taskSuggestion)),
         miniAppSuggestion: section('miniAppSuggestion', (source) => parseMiniAppSuggestionConfig(source)),
         cli: section('cli', (source) => parseCliConfig(source)),
         browser: section('browser', (source) => parseBrowserConfig(source.browser)),
@@ -1098,19 +1106,27 @@ export function resolveConfigFromRaw(raw, dataDir) {
         contextManagement: section('contextManagement', (source) => parseContextManagementConfig(source, DEFAULTS.contextManagement)),
         runawayGuard: section('runawayGuard', (source) => resolveRunawayGuardConfig(source.runawayGuard)),
         toolResultCompaction: section('toolResultCompaction', (source) => parseToolResultCompactionConfig(source.toolResultCompaction)),
+        compaction: section('compaction', (source) => parseCompactionConfig(source.compaction, {
+            defaultModelMode: defaultCompactionModelMode(beta.compactionModel),
+        })),
         requestMedia: section('requestMedia', (source) => parseRequestMediaConfig(source.requestMedia)),
         agentRuntime: section('agentRuntime', (source) => parseAgentRuntimeConfig(source.agentRuntime)),
-        logRetentionDays: section('logRetentionDays', (source) => parseLogRetentionDays(source)),
         contentReview: section('contentReview', (source) => parseContentReviewConfig(source)),
         mcpToolSearch: section('mcpToolSearch', (source) => parseMcpToolSearchConfig(source)),
         review: section('review', (source) => parseReviewConfig(source.review, structuredClone(DEFAULTS.review))),
         ...section(['worktreeAutoCleanupEnabled', 'worktreeKeepCount', 'worktreeRefreshBeforeCreate'], (source) => parseWorktreeConfig(source)),
         promptConfig: section('promptConfig', (source) => resolvePromptConfig(source.promptConfig)),
+        smartCleanup: section('smartCleanup', (source) => parseExplicitEnabled(source.smartCleanup)),
+        ...(storageRetention ? { storageRetention } : {}),
         goal: goalParsed.config,
         goalWarnings: goalParsed.warnings,
         sandbox: section('sandbox', (source) => parseSandboxConfig(source.sandbox)),
         configIssues,
     };
+}
+/** The `compaction.modelMode` a build resolves to when config.yaml names none. */
+function defaultCompactionModelMode(compactionModelEnabled) {
+    return compactionModelEnabled ? 'cache_expired' : 'off';
 }
 // ── Beta features config parsing ────────────────────────────────
 function parseBetaConfig(raw) {
@@ -1139,28 +1155,6 @@ function parseSessionRotateConfig(raw) {
             : defaults.activeSessionLookbackHours,
     };
 }
-// ── AgentStop detector config parsing ───────────────────────────
-function parseAgentStopDetectorConfig(raw) {
-    const defaults = DEFAULTS.agentStop;
-    const obj = raw.agentStop;
-    if (obj == null || typeof obj !== 'object' || Array.isArray(obj)) {
-        return { ...defaults };
-    }
-    const o = obj;
-    const rawDebounce = o.debounceMs;
-    const rawSpan = o.maxActiveSpanMs;
-    // `0` is a meaningful operator opt-out for both knobs (no debounce, no
-    // active-span backstop). Reject negatives / non-finite values back to
-    // defaults so a malformed config can't silently disable the detector.
-    return {
-        debounceMs: typeof rawDebounce === 'number' && Number.isFinite(rawDebounce) && rawDebounce >= 0
-            ? rawDebounce
-            : defaults.debounceMs,
-        maxActiveSpanMs: typeof rawSpan === 'number' && Number.isFinite(rawSpan) && rawSpan >= 0
-            ? rawSpan
-            : defaults.maxActiveSpanMs,
-    };
-}
 export function resolvePromptConfig(obj) {
     // 启动环境在模块加载后完成注入，默认值随配置解析计算。
     const defaultAutoUpdate = getRuntimeBuildEnv() === 'prod' && !isInternalBuild();
@@ -1186,21 +1180,6 @@ function parseSessionTitleConfig(raw) {
         enabled: typeof obj.enabled === 'boolean' ? obj.enabled : defaults.enabled,
     };
 }
-/** Proactive composer recommendations, separate from Pad and MiniApp creation. */
-function parseMiniAppSuggestionConfig(raw) {
-    const value = raw.miniAppSuggestion;
-    const obj = value && typeof value === 'object' && !Array.isArray(value)
-        ? value
-        : {};
-    return {
-        enabled: typeof obj.enabled === 'boolean' ? obj.enabled : true,
-        ...(typeof obj.enabledSince === 'number' &&
-            Number.isFinite(obj.enabledSince) &&
-            obj.enabledSince >= 0
-            ? { enabledSince: obj.enabledSince }
-            : {}),
-    };
-}
 // ── CLI config parsing ──────────────────────────────────────────
 function parseCliConfig(raw) {
     const defaults = DEFAULTS.cli;
@@ -1218,14 +1197,6 @@ function parseCliConfig(raw) {
             enabled: typeof spawnObj.enabled === 'boolean' ? spawnObj.enabled : defaults.spawn.enabled,
         },
     };
-}
-// ── Log Retention config parsing ────────────────────────────────
-function parseLogRetentionDays(raw) {
-    const val = raw.logRetentionDays;
-    if (typeof val === 'number' && val >= 1 && Number.isFinite(val)) {
-        return Math.floor(val);
-    }
-    return DEFAULTS.logRetentionDays;
 }
 // ── Content Review config parsing ───────────────────────────────
 function parseContentReviewConfig(raw) {

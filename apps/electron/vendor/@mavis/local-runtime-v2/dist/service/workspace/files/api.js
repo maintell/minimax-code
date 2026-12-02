@@ -1,4 +1,4 @@
-import { realpath, stat } from 'node:fs/promises';
+import { lstat, realpath, stat } from 'node:fs/promises';
 import { basename, extname } from 'node:path';
 import { getWorkspaceImagePreviewMimeType } from '@mavis/shared/media-asset-meta';
 import { OFFICE_PREVIEW_TOO_LARGE } from '@mavis/shared/office-preview-limits';
@@ -463,6 +463,11 @@ async function resolveExistingWorkspacePath(workspace, child) {
         realTarget = await realpath(target);
     }
     catch (error) {
+        // A requested link whose target is missing is a broken link, not a missing file.
+        if (error?.code === 'ENOENT' &&
+            (await isSymbolicLink(target))) {
+            return { ok: false, status: 400, error: 'Invalid path', code: 'INVALID_PATH' };
+        }
         return { ok: false, ...classifyExistingPathError(error, 'file') };
     }
     if (!isPathInside(realRoot, realTarget)) {
@@ -474,6 +479,14 @@ async function resolveExistingWorkspacePath(workspace, child) {
         };
     }
     return { ok: true, absolute: realTarget };
+}
+async function isSymbolicLink(target) {
+    try {
+        return (await lstat(target)).isSymbolicLink();
+    }
+    catch {
+        return false;
+    }
 }
 function unquoteGitPath(value) {
     return value.replace(/^"|"$/g, '');

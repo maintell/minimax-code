@@ -12,6 +12,11 @@ const REJECTION_CODES = new Set([
     'MCP_CALL_RATE_LIMITED',
     'GESTURE_QUEUE_FULL',
     'AGENT_CONCURRENCY_LIMIT',
+    'COMMAND_UNKNOWN',
+    'COMMAND_ARGS_TOO_LONG',
+    'COMMAND_BUSY',
+    'COMMAND_PAUSED',
+    'COMMAND_RETIRED',
 ]);
 /**
  * Entry of every cross-thread `ctx` call: identity comes from the host's Invocation table keyed
@@ -100,12 +105,12 @@ function auditDetailFields(detail) {
         ...(detail.mcpResult ? { mcpResult: detail.mcpResult } : {}),
     };
 }
-function auditCode(error) {
+export function auditCode(error) {
     if (error === undefined)
         return undefined;
     return error instanceof ExtensionServiceError ? error.code : 'INTERNAL';
 }
-function auditStatus(detail, error, code) {
+export function auditStatus(detail, error, code) {
     if (error === undefined)
         return detail.status ?? 'ok';
     return REJECTION_CODES.has(code) ? 'rejected' : 'error';

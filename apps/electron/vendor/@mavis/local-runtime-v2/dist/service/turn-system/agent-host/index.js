@@ -1,7 +1,7 @@
 export { createNativeLocalAgentPreparation, } from './native-agent-preparation.js';
 export { createNativePtcResultProjection } from './ptc-result-projection.js';
 export { createDesktopSafetyCheck } from './host-safety-check.js';
-export { createLocalRunScopes } from './local-host-binding.js';
+export { createLocalRunScopes, withForceReleaseProbe, } from './local-host-binding.js';
 export { createLocalMachineCompute } from './local-machine-compute.js';
 export { createLocalHarness } from './local-agent-host-binding.js';
 export * from './preparation/index.js';

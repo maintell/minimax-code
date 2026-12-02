@@ -5,6 +5,7 @@
  * Split out of `local-turn-input-preparation.ts` to keep that module inside the
  * layout line budget; the wording and the behaviour are unchanged.
  */
+import { escapeXmlAttribute } from '../../xml-attribute.js';
 /**
  * The stored message stays the original text. The model sees who sent it only
  * here, from the origin frozen at send time. A sender can otherwise close the
@@ -64,12 +65,5 @@ function isPeerSessionOrigin(origin) {
 }
 function neutralizeEnvelope(content) {
     return content.replace(/<\s*\/?\s*cross-session-message/gi, (tag) => tag.replace('<', '&lt;'));
-}
-function escapeXmlAttribute(value) {
-    return value
-        .replaceAll('&', '&amp;')
-        .replaceAll('"', '&quot;')
-        .replaceAll('<', '&lt;')
-        .replaceAll('>', '&gt;');
 }
 //# sourceMappingURL=peer-session-envelope.js.map

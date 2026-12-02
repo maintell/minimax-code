@@ -27,6 +27,9 @@ export class CommittedQueueService {
     enqueue(input) {
         return this.consume(this.options.queue.enqueue(input));
     }
+    enqueueBatch(input) {
+        return this.consume(this.options.queue.enqueueBatch(input));
+    }
     update(input) {
         return this.consume(this.options.queue.update(input));
     }

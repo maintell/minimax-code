@@ -181,6 +181,7 @@ export class LocalWeChatChannelStore {
         await this.save();
         return true;
     }
+    /** `grant` (a Computer Use grant's kept address) checks chat and sender like `delivery`. */
     async checkCreator(ctx, mode) {
         await this.load();
         const record = this.bindings.get(ctx.clientName);
@@ -195,7 +196,7 @@ export class LocalWeChatChannelStore {
             ctx.chatId !== creator.userId ||
             ctx.senderId !== creator.userId)
             return false;
-        return mode === 'delivery' || ctx.wechatPollBindingId === creator.bindingId;
+        return mode !== 'inbound' || ctx.wechatPollBindingId === creator.bindingId;
     }
     async get(agentName) {
         await this.load();

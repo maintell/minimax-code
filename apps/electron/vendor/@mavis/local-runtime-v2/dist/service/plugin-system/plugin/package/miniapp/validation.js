@@ -1,5 +1,5 @@
 import path from 'node:path';
-import { MINIAPP_DEVICE_ACCESS_ITEMS, isMiniAppAgentAccess, isMiniAppDeviceAccessItem, isMiniAppHostAccess, validateMiniAppFileHandlers, validateMiniAppSurfaceWindow, } from '@mavis/shared/miniapp-surface';
+import { MINIAPP_CAPABILITY_BY_GROUP, MINIAPP_DEVICE_ACCESS_ITEMS, MINIAPP_PERMISSION_DOMAINS, MINIAPP_CAPABILITY_BY_LEGACY_AGENT_ACCESS, isMiniAppDeviceAccessItem, isMiniAppHostAccess, isMiniAppLegacyAgentAccess, isMiniAppPermissionItem, validateMiniAppFileHandlers, validateMiniAppSurfaceWindow, } from '@mavis/shared/miniapp-surface';
 import { MINIAPP_AGENT_MAX_CONCURRENCY } from '../../../../miniapp/index.js';
 import { isRecord, resolvePluginDirectory, resolvePluginFile, } from '../filesystem.js';
 import { validatePluginPortablePath } from '../package-contract.js';
@@ -13,6 +13,7 @@ const MINIAPP_FIELDS = new Set([
     'surface',
     'mcpEndpoints',
     'hostConnectorAccess',
+    'permissions',
     'agentAccess',
     'agentConcurrency',
     'engines',
@@ -27,7 +28,6 @@ const SURFACE_FIELDS = new Set(['path', 'window', 'widget']);
 const MCP_ENDPOINT_FIELDS = new Set(['server', 'path']);
 const HOST_CONNECTOR_ACCESS_FIELDS = new Set(['providers']);
 const ENGINES_FIELDS = new Set(['mcode']);
-const CONNECTOR_PROVIDER = /^[a-z0-9_-]{1,64}$/u;
 const MCP_SERVER = /^[a-zA-Z0-9_-]{1,128}$/u;
 export async function readMiniAppManifest(root, value, mcpServerNames, payloadDirectory) {
     const unsupported = Object.keys(value).filter((key) => !MINIAPP_FIELDS.has(key));
@@ -41,13 +41,13 @@ export async function readMiniAppManifest(root, value, mcpServerNames, payloadDi
     const runtime = await readRuntime(root, value.runtime, artifacts);
     const surface = readSurface(value.surface);
     const mcpEndpoints = readMcpEndpoints(value.mcpEndpoints, mcpServerNames);
-    const hostConnectorAccess = readHostConnectorAccess(value.hostConnectorAccess);
-    const agentAccess = readAgentAccess(value.agentAccess);
+    const access = readPermissions(value);
+    const agentAccess = access.agentAccess;
     const agentConcurrency = readAgentConcurrency(value.agentConcurrency);
     const engines = readEngines(value.engines);
-    const toolAccess = readToolAccess(value.toolAccess);
-    const deviceAccess = readDeviceAccess(value.deviceAccess);
-    const hostAccess = readHostAccess(value.hostAccess);
+    const toolAccess = access.toolAccess;
+    const deviceAccess = access.deviceAccess;
+    const hostAccess = access.hostAccess;
     const fileHandlers = readFileHandlers(value.fileHandlers);
     return {
         artifacts,
@@ -55,7 +55,7 @@ export async function readMiniAppManifest(root, value, mcpServerNames, payloadDi
         surface,
         mcpEndpoints,
         ...definedFields({
-            hostConnectorAccess,
+            hostConnectorAccess: access.connectors === undefined ? undefined : { providers: [...access.connectors] },
             agentAccess,
             agentConcurrency,
             engines,
@@ -188,28 +188,170 @@ function readMcpEndpoints(value, mcpServerNames) {
         return { server: item.server, path: routePath };
     });
 }
-function readHostConnectorAccess(value) {
+/** The manifest fields that together express the same permission set as `permissions`. */
+const LEGACY_ACCESS_FIELDS = [
+    'agentAccess',
+    'toolAccess',
+    'deviceAccess',
+    'hostAccess',
+    'hostConnectorAccess',
+];
+/**
+ * The vocabulary of one `permissions` group, read from the shared table: the same answer
+ * `parseMiniAppPermissionId` judges the `<group>:<item>` switch by, so a manifest cannot declare
+ * a switch the Host refuses to read.
+ */
+function owns(group) {
+    return (item) => typeof item === 'string' && isMiniAppPermissionItem(group, item);
+}
+/** One capability per declared group, in the order the shared table lists them. */
+function readGrantedCapabilities(groups) {
+    const capabilities = [];
+    for (const [group, capability] of Object.entries(MINIAPP_CAPABILITY_BY_GROUP)) {
+        // The list is only read for its length; the capability comes from the table, not the items.
+        if (groups.get(group)?.length)
+            capabilities.push(capability);
+    }
+    return capabilities;
+}
+function readPermissions(manifest) {
+    const value = manifest.permissions;
+    if (value === undefined) {
+        return {
+            agentAccess: readAgentAccess(manifest.agentAccess),
+            toolAccess: readToolAccess(manifest.toolAccess),
+            deviceAccess: readDeviceAccess(manifest.deviceAccess),
+            hostAccess: readHostAccess(manifest.hostAccess),
+            connectors: readConnectorAccess(manifest),
+        };
+    }
+    assertPermissionsReplacesLegacyFields(manifest);
+    if (!isRecord(value)) {
+        miniAppFail('PERMISSIONS_INVALID', 'permissions must be a grouped object');
+    }
+    const groups = readDeclaredPermissionGroups(value);
+    // One capability per declared group, so `{}` still means "declared, grants nothing".
+    const capabilities = readGrantedCapabilities(groups);
+    return {
+        agentAccess: value.agent === undefined && value.session === undefined ? undefined : capabilities,
+        toolAccess: groups.get('tool'),
+        deviceAccess: groups.get('device'),
+        hostAccess: groups.get('host'),
+        connectors: groups.get('connector'),
+    };
+}
+/** `permissions` and the legacy fields are two spellings of one set; a manifest picks one. */
+function assertPermissionsReplacesLegacyFields(manifest) {
+    const declared = LEGACY_ACCESS_FIELDS.filter((field) => manifest[field] !== undefined);
+    if (declared.length > 0) {
+        miniAppFail('PERMISSIONS_INVALID', `permissions replaces ${declared.join(', ')}; declare one spelling or the other`);
+    }
+}
+/**
+ * Every declared group, validated once; each resolved field is assembled from this result rather
+ * than handed back to the legacy readers, whose error codes belong to the older fields. Groups
+ * absent from the manifest are absent here too.
+ */
+function readDeclaredPermissionGroups(value) {
+    for (const group of Object.keys(value)) {
+        if (!MINIAPP_PERMISSION_DOMAINS.includes(group)) {
+            miniAppFail('PERMISSIONS_INVALID', `permissions contains an unknown group: ${group}`);
+        }
+    }
+    const groups = new Map();
+    for (const group of MINIAPP_PERMISSION_DOMAINS) {
+        const declared = value[group];
+        const items = group === 'connector'
+            ? readPermissionGroupProviders(declared)
+            : readPermissionGroup(group, declared, owns(group));
+        if (items)
+            groups.set(group, items);
+    }
+    return groups;
+}
+/**
+ * `permissions.connector`: a list of provider ids, which is exactly what the
+ * `hostConnectorAccess` provider list holds, so the provider rules are read from that one
+ * translator. A value that is not a list is handed over as-is and fails those rules, which keeps
+ * the older `{ providers: [...] }` shape from being accepted here.
+ */
+function readPermissionGroupProviders(value) {
     if (value === undefined)
         return undefined;
-    if (!isRecord(value) ||
-        hasUnknownField(value, HOST_CONNECTOR_ACCESS_FIELDS) ||
-        !Array.isArray(value.providers) ||
-        value.providers.some((provider) => typeof provider !== 'string' || !CONNECTOR_PROVIDER.test(provider))) {
-        miniAppFail('HOST_CONNECTOR_ACCESS_INVALID', 'hostConnectorAccess.providers is invalid');
-    }
-    const providers = value.providers;
-    if (new Set(providers).size !== providers.length) {
-        miniAppFail('HOST_CONNECTOR_ACCESS_INVALID', 'hostConnectorAccess.providers contains a duplicate');
-    }
-    return { providers };
+    const providers = Array.isArray(value) ? value : { providers: value };
+    return readPermissionProviders({ providers }, 'PERMISSIONS_INVALID');
 }
+/**
+ * One `permissions.<group>` list: every item must belong to the group, and duplicates are
+ * rejected. `isOwnItem` is the group's own vocabulary, so a valid item of another group fails
+ * here rather than being silently accepted.
+ */
+function readPermissionGroup(group, value, isOwnItem) {
+    if (value === undefined)
+        return undefined;
+    if (!Array.isArray(value)) {
+        miniAppFail('PERMISSIONS_INVALID', `permissions.${group} must be an array`);
+    }
+    const items = new Set();
+    for (const item of value) {
+        if (!isOwnItem(item)) {
+            miniAppFail('PERMISSIONS_INVALID', `permissions.${group} contains an unknown item: ${JSON.stringify(item)}`);
+        }
+        if (items.has(item)) {
+            miniAppFail('PERMISSIONS_INVALID', `permissions.${group} contains a duplicate: ${item}`);
+        }
+        items.add(item);
+    }
+    return [...items];
+}
+function readConnectorAccess(manifest) {
+    const declared = manifest.hostConnectorAccess;
+    return declared === undefined
+        ? undefined
+        : readPermissionProviders(declared, 'HOST_CONNECTOR_ACCESS_INVALID');
+}
+function readPermissionProviders(value, code = 'PERMISSIONS_INVALID') {
+    // `null` is a declaration too: an author wrote the key and meant something, so it is rejected
+    // rather than read as "absent".
+    if (!isRecord(value)) {
+        miniAppFail(code, 'connector access must be an object with providers');
+    }
+    for (const key of Object.keys(value)) {
+        if (!HOST_CONNECTOR_ACCESS_FIELDS.has(key)) {
+            miniAppFail(code, `connector access contains an unknown key: ${key}`);
+        }
+    }
+    if (!Array.isArray(value.providers)) {
+        miniAppFail(code, 'connector access providers must be an array');
+    }
+    const providers = [];
+    for (const provider of value.providers) {
+        if (typeof provider !== 'string' || !isMiniAppPermissionItem('connector', provider)) {
+            miniAppFail(code, `connector access providers contains an invalid provider: ${JSON.stringify(provider)}`);
+        }
+        if (providers.includes(provider)) {
+            miniAppFail(code, `connector access providers contains a duplicate: ${provider}`);
+        }
+        providers.push(provider);
+    }
+    return providers;
+}
+/**
+ * `agentAccess` as published Hosts accepted it: `["session.run", "session.read"]`. The names are
+ * translated here and nowhere else — `session.run` meant what `agent.run` means now. Nothing is
+ * reported: reader diagnostics mean a skipped component to every consumer, and nothing is skipped.
+ */
 function readAgentAccess(value) {
     if (value === undefined)
         return undefined;
-    if (!Array.isArray(value) || !value.every(isMiniAppAgentAccess)) {
+    if (!Array.isArray(value)) {
         miniAppFail('AGENT_ACCESS_INVALID', 'agentAccess may only contain session.run and session.read');
     }
-    return [...new Set(value)];
+    if (!value.every(isMiniAppLegacyAgentAccess)) {
+        miniAppFail('AGENT_ACCESS_INVALID', 'agentAccess may only contain session.run and session.read');
+    }
+    const capabilities = value.map((item) => MINIAPP_CAPABILITY_BY_LEGACY_AGENT_ACCESS[item]);
+    return [...new Set(capabilities)];
 }
 /** Allowed without `agentAccess`, where it has no effect. */
 function readAgentConcurrency(value) {

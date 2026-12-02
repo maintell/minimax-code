@@ -25,7 +25,9 @@ export function processAlive(pid) {
         return error.code !== 'ESRCH';
     }
 }
-const LOCK_NAME = 'control.lock';
+export function desktopLockName(target = 'host') {
+    return target === 'shadow' ? 'shadow-control.lock' : 'control.lock';
+}
 const OWNER_FILE = 'owner.json';
 const DAEMON_FILE = 'daemon.json';
 /**
@@ -35,16 +37,17 @@ const DAEMON_FILE = 'daemon.json';
  */
 export async function acquireDesktopLock(root, ownerId, options = {}) {
     await privateDirectory(root);
-    const directory = path.join(root, LOCK_NAME);
+    const lockName = desktopLockName(options.target);
+    const directory = path.join(root, lockName);
     const token = randomUUID();
     const content = JSON.stringify({ token, pid: process.pid, ownerId, createdAt: Date.now() });
     let recovered;
     for (let attempt = 0;; attempt++) {
-        if (await publishLock(root, directory, token, content))
+        if (await publishLock(root, lockName, token, content))
             break;
         if (attempt >= 2)
             throw new ComputerUseError('computer_busy', 'Another control session acquired the desktop at the same time; retry shortly.');
-        recovered = (await reclaimStaleLock(root, directory, token, options)) ?? recovered;
+        recovered = (await reclaimStaleLock(root, lockName, token, options)) ?? recovered;
     }
     const ownerFile = path.join(directory, OWNER_FILE);
     const daemonFile = path.join(directory, DAEMON_FILE);
@@ -69,7 +72,7 @@ export async function acquireDesktopLock(root, ownerId, options = {}) {
             else {
                 const staged = path.join(directory, `${DAEMON_FILE}.${randomUUID()}`);
                 await writeFile(staged, next, { flag: 'wx', mode: 0o600 });
-                await rename(staged, daemonFile);
+                await renameSettled(staged, daemonFile);
             }
             recordedDaemon = next;
         },
@@ -79,24 +82,25 @@ export async function acquireDesktopLock(root, ownerId, options = {}) {
             await assertOwned();
             // Move the verified lock out of the shared name first so no successor can observe a
             // half-deleted lock directory.
-            const retired = path.join(root, `.${LOCK_NAME}.${token}.released`);
-            await rename(directory, retired);
+            const retired = path.join(root, `.${lockName}.${token}.released`);
+            await renameSettled(directory, retired);
             released = true;
             await rm(retired, { recursive: true, force: true });
         },
     };
 }
-async function publishLock(root, directory, token, content) {
+async function publishLock(root, lockName, token, content) {
+    const directory = path.join(root, lockName);
     // POSIX rename replaces an empty directory; an empty lock left by an older client stays
     // fail-closed instead of being overwritten.
     if (await exists(directory))
         return false;
-    const staging = path.join(root, `.${LOCK_NAME}.${token}`);
+    const staging = path.join(root, `.${lockName}.${token}`);
     await mkdir(staging, { mode: 0o700 });
     try {
         await writeFile(path.join(staging, OWNER_FILE), content, { flag: 'wx', mode: 0o600 });
         try {
-            await rename(staging, directory);
+            await renameSettled(staging, directory, () => exists(directory));
             return true;
         }
         catch (error) {
@@ -111,7 +115,8 @@ async function publishLock(root, directory, token, content) {
     }
 }
 /** Returns recovery evidence, undefined when the lock vanished, or throws computer_busy. */
-async function reclaimStaleLock(root, directory, token, options) {
+async function reclaimStaleLock(root, lockName, token, options) {
+    const directory = path.join(root, lockName);
     const owner = await readOwner(directory);
     if (owner === null)
         return undefined;
@@ -139,20 +144,30 @@ async function reclaimStaleLock(root, directory, token, options) {
     const current = await readOwner(directory);
     if (!current || current.raw !== owner.raw)
         return undefined;
-    const stale = path.join(root, `.${LOCK_NAME}.${token}.stale`);
+    const stale = path.join(root, `.${lockName}.${token}.stale`);
+    // A Windows retry may outlive the stale owner: once another successor holds the lock under the
+    // shared name, stop retrying instead of moving that live lock away.
+    let replaced = false;
     try {
-        await rename(directory, stale);
+        await renameSettled(directory, stale, async () => {
+            const latest = await readOwner(directory).catch(() => owner);
+            replaced = latest?.raw !== owner.raw;
+            return replaced;
+        });
     }
     catch (error) {
-        if (error.code === 'ENOENT')
+        if (replaced || error.code === 'ENOENT')
             return undefined;
         throw error;
     }
     const moved = await readOwner(stale);
     if (!moved || moved.raw !== owner.raw) {
-        // Lost a reclaim race between the check and the move; hand the live lock back.
-        await rename(stale, directory).catch(() => undefined);
-        throw new ComputerUseError('computer_busy', 'Another control session acquired the desktop at the same time; retry shortly.');
+        // Lost a reclaim race between the check and the move; hand the live lock back with the same
+        // retries, never over a lock published again meanwhile.
+        const restored = await renameSettled(stale, directory, () => exists(directory)).then(() => undefined, (error) => error.code ?? 'unknown');
+        throw new ComputerUseError('computer_busy', restored === undefined
+            ? 'Another control session acquired the desktop at the same time; retry shortly.'
+            : `Another control session acquired the desktop at the same time, and its lock could not be moved back from ${stale} (${restored}). Quit the other MiniMax Computer Use task, then retry.`);
     }
     await rm(stale, { recursive: true, force: true });
     return { ownerId: owner.ownerId, pid: owner.pid, heldMs, daemonStopped };
@@ -205,6 +220,28 @@ async function readDaemon(directory) {
     }
     catch {
         return undefined;
+    }
+}
+const TRANSIENT_RENAME_CODES = new Set(['EPERM', 'EACCES', 'EBUSY']);
+/**
+ * Windows briefly denies renaming a freshly written file or directory while antivirus or the search
+ * indexer still holds a handle. Retries only those codes, only on Windows, for about 1.3s;
+ * `settled` reports a real conflict (such as an existing lock) that must not be retried.
+ */
+export async function renameSettled(from, to, settled) {
+    for (let delay = 10;; delay *= 2) {
+        try {
+            await rename(from, to);
+            return;
+        }
+        catch (error) {
+            const code = error.code ?? '';
+            if (process.platform !== 'win32' || !TRANSIENT_RENAME_CODES.has(code) || delay > 640)
+                throw error;
+            if (settled && (await settled()))
+                throw error;
+            await new Promise((resolve) => setTimeout(resolve, delay));
+        }
     }
 }
 async function exists(target) {

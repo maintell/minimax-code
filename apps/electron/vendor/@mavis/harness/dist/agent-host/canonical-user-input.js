@@ -92,7 +92,11 @@ const REQUEST_FIELDS = [
     'continuation',
     'continuationAfterFailedTurn',
 ];
-const CONTINUATION_FIELDS = ['resumeFrom'];
+const CONTINUATION_FIELDS = [
+    'resumeFrom',
+    'interruptedToolCalls',
+    'fromCompactionSummary',
+];
 /**
  * Establishes the one closed, detached public execution request accepted by
  * AgentHost. Validation and every downstream consumer use this same snapshot;
@@ -154,7 +158,35 @@ function snapshotContinuationField(value, executionMode) {
     if (resumeFrom !== 'tail' && resumeFrom !== 'pending-tool-calls') {
         throw new AgentHostUserInputValidationError('invalid-request');
     }
-    return { continuation: { resumeFrom } };
+    return {
+        continuation: { resumeFrom, ...snapshotInterruptedFields(value, resumeFrom === 'tail') },
+    };
+}
+/**
+ * Settling interrupted calls is a `tail` re-entry; a `pending-tool-calls` one runs them again.
+ * Only an interrupted run re-enters at an in-Turn compaction summary.
+ */
+function snapshotInterruptedFields(value, fromTail) {
+    const interrupted = optionalTrue(value.interruptedToolCalls);
+    const fromSummary = optionalTrue(value.fromCompactionSummary);
+    if (!interrupted) {
+        if (fromSummary)
+            throw new AgentHostUserInputValidationError('invalid-request');
+        return {};
+    }
+    if (!fromTail)
+        throw new AgentHostUserInputValidationError('invalid-request');
+    return fromSummary
+        ? { interruptedToolCalls: true, fromCompactionSummary: true }
+        : { interruptedToolCalls: true };
+}
+/** An optional flag that is either absent or exactly `true`. */
+function optionalTrue(value) {
+    if (value === undefined)
+        return false;
+    if (value !== true)
+        throw new AgentHostUserInputValidationError('invalid-request');
+    return true;
 }
 function snapshotExecutionDeadlineField(value) {
     if (value === undefined)

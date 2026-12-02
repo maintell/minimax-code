@@ -114,8 +114,11 @@ export function isBroadFileScan(pattern) {
     });
 }
 export async function isNarrowSearchRoot(searchRoot, defaultRoot, canonicalize = realpath) {
-    const canonicalOrResolved = async (path) => {
-        const resolved = resolve(path);
+    const resolvedSearch = resolve(searchRoot);
+    const resolvedDefault = resolve(defaultRoot);
+    if (resolvedSearch === resolvedDefault)
+        return false;
+    const canonicalOrResolved = async (resolved) => {
         try {
             return await canonicalize(resolved);
         }
@@ -124,8 +127,8 @@ export async function isNarrowSearchRoot(searchRoot, defaultRoot, canonicalize =
         }
     };
     const [searchCanonical, defaultCanonical] = await Promise.all([
-        canonicalOrResolved(searchRoot),
-        canonicalOrResolved(defaultRoot),
+        canonicalOrResolved(resolvedSearch),
+        canonicalOrResolved(resolvedDefault),
     ]);
     return resolve(searchCanonical) !== resolve(defaultCanonical);
 }

@@ -192,7 +192,9 @@ export class LocalPluginHooks {
         const handlers = this.coordinator.handlersForTurn(input.lease.sessionId, input.pluginHooks ?? []);
         const effectiveInput = withEffectivePluginHookHandlers(input, handlers);
         const admitted = await this.runAdmission(input, runtimeContext, handlers);
-        const transaction = this.bindAdmissionTransaction(input.lease.sessionId, admitted.transaction, localAdmissionReporter(input, handlers));
+        const transaction = this.bindAdmissionTransaction(input.lease.sessionId, admitted.transaction, this.config?.retainSessionEndReporter === false
+            ? undefined
+            : localAdmissionReporter(input, handlers));
         await emitLocalPluginHookWarnings({
             reporter: input.pluginHookEventReporter,
             sessionId: input.lease.sessionId,
@@ -282,8 +284,12 @@ export class LocalPluginHooks {
     reportSessionEnd(input) {
         const retained = this.sessionReporters.get(input.sessionId);
         this.sessionReporters.delete(input.sessionId);
-        if (!retained || !input.result)
+        if (!input.result)
             return;
+        if (!retained) {
+            this.logUnreportedSessionEnd(input.sessionId, input.result);
+            return;
+        }
         return emitLocalPluginHookWarnings({
             reporter: retained.reporter,
             sessionId: input.sessionId,
@@ -291,6 +297,16 @@ export class LocalPluginHooks {
             event: 'SessionEnd',
             result: input.result,
         });
+    }
+    /** Counts only: the output itself may carry Plugin text. */
+    logUnreportedSessionEnd(sessionId, result) {
+        if (this.config?.retainSessionEndReporter !== false)
+            return;
+        const diagnostics = result.diagnostics?.length ?? 0;
+        const systemMessage = Boolean(result.decision.systemMessage);
+        if (diagnostics === 0 && !systemMessage)
+            return;
+        this.config.logger?.warn({ sessionId, event: 'SessionEnd', diagnostics, systemMessage }, 'Plugin Hook SessionEnd output has no turn to report to.');
     }
     async endAllAfterBoundedAbort(enabledPluginNames, abortSession) {
         if (abortSession) {
@@ -347,7 +363,13 @@ function pluginHookObservability(config) {
                         }
                     },
                     onEvent: (event) => {
-                        const labels = { runtime, event: event.event, outcome: event.outcome };
+                        const labels = {
+                            runtime,
+                            event: event.event,
+                            outcome: event.outcome,
+                            // SessionStart 才有：区分新会话（startup）与换副本 / 恢复后的再次触发（resume）。
+                            ...(event.source ? { source: event.source } : {}),
+                        };
                         metrics.counter('plugin_hook_event_total', 1, labels);
                         metrics.histogram('plugin_hook_event_duration_ms', event.durationMs, labels);
                     },

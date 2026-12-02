@@ -10,10 +10,14 @@ const DEFAULT_DOWNLOAD_TIMEOUT_MS = 120_000;
 export class PluginSystemCloudTransportError extends Error {
     code;
     status;
-    constructor(code, message, status) {
+    business;
+    constructor(code, message, status, 
+    /** archon_biz `base_resp` rejection detail, present only for `BUSINESS_ERROR`. */
+    business) {
         super(message);
         this.code = code;
         this.status = status;
+        this.business = business;
         this.name = 'PluginSystemCloudTransportError';
     }
 }
@@ -36,30 +40,34 @@ export class PluginSystemCloudTransport {
     currentLane() {
         return this.options.laneGetter ? this.options.laneGetter() : this.options.lane;
     }
+    appVersionOf() {
+        return this.options.appVersion;
+    }
     async request(request) {
-        const auth = readAuth(resolveAuthContext(request, this.options.authContextGetter), request.auth);
-        const now = this.nowMs();
-        const route = buildRoute(request.path, request.query);
-        const publicParams = buildPublicParams({
-            now,
-            appVersion: this.options.appVersion,
-            userId: auth?.realUserID,
-        });
-        const signedPath = appendQuery(route, publicParams);
-        const body = request.method === 'POST'
-            ? {
-                ...(request.body ?? {}),
-                ...(auth ? { common_param: { user_id: auth.realUserID } } : {}),
-            }
-            : undefined;
-        const bodyText = body ? JSON.stringify(body) : '';
-        const signal = composeSignal(request.signal, request.timeoutMs ?? this.timeoutMs);
-        let response;
-        try {
+        const rawAuthContext = resolveAuthContext(request, this.options.authContextGetter);
+        const loginEpoch = rawAuthContext?.loginEpoch;
+        const auth = readAuth(rawAuthContext, request.auth);
+        const dispatchOnce = async (currentAuth, notifyDispatch) => {
+            const now = this.nowMs();
+            const route = buildRoute(request.path, request.query);
+            const publicParams = buildPublicParams({
+                now,
+                appVersion: this.appVersionOf(),
+                userId: currentAuth?.realUserID,
+            });
+            const signedPath = appendQuery(route, publicParams);
+            const body = request.method === 'POST'
+                ? {
+                    ...(request.body ?? {}),
+                    ...(currentAuth ? { common_param: { user_id: currentAuth.realUserID } } : {}),
+                }
+                : undefined;
+            const bodyText = body ? JSON.stringify(body) : '';
+            const signal = composeSignal(request.signal, request.timeoutMs ?? this.timeoutMs);
             const responsePromise = this.options.fetchImpl(joinUrl(this.options.baseUrl, signedPath), {
                 method: request.method,
                 headers: buildHeaders({
-                    auth,
+                    auth: currentAuth,
                     body,
                     bodyText,
                     now,
@@ -70,8 +78,18 @@ export class PluginSystemCloudTransport {
                 ...(bodyText ? { body: bodyText } : {}),
                 signal,
             });
-            request.onDispatch?.();
-            response = await responsePromise;
+            if (notifyDispatch)
+                request.onDispatch?.();
+            return responsePromise;
+        };
+        let response;
+        try {
+            response = await dispatchOnce(auth, true);
+            if (response.status === 401) {
+                const refreshedAuth = await this.refreshAuth(request, auth, loginEpoch);
+                if (refreshedAuth)
+                    response = await dispatchOnce(refreshedAuth, false);
+            }
         }
         catch (error) {
             throw transportFailure(error);
@@ -89,22 +107,45 @@ export class PluginSystemCloudTransport {
         assertBusinessSuccess(payload);
         return payload;
     }
-    async downloadToFile(url, targetPath, signal) {
+    async refreshAuth(request, previousAuth, loginEpoch) {
+        if (request.authContext !== undefined ||
+            !previousAuth?.accessToken ||
+            !this.options.authContextInvalidator ||
+            this.options.authContextGetter()?.loginEpoch !== loginEpoch) {
+            return undefined;
+        }
+        await this.options.authContextInvalidator(previousAuth.accessToken, loginEpoch);
+        const currentContext = this.options.authContextGetter();
+        if (currentContext?.loginEpoch !== loginEpoch)
+            return undefined;
+        const currentAuth = readAuth(currentContext, request.auth);
+        return currentAuth?.accessToken === previousAuth.accessToken ? undefined : currentAuth;
+    }
+    /**
+     * Streams a download into a new file. `maxBytes` bounds it and defaults to the package contract
+     * archive limit; a caller whose archives may be larger passes its own bound.
+     */
+    async downloadToFile(url, targetPath, signal, maxBytes = PLUGIN_PACKAGE_V1_LIMITS.maxArchiveBytes) {
         const parsed = parseDownloadUrl(url);
-        let response;
+        const deadline = new DownloadDeadline(this.downloadTimeoutMs, signal);
         try {
-            response = await this.options.fetchImpl(parsed, {
-                method: 'GET',
-                signal: composeSignal(signal, this.downloadTimeoutMs),
-            });
+            let response;
+            try {
+                response = await this.options.fetchImpl(parsed, { method: 'GET', signal: deadline.signal });
+            }
+            catch (error) {
+                throw transportFailure(error);
+            }
+            if (!response.ok || !response.body) {
+                throw new PluginSystemCloudTransportError('DOWNLOAD_HTTP_ERROR', `Plugin package download failed with HTTP ${response.status}`, response.status);
+            }
+            const announced = Number(response.headers.get('content-length'));
+            deadline.allowFor(Number.isFinite(announced) && announced > 0 ? announced : maxBytes);
+            await writeBoundedBody(response, targetPath, maxBytes);
         }
-        catch (error) {
-            throw transportFailure(error);
+        finally {
+            deadline.clear();
         }
-        if (!response.ok || !response.body) {
-            throw new PluginSystemCloudTransportError('DOWNLOAD_HTTP_ERROR', `Plugin package download failed with HTTP ${response.status}`, response.status);
-        }
-        await writeBoundedBody(response, targetPath);
     }
 }
 function resolveAuthContext(request, getter) {
@@ -196,6 +237,42 @@ function parseDownloadUrl(value) {
     }
     return parsed.toString();
 }
+/**
+ * How long one download may take. It starts as the transport's download timeout, which is the
+ * budget for an archive within the package contract limit. Once the response tells that more
+ * bytes are coming (its announced size, or the caller's bound when it announces none), the budget
+ * grows in proportion: a larger archive is held to the same minimum transfer rate, not to the
+ * same time. A download within the contract limit keeps exactly the timeout it always had.
+ */
+class DownloadDeadline {
+    timeoutMs;
+    signal;
+    controller = new AbortController();
+    startedAtMs = Date.now();
+    timer;
+    constructor(timeoutMs, signal) {
+        this.timeoutMs = timeoutMs;
+        this.timer = this.arm(timeoutMs);
+        this.signal = signal
+            ? AbortSignal.any([signal, this.controller.signal])
+            : this.controller.signal;
+    }
+    allowFor(expectedBytes) {
+        const scale = expectedBytes / PLUGIN_PACKAGE_V1_LIMITS.maxArchiveBytes;
+        if (!(scale > 1))
+            return;
+        clearTimeout(this.timer);
+        this.timer = this.arm(Math.ceil(this.timeoutMs * scale) - (Date.now() - this.startedAtMs));
+    }
+    clear() {
+        clearTimeout(this.timer);
+    }
+    arm(delayMs) {
+        const timer = setTimeout(() => this.controller.abort(new DOMException('The download timed out', 'TimeoutError')), Math.max(0, delayMs));
+        timer.unref?.();
+        return timer;
+    }
+}
 function composeSignal(signal, timeoutMs) {
     const timeout = AbortSignal.timeout(timeoutMs);
     return signal ? AbortSignal.any([signal, timeout]) : timeout;
@@ -209,12 +286,16 @@ function assertBusinessSuccess(payload) {
         return;
     const status = readNumber(base, 'status_code', 'statusCode');
     if (status !== undefined && status !== 0) {
-        throw new PluginSystemCloudTransportError('BUSINESS_ERROR', 'Plugin System Cloud request was rejected');
+        const statusMessage = base.status_message ?? base.statusMessage;
+        throw new PluginSystemCloudTransportError('BUSINESS_ERROR', 'Plugin System Cloud request was rejected', undefined, {
+            statusCode: status,
+            ...(typeof statusMessage === 'string' ? { statusMessage } : {}),
+        });
     }
 }
-async function writeBoundedBody(response, targetPath) {
+async function writeBoundedBody(response, targetPath, maxBytes) {
     const contentLength = Number(response.headers.get('content-length'));
-    if (Number.isFinite(contentLength) && contentLength > PLUGIN_PACKAGE_V1_LIMITS.maxArchiveBytes) {
+    if (Number.isFinite(contentLength) && contentLength > maxBytes) {
         throw new PluginSystemCloudTransportError('DOWNLOAD_TOO_LARGE', 'Plugin package exceeds the byte limit');
     }
     const reader = response.body?.getReader();
@@ -231,7 +312,7 @@ async function writeBoundedBody(response, targetPath) {
                 continue;
             }
             total += result.value.byteLength;
-            if (total > PLUGIN_PACKAGE_V1_LIMITS.maxArchiveBytes) {
+            if (total > maxBytes) {
                 await reader.cancel();
                 throw new PluginSystemCloudTransportError('DOWNLOAD_TOO_LARGE', 'Plugin package exceeds the byte limit');
             }

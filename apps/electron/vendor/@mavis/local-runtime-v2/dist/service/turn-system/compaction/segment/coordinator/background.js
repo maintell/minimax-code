@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { failureReason, generatedFields, generateRebuild, isTimeout } from '../rebuild-pipeline.js';
+import { failureDetail, failureReason, generatedFields, generateRebuild, isTimeout, } from '../rebuild-pipeline.js';
 import { traceSegmentCompaction } from '../trace.js';
 import { scheduleIdleTrace } from '../idle-trace.js';
 /**
@@ -149,6 +149,7 @@ export class SegmentBackgroundCompaction {
                 trigger,
                 outcome: 'failed',
                 reason: failureReason(error),
+                ...failureDetail(error),
                 background: true,
                 segmentId: current.segmentId,
                 coveredCount,

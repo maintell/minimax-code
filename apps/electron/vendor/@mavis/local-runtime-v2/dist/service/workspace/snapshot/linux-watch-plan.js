@@ -134,7 +134,8 @@ async function ignoredDirectories(root, paths, signal) {
     if (!paths.length)
         return new Set();
     const result = await git(['check-ignore', '--stdin', '-z'], root, {
-        input: paths.map((path) => `${path}/\0`).join(''),
+        // `./` keeps a name such as `:x` from being read as pathspec magic; output echoes it.
+        input: paths.map((path) => `./${path}/\0`).join(''),
         signal,
     });
     if (result.code !== 0 && result.code !== 1) {
@@ -143,7 +144,7 @@ async function ignoredDirectories(root, paths, signal) {
     return new Set(result.stdout
         .split('\0')
         .filter(Boolean)
-        .map((path) => path.replace(/\/$/u, '')));
+        .map((path) => path.replace(/^\.\//u, '').replace(/\/$/u, '')));
 }
 async function childDirectories(directory) {
     try {

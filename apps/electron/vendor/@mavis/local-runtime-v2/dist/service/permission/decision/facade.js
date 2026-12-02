@@ -35,7 +35,7 @@ import { applyAskGate } from './ask-gate.js';
 import { evaluateLocalPermissionCheck } from './checkers.js';
 import { expandMavisWholeToolRules } from './mavis-rule-expansion.js';
 import { registerMavisSplitToolCheckers } from './mavis-split-tool-checker.js';
-import { CLASSIFIER_SOURCES, emitDecisionMetrics, engineDecisionSource, fastAllowKind, permissionReasonLogFields, tagDecision, } from './decision-attribution.js';
+import { CLASSIFIER_SOURCES, decisionSourceOf, emitDecisionMetrics, engineDecisionSource, fastAllowKind, permissionReasonLogFields, tagDecision, } from './decision-attribution.js';
 import { evaluateNativeDeleteSafety, evaluatePosixTrashSafety, evaluateWindowsHardSafety, needsDeleteRewrite, runtimeCheckerShell, } from './runtime-safety.js';
 import { classifyDenySource, formatTimeoutSuffixSeconds, isOrdinaryFallbackAsk, mapClassifierRecommendation, resolveBoundaryDenial, resolveLocalPolicyAsk, serializeToolInput, } from './verdict-mapping.js';
 function readPermissionPolicyOwner(value) {
@@ -154,9 +154,9 @@ export class LocalPermissionFacade {
             finalVerdict,
             platform: this.deps.platform,
         });
-        // The card metric labels its mode with this same effective mode.
+        // The card metrics label mode and source with this same decision.
         return finalVerdict.behavior === 'ask'
-            ? { ...finalVerdict, permissionMode: rawMode }
+            ? { ...finalVerdict, permissionMode: rawMode, askSource: decisionSourceOf(verdict) }
             : finalVerdict;
     }
     /** Bash always carries a plan so execution keeps the shell this decision authorized. */

@@ -235,7 +235,7 @@ export class CoreBashTool {
             details: {
                 ...managedDetails,
                 status: readBashExecutionOutcome(managedDetails)?.status ?? 'completed',
-                task_id: managed.taskId,
+                ...(managed.taskId ? { task_id: managed.taskId } : {}),
             },
             ...(managed.isError ? { isError: true } : {}),
         }), foregroundTiming);

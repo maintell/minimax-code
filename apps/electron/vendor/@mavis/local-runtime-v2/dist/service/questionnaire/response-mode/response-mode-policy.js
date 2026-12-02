@@ -5,12 +5,15 @@ import { GOAL_SKIP_AUTO_SELECT_MS, } from '../../../infra/legacy-db/questionnair
  * Decides, when ask_user is called, whether this call creates a v2
  * questionnaire and whether it waits (sync) or returns at once (async).
  *
- * Enablement: Desktop (electron) runtime, a Turn that did not come from an IM
- * channel, a Session that is not a Mini App's, and the ordinary questionnaire
- * mode. Everything else keeps the legacy protocol untouched (no
- * response_mode). There is no feature switch. A Mini App gets the question from
- * its run result (`pendingQuestion`), which exists only once the Turn ends, so
- * a sync wait there would hold the Turn open with nobody able to answer.
+ * Enablement: Desktop (electron) runtime, a Session that is not a Mini App's,
+ * and the ordinary questionnaire mode. Everything else keeps the legacy
+ * protocol untouched (no response_mode). There is no feature switch. An
+ * IM-originated Turn is included: it asks a v2 questionnaire like any other
+ * Turn, and a late answer carries the chat the question came from (see
+ * `deliverV2Answer`), so it never joins a Turn that replies elsewhere. A Mini
+ * App gets the question from its run result (`pendingQuestion`), which exists
+ * only once the Turn ends, so a sync wait there would hold the Turn open with
+ * nobody able to answer.
  *
  * Policy: config is read now, not at Turn start, so a setting changed
  * mid-Turn applies to the next question. Plan comes from the Turn's session
@@ -27,8 +30,6 @@ export async function decideQuestionnaireResponseMode(deps, input) {
     };
     if (deps.responseModeEnabled !== true)
         return skip('not_desktop_runtime');
-    if (input.fromImChannel)
-        return skip('im_channel_turn');
     if (input.fromMiniAppSession === true)
         return skip('miniapp_session');
     if (mode !== 'questionnaire')

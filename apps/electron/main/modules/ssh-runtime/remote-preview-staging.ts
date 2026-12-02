@@ -1,13 +1,5 @@
-import { writeFile, rm, mkdtemp } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import path from "node:path";
 import { startSshPerfSpan, sshPerfPathKey, recordSshPerf } from "./perf";
-/**
- * Largest remote document staged for preview. Office documents well below this
- * still cost seconds on a bandwidth-capped SSH link, and anything larger is
- * better handled by downloading the file explicitly.
- */
-const MAX_STAGED_PREVIEW_BYTES = 64 * 1024 * 1024;
+import { isSafeRelativePath } from "./ssh-materialization-cache";
 /**
  * Materializes a remote SSH workspace file as a local file so the existing
  * document-preview pipeline can treat it as an ordinary local document.
@@ -89,40 +81,27 @@ export class SshRemotePreviewStaging {
         });
         if (!this.hasConsumers(attempt))
             return null;
-        const read = await this.options.registry.readWorkspaceFileBytes(input.runtimeId, input.workspaceDir, input.filePath, {
-            maxBytes: MAX_STAGED_PREVIEW_BYTES,
-            signal: attempt.controller.signal,
-        });
-        if (!read || !this.hasConsumers(attempt)) {
-            span.end({ outcome: 'error' });
-            return null;
-        }
-        span.mark('downloaded');
-        const existing = this.staged.get(key);
-        if (existing && read.revision !== undefined && existing.revision === read.revision) {
-            this.trackConsumers(attempt, existing);
-            span.end({ outcome: 'cached', bytes: read.bytes.byteLength });
-            return existing.source;
-        }
-        let dir;
+        let file = null;
         let published = false;
         try {
-            if (!this.hasConsumers(attempt))
+            file = await this.options.materialize({ ...input, signal: attempt.controller.signal });
+            if (!file || !this.hasConsumers(attempt)) {
+                span.end({ outcome: file ? 'cancelled' : 'error' });
                 return null;
-            dir = await (this.options.createStagingDir ?? defaultStagingDir)();
-            if (!this.hasConsumers(attempt))
-                return null;
-            const fileName = path.basename(input.filePath);
-            const target = path.join(dir, fileName);
-            // Owner-only: the staged copy is a verbatim reproduction of a private
-            // remote document sitting in a world-readable temp root.
-            await writeFile(target, read.bytes, { mode: 0o600 });
-            if (!this.hasConsumers(attempt))
-                return null;
-            const source = { workspaceDir: dir, filePath: fileName };
+            }
+            span.mark('downloaded');
+            const existing = this.staged.get(key);
+            // Only the very same cached copy is reused. A weak revision, or a copy the cache replaced
+            // after an app changed it, arrives in a new directory even when the revision is equal.
+            if (existing && existing.source.workspaceDir === file.dir) {
+                this.trackConsumers(attempt, existing);
+                span.end({ outcome: 'cached', bytes: file.sizeBytes });
+                return existing.source;
+            }
+            const source = { workspaceDir: file.dir, filePath: file.fileName };
             // Register ownership before publication; releaseSender must see a copy
-            // even in the microtask between writing it and resolving the caller.
-            const entry = { key, dir, source, revision: read.revision };
+            // even in the microtask between materializing it and resolving the caller.
+            const entry = { key, source, revision: file.revision, release: file.release };
             this.trackConsumers(attempt, entry);
             this.staged.set(key, entry);
             published = true;
@@ -130,7 +109,7 @@ export class SshRemotePreviewStaging {
             // remove a file still used by another preview, including in this window.
             if (existing && !this.isReferenced(existing))
                 await this.discard(existing);
-            span.end({ outcome: 'ok', bytes: read.bytes.byteLength });
+            span.end({ outcome: 'ok', bytes: file.sizeBytes });
             return source;
         }
         catch (error) {
@@ -139,8 +118,8 @@ export class SshRemotePreviewStaging {
             return null;
         }
         finally {
-            if (dir && !published)
-                await this.removeDirectory(dir);
+            if (file && !published)
+                await this.releaseQuietly(file.release);
         }
     }
     /** Revoke this renderer's pending work and copies without cancelling other consumers. */
@@ -201,11 +180,11 @@ export class SshRemotePreviewStaging {
     async discard(entry) {
         if (this.staged.get(entry.key) === entry)
             this.staged.delete(entry.key);
-        await this.removeDirectory(entry.dir);
+        await this.releaseQuietly(entry.release);
     }
-    async removeDirectory(dir) {
+    async releaseQuietly(release) {
         try {
-            await rm(dir, { recursive: true, force: true });
+            await release();
         }
         catch (error) {
             recordSshPerf('preview.stageRemoteSource.cleanupFailed', {
@@ -216,19 +195,3 @@ export class SshRemotePreviewStaging {
     }
 }
 
-function defaultStagingDir() {
-    return mkdtemp(path.join(tmpdir(), 'mcode-ssh-preview-'));
-}
-/**
- * The staged copy becomes its own workspace root, so a traversal segment would
- * let a renderer name a file outside the remote workspace it opened.
- */
-function isSafeRelativePath(value) {
-    if (!value || value.length > 4096)
-        return false;
-    if (/[\u0000-\u001f\u007f]/u.test(value))
-        return false;
-    if (path.isAbsolute(value))
-        return false;
-    return !value.split(/[\\/]/u).some((segment) => segment === '..');
-}

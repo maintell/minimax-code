@@ -1,5 +1,5 @@
 import { ipcRenderer } from "electron";
-import { isMiniAppHostErrorCode, parseMiniAppHostUIResponse, parseMiniAppHostUIState, parseMiniAppHostNavigationResponse, parseMiniAppHostNavigationState, readMiniAppHostOpenTarget, parseMiniAppHostOpenResponse } from "@mavis/shared/miniapp-surface";
+import { miniAppPageFailure, isMiniAppHostErrorCode, parseMiniAppHostUIResponse, parseMiniAppHostUIState, parseMiniAppHostNavigationResponse, parseMiniAppHostNavigationState, readMiniAppHostOpenTarget, parseMiniAppHostOpenResponse } from "@mavis/shared/miniapp-surface";
 const GET_STATE = 'miniapp:host-get-state';
 const SUBSCRIBE = 'miniapp:host-subscribe';
 const UNSUBSCRIBE = 'miniapp:host-unsubscribe';
@@ -8,10 +8,9 @@ const OPEN = 'miniapp:host-open';
 const READ_TIMEOUT_MS = 10000;
 const OPEN_TIMEOUT_MS = 65000;
 const isRecord = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
-// Electron drops custom properties when copying Error instances across contextBridge.
-// A plain rejection value preserves the public code without carrying a Host stack.
+// A page failure is a plain value carrying the stable code; see `miniAppPageFailure`.
 function failure(code) {
-    return { code, message: code };
+    return miniAppPageFailure(code);
 }
 async function invoke(channel, payload, timeoutMs = READ_TIMEOUT_MS) {
     let timer;
@@ -141,6 +140,10 @@ export function createMiniAppHostAPI(environment) {
             dispose();
     });
     return {
+        composer: {
+            // Only an individually confirmed draft append. Sent messages are never writable here.
+            append: (text) => environment.appendDraft(text),
+        },
         ui: {
             async getState() {
                 if (ended)

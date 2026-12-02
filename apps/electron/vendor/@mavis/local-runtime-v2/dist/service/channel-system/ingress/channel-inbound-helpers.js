@@ -5,6 +5,10 @@
  * channelContext literal of the v1 enqueue call.
  */
 import { imLogger as logger } from '@mavis/shared/local-runtime-logging/im-logger';
+import { LocalChannelRootlessError } from '../routing/rootless-route-resolver.js';
+import { checkChannelAccess, isP2pChat, } from '../access-control/access.js';
+import { channelImNewCreatedReceiptText, channelRouteBrokenReceiptText, imReceiptForRoute, imReceiptFromRouteError, keepImReceiptInternal, logImReceipt, } from '../delivery/channel-im-receipts.js';
+import { hashLocalChannelRequestId } from './channel-inbound-utils.js';
 /**
  * Translate a non-`allow` `checkChannelAccess` decision into the runner's
  * inbound shape. We deliberately do NOT send a chat reply on `deny`:
@@ -203,5 +207,136 @@ export async function handleChannelCompactCommand(input) {
         sessionId: route.sessionId,
         lane,
     };
+}
+/** Side-effect-free interactive action authorization shared by LocalChannelBridgeInfra. */
+export async function authorizeChannelInteractiveAction(input) {
+    const { ctx, targetSessionId } = input;
+    if (targetSessionId && !(await input.canDeliverToChannel(ctx, targetSessionId))) {
+        return { allowed: false, kind: 'coordinator', reason: 'channel-delivery-denied' };
+    }
+    const coordinatorDenied = await input.denyCoordinatorAccess(ctx);
+    if (coordinatorDenied) {
+        return {
+            allowed: false,
+            kind: 'coordinator',
+            reason: coordinatorDenied.accessDeniedReason ?? 'coordinator-owner-p2p-only',
+        };
+    }
+    if (!ctx.clientName?.trim() || !ctx.senderId?.trim()) {
+        return { allowed: false, kind: 'access_control', reason: 'missing_sender' };
+    }
+    const coordinator = await input.isCreatorGatedCoordinator(ctx);
+    if (input.accessControlStore) {
+        return evaluateInteractiveAccessPolicy(input.accessControlStore, {
+            ctx,
+            coordinator,
+            ownerStore: input.ownerStore,
+            bindingStore: input.bindingStore,
+        });
+    }
+    return evaluateLegacyInteractiveAccess(ctx, coordinator, input);
+}
+async function evaluateLegacyInteractiveAccess(ctx, coordinator, input) {
+    const access = await checkChannelAccess(ctx, undefined, new Map(), {
+        ...(input.ownerStore ? { ownerStore: input.ownerStore } : {}),
+        ...(input.requiresOwnerGate ? { requiresOwnerGate: input.requiresOwnerGate } : {}),
+        ...(coordinator ? { skipOwnerGate: true } : {}),
+        skipDedupCheck: true,
+        readOnlyOwnerCheck: true,
+    });
+    return access === 'allow'
+        ? { allowed: true }
+        : { allowed: false, kind: 'access_control', reason: 'not-owner-or-non-p2p' };
+}
+async function evaluateInteractiveAccessPolicy(accessControlStore, input) {
+    const { ctx, coordinator, ownerStore, bindingStore } = input;
+    const hasExplicitPolicy = await accessControlStore.hasExplicitPolicy(ctx.platform, ctx.clientName);
+    const decision = await accessControlStore.evaluate({
+        ctx,
+        skipMentionPolicy: true,
+        resolveOwnerSenderId: (clientName) => resolveInteractiveOwnerSenderId({
+            ctx,
+            clientName,
+            coordinator,
+            ownerStore,
+            bindingStore,
+            hasExplicitPolicy,
+        }),
+    });
+    if (decision.decision === 'allow')
+        return { allowed: true };
+    const reason = decision.reason ?? 'owner_only';
+    return { allowed: false, kind: 'access_control', reason: `access-control:${reason}` };
+}
+async function resolveInteractiveOwnerSenderId(input) {
+    const { ctx, clientName, coordinator, ownerStore, bindingStore, hasExplicitPolicy } = input;
+    const sender = ctx.senderId.trim();
+    if (!sender)
+        return undefined;
+    if (coordinator)
+        return sender;
+    const recorded = ownerStore
+        ? (await ownerStore.getOwner(clientName))?.ownerSenderId?.trim()
+        : undefined;
+    if (recorded || hasExplicitPolicy || !isP2pChat(ctx.chatType) || !bindingStore) {
+        return recorded || undefined;
+    }
+    return findUniqueBoundP2pSender(bindingStore, ctx, clientName, sender);
+}
+async function findUniqueBoundP2pSender(bindingStore, ctx, clientName, sender) {
+    const chatId = ctx.chatId.trim();
+    if (!chatId)
+        return undefined;
+    const bindings = await bindingStore.list();
+    const chatSenders = new Set();
+    for (const b of bindings) {
+        if (b.platform !== ctx.platform || b.clientName !== clientName || b.chatId !== chatId) {
+            continue;
+        }
+        const boundSender = b.senderId.trim();
+        if (boundSender)
+            chatSenders.add(boundSender);
+    }
+    return chatSenders.size === 1 && chatSenders.has(sender) ? sender : undefined;
+}
+/** Advanced-route success settle for /new: receipt + operator log + reply. */
+export function settleRootlessNewSuccess(settle) {
+    const { route, command, lane } = settle;
+    const imReceipt = imReceiptForRoute(route, 'CHANNEL_IM_NEW_CREATED', 'new_receipt', hashLocalChannelRequestId(settle.requestId));
+    logger.info({ ...settle.baseFields, outcome: 'ok', durationMs: Date.now() - settle.startedAt }, 'Channel /new advanced the concrete Session binding');
+    return keepImReceiptInternal({
+        handled: true,
+        command: command.name,
+        reply: route.imRoute
+            ? channelImNewCreatedReceiptText()
+            : `New session created: ${route.sessionId}`,
+        route,
+        ...(route.sessionId ? { sessionId: route.sessionId } : {}),
+        ...(imReceipt ? { imReceipt } : {}),
+        lane,
+    });
+}
+/** Route-validation failures on /new become localized receipts, not throws. */
+export function rootlessNewErrorReceipt(receipt) {
+    const { ctx, command, lane, requestId, error } = receipt;
+    if (!(error instanceof LocalChannelRootlessError))
+        return undefined;
+    const imReceipt = imReceiptFromRouteError(error, 'route_validation', hashLocalChannelRequestId(requestId));
+    if (!imReceipt)
+        return undefined;
+    logImReceipt({
+        ctx,
+        receipt: imReceipt,
+        outcome: 'receipt_generated',
+        message: '[im-guard] IM /new route validation failed; generated receipt',
+    });
+    return keepImReceiptInternal({
+        handled: true,
+        command: command.name,
+        reply: channelRouteBrokenReceiptText(ctx.platform, error.code),
+        ...(imReceipt.sessionId ? { sessionId: imReceipt.sessionId } : {}),
+        imReceipt,
+        lane,
+    });
 }
 //# sourceMappingURL=channel-inbound-helpers.js.map

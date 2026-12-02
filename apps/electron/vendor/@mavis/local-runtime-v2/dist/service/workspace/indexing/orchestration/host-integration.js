@@ -17,6 +17,7 @@ export function createWorkspaceIndexingHostSubsystem(options) {
     const remoteClient = options.workspaceIndexingRemoteClient ??
         new LocalWorkspaceIndexingRemoteClient({
             authContextGetter: options.authContextGetter,
+            authContextInvalidator: options.authContextInvalidator,
             routingContextGetter: options.routingContextGetter,
             fetchImpl: options.fetchImpl,
         });

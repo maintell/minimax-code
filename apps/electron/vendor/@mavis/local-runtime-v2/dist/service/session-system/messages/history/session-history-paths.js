@@ -1,4 +1,5 @@
 import { lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { lstat, readFile } from 'node:fs/promises';
 import { isAbsolute, join, posix, relative, win32 } from 'node:path';
 export function ensureResolvedSessionHistoryPaths(paths, session) {
     mkdirSync(paths.sessionDir, { recursive: true, mode: 0o700 });
@@ -120,12 +121,35 @@ function assertManifestIdentity(path, session) {
     catch (error) {
         throw new Error(`Invalid Session history manifest: ${path}`, { cause: error });
     }
-    if (value === null ||
-        typeof value !== 'object' ||
-        Reflect.get(value, 'sessionId') !== session.sessionId ||
-        Reflect.get(value, 'createdAtMs') !== session.createdAtMs) {
+    const identity = manifestIdentity(value);
+    if (identity?.sessionId !== session.sessionId || identity.createdAtMs !== session.createdAtMs) {
         throw new Error(`Session history manifest identity mismatch: ${path}`);
     }
+}
+/** Bounded read for retention; malformed or linked manifests never authorize deletion. */
+export async function readSessionHistoryManifestIdentity(path) {
+    try {
+        const info = await lstat(path);
+        if (!info.isFile() || info.size > 64 * 1024)
+            return undefined;
+        return manifestIdentity(JSON.parse(await readFile(path, 'utf8')));
+    }
+    catch {
+        return undefined;
+    }
+}
+function manifestIdentity(value) {
+    if (!value || typeof value !== 'object')
+        return undefined;
+    const sessionId = Reflect.get(value, 'sessionId');
+    const createdAtMs = Reflect.get(value, 'createdAtMs');
+    return typeof sessionId === 'string' &&
+        sessionId.trim() !== '' &&
+        typeof createdAtMs === 'number' &&
+        Number.isSafeInteger(createdAtMs) &&
+        createdAtMs >= 0
+        ? { sessionId, createdAtMs }
+        : undefined;
 }
 function isRegularFile(path) {
     try {

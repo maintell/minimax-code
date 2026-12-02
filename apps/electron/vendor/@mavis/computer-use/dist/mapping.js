@@ -166,19 +166,17 @@ export function validateClickAction(payload, platform = process.platform) {
     }
 }
 /**
- * On macOS 14 and earlier, CUA's background pixel route activates the target
- * through SkyLight without raising it, and that private call crashes the
- * native component (trycua/cua#2688). Refuse it before any input is sent;
- * element_token clicks and explicit foreground delivery use other routes.
+ * On macOS 14 and earlier, a background drag neither reaches the target
+ * content nor keeps the target window in place: the window is moved to the
+ * top-left of the screen (verified on 14.6 with TextEdit and Chrome). Refuse
+ * it before any input is sent; foreground delivery uses another route.
  */
-export function assertBackgroundPointerSupported(name, payload, platform = process.platform, darwinRelease = osRelease()) {
+export function assertBackgroundDragSupported(payload, platform = process.platform, darwinRelease = osRelease()) {
     if (platform !== 'darwin' || payload.delivery_mode !== 'background')
         return;
     if (Number.parseInt(darwinRelease, 10) >= 24)
         return;
-    if (name === 'click' && payload.x === undefined && payload.y === undefined)
-        return;
-    throw new Error('computer_background_pointer_unsupported: no input was sent. Background coordinate clicks and drags are unavailable on this macOS version. For a click, use the full element_token of the target from the latest computer_app_state with background delivery. Otherwise, unless the user requires background-only, tell the user which app will take focus and retry the same window_ref and coordinates with delivery_mode:"foreground". Do not retry background x/y.');
+    throw new Error('computer_background_drag_unsupported: no input was sent. Background drags are unavailable on this macOS version. Prefer set_value for sliders and other value controls; otherwise, unless the user requires background-only, tell the user which app will take focus and retry the same drag with delivery_mode:"foreground". Do not retry with background delivery.');
 }
 export async function mapRequestToCuaTool(runtime, request, signal) {
     // The SDK keeps an implicit transport session when callers omit `session`.
@@ -196,6 +194,13 @@ export async function mapRequestToCuaTool(runtime, request, signal) {
             if (payload[field] === null)
                 delete payload[field];
         }
+    }
+    if (process.platform === 'linux' &&
+        payload.delivery_mode === undefined &&
+        ['click', 'drag', 'type', 'key', 'select_text', 'scroll'].includes(request.kind)) {
+        // X11 has no focus-free input backend: the driver refuses background delivery and
+        // can only send real input to the globally focused window.
+        payload.delivery_mode = 'foreground';
     }
     if (['click', 'type', 'key', 'select_text', 'scroll'].includes(request.kind) &&
         typeof payload.element_token === 'string' &&
@@ -324,12 +329,11 @@ export async function mapRequestToCuaTool(runtime, request, signal) {
             const mappedClick = await withWindowTarget(runtime, clickPayload.click_count !== undefined
                 ? { ...clickPayload, count: clickPayload.click_count }
                 : clickPayload, signal);
-            assertBackgroundPointerSupported('click', mappedClick);
             return { name: 'click', payload: mappedClick };
         }
         case 'drag': {
             const mappedDrag = await withWindowTarget(runtime, payload, signal);
-            assertBackgroundPointerSupported('drag', mappedDrag);
+            assertBackgroundDragSupported(mappedDrag);
             return { name: 'drag', payload: mappedDrag };
         }
         case 'type':
@@ -367,7 +371,15 @@ export async function mapRequestToCuaTool(runtime, request, signal) {
                 };
                 payload.key = arrows[payload.key.toLowerCase()] ?? payload.key;
             }
-            return { name: 'press_key', payload: await withWindowTarget(runtime, payload, signal) };
+            try {
+                return { name: 'press_key', payload: await withWindowTarget(runtime, payload, signal) };
+            }
+            catch (error) {
+                const shortcut = windowlessShortcut(payload, error);
+                if (!shortcut)
+                    throw error;
+                return { name: 'press_key', payload: shortcut };
+            }
         }
         case 'scroll':
             // The native count is wheel notches/key repetitions, never screenshot pixels.
@@ -557,7 +569,11 @@ function normalizeModifier(value) {
     if (typeof value !== 'string')
         return value;
     const normalized = value.trim().toLowerCase();
-    if (['meta', 'command', 'commandleft', 'cmd'].includes(normalized))
+    const metaKey = ['meta', 'command', 'commandleft', 'cmd'].includes(normalized);
+    // X11 names the Windows/Meta key Super; the schema's `win` spelling means the same key there.
+    if (process.platform === 'linux' && (metaKey || normalized === 'win'))
+        return 'super';
+    if (metaKey)
         return process.platform === 'darwin' ? 'cmd' : 'win';
     if (['control', 'controlleft', 'ctrl'].includes(normalized))
         return 'ctrl';
@@ -571,6 +587,35 @@ function normalizeModifier(value) {
 }
 function platformPrimaryModifier() {
     return process.platform === 'darwin' ? 'cmd' : 'ctrl';
+}
+/**
+ * A Command shortcut addressed by pid alone to a macOS app that has no window.
+ * The driver runs the enabled menu command behind the shortcut without
+ * activating the app (New Window for an app that launched with none) and
+ * refuses any other key, so this is the only input forwarded without a window.
+ */
+function windowlessShortcut(payload, error) {
+    if (process.platform !== 'darwin')
+        return undefined;
+    if (!(error instanceof Error) || error.message !== 'computer_window_not_found')
+        return undefined;
+    if (payload.delivery_mode === 'foreground' || payload.scope === 'desktop')
+        return undefined;
+    const selectors = [
+        'window_ref',
+        'windowRef',
+        'window_id',
+        'windowId',
+        'element_index',
+        'element_token',
+    ];
+    if (selectors.some((key) => payload[key] != null && payload[key] !== ''))
+        return undefined;
+    const shortcut = pick(payload, ['session', 'pid', 'key', 'modifiers']);
+    normalizeModifierFields(shortcut);
+    if (!Array.isArray(shortcut.modifiers) || !shortcut.modifiers.includes('cmd'))
+        return undefined;
+    return { ...shortcut, delivery_mode: 'background' };
 }
 async function resolveWindowTarget(runtime, payload, signal) {
     const direct = resolveWindowTargetSync(payload, false);

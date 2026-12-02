@@ -8,7 +8,7 @@ export { BACKGROUND_CADENCE_REMINDER_CUSTOM_TYPE, BACKGROUND_TASK_READ_SETTLEMEN
 export { projectBackgroundHistory } from './algorithm/background-cadence.js';
 export { buildCheckpointMessage, validateCheckpointGeneration, } from './algorithm/checkpoint-format.js';
 export { compactContext, } from './algorithm/compact-context.js';
-export { readGenuineUserQueryText } from './algorithm/genuine-user-query.js';
+export { isGenuineUserInput, readGenuineUserQueryText } from './algorithm/genuine-user-query.js';
 export { TODO_REMINDER_CUSTOM_TYPE, projectTodoHistory } from './algorithm/todo-cadence.js';
 export { CheckpointImageFileWriter, } from './algorithm/checkpoint-image-file-writer.js';
 export { TOOL_OUTPUT_READABLE_FORMAT, boundedTextChunks, hasLineExceedingReadLimit, readableArtifactLines, toolOutputArtifactNames, toolOutputImageArtifactName, } from './execution/tool-output-artifact-format.js';

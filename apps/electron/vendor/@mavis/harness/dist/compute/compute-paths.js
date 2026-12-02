@@ -6,9 +6,9 @@
 import { Buffer } from 'node:buffer';
 import { posix } from 'node:path';
 /** 单次 readFile 的上限，与 cloud-sandbox 文件 RPC 一致。 */
-const READ_CHUNK_BYTES = 8 * 1024 * 1024;
+export const READ_CHUNK_BYTES = 8 * 1024 * 1024;
 /** 整文件读取的上限；更大的文件让模型改用 bash 的 head / sed 分段查看。 */
-const MAX_WHOLE_FILE_BYTES = 32 * 1024 * 1024;
+export const MAX_WHOLE_FILE_BYTES = 32 * 1024 * 1024;
 /** 相对路径以 `root` 为基准，结果为规范化的 POSIX 绝对路径。 */
 function resolveComputePath(root, input) {
     return posix.resolve(root, input);
@@ -16,6 +16,9 @@ function resolveComputePath(root, input) {
 /** 带 errno 风格 `code` 的错误；pi 的 mutation queue 按 ENOENT / ENOTDIR 识别缺失路径。 */
 export function computeFsError(code, message) {
     return Object.assign(new Error(`${code}: ${message}`), { code });
+}
+export function wholeFileReadLimitError(path) {
+    return new Error(`${path} exceeds the ${MAX_WHOLE_FILE_BYTES / 1024 / 1024} MiB read limit; use bash (head, tail, sed -n) to inspect it in parts`);
 }
 /** `reservedDirs` 相对 `root`，对 agent 工具不可见、不可写。 */
 export function createReservedPathGuard(root, reservedDirs = []) {
@@ -28,6 +31,8 @@ export function createReservedPathGuard(root, reservedDirs = []) {
         return reserved.some((dir) => normalized === dir || normalized.startsWith(`${dir}/`));
     };
     return {
+        hasReserved: reserved.length > 0,
+        reservedDirs: reserved,
         isReserved,
         assertAllowed(absolutePath) {
             if (isReserved(absolutePath)) {

@@ -2,6 +2,39 @@ import { createHash } from 'node:crypto';
 import { MsgType, RespDataType, Role, ToolCallStatus, } from '@mavis/agent-core/protocol/agent-message';
 import { isAbandonedStreamClosingEvent, isAbandonedStreamClosingMessage, RuntimeEventType, } from '@mavis/agent-core/protocol';
 import { readPtcChildTools } from '../execution/ptc/catalog.js';
+const abortInitiators = new WeakMap();
+/**
+ * Records who asked for an abort, beside the reason the signal itself carries. The reason
+ * keeps selecting every side effect; the initiator reaches the eval terminal fact, and the
+ * local runtime reads it to tell a stop the user made from one Bunny made under the same
+ * `user_stop` reason (the Session's stop source). Call it before aborting the signal's controller.
+ */
+export function noteAbortInitiator(signal, initiator) {
+    if (initiator.length > 0)
+        abortInitiators.set(signal, initiator);
+}
+/**
+ * Names what ended an aborted Turn. A fired abort signal wins and gives its reason; with
+ * no signal the cause is read from the Turn's output.
+ */
+export function describeEvalTurnAbort(input) {
+    const { signal } = input;
+    if (signal?.aborted) {
+        const reason = signal.reason;
+        const initiator = abortInitiators.get(signal);
+        return {
+            abortSource: typeof reason === 'string' && reason.length > 0 ? reason : 'unknown',
+            ...(initiator ? { abortInitiator: initiator } : {}),
+        };
+    }
+    if (input.retracted)
+        return { abortSource: 'retracted' };
+    if (input.networkStopped)
+        return { abortSource: 'network_stopped' };
+    if (input.replyWithdrawn)
+        return { abortSource: 'reply_withdrawn' };
+    return { abortSource: 'unknown' };
+}
 /** Keeps eval capture fail-open around the native V2 runner. */
 export async function runWithLocalEvalReporter(factory, input, execute, logger) {
     const localCapture = input.computerUseCapture;
@@ -21,21 +54,36 @@ export async function runWithLocalEvalReporter(factory, input, execute, logger) 
     }
     try {
         const result = await execute(reportedInput);
-        finishTurn(reporter, evalOutcome(result), logger);
+        finishTurn(reporter, evalTurnOutcome(result, input.signal), logger);
         await localCapture?.seal();
         return result;
     }
     catch (error) {
-        failTurn(reporter, error, Boolean(input.signal?.aborted), logger);
+        finishTurn(reporter, evalTurnErrorOutcome(error, input.signal), logger);
         await localCapture?.seal();
         throw error;
     }
 }
-/** 整轮撤回、网络软停、只删了最后一条回复：本轮都没有可用的回答，按 aborted 记。 */
-function evalOutcome(result) {
-    return result.retracted || result.networkStopped || result.replyWithdrawn === true
-        ? { ...result.outcome, status: 'aborted' }
-        : result.outcome;
+/**
+ * The eval outcome of a Turn that returned. 整轮撤回、网络软停、只删了最后一条回复：本轮都没有
+ * 可用的回答，按 aborted 记；aborted 的结果带上中断来源。Both Turn runners call this, so the
+ * rule lives here only.
+ */
+export function evalTurnOutcome(result, signal) {
+    const withdrawn = result.retracted === true || result.networkStopped === true || result.replyWithdrawn === true;
+    if (!withdrawn && normalizeOutcomeStatus(result.outcome.status) !== 'aborted') {
+        return result.outcome;
+    }
+    return {
+        ...result.outcome,
+        status: 'aborted',
+        abort: describeEvalTurnAbort({
+            signal,
+            retracted: result.retracted,
+            networkStopped: result.networkStopped,
+            replyWithdrawn: result.replyWithdrawn,
+        }),
+    };
 }
 function isComputerUseTurn(input) {
     return (input.computerUseCapture !== undefined ||
@@ -91,16 +139,19 @@ function finishTurn(reporter, outcome, logger) {
         reporter?.finishTurn({
             status: normalizeOutcomeStatus(outcome.status),
             ...(outcome.errorMessage ? { error: outcome.errorMessage } : {}),
+            ...outcome.abort,
         });
     });
 }
-function failTurn(reporter, error, aborted, logger) {
-    capture(logger, 'finish_turn', () => {
-        reporter?.finishTurn({
-            status: aborted ? 'aborted' : 'failed',
-            error: error instanceof Error ? error.message : String(error),
-        });
-    });
+/**
+ * The eval outcome of a Turn that threw: aborted, with what ended it, when its signal
+ * fired, and failed otherwise. Both Turn runners call this, like evalTurnOutcome().
+ */
+export function evalTurnErrorOutcome(error, signal) {
+    const errorMessage = error instanceof Error ? error.message : String(error);
+    if (!signal?.aborted)
+        return { status: 'failed', errorMessage };
+    return { status: 'aborted', errorMessage, abort: describeEvalTurnAbort({ signal }) };
 }
 function withReporter(input, reporter, logger) {
     const observation = {

@@ -1,5 +1,5 @@
 /**
- * Element catalog (two.md §6): ten elements, all in the core tier. Only leaf elements take
+ * Element catalog (two.md §6): thirteen elements, all in the core tier. Only leaf elements take
  * callbacks; `Box` has no callback prop and clickable rows use `Button` with `variant="plain"`.
  *
  * This is the wire side of the catalog: element metadata, presentation fields and `Handle`-typed
@@ -17,6 +17,9 @@ export const ELEMENT_NAMES = [
     'Select',
     'Switch',
     'Spinner',
+    'Progress',
+    'Link',
+    'Svg',
 ];
 export const ELEMENT_CATALOG = Object.freeze({
     Box: { callbacks: [], children: 'nodes' },
@@ -29,8 +32,31 @@ export const ELEMENT_CATALOG = Object.freeze({
     Select: { callbacks: ['onSelect'], children: 'none' },
     Switch: { callbacks: ['onChange'], children: 'none' },
     Spinner: { callbacks: [], children: 'none' },
+    Progress: { callbacks: [], children: 'none' },
+    Link: { callbacks: [], children: 'text' },
+    Svg: { callbacks: [], children: 'none' },
 });
 export function isElementName(value) {
     return typeof value === 'string' && Object.prototype.hasOwnProperty.call(ELEMENT_CATALOG, value);
 }
+/**
+ * The most markup one `Svg` may carry, counted as JS `String.length` (UTF-16 code units). It is the
+ * `Svg.source` cap of its own, not the text cap other props share, and the tree validator's alone
+ * (the author test's and the renderer's), so a drawing is never accepted on one side and refused on
+ * the other. The tree's byte cap still applies to the tree as a whole, at the Worker exit too.
+ */
+export const SVG_SOURCE_MAX = 131_072;
+/** The largest `Svg.width` / `Svg.height`, in CSS pixels. */
+export const SVG_SIZE_MAX = 4096;
+/**
+ * Nodes one drawing may hold: its elements and non-blank text nodes plus the elements every `use`
+ * clones. With `use` reaching only a subtree free of `use` (depth one), this bounds what the image
+ * instantiates, not only what the author wrote.
+ */
+export const SVG_NODE_MAX = 5_000;
+/**
+ * Elements one `marker` may hold, counting what every `use` in it clones. A marker is drawn once per
+ * vertex of each path that names it, which `SVG_NODE_MAX` does not see.
+ */
+export const SVG_MARKER_NODE_MAX = 16;
 //# sourceMappingURL=catalog.js.map

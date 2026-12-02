@@ -12,6 +12,7 @@ import { windowManager } from "../../windows/manager";
 import { isAutoUpdateEnabled, isNativeUpdateReady, setUpdateStatus, setCachedUpdateInfo, setNativeUpdateReady, setCachedProgress, markUpdateDownloaded, resetTempFlags, getRetryCount, getMaxRetryCount, incrementRetryCount, resetRetryCount } from "./state";
 import { isPendingUpdateCheck } from "./pending-check";
 import { triggerNativeUpdaterFetch, settleNativeUpdaterFetch } from "./native-fetch";
+import { recordInstalledUpdateDownload } from "./installed-cache-electron";
 /**
  * Prime the macOS Squirrel.Mac native update right after the electron-updater
  * zip finishes downloading.
@@ -130,6 +131,9 @@ export function setupAutoUpdaterEvents() {
         // electron-updater passes UpdateDownloadedEvent which extends UpdateInfo
         // with a `downloadedFile` property containing the absolute path.
         const downloadedFile = info.downloadedFile;
+        if (downloadedFile) {
+            void recordInstalledUpdateDownload(downloadedFile, info.version);
+        }
         logger.info(`[Updater] 更新下载完成: ${info.version}, file: ${downloadedFile || 'unknown'}`);
         setUpdateStatus('downloaded');
         markUpdateDownloaded(downloadedFile);

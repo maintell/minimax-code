@@ -1,4 +1,5 @@
 import { isCoordinatorAgent } from '@mavis/shared/agent-coordination';
+import { TASK_SUGGESTION_TOOL_NAME } from '@mavis/shared/task-suggestions';
 import { coordinatorToolDefinition } from '@mavis/agent-tools/tool-policy';
 import { BUNNY_SPACE_TOOL_NAMES, coordinatorHiddenToolNames, } from '@mavis/agent-tools/namespaced-tools';
 const SEND_TO_USER_TOOL = 'send_to_user';
@@ -24,12 +25,15 @@ const COORDINATOR_ONLY_TOOL_NAMES = new Set([
  * Tools a coordinator never needs, whatever its declaration says. Deploying a site,
  * authoring a model access extension and keeping an in-turn todo list are execution
  * work: the coordinator dispatches them like any other task instead of running them
- * itself, so the definitions only cost it context. Every other Agent keeps all three.
+ * itself, so the definitions only cost it context. A task suggestion card would start such
+ * work in a new session of the coordinator's own Agent, which could only dispatch it again.
+ * Every other Agent keeps all four.
  */
 const COORDINATOR_DROPPED_TOOL_NAMES = new Set([
     'website_deploy',
     'model_access_extension',
     'todowrite',
+    TASK_SUGGESTION_TOOL_NAME,
 ]);
 const COORDINATOR_INLINE_CRON_TOOL_NAMES = new Set([
     'cron_create',

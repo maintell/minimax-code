@@ -18,6 +18,30 @@ export function hostWithholdsMiniApp(hostVersion, requirement) {
         return false;
     return !satisfiesMcodeEngine(hostVersion, requirement);
 }
+/**
+ * The version a Host answers `engines.mcode` with. A build that carries the Mini App contract
+ * code is at least as capable as the release that first ships it, even while its app version
+ * still lags behind (preview and dev builds between releases): the later of the two wins. An
+ * app version the gate cannot parse is returned as is, so it keeps not gating.
+ */
+export function laterHostVersion(appVersion, contractVersion) {
+    const app = parseHostVersionCore(appVersion);
+    const contract = parseHostVersionCore(contractVersion);
+    if (!app || !contract)
+        return appVersion;
+    return compareCores(contract, app) > 0 ? contractVersion : appVersion;
+}
+function compareCores(left, right) {
+    const [leftMajor, leftMinor, leftPatch] = left;
+    const [rightMajor, rightMinor, rightPatch] = right;
+    if (leftMajor !== rightMajor)
+        return leftMajor < rightMajor ? -1 : 1;
+    if (leftMinor !== rightMinor)
+        return leftMinor < rightMinor ? -1 : 1;
+    if (leftPatch !== rightPatch)
+        return leftPatch < rightPatch ? -1 : 1;
+    return 0;
+}
 function satisfiesMcodeEngine(hostVersion, requirement) {
     const required = parseMcodeEngineRequirement(requirement);
     const host = parseHostVersionCore(hostVersion);

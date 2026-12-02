@@ -22,6 +22,20 @@ export function readRuntimeBrowserUseConfig(config, env = process.env) {
 export function ownsElectronRuntimeCapabilities(runtimeOwnerKind) {
     return runtimeOwnerKind === undefined || runtimeOwnerKind === 'electron';
 }
+/**
+ * Desktop conversation features (plugin recommendation cards) also run in the SSH app-server,
+ * whose DesktopService client is Desktop; CLI/TUI owners keep their own surfaces.
+ */
+export function ownsDesktopConversationCapabilities(runtimeOwnerKind) {
+    return ownsElectronRuntimeCapabilities(runtimeOwnerKind) || runtimeOwnerKind === 'app-server';
+}
+/**
+ * Memory V2 (store under this Runtime's dataDir, recall, capture, memory tools) also runs in the
+ * SSH app-server, which declares it to Desktop as `memory.v2`; CLI/TUI owners do not assemble it.
+ */
+export function ownsMemoryV2RuntimeCapabilities(runtimeOwnerKind) {
+    return ownsElectronRuntimeCapabilities(runtimeOwnerKind) || runtimeOwnerKind === 'app-server';
+}
 /** Cron and other scheduled owners also run in the headless app-server. */
 export function ownsScheduledRuntimeCapabilities(runtimeOwnerKind) {
     return ownsElectronRuntimeCapabilities(runtimeOwnerKind) || runtimeOwnerKind === 'app-server';

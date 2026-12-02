@@ -1,4 +1,5 @@
 import { isLaunchpadCommand } from '@mavis/shared/miniapp-launchpad';
+import { ownsMiniAppLaunchpad } from '../../service/miniapp/index.js';
 export class MiniAppLaunchpadApplication {
     application;
     accountId;
@@ -52,6 +53,34 @@ export class MiniAppLaunchpadApplication {
     listMiniAppLaunchpad(req) {
         return this.dispatch({ action: 'list' }, req.expectedAccountId);
     }
+    async reviewMiniAppSuggestion(req) {
+        const result = await this.dispatch({
+            action: 'suggestion-expose',
+            requestId: req.requestId,
+            sessionId: req.sessionId,
+            sourceMessageId: req.sourceMessageId,
+            ...(req.prepareOnly ? { prepareOnly: true } : {}),
+        }, req.expectedAccountId);
+        return result.ok ? { ok: true, admitted: result.suggestion?.admitted === true } : result;
+    }
+    async dismissMiniAppSuggestion(req) {
+        return this.dispatch({ action: 'suggestion-dismiss', requestId: req.requestId }, req.expectedAccountId);
+    }
+    async cancelMiniAppSuggestion(req) {
+        return this.dispatch({ action: 'suggestion-cancel', requestId: req.requestId }, req.expectedAccountId);
+    }
+    /**
+     * Settles the creation a Session builds after one of its Turns ended. Only
+     * the signed-in account's creations are read: without one, or when that
+     * account has no creation on the Session (`invalid_request`), nothing
+     * happens and the next Launchpad read reconciles as before.
+     */
+    async reconcileSession(sessionId) {
+        const accountId = this.accountId()?.trim();
+        if (!accountId)
+            return;
+        await this.application.request({ accountId, command: { action: 'creation-get', sessionId } });
+    }
     async dispatch(command, expectedAccountId) {
         const accountId = this.accountId()?.trim();
         if (!accountId || expectedAccountId !== accountId)
@@ -65,15 +94,15 @@ export class MiniAppLaunchpadApplication {
 }
 /** Only Electron owns this capability; authentication remains Runtime-owned. */
 export function createMiniAppLaunchpadService(runtimeOwnerKind, launchpad, getAuth) {
-    if (runtimeOwnerKind !== 'electron')
+    if (!ownsMiniAppLaunchpad(runtimeOwnerKind))
         return {};
     return {
-        miniAppLaunchpad: new MiniAppLaunchpadApplication(launchpad, () => {
-            const auth = getAuth();
-            return auth?.authState === 'pending' || auth?.authState === 'logged_out'
-                ? undefined
-                : auth?.realUserID;
-        }),
+        miniAppLaunchpad: new MiniAppLaunchpadApplication(launchpad, () => miniAppAccountId(getAuth())),
     };
+}
+export function miniAppAccountId(auth) {
+    if (auth?.authState === 'pending' || auth?.authState === 'logged_out')
+        return undefined;
+    return auth?.realUserID?.trim() || undefined;
 }
 //# sourceMappingURL=miniapp-launchpad-application.js.map

@@ -78,15 +78,45 @@ export function buildMiddleDeletionCandidate(messages, fits) {
     const closures = buildHistoryClosures(messages);
     const protectedClosures = collectProtectedClosures(messages, closures);
     const deletionOrder = middleOutOrder(closures.flatMap((_closure, index) => (protectedClosures.has(index) ? [] : [index])));
-    const removedIndexes = new Set();
-    for (const closureIndex of deletionOrder) {
-        closures[closureIndex]?.messageIndexes.forEach((index) => removedIndexes.add(index));
-        const candidate = messages.filter((_message, index) => !removedIndexes.has(index));
-        parseToolRounds(candidate);
-        if (fits(candidate))
-            return candidate;
+    const afterDeleting = (count) => deleteClosurePrefix(messages, closures, deletionOrder, count);
+    if (deletionOrder.length === 0)
+        return undefined;
+    const first = afterDeleting(1);
+    if (fits(first))
+        return first;
+    if (deletionOrder.length === 1)
+        return undefined;
+    // Each fits() call estimates the whole candidate, and the earlier one-closure-
+    // at-a-time scan over a history of thousands of closures blocked the event
+    // loop for minutes. Deleting more closures never grows the request, so measure
+    // the protected skeleton once, then binary-search the shortest fitting prefix
+    // of the middle-out order.
+    let fitting = afterDeleting(deletionOrder.length);
+    if (!fits(fitting))
+        return undefined;
+    let tooFew = 1;
+    let enough = deletionOrder.length;
+    while (enough - tooFew > 1) {
+        const count = tooFew + Math.floor((enough - tooFew) / 2);
+        const candidate = afterDeleting(count);
+        if (fits(candidate)) {
+            enough = count;
+            fitting = candidate;
+        }
+        else {
+            tooFew = count;
+        }
     }
-    return undefined;
+    return fitting;
+}
+function deleteClosurePrefix(messages, closures, deletionOrder, count) {
+    const removedIndexes = new Set();
+    deletionOrder.slice(0, count).forEach((closureIndex) => {
+        closures[closureIndex]?.messageIndexes.forEach((index) => removedIndexes.add(index));
+    });
+    const candidate = messages.filter((_message, index) => !removedIndexes.has(index));
+    parseToolRounds(candidate);
+    return candidate;
 }
 /**
  * The irreducible remainder of middle deletion: closure 0 plus every closure

@@ -35,6 +35,21 @@ export class MiniAppLaunchpadControllerBase {
         void req;
         throw new NotImplementedError('getMiniAppCreation');
     }
+    async reviewMiniAppSuggestion(ctx, req) {
+        void ctx;
+        void req;
+        throw new NotImplementedError('reviewMiniAppSuggestion');
+    }
+    async dismissMiniAppSuggestion(ctx, req) {
+        void ctx;
+        void req;
+        throw new NotImplementedError('dismissMiniAppSuggestion');
+    }
+    async cancelMiniAppSuggestion(ctx, req) {
+        void ctx;
+        void req;
+        throw new NotImplementedError('cancelMiniAppSuggestion');
+    }
     async listMiniAppLaunchpad(ctx, req) {
         void ctx;
         void req;

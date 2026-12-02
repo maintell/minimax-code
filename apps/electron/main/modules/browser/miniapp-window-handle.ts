@@ -27,15 +27,14 @@ function fail(code) {
     return { success: false, code };
 }
 function liveWindow(tab) {
-    if (tab.backendSelection?.rendererBackend === 'webview' && tab.webviewWindowMode === 'inline')
+    if (tab.webviewWindowMode === 'inline')
         return null;
     const window = tab.detachedWindow;
     return window && !window.isDestroyed() ? window : null;
 }
 export function readMiniAppWindowState(tab) {
-    const behavior = tab.backendSelection?.rendererBackend === 'webview'
-        ? { modeChangeReloadsPage: true }
-        : {};
+    // A webview page cannot move between windows; every mode switch rebuilds it.
+    const behavior = { modeChangeReloadsPage: true };
     const window = liveWindow(tab);
     if (!window)
         return { mode: 'inline', ...behavior };

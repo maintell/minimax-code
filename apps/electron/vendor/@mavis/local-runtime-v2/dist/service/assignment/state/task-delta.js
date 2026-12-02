@@ -133,6 +133,10 @@ function transitionLabel(task, previous, fingerprint) {
     return undefined;
 }
 function closureLabel(completion) {
+    // A conclusion Bunny reached by re-checking the work itself is not the dispatched review's
+    // verdict — that review never produced one — so the row says which it is.
+    if (completion.reason === 'review_passed' && completion.reReviewed)
+        return TASK_CLOSURE_LABEL.reReviewed;
     if (completion.reason)
         return TASK_CLOSURE_LABEL[completion.reason];
     return completion.state === 'cancelled' ? TASK_CLOSURE_LABEL.cancelled : TASK_CLOSED_LABEL;

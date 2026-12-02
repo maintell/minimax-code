@@ -1,9 +1,9 @@
 import { hasThinkingPrefixBinding, } from '@mavis/agent-core/pi-turn-runner';
 import { createDefaultTokenEstimator, } from '@mavis/context-manager';
 import { HANDOFF_LEDGER_UNREAD } from '../../../coordinator-text/index.js';
-import { requestSegmentCheckpoint } from './checkpoint-request.js';
+import { rejectedAnswerOf, rejectedWith, requestSegmentCheckpoint, } from './checkpoint-request.js';
 import { renderSpacesSection, renderStatusSection } from './algorithm/handoff-header.js';
-import { parseSegmentCheckpoint } from './algorithm/output-parser.js';
+import { SegmentCheckpointFormatError, parseSegmentCheckpoint } from './algorithm/output-parser.js';
 import { buildSegmentPrefix, composeSegmentReplacement, listCoveredAssets, resolveCheckpointReferences, resolveSummaryReferences, } from './algorithm/segment-rebuild.js';
 import { buildMessageIndex, readTimestamp, withSegmentRecordFacts, } from './algorithm/transcript.js';
 import { segmentPrefixDigestOf } from './algorithm/segment-rebuild.js';
@@ -57,7 +57,7 @@ export async function generateRebuild(input) {
         ...(input.signal ? { signal: input.signal } : {}),
         ...(input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs }),
     });
-    const parsed = resolveSummaryReferences(parseSegmentCheckpoint(response.text), index);
+    const parsed = resolveSummaryReferences(parseAnswer(response), index);
     return {
         compactionId: input.compactionId,
         trigger: input.trigger,
@@ -74,6 +74,19 @@ export async function generateRebuild(input) {
         durationMs: Math.max(0, input.nowMs() - startedAtMs),
         dropThinking: hasThinkingPrefixBinding(input.route.model),
     };
+}
+/**
+ * Parses the answer strictly; a failure keeps what the answer cost and why it stopped. Only the
+ * parser's own format error names the rule the answer broke: its message is a fixed phrase.
+ */
+function parseAnswer(response) {
+    try {
+        return parseSegmentCheckpoint(response.text);
+    }
+    catch (error) {
+        const rule = error instanceof SegmentCheckpointFormatError ? error.message : undefined;
+        throw rejectedWith(error, response, rule);
+    }
 }
 /** Strategy version every segment rebuild commits under. */
 const SEGMENT_STRATEGY_VERSION = 'bunny-segment-v1';
@@ -285,6 +298,8 @@ function lowCacheDifference(response) {
 export function isTimeout(error) {
     return error instanceof Error && Reflect.get(error, 'reason') === 'timeout';
 }
+/** A failure's own words in a trace are cut to this many characters. */
+const FAILURE_TEXT_CHARS = 120;
 /** Short trace reason for a failed rebuild. */
 export function failureReason(error) {
     if (error instanceof Error) {
@@ -293,8 +308,30 @@ export function failureReason(error) {
             return reason;
         if (error.name === 'SegmentCheckpointFormatError')
             return 'invalid_format';
-        return error.message.slice(0, 120) || error.name;
+        return error.message.slice(0, FAILURE_TEXT_CHARS) || error.name;
     }
     return 'unknown';
+}
+/**
+ * What a failed rebuild's trace adds to its reason when an answer arrived and was rejected: what
+ * the answer cost and why it stopped, and, when the answer itself broke a rule (its format, no
+ * text, a tool call), that rule. The rule is the phrase whoever rejected the answer gave to
+ * `rejectedWith`: one of this module's fixed phrases with at most a line or section number it
+ * counted. The error's message is never read here, so nothing the model wrote, no upstream
+ * error and no user content reaches the trace. An answer rejected for its size has no rule. A
+ * request that failed before any answer arrived adds nothing.
+ */
+export function failureDetail(error) {
+    const answer = rejectedAnswerOf(error);
+    if (!answer)
+        return {};
+    return {
+        ...(answer.rule ? { errorDetail: answer.rule.slice(0, FAILURE_TEXT_CHARS) } : {}),
+        cacheReadTokens: answer.cacheReadTokens,
+        cacheWriteTokens: answer.cacheWriteTokens,
+        inputTokens: answer.inputTokens,
+        outputTokens: answer.outputTokens,
+        stopReason: answer.stopReason,
+    };
 }
 //# sourceMappingURL=rebuild-pipeline.js.map

@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { MAX_AIGC_LABEL_BYTES, parseAigcJson, readFirstExifUserComment, } from '@mavis/shared/image-aigc-metadata';
 import { IMAGE_DIMENSION_HEADER_BYTES, parseImageDimensionsFromBytes, } from '@mavis/shared/image-dimensions';
 /**
  * Streams SHA256 over every byte while keeping only the header needed for dimensions
@@ -39,11 +40,7 @@ export function sameAigcOrigin(left, right) {
         return false;
     return !left.produceId || !right.produceId || left.produceId === right.produceId;
 }
-const MAX_LABEL_BYTES = 64 * 1024;
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
-const USER_COMMENT_ASCII = Buffer.from('ASCII\0\0\0', 'latin1');
-const EXIF_IFD_POINTER = 0x8769;
-const USER_COMMENT = 0x9286;
 const EMPTY = Buffer.alloc(0);
 function createAigcLabelReader() {
     const scan = scanAigcLabel();
@@ -106,7 +103,7 @@ function* scanPng() {
         const type = header.toString('latin1', 4, 8);
         if (type === 'IEND' || length > 0x7fffffff)
             return undefined;
-        if (type !== 'tEXt' || length > MAX_LABEL_BYTES) {
+        if (type !== 'tEXt' || length > MAX_AIGC_LABEL_BYTES) {
             yield { skip: length + 4 };
             continue;
         }
@@ -149,68 +146,22 @@ function* nextJpegMarker() {
 function isStandaloneJpegMarker(marker) {
     return marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7);
 }
-function readTiff(tiff, at, size) {
-    if (at === undefined || at < 0 || at + size > tiff.bytes.length)
-        return undefined;
-    const { bytes, little } = tiff;
-    if (size === 2)
-        return little ? bytes.readUInt16LE(at) : bytes.readUInt16BE(at);
-    return little ? bytes.readUInt32LE(at) : bytes.readUInt32BE(at);
-}
-/** Offset of the 12-byte entry for `tag` in the IFD at `offset`. */
-function findIfdEntry(tiff, offset, tag) {
-    const count = readTiff(tiff, offset, 2);
-    if (offset === undefined || count === undefined)
-        return undefined;
-    for (let index = 0; index < count; index += 1) {
-        const entry = offset + 2 + index * 12;
-        const entryTag = readTiff(tiff, entry, 2);
-        if (entryTag === undefined)
-            return undefined;
-        if (entryTag === tag)
-            return entry;
-    }
-    return undefined;
-}
 function exifUserCommentLabel(segment) {
-    const tiff = exifTiff(segment);
-    const value = tiff && userComment(tiff);
-    if (!value?.subarray(0, USER_COMMENT_ASCII.length).equals(USER_COMMENT_ASCII))
-        return undefined;
-    return parseAigcLabel(value.toString('utf8', USER_COMMENT_ASCII.length));
-}
-function exifTiff(segment) {
-    if (segment.toString('latin1', 0, 6) !== 'Exif\0\0')
-        return undefined;
-    const bytes = segment.subarray(6);
-    const order = bytes.toString('latin1', 0, 2);
-    return order === 'II' || order === 'MM' ? { bytes, little: order === 'II' } : undefined;
-}
-/** The UserComment value, stored in IFD0 by the generator or in the Exif IFD by EXIF writers. */
-function userComment(tiff) {
-    const ifd0 = readTiff(tiff, 4, 4);
-    const pointer = findIfdEntry(tiff, ifd0, EXIF_IFD_POINTER);
-    const exifIfd = pointer === undefined ? undefined : readTiff(tiff, pointer + 8, 4);
-    const entry = findIfdEntry(tiff, ifd0, USER_COMMENT) ?? findIfdEntry(tiff, exifIfd, USER_COMMENT);
-    const length = entry === undefined ? undefined : readTiff(tiff, entry + 4, 4);
-    if (entry === undefined || length === undefined)
-        return undefined;
-    // Values longer than four bytes are stored at the entry's offset.
-    const start = length > 4 ? readTiff(tiff, entry + 8, 4) : entry + 8;
-    if (start === undefined || start + length > tiff.bytes.length)
-        return undefined;
-    return tiff.bytes.subarray(start, start + length);
+    const comment = readFirstExifUserComment(segment);
+    return comment
+        ? parseAigcLabel(new TextDecoder('utf-8', { ignoreBOM: true }).decode(comment))
+        : undefined;
 }
 /** The generator writes nested JSON: `{"AIGC":{"ProduceID":"…",…}}`. */
 function parseAigcLabel(text) {
     let parsed;
     try {
-        parsed = JSON.parse(text.replace(/\0+$/u, ''));
+        parsed = parseAigcJson(text);
     }
     catch {
         return undefined;
     }
-    const label = record(parsed)?.AIGC;
+    const label = record(parsed);
     if (!record(label))
         return undefined;
     const produceId = record(label)?.ProduceID;

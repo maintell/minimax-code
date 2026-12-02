@@ -33,10 +33,11 @@ var __runInitializers = (this && this.__runInitializers) || function (thisArg, i
     return useValue ? value : void 0;
 };
 import { isCoordinatorAgent } from '@mavis/shared/agent-coordination';
-import { bindTool, TURN_TERMINATING_TOOL_RESULT_DETAIL, } from '@mavis/agent-core/tools';
+import { bindTool, markToolRejection, TURN_TERMINATING_TOOL_RESULT_DETAIL, } from '@mavis/agent-core/tools';
 import { createDefaultTokenEstimator } from '@mavis/context-manager';
 import { z } from 'zod';
 import { normalizeMavisCommand } from '../shared/mavis-operation-classifier.js';
+import { serializeZodIssues } from '../shared/zod-issue-json.js';
 import { CRON_CREATE_ME_REJECTED_MESSAGE, isCronDedicatedSessionTarget, isCronFixedSessionId, isMeSessionSentinel, } from '../shared/cron-schedule-input.js';
 import { LocalMavisToolDef } from './builtin-defs.js';
 import { LOCAL_MAVIS_COMMANDS, LOCAL_CRON_COMMANDS, localMavisArchiveCall, mavisRecoveryInstruction, ptcMavisHelpOutput, ptcMavisRunCodeTool, } from './local-mavis-commands.js';
@@ -470,6 +471,9 @@ let LocalMavisTool = (() => {
                 details: { command: output.command, output: historyOutput },
                 ...(output.ok ? {} : { isError: true }),
             };
+            if (!output.ok && output.error.kind === 'validation') {
+                markToolRejection(result, 'validation');
+            }
             if (isPtcChildCall(ctx)) {
                 // A run_code child gets the whole response in output and data; only the
                 // program's return value reaches the model (see isPtcChildCall).
@@ -586,13 +590,13 @@ export function limitMavisToolResult(ctx, result, output, options) {
     };
 }
 function mavisRefusal(text) {
-    return {
+    return markToolRejection({
         tool_name: 'mavis',
         text,
         content: [{ type: 'text', text }],
         isError: true,
         programmatic: { data: JSON.parse(text) },
-    };
+    }, 'validation');
 }
 export function limitLocalManagementOutput(ctx, text, output, toolName = 'mavis', recoveryInstruction = mavisRecoveryInstruction(output.command)) {
     const originalTokens = estimateMavisResultTokens(ctx, text, !output.ok);
@@ -723,7 +727,7 @@ export async function dispatchLocalMavis(ctx, rawCommand, rawArgs, signal) {
     const parsed = schema.safeParse(substitutedArgs);
     if (!parsed.success) {
         return failure(command, 'validation', formatZodError(parsed.error), {
-            issues: parsed.error.issues,
+            issues: serializeZodIssues(parsed.error.issues),
         });
     }
     try {
@@ -743,7 +747,7 @@ export async function dispatchBunnyCommand(ctx, command, rawArgs, signal) {
     const parsed = BUNNY_MAVIS_COMMAND_SCHEMAS[command].safeParse(rawArgs ?? {});
     if (!parsed.success) {
         return failure(command, 'validation', formatZodError(parsed.error), {
-            issues: parsed.error.issues,
+            issues: serializeZodIssues(parsed.error.issues),
         });
     }
     try {

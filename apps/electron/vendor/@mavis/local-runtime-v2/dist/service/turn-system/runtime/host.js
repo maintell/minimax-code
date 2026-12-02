@@ -158,7 +158,10 @@ export class LocalRuntimeHost {
         await this.piRunner.runTurn({
             ...turn,
             llm: tracker
-                ? { ...observedLlm, streamFn: tracker.wrapStreamFn(observedLlm.streamFn) }
+                ? {
+                    ...observedLlm,
+                    streamFn: tracker.wrapStreamFn(observedLlm.streamFn, observedLlm.fetch),
+                }
                 : observedLlm,
             systemPrompt: applyRevision
                 ? `${turn.systemPrompt}\n\n${revisionInstruction}`

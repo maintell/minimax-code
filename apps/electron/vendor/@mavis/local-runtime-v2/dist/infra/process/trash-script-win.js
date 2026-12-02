@@ -7,9 +7,12 @@
  * Uses PowerShell's Microsoft.VisualBasic.FileIO API to send files/directories
  * to the Recycle Bin, which is the Windows equivalent of macOS Finder Trash.
  *
- * A `.cmd` launcher (`mavis-trash.cmd`) is also seeded so the permission
- * pipeline can invoke `mavis-trash <paths>` uniformly across platforms.
+ * Each runtime executable also gets its own script and launchers
+ * (`mavis-trash-<runtime id>.js/.cmd` and a Git Bash launcher), which are the
+ * only files the permission pipeline trusts and executes. The shared
+ * `mavis-trash.js/.cmd` set stays for manual `mavis-trash <paths>` on PATH.
  */
+import { windowsTrashRuntimeFileNames } from '@mavis/permission';
 /**
  * The Node.js script content. Runs standalone via `node mavis-trash.js [flags] file1 file2 ...`.
  *
@@ -646,9 +649,8 @@ process.exit(exitCode);
  * without requiring a separately-installed `node` on PATH. The local runtime
  * executable is a bundled Node/Electron runtime; `ELECTRON_RUN_AS_NODE` is
  * ignored by node.exe and makes an Electron executable run the script as Node.
- * @internal Exported only for focused tests.
  */
-export function buildTrashCmdLauncherContent(runtimeExecutable = process.execPath) {
+export function buildTrashCmdLauncherContent(runtimeExecutable = process.execPath, scriptName = 'mavis-trash.js') {
     const escapedExecutable = runtimeExecutable.replaceAll('%', '%%').replaceAll('"', '""');
     // CMD can misparse LF-only batch files containing multibyte paths, even
     // truncating the preceding ASCII command. Keep the on-disk bytes CRLF/UTF-8
@@ -663,21 +665,49 @@ export function buildTrashCmdLauncherContent(runtimeExecutable = process.execPat
         'chcp 65001 >nul',
         'if errorlevel 1 exit /b 1',
         'set "ELECTRON_RUN_AS_NODE=1"',
-        `"${escapedExecutable}" "%~dp0mavis-trash.js" %*`,
+        `"${escapedExecutable}" "%~dp0${scriptName}" %*`,
         'set "_MAVIS_TRASH_EXIT_CODE=%ERRORLEVEL%"',
         'chcp %_MAVIS_TRASH_CODEPAGE% >nul',
         'exit /b %_MAVIS_TRASH_EXIT_CODE%',
         '',
     ].join('\r\n');
 }
+/**
+ * Shared launcher for manual `mavis-trash` on PATH; never a safety boundary.
+ * @internal Exported only for focused tests.
+ */
 export const TRASH_CMD_LAUNCHER_CONTENT = buildTrashCmdLauncherContent();
 /** Git Bash must not pass literal filenames through CMD's percent expansion. */
-function buildTrashBashLauncherContent(runtimeExecutable = process.execPath) {
+export function buildTrashBashLauncherContent(runtimeExecutable = process.execPath, scriptName = 'mavis-trash.js') {
     const quotedExecutable = `'${runtimeExecutable.replaceAll("'", "'\\''")}'`;
     return `#!/usr/bin/env bash
 script_path="\${BASH_SOURCE[0]//\\\\//}"
-ELECTRON_RUN_AS_NODE=1 exec ${quotedExecutable} "\${script_path%/*}/mavis-trash.js" "$@"
+ELECTRON_RUN_AS_NODE=1 exec ${quotedExecutable} "\${script_path%/*}/${scriptName}" "$@"
 `;
 }
+/**
+ * Shared Git Bash launcher for manual `mavis-trash` on PATH; never a safety boundary.
+ * @internal Exported only for focused tests.
+ */
 export const TRASH_BASH_LAUNCHER_CONTENT = buildTrashBashLauncherContent();
+/**
+ * Files owned by one runtime executable. Runtimes sharing a data directory
+ * (Desktop and the npm CLI) never overwrite each other's trusted launchers.
+ */
+export function buildWindowsTrashRuntimeFiles(runtimeExecutable = process.execPath) {
+    const names = windowsTrashRuntimeFileNames(runtimeExecutable);
+    return {
+        script: { name: names.script, content: TRASH_SCRIPT_WIN_CONTENT },
+        cmdLauncher: {
+            name: names.cmdLauncher,
+            content: buildTrashCmdLauncherContent(runtimeExecutable, names.script),
+        },
+        bashLauncher: {
+            name: names.bashLauncher,
+            content: buildTrashBashLauncherContent(runtimeExecutable, names.script),
+        },
+    };
+}
+/** The trusted Windows trash files of the current runtime process. */
+export const WINDOWS_TRASH_RUNTIME_FILES = buildWindowsTrashRuntimeFiles();
 //# sourceMappingURL=trash-script-win.js.map

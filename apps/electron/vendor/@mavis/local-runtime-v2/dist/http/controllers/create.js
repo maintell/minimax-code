@@ -1,15 +1,18 @@
 import { MiniAppLaunchpadController } from './mini-app-launchpad.controller.js';
 import { BunnyController, } from './bunny.controller.js';
+import { TaskSuggestionController } from './task-suggestion.controller.js';
 import { AgentShellController } from './agent-shell.controller.js';
 import { MergeRequestController } from './merge-request.controller.js';
 import { MergeRequestControllerBase } from '../generated/merge-request-controller-base.gen.js';
 import { BackgroundTaskController } from './background-task.controller.js';
 import { SkillEvolveController, } from './skill-evolve.controller.js';
 import { SandboxControllerBase } from '../generated/sandbox-controller-base.gen.js';
-import { ShareControllerBase } from '../generated/share-controller-base.gen.js';
 import { AgentShellControllerBase } from '../generated/agent-shell-controller-base.gen.js';
 import { WebsiteControllerBase } from '../generated/website-controller-base.gen.js';
+import { ShareControllerBase } from '../generated/share-controller-base.gen.js';
+import { ShareController } from './share.controller.js';
 import { LlmContextInspectorController } from './llm-context-inspector.controller.js';
+import { SystemPromptOverrideController } from './system-prompt-override.controller.js';
 import { agentController, createAgentController } from './agent.controller.js';
 import { CanvasController } from './canvas.controller.js';
 import { channelController, createChannelController } from './channel.controller.js';
@@ -44,7 +47,6 @@ const CLOSED_GLOBAL_EVENTS = {
 };
 const websiteController = new WebsiteControllerBase();
 const sandboxController = new SandboxControllerBase();
-/** Work Share routes stay unmounted until a host composes the share service (!8314). */
 const shareController = new ShareControllerBase();
 /**
  * 根据具名服务创建 HTTP 适配器，并装配生成的 `DesktopControllers` 映射。
@@ -61,6 +63,8 @@ export function createControllers(services) {
             trace: services.bunnyTrace,
             store: services.bunnyStoreState,
             taskTelemetry: services.bunnyTaskTelemetry,
+            messageReactions: services.bunnyMessageReactions,
+            readStates: services.bunnyReadStates,
         }),
         modelAccess: new ModelAccessController(services.modelAccessApplication),
         agentShell: services.agentShell
@@ -73,7 +77,6 @@ export function createControllers(services) {
         events: createEventsController(services.globalEvents ?? CLOSED_GLOBAL_EVENTS),
         plugin: createPluginAdapter(services),
         pluginExtension: createPluginExtensionController(services.pluginExtension),
-        share: shareController,
         mcp: createMcpController(services.mcp, services.mcpRuntime, services.mcpAuth),
         hook: createHookController(services.hookConfig),
         modelProvider: createModelProviderAdapter(services),
@@ -84,12 +87,14 @@ export function createControllers(services) {
         workspaceIndexing: createWorkspaceIndexingAdapter(services),
         cron: createCronAdapter(services),
         goal: services.goal ? new GoalController(services.goal) : goalController,
+        taskSuggestion: new TaskSuggestionController(services.taskSuggestions),
         channel: services.channelSystem
             ? createChannelController(services.channelSystem.legacyHttp)
             : channelController,
         questionnaire: createQuestionnaireAdapter(services),
         review: reviewController,
         skill: createSkillAdapter(services),
+        share: services.share ? new ShareController(services.share) : shareController,
         skillEvolve: new SkillEvolveController(services.skillEvolve),
         project: new ProjectController(services.applications),
         session: createSessionAdapter(services),
@@ -99,6 +104,7 @@ export function createControllers(services) {
         permission: createPermissionAdapter(services),
         website: websiteController,
         llmContextInspector: new LlmContextInspectorController(services.llmContextInspector),
+        systemPromptOverride: new SystemPromptOverrideController(services.systemPromptOverride),
         workspaceFile: createWorkspaceFileAdapter(services),
     };
 }

@@ -1,7 +1,6 @@
 import { app } from "electron";
 import { getCategoryLogger } from "../../utils/logger";
 import { enqueueElectronObservabilityEvent } from "../observability/outbox";
-import { browserBackendPolicy } from "./browser-backend-policy.js";
 import { browserGuestRegistry } from "./browser-guest-registry.js";
 import { BrowserTelemetry } from "./browser-telemetry.js";
 const logger = getCategoryLogger('archon', 'browser-input');
@@ -33,31 +32,15 @@ export let browserTelemetry = new BrowserTelemetry({
     enqueue: (eventName, payload, kind) => enqueueElectronObservabilityEvent(eventName, payload, kind),
     log: (record) => logger.info(record),
     now: () => Date.now(),
-    launch: () => {
-        const snapshot = browserBackendPolicy.diagnosticSnapshot();
-        return {
-            launchBackend: snapshot.launchBackend,
-            launchSource: snapshot.launchSource,
-            policyRevision: snapshot.revision,
-            pendingRestart: snapshot.launchBackend !== null &&
-                snapshot.latestBackend !== null &&
-                snapshot.latestBackend !== snapshot.launchBackend,
-        };
-    },
     sampleResources: sampleBrowserResources,
 });
-browserBackendPolicy.onLaunchDecided((decision) => browserTelemetry.reportLaunch({
-    backend: decision.backend,
-    waitMs: decision.waitMs,
-    latestBackend: decision.latestBackend,
-}));
 browserGuestRegistry.setObserver({
     guestFailed: (stage, hostKind) => {
-        browserTelemetry.count('webview', 'attach_failed_count');
-        browserTelemetry.report('browser.guest_attach_failed', { rendererBackend: 'webview' }, { stage, host_kind: hostKind }, { cooldownKey: `guest:${stage}:${hostKind}`, kind: 'error' });
+        browserTelemetry.count('attach_failed_count');
+        browserTelemetry.report('browser.guest_attach_failed', {}, { stage, host_kind: hostKind }, { cooldownKey: `guest:${stage}:${hostKind}`, kind: 'error' });
     },
-    hostReset: (cause, guestCount, hostKind) => browserTelemetry.report('browser.host_reset', { rendererBackend: 'webview' }, { cause, guest_count: guestCount, host_kind: hostKind }, { cooldownKey: `host:${hostKind}`, kind: cause === 'crash' ? 'error' : 'action' }),
-    guestCount: (count) => browserTelemetry.guestCount('webview', count),
+    hostReset: (cause, guestCount, hostKind) => browserTelemetry.report('browser.host_reset', {}, { cause, guest_count: guestCount, host_kind: hostKind }, { cooldownKey: `host:${hostKind}`, kind: cause === 'crash' ? 'error' : 'action' }),
+    guestCount: (count) => browserTelemetry.guestCount(count),
 });
 /** Called once before quit so the final summaries reach the persistent outbox. */
 export function flushBrowserTelemetryOnQuit() {

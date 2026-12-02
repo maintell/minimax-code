@@ -88,7 +88,7 @@ export function newTurn(input, deps) {
     // the response that stands in for it never reaches the check, so the media it
     // carried is not taken as accepted. Auxiliary calls stay unwrapped.
     const preemptibleStreamFn = input.llmPreemption
-        ? withLLMCallPreemption(mediaCheckedStreamFn, preemption, deps.nowMs, input.llmPreemption.wakeReasons, input.llmPreemption.interruptedUserMessage)
+        ? withLLMCallPreemption(mediaCheckedStreamFn, preemption, deps.nowMs, input.llmPreemption.wakeReasons)
         : mediaCheckedStreamFn;
     let eventSeq = 0;
     let runtimeSeq = 0;
@@ -125,6 +125,11 @@ export function newTurn(input, deps) {
     const tools = newTools(input.workspaceDir, input.toolConfig.tools ?? [], input.toolConfig.context, {
         disableBuiltinFallback: input.toolConfig.disableBuiltinToolFallback === true,
         readAssistantMessageId: () => bridge.getActiveAssistantMessageId(),
+        ...(deps.metrics
+            ? {
+                onToolRejected: (toolCallId, reason) => deps.metrics?.markToolCallRejected(toolCallId, reason),
+            }
+            : {}),
     });
     const hooks = {
         beforeLLM: input.hooks?.beforeLlmCallHook ?? [],

@@ -56,6 +56,7 @@ export function createInMemoryCanonicalHistory(options = {}) {
 function inMemorySink(session, switchActive) {
     return {
         codec: historyArtifactCodec,
+        supportsArchiveStream: true,
         readActive: async (sessionId) => {
             const history = session(sessionId);
             return { revision: history.revision, records: structuredClone(history.active) };
@@ -78,6 +79,10 @@ function inMemorySink(session, switchActive) {
                 writeArchive(history, input.detached);
             for (const archive of input.archives)
                 writeArchive(history, archive);
+            if (input.archiveStream) {
+                for await (const archive of input.archiveStream())
+                    writeArchive(history, archive);
+            }
             if (history.failNextSwitch) {
                 history.failNextSwitch = false;
                 throw new Error(`Injected active history switch failure: ${sessionId}`);

@@ -20,6 +20,7 @@ import { turnConversation } from './turn-conversation.js';
 import { newTurn, } from './turn.js';
 import { setToolHooks } from './tools.js';
 import { createPtcToolExecutor } from './ptc-tool-executor.js';
+import { isRunYieldAbort, } from './types.js';
 export { LLM_REQUEST_TIMEOUT_MS } from './defaults.js';
 export { _computeFailureTerminationReasonForTest, wrapStreamFnWithTimeout };
 /**
@@ -69,6 +70,8 @@ export class PiTurnRunner {
             wake: input.wake,
             conversation: turnConversation(input.history),
             visibleText: input.turnVisibleText,
+            // A run stopped at its tail settles as aborted; only the abort reason tells it yielded.
+            isYielded: () => input.isYieldStopped?.() === true || isRunYieldAbort(input.signal?.reason),
         });
         let termination;
         let thrown;
@@ -77,6 +80,8 @@ export class PiTurnRunner {
         // Set only when an Inspector capture recorder exists for this Turn.
         let relayToCapture;
         let ptcExecutor;
+        // Takes the abort forwarding off the caller's signal: it closes over the Agent and, through it, the whole Turn.
+        let detachAbort;
         try {
             // 步骤 1 —— 构造单次 turn 的状态。`newTurn` 解析 model config，并创建所有
             // 不能跨 turn 复用的对象：tool 列表、组合后的 streamFn、EventBridge
@@ -162,9 +167,12 @@ export class PiTurnRunner {
                         await emitTerminal(turn, termination);
                     return {};
                 }
-                input.signal.addEventListener('abort', () => {
+                const signal = input.signal;
+                const onAbort = () => {
                     agent.abort();
-                }, { once: true });
+                };
+                signal.addEventListener('abort', onAbort, { once: true });
+                detachAbort = () => signal.removeEventListener('abort', onAbort);
             }
             // 步骤 7 —— 驱动 turn。`runAgent` 用 user message prompt Agent，或从已有
             // history 原生 continue，并等待 idle；
@@ -205,6 +213,7 @@ export class PiTurnRunner {
             throw error;
         }
         finally {
+            detachAbort?.();
             if (input.toolConfig.context.ptcExecutor === ptcExecutor) {
                 delete input.toolConfig.context.ptcExecutor;
             }

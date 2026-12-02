@@ -1,9 +1,11 @@
 import { parseMiniAppPermissionList } from "@mavis/shared/miniapp-surface";
 import { requestUtilityMiniApp } from "../local-runtime/utility";
+const PERMISSIONS_UNAVAILABLE = 'Mini App permissions unavailable';
 export function createUtilityMiniAppPermissionSwitches() {
     const readList = async (pluginId) => {
         const result = await requestUtilityMiniApp('permissions.list', pluginId);
-        return 'permissions' in result ? parseMiniAppPermissionList(result.permissions) : null;
+        const list = 'permissions' in result ? parseMiniAppPermissionList(result.permissions) : null;
+        return list && list.pluginId === pluginId ? list : null;
     };
     const enabledPermissions = async (pluginId) => {
         const list = await readList(pluginId);
@@ -11,11 +13,12 @@ export function createUtilityMiniAppPermissionSwitches() {
     };
     return {
         enabledPermissions,
-        async readEnabled(pluginId, permission) {
+        async readPermissionState(pluginId, permission) {
             const list = await readList(pluginId);
-            if (!list || list.pluginId !== pluginId)
-                throw new Error('Mini App permissions unavailable');
-            return list.items.some((item) => item.id === permission && item.enabled);
+            if (!list)
+                throw new Error(PERMISSIONS_UNAVAILABLE);
+            const item = list.items.find((candidate) => candidate.id === permission);
+            return item ? { declared: true, enabled: item.enabled } : { declared: false, enabled: false };
         },
         async isEnabled(pluginId, permission) {
             try {

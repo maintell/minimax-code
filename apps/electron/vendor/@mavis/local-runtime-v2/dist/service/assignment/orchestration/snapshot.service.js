@@ -1,7 +1,8 @@
 import path from 'node:path';
 import { BUNNY_AGENT_NAME } from '../../bunny/index.js';
+import { stoppedByUser } from '../../session-system/index.js';
 import { renderWakeLine } from '../../turn-system/index.js';
-import { escapeAssignmentData, mcodeStateBlock, panelViewLine, recentProjectLine, spaceOverviewLine, STALE_STATE_LINE, STATE_NONE, STATE_SECTIONS, stateTimeLine, TASK_STOPPED_DETAIL, taskRow, taskTakenOverDetail, } from '../../coordinator-text/index.js';
+import { escapeAssignmentData, mcodeStateBlock, panelViewLine, recentProjectLine, spaceOverviewLine, STALE_STATE_LINE, STATE_NONE, STATE_SECTIONS, stateTimeLine, TASK_STOPPED_BY_USER_DETAIL, TASK_STOPPED_DETAIL, taskRow, taskTakenOverDetail, } from '../../coordinator-text/index.js';
 import { renderTaskDelta } from '../state/task-delta.js';
 import { renderContextDelta } from '../state/context-delta.js';
 import { OptionalReads, owedParts, settleOwed, } from '../state/unreadable-items.js';
@@ -26,7 +27,7 @@ export class AssignmentSnapshotService {
         const full = baseline === undefined;
         const owed = owedParts(baseline);
         const sources = await this.readSources(context, reads);
-        const now = this.options.nowMs();
+        const now = this.shown(this.options.nowMs());
         const tasks = this.tasks(context, sources, baseline, owed);
         const ledger = this.ledger(baseline, owed, reads);
         const spaceReadStartedAt = performance.now();
@@ -46,7 +47,7 @@ export class AssignmentSnapshotService {
         return {
             content: [
                 renderWakeLine(context.wakeReasons),
-                mcodeStateBlock(mode, bodyLines(parts, sources, now, reads)),
+                mcodeStateBlock(mode, bodyLines(parts, { ...sources, previousStart: this.shownPreviousStart(sources) }, now, reads)),
             ].join('\n'),
             mode,
             updates: blockUpdates(parts, reads.skip),
@@ -57,6 +58,13 @@ export class AssignmentSnapshotService {
             owed,
             skipped: reads.skipped(),
         };
+    }
+    /** A time as the model sees it (`shownTime`); stored timestamps are compared unchanged. */
+    shown(ms) {
+        return this.options.shownTime?.(ms) ?? ms;
+    }
+    shownPreviousStart(sources) {
+        return sources.previousStart === undefined ? undefined : this.shown(sources.previousStart);
     }
     async readSources(context, reads) {
         const [view, previous, spaces] = await Promise.all([
@@ -127,7 +135,9 @@ export class AssignmentSnapshotService {
         const space = view?.panelOpen ? (view.spaceId ?? 'all') : 'closed';
         const changed = baseline === undefined || baseline.get(UI_SPACE_KEY) !== space;
         return {
-            lines: changed ? [renderView(view, names, now)] : [],
+            lines: changed
+                ? [renderView(view && { ...view, reportedAtMs: this.shown(view.reportedAtMs) }, names, now)]
+                : [],
             updates: new Map([[UI_SPACE_KEY, space]]),
         };
     }
@@ -161,7 +171,7 @@ export class AssignmentSnapshotService {
                 ...(spaces.ok ? spaceLines(spaces.value, view.ok ? view.value.tasks : undefined) : []),
                 STATE_SECTIONS.projects,
                 ...(recent.length
-                    ? recent.map((item) => recentProjectLine(safe(path.basename(item.dir)), safe(item.dir), now - item.at))
+                    ? recent.map((item) => recentProjectLine(safe(path.basename(item.dir)), safe(item.dir), now - this.shown(item.at)))
                     : [STATE_NONE]),
             ],
             complete: spaces.ok,
@@ -308,16 +318,7 @@ export function renderTaskSnapshot(view, spaceNames) {
     return [...tasks.lines, ...(view.stale ? [STALE_STATE_LINE] : [])];
 }
 function renderTask(item, label, names) {
-    const assignment = item.assignment;
-    let detail = item.waitingDetail ||
-        (item.errorMessage && taskErrorReason(item.errorMessage)) ||
-        item.stallReason ||
-        assignment?.completion?.summary;
-    if (item.state === 'stopped' || assignment?.completion?.state === 'cancelled')
-        detail = TASK_STOPPED_DETAIL;
-    const successor = assignment?.completion?.successorSessionId;
-    if (successor)
-        detail = taskTakenOverDetail(successor);
+    const detail = taskDetail(item);
     return taskRow(label, [
         item.session.title ?? '',
         names.get(item.worklineId ?? ''),
@@ -327,6 +328,20 @@ function renderTask(item, label, names) {
     ]
         .filter((part) => Boolean(part))
         .map(safe));
+}
+/** The row's trailing detail: a take-over, then a stop (the user's or another), then live facts. */
+function taskDetail(item) {
+    const completion = item.assignment?.completion;
+    if (completion?.successorSessionId)
+        return taskTakenOverDetail(completion.successorSessionId);
+    if (item.state === 'stopped' && stoppedByUser(item.session))
+        return TASK_STOPPED_BY_USER_DETAIL;
+    if (item.state === 'stopped' || completion?.state === 'cancelled')
+        return TASK_STOPPED_DETAIL;
+    return (item.waitingDetail ||
+        (item.errorMessage && taskErrorReason(item.errorMessage)) ||
+        item.stallReason ||
+        completion?.summary);
 }
 function recentProjects(sessions, bunnyDir) {
     const projects = new Map();

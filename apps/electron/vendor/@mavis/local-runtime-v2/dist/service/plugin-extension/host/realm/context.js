@@ -150,6 +150,17 @@ function uiDomain(scope) {
         },
     });
 }
+/** `ctx.theme`: the session's one plugin theme, replaced as a whole or emptied. */
+function themeDomain(scope) {
+    return Object.freeze({
+        set: async (arg) => {
+            await remote(scope, 'theme.set', [toJson(arg, 'ctx.theme.set argument')]);
+        },
+        clear: async () => {
+            await remote(scope, 'theme.clear', []);
+        },
+    });
+}
 /**
  * Session facts are read from the current Invocation, settled or not: they carry no grant, so a
  * late branch may still read the facts of the Invocation that started it.
@@ -183,6 +194,12 @@ export function createActivationContext(plugin, bridge) {
             spawn: async (spec) => (await remote(scope, 'agent.spawn', [toJson(spec, 'ctx.agent.spawn spec')])),
         }),
         model: modelDomain(scope),
+        command: Object.freeze({
+            register: async (spec) => (await remote(scope, 'command.register', [
+                toJson(spec, 'ctx.command.register spec'),
+            ])),
+            list: async () => (await remote(scope, 'command.list', [])),
+        }),
         mcp: Object.freeze({
             call: async (server, tool, args, options) => {
                 const inv = scope.live();
@@ -199,6 +216,7 @@ export function createActivationContext(plugin, bridge) {
         state: stateDomain(scope),
         clock: clockDomain(scope),
         ui: uiDomain(scope),
+        theme: themeDomain(scope),
         prompt: Object.freeze({
             fill: async (args) => (await remote(scope, 'prompt.fill', [
                 toJson(args, 'ctx.prompt.fill argument'),

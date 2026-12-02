@@ -69,6 +69,13 @@ function hasRequiredChannelFields(value) {
         typeof value.senderId === 'string' &&
         typeof value.clientName === 'string');
 }
+/**
+ * The chat the questionnaire was asked in. Every field is read back from the
+ * stored JSON with the same string check, including the optional
+ * `targetAgentId` (the runtime target identity captured at channel admission):
+ * a late answer must return with the full original context, so nothing that
+ * was persisted may be dropped on read.
+ */
 export function parseQuestionnaireOriginChannelContext(raw) {
     if (!raw)
         return undefined;
@@ -82,6 +89,7 @@ export function parseQuestionnaireOriginChannelContext(raw) {
         const threadId = optionalChannelString(value.threadId);
         const sourceMessageId = optionalChannelString(value.sourceMessageId);
         const contextToken = optionalChannelString(value.contextToken);
+        const targetAgentId = optionalChannelString(value.targetAgentId);
         return {
             platform: value.platform,
             chatType: value.chatType,
@@ -91,6 +99,7 @@ export function parseQuestionnaireOriginChannelContext(raw) {
             ...(threadId ? { threadId } : {}),
             ...(sourceMessageId ? { sourceMessageId } : {}),
             ...(contextToken ? { contextToken } : {}),
+            ...(targetAgentId ? { targetAgentId } : {}),
         };
     }
     catch {

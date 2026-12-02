@@ -3,7 +3,7 @@ import { closeSync, lstatSync, openSync, renameSync, unlinkSync, writeFileSync }
 import path from 'node:path';
 import { logger } from '../logging/logger.js';
 import { clearTrashRuntimeCache, inspectTrashRuntime, } from './ensure-trash-script.js';
-import { TRASH_CMD_LAUNCHER_CONTENT, TRASH_SCRIPT_WIN_CONTENT } from './trash-script-win.js';
+import { WINDOWS_TRASH_RUNTIME_FILES } from './trash-script-win.js';
 const REPAIR_COOLDOWN_MS = 60_000;
 const lastRepairAttempts = new Map();
 /**
@@ -58,10 +58,9 @@ function replaceWindowsTrashFiles(dataDir) {
     if (!binStat.isDirectory() || binStat.isSymbolicLink()) {
         throw new Error('Refusing to repair a redirected trash directory');
     }
-    const files = [
-        { name: 'mavis-trash.js', content: TRASH_SCRIPT_WIN_CONTENT },
-        { name: 'mavis-trash.cmd', content: TRASH_CMD_LAUNCHER_CONTENT },
-    ];
+    // Only this runtime's own files: another runtime sharing the data
+    // directory owns differently named launchers and is never rewritten here.
+    const files = [WINDOWS_TRASH_RUNTIME_FILES.script, WINDOWS_TRASH_RUNTIME_FILES.cmdLauncher];
     for (const file of files) {
         if (!lstatSync(path.join(binDir, file.name)).isFile()) {
             throw new Error('Refusing to repair a non-regular trash file');

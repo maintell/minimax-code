@@ -1,11 +1,10 @@
 import { randomUUID } from 'node:crypto';
-import { DEFAULT_COMPACTION_SETTINGS } from '@earendil-works/pi-coding-agent/compaction';
 import { projectAgentMessagesForModel, } from '@mavis/agent-core/pi-turn-runner';
 import { createDefaultTokenEstimator, estimatePreparedContextUsage, readContextWindowTokens, resolveCompactionTokenBudget, } from '@mavis/context-manager';
 import { compactContext, } from './algorithm/compact-context.js';
 import { checkpointGenerationObservers, createCheckpointSession, } from './execution/checkpoint-provider.js';
 import { resolveCheckpointSharedPrefix } from './execution/checkpoint-shared-prefix.js';
-import { checkpointMaxOutputTokens } from './execution/checkpoint-prompt.js';
+import { checkpointFactsFromCompactionInput } from './execution/checkpoint-model-facts.js';
 import { createLocalContextFootprintMeasurer, PAIRED_FOOTPRINT_SOURCE, } from './execution/local-context-footprint.js';
 /** Manual caller: bypasses the automatic trigger and transient filters. */
 export class LocalContextCompactor {
@@ -161,16 +160,17 @@ function manualCheckpoint({ input, hooks, tokensBefore, tokensBeforeSource, prov
             if (!input.streamFn) {
                 throw new TypeError('Manual context compaction requires streamFn for checkpoint.');
             }
+            const checkpoint = checkpointFactsFromCompactionInput(input, providerInputLimit);
             return createCheckpointSession({
                 projectRequestMessages,
-                model: input.model,
+                model: checkpoint.model,
                 streamFn: input.streamFn,
                 thinkingLevel: input.thinkingLevel,
-                providerInputLimit,
-                maxOutputTokens: checkpointMaxOutputTokens(DEFAULT_COMPACTION_SETTINGS.reserveTokens, input.maxTokens ?? input.model.maxTokens, input.model.contextWindow),
-                ...(input.maxSerializedInputBytes === undefined
+                providerInputLimit: checkpoint.providerInputLimit,
+                maxOutputTokens: checkpoint.maxOutputTokens,
+                ...(checkpoint.maxSerializedInputBytes === undefined
                     ? {}
-                    : { maxSerializedInputBytes: input.maxSerializedInputBytes }),
+                    : { maxSerializedInputBytes: checkpoint.maxSerializedInputBytes }),
                 ...(input.apiKey === undefined ? {} : { apiKey: input.apiKey }),
                 ...(input.headers === undefined ? {} : { headers: input.headers }),
                 ...(input.payloadTransform === undefined

@@ -1,14 +1,26 @@
 import { isRecallPointersMessage, isStateDeltaMessage } from '../../agent-host/contracts.js';
 import { WAKE_LINE_CUSTOM_TYPE } from '../../agent-host/preparation/turn-wake-reasons.js';
 import { boundaryNotFound, HistoryMutationError } from './history-mutation-error.js';
-import { copySnapshot, findHistoryArtifact, historyRecords, isRecord, isStringArray, isTypedBackgroundReminder, snapshotsBefore, unique, withoutUnpairedToolCalls, } from './history-records.js';
+import { copySnapshot, findHistoryArtifact, findIndexedHistoryArtifact, historyRecords, indexedSnapshotsBefore, isRecord, isStringArray, isTypedBackgroundReminder, loadIndexedHistoryArtifact, snapshotsBefore, unique, withoutUnpairedToolCalls, } from './history-records.js';
 const EXTERNAL_USER_MESSAGE_PREFIX = 'msg-user-v1-';
 export function planRewind(input, source) {
-    if (input.expectedRevision !== undefined && input.expectedRevision !== source.revision) {
-        throw new HistoryMutationError('revision-conflict', 'History changed since the rewind was requested');
-    }
+    assertExpectedRevision(input, source.revision);
     const exact = findRewindSlice(source, input.fromUserMessageIdInclusive);
     const slice = exact ?? findDisplayOnlyRewindSlice(source, input);
+    return buildPlannedRewind(input, source, slice, Boolean(exact));
+}
+export async function planIndexedRewind(input, source) {
+    assertExpectedRevision(input, source.revision);
+    const exact = await findIndexedRewindSlice(source, input.fromUserMessageIdInclusive);
+    const slice = exact ?? (await findIndexedDisplayOnlyRewindSlice(source, input));
+    return buildPlannedRewind(input, source, slice, Boolean(exact));
+}
+function assertExpectedRevision(input, revision) {
+    if (input.expectedRevision !== undefined && input.expectedRevision !== revision) {
+        throw new HistoryMutationError('revision-conflict', 'History changed since the rewind was requested');
+    }
+}
+function buildPlannedRewind(input, source, slice, exact) {
     const impact = deriveRewindImpact(source, slice);
     return {
         schemaVersion: 1,
@@ -31,20 +43,40 @@ function findRewindSlice(source, boundary) {
     const artifact = findHistoryArtifact(source, boundary);
     if (!artifact)
         return undefined;
-    const index = artifact.records.findIndex((record) => record.message_id === boundary);
+    const active = sliceRewindTarget(artifact.records, boundary);
+    if (!active)
+        return undefined;
+    return {
+        generation: artifact.generation,
+        active,
+        snapshots: snapshotsBefore(source, artifact.generation),
+    };
+}
+async function findIndexedRewindSlice(source, boundary) {
+    const located = findIndexedHistoryArtifact(source, boundary);
+    if (!located)
+        return undefined;
+    const artifact = await loadIndexedHistoryArtifact(source, located);
+    const active = sliceRewindTarget(artifact.records, boundary);
+    if (!active)
+        return undefined;
+    return {
+        generation: artifact.generation,
+        active,
+        snapshots: indexedSnapshotsBefore(source, artifact.generation),
+    };
+}
+function sliceRewindTarget(records, boundary) {
+    const index = records.findIndex((record) => record.message_id === boundary);
     if (index < 0)
         return undefined;
-    const target = artifact.records[index];
+    const target = records[index];
     if (!target ||
         target.message.role !== 'user' ||
         !target.message_id.startsWith(EXTERNAL_USER_MESSAGE_PREFIX)) {
         throw new HistoryMutationError('boundary-invalid', 'History rewind target is not an external user envelope');
     }
-    return {
-        generation: artifact.generation,
-        active: withoutUnpairedToolCalls(artifact.records.slice(0, leadingHostMessagesStart(artifact.records, index))),
-        snapshots: snapshotsBefore(source, artifact.generation),
-    };
+    return withoutUnpairedToolCalls(records.slice(0, leadingHostMessagesStart(records, index)));
 }
 /**
  * The hidden host messages written right before a user message go with it on
@@ -63,12 +95,10 @@ function isLeadingHostMessage(message) {
         (message?.role === 'custom' && message['customType'] === WAKE_LINE_CUSTOM_TYPE));
 }
 function findDisplayOnlyRewindSlice(source, input) {
-    const boundary = input.displayOnlyBoundary;
-    if (!boundary)
-        boundaryNotFound(input.fromUserMessageIdInclusive);
-    const targetRecords = historyRecords(source.snapshots, source.active).filter((record) => record.turn_id === boundary.turnId);
-    if (targetRecords.length > 0)
-        return reminderOnlyRewindSlice(source, boundary, targetRecords);
+    const boundary = requireDisplayBoundary(input);
+    const reminderOnly = reminderOnlyRewindSlice(source, boundary, () => source.snapshots.map(copySnapshot));
+    if (reminderOnly)
+        return reminderOnly;
     const laterBoundary = boundary.subsequentUserMessageIds.find((messageId) => findHistoryArtifact(source, messageId) !== undefined);
     const later = laterBoundary ? findRewindSlice(source, laterBoundary) : undefined;
     if (later)
@@ -79,22 +109,48 @@ function findDisplayOnlyRewindSlice(source, input) {
         snapshots: source.snapshots.map(copySnapshot),
     };
 }
+async function findIndexedDisplayOnlyRewindSlice(source, input) {
+    const boundary = requireDisplayBoundary(input);
+    const reminderOnly = reminderOnlyRewindSlice(source, boundary, () => [...source.snapshots]);
+    if (reminderOnly)
+        return reminderOnly;
+    const laterBoundary = boundary.subsequentUserMessageIds.find((messageId) => findIndexedHistoryArtifact(source, messageId) !== undefined);
+    if (laterBoundary) {
+        const later = await findIndexedRewindSlice(source, laterBoundary);
+        if (later)
+            return later;
+    }
+    return {
+        generation: source.activeGeneration,
+        active: withoutUnpairedToolCalls(source.active),
+        snapshots: [...source.snapshots],
+    };
+}
+function requireDisplayBoundary(input) {
+    if (!input.displayOnlyBoundary)
+        boundaryNotFound(input.fromUserMessageIdInclusive);
+    return input.displayOnlyBoundary;
+}
 /**
  * The initial LLM hook can persist a hidden reminder or delta block before the
  * user envelope. If interrupted there, rewind that active suffix; never
  * reinterpret real conversation records or rewrite an archived generation as a
  * reminder-only turn.
  */
-function reminderOnlyRewindSlice(source, boundary, targetRecords) {
-    if (targetRecords.some((record) => !isTypedBackgroundReminder(record.message) && !isStateDeltaMessage(record.message)) ||
-        source.snapshots.some((snapshot) => snapshot.records.some((record) => record.turn_id === boundary.turnId))) {
+function reminderOnlyRewindSlice(source, boundary, keepSnapshots) {
+    const archived = source.snapshots.some((snapshot) => snapshot.records.some((record) => record.turn_id === boundary.turnId));
+    const activeTarget = source.active.filter((record) => record.turn_id === boundary.turnId);
+    if (!archived && activeTarget.length === 0)
+        return undefined;
+    if (archived ||
+        activeTarget.some((record) => !isTypedBackgroundReminder(record.message) && !isStateDeltaMessage(record.message))) {
         throw new HistoryMutationError('boundary-invalid', 'Display-only rewind target Turn is partially present in Canonical History');
     }
     const index = source.active.findIndex((record) => record.turn_id === boundary.turnId);
     return {
         generation: source.activeGeneration,
         active: withoutUnpairedToolCalls(source.active.slice(0, index)),
-        snapshots: source.snapshots.map(copySnapshot),
+        snapshots: keepSnapshots(),
     };
 }
 function deriveRewindImpact(source, slice) {

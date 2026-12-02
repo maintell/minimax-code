@@ -7,8 +7,6 @@ export let WEBVIEW_HOST_CHANNELS = {
     ready: 'browser-webview:ready',
     snapshot: 'browser-webview:snapshot',
     applied: 'browser-webview:applied',
-    prepareNative: 'browser-webview:prepare-native',
-    nativeReady: 'browser-webview:native-ready',
     interaction: 'browser-webview:interaction',
     agentPointer: 'browser-webview:agent-pointer',
     takeOver: 'browser-webview:take-over',
@@ -44,7 +42,6 @@ export class BrowserGuestRegistry {
     constructor() {
         this.hosts = new Map();
         this.guestOwners = new Map();
-        this.presentationWaits = new Map();
         this.observer = {};
     }
     setObserver(observer) {
@@ -101,9 +98,6 @@ export class BrowserGuestRegistry {
             const resetCount = host.views.size;
             if (resetCount > 0)
                 this.notify((o) => o.hostReset?.(cause, resetCount, hostKind));
-            for (const wait of this.presentationWaits.values())
-                if (wait.owner === contents)
-                    wait.finish(true);
             host.ready = false;
             host.epoch += 1;
             host.attaching = null;
@@ -393,34 +387,6 @@ export class BrowserGuestRegistry {
     owner(guest) {
         return this.guestOwners.get(guest) ?? null;
     }
-    hasGuests(window) {
-        return !window.isDestroyed() && (this.hosts.get(window.webContents)?.views.size ?? 0) > 0;
-    }
-    async prepareNative(window) {
-        if (window.isDestroyed())
-            return true;
-        const host = this.hosts.get(window.webContents);
-        if (!host || host.views.size === 0)
-            return false;
-        if (!host.ready)
-            return true;
-        const id = randomUUID();
-        return new Promise((resolve) => {
-            const timer = setTimeout(() => finish(true), LAYOUT_TIMEOUT_MS);
-            const finish = (blocked) => {
-                clearTimeout(timer);
-                this.presentationWaits.delete(id);
-                resolve(blocked);
-            };
-            this.presentationWaits.set(id, { owner: host.contents, finish });
-            try {
-                host.contents.send(WEBVIEW_HOST_CHANNELS.prepareNative, id);
-            }
-            catch {
-                finish(true);
-            }
-        });
-    }
     /**
      * Covers the guest with the host's control surface while the Agent controls
      * it (or removes it). Published without a layout acknowledgement.
@@ -465,13 +431,6 @@ export class BrowserGuestRegistry {
                 return;
             }
         }
-    }
-    nativeReady(contents, id, blocked) {
-        if (typeof id !== 'string' || typeof blocked !== 'boolean')
-            return;
-        const wait = this.presentationWaits.get(id);
-        if (wait?.owner === contents)
-            wait.finish(blocked);
     }
     acquireRendering(window) {
         if (window.isDestroyed())

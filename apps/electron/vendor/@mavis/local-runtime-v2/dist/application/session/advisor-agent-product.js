@@ -1,13 +1,15 @@
 import { formatModelKey, formatRuntimeModelIdentity, } from '../../service/model-system/index.js';
 import { buildLocalRequestPayloadTransform, readSessionAgentExecutionSnapshot, } from '../../service/turn-system/index.js';
 import { AdvisorCaptureStore, createAdvisorExtension } from './advisor-capture.js';
-import { createAdvisorTool, shortReason } from './advisor-tool.js';
+import { createAdvisorReviewHooks } from './advisor-review.js';
+import { createAdvisorTool, shortReason, } from './advisor-tool.js';
 /**
- * Connects the advisor tool to Turn execution: the tool in every Turn's raw inventory (the
- * catalog offers it only when the Turn bound an advisor model), plus the one extension that
- * tells the main model when to call it and captures what the main model sees. Apply it where
- * the product is composed, not only at the AgentHost: Task capture reads the same inventory to
- * freeze an explicit `advisor` selection.
+ * Connects the advisor to Turn execution. Tool mode: the tool in every Turn's raw inventory (the
+ * catalog offers it only when the Turn bound an advisor in tool mode), plus the one extension that
+ * tells the main model when to call it and captures what the main model sees. Proactive mode: the
+ * review hooks consult the advisor every N steps with the same model resolution, payload transform
+ * and usage accounting as a tool call. Apply it where the product is composed, not only at the
+ * AgentHost: Task capture reads the same inventory to freeze an explicit `advisor` selection.
  */
 export function withAdvisorAgentProduct(product, dependencies) {
     const captures = new AdvisorCaptureStore();
@@ -16,8 +18,7 @@ export function withAdvisorAgentProduct(product, dependencies) {
         fileApi: dependencies.fileApi,
         ...(dependencies.nowMs ? { nowMs: dependencies.nowMs } : {}),
     };
-    const tool = createAdvisorTool({
-        captures,
+    const consultation = {
         resolveModel: (input) => resolveAdvisorRequestModel(product, dependencies, input),
         buildPayloadTransform: (input) => buildLocalRequestPayloadTransform(input, payloadRuntime),
         // The advisor's cost is the Turn's: its row shares the Turn id, so rewinding the Turn removes it.
@@ -30,9 +31,17 @@ export function withAdvisorAgentProduct(product, dependencies) {
         // A Goal charges the advisor's tokens like its compaction: counted, never admitted.
         usageRecorder: (turn) => product.turnUsageRecorder?.(turn),
         ...(dependencies.nowMs ? { nowMs: dependencies.nowMs } : {}),
-    });
+    };
+    const tool = createAdvisorTool({ ...consultation, captures });
     return {
         ...product,
+        executor: {
+            ...product.executor,
+            productRequestHooks: createAdvisorReviewHooks({
+                ...consultation,
+                logger: dependencies.logger,
+            }),
+        },
         toolSources: {
             resolve: async (input) => {
                 const base = await product.toolSources.resolve(input);

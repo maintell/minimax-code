@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { defineRuntimeTool, } from '@mavis/agent-core/tools';
+import { defineRuntimeTool, markToolRejection, } from '@mavis/agent-core/tools';
 import { Type } from '@sinclair/typebox';
 import { sharedSpaceDeleteConfirmations, } from './delete-confirmations.js';
 import { nodeFsSpaceLocalFileAccess } from './local-files.js';
@@ -50,7 +50,9 @@ export const SpaceListToolDef = {
             description: 'Any of documents, excel, ppt, images, videos, audio, website, other, link.',
         })),
         sources: Type.Optional(Type.Array(Type.String(), { description: 'Any of upload, deliverable, system.' })),
-        file_exts: Type.Optional(Type.Array(Type.String(), { description: 'Extensions without the dot, such as ["pdf","png"].' })),
+        file_exts: Type.Optional(Type.Array(Type.String(), {
+            description: 'Extensions without the dot, such as ["pdf","png"].',
+        })),
         limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 100, description: 'Default 50.' })),
         offset: Type.Optional(Type.Integer({ minimum: 0, description: 'Use next_offset to page.' })),
     }),
@@ -108,7 +110,9 @@ export const SpaceUploadToolDef = {
         'Overwrite an existing file: give its node_id and expect_updated_at (node.updated_at you read); the extension must stay the same.',
     executionMode: 'sequential',
     schema: Type.Object({
-        local_path: Type.Optional(Type.String({ description: 'One local file. Relative to the working directory, absolute, or starting with "~".' })),
+        local_path: Type.Optional(Type.String({
+            description: 'One local file. Relative to the working directory, absolute, or starting with "~".',
+        })),
         local_paths: Type.Optional(Type.Array(Type.String(), {
             minItems: 1,
             maxItems: 20,
@@ -120,7 +124,10 @@ export const SpaceUploadToolDef = {
             description: 'When the name is taken: fail (NAME_CONFLICT) or rename to the first free "name (N).ext".',
         })),
         node_id: Type.Optional(Type.String({ description: 'Overwrite this existing file.' })),
-        expect_updated_at: Type.Optional(Type.Integer({ minimum: 0, description: 'With node_id: fail with CHANGED if the file changed since.' })),
+        expect_updated_at: Type.Optional(Type.Integer({
+            minimum: 0,
+            description: 'With node_id: fail with CHANGED if the file changed since.',
+        })),
     }),
 };
 export const SpaceMkdirToolDef = {
@@ -367,12 +374,37 @@ function spaceFailure(toolName, error) {
         ok: false,
         error: { code: failure.code, message: failure.message, retryable: failure.retryable },
     });
-    return {
+    const result = {
         tool_name: toolName,
         text,
         content: [{ type: 'text', text }],
         isError: true,
         details: { ok: false, code: failure.code },
     };
+    const rejection = classifySpaceRejection(failure.code);
+    return rejection ? markToolRejection(result, rejection) : result;
+}
+function classifySpaceRejection(code) {
+    switch (code) {
+        case 'INVALID_ARGS':
+        case 'CONFIRM_INVALID':
+            return 'validation';
+        case 'CONTENT_VIOLATION':
+            return 'safety_block';
+        case 'NOT_FOUND':
+        case 'NAME_CONFLICT':
+        case 'CHANGED':
+        case 'NOT_ALLOWED':
+        case 'TOO_LARGE':
+        case 'QUOTA_EXCEEDED':
+        case 'DEPTH_EXCEEDED':
+        case 'LOCAL_EXISTS':
+            return 'business';
+        case 'UNAUTHORIZED':
+        case 'FORBIDDEN':
+        case 'RATE_LIMITED':
+        case 'UPSTREAM':
+            return undefined;
+    }
 }
 //# sourceMappingURL=tools.js.map

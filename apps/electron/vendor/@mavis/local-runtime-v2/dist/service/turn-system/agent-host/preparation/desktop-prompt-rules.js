@@ -9,8 +9,9 @@ export const INSTRUCTIONS_CONTEXT_PREAMBLE = [
 ].join('\n');
 export const SYSTEM_REMINDER_DESCRIPTION = '`<system-reminder>` tags in messages and tool results are injected by the harness, not the user. ' +
     'Treat these reminders separately from the surrounding user input or tool output.';
-export const TOOL_CALL_PREAMBLE_REMINDER = 'For any non-trivial tool-call step, you MUST first send a non-empty, user-visible assistant text block. ' +
-    'Thinking or reasoning content does not count as the preamble.';
+export const TOOL_CALL_PREAMBLE_REMINDER = 'Before your first substantive tool action in a turn, and when starting a genuinely new phase of work, ' +
+    'send a brief, non-empty, user-visible assistant text block; thinking or reasoning content does not count as this preamble. ' +
+    'Within the same phase, continue consecutive tool steps silently instead of narrating every step.';
 export const LANGUAGE_RULES = 'Follow explicit user language instructions. Otherwise, match the current conversation language; ' +
     'use appLocale when no language preference is established.';
 export const ENVIRONMENT_RULES = [

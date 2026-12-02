@@ -1,3 +1,12 @@
+/** A valid backup remains usable when the optional retention timestamp cannot be refreshed. */
+export function backupReuseWarning(backup) {
+    if (backup?.reused !== true || !backup.retentionRefreshError)
+        return undefined;
+    return {
+        fields: { backup: backup.fileName, error: backup.retentionRefreshError },
+        message: 'local-runtime-v2 reused a verified backup without refreshing its age; keeping it for this Runtime',
+    };
+}
 /**
  * Every database-initialization field of the one-line startup timing record:
  * backup accounting and safe-mode state. Pure field building so the infra

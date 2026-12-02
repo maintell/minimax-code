@@ -9,7 +9,7 @@ import { ApplicationError, turnAdmissionError } from './errors.js';
 import { outputContractField } from './output-contract.js';
 import { queueServiceApplicationError } from './queue-service-error.js';
 import { countApplicationMetric } from '../session/metrics.js';
-import { mapV2TurnStreamResult, openV2SessionStream } from './session-stream-delivery.js';
+import { mapV2TurnStreamResult, openV2SessionStream, } from './session-stream-delivery.js';
 import { openUndeliveredSideMessageAction } from './undelivered-side-message-send.js';
 import { WorkspaceInitialSnapshotGateError, WORKSPACE_INITIAL_SNAPSHOT_FAILED, WORKSPACE_INITIAL_SNAPSHOT_FAILED_MESSAGE, } from './workspace-snapshot-gate.js';
 /** Owns the conversation use cases migrated from SessionController. */
@@ -31,7 +31,7 @@ export class ConversationApplication {
         });
         return { success: true, queueItemId: result.queueItemId, turnId: result.turnId };
     }
-    async sendMessage(_ctx, req, options = {}) {
+    async sendMessage(ctx, req, options = {}) {
         const gateError = await this.sendMessageGateError(req, options);
         if (gateError)
             return gateError;
@@ -50,7 +50,10 @@ export class ConversationApplication {
             }
             throw error;
         }
-        const submission = prepared.submission;
+        const submission = prepared.submission && {
+            ...prepared.submission,
+            provenance: remoteControlProvenance(ctx, prepared.submission.provenance),
+        };
         if (!submission) {
             await prepared.discardCreated();
             return streamOpenError(400, 'local_message_content_required', 'Local message content or attachments are required.');
@@ -61,7 +64,7 @@ export class ConversationApplication {
                 ...(options.pausedQueueAction ? { resumePausedQueue: true } : {}),
             });
             await this.afterDirectSend(req.id, result, prepared);
-            return mapV2TurnStreamResult(result);
+            return mapV2TurnStreamResult(result, streamWireOptions(req));
         }
         catch (error) {
             await prepared.discardCreated();
@@ -147,7 +150,7 @@ export class ConversationApplication {
                 await frames.return?.();
                 throw error;
             }
-            return openV2SessionStream(frames);
+            return openV2SessionStream(frames, streamWireOptions(req));
         });
     }
     async inspectTurnContinuation(_ctx, req) {
@@ -160,7 +163,7 @@ export class ConversationApplication {
         if (!(await this.options.sessionReader.find(req.id))) {
             return streamOpenError(404, 'local_session_not_found', `Session not found: ${req.id}`);
         }
-        return mapV2TurnStreamResult(await this.options.continuation.open(req.id));
+        return mapV2TurnStreamResult(await this.options.continuation.open(req.id), streamWireOptions(req));
     }
     /**
      * Cancels the optional next-message suggestion for one exact settled Turn.
@@ -285,7 +288,7 @@ export class ConversationApplication {
             // The submission stands; dropping a pending plan is a side effect.
         }
     }
-    async enqueueMessage(_ctx, req) {
+    async enqueueMessage(ctx, req) {
         const reviewError = await this.reviewAdmissionError(req);
         if (reviewError)
             throw reviewError;
@@ -298,7 +301,7 @@ export class ConversationApplication {
                 sessionId: input.sessionId,
                 allowQueue: true,
                 input: input.input,
-                provenance: enqueueMessageProvenance(req),
+                provenance: remoteControlProvenance(ctx, enqueueMessageProvenance(req)),
                 ...enqueueSubmissionMetadata(input),
             });
         }
@@ -495,6 +498,19 @@ function messageProvenance(req) {
                 scope: 'local_changes',
             },
         },
+    };
+}
+/**
+ * Marks a message a paired phone sent over Remote Control (the bridge sets this header, see
+ * http/app.ts): nobody at this computer answers questions such as the background desktop card.
+ */
+function remoteControlProvenance(ctx, provenance) {
+    const headers = ctx.requestHeaders;
+    if (headers?.get('X-MCode-Request-Source') !== 'remote-control')
+        return provenance;
+    return {
+        ...provenance,
+        sourceContext: { ...provenance.sourceContext, remoteControl: true },
     };
 }
 function enqueueMessageProvenance(req) {
@@ -707,6 +723,12 @@ function policyRejectionError(reason) {
         return new ApplicationError(409, 'local_plan_mode_conflict', 'Session mode changed before Plan Mode entry');
     }
     return undefined;
+}
+/** Wire options of a stream opened by this request; each stream keeps its own budget. */
+function streamWireOptions(req) {
+    return req.toolResultInlineBytes === undefined
+        ? {}
+        : { toolResultInlineBytes: req.toolResultInlineBytes };
 }
 export async function reviewAdmissionError(req, findSession) {
     if (!req.reviewRequest)

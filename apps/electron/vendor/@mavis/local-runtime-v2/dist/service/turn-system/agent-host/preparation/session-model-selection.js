@@ -25,7 +25,7 @@
 // A real Turn also pins a model onto a Session that has none (see "Session
 // model pin" below), through the same conditional write.
 import { CUSTOM_PROVIDER_ID_PREFIX, MANAGED_MINIMAX_PROVIDER_ID, MINIMAX_API_PROVIDER_ID, getRuntimePresetKey, resolveModelAvailability, resolveModelReplacement, } from '@mavis/config';
-import { resolveEffectiveAgentModelSelection, resolveLegacyMinimaxModel, } from '../../../model-system/index.js';
+import { resolveEffectiveAgentModelSelection, resolveLegacyMinimaxModel, modelRefForModel, modelConfigForRef, withNativeAudioPdfCapabilities, } from '../../../model-system/index.js';
 /** Stable local failure; never produced after an upstream request was started. */
 export class ModelRouteAvailabilityError extends Error {
     code;
@@ -280,7 +280,7 @@ function selectRequestedModel(input) {
         ...turnModelParameters(override),
     };
 }
-export function turnModelParameters(override) {
+function turnModelParameters(override) {
     return {
         ...(override.parameterSnapshot ? { parameterSnapshot: override.parameterSnapshot } : {}),
         ...(override.variant !== undefined ? { variant: override.variant } : {}),
@@ -292,57 +292,6 @@ export function turnModelParameters(override) {
         ...(override.frozen === true ? { frozen: true } : {}),
         ...(override.modelSource ? { modelSource: override.modelSource } : {}),
         ...(override.thinking ? { thinking: override.thinking } : {}),
-    };
-}
-/**
- * Moves one resolved model group between the durable Queue representation and
- * the AgentHost input. The fields are deliberately kept together with model
- * selection so Queue dispatch cannot drop an Agent-selected parameter.
- */
-export function queueModelFromAgentHost(model) {
-    if (!model)
-        return undefined;
-    return { ...queueModelIdentity(model), ...queueModelParameters(model) };
-}
-export function agentHostModelFromQueue(model) {
-    if (!model)
-        return undefined;
-    return { ...agentHostModelIdentity(model), ...agentHostModelParameters(model) };
-}
-function queueModelIdentity(model) {
-    return {
-        ...(model.providerId ? { provider_id: model.providerId } : {}),
-        ...(model.modelId ? { model_id: model.modelId } : {}),
-    };
-}
-function queueModelParameters(model) {
-    return {
-        ...(model.parameterSnapshot ? { parameterSnapshot: model.parameterSnapshot } : {}),
-        ...(model.reasoning === undefined ? {} : { reasoning: model.reasoning }),
-        ...(model.contextLimit === undefined ? {} : { context_limit: model.contextLimit }),
-        ...(model.maxOutputTokens === undefined ? {} : { max_output_tokens: model.maxOutputTokens }),
-        ...(model.variant === undefined ? {} : { variant: model.variant }),
-        ...(model.frozen === true ? { frozen: true } : {}),
-        ...(model.modelSource ? { modelSource: model.modelSource } : {}),
-        ...(model.thinking === undefined ? {} : { thinking: model.thinking }),
-    };
-}
-function agentHostModelIdentity(model) {
-    return {
-        ...(model.provider_id ? { providerId: model.provider_id } : {}),
-        ...(model.model_id ? { modelId: model.model_id } : {}),
-    };
-}
-function agentHostModelParameters(model) {
-    return {
-        ...(model.parameterSnapshot ? { parameterSnapshot: model.parameterSnapshot } : {}),
-        ...(model.reasoning === undefined ? {} : { reasoning: model.reasoning }),
-        ...(model.context_limit === undefined ? {} : { contextLimit: model.context_limit }),
-        ...(model.max_output_tokens === undefined ? {} : { maxOutputTokens: model.max_output_tokens }),
-        ...(model.variant === undefined ? {} : { variant: model.variant }),
-        ...(model.frozen === true ? { frozen: true } : {}),
-        ...(model.modelSource ? { modelSource: model.modelSource } : {}),
-        ...(model.thinking === undefined ? {} : { thinking: model.thinking }),
     };
 }
 function selectionSource(input, overrideProvider, overrideModelId) {
@@ -485,6 +434,47 @@ export function sessionWithFrozenModel(session, model) {
 function positiveSessionLimit(value) {
     return typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : undefined;
 }
+export function modelRefFromConfig(config, override, options = {}) {
+    const overrideProvider = override?.provider_id?.trim();
+    const overrideModelId = override?.model_id?.trim();
+    const base = overrideProvider && overrideModelId ? undefined : parseModelKey(config.defaultModel);
+    const provider = overrideProvider || base?.provider;
+    const modelId = overrideModelId || base?.modelId;
+    if (!provider || !modelId)
+        throw new Error('Model selection is incomplete.');
+    const selection = override ?? {
+        variant: config.defaultModelVariant,
+        thinking: config.defaultModelThinking,
+        contextLimit: config.defaultModelContextWindow,
+    };
+    return modelRefForSelection(config, {
+        providerId: provider,
+        modelId,
+        ...turnModelParameters(selection),
+    }, options.implicitCustomProviderThinking === true);
+}
+/** Builds the ModelRef for an already gated selection; performs no re-selection. */
+export function modelRefForSelection(config, selection, implicitCustomProviderThinking = false, legacyFrozenSelection = false) {
+    const model = modelRefForModel(selection.providerId, selection.modelId, modelConfigForRef(config, selection.providerId, selection.modelId), modelRefOptions(config, selection, implicitCustomProviderThinking, legacyFrozenSelection));
+    return {
+        ...withNativeAudioPdfCapabilities(model, config, selection.providerId, selection.modelId),
+        ...(selection.contextLimit !== undefined ? { context_window: selection.contextLimit } : {}),
+        ...(selection.maxOutputTokens !== undefined ? { max_tokens: selection.maxOutputTokens } : {}),
+    };
+}
+function modelRefOptions(config, selection, implicitCustomProviderThinking, legacyFrozenSelection) {
+    return {
+        managed: !legacyFrozenSelection &&
+            selection.providerId === 'minimax' &&
+            config.minimaxModelSource !== 'minimax_api_key',
+        ...(selection.variant === undefined ? {} : { variant: selection.variant }),
+        ...(selection.parameterSnapshot ? { parameterSnapshot: selection.parameterSnapshot } : {}),
+        ...(selection.reasoning === undefined ? {} : { reasoning: selection.reasoning }),
+        ...(selection.contextLimit === undefined ? {} : { contextLimit: selection.contextLimit }),
+        ...(implicitCustomProviderThinking ? { implicitCustomProviderThinking: true } : {}),
+        ...(selection.thinking ? { thinking: selection.thinking } : {}),
+    };
+}
 /**
  * Whether queue admission leaves a message's model to its Turn's pin: a conversation Session
  * without a saved model, enqueued without a model. Freezing the global default here would
@@ -539,6 +529,8 @@ async function pinRequestedTurnModel(input, selection) {
 }
 function pinsSessionModel(scope) {
     const kind = scope.session.sessionKind;
+    if (scope.repair?.ownsModelDefaults?.(scope.session))
+        return false;
     return !!scope.repair?.pinSessionModel && (kind === 'conversation' || kind === 'channel');
 }
 /** The newest assistant message naming its model; older ones never override it. */

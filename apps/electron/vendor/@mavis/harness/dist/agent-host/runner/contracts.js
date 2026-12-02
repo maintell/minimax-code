@@ -30,6 +30,15 @@ const TERMINAL_USER_STEERING_PRODUCERS = new Set([
 export function isUserSteeringProducer(producerId) {
     return USER_STEERING_PRODUCERS.has(producerId);
 }
+/** Human input admitted to the active turn. Queue teardown uses a separate producer policy. */
+export function isPreemptingUserSteering(message) {
+    const { producerId, provenance } = message;
+    if (producerId === CHANNEL_STEER_PRODUCER_ID) {
+        return provenance?.source.startsWith('channel:') === true;
+    }
+    return (isUserSteeringProducer(producerId) ||
+        (TERMINAL_USER_STEERING_PRODUCERS.has(producerId) && provenance?.source === 'api'));
+}
 /**
  * Machine producers whose steering carries input the user already gave and
  * was already acknowledged for: an AskUser v2 answer, and an IM follow-up

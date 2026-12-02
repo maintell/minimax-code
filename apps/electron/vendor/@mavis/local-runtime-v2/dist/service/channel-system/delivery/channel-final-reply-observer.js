@@ -3,14 +3,17 @@ import { isSelfReminderId } from '@mavis/shared/cron-purpose';
 import { imLogger } from '@mavis/shared/local-runtime-logging/im-logger';
 import { isTurnLifecycleMessageKind } from '@mavis/shared/turn-message-kind';
 import { toConversationCommittedMessage } from '../../session-system/index.js';
+import { collectChannelResponseFromMessages } from './response-collector.js';
 import { incompleteReplyAddress, isBackgroundTaskWake, resolveAssignmentReplyRoute, resolveChannelRoute, resolveWakeReplyRoute, } from './routing.js';
 /**
  * A Bunny Turn woken by a task report or a verdict answers the task's chat only
- * when it concluded something for the user: it recorded a conclusion or asked
- * the user. A Turn that only sent rework, or read a failed review, stays on the
- * desktop.
+ * when it concluded something for the user: it recorded a conclusion, asked the
+ * user, or told the user where the task stands (see {@link toldUserTaskOutcome}).
+ * A Turn that only sent rework, or read a failed review, stays on the desktop.
  */
 const ASSIGNMENT_REPLY_TOOLS = new Set(['assignment_summary', 'ask_user']);
+/** Hands the task its work back: the task's next report answers the chat instead. */
+const SEND_BACK_TOOL = 'assignment_send';
 /** Bunny's way of saying the Turn has nothing for the user. */
 const NOTHING_TO_SAY = new Set(['无', '无。']);
 function outboundReply(source) {
@@ -19,6 +22,7 @@ function outboundReply(source) {
         return {
             route: assignment,
             requiresConclusion: true,
+            reportsTask: true,
             retriedOnFailure: reportRetriedOnFailure(source),
             replyScope: 'turn',
         };
@@ -30,6 +34,7 @@ function outboundReply(source) {
     return {
         route: wake,
         requiresConclusion: !isUserSchedule(source),
+        reportsTask: false,
         retriedOnFailure: false,
         // Same predicate that decided whether this reply quotes its originating
         // message, so the quote and the scope can never disagree.
@@ -225,7 +230,41 @@ function terminalError(event) {
 }
 /** A completed Turn's reply goes out only when it says what its kind of Turn must. */
 function repliesToUser(outbound, messages) {
-    return outbound.requiresConclusion ? concludesForUser(messages) : hasWordsForUser(messages);
+    if (deliversFiles(messages))
+        return true;
+    if (!outbound.requiresConclusion)
+        return hasWordsForUser(messages);
+    if (concludesForUser(messages))
+        return true;
+    return outbound.reportsTask && toldUserTaskOutcome(messages);
+}
+/**
+ * A task report or verdict Turn that told the user where the task stands without
+ * recording a conclusion. Bunny tells the user about a blocked, failed or unverifiable
+ * task only through send_to_user (its prompt's <results>), with no assignment_summary
+ * and no ask_user; those words are the task's outcome for the chat that asked for it,
+ * which otherwise heard nothing until the user wrote there again. A Turn that sent the
+ * work back to the task stays on the desktop: the task's next report answers the chat.
+ */
+function toldUserTaskOutcome(messages) {
+    const sentBack = messages.some((message) => message.toolCalls?.some((call) => call.tool_name === SEND_BACK_TOOL));
+    if (sentBack || !messages.some(isSendToUserDelivery))
+        return false;
+    return hasWordsForUser(messages);
+}
+/** A display row the send_to_user projection wrote from words Bunny delivered. */
+function isSendToUserDelivery(message) {
+    return message.raw?.msg_content_source === 'send_to_user' && Boolean(message.text?.trim());
+}
+/**
+ * Files Bunny sent are the user's result, whatever woke the Turn. Bunny calls no
+ * conclusion tool for a background notice, such as a video that finished after its
+ * task closed, and a review it passes without one closes the task when the Turn ends;
+ * without this the files and their words stayed on the desktop. Reads the files the
+ * reply would carry, so it agrees with what the chat receives.
+ */
+function deliversFiles(messages) {
+    return (collectChannelResponseFromMessages(messages).media?.length ?? 0) > 0;
 }
 /** The Turn recorded a conclusion or asked the user, and has words for them. */
 function concludesForUser(messages) {

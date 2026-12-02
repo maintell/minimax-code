@@ -1,13 +1,41 @@
 import { RuntimeEventStatus, RuntimeEventType, } from '@mavis/agent-core/protocol';
 import { parseByokErrorStatus } from '../../service/model-system/index.js';
 import { readNextStepCard } from '@mavis/shared/next-step';
+/**
+ * Several products' parts as one: their fields merge in order, and one part's failure
+ * leaves the others' fields and calls in place.
+ */
+function combineTurnTerminalExtensions(...extensions) {
+    const active = extensions.filter((extension) => extension !== undefined);
+    if (active.length <= 1)
+        return active[0];
+    return {
+        payload: async (turn) => {
+            const answers = await Promise.allSettled(active.map(async (extension) => extension.payload(turn)));
+            return answers.reduce((fields, answer) => answer.status === 'fulfilled' && answer.value ? { ...fields, ...answer.value } : fields, {});
+        },
+        published: (turn) => {
+            for (const extension of active) {
+                try {
+                    extension.published(turn);
+                }
+                catch {
+                    // A product's part never changes how the Turn ends.
+                }
+            }
+        },
+    };
+}
 export function createSessionTurnLifecycleEvents(input) {
-    const { captureAfterTurn, ...options } = input;
+    const { captureAfterTurn, terminals = [], ...options } = input;
+    const terminal = combineTurnTerminalExtensions(...terminals);
     return new SessionTurnLifecycleEventObserver({
         ...options,
+        ...(terminal ? { terminal } : {}),
         workspaceRevision: { captureAfterTurn },
     });
 }
+const MINIAPP_AUTHORING_PURPOSE = 'miniapp-authoring';
 /**
  * Projects committed v2 AgentHost lifecycle facts to the product EventBus.
  *
@@ -54,9 +82,13 @@ export class SessionTurnLifecycleEventObserver {
                 return;
             await this.recordTerminalMemory(input.context, identity, status, input.event);
             const turn = { context: input.context, agentName: identity.agentName, status };
-            this.publishTerminal(turn, identity, input.event);
+            const extras = status === 'completed' ? await this.terminalPayload(turn) : undefined;
+            this.publishTerminal(turn, identity, input.event, extras);
             this.notifyTerminal((terminal) => terminal.published(turn));
             await this.captureWorkspaceRevision(input.context.sessionId);
+            if (identity.purpose === MINIAPP_AUTHORING_PURPOSE) {
+                await this.reconcileMiniAppCreation(input.context.sessionId);
+            }
         }
         finally {
             if (status !== 'running') {
@@ -74,6 +106,15 @@ export class SessionTurnLifecycleEventObserver {
         }
         catch {
             // A product's part never changes how the Turn ends.
+            return undefined;
+        }
+    }
+    /** A product's fields for the finish; a failed or rejected answer adds none. */
+    async terminalPayload(turn) {
+        try {
+            return await this.notifyTerminal((terminal) => terminal.payload(turn));
+        }
+        catch {
             return undefined;
         }
     }
@@ -109,6 +150,7 @@ export class SessionTurnLifecycleEventObserver {
             resourceAgentName: context.resourceAgentName ?? session.agentName,
             memoryWriteEnabled: session.memoryPolicy?.writeEnabled !== false,
             goal,
+            ...(session.purpose ? { purpose: session.purpose } : {}),
         };
         this.startedTurns.set(key, identity);
         return identity;
@@ -129,6 +171,17 @@ export class SessionTurnLifecycleEventObserver {
         }
         catch {
             // Memory bookkeeping is best-effort and cannot replace the terminal lifecycle event.
+        }
+    }
+    async reconcileMiniAppCreation(sessionId) {
+        const reconcile = this.options.reconcileMiniAppCreation;
+        if (!reconcile)
+            return;
+        try {
+            await reconcile(sessionId);
+        }
+        catch {
+            // The creation is reconciled again on the next Launchpad read; the Turn outcome stands.
         }
     }
     async captureWorkspaceRevision(sessionId) {
@@ -160,11 +213,10 @@ export class SessionTurnLifecycleEventObserver {
                 : identity.goal),
         };
     }
-    publishTerminal(turn, identity, event) {
+    publishTerminal(turn, identity, event, extras) {
         const { context, status } = turn;
         const common = this.terminalCommon(context, identity);
         if (status === 'completed') {
-            const extras = this.notifyTerminal((terminal) => terminal.payload(turn));
             this.options.publish({
                 type: 'session.finish',
                 payload: {
@@ -173,6 +225,7 @@ export class SessionTurnLifecycleEventObserver {
                     ...this.nextStepPayload(context),
                     ...(extras?.silent ? { silent: true } : {}),
                     ...(extras?.bunnyNotification ? { bunnyNotification: extras.bunnyNotification } : {}),
+                    ...(extras?.backgroundProgress ? { backgroundProgress: true } : {}),
                 },
             });
             return;
@@ -256,6 +309,10 @@ function cronRunIdentity(context) {
         return undefined;
     }
     return { cronId, cronRunId: runId };
+}
+/** True for a Turn that a background Task's terminal report woke. */
+export function isBackgroundTaskDeliveryTurn(context) {
+    return backgroundTaskDeliveryIdentity(context) !== undefined;
 }
 function backgroundTaskDeliveryIdentity(context) {
     if (context.provenance?.source !== 'background-task')

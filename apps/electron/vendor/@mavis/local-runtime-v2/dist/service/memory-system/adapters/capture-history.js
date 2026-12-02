@@ -1,4 +1,5 @@
 import { isTurnClosedByTerminatingToolsAt } from '@mavis/agent-core/tools';
+import { stripMiniAppSuggestionTags } from '@mavis/shared/miniapp-suggestion';
 import { countTokens } from 'gpt-tokenizer/encoding/o200k_base';
 import { redactMemorySecrets } from '../secret-redactor.js';
 import { estimateCaptureTokens } from '../contracts/token-estimate.js';
@@ -104,7 +105,7 @@ function mapMessage(eventId, sequence, value, closedByTool) {
                 sequence,
                 role: 'assistant',
                 kind: 'text',
-                content: value.content,
+                content: stripMiniAppSuggestionTags(visibleText(value.content)),
             });
         case 'tool':
         case 'toolResult':

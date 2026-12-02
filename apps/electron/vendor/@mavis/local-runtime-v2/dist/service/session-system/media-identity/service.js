@@ -419,10 +419,10 @@ function receiptTextItems(output) {
     const result = /^\s*\{/u.test(output) ? parseRecord(output) : undefined;
     if (result)
         return receiptAssets(result);
-    // Generation scripts may log progress around the receipt. Accept only a receipt that
-    // occupies a whole line by itself; JSON embedded in prose stays invalid.
+    // Polling scripts prefix each single-line query result with `POLL <number>:`.
+    // Other prose around JSON stays invalid.
     return output.split(/\r?\n/u).flatMap((line) => {
-        const trimmed = line.trim();
+        const trimmed = line.trim().replace(/^POLL \d+:\s*/u, '');
         const receipt = trimmed.startsWith('{') && trimmed.endsWith('}') ? parseRecord(trimmed) : undefined;
         return receipt ? receiptAssets(receipt) : [];
     });

@@ -1,3 +1,4 @@
+import { describeEvalTurnAbort, } from '@mavis/harness';
 import { pausesQueueOnAbort, wakesQueueOnAbort } from './queue-pause-on-abort.js';
 /**
  * Settles Turn ownership after AgentHost completes. AgentHost exclusively owns
@@ -105,6 +106,7 @@ async function runHost(options, turn, request, beforeCapabilityCapture) {
         // Project their terminal fact while keeping cancelled work out of AgentHost.
         const error = await projectPreHostTerminal(options.failures, turn, turn.signal.reason, {
             status: 'aborted',
+            abortInitiator: describeEvalTurnAbort({ signal: turn.signal }).abortInitiator,
             provenance: originOf(request),
         });
         return error
@@ -232,7 +234,7 @@ async function settleCompaction(options, turn, outcome) {
     });
     return settlementError ? { status: 'failed', error: settlementError } : outcome;
 }
-async function projectPreHostTerminal(failures, turn, error, { status, provenance } = {}) {
+async function projectPreHostTerminal(failures, turn, error, { status, abortInitiator, provenance, } = {}) {
     const input = {
         sessionId: turn.sessionId,
         turnId: turn.turnId,
@@ -240,6 +242,7 @@ async function projectPreHostTerminal(failures, turn, error, { status, provenanc
         eventId: `${turn.turnId}:pre-host-${status ?? 'failed'}`,
         error,
         ...(status ? { status } : {}),
+        ...(abortInitiator ? { abortInitiator } : {}),
         ...(provenance ? { provenance } : {}),
     };
     try {

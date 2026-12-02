@@ -22,6 +22,7 @@
  */
 import path from 'node:path';
 import { isNonRecursiveWindowsRm, withWindowsTrashExecution } from '../windows-trash-execution.js';
+import { windowsTrashLauncherPath } from '../windows-trash-launcher.js';
 import { resolvePermissionPath } from '../path-resolver.js';
 import { logger, backgroundCtx } from '../host-utils.js';
 import { isKnownSafeCommand } from './safe-command.js';
@@ -935,11 +936,10 @@ export class BashToolPermissionChecker {
         for (const [subcmd, result] of decision.reason.reasons) {
             if (result.reason.type === 'rmRewrite') {
                 hasRmRewrite = true;
-                // On Windows the trash script is a Node.js file invoked via the .cmd launcher;
-                // on POSIX it's the bash script directly. Both are named `mavis-trash` at the
-                // command level (.cmd extension auto-resolved by Windows shell).
+                // On Windows the trash script is a Node.js file invoked through this
+                // runtime's own launcher (CMD or Git Bash); on POSIX it's the bash script.
                 const trashBin = context.platform === 'win32'
-                    ? path.win32.join(dataDir, 'bin', context.shellFamily === 'posix' ? 'mavis-trash' : 'mavis-trash.cmd')
+                    ? windowsTrashLauncherPath(dataDir, context.shellFamily === 'posix')
                     : path.join(dataDir, 'bin', 'mavis-trash');
                 const parsedRm = parseRmCommand(subcmd, context.platform, context.shellFamily);
                 const rawTargetsWithMeta = parsedRm.targets;

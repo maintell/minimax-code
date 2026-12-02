@@ -1,4 +1,6 @@
 import { isRuntimeToolInputValid } from '@mavis/agent-core/tools';
+import { isComputerUseDefaultEligible } from '../assembly-context.js';
+import { computerUseGrantRoute } from '../preparation/computer-use-grant-policy.js';
 import { resolveTurnWakeLabel } from '../preparation/turn-wake-reasons.js';
 import { resolveAskUserReminder, } from '../preparation/config/ask-user-reminder.js';
 import { LocalTurnPermissionGate } from '../runner/policy/local-turn-permission-gate.js';
@@ -26,6 +28,31 @@ export class NativeLocalTurnExecutionPreparationSource {
         this.askUserPolicy = askUserPolicy;
         this.logger = logger;
     }
+    /**
+     * Only a Turn with Computer Use tools asks: an ordinary send from this desktop (not a
+     * continuation, edited resend, cron, IM, task child, Remote Control or Goal). Unknown counts as
+     * unattended, so Computer Use never waits for an answer nobody gives.
+     */
+    async computerUseAttendance(execution) {
+        const { request } = execution;
+        const policy = this.askUserPolicy;
+        // A PTC Turn lists computer_* behind run_code, not in its visible catalog.
+        const tools = readAuthorizedTurnTools(execution.assembly.tools);
+        if (!policy || !tools.some((tool) => tool.def.name.startsWith('computer_')))
+            return {};
+        try {
+            if (request.executionMode === 'continuation' ||
+                !isComputerUseDefaultEligible(execution.session, request) ||
+                request.provenance.sourceContext?.remoteControl === true)
+                return {};
+            return (await policy.isGoalActive(execution.lease.sessionId))
+                ? {}
+                : { computerUseAttended: true };
+        }
+        catch {
+            return {};
+        }
+    }
     async prepare(input) {
         // The tool authority's own rule over the profile the tool context reads, so
         // the reply note and the coordinator's catalog agree on who coordinates.
@@ -39,15 +66,21 @@ export class NativeLocalTurnExecutionPreparationSource {
             genuineUserQueryText: input.execution.request.genuineUserQueryText,
             immediateSendBatch: input.execution.request.immediateSendBatch,
             provenance: input.execution.request.provenance,
+            ...(input.execution.request.executionMode
+                ? { executionMode: input.execution.request.executionMode }
+                : {}),
             ...(input.execution.desktopCapabilities
                 ? { desktopCapabilities: input.execution.desktopCapabilities }
                 : {}),
             history: (input.execution.runnerHistory ?? input.execution.history)?.messages ?? [],
-            ...(receiverIsCoordinator ? { receiverIsCoordinator: true } : {}),
+            ...coordinatorInput(receiverIsCoordinator),
         });
         const askUserReminder = await resolveAskUserReminder(input.execution, this.askUserPolicy, this.logger);
         const browserAssets = [...(prepared.browserAssets ?? [])];
-        const context = createToolContext(input.execution, input.eventWriter, browserAssets, prepared.channelContext);
+        const context = {
+            ...createToolContext(input.execution, input.eventWriter, browserAssets, prepared.channelContext),
+            ...(await this.computerUseAttendance(input.execution)),
+        };
         let nextSteeringMessageIndex = input.execution.request.immediateSendBatch?.members.length ??
             input.execution.canonicalUserInput.messages.length;
         // One per-Turn readiness guard for native bash. The guard is fresh
@@ -74,6 +107,9 @@ export class NativeLocalTurnExecutionPreparationSource {
                 ? [...prepared.reminderBlocks, askUserReminder]
                 : prepared.reminderBlocks,
             loadBackgroundReminder: prepared.loadBackgroundReminder,
+            ...(prepared.resumedTaskReminderIds
+                ? { resumedTaskReminderIds: prepared.resumedTaskReminderIds }
+                : {}),
             ...(prepared.systemReminderDiagnostic !== undefined
                 ? { systemReminderDiagnostic: prepared.systemReminderDiagnostic }
                 : {}),
@@ -89,7 +125,7 @@ export class NativeLocalTurnExecutionPreparationSource {
                     messageIndexOffset,
                     computerUseAvailable: input.execution.assembly.tools.some((tool) => tool.def.name.startsWith('computer_')),
                     desktopCapabilities: input.execution.desktopCapabilities,
-                    ...(receiverIsCoordinator ? { receiverIsCoordinator: true } : {}),
+                    ...coordinatorInput(receiverIsCoordinator),
                 });
                 browserAssets.push(...(preparedSteering.browserAssets ?? []));
                 return {
@@ -140,6 +176,14 @@ export class NativeLocalTurnExecutionPreparationSource {
             },
         };
     }
+}
+/**
+ * Both a prompted Turn and a steer tell the input preparer who coordinates.
+ * The key stays absent for an ordinary Agent, which reads as `=== true` there.
+ * Extracted so `prepare` keeps its branching inside the complexity budget.
+ */
+function coordinatorInput(coordinator) {
+    return coordinator ? { receiverIsCoordinator: true } : {};
 }
 function createPluginPermissionRequestHook(execution, coordinator) {
     return async (approval) => {
@@ -228,6 +272,20 @@ function pluginToolProvenance(owners, approvalTargets, toolUseId, toolName) {
     const pluginName = owners?.get(toolName);
     return pluginName ? { toolProvenance: { kind: 'plugin_mcp', pluginName } } : {};
 }
+/**
+ * The grant source is frozen by preflight from this Turn's own user message, never from saved
+ * state. The grant route is only for a trusted coordinator, the one Agent whose tools can grant;
+ * every other Turn's tool context stays as it was.
+ */
+function computerUseGrantContext(execution, coordinator) {
+    const { agent, request } = execution;
+    return {
+        ...(agent.computerUseGrantSource
+            ? { computerUseGrantSource: agent.computerUseGrantSource }
+            : {}),
+        ...(coordinator ? { computerUseGrantRoute: computerUseGrantRoute(request) } : {}),
+    };
+}
 function createToolContext(execution, eventWriter, browserAssets, channelContext) {
     const identity = readTrustedBuiltinAgentProfileIdentity(execution.preparation.agentConfig.agent_profile);
     const forceReadOnlyFilesystem = identity.trustedBuiltin && identity.canonicalViewName === 'explore';
@@ -254,6 +312,7 @@ function createToolContext(execution, eventWriter, browserAssets, channelContext
         ...(execution.assemblyContext.plan?.active === true ? { askUserPlanActive: true } : {}),
         // Same fact the permission gate reads as `sessionLineage.miniApp`.
         ...(execution.session.miniAppOrigin !== undefined ? { askUserMiniAppSession: true } : {}),
+        ...computerUseGrantContext(execution, isTrustedCoordinator(identity)),
         ...(channelContext ? { channelContext } : {}),
     };
 }

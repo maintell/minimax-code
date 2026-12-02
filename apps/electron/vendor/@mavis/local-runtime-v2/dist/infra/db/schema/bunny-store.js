@@ -260,6 +260,32 @@ export const bunnyScheduleOrigins = sqliteTable('local_runtime_bunny_schedule_or
         .notNull(),
     recordedAtMs: integer('recorded_at_ms').notNull(),
 });
+/**
+ * The emoji the user put on a Bunny reply in its main conversation: one per (session, message,
+ * block), replaced by the next choice and deleted when taken back. Stored and shown to the user
+ * only; Bunny does not read them yet.
+ */
+export const bunnyMessageReactions = sqliteTable('local_runtime_bunny_message_reactions', {
+    sessionId: text('session_id').notNull(),
+    messageId: text('message_id').notNull(),
+    partId: text('part_id').notNull(),
+    emoji: text('emoji').notNull(),
+    updatedAtMs: integer('updated_at_ms').notNull(),
+}, (table) => [primaryKey({ columns: [table.sessionId, table.messageId, table.partId] })]);
+/**
+ * The per-reply read state of Bunny's main conversation, one row per (account, conversation),
+ * shared by every desktop build and window. `state_json` is Desktop's own structure; `revision`
+ * grows with each save so a stale writer is turned away instead of overwriting.
+ */
+export const bunnyReadStates = sqliteTable('local_runtime_bunny_read_states', {
+    userId: text('user_id').notNull(),
+    sessionId: text('session_id').notNull(),
+    stateJson: text('state_json').notNull(),
+    revision: integer('revision').notNull(),
+    updatedAtMs: integer('updated_at_ms').notNull(),
+    /** Newest reply this state has seen without gaps; 0 when the caller did not say. */
+    observedThroughMs: integer('observed_through_ms').notNull().default(0),
+}, (table) => [primaryKey({ columns: [table.userId, table.sessionId] })]);
 const BUNNY_STORE_TABLES = [
     bunnyTaskTelemetry,
     bunnySpaces,
@@ -274,10 +300,31 @@ const BUNNY_STORE_TABLES = [
     bunnyArtifactLibrary,
     bunnyMediaDescriptions,
     bunnyScheduleOrigins,
+    bunnyMessageReactions,
+    bunnyReadStates,
 ];
 /** 启动时的轻量 schema 检查用：每张表应有的列。 */
 export const BUNNY_STORE_TABLE_METADATA = BUNNY_STORE_TABLES.map((table) => {
     const config = getTableConfig(table);
     return { name: config.name, columns: config.columns.map((column) => column.name) };
 });
+/**
+ * Bunny 步快照（service/bunny-step-snapshot，经 infra/db/bunny-store-snapshot.ts 只读）整表复制的表：
+ * 这些行原地更新，只有副本能说明当时的值。不含任务遥测、媒体描述、产物库、消息表情、已读状态（不进提示词）和只追加的事件表。
+ */
+export const BUNNY_STEP_SNAPSHOT_TABLE_NAMES = [
+    bunnySpaces,
+    bunnySpaceSessions,
+    bunnyMemoryCursors,
+    bunnySettings,
+    bunnyAssignmentTasks,
+    bunnyWorkingStateEntries,
+    bunnyDeliveryBaseline,
+    bunnyScheduleOrigins,
+].map((table) => getTableConfig(table).name);
+/** 步快照只记最大 seq 的只追加事件表：按 seq 截断即可还原。 */
+export const BUNNY_STEP_HIGH_WATER_TABLE_NAMES = [
+    bunnyAssignmentTaskEvents,
+    bunnyWorkingStateEvents,
+].map((table) => getTableConfig(table).name);
 //# sourceMappingURL=bunny-store.js.map

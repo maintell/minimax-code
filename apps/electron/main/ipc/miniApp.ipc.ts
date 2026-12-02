@@ -280,8 +280,9 @@ export async function closeMiniApp(params, options = { closedBy: 'user' }) {
     }
 }
 /** Presents a tab a file open made without presenting; the tab must be this session's Mini App. */
-function presentMiniApp(params) {
-    if (!isRecordWithOnlyKeys(params, ['sessionId', 'tabId'])) {
+async function presentMiniApp(params) {
+    if (!isRecordWithOnlyKeys(params, ['sessionId', 'tabId', 'waitForVisible']) ||
+        (params.waitForVisible !== undefined && params.waitForVisible !== true)) {
         return { success: false, code: 'invalid_request' };
     }
     const sessionId = normalizeIdentifier(params.sessionId);
@@ -290,7 +291,11 @@ function presentMiniApp(params) {
         return { success: false, code: 'invalid_request' };
     }
     try {
-        getEmbeddedBrowserManager().presentMiniAppTab({ sessionId, tabId });
+        const manager = getEmbeddedBrowserManager();
+        manager.presentMiniAppTab({ sessionId, tabId });
+        if (params.waitForVisible && !(await manager.waitForMiniAppVisible(sessionId, tabId))) {
+            return { success: false, code: 'runtime_unavailable' };
+        }
         return { success: true };
     }
     catch (error) {
@@ -505,7 +510,9 @@ function failureResponse(code, error) {
 }
 /** The optional page-open fields, or `undefined` when one is malformed. */
 function normalizePageOpenOptions(params) {
-    const { restoreTabId, keepSleepingTab, present, fileOpen } = params;
+    const { restoreTabId, keepSleepingTab, present, fileOpen, windowMode } = params;
+    if (windowMode !== undefined && windowMode !== 'window' && windowMode !== 'inline')
+        return undefined;
     if (restoreTabId !== undefined &&
         (typeof restoreTabId !== 'number' || !Number.isInteger(restoreTabId) || restoreTabId < 0)) {
         return undefined;
@@ -521,6 +528,7 @@ function normalizePageOpenOptions(params) {
         ...(restoreTabId !== undefined ? { restoreTabId } : {}),
         ...(keepSleepingTab ? { keepSleepingTab } : {}),
         ...(present === false ? { present } : {}),
+        ...(windowMode ? { windowMode } : {}),
         ...(parsedFileOpen ? { fileOpen: parsedFileOpen } : {}),
     };
 }

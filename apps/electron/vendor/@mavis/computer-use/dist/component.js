@@ -3,8 +3,20 @@ import { createReadStream } from 'node:fs';
 import { lstat, readFile, readdir, realpath } from 'node:fs/promises';
 import path from 'node:path';
 import { ComputerUseError, record } from './contracts.js';
-export const CUA_VERSION = '0.34.1';
+export const CUA_VERSION = '0.47.9';
 export const CUA_BUNDLE_ID = 'com.minimax.computer-use';
+/**
+ * Linux has no branded `minimax-computer-use` binary and upstream publishes no Linux
+ * daemon, so the pinned `@trycua/cua-driver` SDK runs inside the host process. Its
+ * version and contract are proven at connect time by the driver's own metadata, and
+ * the SDK resolves its native leaf packages itself.
+ */
+export const EMBEDDED_LINUX_COMPONENT = Object.freeze({
+    root: '',
+    manifest: Object.freeze({ version: CUA_VERSION, bundleId: CUA_BUNDLE_ID }),
+    executable: '',
+    embedded: true,
+});
 // Populated only by a reviewed release change after signed platform acceptance.
 // An on-disk manifest cannot declare its own provenance.
 const releasedManifestDigests = {};
@@ -43,7 +55,7 @@ export async function discoverComponent(input) {
     catch (error) {
         if (error.code !== 'ENOENT')
             throw error;
-        throw new ComputerUseError('computer_component_missing', 'Prepare the matching MiniMax Computer Use 0.34.1 component through the trusted installer.');
+        throw new ComputerUseError('computer_component_missing', 'Prepare the matching MiniMax Computer Use 0.47.9 component through the trusted installer.');
     }
     const expected = input.trustedInstalledComponent?.manifestSha256 ??
         releasedManifestDigests[`${platform}-${arch}`];
@@ -59,18 +71,7 @@ export async function discoverComponent(input) {
     if (actual.filter((entry) => entry !== 'component.json').some((entry) => !listed.has(entry))) {
         throw invalid('Component contains unlisted files.');
     }
-    for (const [relative, expectedHash] of Object.entries(manifest.files)) {
-        const file = componentPath(root, relative);
-        await assertNoSymlink(file);
-        const stat = await lstat(file);
-        if (!stat.isFile())
-            throw invalid('Component files must be regular files.');
-        const hash = createHash('sha256');
-        for await (const chunk of createReadStream(file))
-            hash.update(chunk);
-        if (hash.digest('hex') !== expectedHash)
-            throw invalid('Component file hash mismatch.');
-    }
+    await verifyFileHashes(root, manifest.files);
     return {
         root: await realpath(root),
         manifest,
@@ -100,15 +101,20 @@ export function validateManifest(value, platform, arch) {
         !/^[a-f0-9]{64}$/.test(m.sha256) ||
         files[executable] !== m.sha256 ||
         Object.entries(files).some(([file, hash]) => !safeRelative(file) || typeof hash !== 'string' || !/^[a-f0-9]{64}$/.test(hash))) {
-        throw invalid('Expected the exact MiniMax Computer Use 0.34.1 platform/architecture/brand manifest.');
+        throw invalid('Expected the exact MiniMax Computer Use 0.47.9 platform/architecture/brand manifest.');
     }
     return m;
 }
-function safeRelative(value) {
+/**
+ * A `/`-separated path that stays inside its component root. The same rule as `relativePath` in
+ * scripts/computer-use/manifest.mjs, which checks these manifests at build time.
+ */
+export function safeRelative(value) {
     return (!!value &&
         !value.includes('\\') &&
         !value.includes(':') &&
-        !path.isAbsolute(value) &&
+        !value.includes('\0') &&
+        !path.posix.isAbsolute(value) &&
         value.split('/').every((part) => part !== '.' && part !== '..' && !!part));
 }
 function componentPath(root, relative) {
@@ -131,20 +137,42 @@ export async function assertNoSymlink(file) {
             throw error;
     }
 }
-async function inventory(root, prefix = '') {
+/**
+ * Lists every regular file below `root` as a `/`-separated relative path. Links and special
+ * files are rejected; `fail` lets a sealed component map the failure to its own error code.
+ */
+export async function inventory(root, fail = invalid, prefix = '') {
     const result = [];
     for (const item of await readdir(path.join(root, prefix), { withFileTypes: true })) {
         if (item.isSymbolicLink())
-            throw invalid('Symbolic links are not allowed in components.');
+            throw fail('Symbolic links are not allowed in components.');
         const relative = prefix ? `${prefix}/${item.name}` : item.name;
         if (item.isDirectory())
-            result.push(...(await inventory(root, relative)));
+            result.push(...(await inventory(root, fail, relative)));
         else if (item.isFile())
             result.push(relative);
         else
-            throw invalid('Unexpected component file type.');
+            throw fail('Unexpected component file type.');
     }
     return result;
+}
+/** Streams every listed file and compares it with its manifest SHA-256. */
+export async function verifyFileHashes(root, files, fail = invalid) {
+    for (const [relative, expected] of Object.entries(files)) {
+        if (!safeRelative(relative))
+            throw fail('Component path escapes its root.');
+        const file = path.join(root, ...relative.split('/'));
+        const info = await lstat(file);
+        if (info.isSymbolicLink())
+            throw fail('Symbolic links are not allowed in components.');
+        if (!info.isFile())
+            throw fail('Component files must be regular files.');
+        const hash = createHash('sha256');
+        for await (const chunk of createReadStream(file))
+            hash.update(chunk);
+        if (hash.digest('hex') !== expected)
+            throw fail('Component file hash mismatch.');
+    }
 }
 export function digest(value) {
     return createHash('sha256').update(value).digest('hex');

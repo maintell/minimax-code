@@ -6,6 +6,7 @@
 
 !include "file-associations.nsh"
 !include "installer-diagnostics.nsh"
+!include "installer-legacy-pptx.nsh"
 
 !macro customInstallMode
   StrCpy $isForceCurrentInstall "1"

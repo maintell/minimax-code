@@ -21,6 +21,24 @@ export const ATTENTION_ASSIGNMENT_STATES = new Set([
  * further tasks wait for a free slot. Spaces have no limit of their own.
  */
 export const MAX_ACTIVE_ASSIGNMENTS = 20;
+/**
+ * Whether a grant also needs the user's second confirmation before it takes effect, by grant path.
+ *
+ * Current values: `false` for both — optional, not decided. The grant operates the real desktop
+ * of this computer and an IM user may be away from it (locked screen, stolen focus, a real window
+ * clicked), so a confirmation (for IM, a Feishu card through the channel permission bridge) can be
+ * required here. Setting a value to `true` without wiring `computerUseGrants.confirm` refuses
+ * every grant on that path (fail closed).
+ */
+export const COMPUTER_USE_GRANT_CONFIRMATION = Object.freeze({ desktop: false, channel: false });
+/** A fresh dispatch's answer: where it could not run as asked, and which files the task got. */
+export function acceptedWith(accepted, locationHint, attachments) {
+    return {
+        ...accepted,
+        ...(locationHint ? { locationHint } : {}),
+        ...(attachments.length ? { attachments } : {}),
+    };
+}
 export function isAssignmentOrigin(value) {
     if (typeof value !== 'object' || value === null)
         return false;

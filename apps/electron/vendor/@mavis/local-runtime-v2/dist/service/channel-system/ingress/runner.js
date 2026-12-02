@@ -12,14 +12,19 @@
  * - the ingress hub dependency is a narrow structural port
  *   ({@link ChannelRunnerInfraPort}) instead of the v1 infra class.
  */
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
-import yaml from 'js-yaml';
+import { createHash } from 'node:crypto';
 import {} from '@mavis/conversation-contract';
-import { rebaseMediaPath } from './media/media-path-resolve.js';
-import { prepareChannelOutboundMessage } from '../delivery/outbound-message.js';
+import { isRejectedChatText, } from '../interaction/questionnaire-contracts.js';
+import { buildCollectedOutbound } from '../delivery/outbound-message.js';
 import { collectChannelResponseFromMessages, } from '../delivery/response-collector.js';
+import { deliverOutbound, LostEntryNoticeOutboundClient, } from '../interaction/outbound-client.js';
+import { LocalChannelOutboundStore, } from '../delivery/outbound-store.js';
 import { imLogger as logger } from '@mavis/shared/local-runtime-logging/im-logger';
+// The outbound client contract, the lost-entry-notice choke point and the audit
+// store live in their own modules so this file stays inside the layout budget;
+// re-exported here so every existing import site keeps working.
+export {} from '../interaction/outbound-client.js';
+export { LocalChannelOutboundStore, } from '../delivery/outbound-store.js';
 /**
  * Queued-notice copy. Copied verbatim from v1 `channel-queue-drain.ts`
  * (which is NOT migrated — the drain belongs to the retired legacy execution
@@ -46,109 +51,6 @@ function formatQueueReasonNoticeText(reason, queuedMessagesAhead) {
     const text = QUEUE_REASON_NOTICE_TEXT[reason];
     return queuedMessagesAhead > 0 ? `${text}前方还有 ${queuedMessagesAhead} 条消息。` : text;
 }
-/**
- * Rebase relative media paths to `<workspace>/<path>` so IM senders don't ENOENT
- * on bare basenames. `undefined` when the turn failed or carried no media.
- */
-function collectedMedia(collected, workspaceDir) {
-    if (collected.error || !collected.media || collected.media.length === 0)
-        return undefined;
-    return collected.media.map((ref) => rebaseMediaPath(ref, workspaceDir));
-}
-/** The outbound message a collected turn response becomes, or nothing to send. */
-function buildCollectedOutbound(send) {
-    const { ctx, sessionId, queueItemId, collected } = send;
-    const text = collected.error ? '' : collected.text.trim();
-    const media = collectedMedia(collected, send.workspaceDir);
-    if (!text && !media && !collected.error)
-        return undefined;
-    return {
-        ctx,
-        text,
-        ...(media ? { media } : {}),
-        sessionId,
-        queueItemId,
-        ...(collected.error ? { error: collected.error } : {}),
-        ...(send.replyScope ? { replyScope: send.replyScope } : {}),
-    };
-}
-/** Persisted outbound audit history used by real platform clients. */
-export class LocalChannelOutboundStore {
-    dataDir;
-    nowMs;
-    makeId;
-    loaded = false;
-    messages = [];
-    constructor(dataDir, nowMs, makeId) {
-        this.dataDir = dataDir;
-        this.nowMs = nowMs;
-        this.makeId = makeId;
-    }
-    async list(filter = {}) {
-        await this.load();
-        return this.messages
-            .filter((message) => !filter.sessionId || message.sessionId === filter.sessionId)
-            .filter((message) => !filter.chatId || message.chatId === filter.chatId)
-            .map((message) => ({ ...message }));
-    }
-    async append(input) {
-        await this.load();
-        const message = {
-            id: this.makeId('channel_outbound'),
-            platform: input.ctx.platform,
-            clientName: input.ctx.clientName,
-            chatId: input.ctx.chatId,
-            senderId: input.ctx.senderId,
-            ...(input.ctx.threadId ? { threadId: input.ctx.threadId } : {}),
-            ...(input.sessionId ? { sessionId: input.sessionId } : {}),
-            ...(input.queueItemId ? { queueItemId: input.queueItemId } : {}),
-            text: input.text,
-            ...(input.media && input.media.length > 0 ? { media: input.media } : {}),
-            status: input.status ?? 'sent',
-            createdAt: this.nowMs(),
-            ...(input.error ? { error: input.error } : {}),
-        };
-        this.messages.push(message);
-        await this.save();
-        return { ...message };
-    }
-    async clear() {
-        await this.load();
-        const count = this.messages.length;
-        this.messages = [];
-        await this.save();
-        return count;
-    }
-    async load() {
-        if (this.loaded)
-            return;
-        this.loaded = true;
-        // v1 semantics: any read failure (first boot included) starts empty.
-        let raw;
-        try {
-            raw = await readFile(this.filePath, 'utf8');
-        }
-        catch {
-            return;
-        }
-        if (!raw)
-            return;
-        const parsed = yaml.load(raw);
-        const messages = Array.isArray(parsed?.messages) ? parsed.messages : [];
-        this.messages = messages.flatMap((message) => normalizeOutboundMessage(message));
-    }
-    async save() {
-        const payload = {
-            schemaVersion: 1,
-            messages: this.messages,
-        };
-        await mkdir(dirname(this.filePath), { recursive: true });
-        await writeFile(this.filePath, yaml.dump(payload, { lineWidth: 120, noRefs: true }), 'utf8');
-    }
-    get filePath() {
-        return join(this.dataDir(), 'channel-outbound-messages.yaml');
-    }
-}
 /** Stable failure for a bound channel whose exact delivery edge is absent. */
 export const CHANNEL_CLIENT_UNAVAILABLE = 'CHANNEL_CLIENT_UNAVAILABLE';
 export class LocalChannelClientUnavailableError extends Error {
@@ -159,29 +61,23 @@ export class LocalChannelClientUnavailableError extends Error {
         this.name = 'LocalChannelClientUnavailableError';
     }
 }
-/**
- * Deliver an outbound message through a channel client, preferring the unified
- * `sendMessage` contract when the client implements it and falling back to the
- * legacy `sendText` path otherwise. Centralises the capability check so call
- * sites stay uniform and the text-only path is provably equivalent to the
- * pre-existing `sendText` behaviour.
- */
-/** @public exercised directly by the colocated unit suite (v1 twin). */
-export function deliverOutbound(client, input) {
-    const outbound = prepareChannelOutboundMessage(input);
-    if (client.sendMessage)
-        return client.sendMessage(outbound);
-    return client.sendText({
-        ctx: outbound.ctx,
-        text: outbound.text,
-        ...(outbound.media && outbound.media.length > 0 ? { media: outbound.media } : {}),
-        ...(outbound.sessionId ? { sessionId: outbound.sessionId } : {}),
-        ...(outbound.queueItemId ? { queueItemId: outbound.queueItemId } : {}),
-        ...(outbound.error ? { error: outbound.error } : {}),
-    });
-}
 export class LocalMultiChannelClientRegistry {
     clients = new Map();
+    lostEntryNotices;
+    /**
+     * Install the subsystem-wide lost-entry notice gate.
+     *
+     * Applied to clients registered afterwards AND to the ones already
+     * registered, so a bind-time edge and a restore-time edge behave the same.
+     */
+    useLostEntryNotices(gate) {
+        this.lostEntryNotices = gate;
+        for (const [id, client] of this.clients) {
+            if (client instanceof LostEntryNoticeOutboundClient)
+                continue;
+            this.clients.set(id, new LostEntryNoticeOutboundClient(client, gate));
+        }
+    }
     /**
      * Register a real SDK-bound client under its exact platform client id (for
      * example `telegram:mavis`). The registry intentionally has no platform or
@@ -189,7 +85,10 @@ export class LocalMultiChannelClientRegistry {
      * local success.
      */
     registerExact(client) {
-        this.clients.set(client.id, client);
+        const gate = this.lostEntryNotices;
+        this.clients.set(client.id, gate && !(client instanceof LostEntryNoticeOutboundClient)
+            ? new LostEntryNoticeOutboundClient(client, gate)
+            : client);
     }
     unregister(clientId) {
         this.clients.delete(clientId);
@@ -211,6 +110,7 @@ export class LocalMultiChannelClientRegistry {
 }
 export class LocalChannelRunner {
     options;
+    pendingReplyBatches = new Map();
     outboundStore;
     clients;
     /**
@@ -313,14 +213,16 @@ export class LocalChannelRunner {
         // interception (see tryInterceptPermissionReply for the full rationale).
         const permission = await this.tryInterceptPermissionReply(input);
         if (permission) {
-            // The answer WAS accepted — only its own reply is missing, so the
-            // placeholder must not read as "this message got nothing".
-            await this.settleUnansweredInbound(input.ctx, 'answered');
+            if (permission.permissionReply) {
+                await this.settleUnansweredInbound(input.ctx, 'answered');
+            }
             return permission;
         }
         const questionnaire = await this.tryInterceptQuestionnaireReply(input);
         if (questionnaire) {
-            await this.settleUnansweredInbound(input.ctx, 'answered');
+            if (questionnaire.questionnaireReply) {
+                await this.settleUnansweredInbound(input.ctx, 'answered');
+            }
             return questionnaire;
         }
         const inbound = await this.options.infra.handleInbound({
@@ -419,18 +321,7 @@ export class LocalChannelRunner {
             throw error;
         }
     }
-    /**
-     * Permission reply interception — runs BEFORE the questionnaire
-     * interception. Both ride platform callback events (Telegram
-     * callback_query), but the permission bridge matches strictly on its
-     * own pending map + `p:<requestId>:<decision>` codec, so a click
-     * claimed here can never be a questionnaire answer. A hit settles the
-     * pending permission request through the handler and short-circuits —
-     * the callback is never dispatched as a plain user message. Fail-quiet:
-     * a resolver error falls through to the normal inbound flow; a handler
-     * error (e.g. the desktop UI already settled the request) is logged
-     * and the inbound is still treated as consumed.
-     */
+    /** Permission reply interception — runs BEFORE questionnaire interception. */
     async tryInterceptPermissionReply(input) {
         if (!this.options.tryPermissionReply || !this.options.permissionReplyHandler)
             return undefined;
@@ -444,6 +335,15 @@ export class LocalChannelRunner {
         }
         if (!permissionMatch)
             return undefined;
+        if ('unauthorized' in permissionMatch) {
+            return {
+                inbound: {
+                    handled: true,
+                    lane: input.ctx.lane ?? 'interactive',
+                    accessDeniedReason: permissionMatch.reason,
+                },
+            };
+        }
         // The click IS the user's permission decision — count the replied
         // phase regardless of how the handler settles (fail-quiet below).
         this.options.metrics?.incr('channel_permission_ask_total', {
@@ -480,37 +380,79 @@ export class LocalChannelRunner {
         if (!adapter?.tryHandleQuestionnaireReply)
             return undefined;
         try {
-            const handlerInput = {
-                ctx: input.ctx,
-                text: input.text,
-                ...(input.raw !== undefined ? { raw: input.raw } : {}),
-            };
-            const questionnaireResult = await adapter.tryHandleQuestionnaireReply(handlerInput);
-            if (!questionnaireResult)
-                return undefined;
-            const inbound = {
-                handled: true,
-                lane: input.ctx.lane ?? 'interactive',
-            };
-            if (!('reply' in questionnaireResult)) {
-                return { inbound, questionnaireReply: true };
-            }
-            // Only a forwarded reply payload counts as the user answering —
-            // consumed-no-reply events (acks) are not replies.
-            this.options.metrics?.incr('channel_ask_user_total', {
-                channel: input.ctx.platform,
-                phase: 'replied',
-            });
-            const outcome = await this.settleQuestionnaireForward(input.ctx, questionnaireResult);
-            await this.settleQuestionnaireOnAdapter(adapter, questionnaireResult, outcome);
-            return { inbound, questionnaireReply: true };
+            return await this.runQuestionnaireInterception(adapter, input);
         }
         catch (err) {
             logger.error({ err, platform: input.ctx.platform, clientName: input.ctx.clientName }, 'Channel questionnaire reply adapter failed');
-            // Fall through to the normal inbound path on adapter errors —
-            // dropping the message would lose the user's reply silently.
             return undefined;
         }
+    }
+    async runQuestionnaireInterception(adapter, input) {
+        let authChecked = false;
+        const authorize = this.buildQuestionnaireAuthorizer(() => {
+            authChecked = true;
+        });
+        const result = await adapter.tryHandleQuestionnaireReply?.({
+            ctx: input.ctx,
+            text: input.text,
+            ...(input.raw !== undefined ? { raw: input.raw } : {}),
+            ...(authorize ? { authorize } : {}),
+        });
+        if (!result)
+            return undefined;
+        const lane = input.ctx.lane ?? 'interactive';
+        if ('unauthorized' in result) {
+            return { inbound: { handled: true, lane, accessDeniedReason: result.reason } };
+        }
+        const inbound = { handled: true, lane };
+        if (!('reply' in result))
+            return { inbound, questionnaireReply: true };
+        const denial = await verifyUncheckedQuestionnaireReply({
+            authChecked,
+            authorize,
+            ctx: input.ctx,
+            questionnaireResult: result,
+        });
+        if (denial)
+            return denial === 'forward_text' ? undefined : denial;
+        return this.forwardAuthorizedQuestionnaireReply(adapter, input.ctx, inbound, result);
+    }
+    async forwardAuthorizedQuestionnaireReply(adapter, ctx, inbound, result) {
+        const outcome = await this.settleQuestionnaireForward(ctx, result);
+        await this.settleQuestionnaireOnAdapter(adapter, result, outcome);
+        if (this.forwardsRejectedChatText(ctx, result, outcome))
+            return undefined;
+        this.options.metrics?.incr('channel_ask_user_total', {
+            channel: ctx.platform,
+            phase: 'replied',
+        });
+        return { inbound, questionnaireReply: true };
+    }
+    /**
+     * Chat text the closed questionnaire did not take as an answer goes on as an
+     * ordinary message instead of being swallowed.
+     */
+    buildQuestionnaireAuthorizer(onChecked) {
+        const authorizeAction = this.options.infra.authorizeInteractiveAction;
+        if (!authorizeAction)
+            return undefined;
+        return async (check) => {
+            onChecked();
+            // Channel-actor gate only; wire's questionnaireReplyHandler owns the
+            // persisted target-session check so revoked targets settle as terminal.
+            return authorizeAction.call(this.options.infra, { ctx: check.ctx });
+        };
+    }
+    forwardsRejectedChatText(ctx, result, outcome) {
+        if (!isRejectedChatText(result, outcome))
+            return false;
+        logger.info({
+            platform: ctx.platform,
+            clientName: ctx.clientName,
+            requestId: result.reply.requestId,
+            ...(outcome.status === 'terminal' && outcome.code ? { code: outcome.code } : {}),
+        }, 'Channel questionnaire text was not an answer; forwarding it as a message');
+        return true;
     }
     /** Forward the decoded reply to the host handler; classify failures retryable. */
     async settleQuestionnaireForward(ctx, questionnaireResult) {
@@ -610,6 +552,16 @@ export class LocalChannelRunner {
             // Closing a placeholder is cosmetic; never surface it.
         }
     }
+    async repliesThroughSendToUser(sessionId) {
+        try {
+            return (await this.options.repliesThroughSendToUser?.(sessionId)) === true;
+        }
+        catch (err) {
+            // An unreadable session keeps the ordinary fallback instead of dropping the reply.
+            logger.warn({ err, sessionId }, 'Channel reply session lookup failed');
+            return false;
+        }
+    }
     sendCollected(send) {
         const outbound = buildCollectedOutbound(send);
         if (!outbound)
@@ -622,15 +574,67 @@ export class LocalChannelRunner {
             return undefined;
         }
         const filter = await this.resolveMessageFilter(deliver.ctx);
-        const collected = collectChannelResponseFromMessages(deliver.messages, filter, deliver.error);
-        return this.sendCollected({
-            ctx: deliver.ctx,
-            sessionId: deliver.sessionId,
-            queueItemId: '',
-            collected,
-            ...(deliver.workspaceDir ? { workspaceDir: deliver.workspaceDir } : {}),
-            ...(deliver.replyScope ? { replyScope: deliver.replyScope } : {}),
+        const quietWrapUpClose = await this.repliesThroughSendToUser(deliver.sessionId);
+        const collected = collectChannelResponseFromMessages(deliver.messages, filter, deliver.error, {
+            quietWrapUpClose,
         });
+        const split = deliver.ctx.platform === 'feishu' || deliver.ctx.platform === 'wechat';
+        const { ctx, sessionId, messages, workspaceDir } = deliver;
+        const send = (collectedReply, queueItemId) => this.sendCollected({
+            ctx,
+            sessionId,
+            workspaceDir,
+            collected: collectedReply,
+            queueItemId,
+            replyScope: deliver.replyScope,
+        });
+        if (!split || collected.error || !collected.bubbles)
+            return send(collected, '');
+        const sourceId = messages.find((message) => message.msgId)?.msgId ?? ctx.sourceMessageId;
+        const identity = [
+            ctx.platform,
+            ctx.clientName,
+            ctx.chatId,
+            ctx.threadId,
+            sessionId,
+            sourceId,
+            collected.bubbles,
+        ];
+        const batch = sourceId
+            ? createHash('sha256').update(JSON.stringify(identity)).digest('hex')
+            : this.options.makeId('reply_batch');
+        const pending = this.pendingReplyBatches.get(batch);
+        if (pending)
+            return pending;
+        const delivery = this.sendReplyBatch(batch, { sessionId, chatId: ctx.chatId }, collected.bubbles, send);
+        this.pendingReplyBatches.set(batch, delivery);
+        try {
+            return await delivery;
+        }
+        finally {
+            this.pendingReplyBatches.delete(batch);
+        }
+    }
+    async sendReplyBatch(batch, destination, bubbles, send) {
+        const history = await this.outboundStore.list(destination);
+        const sent = new Map();
+        for (const row of history) {
+            if (row.queueItemId && row.status === 'sent')
+                sent.set(row.queueItemId, row);
+        }
+        let last;
+        for (const [index, bubble] of bubbles.entries()) {
+            const id = `reply:${batch}:${index}`;
+            const existing = sent.get(id);
+            if (existing) {
+                last = existing;
+                continue;
+            }
+            last = await send(bubble, id);
+            if (last?.status === 'error')
+                return last;
+        }
+        return last;
     }
     /**
      * Send a single "queued, N ahead" notice to the originating IM chat.
@@ -709,6 +713,25 @@ export class LocalChannelRunner {
         }
     }
 }
+async function verifyUncheckedQuestionnaireReply(input) {
+    if (input.authChecked || !input.authorize)
+        return undefined;
+    const verdict = await input.authorize({
+        ctx: input.ctx,
+        requestId: input.questionnaireResult.reply.requestId,
+    });
+    if (verdict.allowed)
+        return undefined;
+    if (input.questionnaireResult.fromChatText)
+        return 'forward_text';
+    return {
+        inbound: {
+            handled: true,
+            lane: input.ctx.lane ?? 'interactive',
+            accessDeniedReason: verdict.reason,
+        },
+    };
+}
 function isDefaultMessageFilter(f) {
     return f.mode === 'result' && f.includeToolSummary !== true;
 }
@@ -780,38 +803,5 @@ function daemonClientIdForCtx(ctx) {
         default:
             return undefined;
     }
-}
-function normalizeOutboundMessage(value) {
-    if (!value || typeof value !== 'object')
-        return [];
-    const raw = value;
-    if (!hasRequiredOutboundColumns(raw))
-        return [];
-    return [
-        {
-            id: raw.id,
-            platform: raw.platform,
-            clientName: raw.clientName,
-            chatId: raw.chatId,
-            senderId: raw.senderId,
-            ...(typeof raw.threadId === 'string' ? { threadId: raw.threadId } : {}),
-            ...(typeof raw.sessionId === 'string' ? { sessionId: raw.sessionId } : {}),
-            ...(typeof raw.queueItemId === 'string' ? { queueItemId: raw.queueItemId } : {}),
-            text: raw.text,
-            status: raw.status === 'error' ? 'error' : 'sent',
-            createdAt: raw.createdAt,
-            ...(typeof raw.error === 'string' ? { error: raw.error } : {}),
-        },
-    ];
-}
-/** A row missing any required audit column is dropped (v1 semantics). */
-function hasRequiredOutboundColumns(raw) {
-    return (typeof raw.id === 'string' &&
-        typeof raw.platform === 'string' &&
-        typeof raw.clientName === 'string' &&
-        typeof raw.chatId === 'string' &&
-        typeof raw.senderId === 'string' &&
-        typeof raw.text === 'string' &&
-        typeof raw.createdAt === 'number');
 }
 //# sourceMappingURL=runner.js.map

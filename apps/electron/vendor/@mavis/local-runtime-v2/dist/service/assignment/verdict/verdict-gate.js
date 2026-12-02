@@ -67,6 +67,15 @@ export function verdictGateBlock(assignment) {
     return undefined;
 }
 /**
+ * The refusal for conclusions that were not written, naming the tasks and, when there is one, why.
+ *
+ * One factory for the check that refuses a batch before it writes and the fallback a write still
+ * finds: the code and wording are a contract the model reads, and the two paths must not drift.
+ */
+export function conclusionNotRecorded(sessionIds, note) {
+    return Object.assign(new Error(`No conclusion was recorded for: ${sessionIds.join(', ')}${note ? `. ${note}` : ''}`), { code: 'ASSIGNMENT_CONCLUSION_NOT_RECORDED' });
+}
+/**
  * Links a review task to the task it checks, so that task's conclusion becomes gated on
  * the review's verdict. Any verdict an earlier review left is dropped.
  */

@@ -1,13 +1,55 @@
 import { addGitObservation, measureGitRead } from '../git-read-observation.js';
 import { createReadStream } from 'node:fs';
-import { resolve } from 'node:path';
+import { isAbsolute, resolve } from 'node:path';
 import { TextDecoder } from 'node:util';
 import { git } from './git-process.js';
 import { isKnownBinaryExtension, resolveWorkspacePath } from './filesystem/workspace-path.js';
 const UNTRACKED_LINE_COUNT_CONCURRENCY = 4;
 const UNTRACKED_LINE_COUNT_MAX_BYTES = 1024 * 1024;
+const UNTRACKED_LINE_COUNT_MAX_FILES = 5_000;
+const UNTRACKED_LINE_COUNT_TOTAL_MAX_BYTES = 32 * 1024 * 1024;
 const MAX_RECENT_BRANCHES = 100;
 const MAX_BRANCH_SEARCH_RESULTS = 20;
+/**
+ * Upper bound on file entries returned by a Git changes response. Counts
+ * (`changedFiles`, `untrackedFiles`, …) and line totals stay exact; only the
+ * `files` list is shortened, so `files.length < changedFiles` marks truncation
+ * without a protocol change. Without this bound a workspace with ~100k
+ * untracked files produced a ~13 MB response per request that occupied the SSH
+ * control channel for tens of seconds.
+ */
+const GIT_CHANGES_RESPONSE_FILE_LIMIT = 2000;
+/**
+ * Bounds `files` for transport. Tracked changes (staged/unstaged edits,
+ * deletions, renames) are kept first because they carry review content; the
+ * remaining budget is filled with untracked additions. Original order is kept.
+ */
+export function limitGitChangesFiles(changes, limit = GIT_CHANGES_RESPONSE_FILE_LIMIT) {
+    if (changes.files.length <= limit)
+        return changes;
+    const isUntracked = (file) => file.changeScope === 'unstaged' && file.status === 'added';
+    let tracked = 0;
+    for (const file of changes.files)
+        if (!isUntracked(file))
+            tracked += 1;
+    let trackedBudget = Math.min(tracked, limit);
+    let untrackedBudget = limit - trackedBudget;
+    const files = [];
+    for (const file of changes.files) {
+        if (isUntracked(file)) {
+            if (untrackedBudget <= 0)
+                continue;
+            untrackedBudget -= 1;
+        }
+        else {
+            if (trackedBudget <= 0)
+                continue;
+            trackedBudget -= 1;
+        }
+        files.push(file);
+    }
+    return { ...changes, files };
+}
 export async function captureGitChangesBase(workspace, trace) {
     if (!(await isGitRepo(workspace, undefined, trace))) {
         return { changes: emptyChanges(false), untrackedPaths: new Set() };
@@ -47,6 +89,13 @@ export async function enrichGitChanges(workspace, base, trace) {
     let lineStatsComplete = true;
     const untrackedFiles = files.filter((file) => file.status === 'added' && base.untrackedPaths.has(file.path));
     addGitObservation(trace, 'untracked_files', untrackedFiles.length);
+    const untrackedFilesToCount = untrackedFiles.length > UNTRACKED_LINE_COUNT_MAX_FILES
+        ? untrackedFiles.slice(0, UNTRACKED_LINE_COUNT_MAX_FILES)
+        : untrackedFiles;
+    if (untrackedFilesToCount.length < untrackedFiles.length) {
+        lineStatsComplete = false;
+    }
+    const totalBudget = { remainingBytes: UNTRACKED_LINE_COUNT_TOTAL_MAX_BYTES };
     const [, untrackedLineCounts] = await Promise.all([
         Promise.all(gitDiffScopes('all').map(async (scope) => {
             const numstat = await git(gitNumstatArgs(scope, base.changes.hasHead), workspace, {
@@ -57,9 +106,22 @@ export async function enrichGitChanges(workspace, base, trace) {
                 lineStatsComplete = false;
             statsByScope.set(scope, parsedNumstat.stats);
         })),
-        measureGitRead(trace, 'untracked_ms', () => mapWithConcurrency(untrackedFiles, UNTRACKED_LINE_COUNT_CONCURRENCY, async (file) => [file.path, await countWorkspaceTextLines(workspace, file.path, trace)])),
+        measureGitRead(trace, 'untracked_ms', () => mapWithConcurrency(untrackedFilesToCount, UNTRACKED_LINE_COUNT_CONCURRENCY, async (file) => [
+            file.path,
+            await countWorkspaceTextLines(workspace, file.path, trace, totalBudget),
+        ])),
     ]);
-    const untrackedLineCountsByPath = new Map(untrackedLineCounts);
+    const fileStatsComplete = applyGitLineStats(files, statsByScope, base.untrackedPaths, new Map(untrackedLineCounts));
+    return {
+        ...base.changes,
+        insertions: files.reduce((sum, file) => sum + file.additions, 0),
+        deletions: files.reduce((sum, file) => sum + file.deletions, 0),
+        files,
+        lineStatsStatus: lineStatsComplete && fileStatsComplete ? 'ready' : 'partial',
+    };
+}
+function applyGitLineStats(files, statsByScope, untrackedPaths, untrackedLineCounts) {
+    let complete = true;
     for (const file of files) {
         const fileStats = file.changeScope
             ? statsByScope.get(file.changeScope)?.get(file.path)
@@ -68,21 +130,15 @@ export async function enrichGitChanges(workspace, base, trace) {
             file.additions = fileStats.additions;
             file.deletions = fileStats.deletions;
         }
-        else if (file.status === 'added' && base.untrackedPaths.has(file.path)) {
-            const lineCount = untrackedLineCountsByPath.get(file.path);
+        else if (file.status === 'added' && untrackedPaths.has(file.path)) {
+            const lineCount = untrackedLineCounts.get(file.path);
             if (lineCount === undefined)
-                lineStatsComplete = false;
+                complete = false;
             else
                 file.additions = lineCount;
         }
     }
-    return {
-        ...base.changes,
-        insertions: files.reduce((sum, file) => sum + file.additions, 0),
-        deletions: files.reduce((sum, file) => sum + file.deletions, 0),
-        files,
-        lineStatsStatus: lineStatsComplete ? 'ready' : 'partial',
-    };
+    return complete;
 }
 export async function getGitMetadata(workspace) {
     if (!(await isGitRepo(workspace))) {
@@ -235,14 +291,16 @@ export async function classifyWorkspacePathsIgnored(workspace, paths) {
         return false;
     if (paths.some((filePath) => filePath.includes('\n') || filePath.includes('\r')))
         return false;
-    const result = await git(['check-ignore', '--', ...paths], workspace);
+    // `./` keeps a name such as `:x.txt` from being read as pathspec magic; output echoes it.
+    const specs = paths.map((filePath) => (isAbsolute(filePath) ? filePath : `./${filePath}`));
+    const result = await git(['check-ignore', '--', ...specs], workspace);
     if (result.code !== 0 && result.code !== 1) {
         if (!(await isGitRepo(workspace)))
             return false;
         throw new Error(result.stderr || result.stdout || 'git check-ignore failed');
     }
     const ignored = new Set(lines(result.stdout));
-    return paths.every((filePath) => ignored.has(filePath));
+    return specs.every((spec) => ignored.has(spec));
 }
 export function gitDiffScopes(scope) {
     return scope === 'staged' || scope === 'unstaged' ? [scope] : ['staged', 'unstaged'];
@@ -379,10 +437,15 @@ function parseStatValue(value) {
         ? { value: parsed, complete: true }
         : { value: 0, complete: false };
 }
-async function countWorkspaceTextLines(workspace, filePath, trace) {
+async function countWorkspaceTextLines(workspace, filePath, trace, totalBudget) {
+    if (totalBudget.remainingBytes <= 0)
+        return undefined;
     const absolute = await resolveWorkspacePath(workspace, filePath);
     if (!absolute || isKnownBinaryExtension(filePath))
         return undefined;
+    return readWorkspaceTextLines(absolute, trace, totalBudget);
+}
+async function readWorkspaceTextLines(absolute, trace, totalBudget) {
     const decoder = new TextDecoder('utf8', { fatal: true });
     const state = {
         bytesRead: 0,
@@ -397,6 +460,9 @@ async function countWorkspaceTextLines(workspace, filePath, trace) {
             end: UNTRACKED_LINE_COUNT_MAX_BYTES,
         })) {
             const chunk = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk);
+            totalBudget.remainingBytes -= chunk.length;
+            if (totalBudget.remainingBytes < 0)
+                return undefined;
             addGitObservation(trace, 'untracked_bytes', chunk.length);
             if (!consumeTextChunk(chunk, decoder, state))
                 return undefined;

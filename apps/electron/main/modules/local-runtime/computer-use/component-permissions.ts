@@ -28,8 +28,12 @@ function failureCode(error) {
     }
     return 'unknown';
 }
-function logUnavailable(operation, errorCode) {
-    logger.warn('computer_use_permission_unavailable', { operation, errorCode });
+function logUnavailable(operation, errorCode, causeCode) {
+    logger.warn('computer_use_permission_unavailable', {
+        operation,
+        errorCode,
+        ...(causeCode ? { causeCode } : {}),
+    });
 }
 function dataDir() {
     // Electron freezes this profile selection before registering the IPC bridge.
@@ -52,7 +56,10 @@ function snapshot(status, operation) {
         const fallback = status.supported
             ? 'computer_component_version_missing'
             : 'computer_unsupported';
-        logUnavailable(operation, failureCode({ code: status.code ?? fallback }));
+        const causeCode = typeof status.causeCode === 'string' && /^[A-Za-z0-9_]{1,64}$/.test(status.causeCode)
+            ? status.causeCode
+            : undefined;
+        logUnavailable(operation, failureCode({ code: status.code ?? fallback }), causeCode);
         return unavailable();
     }
     if (process.platform === 'win32') {

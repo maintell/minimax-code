@@ -138,8 +138,9 @@ export async function precheckTaskConcurrency(input) {
         limit: occupancy.limit,
         activeChildSessionIds: occupancy.activeChildSessionIds,
         requestedAgentName: input.requestedAgentName,
+        ...(input.entry ? { entry: input.entry } : {}),
     }, 'subagent_task_precheck_rejected'));
-    return concurrencyLimitFailure(occupancy);
+    return { ...concurrencyLimitFailure(occupancy), occupancy };
 }
 /**
  * The precheck passed, but another entry (task_append, session send, a queued

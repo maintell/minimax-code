@@ -4,7 +4,8 @@
 import { writeFile } from 'node:fs/promises';
 import { basename, extname, join } from 'node:path';
 import { buildReplyCard, buildThinkingCard } from './cards/feishu-card.js';
-import { isElectronNetFetchByteStringError, resolveInboundAttachments, } from './feishu-inbound-attachments.js';
+import { createFeishuMediaCaptionPairing, isElectronNetFetchByteStringError, resolveInboundAttachments, } from './feishu-inbound-attachments.js';
+import { feishuVoiceSeconds, } from './outbound/feishu-attachments.js';
 import { resolveReplyAnchor } from './outbound/feishu-reply-delivery.js';
 import { FEISHU_ACK_EMOJI, removeAckReaction, sweepExpiredReactions, } from './outbound/feishu-reactions.js';
 import { imLogger as logger } from '@mavis/shared/local-runtime-logging/im-logger';
@@ -25,16 +26,18 @@ export async function startFeishuEventDispatcher(input) {
     // the duplicated turn on `infra.handleInbound`'s own eventDedupCache.
     const seenKeys = new Map();
     const DEDUP_TTL_MS = 60_000;
+    const captions = createFeishuMediaCaptionPairing(input.mediaCaptionWindowMs);
     dispatcher.register({
         'im.message.receive_v1': async (data) => {
-            const envelope = await input.normalizeInbound(data);
+            const received = await input.normalizeInbound(data);
             logger.info({
-                chatId: envelope.ctx.chatId,
-                messageId: envelope.messageId ?? null,
-                eventId: envelope.eventId ?? null,
-                attachmentRefs: envelope.attachmentRefs?.length ?? 0,
+                chatId: received.ctx.chatId,
+                messageId: received.messageId ?? null,
+                eventId: received.eventId ?? null,
+                attachmentRefs: received.attachmentRefs?.length ?? 0,
             }, 'Feishu websocket message received');
-            if (isDuplicateWsEvent(envelope, seenKeys, DEDUP_TTL_MS))
+            const envelope = await admitWsEnvelope(received, { seenKeys, ttlMs: DEDUP_TTL_MS, captions });
+            if (!envelope)
                 return;
             const text = ensureInboundText(envelope.text, envelope.attachmentRefs);
             const preflight = input.preflightInbound
@@ -115,6 +118,19 @@ function buildWsDispatchInput(build) {
         ...(envelope.quotedMessage ? { quotedMessage: envelope.quotedMessage } : {}),
         ...(preflight?.allowed ? { preflight: preflight.token } : {}),
     };
+}
+/**
+ * Drop a redelivered event; fold a caption into the file message it follows.
+ * A file shared with a comment arrives as two messages, and they must stay one
+ * inbound so the caption cannot overtake the file's download. Undefined means
+ * this event ends here.
+ */
+async function admitWsEnvelope(received, state) {
+    if (isDuplicateWsEvent(received, state.seenKeys, state.ttlMs))
+        return undefined;
+    if (state.captions.absorbCaption(received))
+        return undefined;
+    return state.captions.awaitCaption(received);
 }
 /** Dedup key: prefer eventId, fall back to messageId. TTL sweep is inline. */
 function isDuplicateWsEvent(envelope, seenKeys, ttlMs) {
@@ -311,8 +327,9 @@ function ensureInboundText(text, refs) {
     const primary = refs[0];
     if (primary.type === 'image')
         return '[图片]';
-    if (primary.type === 'audio')
-        return '[语音]';
+    if (primary.type === 'audio') {
+        return primary.durationMs ? `[语音 ${feishuVoiceSeconds(primary.durationMs)}秒]` : '[语音]';
+    }
     if (primary.type === 'video')
         return '[视频]';
     return `[文件] ${primary.name ?? primary.key ?? ''}`.trim();

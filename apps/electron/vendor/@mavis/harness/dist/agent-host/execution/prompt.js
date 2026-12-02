@@ -1,5 +1,7 @@
 import { CONTEXT_USAGE_PROMPT_KINDS, } from '../preparation/contracts.js';
 import { isLightweightRootSession } from '../preparation/session-read.js';
+import { readPromptOverrideTurnFacts } from '../preparation/prompt-override-turn-fields.js';
+import { isCompleteSystemReminderBlock } from './model-hooks/system-reminder-tags.js';
 /** @internal Exported for the provider-context regression test. */
 export const LIGHTWEIGHT_SYSTEM_PROMPT = [
     'You are MiniMax Code in lightweight mode, optimized for conversation and general knowledge questions.',
@@ -36,6 +38,7 @@ export function readPreparedSystemPrompt(agentConfig) {
     }
     return value;
 }
+/** @internal Exported for focused tests; requests use `sentSystemPrompt`. */
 export function readPreparedContextUsagePromptRanges(agentConfig, systemPromptPrefix, baseSystemPrompt) {
     const value = agentConfig.contextUsagePromptRanges;
     if (!Array.isArray(value) || baseSystemPrompt !== baseSystemPrompt.trim())
@@ -52,6 +55,21 @@ export function readPreparedContextUsagePromptRanges(agentConfig, systemPromptPr
         endOffset: range.endOffset + offset,
     }));
 }
+/**
+ * The system field a request sends, with its Context Usage ranges: the
+ * extension prompts, unless the development override turned them off for the
+ * Turn, then the prepared system prompt.
+ */
+export function sentSystemPrompt(agentConfig, systemPromptPrefix, baseSystemPrompt) {
+    const off = readPromptOverrideTurnFacts(agentConfig).extensionPromptsOff;
+    const prefix = off ? '' : systemPromptPrefix;
+    const ranges = readPreparedContextUsagePromptRanges(agentConfig, prefix, baseSystemPrompt);
+    return {
+        systemPrompt: joinPrompt(prefix, baseSystemPrompt),
+        ...(ranges === undefined ? {} : { contextUsagePromptRanges: ranges }),
+    };
+}
+/** @internal Exported for focused tests. */
 export function joinPrompt(...contributions) {
     return contributions
         .map((value) => value.trim())
@@ -63,14 +81,6 @@ export function joinUserPrompt(prefix, runtimeReminders, hostReminders, canonica
     if (!leading)
         return canonicalUserText;
     return canonicalUserText ? `${leading}\n\n${canonicalUserText}` : leading;
-}
-function isCompleteSystemReminderBlock(content) {
-    const opening = '<system-reminder>';
-    const closing = '</system-reminder>';
-    if (!content.startsWith(opening) || !content.endsWith(closing))
-        return false;
-    const body = content.slice(opening.length, -closing.length);
-    return Boolean(body.trim()) && !/<\s*\/?\s*system-reminder(?=[\s/>])/iu.test(body);
 }
 function readContextUsagePromptRange(value, systemPrompt) {
     if (!value || typeof value !== 'object')

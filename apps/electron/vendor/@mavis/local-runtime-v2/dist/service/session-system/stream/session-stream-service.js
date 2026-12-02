@@ -1,6 +1,6 @@
 import { MsgType } from '@mavis/agent-core/protocol/agent-message';
 import { BoundedRing, SubscriberRegistry, measureValue, } from '../../../infra/sse/index.js';
-import { SessionFrameRetention, sessionRingOptions, } from './session-frame-retention.js';
+import { SessionFrameRetention, sessionRingOptions, sessionSubscriberOptions, } from './session-frame-retention.js';
 import { parseSubagentExecutionFact } from './subagent-execution-fact.js';
 /** Unscoped runtime/system messages cannot opt themselves into a bound Turn stream. */
 function isSessionSubagentExecution(frame) {
@@ -133,7 +133,7 @@ export class SessionStreamService {
                 ...sessionRingOptions(this.options.ring),
                 cursorScope: `session:${sessionId}`,
             }, (snapshot) => retention.selectEvictionCount(snapshot)),
-            subscribers: new SubscriberRegistry(this.options.subscribers),
+            subscribers: new SubscriberRegistry(sessionSubscriberOptions(this.options.subscribers)),
             retention,
             measure: this.options.ring?.measure ?? measureValue,
             hasFrames: false,

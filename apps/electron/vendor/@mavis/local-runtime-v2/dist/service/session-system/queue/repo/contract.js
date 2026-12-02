@@ -1,3 +1,14 @@
+/** Thrown to roll the batch transaction back when one item is rejected. */
+export class QueueBatchEnqueueRejectedError extends Error {
+    sessionId;
+    index;
+    constructor(sessionId, index) {
+        super(`Queue batch enqueue rejected at index ${index}: ${sessionId}`);
+        this.sessionId = sessionId;
+        this.index = index;
+        this.name = 'QueueBatchEnqueueRejectedError';
+    }
+}
 export class QueueDataCorruptionError extends Error {
     sessionId;
     itemId;

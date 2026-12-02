@@ -16,7 +16,9 @@
  * - minimax://navigate?url=xxx        打开并导航到指定页面
  * - minimax://auth-callback           OAuth 完成后仅唤起应用；凭证仍由 Shared OAuth Core 读取
  * - minimax://workspace/open?path=xxx 以本机目录新建任务（`mcode app`），见 workspace-open.ts
- * - minimax://plugin/try?name=xxx     回到首页并在输入框 @ 该插件（Chrome 扩展），见 plugin-try.ts
+ * - minimax://plugin/try?name=xxx     试用指定插件（Chrome 扩展），见 plugin-try.ts
+ * - minimax://plugin/details?name=xxx 打开该本地插件的详情页（插件设置区），见 plugin-details.ts
+ * - minimax://plugin/boot?name=xxx    把该插件的开机页面设为开机画面（转换器安装后调用），见 plugin-boot.ts
  */
 import * as path from "path";
 import { app } from "electron";
@@ -28,9 +30,12 @@ import { buildDevProtocolLaunchArgs } from "../../config/dev-protocol-launch";
 import { resolveLocalRuntimeDataDir } from "../local-runtime/data-dir";
 import { getWindowsOpenFilePaths } from "../dock/windows-file-arguments";
 import { buildSingleInstanceLockKey } from "./single-instance-lock";
-import { isSupportedDeepLinkUrl, parseDeepLink } from "./parse";
+import { isSupportedDeepLinkUrl, parseDeepLink, SHARE_DEEP_LINK_ACTION } from "./parse";
+import { setPendingShareLink } from "./pending-share-link";
 import { WORKSPACE_OPEN_ACTION, rememberWorkspaceOpenRequest, setupWorkspaceOpen } from "./workspace-open";
 import { PLUGIN_TRY_ACTION, rememberPluginTryRequest, setupPluginTry } from "./plugin-try";
+import { PLUGIN_DETAILS_ACTION, rememberPluginDetailsRequest } from "./plugin-details";
+import { PLUGIN_BOOT_ACTION, rememberPluginBootRequest } from "./plugin-boot";
 function getProtocolEnvSuffix() {
     const domainUrl = process.env.NEXT_PUBLIC_DOMAIN_URL || '';
     if (isTest ||
@@ -62,6 +67,8 @@ function isDeepLinkUrl(url) {
 const handlers = new Map([
     [WORKSPACE_OPEN_ACTION, rememberWorkspaceOpenRequest],
     [PLUGIN_TRY_ACTION, rememberPluginTryRequest],
+    [PLUGIN_DETAILS_ACTION, rememberPluginDetailsRequest],
+    [PLUGIN_BOOT_ACTION, rememberPluginBootRequest],
 ]);
 let deepLinkEventHandlersInstalled = false;
 /**
@@ -78,7 +85,8 @@ async function handleDeepLink(url) {
         return;
     }
     console.log('[DeepLink] Parsed action:', parsed.action, 'params:', Object.keys(parsed.params));
-    // 只有注册了处理器的 action（workspace/open、plugin/try）走下面的分支；其他深链保持原有流程。
+    // 只有注册了处理器的 action（workspace/open、share、plugin/try、plugin/details、plugin/boot）走下面的分支；其他深链保持原有流程。
+    // 处理器暂存的状态（如 pendingShareLink）必须在任何渲染进程能拉取之前就绪。
     const handler = handlers.get(parsed.action);
     if (handler) {
         // 在等待处理器之前记录：ready 前到达的深链把建窗交给启动流程。
@@ -126,6 +134,11 @@ async function handleDeepLink(url) {
 export function registerDeepLinkHandler(action, handler) {
     handlers.set(action, handler);
 }
+// The running renderer also receives the push above; the pending copy covers
+// cold start and the login window, where that push is lost.
+registerDeepLinkHandler(SHARE_DEEP_LINK_ACTION, (action) => {
+    setPendingShareLink(action.params.code);
+});
 /**
  * Acquire the single-instance lock before any protocol registration.
  * This small pre-bootstrap boundary lets the Electron entrypoint finalize

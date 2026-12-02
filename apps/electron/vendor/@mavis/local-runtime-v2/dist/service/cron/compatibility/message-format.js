@@ -1,3 +1,4 @@
+import { stripBunnyLinks } from '@mavis/shared/bunny-links';
 /**
  * Pure outbound formatters for the IM channel reply — the §4.2 "附加工具调用"
  * (tool-call summary) and §4.3 "精简输出" (result-mode fallback) logic.
@@ -139,7 +140,7 @@ export function formatToolResultFallback(toolCalls) {
 }
 export function sanitizeChannelReplyText(text) {
     const parsed = parseMediaTags(text);
-    return stripRawStructuredTags(placeholderMediaTags(parsed.text)).trim();
+    return stripBunnyLinks(stripRawStructuredTags(placeholderMediaTags(parsed.text))).trim();
 }
 function stripRawStructuredTags(text) {
     let output = '';

@@ -46,6 +46,9 @@ export function createElementRuntime(registrar) {
         Select: element('Select'),
         Switch: element('Switch'),
         Spinner: element('Spinner'),
+        Progress: element('Progress'),
+        Link: element('Link'),
+        Svg: element('Svg'),
     });
     const Fragment = (props) => normalizeChildren(props.children);
     const jsx = (type, props, key) => {

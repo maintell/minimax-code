@@ -2,6 +2,11 @@ export { BUNNY_AGENT_NAME, BUNNY_LIBRARY_ROOT_AGENTS, BunnyBackupNotFoundError, 
 export { BunnyWorklineService, readBunnyWorklines } from './orchestration/workline.service.js';
 export { renderScheduleSpaceLabel } from './orchestration/schedule-space-label.js';
 export { createBunnyScheduleOriginStore } from './schedule-origins.js';
+export { BunnyMessageReactionError, createBunnyMessageReactions, } from './reactions/message-reactions.js';
+export { bunnyMessageReactionResetOwner } from './reactions/reaction-reset.js';
+export { createBunnyReadStates, } from './read-state/read-state.js';
+export { BunnyReadStateError } from './read-state/read-state-values.js';
+export { bunnyReadStateResetOwner } from './read-state/read-state-reset.js';
 export { projectBunnyGreetingOrigin } from './orchestration/greeting-origin.js';
 export { BunnyService } from './orchestration/bunny.service.js';
 export { bindBunnyMemoryTriggers } from './memory/triggers.js';
@@ -22,8 +27,9 @@ export { createBunnyStoreSearchSpaceLinks } from './conversation-search/space-li
 export { createBunnyAssetReadExtension } from './asset-read.js';
 export { createConversationSearchTools } from './conversation-search/tools.js';
 export { renderPrecheckPointers } from './conversation-search/precheck.js';
-export { BunnyTraceStore, recordingBunnyTraceSink } from './telemetry/trace-store.js';
+export { BunnyTraceStore, bunnyTraceJournalFromEnv, recordingBunnyTraceSink, } from './telemetry/trace-store.js';
 export { BunnyTelemetry } from './telemetry/telemetry.js';
 export { BunnyTaskTelemetry, createBunnyTaskTelemetry, bunnyTaskHistoryObserver, } from './telemetry/task-telemetry.js';
+export { createBunnyFirstLookupDispatchCheck, } from './first-lookup-dispatch-check.js';
 export { createBunnyRoundBudgetExtension, createBunnyRoundBudgetObserver, } from './round-budget.js';
 //# sourceMappingURL=index.js.map

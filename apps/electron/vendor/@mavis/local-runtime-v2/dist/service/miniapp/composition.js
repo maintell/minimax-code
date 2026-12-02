@@ -2,6 +2,13 @@ import { join } from 'node:path';
 import { createMiniAppHostRequestActivityTracker, createMiniAppMemoryCoordinator, } from './memory/index.js';
 import { createMiniAppToolGateway } from './tool-gateway.js';
 import { initializeMiniAppSupervisor, } from './initialize.js';
+/**
+ * Only the Electron Runtime hosts the Mini App Launchpad; `createMiniAppLaunchpadService` and the
+ * reconcile bridge must agree. The Mini App runtime itself is gated separately by `resolveRuntimeMiniAppOptions` below.
+ */
+export function ownsMiniAppLaunchpad(runtimeOwnerKind) {
+    return runtimeOwnerKind === 'electron';
+}
 export function resolveRuntimeMiniAppOptions(input) {
     if (input.runtimeOwnerKind !== undefined && input.runtimeOwnerKind !== 'electron') {
         return undefined;
@@ -27,6 +34,27 @@ export function createDeferredRuntimeOwnersLifecycle() {
         },
     };
 }
+/**
+ * Lets the Turn lifecycle observer, built before the Launchpad, settle a
+ * Session's creation once the Launchpad exists. Like the owner lifecycle
+ * above it fails closed: invoking before `bind` throws, and the observer
+ * treats that like any other reconcile failure.
+ */
+export function createMiniAppCreationReconcileBridge() {
+    let target;
+    return {
+        invoke: async (sessionId) => {
+            if (!target)
+                throw new Error('Mini App creation reconcile is not bound');
+            await target(sessionId);
+        },
+        bind(next) {
+            if (target)
+                throw new Error('Mini App creation reconcile is already bound');
+            target = next;
+        },
+    };
+}
 /** Owns optional Supervisor initialization and ordered shutdown at the Host composition boundary. */
 export async function composeMiniAppRuntimeCapability(input) {
     let miniApp;
@@ -34,7 +62,10 @@ export async function composeMiniAppRuntimeCapability(input) {
     let miniAppMemory;
     try {
         if (input.options) {
-            miniAppTools = composeMiniAppToolGateway(input);
+            miniAppTools = composeMiniAppToolGateway({
+                ...input,
+                servingGrant: (pluginId) => miniApp?.servingToolGrant(pluginId),
+            });
             // One tracker: the Host connector sessions report into it, the memory manager reads it.
             const activity = createMiniAppHostRequestActivityTracker();
             const supervisor = initializeMiniAppSupervisor({
@@ -93,6 +124,7 @@ function composeMiniAppToolGateway(input) {
     const { tools, logger } = input;
     return createMiniAppToolGateway({
         connectorGateway: input.plugin.hostConnectorGateway,
+        servingGrant: input.servingGrant,
         pluginMcp: input.plugin.miniAppPluginMcp,
         ...(tools?.localMcp ? { localMcp: tools.localMcp } : {}),
         ...(tools?.permissions ? { permissions: tools.permissions } : {}),

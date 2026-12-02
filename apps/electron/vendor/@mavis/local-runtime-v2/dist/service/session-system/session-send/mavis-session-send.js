@@ -281,7 +281,8 @@ function acknowledgeSessionSend(req, admission, target) {
  * target would run the same work — and its side effects — twice.
  */
 const SESSION_SEND_REPLY_NOTE = ' If the target answers, the answer arrives here as a new message and starts a new turn, so ending your turn now loses nothing. Do not poll for it, wait with sleep, or send this message again.';
-function describeSessionSendAdmission(mode) {
+/** The acknowledgement note; the shadow host answers a swallowed pre-fork send with it too. */
+export function describeSessionSendAdmission(mode) {
     if (mode === 'duplicate') {
         return `This message was already merged into the Turn running in the target Session.${SESSION_SEND_REPLY_NOTE}`;
     }

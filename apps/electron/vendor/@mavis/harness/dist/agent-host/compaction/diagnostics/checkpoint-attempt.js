@@ -27,6 +27,7 @@ export function recordCheckpointAttemptBestEffort(logger, metrics, input) {
             thinking_level: input.thinkingLevel,
             checkpoint_candidate: checkpoint.candidate,
             checkpoint_attempt: checkpoint.attemptNumber,
+            ...(input.model === undefined ? {} : { model: input.model }),
             ...checkpointAttemptLogFields(checkpoint),
             outcome: checkpoint.outcome,
             duration_ms: checkpoint.durationMs,

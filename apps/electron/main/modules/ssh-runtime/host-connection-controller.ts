@@ -1,6 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { sshFailureDetails } from "./errors.js";
-import { isUnknownHostRecoveryError, classifyHostRecoveryError, hostRecoveryDelayMs } from "./recovery-policy.js";
+import { isUnknownHostRecoveryError, isServiceStartTimeout, classifyHostRecoveryError, hostRecoveryDelayMs } from "./recovery-policy.js";
+/** Default attempt budget when the caller does not pass one; see startAttempt. */
+export let HOST_ATTEMPT_STALL_TIMEOUT_MS = 60000;
+export let HOST_ATTEMPT_TOTAL_TIMEOUT_MS = 180000;
 const CANCELLED = { code: 'ssh_cancelled', message: 'The SSH connection was cancelled.' };
 const defaultClock = {
     now: () => Date.now(),
@@ -84,6 +87,7 @@ export class HostConnectionController {
         this.priority = 'background';
         this.failures = 0;
         this.unknownFailures = 0;
+        this.serviceStartTimeouts = 0;
         this.lastHintAt = Number.NEGATIVE_INFINITY;
         this.disposed = false;
         this.clock = options.clock ?? defaultClock;
@@ -174,6 +178,14 @@ export class HostConnectionController {
         const failure = this.recordFailure(error);
         pending?.resolve({ connected: false, error: failure });
     }
+    /** Mark a ready transport slow or responsive; never tears it down. */
+    setSlow(slow) {
+        if (this.disposed || this.snapshot.state !== 'ready')
+            return;
+        if (slow === (this.snapshot.slowSinceMs !== undefined))
+            return;
+        this.publish({ slowSinceMs: slow ? this.clock.now() : undefined });
+    }
     hint(reason) {
         if (this.disposed || this.demands.size === 0 || this.pending || this.value)
             return;
@@ -209,7 +221,12 @@ export class HostConnectionController {
         const generation = this.snapshot.generation + 1;
         const attemptId = randomUUID();
         const configuredTimeout = this.options.attemptTimeoutMs;
-        const timeoutMs = (typeof configuredTimeout === 'function' ? configuredTimeout() : configuredTimeout) ?? 60000;
+        const explicitTimeoutMs = typeof configuredTimeout === 'function' ? configuredTimeout() : configuredTimeout;
+        // An explicit budget (add-connection, install) stays a fixed total. Otherwise
+        // an attempt fails only when one phase stalls, bounded by a total cap, so a
+        // host that needs 63 s but keeps advancing is no longer cut off at 60 s.
+        const timeoutMs = explicitTimeoutMs ?? HOST_ATTEMPT_TOTAL_TIMEOUT_MS;
+        const stallMs = explicitTimeoutMs ?? HOST_ATTEMPT_STALL_TIMEOUT_MS;
         const deadline = this.clock.monotonicNow() + timeoutMs;
         let resolve;
         const promise = new Promise((finish) => {
@@ -217,13 +234,22 @@ export class HostConnectionController {
         });
         const attempt = { controller: new AbortController(), generation, promise, resolve };
         this.pending = attempt;
-        this.timer = this.clock.setTimeout(() => {
-            if (this.isCurrent(attempt))
-                this.failAttempt(attempt, {
-                    code: 'host_connection_timeout',
-                    message: 'The SSH connection attempt timed out.',
-                });
-        }, timeoutMs);
+        let stallDeadline = deadline;
+        let armedAt = 0;
+        const armWatchdog = () => {
+            this.clearTimer();
+            armedAt = this.clock.monotonicNow();
+            const remaining = Math.max(0, deadline - this.clock.monotonicNow());
+            stallDeadline = this.clock.monotonicNow() + Math.min(stallMs, remaining);
+            this.timer = this.clock.setTimeout(() => {
+                if (this.isCurrent(attempt))
+                    this.failAttempt(attempt, {
+                        code: 'host_connection_timeout',
+                        message: 'The SSH connection attempt timed out.',
+                    });
+            }, Math.min(stallMs, remaining));
+        };
+        armWatchdog();
         this.publish({
             generation,
             attemptId,
@@ -238,13 +264,24 @@ export class HostConnectionController {
             signal: attempt.controller.signal,
             attemptId,
             generation,
-            remainingMs: () => Math.max(0, deadline - this.clock.monotonicNow()),
+            remainingMs: () => Math.max(0, stallDeadline - this.clock.monotonicNow()),
             setPhase: (phase) => {
+                if (!this.isCurrent(attempt))
+                    return;
+                if (phase !== this.snapshot.phase && this.snapshot.state === 'connecting')
+                    armWatchdog();
                 if (this.isCurrent(attempt))
                     this.publish({
                         phase,
                         ...(phase === 'starting' ? { sshVerifiedAtMs: this.clock.now() } : {}),
                     });
+            },
+            noteProgress: () => {
+                if (!this.isCurrent(attempt) || this.snapshot.state !== 'connecting')
+                    return;
+                // Output arrives per chunk; re-arming once a second is enough for a 60 s stall limit.
+                if (this.clock.monotonicNow() - armedAt >= 1000)
+                    armWatchdog();
             },
         };
         void this.scheduler
@@ -294,7 +331,11 @@ export class HostConnectionController {
         this.failures += 1;
         if (isUnknownHostRecoveryError(error))
             this.unknownFailures += 1;
-        const failure = classifyHostRecoveryError(error, this.unknownFailures);
+        this.serviceStartTimeouts =
+            this.snapshot.sshVerifiedAtMs !== undefined && isServiceStartTimeout(error)
+                ? this.serviceStartTimeouts + 1
+                : 0;
+        const failure = classifyHostRecoveryError(error, this.unknownFailures, this.serviceStartTimeouts);
         if (!failure.details && this.snapshot.sshVerifiedAtMs !== undefined) {
             failure.details = sshFailureDetails(failure.code, {
                 sshVerified: true,
@@ -361,6 +402,7 @@ export class HostConnectionController {
     resetFailures() {
         this.failures = 0;
         this.unknownFailures = 0;
+        this.serviceStartTimeouts = 0;
         this.offlineSince = undefined;
     }
     cancelledResult() {
@@ -377,7 +419,7 @@ export class HostConnectionController {
             ...patch,
             ...((patch.state ?? this.snapshot.state) === 'ready'
                 ? {}
-                : { daemonInstanceId: null, runtimeFeatures: undefined }),
+                : { daemonInstanceId: null, runtimeFeatures: undefined, slowSinceMs: undefined }),
             revision: this.snapshot.revision + 1,
             phaseStartedAtMs: patch.phase !== undefined && patch.phase !== this.snapshot.phase
                 ? this.clock.now()

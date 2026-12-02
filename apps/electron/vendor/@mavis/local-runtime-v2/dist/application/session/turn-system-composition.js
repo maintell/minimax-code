@@ -1,7 +1,9 @@
+import { initializeMiniAppSuggestion } from '../../service/miniapp-suggestion/index.js';
+import { miniAppAccountId } from './miniapp-launchpad-application.js';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { withPptPreviewTaskStop } from './ppt-task-stop-cascade.js';
-import { bunnyMemoryRoot, createBunnyMediaDescriptionRepository, createBunnyRoundBudgetExtension, } from '../../service/bunny/index.js';
+import { bunnyMemoryRoot, createBunnyFirstLookupDispatchCheck, createBunnyMediaDescriptionRepository, createBunnyRoundBudgetExtension, } from '../../service/bunny/index.js';
 import { createAssignmentPermissionDecisions } from '../../service/assignment/index.js';
 import { createProtectedRootDecisions, readLocalPermissionMode, runtimeStateProtectedRoots, } from '../../service/permission/index.js';
 import { createRuntimeAssignmentExecutionExtension } from './assignment-snapshot-product.js';
@@ -14,6 +16,7 @@ import { currentBetaResolutionContext, getRuntimeBuildEnv, getRuntimeRegion, isL
 import { resolveBunnyHomeDir } from '@mavis/shared/local-runtime-paths';
 import { createRuntimeAuthSubmissionPreparation } from './runtime-execution-auth.js';
 import { resolveSafetyApiBase, SAFETY_SCENE } from '../../service/content-safety/index.js';
+import { settleInBackground } from '../../service/plugin-system/index.js';
 import { createPtcScriptHost, readPtcScriptCatalog, renderPtcScriptCatalog, } from '@mavis/agent-tools';
 import { BUNNY_DATABASE_DIR, BUNNY_TRASH_DIR, sessionIsCoordinator, } from '../../service/session-system/index.js';
 import { isCommandLineRuntimeOwner } from '../agent/profile-source.js';
@@ -23,13 +26,14 @@ import { createRuntimeSourceReferenceExtension } from '../agent/source-reference
 import { createBuiltinCoordinatorAgents } from '../agent/agent-surface-policy.js';
 import { createPlanEntrySubmissionPreparation, } from '../../service/plan/index.js';
 import { withSessionClioTurnSettlement } from '../../service/session-clio/index.js';
-import { combineAgentEventObservers, contextResetSessions, composeTurnSubmissionPreparations, createGoalTurnSubmissionPreparation, createSubmissionMemoryMetricsPreparation, createLocalAgentHost, createLocalNetworkRecovery, createContentReviewSlowEventObserver, createSessionLLMRetryEventObserver, createPromptSuggestionService, createSideMessageFallbackLog, createSteerFaultFilePort, createTurnFaultFilePort, hasPriorityUserQueueItem, initializeTurnSystem, requireAgentRuntime, requireHarnessHistory, report, } from '../../service/turn-system/index.js';
+import { combineAgentEventObservers, contextResetSessions, composeTurnSubmissionPreparations, createGoalTurnSubmissionPreparation, createSubmissionMemoryMetricsPreparation, createLocalAgentHost, createLocalNetworkRecovery, createContentReviewSlowEventObserver, createSessionLLMRetryEventObserver, createPromptSuggestionService, createMiniAppQualityReviewer, createSideMessageFallbackLog, createSteerFaultFilePort, createTurnFaultFilePort, hasPriorityUserQueueItem, initializeTurnSystem, requireAgentRuntime, requireHarnessHistory, report, } from '../../service/turn-system/index.js';
 import { closeRuntimeTurnSystem } from './runtime-services-lifecycle.js';
 import { createRuntimeUndeliveredSideMessages } from './runtime-user-applications.js';
 import { createQuestionnaireAnswerAdmissionPreparation, createQuestionnaireAnswerSteeringMarker, observeQuestionnaireAnswerSteering, } from './questionnaire-answer-admission.js';
 import { createRuntimeQueueSelection, createWaitingForUserQueueWake, } from './runtime-queue-selection.js';
 import { createRuntimeTurnAdmissionOptions } from './runtime-services-composition.js';
 import { scopeCoordinatorTurnExtensions } from './coordinator-turn-scope.js';
+import { createRuntimeTaskChildResume } from '../conversation/task-child-resume-composition.js';
 import { createApprovedTitleHandler, createReplyTitleReviewHandler, createConsumedSteeringHandler, createQueueWakeFailureReporter, createTurnSystemMessageDelivery, } from './turn-message-delivery.js';
 /** A Turn detached from its deleted Goal goes on as an ordinary Turn. */
 function createRuntimeGoalFinalReply(goalPort) {
@@ -37,7 +41,7 @@ function createRuntimeGoalFinalReply(goalPort) {
         worksForGoal: (turn) => goalPort.goalIdForTurn(turn.sessionId, turn.turnId) !== undefined,
     });
 }
-function createRuntimePromptSuggestions(input) {
+function createRuntimePromptSuggestions(input, miniAppRecommendationEnabled) {
     // Remote rollout policy (Apollo `agent_config.prompt_suggestion`), read fresh
     // on every admission so a kill switch stops the feature without a restart.
     // No remote value, or a failed fetch, keeps the feature available to users
@@ -79,12 +83,37 @@ function createRuntimePromptSuggestions(input) {
         review: async (text) => !(await input.safety.blocks(text, SAFETY_SCENE.MessageOutput)),
         log: (fields) => input.options.logger?.info(fields, '[prompt-suggestion]'),
     });
+    const miniAppSuggestions = initializeMiniAppSuggestion(input.options.db);
+    const miniAppQuality = createMiniAppQualityReviewer({
+        enabled: miniAppRecommendationEnabled,
+        identity: identity.identity,
+        onCandidate: (sessionId) => {
+            settleInBackground((async () => {
+                try {
+                    const accountId = miniAppAccountId(input.options.compatibility.plugin.authContextGetter());
+                    if (accountId)
+                        await miniAppSuggestions.recordGeneration(accountId, sessionId);
+                }
+                catch (error) {
+                    input.options.logger?.warn({ error: String(error) }, 'Could not record the Mini App candidate');
+                }
+            })());
+        },
+        log: (fields) => input.options.logger?.info(fields, '[miniapp-quality]'),
+    });
     const promptSuggestion = {
-        enabled: () => suggestions.isEnabled(),
-        turnStarted: (sessionId) => suggestions.cancel(sessionId),
-        committed: (scope, capture) => suggestions.schedule(scope.sessionId, scope.turnId, capture, scope.messageId),
+        enabled: () => suggestions.isEnabled() || miniAppQuality.enabled(),
+        turnStarted: (sessionId) => {
+            suggestions.cancel(sessionId);
+            miniAppQuality.turnStarted(sessionId);
+        },
+        committed: (scope, capture) => {
+            if (suggestions.isEnabled())
+                suggestions.schedule(scope.sessionId, scope.turnId, capture, scope.messageId);
+            miniAppQuality.capture(scope, capture);
+        },
     };
-    return { suggestions, promptSuggestion };
+    return { suggestions, promptSuggestion, miniAppQuality };
 }
 /**
  * The product with what coordinator-owned Sessions add to it: their `agentKind`
@@ -127,14 +156,17 @@ function withCoordinatorCapabilities(input) {
 }
 /** Bunny's Turn extensions, mounted only on the Turns of the Sessions they are for. */
 function createCoordinatorTurnExtensions(input) {
+    const firstLookup = createBunnyFirstLookupDispatchCheck();
     return scopeCoordinatorTurnExtensions(input.sessionSystem.coordinatorOwnership, {
         executionReminder: createRuntimeAssignmentExecutionExtension(input),
-        roundBudget: createRuntimeBunnyRoundBudget(input),
+        roundBudget: createRuntimeBunnyRoundBudget(input, firstLookup),
+        firstLookupDispatchCheck: firstLookup.extension,
     });
 }
 /** Bunny-only round budget; the refusal is opt-in, count, reminder and summary always run. */
-function createRuntimeBunnyRoundBudget(input) {
+function createRuntimeBunnyRoundBudget(input, firstLookup) {
     return createBunnyRoundBudgetExtension({
+        refuseFirstCall: (ctx, call) => firstLookup.refuse(ctx, call),
         isBlockEnabled: () => input.product.preparation.configBuilder.config().runawayGuard?.bunnyRoundBudgetBlock === true,
         ...(input.bunnyRoundBudgetSummary ? { onTurnSummary: input.bunnyRoundBudgetSummary } : {}),
         ...(input.bunnyReviewRound ? { reviewRound: input.bunnyReviewRound } : {}),
@@ -231,6 +263,9 @@ function createRuntimeLlmRetry(input) {
     };
     const networkRecovery = createLocalNetworkRecovery({
         isDeviceOnline: input.options.isDeviceOnline,
+        ...(input.options.probeHostReachable
+            ? { probeHostReachable: input.options.probeHostReachable }
+            : {}),
         // The probe follows the model requests' route: the host transport, else the
         // global fetch the TUI points at its environment proxy.
         fetchImpl: input.product.fileApi?.fetchImpl ?? ((url, init) => globalThis.fetch(url, init)),
@@ -291,16 +326,29 @@ function createRuntimeTurnFaults(input) {
         onError: (error) => input.options.logger?.warn({ error: String(error) }, '[turn-fault] rules file unusable'),
     });
 }
+function createRuntimeTurnSettlement(input) {
+    return withAssignmentTurnSettlement({
+        owns: async (sessionId) => {
+            const session = await input.sessionSystem.repositories.sessions.get(sessionId);
+            return (session !== undefined &&
+                input.sessionSystem.coordinatorOwnership.standing(session) !== undefined);
+        },
+        settled: input.assignmentTurnSettled,
+    }, input.sessionClio
+        ? withSessionClioTurnSettlement(input.sessionClio.capture, input.product.turnSettlement)
+        : input.product.turnSettlement);
+}
 export async function initializeRuntimeTurnSystem(input, dependencies) {
     const { plan } = dependencies;
     const { llmRetry, reviewOfflineWait } = createRuntimeLlmRetry(input);
-    const { suggestions, promptSuggestion } = createRuntimePromptSuggestions(input);
+    const { suggestions, promptSuggestion, miniAppQuality } = createRuntimePromptSuggestions(input, dependencies.miniAppRecommendationEnabled);
     let agentHost;
     const queueSelection = createTurnQueueSelection(input, plan, dependencies.planEntryEnabled);
     input.options.compatibility.backgroundTasks.bindRuntimeOwner({
         ownerId: input.runtimeOwnerIdentity.createOwnerId('background-task'),
         isOwnerAlive: input.runtimeOwnerIdentity.isOwnerAlive,
     });
+    const queueResume = createQueueTaskChildResume(input);
     const turnSystem = await initializeTurnSystem({
         db: input.options.db,
         onBackgroundTaskWaitChanged: (payload) => input.writeGlobalEvent({ type: 'session.background_task_wait', payload }),
@@ -372,6 +420,7 @@ export async function initializeRuntimeTurnSystem(input, dependencies) {
                 onSteeringConsumed: observeQuestionnaireAnswerSteering(async (steer) => {
                     // Before the display write: a consumed user input forbids a silent finish.
                     input.bunnyTurnSilence?.recordConsumedSteering(steer);
+                    input.backgroundProgressTurns?.recordConsumedSteering(steer);
                     input.bunnyTurnTiming?.steeringConsumed?.(steer);
                     await consumeSteering(steer);
                 }, questionnaireAnswerObserver(input, 'steering_consumed')),
@@ -384,7 +433,7 @@ export async function initializeRuntimeTurnSystem(input, dependencies) {
                 reviewOfflineWait,
                 // 送审等了 15 秒以上时发 `content.review.slow`，界面在输入框上方提示检查电脑负荷。
                 onSlowReview: createContentReviewSlowEventObserver(input.writeGlobalEvent),
-                // 服务端审核开关：开着的轮次交给模型网关审核；关着、请求失败或读不到时在本地送审。
+                // 服务端审核开关：默认交给模型网关审核；key 回滚成 false 的轮次在本地送审。
                 gatewayReviewEnabled: input.safety.serverReviewEnabled,
                 normalExtensions: [
                     ...createCoordinatorTurnExtensions(input),
@@ -403,7 +452,7 @@ export async function initializeRuntimeTurnSystem(input, dependencies) {
                 ...ptcScriptHostOptions(input, ptcScriptsSwitch(input)),
                 eventObserver: combineAgentEventObservers(...(input.channelSystem ? [input.channelSystem.terminalReplies] : []), 
                 // Before the lifecycle: it records each event before the terminal one is published.
-                input.bunnyTurnSilence, input.turnLifecycleEvents, dependencies.extensionObserver, input.bunnyStateObserver, input.bunnyTurnTiming),
+                input.bunnyTurnSilence, input.backgroundProgressTurns, input.turnLifecycleEvents, dependencies.extensionObserver, input.bunnyStateObserver, input.bunnyTurnTiming),
                 turnTiming: input.bunnyTurnTiming,
                 turnFaults: createRuntimeTurnFaults(input),
                 segmentMediaDescriptions: createBunnyMediaDescriptionRepository({
@@ -454,29 +503,46 @@ export async function initializeRuntimeTurnSystem(input, dependencies) {
             sessions: input.sessionSystem.sessions.repository,
             isCoordinatorAgent: createBuiltinCoordinatorAgents({ agents: input.agentService }),
         }),
-        createMessageDelivery: createTurnSystemMessageDelivery(input.messageDelivery),
+        createMessageDelivery: createTurnSystemMessageDelivery(input.messageDelivery, queueResume.port),
         beforeStart: prepareMentionedMiniApps(input, dependencies.prepareMiniAppTurn),
         onTurnSettling: dependencies.miniAppMemory && releaseMiniAppTurn(dependencies.miniAppMemory),
         ...(input.sessionClio ? { sessionClio: input.sessionClio.capture } : {}),
-        turnSettlement: withAssignmentTurnSettlement({
-            owns: async (sessionId) => {
-                const session = await input.sessionSystem.repositories.sessions.get(sessionId);
-                return (session !== undefined &&
-                    input.sessionSystem.coordinatorOwnership.standing(session) !== undefined);
-            },
-            settled: input.assignmentTurnSettled,
-        }, input.sessionClio
-            ? withSessionClioTurnSettlement(input.sessionClio.capture, input.product.turnSettlement)
-            : input.product.turnSettlement),
+        turnSettlement: createRuntimeTurnSettlement(input),
         onQueueWakeFailure: createQueueWakeFailureReporter(input.product.executor.reportFailure, 'turn_submit_queue_wake_failed'),
         resolveChannelInputModel: input.channelTurnAdmission.resolveChannelInputModel,
         queueSubmissionRejections: input.channelTurnAdmission.queueSubmissionRejections,
         onRuntimeRecoveryFailure: createQueueWakeFailureReporter(input.product.executor.reportFailure, 'runtime_recovery_failed'),
         nowMs: input.nowMs,
     });
+    queueResume.bindInspection(turnSystem.inspection);
     input.options.compatibility.backgroundTasks.bindNotificationReceipts(turnSystem.receipts);
     queueSelection.bindDispatchQueue((sessionId) => turnSystem.turns.dispatchQueue(sessionId));
-    return withRuntimeTurnSystemLifecycle(turnSystem, { suggestions, queueSelection, agentHost });
+    return withRuntimeTurnSystemLifecycle(turnSystem, {
+        suggestions,
+        miniAppQuality,
+        queueSelection,
+        agentHost,
+    });
+}
+/**
+ * Queue dispatch is the third entry that can open a round in a task child
+ * Session, so it makes the same resume decision the composer entries make.
+ * The Turn System that answers `activeTurn` is the one this composition is
+ * building, so its inspection is bound once `initializeTurnSystem` returned.
+ */
+function createQueueTaskChildResume(input) {
+    let inspection;
+    return {
+        port: createRuntimeTaskChildResume({
+            taskHost: input.options.compatibility.extensionTaskHost,
+            messages: input.sessionSystem.messages.repository,
+            inspection: () => inspection,
+            isSessionDeleting: (sessionId) => input.sessionSystem.sessions.deletion.isDeleting(sessionId),
+        }),
+        bindInspection: (next) => {
+            inspection = next;
+        },
+    };
 }
 /** The production harness history exists only after `createHost`; bind it per call. */
 function lateBoundHarnessHistory(current) {
@@ -569,7 +635,7 @@ function releaseMiniAppTurn(memory) {
  * on close.
  */
 function withRuntimeTurnSystemLifecycle(turnSystem, owners) {
-    const { suggestions, queueSelection } = owners;
+    const { suggestions, miniAppQuality, queueSelection } = owners;
     const harness = requireAgentRuntime(owners.agentHost?.lifecycle);
     // One close behind both seams: the Turn System's own close releases the Host's
     // resources (the PTC session store's temp tree) even when `turnSystem.close()`
@@ -586,6 +652,7 @@ function withRuntimeTurnSystemLifecycle(turnSystem, owners) {
         closeHarness: closeAgentHostResources,
         turns: {
             ...turnSystem.turns,
+            miniAppQuality: miniAppQuality.port,
             promptSuggestion: {
                 cancel: (sessionId, turnId) => suggestions.cancelTurn(sessionId, turnId),
                 read: (sessionId, turnId) => suggestions.read(sessionId, turnId),
@@ -593,6 +660,7 @@ function withRuntimeTurnSystemLifecycle(turnSystem, owners) {
         },
         close: async () => {
             suggestions.close();
+            miniAppQuality.close();
             queueSelection.close();
             await closeRuntimeTurnSystem(() => turnSystem.close(), closeAgentHostResources);
         },

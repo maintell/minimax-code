@@ -1,3 +1,4 @@
+import { miniAppPermissionVerdict } from '@mavis/shared/miniapp-surface';
 import { ConnectorGatewayError } from '../../../host-connector-system/index.js';
 import { MINIAPP_TOOL_ERROR_MESSAGES, MiniAppToolError, MINIAPP_TOOL_REQUEST_MAX_NAMES, } from '../../contracts.js';
 import { raceWithSignal } from './host-connector-abort.js';
@@ -138,7 +139,8 @@ class ToolDispatchGateClosedError extends Error {
  */
 export function createHostToolSession(input) {
     const { identity, lifecycle } = input;
-    let session = input.gateway && identity.toolPolicy?.kind === 'allowlist'
+    const granted = identity.toolPolicy?.kind === 'allowlist';
+    let session = input.gateway && granted
         ? input.gateway.open({
             caller: { pluginId: identity.pluginId, processGeneration: identity.processGeneration },
         })
@@ -239,7 +241,9 @@ export function createHostToolSession(input) {
             const names = frame.method === 'tool.request' ? decodeRequestNames(frame.params) : undefined;
             const active = session;
             if (!active) {
-                await respondError(frame.id, toolWireError('TOOL_NOT_PERMITTED'));
+                await respondError(frame.id, toolWireError(granted
+                    ? 'TOOL_UNAVAILABLE'
+                    : miniAppPermissionVerdict({ declared: false, enabled: false })));
                 return;
             }
             if (params)

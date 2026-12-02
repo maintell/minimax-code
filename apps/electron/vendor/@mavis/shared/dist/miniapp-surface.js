@@ -246,6 +246,7 @@ export const MINIAPP_SPEECH_MAX_AUDIO_BYTES = 16_000_000;
 export const MINIAPP_SPEECH_FAILURE_CODES = [
     'invalid_request',
     'not_permitted',
+    'permission_denied',
     'audio_too_large',
     'busy',
     'runtime_unavailable',
@@ -320,117 +321,192 @@ export function readMiniAppSpeechPartialMessage(value) {
         : null;
 }
 /**
- * Host features a page or Node module may probe with `capabilities.has`, named by their API path.
- * Fixed per Host version and shared by both surfaces: a name is listed once the Host offers that
- * API on either surface. Says nothing about this Mini App's manifest or authorization.
+ * Host features a page may probe with `capabilities.has`, named by their API path. Fixed per Host
+ * version. Says nothing about this Mini App's manifest or authorization. Methods that are
+ * deprecated aliases (`agent.agents`, `agent.observe`, `agent.session`, `agent.sessions`,
+ * `message.append`) and the namespace-level names this surface owns (`tool`, `window`) stay
+ * listed until the aliases are removed; new code probes the method path of the replacement.
  */
-export const MINIAPP_HOST_CAPABILITIES = Object.freeze([
+export const MINIAPP_PAGE_CAPABILITIES = Object.freeze([
     'agent.agents',
+    'agent.answer',
+    'agent.cancel',
     'agent.create',
+    'agent.list',
     'agent.models',
     'agent.observe',
     'agent.open',
+    'agent.reply',
     'agent.run',
     'agent.session',
     'agent.sessions',
     'files.subscribe',
+    'host.composer.append',
     'host.navigation.getState',
     'host.navigation.open',
     'host.navigation.subscribe',
     'host.ui.getState',
     'host.ui.subscribe',
-    'hostConnector',
     'message.append',
+    'session.get',
+    'session.list',
+    'session.observe',
     'speech.transcribe',
     'tool',
     'tool.request',
     'window',
+    'window.focus',
+    'window.getState',
+    'window.onDidChangeState',
+    'window.update',
 ]);
-export function hasMiniAppHostCapability(name) {
-    return MINIAPP_HOST_CAPABILITIES.includes(name);
+/**
+ * What a Node module may probe, named the same way. `connector` and `tool` are this surface's
+ * namespace-level names; `hostConnector` and its methods remain deprecated aliases.
+ */
+export const MINIAPP_NODE_CAPABILITIES = Object.freeze([
+    'agent.agents',
+    'agent.answer',
+    'agent.create',
+    'agent.list',
+    'agent.models',
+    'agent.observe',
+    'agent.reply',
+    'agent.run',
+    'agent.session',
+    'agent.sessions',
+    'connector',
+    'connector.call',
+    'connector.list',
+    'hostConnector',
+    'hostConnector.call',
+    'hostConnector.list',
+    'session.get',
+    'session.list',
+    'session.observe',
+    'tool',
+    'tool.call',
+    'tool.list',
+    'tool.request',
+]);
+/** Whether this Host offers `name` on `surface`; a name the other surface has answers false. */
+export function hasMiniAppCapability(surface, name) {
+    const list = surface === 'page' ? MINIAPP_PAGE_CAPABILITIES : MINIAPP_NODE_CAPABILITIES;
+    return list.includes(name);
 }
 /**
- * Manifest `agentAccess` items. `session.run` starts and continues the Mini App's own Agent
- * sessions; `session.read` lists, reads and observes the user's own conversations. Neither
- * implies the other.
+ * Whether any surface of this Host offers `name`. Only the deprecated `window.mcode.miniapp`
+ * shell answers this way: the single table it was published with did not know which surface a
+ * name belonged to, so a page could ask for a Node name and hear `true`. New code asks
+ * `hasMiniAppCapability(surface, name)`.
  */
-export const MINIAPP_AGENT_ACCESS_ITEMS = ['session.run', 'session.read'];
-export function isMiniAppAgentAccess(value) {
-    return MINIAPP_AGENT_ACCESS_ITEMS.some((item) => item === value);
+export function hasMiniAppCapabilityOnAnySurface(name) {
+    return hasMiniAppCapability('page', name) || hasMiniAppCapability('node', name);
 }
-const MINIAPP_CONNECTOR_PROVIDER = /^[a-z0-9_-]{1,64}$/u;
 /**
- * `deviceAccess` entries: each is one Chromium permission the page may hold, named as
- * `navigator.permissions.query` names it. The same list bounds the manifest reader.
+ * The page error codes, and the legacy string each keeps in `message`. A rejected page call is a
+ * plain `{ code, message }`: a custom field on an `Error` does not survive the context bridge, and
+ * a plain object does. `code` is the entry key; a failure this table does not list is upper-cased
+ * by the preload, so `code` is never empty.
  */
-export const MINIAPP_DEVICE_ACCESS_ITEMS = Object.freeze([
-    'microphone',
-    'camera',
-    'notifications',
-]);
-export function isMiniAppDeviceAccessItem(value) {
-    return MINIAPP_DEVICE_ACCESS_ITEMS.includes(value);
+export const MINIAPP_PAGE_ERROR_CODES = Object.freeze({
+    INVALID_ARGUMENTS: 'invalid_request',
+    NOT_PERMITTED: 'not_permitted',
+    PERMISSION_DENIED: 'permission_denied',
+    BUSY: 'busy',
+    SESSION_NOT_FOUND: 'session_not_found',
+    REQUEST_NOT_FOUND: 'request_not_found',
+    RUNTIME_UNAVAILABLE: 'runtime_unavailable',
+    RESULT_UNKNOWN: 'result_unknown',
+    CANCELLED: 'cancelled',
+    TEXT_TOO_LARGE: 'text_too_large',
+    AUDIO_TOO_LARGE: 'audio_too_large',
+    USER_CANCELLED: 'user_cancelled',
+    TARGET_UNAVAILABLE: 'target_unavailable',
+    NOT_ALLOWED: 'not_allowed',
+    HOST_UNAVAILABLE: 'host_unavailable',
+    UNSUPPORTED_SOURCE: 'unsupported_source',
+    UNSUPPORTED_TARGET: 'unsupported_target',
+    TRANSCRIPTION_FAILED: 'transcription_failed',
+    INLINE_MODE: 'inline_mode',
+});
+const PAGE_CODE_BY_MESSAGE = new Map(Object.entries(MINIAPP_PAGE_ERROR_CODES).map(([code, message]) => [message, code]));
+/**
+ * The one place a page-bound failure is shaped. `message` is the legacy lower-case string, so
+ * `try`/`catch` and `error.message` behave as before; `code` is the upper-case name from
+ * `MINIAPP_PAGE_ERROR_CODES`, and a failure the Host adds later gets its string upper-cased, so
+ * the field is never empty. A plain object survives `contextBridge` intact; an `Error` would lose
+ * the extra field. `detail` carries what an `agent.*` / `session.*` failure adds: a `busy`
+ * `reason`, and `retryable`.
+ */
+export function miniAppPageFailure(message, detail = {}) {
+    const { reason, retryable } = detail;
+    return {
+        code: PAGE_CODE_BY_MESSAGE.get(message) ?? message.toUpperCase(),
+        message,
+        ...(reason !== undefined ? { reason } : {}),
+        ...(retryable !== undefined ? { retryable } : {}),
+    };
 }
-/** Builds the id of one declared item; the single place the `<domain>:<item>` shape is written. */
-export function miniAppPermissionId(domain, item) {
-    return `${domain}:${item}`;
+/** Whether a rejected page value has the `{ code, message }` shape `miniAppPageFailure` builds. */
+export function isMiniAppPageFailure(value) {
+    if (!value || typeof value !== 'object')
+        return false;
+    const failure = value;
+    return typeof failure.code === 'string' && typeof failure.message === 'string';
 }
-function isMiniAppPermissionItem(domain, item) {
-    switch (domain) {
-        case 'connector':
-            return MINIAPP_CONNECTOR_PROVIDER.test(item);
-        case 'agent':
-            return isMiniAppAgentAccess(item);
-        case 'tool':
-            return item === 'call';
-        case 'device':
-            return isMiniAppDeviceAccessItem(item);
-        case 'host':
-            return isMiniAppHostAccess(item);
-        default:
-            return false;
-    }
+/**
+ * The MCode release that introduced the current Mini App API names (`permissions`,
+ * `window.miniapp`, `session.*`, ...). The one value the skill cites as the `engines.mcode` bound
+ * and the version its history tables lead with; `scripts/test/local-runtime-agent-assets.test.mjs`
+ * fails when a reference document names a different one. Bump it here when the release moves.
+ */
+export const MINIAPP_API_VERSION = '3.1.20';
+/**
+ * Every retired Mini App API name, keyed by a stable id that warnings carry and
+ * `miniapp-creator/references/api-versions.md` lists. One id per old name, shared by the page and
+ * Node forms of it; the id never changes once published. The old name keeps working until a
+ * later Host removes it; `since` is the release that retired it, written as a literal so a later
+ * bump of `MINIAPP_API_VERSION` does not move a date that already shipped. When a Host removes
+ * the name, its entry leaves this table and `api-history.md` records the removal.
+ */
+export const MINIAPP_DEPRECATIONS = Object.freeze({
+    'MINIAPP-DEP-001': { old: 'agent.agents', replacement: 'agent.list', since: '3.1.20' },
+    'MINIAPP-DEP-002': { old: 'agent.sessions', replacement: 'session.list', since: '3.1.20' },
+    'MINIAPP-DEP-003': { old: 'agent.session', replacement: 'session.get', since: '3.1.20' },
+    'MINIAPP-DEP-004': { old: 'agent.observe', replacement: 'session.observe', since: '3.1.20' },
+    'MINIAPP-DEP-005': {
+        old: 'message.append',
+        replacement: 'host.composer.append',
+        since: '3.1.20',
+    },
+    // The only retired name that is already absolute: it names a global, not a method.
+    'MINIAPP-DEP-006': {
+        old: 'window.mcode.miniapp',
+        replacement: 'window.miniapp',
+        since: '3.1.20',
+        absolute: true,
+    },
+    'MINIAPP-DEP-007': { old: 'hostConnector', replacement: 'connector', since: '3.1.20' },
+});
+/**
+ * The one-line warning a deprecated name prints once on a surface. `prefix` is the surface's entry
+ * point (`window.miniapp.` on a page, `context.` in a module); a name that is already absolute
+ * ignores it.
+ */
+export function miniAppDeprecationWarning(id, prefix) {
+    const entry = MINIAPP_DEPRECATIONS[id];
+    const absolute = 'absolute' in entry;
+    const name = (value) => (absolute ? value : `${prefix}${value}`);
+    return `[${id}] ${name(entry.old)} is deprecated and will be removed in a later MCode version; use ${name(entry.replacement)} instead.`;
 }
-export function parseMiniAppPermissionId(value) {
-    if (typeof value !== 'string')
-        return null;
-    const separator = value.indexOf(':');
-    if (separator <= 0)
-        return null;
-    const domain = value.slice(0, separator);
-    const item = value.slice(separator + 1);
-    return isMiniAppPermissionItem(domain, item)
-        ? { id: value, domain: domain, item }
-        : null;
-}
-const MINIAPP_PERMISSION_MAX_ITEMS = 256;
-/** Rebuilds a permission list from contract fields only; any invalid entry rejects the whole list. */
-export function parseMiniAppPermissionList(value) {
-    if (!isPlainRecord(value))
-        return null;
-    const { pluginId, source, items } = value;
-    if (typeof pluginId !== 'string' || !pluginId || pluginId.length > 256)
-        return null;
-    if (source !== 'local' && source !== 'official')
-        return null;
-    if (!Array.isArray(items) || items.length > MINIAPP_PERMISSION_MAX_ITEMS)
-        return null;
-    const seen = new Set();
-    const parsed = [];
-    for (const entry of items) {
-        if (!isPlainRecord(entry) || typeof entry.enabled !== 'boolean')
-            return null;
-        const permission = parseMiniAppPermissionId(entry.id);
-        if (!permission || seen.has(permission.id))
-            return null;
-        seen.add(permission.id);
-        parsed.push({ id: permission.id, enabled: entry.enabled });
-    }
-    return { pluginId, source, items: parsed };
+export function isMiniAppDeprecationId(value) {
+    return typeof value === 'string' && Object.hasOwn(MINIAPP_DEPRECATIONS, value);
 }
 export const MINIAPP_AGENT_FAILURE_CODES = [
     'invalid_request',
     'not_permitted',
+    'permission_denied',
     'busy',
     'session_not_found',
     'runtime_unavailable',
@@ -440,6 +516,16 @@ export const MINIAPP_AGENT_FAILURE_CODES = [
 ];
 export function isMiniAppAgentBusyReason(value) {
     return value === 'session_busy' || value === 'queue_full';
+}
+/**
+ * Whether a failure may succeed if repeated: the carried flag when there is one, else only a
+ * `runtime_unavailable`, which changed nothing. The one default Main and the preload share, so a
+ * page `agent.*` / `session.*` rejection always has `retryable`.
+ */
+export function isMiniAppAgentFailureRetryable(failure) {
+    return typeof failure.retryable === 'boolean'
+        ? failure.retryable
+        : failure.code === 'runtime_unavailable';
 }
 /** Bounds a page-chosen request id; it is only a per-page correlation key. */
 export const MINIAPP_AGENT_MAX_REQUEST_ID_LENGTH = 128;
@@ -837,6 +923,7 @@ export function readMiniAppAgentObserveRequest(value) {
 }
 const MINIAPP_AGENT_RUNTIME_ERROR_CODES = {
     NOT_PERMITTED: 'not_permitted',
+    PERMISSION_DENIED: 'permission_denied',
     BUSY: 'busy',
     SESSION_NOT_FOUND: 'session_not_found',
     INVALID_ARGUMENTS: 'invalid_request',
@@ -1071,14 +1158,20 @@ export function parseMiniAppAgentReplyResult(value) {
     }
     return { ok: false, code: 'result_unknown' };
 }
-/** An unknown code is `result_unknown`; a malformed or non-`busy` `reason` is dropped. */
+/**
+ * An unknown code is `result_unknown`; a malformed or non-`busy` `reason` and a non-boolean
+ * `retryable` are dropped.
+ */
 function readMiniAppAgentFailure(response) {
-    const { code, reason } = response;
+    const { code, reason, retryable } = response;
     if (!isMiniAppAgentFailureCode(code))
         return { ok: false, code: 'result_unknown' };
-    return code === 'busy' && isMiniAppAgentBusyReason(reason)
-        ? { ok: false, code, reason }
-        : { ok: false, code };
+    return {
+        ok: false,
+        code,
+        ...(code === 'busy' && isMiniAppAgentBusyReason(reason) ? { reason } : {}),
+        ...(typeof retryable === 'boolean' ? { retryable } : {}),
+    };
 }
 function parseMiniAppAgentResultEnvelope(value, read) {
     if (value && typeof value === 'object') {
@@ -1117,9 +1210,11 @@ export function parseMiniAppAgentObserveResult(value) {
 }
 /** A read changes nothing: a malformed result is retryable `runtime_unavailable`, never unknown. */
 function readReadFailure(response) {
-    return response.ok === false && isMiniAppAgentFailureCode(response.code)
-        ? { ok: false, code: response.code }
-        : { ok: false, code: 'runtime_unavailable' };
+    if (response.ok !== false || !isMiniAppAgentFailureCode(response.code)) {
+        return { ok: false, code: 'runtime_unavailable' };
+    }
+    const { code, retryable } = response;
+    return { ok: false, code, ...(typeof retryable === 'boolean' ? { retryable } : {}) };
 }
 /** Any malformed entry rejects the whole list. */
 export function parseMiniAppAgentSessionsResult(value) {
@@ -1368,4 +1463,5 @@ export function parseMiniAppWindowResult(value) {
     const code = MINIAPP_WINDOW_ERROR_CODES.find((candidate) => candidate === value.code);
     return value.success === false && code ? { success: false, code } : null;
 }
+export { MINIAPP_AGENT_CAPABILITIES, MINIAPP_AGENT_GRANTS, MINIAPP_CAPABILITY_BY_GROUP, MINIAPP_CAPABILITY_BY_LEGACY_AGENT_ACCESS, MINIAPP_DEVICE_ACCESS_ITEMS, MINIAPP_LEGACY_AGENT_ACCESS, MINIAPP_PERMISSION_DOMAINS, MINIAPP_SESSION_GRANTS, MINIAPP_STORED_PERMISSION_KEY, MINIAPP_SWITCH_BY_CAPABILITY, currentMiniAppPermissionId, isMiniAppAgentCapability, isMiniAppAgentGrant, isMiniAppLegacyAgentAccess, isMiniAppDeviceAccessItem, isMiniAppPermissionItem, miniAppPermissionId, miniAppPermissionVerdict, parseMiniAppPermissionId, parseMiniAppPermissionList, isMiniAppSessionGrant, storedMiniAppPermissionKey, } from './miniapp-permissions.js';
 //# sourceMappingURL=miniapp-surface.js.map

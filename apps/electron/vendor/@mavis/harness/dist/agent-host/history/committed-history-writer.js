@@ -1,4 +1,5 @@
 import { observeCompactionBestEffort, readCompactionAttemptId, readCompactionLifecycleMetadata, } from '../compaction/context-compaction.js';
+import { takeCompactionModelRole } from '../compaction/token-usage.js';
 import { endToolSearchWindow, forgetToolSearchAnnouncements } from '../tools/tool-search.js';
 import { endSkillCatalogWindow, forgetSkillCatalogAnnouncements, } from '../tools/skill-catalog-window.js';
 import { AgentHostDependencyUnavailableError } from '../empty-dependencies.js';
@@ -302,12 +303,16 @@ export class AgentHostCommittedHistoryWriter {
         // Same point for the Tool Search and skill catalog windows, so the next Turn plans afresh.
         endToolSearchWindow(context.sessionId);
         endSkillCatalogWindow(context.sessionId);
+        // The persisted metadata carries the token totals alone; which model billed them travels
+        // beside the commit and never reaches the conversation's record.
+        const modelRole = takeCompactionModelRole(metadata.attemptId);
         await compaction.lifecycle.completeCommittedHistory({
             context,
             attemptId: metadata.attemptId,
             operationId: delivered.operation.id,
             committedRevision: delivered.committedRevision,
             metadata,
+            ...(modelRole === undefined ? {} : { modelRole }),
         });
         observeCompactionBestEffort(compaction.observer, {
             context,
@@ -340,6 +345,9 @@ export class AgentHostCommittedHistoryWriter {
     }
     async failCommit(plan) {
         const { context, change, error, metadata, compaction, unmade } = plan;
+        // The attempt never completes, but its tokens were still billed: take the role before it is
+        // dropped so the failure metric labels them with the model that really sent them.
+        const modelRole = metadata ? takeCompactionModelRole(metadata.attemptId) : undefined;
         const failures = [...flattenFailure(error)];
         if (!unmade) {
             await appendCapturedFailure(failures, () => this.dependencies.historyFailure?.fail({
@@ -361,6 +369,7 @@ export class AgentHostCommittedHistoryWriter {
                 status: 'failed',
                 compactionId: metadata.compactionId,
                 ...(metadata.tokenUsage === undefined ? {} : { tokenUsage: metadata.tokenUsage }),
+                ...(modelRole === undefined ? {} : { modelRole }),
             });
         }
         if (unmade && failures.length === flattenFailure(error).length) {
@@ -371,6 +380,7 @@ export class AgentHostCommittedHistoryWriter {
     async failCompactionAttempt(context, attemptId, error, metadata) {
         if (!attemptId)
             throw error;
+        const modelRole = takeCompactionModelRole(attemptId);
         const compaction = this.requireCompactionLifecycle();
         const failures = [...flattenFailure(error)];
         await appendCapturedFailure(failures, () => this.dependencies.historyFailure?.fail({
@@ -390,6 +400,7 @@ export class AgentHostCommittedHistoryWriter {
             status: 'failed',
             ...(metadata ? { compactionId: metadata.compactionId } : {}),
             ...(metadata?.tokenUsage === undefined ? {} : { tokenUsage: metadata.tokenUsage }),
+            ...(modelRole === undefined ? {} : { modelRole }),
         });
         throwFailures(failures, 'Committed history validation failed.');
     }

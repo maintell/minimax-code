@@ -146,9 +146,7 @@ export function isAgentCursorVisible(options) {
         return false;
     if (typeof hostWindow.isMinimized === 'function' && hostWindow.isMinimized())
         return false;
-    if (typeof hostWindow.isFocused === 'function' &&
-        !hostWindow.isFocused() &&
-        !tab.controller.isDevicePreviewWindowFocused?.())
+    if (typeof hostWindow.isFocused === 'function' && !hostWindow.isFocused())
         return false;
     return true;
 }
@@ -162,9 +160,6 @@ export async function captureTabScreenshotWithoutAgentCursor(tab, params, getWeb
             const cdp = tab.controller.getCDPHelper();
             if (!cdp)
                 throw new Error('CDP helper not available');
-            if (!tab.controller.usesWebview?.()) {
-                return cdp.captureScreenshot({ scope: params.scope, clip: params.clip });
-            }
             return captureWebviewFullPage(cdp, {
                 decodePng: (data) => {
                     const image = nativeImage.createFromBuffer(Buffer.from(data, 'base64'));
@@ -205,38 +200,4 @@ export async function captureTabScreenshotWithoutAgentCursor(tab, params, getWeb
             timing: { captureMs: capturedAt - startedAt, encodeMs: Date.now() - capturedAt },
         };
     });
-}
-export async function captureFrameWithoutAgentCursor(options) {
-    let tab;
-    try {
-        tab = await options.resolveTab(options.target);
-    }
-    catch (error) {
-        return { success: false, error: options.safeError(error) };
-    }
-    if (!tab)
-        return { success: false, error: 'No embedded tab is available' };
-    const webContents = options.getWebContents(tab);
-    if (!webContents || webContents.isDestroyed()) {
-        return { success: false, error: 'WebContents not available' };
-    }
-    try {
-        const { image, previewFrameBounds } = await options.withTabOperation(tab, 'capture-frame', () => withAgentCursorHiddenForCapture(tab, async () => {
-            const captured = await webContents.capturePage();
-            const image = tab.controller.normalizeCapturedImage?.(captured) ?? captured;
-            // Read before the background host releases its lease; only the foreground
-            // fixed-preview window has a placement in the File Panel's coordinate space.
-            return { image, previewFrameBounds: tab.controller.getDevicePreviewFrameBounds() };
-        }));
-        if (image.isEmpty())
-            return { success: false, error: 'Capture returned an empty frame' };
-        return {
-            success: true,
-            dataUrl: image.toDataURL(),
-            ...(previewFrameBounds ? { previewFrameBounds } : {}),
-        };
-    }
-    catch (error) {
-        return { success: false, error: options.safeError(error) };
-    }
 }

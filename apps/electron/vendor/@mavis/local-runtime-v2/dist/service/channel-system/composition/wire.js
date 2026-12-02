@@ -7,10 +7,12 @@
  */
 import { LocalChannelBridgeInfra } from '../ingress/channel-bridge-infra.js';
 import { LocalChannelRunner } from '../ingress/runner.js';
+import { isCoordinatorAgentName } from '../ingress/coordinator-inbound.js';
 import { LocalChannelOwnerStore } from '../binding/storage/owner-store.js';
 import { LocalAccessControlStore, bindAccessControlAuditLogger, } from '../access-control/access-control-store.js';
 import { isUsableFeishuBinding } from '../transport/feishu/feishu-adapter-utils.js';
-import { LocalChannelQuestionnaireBridge } from '../interaction/questionnaire-bridge.js';
+import { LocalChannelQuestionnaireBridge, projectQuestionnaireStateToAdapters, } from '../interaction/questionnaire-bridge.js';
+import { ImQuestionnaireAnswerEntryRegistry } from '../interaction/questionnaire-answer-entry.js';
 import { LocalChannelPermissionBridge, } from '../interaction/permission-bridge.js';
 import { createFeishuCardActionHandler } from '../interaction/feishu-card-action.js';
 import { isUsableTelegramBinding, } from '../transport/telegram/telegram-store.js';
@@ -20,7 +22,7 @@ import { PrimaryAgentFamilyReconciler } from '../migration/primary-family/primar
 import { PrimaryAgentRootReconciler, } from '../migration/primary-family/primary-agent-root-reconciler.js';
 import { repairPrimaryFamilySessionModels, } from '../migration/primary-family/primary-agent-session-model-repair.js';
 import { createChannelApis, agentNameFromClientName, markHandled, } from './channel-apis.js';
-import { detach } from '../settle.js';
+import { detach, settleQuietly } from '../settle.js';
 import { migrateLegacyImConnectionState, } from './legacy-connection-migration.js';
 import { imLogger, imLogger as logger } from '@mavis/shared/local-runtime-logging/im-logger';
 import { migrateRootlessChannelState } from '../migration/rootless-startup-migration.js';
@@ -165,6 +167,10 @@ function buildChannelStartup(scope) {
                     settleReady();
                     return;
                 }
+                // Subscribe before the restore pass: cold-start recovery replays
+                // pending asks, and a state that commits during it must reach the
+                // adapters instead of racing an unsubscribed window.
+                scope.startQuestionnaireStateSync();
                 await runChannelStartupSteps({ ...scope, isStopped: () => stopped });
                 settleReady();
             }
@@ -178,6 +184,9 @@ function buildChannelStartup(scope) {
     const stopChannelStartup = async () => {
         stopped = true;
         scope.setSuppressPrimaryFamilyTransportStart(true);
+        // Released first: a state event must not reach adapters that are about to
+        // be swept, and the subscription outlives nothing.
+        scope.stopQuestionnaireStateSync();
         // Already admitted migrations/restore must finish before the adapter sweep
         // and before the runtime closes their stores. No later startup step enters.
         if (startup) {
@@ -322,6 +331,7 @@ function buildChannelPermissionBridge(input, channelBridgeInfra) {
         bindingStore: channelBridgeInfra.bindingStore,
         adapterRegistry: channelBridgeInfra.adapterRegistry,
         canDeliverToChannel: (ctx, sessionId) => channelBridgeInfra.canDeliverToChannel(ctx, sessionId),
+        authorizeAction: (authInput) => channelBridgeInfra.authorizeInteractiveAction(authInput),
         nowMs: input.nowMs,
         ...(imRoutes ? { imRoutes } : {}),
         ...(input.resolveChannelTurnOrigin ? { resolveOrigin: input.resolveChannelTurnOrigin } : {}),
@@ -340,11 +350,17 @@ function buildFeishuCardActionSeam(scope) {
     return createFeishuCardActionHandler({
         agentName: input.agentName,
         feishuPlatformAdapter,
-        authorizeCardAction: async (ctx, sessionId) => (await channelBridgeInfra.canDeliverToChannel(ctx, sessionId)) &&
-            !(await channelBridgeInfra.denyCoordinatorAccess(ctx)),
+        authorizeCardAction: (ctx, sessionId) => channelBridgeInfra.authorizeInteractiveAction({
+            ctx,
+            ...(sessionId ? { targetSessionId: sessionId } : {}),
+        }),
         feishuPendingQuestionnaires: scope.feishuPendingQuestionnaires,
         feishuPendingPermissions: scope.feishuPendingPermissions,
         questionnaireBridge: scope.questionnaireBridge,
+        answerEntries: scope.answerEntries,
+        ...(input.questionnaireStatePort
+            ? { questionnaireStatePort: input.questionnaireStatePort }
+            : {}),
         ...(submitQuestionnaireReply ? { submitQuestionnaireReply } : {}),
         ...(applyPermissionReply ? { applyPermissionReply } : {}),
         getAdapter: (clientName) => channelBridgeInfra.adapterRegistry.get('feishu', clientName ?? feishuPlatformAdapter.clientName),
@@ -359,6 +375,10 @@ function buildChannelApisInput(scope) {
         nowMs: input.nowMs,
         runner: channelRunner,
         agentName: input.agentName,
+        answerEntries: scope.answerEntries,
+        ...(input.questionnaireStatePort
+            ? { questionnaireStatePort: input.questionnaireStatePort }
+            : {}),
         ownerStore: scope.channelOwnerStore,
         accessControlStore: scope.channelAccessControlStore,
         makeId: input.makeId,
@@ -508,6 +528,10 @@ function buildChannelRunner(scope) {
         return input.runnerOverride;
     return new LocalChannelRunner({
         infra: channelBridgeInfra,
+        repliesThroughSendToUser: async (sessionId) => {
+            const session = (await input.getSessionById(sessionId));
+            return isCoordinatorAgentName(session?.agentName);
+        },
         dataDir: input.dataDir,
         nowMs: input.nowMs,
         makeId: input.makeId,
@@ -539,8 +563,11 @@ function buildChannelRunner(scope) {
             // the bot stays silent.
             await scope.questionnaireBridge.submit({ ctx, reply });
             if (scope.submitQuestionnaireReply) {
+                // Answer as the question's own Agent, as the Feishu card path does: the adapter only
+                // matched a question it sent to this chat, and the gate above checked its Session.
+                const owner = await input.getQuestionnaireAgentName?.(reply.requestId);
                 const resolved = await scope.submitQuestionnaireReply({
-                    agentName: agentNameFromClientName(ctx.platform, ctx.clientName, input.agentName),
+                    agentName: owner ?? agentNameFromClientName(ctx.platform, ctx.clientName, input.agentName),
                     requestId: reply.requestId,
                     reply,
                 });
@@ -555,6 +582,24 @@ export function wireChannelSubsystem(input) {
     const channelOwnerStore = resolveChannelOwnerStore(input.dataDir, input.nowMs, input.ownerStoreOverride);
     const channelAccessControlStore = resolveChannelAccessControlStore(input.dataDir, input.nowMs, input.accessControlStoreOverride, bindAccessControlAuditLogger(imLogger));
     const channelBridgeInfra = buildWireBridgeInfra(input, channelOwnerStore, channelAccessControlStore);
+    // One answer-entry view for the whole subsystem: which questionnaire a reply
+    // target may answer, and which released entries still owe a one-time notice.
+    const answerEntries = new ImQuestionnaireAnswerEntryRegistry();
+    let unsubscribeQuestionnaireState;
+    const startQuestionnaireStateSync = () => {
+        const port = input.questionnaireStatePort;
+        if (!port || unsubscribeQuestionnaireState)
+            return;
+        unsubscribeQuestionnaireState = port.subscribeQuestionnaireState((facts) => {
+            // Fire-and-forget on purpose: the publisher must never wait on an IM
+            // edit, and a projection failure must not surface as a state error.
+            detach(settleQuietly(projectQuestionnaireStateToAdapters(channelBridgeInfra.adapterRegistry.list(), facts)));
+        });
+    };
+    const stopQuestionnaireStateSync = () => {
+        unsubscribeQuestionnaireState?.();
+        unsubscribeQuestionnaireState = undefined;
+    };
     // Construct the questionnaire bridge first so the channel runner can be
     // wired with `tryHandleQuestionnaireReply` interception on dispatchInbound.
     // Bridge `onSubmit` stays no-op: the Feishu card-action handler manually
@@ -591,6 +636,7 @@ export function wireChannelSubsystem(input) {
         channelOwnerStore,
         channelAccessControlStore,
         channelBridgeInfra,
+        answerEntries,
         // Lazy provider so the WS dispatcher can route Feishu `card.action.trigger`
         // events through the same handler that the public webhook uses. v2
         // adaptation: the handler lives in this composition (the v2 infra copy
@@ -606,22 +652,23 @@ export function wireChannelSubsystem(input) {
     // `feishuCardActionHandler` decodes Feishu card callbacks into a structured
     // reply payload before handing them to the bridge's submit hook (which the
     // host wires later when the questionnaire store is plumbed in).
-    channelBridgeInfra.checkCoordinatorCreator = (ctx, mode) => ctx.platform === 'wechat'
-        ? channelApis.wechatStore.checkCreator(ctx, mode)
-        : channelApis.feishuStore.checkCreator(ctx, mode);
+    channelBridgeInfra.checkCoordinatorCreator = async (ctx, mode) => {
+        switch (ctx.platform) {
+            case 'wechat':
+                return channelApis.wechatStore.checkCreator(ctx, mode);
+            case 'feishu':
+                return channelApis.feishuStore.checkCreator(ctx, mode);
+            case 'telegram':
+                // Telegram bindings store no creator proof. Telegram Bunny routes use
+                // the ordinary Agent gates and never reach this check
+                // (`coordinatorRequiresCreatorProof`); fail closed if one ever does.
+                return false;
+        }
+    };
     const feishuPlatformAdapter = channelApis.feishuAdapter;
     const feishuPendingQuestionnaires = channelApis.feishuPendingQuestionnaires;
     const feishuPendingPermissions = channelApis.feishuPendingPermissions;
-    // Host-supplied submit callback drives reply delivery (→ the questionnaire
-    // reply route → resume the suspended agent turn). Without this the form
-    // "looks frozen" after the user taps Submit because the bridge submit
-    // hook defaults to a no-op.
-    // (questionnaireBridge / submitQuestionnaireReply are constructed above
-    // so the channel runner can use them for tryHandleQuestionnaireReply.)
-    // v2 adaptation: the card-action handler is a composition-owned seam (the
-    // v2 infra copy has no `feishuCardActionHandler` field). It is exposed on
-    // the wire result so the legacy `channel-bridge/feishu/card-action` HTTP
-    // facade and the WS dispatcher hit the SAME instance (proposal §6.4).
+    // Shared card-action handler for both the HTTP facade and WS dispatcher (§6.4).
     const feishuCardActionHandler = buildFeishuCardActionSeam({
         input,
         channelBridgeInfra,
@@ -629,6 +676,7 @@ export function wireChannelSubsystem(input) {
         feishuPendingQuestionnaires,
         feishuPendingPermissions,
         questionnaireBridge,
+        answerEntries,
         submitQuestionnaireReply,
     });
     // Expose the bridge + adapter via private fields on the infra so tests can
@@ -672,6 +720,8 @@ export function wireChannelSubsystem(input) {
         setSuppressPrimaryFamilyTransportStart: (value) => {
             suppressPrimaryFamilyTransportStart = value;
         },
+        startQuestionnaireStateSync,
+        stopQuestionnaireStateSync,
     });
     if (input.deferChannelStartup !== true) {
         detach((async () => {
@@ -689,6 +739,7 @@ export function wireChannelSubsystem(input) {
         channelBridgeInfra,
         channelRunner,
         channelPermissionBridge,
+        answerEntries,
         feishuChannelApi: channelApis.feishu,
         telegramChannelApi: channelApis.telegram,
         wechatChannelApi: channelApis.wechat,

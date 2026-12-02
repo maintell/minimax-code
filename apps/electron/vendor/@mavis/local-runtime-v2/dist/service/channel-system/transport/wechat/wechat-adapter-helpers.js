@@ -20,7 +20,53 @@ export function readString(raw, keys) {
     }
     return undefined;
 }
-export function readContextTokenFromCtx(ctx) {
+/**
+ * Chat-scoped `context_token` cache.
+ *
+ * iLink requires the inbound message's `context_token` to be echoed on every
+ * outbound, but the runner reconstructs `LocalChannelContext` around an async
+ * turn boundary and drops the per-message field — so the last inbound token per
+ * chat is kept here as the fallback.
+ */
+export class WeChatContextTokenCache {
+    byChat = new Map();
+    /** Record the token of an inbound USER message; a blank token is ignored. */
+    remember(chatId, contextToken) {
+        const trimmed = (contextToken ?? '').trim();
+        if (!trimmed)
+            return;
+        this.byChat.set(chatId, trimmed);
+    }
+    /** The token for an outbound to `ctx`, preferring the per-message field. */
+    resolve(ctx) {
+        const fromCtx = readContextTokenFromCtx(ctx);
+        if (fromCtx) {
+            this.byChat.set(ctx.chatId, fromCtx);
+            return fromCtx;
+        }
+        return this.byChat.get(ctx.chatId) ?? '';
+    }
+    /** The cached token for a chat, without a context to refresh it from. */
+    cached(chatId) {
+        return this.byChat.get(chatId) ?? '';
+    }
+}
+/** On-disk scope for downloaded attachments: session first, else client. */
+export function downloadScope(sessionId, clientName) {
+    return sessionId?.trim() || clientName || 'wechat';
+}
+/** Resolver context for one adapter-scoped attachment download. */
+export function buildDownloadResolveContext(input, record, fallbackClientName) {
+    const sessionId = input.sessionId ?? input.clientName ?? fallbackClientName;
+    return {
+        messageId: input.messageId ?? '',
+        ...(record.botToken ? { botToken: record.botToken } : {}),
+        ...(record.baseUrl ? { baseUrl: record.baseUrl } : {}),
+        ...(sessionId ? { sessionId } : {}),
+        ...(input.clientName ? { clientName: input.clientName } : {}),
+    };
+}
+function readContextTokenFromCtx(ctx) {
     // Two carriers seen in the wild:
     //   1) `ctx.contextToken`            — extension field the monitor wire
     //      adds on the inbound path (same turn dispatch keeps the field on

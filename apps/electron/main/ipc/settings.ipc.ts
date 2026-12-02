@@ -1,3 +1,4 @@
+import { getInstalledUpdateCache } from "../modules/updater/installed-cache-electron";
 /**
  * 桌面设置 IPC 处理
  * 处理托盘、开机自启动、全局快捷键、通知等设置
@@ -19,11 +20,13 @@ import { getDesktopConfig, setDesktopConfig } from "./storage.ipc";
 import { startPowerSourceMonitoring, setKeepAwakeEnabled } from "../modules/power";
 import { ensureComputerUseUtilityStarted, stopLocalRuntime, prepareLocalRuntime } from "../modules/local-runtime";
 import { clearDataDirEnv, getLocalRuntimeDataDirInfo, relocateLocalRuntimeDataDir, LocalRuntimeDataDirRelocationError } from "../modules/local-runtime/data-dir-relocation";
+import { resolveLocalRuntimeDataDir } from "../modules/local-runtime/data-dir";
 import { queueFileOpenWithRegistration } from "../modules/file-open-with";
 import { takeDataDirRollbackNotice, setDataDirRelocationGuardRelaunch } from "../modules/local-runtime/data-dir-relocation-guard";
 import { getIsEn } from "../utils/tool";
 import { getArchonMiniChatWindow } from "../windows/archonMiniChatWindow";
 import { registerCaptureShortcut, unregisterCaptureShortcut } from "../modules/screenshot/shortcut";
+import { createStorageUsageScanner, StorageUsageError, measureDirectories } from "../modules/storage-usage";
 function screenshotBindings(overrides = {}) {
     return resolveShortcutBindings('composer.screenshot', overrides, process.platform === 'darwin' ? 'mac' : 'windows');
 }
@@ -33,6 +36,12 @@ function registerScreenshotShortcut(bindings) {
     return registerCaptureShortcut(() => [windowManager.getWindowByType('archon'), getArchonMiniChatWindow()], bindings);
 }
 let localRuntimeDataDirRelocationInProgress = false;
+/** One scanner per process: repeated refreshes join the walk already running. */
+const storageUsageScanner = createStorageUsageScanner({
+    resolveDataDir: () => resolveLocalRuntimeDataDir(),
+    // Embedded browser profiles live in Electron userData, outside the data directory.
+    resolveUserDataDir: () => app.getPath('userData'),
+});
 /** Only installed Windows builds own the registry entries this setting changes. */
 function supportsFileOpenWithEnhanced() {
     return process.platform === 'win32' && app.isPackaged;
@@ -505,6 +514,49 @@ export function setupDesktopSettingsIPC(options = {}) {
             success: true,
             ...getLocalRuntimeDataDirInfo(config),
         };
+    });
+    ipcMain.handle(IPC_CHANNELS.DESKTOP_STORAGE_USAGE_GET_DATA_DIR, () => ({
+        success: true,
+        dataDir: path.resolve(resolveLocalRuntimeDataDir()),
+    }));
+    ipcMain.handle(IPC_CHANNELS.DESKTOP_STORAGE_USAGE_SCAN, async (_, options) => {
+        const excludePaths = options !== null && typeof options === 'object'
+            ? Reflect.get(options, 'excludePaths')
+            : undefined;
+        try {
+            const scan = await storageUsageScanner.scan({
+                ...(Array.isArray(excludePaths) ? { excludePaths } : {}),
+                fresh: options !== null && typeof options === 'object' && Reflect.get(options, 'fresh') === true,
+            });
+            const installerCache = await getInstalledUpdateCache().usage(scan.dataDir);
+            return {
+                success: true,
+                result: { ...scan, installerCache },
+            };
+        }
+        catch (error) {
+            logger.warn(`[Desktop Settings] Storage usage scan failed: ${String(error)}`);
+            return {
+                success: false,
+                errorCode: error instanceof StorageUsageError ? error.code : 'scan_failed',
+                error: error instanceof Error ? error.message : String(error),
+            };
+        }
+    });
+    ipcMain.handle(IPC_CHANNELS.DESKTOP_STORAGE_USAGE_MEASURE_PATHS, async (_, paths) => {
+        if (!Array.isArray(paths)) {
+            return { success: false, errorCode: 'invalid_paths', error: 'paths must be an array' };
+        }
+        try {
+            return { success: true, results: await measureDirectories(paths) };
+        }
+        catch (error) {
+            return {
+                success: false,
+                errorCode: 'measure_failed',
+                error: error instanceof Error ? error.message : String(error),
+            };
+        }
     });
     ipcMain.handle(IPC_CHANNELS.DESKTOP_RELOCATE_LOCAL_RUNTIME_DATA_DIR, async (_, parentDir, relocateOptions) => {
         if (process.platform !== 'win32') {

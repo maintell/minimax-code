@@ -336,7 +336,7 @@ function isGitGlobalOptionWithInlineValue(arg) {
  * Find the first matching git subcommand, skipping known global options that
  * may appear before it. Mirrors Codex `find_git_subcommand`.
  */
-function findGitSubcommand(command, subcommands) {
+export function findGitSubcommand(command, subcommands) {
     const cmd0 = command[0];
     if (cmd0 === undefined || executableNameLookupKey(cmd0) !== 'git')
         return undefined;

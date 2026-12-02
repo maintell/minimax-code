@@ -2,6 +2,7 @@ import { coordinatorPreloadSkillNames, namespaceForSkill, } from '@mavis/agent-t
 import { clearManagedSkillReceiptsOutsideHistory, } from '@mavis/shared/local-runtime-managed-skills';
 import { isTrustedCoordinator } from '../assembly/local-turn-tool-authority.js';
 import { renderUnlockedNamespaceTools } from '../assembly/local-turn-tool-managed-skills.js';
+import { escapeXmlAttribute } from '../xml-attribute.js';
 /**
  * Renders the full content of every named Skill into the Turn's user message
  * (README "Desktop Local Agent 定义"). A Skill that cannot be found or read is
@@ -30,7 +31,7 @@ export async function renderAgentSkillPreload(input) {
                 '</system-reminder>',
             ].join('\n'),
             ...loaded.map(({ name, text: skill }) => [
-                `<preloaded-skill name="${escapeAttribute(name)}">`,
+                `<preloaded-skill name="${escapeXmlAttribute(name)}">`,
                 withNamespaceTools(name, skill, input),
                 '</preloaded-skill>',
             ].join('\n')),
@@ -137,13 +138,6 @@ function uniqueNames(values) {
         names.push(name);
     }
     return names;
-}
-function escapeAttribute(value) {
-    return value
-        .replaceAll('&', '&amp;')
-        .replaceAll('"', '&quot;')
-        .replaceAll('<', '&lt;')
-        .replaceAll('>', '&gt;');
 }
 /**
  * Renders the Skills this Turn must carry in its user message.

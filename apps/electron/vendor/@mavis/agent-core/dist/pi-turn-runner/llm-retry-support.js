@@ -1,6 +1,7 @@
 import { isLLMTransportRetryReason, normalizeLLMError, toLLMFailureErrorKind, toLLMMetricErrorKind, toLLMProtocolClassification, } from '@mavis/shared/llm-error-classifier';
 import { isLocalResourceErrorKind } from '@mavis/shared/local-resource-errors';
 import { parseByokErrorAttribution } from '@mavis/shared/byok-error-attribution';
+import { readLLMStreamFailureKind } from './llm-stream-failure.js';
 export const PUBLIC_ERROR_MESSAGES = {
     abort: 'LLM request was cancelled',
     timeout: 'LLM request timed out',
@@ -16,6 +17,8 @@ export const PUBLIC_ERROR_MESSAGES = {
     overloaded: 'LLM provider is overloaded',
     network: 'LLM network connection failed',
     empty_response: 'LLM provider returned an empty response',
+    // Same words as `unknown`: the reason only splits the metrics, not what users read.
+    reply_loop: 'LLM request failed',
     unknown: 'LLM request failed',
     length: 'LLM response reached the length limit',
 };
@@ -64,6 +67,11 @@ export function classifyCallOutcome(final, thrown, explicitAbort, providerError)
         explicitAbort: explicitAbort || final?.stopReason === 'aborted',
     });
     const errorKind = toLLMFailureErrorKind(normalized.facts);
+    // A loop this layer cut has no provider error, and its words quote the reply;
+    // the marker on the message names it. An abort stays an abort.
+    if (errorKind !== 'abort' && readLLMStreamFailureKind({ final, thrown }) === 'llm_reply_loop') {
+        return { outcome: 'error', errorKind: 'reply_loop', metricKind: 'reply_loop' };
+    }
     return {
         outcome: errorKind === 'abort' ? 'abort' : 'error',
         errorKind,
@@ -76,7 +84,7 @@ export function classifyCallOutcome(final, thrown, explicitAbort, providerError)
  * the cause and the verdict only names its symptom, so the verdict goes to
  * `legacyFinal` for hosts without registry metrics.
  */
-export function callSettledEvent(context, thrown, final) {
+function callSettledEvent(context, thrown, final) {
     const aborted = context.signal?.aborted === true;
     const classified = classifyCallOutcome(final, thrown, aborted, context.state.providerError);
     let finalOutcome = {
@@ -376,26 +384,6 @@ function hasCommittedContent(message, holdReasoning) {
 export function isFailureMessage(message) {
     return message.stopReason === 'error' || message.stopReason === 'aborted';
 }
-/**
- * Retry reasons whose recovery is a provider rate-limit window rather than a
- * transport blip: the generic/account 429 (`rate_limited`) and the provider's
- * short-term token-bucket verdict (`tpm_rate_limited`). Both are metered over
- * a rolling window, so both back off from `rateLimitBaseDelayMs`.
- */
-const RATE_LIMIT_REASONS = new Set(['rate_limited', 'tpm_rate_limited']);
-/**
- * The policy to back off with for one retry reason. Returns `policy` itself
- * for every other reason (and for an absent one), so timeout / network /
- * overloaded backoff is untouched.
- */
-export function retryPolicyForReason(policy, reason) {
-    if (reason === undefined || !RATE_LIMIT_REASONS.has(reason))
-        return policy;
-    const baseDelayMs = policy.rateLimitBaseDelayMs;
-    if (baseDelayMs === undefined || baseDelayMs === policy.baseDelayMs)
-        return policy;
-    return { ...policy, baseDelayMs };
-}
 export function retryDelayMs(retryAfterMs, retryAttempt, policy, random) {
     if (retryAfterMs !== undefined)
         return Math.min(policy.maxDelayMs, Math.max(0, retryAfterMs));
@@ -421,6 +409,57 @@ export function parseRetryAfterMs(headers, nowMs) {
         return Math.max(0, parsedSeconds * 1_000);
     const parsedDate = Date.parse(retryAfter);
     return Number.isNaN(parsedDate) ? undefined : Math.max(0, parsedDate - nowMs);
+}
+/**
+ * The wait a failed attempt names: the provider response's `Retry-After`, or,
+ * when the response never reached us, the one on the thrown HTTP error.
+ *
+ * Why the error too: SDKs throw on an error status before the provider can
+ * report the response (`onResponse`), so a 429/529 with `Retry-After` only
+ * carries the header on the error the provider hands to `onProviderError`.
+ */
+export function failureRetryAfterMs(responseHeaders, errors, nowMs) {
+    const fromResponse = parseRetryAfterMs(responseHeaders, nowMs);
+    if (fromResponse !== undefined)
+        return fromResponse;
+    for (const error of errors) {
+        const fromError = parseRetryAfterMs(errorHeaders(error), nowMs);
+        if (fromError !== undefined)
+            return fromError;
+    }
+    return undefined;
+}
+/** An HTTP error's response headers, as a Fetch `Headers` or a plain record. */
+function errorHeaders(error) {
+    if (typeof error !== 'object' || error === null)
+        return undefined;
+    const headers = error.headers;
+    if (typeof headers !== 'object' || headers === null)
+        return undefined;
+    const record = {};
+    if (typeof headers.forEach === 'function') {
+        headers.forEach((value, name) => {
+            if (typeof name === 'string' && typeof value === 'string')
+                record[name] = value;
+        });
+    }
+    else {
+        for (const [name, value] of Object.entries(headers)) {
+            if (typeof value === 'string')
+                record[name] = value;
+        }
+    }
+    return record;
+}
+/**
+ * Polls of an offline wait start from at most 1 s: they only probe whether the
+ * network is back (an online hint wakes them early anyway), so the longer
+ * retry base would only delay the first request after the network returns. A
+ * caller's shorter base still applies.
+ */
+const OFFLINE_POLL_BASE_DELAY_MS = 1_000;
+export function offlinePollPolicy(policy) {
+    return { ...policy, baseDelayMs: Math.min(policy.baseDelayMs, OFFLINE_POLL_BASE_DELAY_MS) };
 }
 export function retryTimeout() {
     const error = new Error('LLM request timed out');
@@ -461,16 +500,19 @@ export function createRetryBudget(callerSignal, deadlineAt) {
  * decides. A failing probe counts as online, so the charged budget still ends
  * the call.
  */
-export async function isDeviceOffline(recovery, baseUrl, retryReason, signal) {
+export async function checkDeviceConnectivity(recovery, baseUrl, retryReason, signal) {
     if (!isLLMTransportRetryReason(retryReason))
-        return false;
+        return 'online';
     if (signal?.aborted)
-        return false;
+        return 'online';
     try {
-        return await recovery.isOffline(baseUrl, signal);
+        if (recovery.classifyConnectivity) {
+            return await recovery.classifyConnectivity(baseUrl, signal);
+        }
+        return (await recovery.isOffline(baseUrl, signal)) ? 'offline' : 'online';
     }
     catch {
-        return false;
+        return 'online';
     }
 }
 /**
@@ -593,5 +635,115 @@ export function refusalWaitFields(...sources) {
     const texts = sources.map((source) => source instanceof Error ? source.message : typeof source === 'string' ? source : undefined);
     const cooldownMs = refusalCooldownMs(...texts);
     return cooldownMs === undefined ? {} : { cooldownMs };
+}
+export function createNetworkWaitWindow() {
+    let offlineSinceMs;
+    let congestedSinceMs;
+    return {
+        recordAndIsExpired(verdict, nowMs, limits) {
+            if (verdict === 'congested') {
+                congestedSinceMs ??= nowMs;
+                const limitMs = limits.maxCongestedWaitMs ?? limits.maxOfflineWaitMs;
+                return nowMs - congestedSinceMs > limitMs;
+            }
+            offlineSinceMs ??= nowMs;
+            congestedSinceMs = undefined;
+            return nowMs - offlineSinceMs > limits.maxOfflineWaitMs;
+        },
+        clearCongested() {
+            congestedSinceMs = undefined;
+        },
+        reset() {
+            offlineSinceMs = undefined;
+            congestedSinceMs = undefined;
+        },
+    };
+}
+export function isByokProvider(provider) {
+    return provider === 'minimax_api' || provider.startsWith('custom_provider:');
+}
+export async function settleResult(source, settle) {
+    try {
+        const final = await source.result();
+        settle(final);
+        return final;
+    }
+    catch (error) {
+        settle(undefined, error);
+        throw error;
+    }
+}
+export async function observe(promise) {
+    try {
+        await promise;
+    }
+    catch {
+        // The consumer-facing result retains the rejection.
+    }
+}
+export function observeCallSettlement(source, context) {
+    if (!context.input.onCallSettled)
+        return source;
+    let settled = false;
+    const settle = (final, error) => {
+        if (settled)
+            return;
+        settled = true;
+        notifyCallSettled(context, error, final);
+    };
+    const result = settleResult(source, settle);
+    void observe(result);
+    return {
+        [Symbol.asyncIterator]() {
+            let inner;
+            try {
+                inner = source[Symbol.asyncIterator]();
+            }
+            catch (error) {
+                settle(undefined, error);
+                throw error;
+            }
+            const iterator = {
+                async next(...args) {
+                    try {
+                        return await inner.next(...args);
+                    }
+                    catch (error) {
+                        settle(undefined, error);
+                        throw error;
+                    }
+                },
+            };
+            if (inner.return)
+                iterator.return = inner.return.bind(inner);
+            if (inner.throw)
+                iterator.throw = inner.throw.bind(inner);
+            return iterator;
+        },
+        result: () => result,
+    };
+}
+export function notifyCallSettled(context, thrown, final) {
+    const observer = context.input.onCallSettled;
+    if (!observer || context.state.settled)
+        return;
+    context.state.settled = true;
+    void observeObserver(observer, callSettledEvent(context, thrown, final));
+}
+async function observeObserver(observer, event) {
+    try {
+        await observer(event);
+    }
+    catch {
+        // Final-call observability must never change provider-call behavior.
+    }
+}
+export async function notify(observer, event) {
+    try {
+        await observer?.(event);
+    }
+    catch {
+        // Observability must never change provider-call correctness.
+    }
 }
 //# sourceMappingURL=llm-retry-support.js.map

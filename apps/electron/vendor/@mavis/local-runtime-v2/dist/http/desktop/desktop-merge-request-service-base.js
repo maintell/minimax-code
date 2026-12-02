@@ -24,5 +24,14 @@ export class DesktopMergeRequestServiceBase extends DesktopPendingContractsBase 
     getMergeRequestCreateDefaults = () => this.unimplementedGeneratedMethod('getMergeRequestCreateDefaults');
     createMergeRequest = () => this.unimplementedGeneratedMethod('createMergeRequest');
     searchMergeRequestLinkCandidates = () => this.unimplementedGeneratedMethod('searchMergeRequestLinkCandidates');
+    cancelMergeRequestAutoMerge = () => this.unimplementedGeneratedMethod('cancelMergeRequestAutoMerge');
+    updateMergeRequestNote = () => this.unimplementedGeneratedMethod('updateMergeRequestNote');
+    deleteMergeRequestNote = () => this.unimplementedGeneratedMethod('deleteMergeRequestNote');
+    addMergeRequestDiffComment = () => this.unimplementedGeneratedMethod('addMergeRequestDiffComment');
+    submitMergeRequestReview = () => this.unimplementedGeneratedMethod('submitMergeRequestReview');
+    discardMergeRequestReview = () => this.unimplementedGeneratedMethod('discardMergeRequestReview');
+    revokeMergeRequestApproval = () => this.unimplementedGeneratedMethod('revokeMergeRequestApproval');
+    getGitHubStar = () => this.unimplementedGeneratedMethod('getGitHubStar');
+    addGitHubStar = () => this.unimplementedGeneratedMethod('addGitHubStar');
 }
 //# sourceMappingURL=desktop-merge-request-service-base.js.map

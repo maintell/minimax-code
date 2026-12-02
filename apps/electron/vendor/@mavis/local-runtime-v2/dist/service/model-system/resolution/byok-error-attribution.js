@@ -3,26 +3,62 @@ import { classifyLLMErrorToCode, LLM_ERROR_CODES } from '@mavis/shared/llm-error
 import { BYOK_UPSTREAM_ERROR_SOURCE, formatByokErrorAttribution, isByokErrorAttribution, parseByokErrorAttribution, } from '@mavis/shared/byok-error-attribution';
 import { redactSecretText } from '@mavis/shared/logging/redact-log-secret';
 const MAX_ERROR_MESSAGE_LENGTH = 1_200;
+/**
+ * Protocols whose SDK error text carries no HTTP status: `@google/genai` throws an `ApiError`
+ * whose `message` is the bare JSON body and whose `status` alone holds the code. Pi hands that
+ * error to `onProviderError` before it flattens it to text, so the status is read there.
+ */
+const STATUS_FROM_PROVIDER_ERROR = new Set(['google-generative-ai']);
+/** The HTTP error status a provider's typed error carries, if any. */
+function providerErrorStatus(error) {
+    if (typeof error !== 'object' || error === null)
+        return undefined;
+    const { status, statusCode } = error;
+    for (const value of [status, statusCode]) {
+        if (typeof value === 'number' && Number.isInteger(value) && value >= 400 && value <= 599)
+            return value;
+    }
+    return undefined;
+}
 export function withByokErrorAttribution(input) {
     const base = input.streamFn ?? streamSimple;
     return (async (model, context, options) => {
+        // One request's own status: every attempt calls this stream function anew.
+        let observedStatus;
+        const callerOnProviderError = options?.onProviderError;
+        const observedOptions = STATUS_FROM_PROVIDER_ERROR.has(model.api)
+            ? {
+                ...options,
+                onProviderError: (error, responseModel) => {
+                    observedStatus = providerErrorStatus(error) ?? observedStatus;
+                    callerOnProviderError?.(error, responseModel);
+                },
+            }
+            : options;
+        const status = () => observedStatus;
         try {
-            const stream = await base(model, context, options);
-            return wrapStream(stream, input.providerId, options?.signal);
+            const stream = await base(model, context, observedOptions);
+            return wrapStream(stream, input.providerId, options?.signal, status);
         }
         catch (error) {
             if (options?.signal?.aborted)
                 throw error;
-            throw new Error(formatByokErrorMessage(error, input.providerId));
+            throw new Error(formatByokErrorMessage(error, input.providerId, status()));
         }
     });
 }
-function formatByokErrorMessage(raw, providerId) {
+function formatByokErrorMessage(raw, providerId, status) {
     const rawMessage = errorText(raw);
     if (isByokErrorAttribution(rawMessage))
         return rawMessage;
-    const classified = classifyLLMErrorToCode(raw);
-    const detail = redactByokErrorMessage(withHttpStatus(classified?.message ?? rawMessage, rawMessage) || 'LLM provider request failed');
+    // A status the text lacks is put in front of it, as other SDKs write it ("403 {...}"), so the
+    // classification, the retry and the key switch read the same text for every protocol.
+    const statusText = status !== undefined && rawMessage && !/^[1-5]\d\d /u.test(rawMessage)
+        ? `${status} ${rawMessage}`
+        : undefined;
+    const text = statusText ?? rawMessage;
+    const classified = classifyLLMErrorToCode(statusText ?? raw);
+    const detail = redactByokErrorMessage(withHttpStatus(classified?.message ?? text, text) || 'LLM provider request failed');
     return formatByokErrorAttribution({
         errorCode: classified?.status_code ?? LLM_ERROR_CODES.LLM_UPSTREAM_ERROR,
         providerId,
@@ -41,48 +77,49 @@ function withHttpStatus(detail, rawMessage) {
 function redactByokErrorMessage(message) {
     return redactSecretText(message).slice(0, MAX_ERROR_MESSAGE_LENGTH);
 }
-function wrapStream(stream, providerId, signal) {
+function wrapStream(stream, providerId, signal, status) {
     const wrapped = Object.create(stream);
     Object.defineProperty(wrapped, Symbol.asyncIterator, {
-        value: () => attributedEvents(stream, providerId, signal),
+        value: () => attributedEvents(stream, providerId, signal, status),
     });
     Object.defineProperty(wrapped, 'result', {
-        value: () => attributedResult(stream, providerId, signal),
+        value: () => attributedResult(stream, providerId, signal, status),
     });
     return wrapped;
 }
-async function* attributedEvents(stream, providerId, signal) {
+async function* attributedEvents(stream, providerId, signal, status) {
     try {
         for await (const event of stream) {
-            yield attributeEvent(event, providerId);
+            yield attributeEvent(event, providerId, status());
         }
     }
     catch (error) {
         if (signal?.aborted)
             throw error;
-        throw new Error(formatByokErrorMessage(error, providerId));
+        throw new Error(formatByokErrorMessage(error, providerId, status()));
     }
 }
-async function attributedResult(stream, providerId, signal) {
+async function attributedResult(stream, providerId, signal, status) {
     try {
-        return attributeMessage(await stream.result(), providerId);
+        const final = await stream.result();
+        return attributeMessage(final, providerId, status());
     }
     catch (error) {
         if (signal?.aborted)
             throw error;
-        throw new Error(formatByokErrorMessage(error, providerId));
+        throw new Error(formatByokErrorMessage(error, providerId, status()));
     }
 }
-function attributeEvent(event, providerId) {
+function attributeEvent(event, providerId, status) {
     return event.type === 'error' && event.reason === 'error'
-        ? { ...event, error: attributeMessage(event.error, providerId) }
+        ? { ...event, error: attributeMessage(event.error, providerId, status) }
         : event;
 }
-function attributeMessage(message, providerId) {
+function attributeMessage(message, providerId, status) {
     return message.stopReason === 'error' && message.errorMessage
         ? {
             ...message,
-            errorMessage: formatByokErrorMessage(message.errorMessage, providerId),
+            errorMessage: formatByokErrorMessage(message.errorMessage, providerId, status),
         }
         : message;
 }

@@ -1,3 +1,4 @@
+import { markToolRejection, } from '@mavis/agent-core/tools';
 import { isCoordinatorAgent } from '@mavis/shared/agent-coordination';
 import { incrementMetric } from '@mavis/shared/local-runtime-logging/metric-registry';
 import { fixedOperationClassifier, normalizeMavisCommand, } from '../shared/mavis-operation-classifier.js';
@@ -279,17 +280,29 @@ export function mavisToolMovedGroup(command) {
  * it and the Skill to load first. Shown as the missing-tool message, so it
  * reaches the model on a turn whose catalog no longer lists `mavis` at all.
  */
+function isDriveMavisCommand(normalized) {
+    return normalized === 'drive' || Boolean(normalized?.startsWith('drive '));
+}
+function resolveMovedMavisNotice(normalized, spec, moved) {
+    if (spec) {
+        return `The mavis tool was replaced by \`${spec.name}\`. Load the \`${SKILL_BY_COMMAND.get(spec.command)}\` Skill with the \`skill\` tool, then call \`${spec.name}\`.`;
+    }
+    if (moved?.skill) {
+        return `The mavis tool was replaced by \`${moved.name}\`. Load the \`${moved.skill}\` Skill with the \`skill\` tool, then call \`${moved.name}\`.`;
+    }
+    if (moved) {
+        return `The mavis tool was replaced by \`${moved.name}\`. Call \`${moved.name}\`.`;
+    }
+    if (isDriveMavisCommand(normalized)) {
+        return 'Space (drive) files and folders moved to the standalone `space_*` tools. Load the `space` Skill with the `skill` tool, then search for `space_*` with `tool_search`.';
+    }
+    return 'The mavis tool was removed. Load `agent-manage`, `session-manage`, `session-dispatch` or `mcp-manage` with the `skill` tool to see the tools that replaced it.';
+}
 export function mavisToolMovedMessage(command) {
     const normalized = typeof command === 'string' ? normalizeMavisCommand(command) : undefined;
     const spec = normalized === undefined ? undefined : mavisBackedToolForCommand(normalized);
     const moved = normalized === undefined ? undefined : MOVED_COMMAND_TARGETS.get(normalized);
-    const message = spec
-        ? `The mavis tool was replaced by \`${spec.name}\`. Load the \`${SKILL_BY_COMMAND.get(spec.command)}\` Skill with the \`skill\` tool, then call \`${spec.name}\`.`
-        : moved?.skill
-            ? `The mavis tool was replaced by \`${moved.name}\`. Load the \`${moved.skill}\` Skill with the \`skill\` tool, then call \`${moved.name}\`.`
-            : moved
-                ? `The mavis tool was replaced by \`${moved.name}\`. Call \`${moved.name}\`.`
-                : 'The mavis tool was removed. Load `agent-manage`, `session-manage`, `session-dispatch` or `mcp-manage` with the `skill` tool to see the tools that replaced it.';
+    const message = resolveMovedMavisNotice(normalized, spec, moved);
     return JSON.stringify({
         ok: false,
         command: normalized ?? 'mavis',
@@ -508,7 +521,7 @@ export function mavisToolMovedRefusalTool(definition, metrics, coordination) {
                 // coordinator reads changes.
                 countMavisToolMoved(metrics, input);
                 const command = commandOf(input);
-                return (mavisCoordinatorRefusalResult(command, coordination) ?? mavisToolMovedResult(command));
+                return markToolRejection(mavisCoordinatorRefusalResult(command, coordination) ?? mavisToolMovedResult(command), 'validation');
             },
         },
     };

@@ -31,9 +31,9 @@ export class ProjectApplication {
     async querySidebarProjectSessions(_context, req) {
         return this.invoke(async () => {
             const { sidebar, bindingIds, cronTargetIds } = await this.sidebarContext();
-            if (!req.context && (!req.allProjects || req.cursor))
+            if (!req.context && req.cursor)
                 throw new SidebarQueryError('SIDEBAR_QUERY_CONTEXT_MISMATCH', 'Context required');
-            const scope = await this.sidebarScope(req.scope);
+            const scope = await this.sidebarScope(req.scope, req.projectId);
             if (req.allProjects && req.projectId !== undefined)
                 throw new SidebarQueryError('SIDEBAR_INVALID_FILTER', 'Do not combine allProjects and projectId');
             const page = sidebar.sessions(req.allProjects ? undefined : (req.projectId ?? 0), {
@@ -76,7 +76,7 @@ export class ProjectApplication {
             return { entry: this.sidebarEntry(value, children, assignments) };
         });
     }
-    async sidebarScope(scope) {
+    async sidebarScope(scope, selectedProjectId) {
         if (!this.options.sidebarPins)
             throw new AppError(501, 'NOT_IMPLEMENTED', 'Sidebar pin facts are unavailable');
         const pins = await this.options.sidebarPins.getOrder();
@@ -88,7 +88,11 @@ export class ProjectApplication {
             ],
             excludedProjectIds: [
                 ...(scope?.excludedProjectIds ?? []),
-                ...pins.flatMap((item) => item.ref.type === 'project' && item.project ? [item.project.projectId] : []),
+                ...pins.flatMap((item) => item.ref.type === 'project' &&
+                    item.project &&
+                    item.project.projectId !== selectedProjectId
+                    ? [item.project.projectId]
+                    : []),
             ],
         };
     }

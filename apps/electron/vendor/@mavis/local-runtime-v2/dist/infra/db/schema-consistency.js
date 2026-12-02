@@ -1,10 +1,11 @@
 import { MINIAPP_CREATION_INDEX_NAMES } from './schema/miniapp-launchpad.js';
-import { EXPECTED_TABLES, SESSION_QUERY_INDEX_NAMES, AGENT_COLUMN_DEFINITIONS, MEMORY_TABLE_NAMES, MEMORY_COLUMN_DEFINITIONS, MEMORY_CHECKS, } from './schema-consistency.contracts.js';
+import { EXPECTED_TABLES, SESSION_QUERY_INDEX_NAMES, AGENT_COLUMN_DEFINITIONS, MEMORY_TABLE_NAMES, MEMORY_COLUMN_DEFINITIONS, MEMORY_CHECKS, TASK_SUGGESTION_TABLE_NAMES, TASK_SUGGESTION_INDEX_NAMES, } from './schema-consistency.contracts.js';
 import { migration as messageSearchMigration } from './migrations/session/migration-0055-create-message-search-index.js';
 import { migration as extensionPreviewConsentsMigration } from './migrations/plugin/migration-0068-create-extension-preview-consents.js';
 import { migration as sessionAutoResumeMigration } from './migrations/session/migration-0064-create-session-auto-resume.js';
 import { migration as skillUsageMigration } from './migrations/skill/migration-0069-create-skill-usage.js';
 import { migration as sessionMergeRequestsMigration } from './migrations/session/migration-0071-create-session-merge-requests.js';
+import { migration as shareInstallationMigration } from './migrations/share/migration-0075-create-share-installation.js';
 import { readName, readNullableString, readNumber, readSql, readString, } from './schema-consistency.metadata-rows.js';
 import { readIndexColumns, readIndexDefinition } from './schema-consistency.index-metadata.js';
 import { canonicalizeSqlContract as compactSql, canonicalizeSqlDefault, canonicalizeSqlDefinition as normalizeDefinition, canonicalizeSqlExpression, extractSqlCheckContracts, } from './sql-contract.js';
@@ -87,6 +88,8 @@ const SESSION_HISTORY_LOCATION_COLUMNS = new Set(['history_relative_dir']);
 const PROJECT_DISPLAY_NAME_COLUMNS = new Set(['display_name']);
 /** Added by m0070; required only after that migration ran or the column exists. */
 const PROJECT_LISTED_AT_COLUMNS = new Set(['listed_at_ms']);
+/** Added by m0073; required only after that migration ran or the column exists. */
+const MINIAPP_CREATION_STATUS_OBSERVED_COLUMNS = new Set(['status_observed']);
 const REQUIRED_INDEXES = [
     ...MINIAPP_CREATION_INDEX_NAMES,
     'idx_v2_cron_definitions_scheduler',
@@ -149,11 +152,11 @@ function assertSessionMetadataComplete() {
     const inventoryCount = classifiedCount +
         SESSION_STORAGE_RAW_OBJECTS.externalTables.length +
         SESSION_STORAGE_VIRTUAL_TABLE_METADATA.length;
-    const complete = ownerCount === 34 &&
+    const complete = ownerCount === 35 &&
         CONDITIONAL_LEGACY_TABLE_CONFIGS.length === 2 &&
         SESSION_STORAGE_RAW_OBJECTS.externalTables.length === 5 &&
         SESSION_STORAGE_VIRTUAL_TABLE_METADATA.length === 1 &&
-        inventoryCount === 42;
+        inventoryCount === 43;
     if (!complete)
         throw new Error('Session storage schema metadata is incomplete');
 }
@@ -196,6 +199,7 @@ const TABLE_MIGRATIONS = new Map([
     ['local_runtime_skill_usage', skillUsageMigration.version],
     ['local_runtime_session_file_syncs', 66],
     ['local_runtime_v2_session_merge_requests', sessionMergeRequestsMigration.version],
+    ['local_runtime_share_installation', shareInstallationMigration.version],
 ]);
 function shouldSkipRequiredTableCheck(db, table) {
     const tableMigration = TABLE_MIGRATIONS.get(table);
@@ -390,6 +394,7 @@ function assertSessionIndexDefinitions(db) {
 }
 function indexMigrationGates(db) {
     return [
+        { applied: migrationApplied(db, 74), names: TASK_SUGGESTION_INDEX_NAMES },
         {
             applied: sessionSideChatsSchemaActive(db),
             names: new Set(['idx_local_runtime_session_sidechats_main_created']),
@@ -716,6 +721,8 @@ function lateSessionTableActive(db, tableName) {
         return migrationVersionApplied(db, 54);
     if (tableName === 'local_runtime_session_sidechats')
         return sessionSideChatsSchemaActive(db);
+    if (TASK_SUGGESTION_TABLE_NAMES.has(tableName))
+        return migrationApplied(db, 74);
     if (QUEUE_PAUSE_TABLE_NAMES.has(tableName))
         return queuePauseApplied(db);
     if (SOURCE_RESOURCE_TABLE_NAMES.has(tableName))
@@ -852,6 +859,10 @@ function cronSessionTargetModeApplied(db) {
     return (migration35ConvergenceApplied(db) ||
         tableHasColumn(db, 'local_runtime_v2_cron_definitions', 'session_target_mode'));
 }
+function miniAppCreationStatusObservedApplied(db) {
+    return (migrationApplied(db, 73) ||
+        tableHasColumn(db, 'local_runtime_miniapp_creations', 'status_observed'));
+}
 function migration35ConvergenceApplied(db) {
     return migrationApplied(db, 35);
 }
@@ -872,6 +883,9 @@ function expectedTableColumnsForDatabase(db, table, expected) {
     }
     if (table === 'local_runtime_v2_cron_definitions' && !cronSessionTargetModeApplied(db)) {
         expectedColumns = expectedColumns.filter((column) => !CRON_SESSION_TARGET_MODE_COLUMNS.has(column));
+    }
+    if (table === 'local_runtime_miniapp_creations' && !miniAppCreationStatusObservedApplied(db)) {
+        expectedColumns = expectedColumns.filter((column) => !MINIAPP_CREATION_STATUS_OBSERVED_COLUMNS.has(column));
     }
     if (table === 'local_runtime_v2_goals') {
         const pending = pendingGoalColumns(db);

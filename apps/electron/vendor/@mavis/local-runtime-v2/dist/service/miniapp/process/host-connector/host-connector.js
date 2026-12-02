@@ -1,14 +1,15 @@
 import { randomUUID } from 'node:crypto';
-import { miniAppPermissionId } from '@mavis/shared/miniapp-surface';
+import { miniAppPermissionId, miniAppPermissionVerdict, } from '@mavis/shared/miniapp-surface';
 import { ConnectorGatewayError, } from '../../../host-connector-system/index.js';
 import { bindMiniAppIpcChannel, encodeMiniAppIpcMessage, sendMiniAppIpcMessage, } from '../node-runtime/ipc-transport.js';
 import { raceWithSignal } from './host-connector-abort.js';
 import { createHostAgentSession } from './host-connector-agent.js';
 import { createHostToolSession } from './host-connector-tool.js';
 import { createHostConnectorGatewayRelease, HostConnectorSessionLifecycle, } from './host-connector-quiesce.js';
-import { HostConnectorCancelledError, HostConnectorProtocolError, HostConnectorRequestTimeoutError, normalizeGatewayError, notPermittedWireError, providerWireError, serviceRestartedWireError, staleToolWireError, unavailableWireError, } from './host-connector-errors.js';
+import { HostConnectorCancelledError, HostConnectorProtocolError, HostConnectorRequestTimeoutError, normalizeGatewayError, permissionWireError, providerWireError, serviceRestartedWireError, staleToolWireError, unavailableWireError, } from './host-connector-errors.js';
 import { hasExactKeys, hasHostConnectorRequestCapacity, isAgentMethod, isAgentSessionReadMethod, isAgentStreamMethod, isBoundedIdentifier, isCancelMethod, isRecord, isRequestId, isToolMethod, REQUEST_MAX_BYTES, RESPONSE_MAX_BYTES, } from './host-connector-wire.js';
 export { createMiniAppHostConnectorRuntimeClient, } from './host-connector-client.js';
+export { createMiniAppDeprecationReporter, } from './host-connector-deprecation.js';
 function requireHostRequestAdmission(id, method, highestRequestId, requests) {
     const numericId = BigInt(id);
     if (numericId <= highestRequestId ||
@@ -116,7 +117,7 @@ function createHostConnectorSession(options, input) {
     let refs = new Map();
     let refsByHandle = new Map();
     const lifecycle = new HostConnectorSessionLifecycle();
-    const connectorSwitches = createConnectorSwitchView(options.permissionSwitches, input.pluginId);
+    const connectorSwitches = createConnectorSwitchView(options.permissionSwitches, input);
     let handshakeStarted = false;
     let fatalReported = false;
     let publishResponses = true;
@@ -193,7 +194,7 @@ function createHostConnectorSession(options, input) {
             arguments: callParams.arguments,
             signal,
             refs,
-            isPermitted: connectorSwitches.permits,
+            verdict: connectorSwitches.verdict,
             gateway: options.gateway,
             pluginId: input.pluginId,
             processGeneration: input.processGeneration,
@@ -304,7 +305,7 @@ function createHostConnectorSession(options, input) {
  * The `connector:<provider>` switches as one session applies them. A switched-off provider is
  * hidden from `list` but its refs stay valid: calls with them are refused until it is back on.
  */
-function createConnectorSwitchView(switches, pluginId) {
+function createConnectorSwitchView(switches, { pluginId, providers }) {
     let providersByRef = new Map();
     const isOn = (provider) => switches?.isEnabled(pluginId, miniAppPermissionId('connector', provider)) ?? true;
     return {
@@ -313,9 +314,14 @@ function createConnectorSwitchView(switches, pluginId) {
             providersByRef = new Map(tools.map(({ toolRef, provider }) => [toolRef, provider]));
             return tools.filter(({ provider }) => isOn(provider));
         },
-        permits(toolRef) {
+        verdict(toolRef) {
             const provider = providersByRef.get(toolRef);
-            return provider === undefined || isOn(provider);
+            return provider === undefined
+                ? null
+                : miniAppPermissionVerdict({
+                    declared: providers.includes(provider),
+                    enabled: isOn(provider),
+                });
         },
     };
 }
@@ -356,8 +362,9 @@ async function dispatchHostConnectorCall(input) {
         await input.respondError(input.id, staleToolWireError());
         return;
     }
-    if (!input.isPermitted(input.toolRef)) {
-        await input.respondError(input.id, notPermittedWireError());
+    const verdict = input.verdict(input.toolRef);
+    if (verdict) {
+        await input.respondError(input.id, permissionWireError(verdict));
         return;
     }
     let invocationId;

@@ -1,10 +1,19 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, lstat, readdir, readFile, realpath, rm, stat, statfs, writeFile, } from 'node:fs/promises';
+import { mkdir, open, lstat, readdir, readFile, realpath, rm, stat, statfs, writeFile, } from 'node:fs/promises';
 import { join } from 'node:path';
+/** Directory of pre-migration database backups, relative to dataDir. */
 const BACKUP_DIRECTORY = join('v2', 'sqlite', 'backups');
 const BACKUP_FILE_PREFIX = 'runtime-state-before-v2-migration';
-const BACKUP_FILE_PATTERN = new RegExp(`^${BACKUP_FILE_PREFIX}-(\\d+)-[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\\.sqlite$`, 'iu');
+/** `runtime-state-before-v2-migration-<createdAtMs>-<uuid>.sqlite`; group 1 is createdAtMs. */
+export const BACKUP_FILE_PATTERN = new RegExp(`^${BACKUP_FILE_PREFIX}-(\\d+)-[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\\.sqlite$`, 'iu');
 const BACKUP_META_SUFFIX = '.meta.json';
+/** Files written next to a backup: SQLite journals of the copy and the reuse sidecar. */
+export const BACKUP_SIDECAR_SUFFIXES = [
+    '-wal',
+    '-shm',
+    '-journal',
+    BACKUP_META_SUFFIX,
+];
 /** Headroom over the current database size so WAL growth during the copy cannot ENOSPC mid-write. */
 const BACKUP_DISK_SPACE_HEADROOM = 1.2;
 const DATABASE_BACKUP_INITIALIZATION_ERROR_CODE = 'LOCAL_RUNTIME_V2_DATABASE_BACKUP_FAILED';
@@ -58,8 +67,19 @@ export async function createDatabaseBackupIfPending(options) {
         const sourceDbIdentity = await readSourceDbIdentity(options.database.databasePath);
         const campaignKey = computeCampaignKey(campaign, sourceDbIdentity);
         const reusable = await findReusableCampaignBackup(directoryPath, campaignKey);
-        if (reusable)
-            return reusable;
+        if (reusable) {
+            try {
+                await refreshReusedBackupSidecar(join(directoryPath, `${reusable.fileName}${BACKUP_META_SUFFIX}`));
+                return reusable;
+            }
+            catch (error) {
+                const code = error?.code;
+                return {
+                    ...reusable,
+                    retentionRefreshError: typeof code === 'string' ? code : 'refresh_failed',
+                };
+            }
+        }
         await assertBackupDiskSpace(options.database.databasePath, directoryPath);
         destinationPath = join(directoryPath, fileName);
         return await writeVerifiedCampaignBackup({
@@ -237,10 +257,28 @@ async function readReusableCampaignBackup(directoryPath, entry, campaignKey) {
         createdAtMs: sidecar.createdAtMs,
     };
 }
+/** Refresh retention without changing the verified database file or its identity. */
+async function refreshReusedBackupSidecar(path) {
+    const before = await lstat(path);
+    if (!before.isFile() || before.isSymbolicLink())
+        throw new Error('unsafe backup sidecar');
+    const file = await open(path, 'r+');
+    try {
+        const current = await file.stat();
+        if (!current.isFile() || backupFileIdentity(current) !== backupFileIdentity(before)) {
+            throw new Error('backup sidecar changed before reuse');
+        }
+        const reusedAt = new Date(Date.now());
+        await file.utimes(reusedAt, reusedAt);
+    }
+    finally {
+        await file.close();
+    }
+}
 async function readCampaignSidecar(path) {
     try {
         const info = await lstat(path);
-        if (!info.isFile() || info.isSymbolicLink())
+        if (!info.isFile() || info.isSymbolicLink() || info.size > 64 * 1024)
             return undefined;
         const parsed = JSON.parse(await readFile(path, 'utf8'));
         return isDatabaseBackupSidecar(parsed) ? parsed : undefined;
@@ -303,11 +341,8 @@ export async function pruneSupersededDatabaseBackups(options) {
     const candidates = entries
         .filter((entry) => entry.isFile() && !entry.isSymbolicLink())
         .flatMap((entry) => {
-        const match = BACKUP_FILE_PATTERN.exec(entry.name);
-        const createdAtMs = match?.[1] ? Number(match[1]) : Number.NaN;
-        return Number.isSafeInteger(createdAtMs) && createdAtMs >= 0
-            ? [{ fileName: entry.name, createdAtMs }]
-            : [];
+        const createdAtMs = backupCreatedAtMs(entry.name);
+        return createdAtMs !== undefined ? [{ fileName: entry.name, createdAtMs }] : [];
     })
         .filter((candidate) => candidate.fileName !== options.retainedBackup.fileName &&
         candidate.createdAtMs < options.retainedBackup.createdAtMs);
@@ -373,9 +408,9 @@ async function removeBackupFamily(databasePath) {
 async function removeBackupSidecars(databasePath) {
     // A copy killed mid-write leaves its rollback journal next to it; drop it
     // with the copy so no orphan outlives the backup it belonged to.
-    await Promise.all(['-wal', '-shm', '-journal', BACKUP_META_SUFFIX].map((suffix) => removePlainFile(`${databasePath}${suffix}`)));
+    await Promise.all(BACKUP_SIDECAR_SUFFIXES.map((suffix) => removePlainFile(`${databasePath}${suffix}`)));
 }
-async function removePlainFile(path) {
+export async function removePlainFile(path) {
     try {
         const info = await lstat(path);
         if (!info.isFile() || info.isSymbolicLink())
@@ -415,16 +450,40 @@ async function verifyCreatedBackup(database, path) {
         throw new Error('integrity check failed');
     return identity;
 }
-async function readBackupFileIdentity(path) {
+/** Shared file-change check for migration reuse and expiration cleanup. */
+function backupFileIdentity(info) {
+    return [info.dev, info.ino, info.size, info.mtimeMs, info.ctimeMs].join(':');
+}
+/** A plain backup member and the identity shared by reuse and retention. */
+export async function readBackupFile(path) {
     try {
         const info = await lstat(path);
         if (!info.isFile() || info.isSymbolicLink())
             return undefined;
-        return [info.dev, info.ino, info.size, info.mtimeMs, info.ctimeMs].join(':');
+        return { size: info.size, mtimeMs: info.mtimeMs, identity: backupFileIdentity(info) };
     }
     catch {
         return undefined;
     }
+}
+async function readBackupFileIdentity(path) {
+    return (await readBackupFile(path))?.identity;
+}
+/** Validate the full sidecar schema before accepting proof that a backup finished. */
+export async function readVerifiedSidecarIdentity(path) {
+    return (await readCampaignSidecar(path))?.verifiedFileIdentity;
+}
+export function backupCreatedAtMs(name) {
+    const match = BACKUP_FILE_PATTERN.exec(name);
+    const value = match?.[1] ? Number(match[1]) : Number.NaN;
+    return Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+}
+/** Resolve the same plain directory chain used when creating and rotating backups. */
+export async function resolvePlainBackupDirectory(dataDir) {
+    const root = await resolveBackupDataDir(dataDir);
+    return root && (await hasPlainBackupDirectoryChain(root))
+        ? join(root, BACKUP_DIRECTORY)
+        : undefined;
 }
 /**
  * Recovers the size component from an already-captured identity string so the

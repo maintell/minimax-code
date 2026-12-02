@@ -32,8 +32,19 @@ export const TASK_REPORT_FIELDS = {
 };
 /** The status of a round that ended normally. */
 export const TASK_REPORT_DONE_STATUS = '已结束';
-/** The status of a round someone or something stopped before it finished. */
-export const TASK_REPORT_STOPPED_STATUS = '已中断（这一轮没跑完就被停止）';
+/**
+ * The status of a round that was stopped before it finished, with no record of the user
+ * stopping it. Neutral on purpose: it does not claim nobody stopped it, only that no user stop
+ * was recorded.
+ */
+export const TASK_REPORT_STOPPED_STATUS = '已中断（这一轮没跑完就被中断，没有记录到用户手动停止）';
+/**
+ * The status of a round the user stopped themselves, from any of their stop buttons or an IM
+ * `/stop`. It says it is not a timeout, an error or a restart, and that the decision to go on is
+ * the user's, because a bare "stopped" left Bunny guessing a time limit and sending the task out
+ * again on its own.
+ */
+export const TASK_REPORT_USER_STOPPED_STATUS = '已中断（用户手动停止了这一轮，不是超时、出错或应用重启）。这是用户的决定：不要自行续派或重派这项任务，等用户说继续再派';
 const TASK_REPORT_PATTERN = /<task-report>([\s\S]*?)<\/task-report>/gu;
 const REPORT_SESSION_ID = /会话 ID：([^）)\s]+)/u;
 const REPORT_TITLE = /^任务：(.+?)（/mu;

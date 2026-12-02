@@ -1,15 +1,20 @@
-import { composeSystemPrompt, planPromptSkillCatalog, DEFAULT_RETRY_CONTINUATION_PROMPT, miniAppSuggestionOverrides, readOutputRevisionInstruction, RETRY_CONTINUATION_PROMPT_KEY, } from '@mavis/harness';
+import { composeSystemPrompt, composeSystemPromptSections, isTrustedHostCapabilityPlugin, planPromptSkillCatalog, DEFAULT_RETRY_CONTINUATION_PROMPT, readOutputRevisionInstruction, RETRY_CONTINUATION_PROMPT_KEY, } from '@mavis/harness';
 import { isLegacyMemoryRecallEnabled, isMemoryV2Enabled } from '@mavis/config';
-import { AGENT_PROFILE_COORDINATION_KEY, isCoordinatorAgent, } from '@mavis/shared/agent-coordination';
+import { isCoordinatorAgent } from '@mavis/shared/agent-coordination';
 import { isPromptSnapshotInvalidError, PromptSnapshotInvalidError, } from '@mavis/agent-runtime';
 import { resolveAgentCapabilities } from '@mavis/config';
-import { isLegacyMinimaxProvider, modelConfigForRef, modelRefForModel, withMinimumModelThinking, savedSessionModel, withNativeAudioPdfCapabilities, withProtocolVideoCapability, } from '../../../model-system/index.js';
-import { createLocalStaticPromptReader, } from './static-prompt-reader.js';
+import { isLegacyMinimaxProvider, modelConfigForRef, withMinimumModelThinking, savedSessionModel, } from '../../../model-system/index.js';
+import { createLocalStaticPromptReader, projectInstructionsRoot, } from './static-prompt-reader.js';
 import { namespacedSkillScope, } from './contracts.js';
-import { parseModelKey, pinAutomaticTurnModel, resolveTurnModelSelection, sessionWithFrozenModel, turnModelParameters, usesLegacyFrozenSelection, usesSavedModelLimits, withFrozenParameters, withFrozenSessionModelLimits, } from './session-model-selection.js';
+import { modelRefForSelection, pinAutomaticTurnModel, resolveTurnModelSelection, sessionWithFrozenModel, usesLegacyFrozenSelection, usesSavedModelLimits, withFrozenParameters, withFrozenSessionModelLimits, } from './session-model-selection.js';
 import { AdditionalWorkspaceRootsBinding, collectPromptEnvironment, } from './environment-prompt-facts.js';
 import { readMemoryPromptFacts, toMemoryPromptSources, } from './memory-prompt-reader.js';
 import { FALLBACK_IDENTITY, FILE_OPERATION_RULES, INSTRUCTIONS_CONTEXT_PREAMBLE, LANGUAGE_RULES, SYSTEM_REMINDER_DESCRIPTION, TOOL_CALL_PREAMBLE_REMINDER, WINDOWS_HOST_RULES, } from './desktop-prompt-rules.js';
+import { createAgentConfig, } from './agent-config/agent-config.js';
+import { isCoordinatorProfile, trustedProfileCoordination, usesCoordinatorMemoryPipeline, } from './agent-config/profile-coordination.js';
+import { mergePromptOverrides, } from './agent-config/prompt-override.js';
+import { normalizedSkillName } from './agent-config/skill-refs.js';
+export { modelRefFromConfig } from './session-model-selection.js';
 /** Builds one AgentConfig solely from validated Agent/Session facts and narrow capabilities. */
 export class LocalAgentConfigBuilder {
     options;
@@ -45,6 +50,20 @@ export class LocalAgentConfigBuilder {
     bindTaskSessionBindings(bindings) {
         this.taskSessionBindings = bindings;
     }
+    promptOverride;
+    /**
+     * Late-bound development System Prompt override, read again for every build.
+     * Unbound (TUI, CLI, SSH app-server), no build reads a file; launch flags win
+     * over its text.
+     */
+    bindPromptOverride(reader) {
+        this.promptOverride = reader;
+    }
+    coordinatorScope;
+    /** Late-bound coordinator Session judge; unbound, every Session reads as ordinary. */
+    bindCoordinatorScope(scope) {
+        this.coordinatorScope = scope;
+    }
     bindAdditionalWorkspaceRoots = this.workspaceRoots.bind;
     /** Current runtime config read by the same getter every built AgentConfig uses. */
     readRuntimeConfig() {
@@ -62,14 +81,18 @@ export class LocalAgentConfigBuilder {
         const scoped = await this.workspaceRoots.scope(input);
         const source = this.options.promptSnapshots;
         const promptRead = input.promptRead ?? (source ? { source, snapshot: await source.capture() } : undefined);
+        return this.withBuiltinSnapshotFallback(promptRead, (scope) => this.buildPreparedForPromptScope(scoped, scope, agentShell));
+    }
+    /** An invalid prompt snapshot falls back to the builtin one, for a Turn and a preview alike. */
+    async withBuiltinSnapshotFallback(promptRead, build) {
+        const source = this.options.promptSnapshots;
         try {
-            return await this.buildPreparedForPromptScope(scoped, promptRead, agentShell);
+            return await build(promptRead);
         }
         catch (error) {
             if (!source || !promptRead || !isPromptSnapshotInvalidError(error))
                 throw error;
-            const builtinPromptRead = { source, snapshot: await source.captureBuiltin() };
-            return this.buildPreparedForPromptScope(scoped, builtinPromptRead, agentShell);
+            return build({ source, snapshot: await source.captureBuiltin() });
         }
     }
     async buildPreparedForPromptScope(input, promptRead, agentShell) {
@@ -93,7 +116,14 @@ export class LocalAgentConfigBuilder {
     }
     async buildForPromptScope(input, promptRead, shell) {
         const config = this.options.config();
-        const runtimeFacts = resolveAgentRuntimeFacts(input.agent, config, input.session);
+        const promptOverride = await this.readPromptOverride(input);
+        const runtimeFacts = {
+            ...resolveAgentRuntimeFacts(input.agent, config, input.session),
+            hostCapabilityNeedsTools: this.coordinatorScope?.({
+                sessionId: input.session.sessionId,
+                agentName: input.agent.agentName,
+            }) === true,
+        };
         const profileAndBinding = await this.renderProfileForTurn({
             ...input,
             ...(promptRead ? { promptRead } : {}),
@@ -105,7 +135,7 @@ export class LocalAgentConfigBuilder {
             input,
             config,
             agentSelection: profile?.configSelection,
-            repair: this.sessionModelRepair,
+            repair: this.sessionModelRepairFor(input),
             logger: this.options.modelRepairLogger,
         });
         const frozenModel = await this.readSavedModel(turnInput, profileAndBinding.binding);
@@ -126,7 +156,7 @@ export class LocalAgentConfigBuilder {
             options: this.options,
             staticPrompts: this.staticPrompts,
             nowMs: this.nowMs,
-            memoryProvider: this.coordinatorMemoryProvider ?? this.options.memoryProvider,
+            memoryProvider: this.memoryProviderFor(input),
             profile,
         });
         const displayName = turnInput.agent.displayName?.trim() || turnInput.agent.agentName;
@@ -147,27 +177,18 @@ export class LocalAgentConfigBuilder {
             layers,
             profile,
             environment,
-            overrides: miniAppSuggestionOverrides({ available: this.options.miniappAvailable, preference: config.miniAppSuggestion }, turnInput.session, profile, this.options.systemPromptOverrides),
+            overrides: mergePromptOverrides(this.options.systemPromptOverrides, promptOverride),
         });
-        const skillCatalog = await planPromptSkillCatalog({
-            sessionId: input.session.sessionId,
-            turnId: input.turnId,
-            entries: layers.catalogEntries,
+        const skillCatalog = await this.planSkillCatalog({
+            input,
+            config,
+            catalogEntries: layers.catalogEntries,
             contextWindowTokens: model.context_window,
             promptFacts,
-            commit: input.commitSkillCatalog === true,
-            freeze: config.skills?.freezeCatalog !== false,
-            nowMs: this.nowMs(),
-            firstTurn: input.isSessionFirstTurn,
-            historyHasNotice: input.skillCatalogHistoryHasNotice,
-            usage: this.options.skillUsage,
-            metrics: this.options.metricsClient,
-            logger: this.options.logger,
+            skillsOff: promptOverride?.layers.skills === false,
         });
-        const systemPrompt = composeSystemPrompt({
-            ...promptFacts,
-            skillsCatalog: skillCatalog.catalog,
-        });
+        const composeFacts = { ...promptFacts, skillsCatalog: skillCatalog.catalog };
+        const systemPrompt = composeSystemPrompt(composeFacts);
         return {
             agentConfig: createAgentConfig({
                 input: turnInput,
@@ -178,20 +199,119 @@ export class LocalAgentConfigBuilder {
                 contextUsagePromptRanges: systemPrompt.ranges,
                 runtimeFacts,
                 profile,
+                promptOverride,
             }),
+            composeFacts,
+            skillCatalogScope: {
+                catalogEntries: layers.catalogEntries,
+                contextWindowTokens: model.context_window,
+            },
             ...(skillCatalog.notice ? { skillAvailabilityNotice: skillCatalog.notice } : {}),
         };
+    }
+    /** A preview never writes the Session: no stale-model repair. */
+    sessionModelRepairFor(input) {
+        return input.preview ? undefined : this.sessionModelRepair;
+    }
+    /** A coordinator's memory read records what it has seen; a preview reads nothing. */
+    memoryProviderFor(input) {
+        if (input.preview)
+            return undefined;
+        return this.coordinatorMemoryProvider ?? this.options.memoryProvider;
+    }
+    /**
+     * Skills off leaves the catalog window alone: it is neither planned nor
+     * advanced, so turning Skills back on continues the same window. A preview
+     * shows the catalog the next Turn would plan, without committing it.
+     */
+    async planSkillCatalog(scope) {
+        if (scope.skillsOff)
+            return { catalog: '' };
+        const { input } = scope;
+        return planPromptSkillCatalog({
+            sessionId: input.session.sessionId,
+            turnId: input.turnId,
+            entries: scope.catalogEntries,
+            contextWindowTokens: scope.contextWindowTokens,
+            promptFacts: scope.promptFacts,
+            commit: input.commitSkillCatalog === true,
+            ...(input.preview ? { predictNextTurn: true } : {}),
+            freeze: scope.config.skills?.freezeCatalog !== false,
+            nowMs: this.nowMs(),
+            firstTurn: input.isSessionFirstTurn,
+            historyHasNotice: input.skillCatalogHistoryHasNotice,
+            usage: this.options.skillUsage,
+            metrics: this.options.metricsClient,
+            logger: this.options.logger,
+        });
+    }
+    /**
+     * The override this build applies: a preview passes its own decision, a Turn
+     * reads the file. A failed read never fails the Turn; it applies nothing.
+     */
+    async readPromptOverride(input) {
+        if (input.preview)
+            return input.preview.override ?? undefined;
+        try {
+            return await this.promptOverride?.decisionFor(input.session);
+        }
+        catch (error) {
+            this.options.logger?.warn({ session_id: input.session.sessionId, error: String(error) }, 'system prompt override read failed');
+            return undefined;
+        }
+    }
+    /**
+     * The system prompt the Session's next Turn would get, built without running a
+     * Turn: no Session model repair or pin, no skill catalog commit. `override`
+     * replaces the file (`null` applies none). The default prompt is built once
+     * and `override` composed onto it, so both come from the same reads; only the
+     * Skills catalog is planned again, since the draft's prompt before it decides
+     * whether the next Turn keeps the catalog window.
+     */
+    async previewSystemPrompt(input) {
+        const buildInput = {
+            session: input.session,
+            agent: input.agent,
+            isSessionFirstTurn: input.isSessionFirstTurn === true,
+            ...(input.desktopCapabilities ? { desktopCapabilities: input.desktopCapabilities } : {}),
+            preview: { override: null },
+        };
+        const scoped = input.unsavedSession ? buildInput : await this.workspaceRoots.scope(buildInput);
+        const source = this.options.promptSnapshots;
+        const promptRead = source ? { source, snapshot: await source.capture() } : undefined;
+        const shell = input.unsavedSession
+            ? undefined
+            : await this.resolveAgentShell?.(input.session.sessionId);
+        const built = await this.withBuiltinSnapshotFallback(promptRead, (scope) => this.buildForPromptScope(scoped, scope, shell));
+        const defaultPrompt = composeSystemPromptSections(built.composeFacts);
+        if (!input.override) {
+            return { systemPrompt: defaultPrompt.text, sections: defaultPrompt.sections, defaultPrompt };
+        }
+        const draftFacts = {
+            ...built.composeFacts,
+            overrides: mergePromptOverrides(this.options.systemPromptOverrides, input.override),
+        };
+        const skills = await this.planSkillCatalog({
+            input: scoped,
+            config: this.options.config(),
+            ...built.skillCatalogScope,
+            promptFacts: draftFacts,
+            skillsOff: input.override.layers.skills === false,
+        });
+        const prompt = composeSystemPromptSections({ ...draftFacts, skillsCatalog: skills.catalog });
+        return { systemPrompt: prompt.text, sections: prompt.sections, defaultPrompt };
     }
     async resolveTurnModel(config, turnInput, frozenModel, frozenSession) {
         const canRepair = turnInput.session.sessionKind !== 'task' ||
             !frozenModel ||
             isLegacyMinimaxProvider(config, frozenModel.providerId);
+        const repair = canRepair ? this.sessionModelRepairFor(turnInput) : undefined;
         let selection = await resolveTurnModelSelection({
             config,
             tuiProductPolicy: this.options.tuiProductPolicy,
             session: frozenSession,
             ...(turnInput.model ? { requested: turnInput.model } : {}),
-            ...(!canRepair || !this.sessionModelRepair ? {} : { repair: this.sessionModelRepair }),
+            ...(repair ? { repair } : {}),
             ...(this.options.modelRepairLogger ? { logger: this.options.modelRepairLogger } : {}),
             pin: turnInput.sessionModelPin,
         });
@@ -272,7 +392,8 @@ function ptcStoreRequestedField(requested) {
 }
 async function loadPromptLayers(parameters) {
     const { input, config, runtimeFacts, options, staticPrompts, nowMs, profile, memoryProvider } = parameters;
-    const executionScope = createExecutionScope(input.session, runtimeFacts, profile, {
+    const skillFacts = withOperatorToolsBlocked(runtimeFacts, profile);
+    const executionScope = createExecutionScope(input.session, skillFacts, profile, {
         miniappAvailable: options.miniappAvailable === true,
         pptPreviewAvailable: options.pptPreviewAvailable === true,
         pluginRecommendationAvailable: options.pluginRecommendationAvailable === true,
@@ -296,7 +417,7 @@ async function loadPromptLayers(parameters) {
         staticIdentity,
         isCoordinatorProfile(profile)
             ? Promise.resolve('')
-            : staticPrompts.readProjectInstructions(input.session.workspaceDir),
+            : staticPrompts.readProjectInstructions(input.session.workspaceDir, projectInstructionsRoot(input.session)),
         staticPrompts.readGlobalInstructions?.(config.dataDir) ?? Promise.resolve(''),
         memoryFacts,
         options.skills.listRuntimeSkills(executionScope),
@@ -310,9 +431,12 @@ async function loadPromptLayers(parameters) {
     // lists every ready Skill (README "Desktop Local Agent 定义").
     const standaloneNames = new Set(skills.skills.map((skill) => normalizedSkillName(skill.name)));
     const hideCodeReviewSkill = suppressesCodeReviewSkill(input.session);
+    const inactiveHostCapabilityPlugins = inactiveComputerUsePlugins(input.desktopCapabilities, skillFacts);
     const desktopSkills = (input.desktopCapabilities?.skills ?? []).filter((skill) => {
         const name = normalizedSkillName(skill.name);
-        return !(hideCodeReviewSkill && name === CODE_REVIEW_SKILL_NAME) && !standaloneNames.has(name);
+        return (!(hideCodeReviewSkill && name === CODE_REVIEW_SKILL_NAME) &&
+            !standaloneNames.has(name) &&
+            !inactiveHostCapabilityPlugins.has(skill.pluginName));
     });
     return {
         basePrompt,
@@ -414,6 +538,31 @@ function createPromptCapabilityOptions(agent, runtimeFacts, profile) {
  * owner cutover moved turn config here, so the same rule lives here now.
  */
 const CODE_REVIEW_SKILL_NAME = 'code-review';
+/**
+ * Trusted Plugins whose capability is Computer Use, while Computer Use is not active in this Turn
+ * of a coordinator's Session or task (`hostCapabilityNeedsTools`). Their Skills only describe the
+ * computer_* tools, so there they follow the Turn's Computer Use state like the built-in Computer
+ * Use Skill does, instead of being loadable without the tools. Other Sessions list them as before.
+ */
+function inactiveComputerUsePlugins(capabilities, facts) {
+    if (!facts.hostCapabilityNeedsTools || facts.computerUseActive || !capabilities)
+        return new Set();
+    return new Set(capabilities.plugins
+        .filter((plugin) => isTrustedHostCapabilityPlugin(plugin, 'computer-use'))
+        .map((plugin) => plugin.name));
+}
+/**
+ * A trusted profile with `blockOperatorTools` (Bunny) never owns computer_* tools: the tool
+ * catalog removes them whatever the Turn's Computer Use state is. Its Skill catalog reads the same
+ * declaration, so it treats Computer Use as inactive and as a host capability that needs the tools.
+ * Every other profile keeps its facts unchanged. Keep this in step with the operator-tool filter in
+ * `shapeCoordinatorTools` (harness `local-turn-tool-authority.ts`), which this mirrors.
+ */
+function withOperatorToolsBlocked(facts, profile) {
+    if (trustedProfileCoordination(profile)?.blockOperatorTools !== true)
+        return facts;
+    return { ...facts, computerUseActive: false, hostCapabilityNeedsTools: true };
+}
 function suppressesCodeReviewSkill(session) {
     return session.purpose?.startsWith('code-review:') === true;
 }
@@ -506,77 +655,6 @@ function desktopRuntimeRules(hostPlatform) {
         preamble: TOOL_CALL_PREAMBLE_REMINDER,
     };
 }
-function profilePromptMetadata(profile) {
-    if (!profile?.promptMetadata)
-        return {};
-    return {
-        prompt_metadata: {
-            ...profile.promptMetadata,
-            agent_name: profile.canonicalViewName,
-            surface: profile.surface,
-            capability_ceiling: profile.capabilityCeiling,
-        },
-    };
-}
-function createAgentConfig(scope) {
-    const { input, model, layers, displayName, systemPrompt, contextUsagePromptRanges, runtimeFacts, profile, } = scope;
-    const agentConfig = {
-        system_prompt: systemPrompt,
-        ...profilePromptMetadata(profile),
-        contextUsagePromptRanges,
-        model,
-        tools: [],
-        skills: [
-            ...toSkillRefs(layers.skills.skills),
-            ...toPluginSkillRefs(input.desktopCapabilities?.skills ?? [], layers.desktopPluginSkills),
-        ],
-        title: input.agent.agentName,
-        display_name: displayName,
-        resourceAgentName: runtimeFacts.resourceAgentName,
-        builtinCapabilities: runtimeFacts.builtinCapabilities,
-        computerUseActive: runtimeFacts.computerUseActive,
-        desktopPluginSkills: layers.desktopPluginSkills,
-        ...(typeof input.agent.metadata?.id === 'string' ? { agent_id: input.agent.metadata.id } : {}),
-        ...profileAgentConfig(profile),
-    };
-    if (runtimeFacts.ptcEnabled)
-        agentConfig.ptc_enabled = true;
-    if (input.session.isDefaultWorkspace)
-        agentConfig.isDefaultWorkspace = true;
-    return agentConfig;
-}
-function profileAgentConfig(profile) {
-    if (!profile)
-        return {};
-    return {
-        capability_ceiling: profile.capabilityCeiling,
-        agent_profile: {
-            ...(profile.excludeAgentResources ? { exclude_agent_resources: true } : {}),
-            ...(profile.skipAgentResolution ? { skip_agent_resolution: true } : {}),
-            ...(profile.expectedAgentInstanceId
-                ? { expected_agent_instance_id: profile.expectedAgentInstanceId }
-                : {}),
-            exact_owner_name: profile.exactOwnerName,
-            canonical_view_name: profile.canonicalViewName,
-            agent_role: profile.agentRole,
-            creation_source: profile.creationSource,
-            surface: profile.surface,
-            ...(profile.taskExecutionMode ? { task_execution_mode: profile.taskExecutionMode } : {}),
-            provenance_source: profile.provenance.source,
-            ...(profile.provenance.appMode ? { app_mode: profile.provenance.appMode } : {}),
-            trusted_builtin: profile.creationSource === 'builtin',
-            memory_agent_scope_enabled: profile.memoryReadAgentNames.length > 0,
-            memory_read_agent_names: profile.memoryReadAgentNames,
-            ...(profile.configSelection ? { config_selection: profile.configSelection } : {}),
-            ...coordinationAgentConfig(profile),
-        },
-    };
-}
-/** Frozen into the Turn only for a trusted built-in owner; readers re-check trust. */
-function coordinationAgentConfig(profile) {
-    const coordination = trustedProfileCoordination(profile);
-    return coordination ? { [AGENT_PROFILE_COORDINATION_KEY]: coordination } : {};
-}
 function resolveAgentRuntimeFacts(agent, config, session) {
     return {
         resourceAgentName: agent.resourceAgentName?.trim() || agent.agentName,
@@ -589,94 +667,5 @@ function resolveAgentRuntimeFacts(agent, config, session) {
         // prefix.
         ptcEnabled: session.toolCallMode === 'ptc',
     };
-}
-export function modelRefFromConfig(config, override, options = {}) {
-    const overrideProvider = override?.provider_id?.trim();
-    const overrideModelId = override?.model_id?.trim();
-    const base = overrideProvider && overrideModelId ? undefined : parseModelKey(config.defaultModel);
-    const provider = overrideProvider || base?.provider;
-    const modelId = overrideModelId || base?.modelId;
-    if (!provider || !modelId)
-        throw new Error('Model selection is incomplete.');
-    const selection = override ?? {
-        variant: config.defaultModelVariant,
-        thinking: config.defaultModelThinking,
-        contextLimit: config.defaultModelContextWindow,
-    };
-    return modelRefForSelection(config, {
-        providerId: provider,
-        modelId,
-        ...turnModelParameters(selection),
-    }, options.implicitCustomProviderThinking === true);
-}
-/** Builds the ModelRef for an already gated selection; performs no re-selection. */
-function modelRefForSelection(config, selection, implicitCustomProviderThinking = false, legacyFrozenSelection = false) {
-    const model = modelRefForModel(selection.providerId, selection.modelId, modelConfigForRef(config, selection.providerId, selection.modelId), modelRefOptions(config, selection, implicitCustomProviderThinking, legacyFrozenSelection));
-    const withNativeMedia = withNativeAudioPdfCapabilities(model, config, selection.providerId, selection.modelId);
-    return {
-        ...withProtocolVideoCapability(withNativeMedia, config, selection.providerId),
-        ...(selection.contextLimit !== undefined ? { context_window: selection.contextLimit } : {}),
-        ...(selection.maxOutputTokens !== undefined ? { max_tokens: selection.maxOutputTokens } : {}),
-    };
-}
-function modelRefOptions(config, selection, implicitCustomProviderThinking, legacyFrozenSelection) {
-    return {
-        managed: !legacyFrozenSelection &&
-            selection.providerId === 'minimax' &&
-            config.minimaxModelSource !== 'minimax_api_key',
-        ...(selection.variant === undefined ? {} : { variant: selection.variant }),
-        ...(selection.parameterSnapshot ? { parameterSnapshot: selection.parameterSnapshot } : {}),
-        ...(selection.reasoning === undefined ? {} : { reasoning: selection.reasoning }),
-        ...(selection.contextLimit === undefined ? {} : { contextLimit: selection.contextLimit }),
-        ...(implicitCustomProviderThinking ? { implicitCustomProviderThinking: true } : {}),
-        ...(selection.thinking ? { thinking: selection.thinking } : {}),
-    };
-}
-const MINIMAX_OFFICIAL_SKILL_SOURCE = 1;
-function toSkillRefs(skills) {
-    return skills.map((skill) => ({
-        name: skill.name,
-        ...(skill.description ? { description: skill.description } : {}),
-        global: skill.sourceType === MINIMAX_OFFICIAL_SKILL_SOURCE,
-        mutable: skill.sourceType !== MINIMAX_OFFICIAL_SKILL_SOURCE,
-    }));
-}
-function toPluginSkillRefs(skills, effective) {
-    const included = new Set(effective.map((skill) => `${normalizedSkillName(skill.pluginName)}\0${normalizedSkillName(skill.name)}`));
-    return skills.flatMap((skill) => included.has(`${normalizedSkillName(skill.pluginName)}\0${normalizedSkillName(skill.name)}`)
-        ? [
-            {
-                name: skill.name,
-                ...(skill.description ? { description: skill.description } : {}),
-                global: false,
-                mutable: false,
-            },
-        ]
-        : []);
-}
-function normalizedSkillName(name) {
-    return name.trim().normalize('NFKC').toLocaleLowerCase('en-US');
-}
-/**
- * Coordinator capabilities of a profile rendered from the bundled built-in
- * catalog. A Custom, Plugin or legacy read-through owner never coordinates,
- * even if a value somehow reached its profile.
- */
-function trustedProfileCoordination(profile) {
-    if (profile?.creationSource !== 'builtin' || profile.provenance.source !== 'builtin') {
-        return undefined;
-    }
-    return profile.coordination;
-}
-/**
- * A trusted coordinator owns its whole identity prompt: no workspace project
- * instructions, persona or shared runtime layers are added around it.
- */
-function isCoordinatorProfile(profile) {
-    return isCoordinatorAgent(trustedProfileCoordination(profile));
-}
-/** The coordinator's own memory pipeline replaces agent-scoped memory blocks. */
-function usesCoordinatorMemoryPipeline(profile) {
-    return trustedProfileCoordination(profile)?.memoryPipeline !== undefined;
 }
 //# sourceMappingURL=local-agent-config-builder.js.map

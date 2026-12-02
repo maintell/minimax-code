@@ -1,13 +1,13 @@
 import { acquireLocalRuntimeMigrationLock } from '@mavis/shared/local-runtime-migration-lock';
 import { DeferredRuntimeConversation } from '@mavis/conversation-contract';
 import { bindImFollowUpHostPorts, createRuntimePtcDefault, ownsElectronRuntimeCapabilities, startupRecoveryFaultOption, } from './application/index.js';
-import { reportAgentCutover, reportAgentIdentityDetach, reportLegacyCustomAgentMaterialization, } from './application/agent/runtime-agent-startup-reporting.js';
+import { reportAgentCutover, reportLegacySessionRecovery, reportProjectMigrationRecovery, reportAgentIdentityDetach, reportLegacyCustomAgentMaterialization, } from './application/agent/runtime-agent-startup-reporting.js';
 import { logger } from '@mavis/shared/local-runtime-logging';
 import { redactErrorForLog } from '@mavis/shared/logging/redact-log-secret';
 import { createBackgroundRuntime } from './background-runtime.js';
 import { createDeferredAgentRuntimeTelemetry, createV1RuntimeBridges, } from './compat/v1/runtime.js';
 import { cleanupFailedV1Startup, createV1RuntimeCompatibility, withAgentStorageScope, createLocalRuntimeV2FrontDoor, createLocalRuntimeHost as createLocalRuntimeHostV1, createV2AgentRuntimeManagementPort, ownerCapabilitiesForServices, } from './http/app.js';
-import { databaseInitializationTimingFields, initializeRuntimeStorage, migrationSafeModeWarning, recordBunnyStoreOpenMetric, } from './infra/db/initialize.js';
+import { backupReuseWarning, databaseInitializationTimingFields, initializeRuntimeStorage, migrationSafeModeWarning, recordBunnyStoreOpenMetric, } from './infra/db/initialize.js';
 import { createCliService } from './local/app.js';
 import { createPtcDeviceCohortStore, createRuntimeAgentComposition, bindAskUserRuntimeProbes, CRON_SCHEDULER_HANDLER_KEY, createRuntimeServicePorts, createRuntimeServices, prepareRuntimeServices, } from './services.js';
 const V2_LAYOUT_MIGRATION_RECEIPT_CARRIER = Symbol.for('mavis.local-runtime.v2-layout-migration-receipt');
@@ -147,6 +147,7 @@ async function createLocalRuntimeHostV2Internal(options, overrides) {
                 prepared,
                 disabledLegacyScheduleCount: initialization.disabledLegacyScheduleCount,
                 mainDatabaseSafeMode: initialization.safeMode,
+                backupToKeep: initialization.backupToKeep,
                 options,
                 overrides,
                 ptcDefault,
@@ -418,23 +419,13 @@ function reportStorageInitialization(initialization) {
     if (initialization.turnIngressAllocatorRepairError !== undefined) {
         logger.warn({ error: initialization.turnIngressAllocatorRepairError }, 'local-runtime-v2 could not repair the Turn sequence allocator; retrying on next startup');
     }
-    reportDatabaseInitializationWarnings(initialization);
-}
-function reportDatabaseInitializationWarnings(initialization) {
-    const warning = migrationSafeModeWarning(initialization);
-    if (warning)
-        logger.warn(warning.fields, warning.message);
-}
-function reportLegacySessionRecovery(result) {
-    if (result.recoveredLegacySessionCount <= 0 && result.degradedLegacySessionCount <= 0)
-        return;
-    logger.warn(result, 'local-runtime-v2 recovered or degraded malformed Session records before migration');
-}
-function reportProjectMigrationRecovery(result) {
-    if (result.recoveredProjectPreferenceCount <= 0 && result.skippedSessionProjectRepairCount <= 0) {
-        return;
+    for (const warning of [
+        migrationSafeModeWarning(initialization),
+        backupReuseWarning(initialization.backup),
+    ]) {
+        if (warning)
+            logger.warn(warning.fields, warning.message);
     }
-    logger.warn(result, 'local-runtime-v2 skipped malformed Project migration data');
 }
 /** Fail-closed non-owner startup: channel errors abort with a failed timing report. */
 async function awaitNonOwnerChannelStartup(input) {
@@ -530,6 +521,7 @@ function createFrontDoor(input) {
         ? {
             ...ownerRuntime.services,
             disabledLegacyScheduleCount: ownerRuntime.disabledLegacyScheduleCount,
+            storageSmartCleanup: ownerRuntime.background.storageSmartCleanup,
         }
         : undefined;
     return createLocalRuntimeV2FrontDoor({
@@ -591,22 +583,29 @@ async function initializeOwnerRuntime(input) {
     const { v1, compatibility, agentOwner, database, bunnyStore, prepared, options, overrides, sandboxOperationsFactory, } = input;
     let background;
     let services;
+    let activeTurnCount = 0;
+    let flushIdleSessionClio;
     try {
         const startupExecutionEnabled = options.startupExecutionPolicy !== 'quarantined';
         const electronOwner = options.runtimeOwnerKind === 'electron';
         background = await createBackgroundRuntime({
             db: database.db,
             dataDir: v1.dataDir,
+            backupToKeep: input.backupToKeep,
             logger,
+            isStorageCleanupEnabled: () => (v1.apiHost.configGetter?.() ?? options.configGetter?.())?.smartCleanup?.enabled !== false,
             metrics: v1.metricsClient,
             ...(options.nowMs ? { nowMs: options.nowMs } : {}),
             onPowerDemandChanged: options.onPowerDemandChanged,
+            storageCleanupHost: options.storageCleanupHost,
             powerDemandSchedulerHandlerKey: CRON_SCHEDULER_HANDLER_KEY,
             restorePersistedJobExecution: startupExecutionEnabled,
             // The SSH app-server owns long-lived scheduled work independently of
             // attached Desktop clients. Interactive CLI/TUI hosts remain timer-free.
             enableScheduler: ownsBackgroundScheduler(options.runtimeOwnerKind),
             enableHeapUsageMetrics: ownsBackgroundScheduler(options.runtimeOwnerKind),
+            readStorageRetentionSettings: () => (v1.apiHost.configGetter?.() ?? options.configGetter?.())?.storageRetention,
+            reclaimDatabaseSpace: (limits) => database.reclaimFreePages(limits),
         });
         services = await createRuntimeServices({
             db: database.db,
@@ -628,7 +627,15 @@ async function initializeOwnerRuntime(input) {
             ...(options.nowMs ? { nowMs: options.nowMs } : {}),
             recoverPersistedState: startupExecutionEnabled,
             mainDatabaseSafeMode: input.mainDatabaseSafeMode,
-            onActiveTurnCountChanged: background.reportActiveTurnCount,
+            onActiveTurnCountChanged: (count) => {
+                const hadActiveTurns = activeTurnCount > 0;
+                activeTurnCount = count;
+                background?.reportActiveTurnCount(count);
+                if (hadActiveTurns && count === 0)
+                    flushIdleSessionClio?.();
+            },
+            onAgentShellDiscoveryChanged: options.onAgentShellDiscoveryChanged,
+            createMiniAppCreationObservationSink: options.createMiniAppCreationObservationSink,
             ...startupRecoveryFaultOption(options.configGetter?.().startupRecoveryFault, logger),
             greetingEnabled: electronOwner && startupExecutionEnabled,
             runtimeOwnerKind: options.runtimeOwnerKind,
@@ -645,6 +652,7 @@ async function initializeOwnerRuntime(input) {
             getRunawayGuardConfig: options.getRunawayGuardConfig,
             getPromptSuggestionPolicy: options.getPromptSuggestionPolicy,
             isDeviceOnline: options.isDeviceOnline,
+            probeHostReachable: options.probeHostReachable,
             ptcDefault: input.ptcDefault,
             promptSuggestionSurface: options.promptSuggestionSurface,
             partialStreamRecoverySurface: options.partialStreamRecoverySurface,
@@ -667,13 +675,16 @@ async function initializeOwnerRuntime(input) {
                 // durable and offline-tolerant, so it stays on while a token is absent;
                 // only the upload waits for receiving capabilities to be ready.
                 enabled: () => v1.evalReporterFactory?.isClioCaptureEnabled?.() === true,
+                shouldDeferFlush: () => activeTurnCount > 0 && v1.evalReporterFactory?.shouldDeferClioFlush?.() === true,
+                registerIdleFlush: (flush) => {
+                    flushIdleSessionClio = flush;
+                },
             },
             sandboxOperationsFactory,
             ...sandboxRuntimeOptions(options),
             ...(overrides.services ? { overrides: overrides.services } : {}),
         });
-        const ownedServices = services;
-        background.registerMaintenance('turn-diff-retention', () => ownedServices.sessionSystem.runStorageMaintenance());
+        services.storageRetentionPolicies.forEach(background.registerRetentionPolicy);
         await background.start();
         await services.ready();
         return {

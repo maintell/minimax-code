@@ -19,7 +19,7 @@ export class CompactionMetrics {
                     await lifecycle.completeCommittedHistory(input);
                     bestEffort(() => {
                         const started = this.started.get(input.attemptId);
-                        recordCompleted(metrics, input.metadata, started && nowMs() - started.startedAtMs);
+                        recordCompleted(metrics, input.metadata, started && nowMs() - started.startedAtMs, input.modelRole);
                     });
                 },
                 failCommittedHistory: (input) => lifecycle.failCommittedHistory(input),
@@ -50,7 +50,7 @@ export class CompactionMetrics {
         recordTerminal(metrics, input, started, nowMs());
     }
 }
-function recordCompleted(metrics, metadata, durationMs) {
+function recordCompleted(metrics, metadata, durationMs, modelRole) {
     const { method } = metadata;
     const trigger = metadata.phase === 'manual' ? 'manual' : 'auto';
     metrics.counter('compact_outcome_total', 1, { trigger, outcome: 'completed', method });
@@ -68,7 +68,13 @@ function recordCompleted(metrics, metadata, durationMs) {
             metrics.histogram('compact_saved_ratio', 1 - after / before, { trigger, method, dimension });
         }
     }
-    recordTokenUsage(metrics, metadata.tokenUsage, { trigger, outcome: 'completed' });
+    // The commit carries which model billed the attempt; the totals come from the record the
+    // history persisted, which never names a model.
+    recordTokenUsage(metrics, metadata.tokenUsage, {
+        trigger,
+        outcome: 'completed',
+        modelRole: modelRole ?? metadata.tokenUsage?.modelRole ?? 'turn',
+    });
 }
 function recordTerminal(metrics, input, started, terminalAtMs) {
     const unchanged = input.status === 'unchanged';
@@ -79,7 +85,13 @@ function recordTerminal(metrics, input, started, terminalAtMs) {
         metrics.histogram('compact_duration_ms', terminalAtMs - started.startedAtMs, { trigger });
     }
     if (input.status !== 'unchanged') {
-        recordTokenUsage(metrics, input.tokenUsage, { trigger, outcome });
+        recordTokenUsage(metrics, input.tokenUsage, {
+            trigger,
+            outcome,
+            // The observation names the model beside its token totals, so the metric reads the role
+            // from there; the totals a subscriber sees never carry it.
+            modelRole: input.modelRole ?? 'turn',
+        });
     }
 }
 function terminalOutcome(input) {
@@ -97,10 +109,18 @@ function recordTokenUsage(metrics, tokenUsage, labels) {
         ['cache_write', tokenUsage.cacheWriteTokens],
     ];
     for (const [kind, value] of kinds) {
-        metrics.counter('compact_provider_tokens_total', value, { ...labels, kind });
+        metrics.counter('compact_provider_tokens_total', value, {
+            trigger: labels.trigger,
+            outcome: labels.outcome,
+            kind,
+            model_role: labels.modelRole,
+        });
     }
     if (tokenUsage.incomplete) {
-        metrics.counter('compact_provider_token_usage_incomplete_total', 1, labels);
+        metrics.counter('compact_provider_token_usage_incomplete_total', 1, {
+            trigger: labels.trigger,
+            outcome: labels.outcome,
+        });
     }
 }
 /** Each metric call is isolated: one failing call does not drop the others. */

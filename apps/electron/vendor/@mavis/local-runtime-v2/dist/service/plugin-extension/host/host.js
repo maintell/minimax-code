@@ -1,16 +1,19 @@
-import { createSiteTable, DEFAULT_SITE_TABLE, UI_RENDER_EVENT, } from '@mavis/shared/plugin-extension';
+import { ABOVE_PROMPT_SITE, createSiteTable, DEFAULT_SITE_TABLE, isHostOnlySite, UI_RENDER_EVENT, } from '@mavis/shared/plugin-extension';
+import { settleInBackground } from '../../../infra/async/settle.js';
 import { isExtensionErrorCode } from '../sdk/diagnostics.js';
 import { OBSERVE_EVENT_NAMES } from '../sdk/contracts/events.js';
 import { breakerKeyOf, disabledHooksOf, HealthLedger, latestFailure, Ring } from './breaker.js';
-import { EXTENSION_TIER_ORDER, HOST_LIMITS } from './contracts.js';
+import { CallbackDispatch } from './callbacks.js';
+import { HOST_LIMITS } from './contracts.js';
 import { CLOSED, CRASHED, DEADLINE, dispatchGesture, dispatchRender, LayerAborted, SUPERSEDED, systemClock, } from './dispatcher.js';
 import { Invoker } from './invoker.js';
-import { layerOf, siteClaimOf, uiRenderEventOf } from './render/site-hooks.js';
-import { ObserveDispatch } from './observe.js';
+import { issuedLayersOf, keepsSitePropKinds, liveActivationsOf, pausedLayersOf, recordSettledLayers, renderLayerEvent, siteClaimOf, } from './render/site-hooks.js';
+import { canStartTheme, ObserveDispatch, SessionStartRounds } from './observe.js';
 import { realmKeyOf } from './protocol.js';
 import { GestureQueues, RenderRegistry, siteKeyOf } from './render/render-registry.js';
 import { PerPluginRateLimiter } from '../services/quota.js';
 import { RealmLoadError, WorkerSupervisor } from './supervisor.js';
+import { dispatchBand, pausedBandRows, prepareRenderTarget, } from './render/above-prompt-band.js';
 import { handleSites } from './render/handle-sites.js';
 import { handleKey, isCoreOnly, siteCore } from './render/tree-guard.js';
 /**
@@ -36,6 +39,7 @@ export class ExtensionHost {
     registry;
     gestures;
     observers;
+    callbacks;
     diagnostics;
     traces;
     invoker;
@@ -44,16 +48,18 @@ export class ExtensionHost {
     /** Realms loaded by `prepare` that no session runs yet. */
     prepared = new Set();
     inflight = new Map();
-    subscriptions = new Map();
     consoleQuota;
     /** Site instances whose last render was answered "paused", with the plugins that paused it. */
     pausedSites = new Map();
+    /** Per-session `session.start` rounds whose hooks may still decide the session's theme. */
+    themeStarts;
     lifetime = new AbortController();
     background = new WeakSet();
     activationSeq = 0;
     constructor(options) {
         this.limits = { ...HOST_LIMITS, ...options.limits };
         this.clock = options.clock ?? systemClock;
+        this.themeStarts = new SessionStartRounds(this.clock, this.limits.themeStartHoldMs);
         this.consoleQuota = new PerPluginRateLimiter(this.limits.consolePerMinute, () => this.clock.now());
         this.services = options.services;
         this.log = options.log ?? silentLog;
@@ -63,9 +69,19 @@ export class ExtensionHost {
         this.gestures = new GestureQueues(this.limits.gestureQueueCapacity);
         this.observers = new ObserveDispatch({
             capacity: this.limits.observeQueueCapacity,
+            gestures: this.gestures,
             ledger: this.ledger,
             records: (sessionId) => this.liveRecords(sessionId),
             run: (job) => this.runAction(job),
+            diagnose: (entry) => this.diagnose(entry),
+        });
+        this.callbacks = new CallbackDispatch({
+            ledger: this.ledger,
+            subscribeStore: (identity, listener) => this.services.subscribeStore(identity, listener),
+            activation: (sessionId, pluginId) => this.liveActivation(sessionId, pluginId),
+            run: (job) => this.runAction(job),
+            retired: (realmKey, sessionId) => this.supervisor.slotHosting(realmKey)?.dropSession(realmKey, sessionId),
+            background: (task) => this.background.add(task),
             diagnose: (entry) => this.diagnose(entry),
         });
         this.diagnostics = new Ring(this.limits.diagnosticsCapacity);
@@ -79,7 +95,7 @@ export class ExtensionHost {
                 stateWritten: (identity, key) => this.onStateWritten(identity.pluginId, identity.sessionId, key),
                 invalidated: (invocation) => this.onInvalidated(invocation),
                 callViolation: (invocation, name) => this.recordFailure({ plugin: invocation.identity.pluginId, breakerKey: invocation.breakerKey }, { code: 'CALL_NOT_DECLARED', message: name }, invocation.identity),
-                storeSubscribed: (invocation, callbackId) => this.subscribe(invocation, callbackId),
+                storeSubscribed: (invocation, callbackId) => this.callbacks.subscribe(invocation, callbackId),
                 realmRejected: (activation, error) => this.rejectRealm(activation, error),
             },
         });
@@ -91,19 +107,19 @@ export class ExtensionHost {
             clock: this.clock,
             slots: [
                 UI_RENDER_EVENT,
-                // `on(slot, …)` events; sites drawn by `ui.render` are not events.
+                // `on(slot, …)` events; sites drawn by `ui.render` and host-only sites are not events.
                 ...this.sites.slots.filter((slot) => {
                     const spec = this.sites.get(slot);
-                    return spec !== undefined && spec.drawnBy === undefined;
+                    return spec !== undefined && spec.drawnBy === undefined && !isHostOnlySite(spec);
                 }),
                 ...OBSERVE_EVENT_NAMES,
             ],
             isolation: 'shared',
             events: {
                 onDeath: (death) => this.onWorkerDeath(death),
-                onFire: (slotKey, message) => this.onFire(slotKey, message),
+                onFire: (_slotKey, message) => this.callbacks.fire(message),
                 onConsole: (realmKey, level, text) => this.onConsole(realmKey, level, text),
-                onOrphanNotify: (slot, method, args) => this.onOrphanNotify(slot, method, args),
+                onOrphanNotify: (slot, method, args) => this.callbacks.orphanNotify(slot, method, args),
             },
         });
     }
@@ -199,7 +215,7 @@ export class ExtensionHost {
         if (!this.realmSessions.has(realmKey))
             this.prepared.add(realmKey);
     }
-    activate(input) {
+    activate(input, ready) {
         const existing = this.activations.get(input.sessionId)?.get(input.pluginId);
         if (existing)
             this.deactivate(input.sessionId, input.pluginId);
@@ -223,21 +239,36 @@ export class ExtensionHost {
         }
         sessions.add(input.sessionId);
         this.invalidateWhere((evaluation) => evaluation.sessionId === input.sessionId);
-        this.startSession(record);
+        // A backstop: `session.start` may never wait for it, and a rejection is the caller's to report.
+        if (ready)
+            settleInBackground(ready);
+        this.startSession(record, ready);
     }
     /**
      * `session.start`, once per activation: a record is created only when the plugin begins to serve
      * the session (the session's first sync, or an install, preview or reload mid-session), so a new
      * record gets its own and a replaced one never a second. Queued now, ahead of any later event of
-     * the plugin; `cwd` is read from the same session facts as `ctx.session.cwd` when its turn comes.
+     * the plugin; when its turn comes it waits for `ready`, what the caller prepares for the
+     * activation, and reads `cwd` from the same session facts as `ctx.session.cwd`.
      */
-    startSession(record) {
+    startSession(record, ready) {
         if (this.lifetime.signal.aborted)
             return;
         const { sessionId } = record.input;
-        this.background.add(this.observers.dispatchTo(record, 'session.start', async () => ({
-            cwd: (await this.services.sessionFacts(sessionId)).cwd,
-        })));
+        const delivery = this.observers.dispatchTo(record, 'session.start', async () => {
+            await ready;
+            return { cwd: (await this.services.sessionFacts(sessionId)).cwd };
+        });
+        this.background.add(delivery);
+        if (canStartTheme(record.input)) {
+            this.themeStarts.track(sessionId, record.input.pluginId, delivery);
+        }
+    }
+    themeStarting(sessionId) {
+        return this.themeStarts.pending(sessionId);
+    }
+    themeDecided(sessionId, pluginId) {
+        this.themeStarts.decided(sessionId, pluginId);
     }
     deactivate(sessionId, pluginId) {
         const session = this.activations.get(sessionId);
@@ -261,6 +292,7 @@ export class ExtensionHost {
         this.registry.dropSession(sessionId);
         this.gestures.dropSession(sessionId);
         this.observers.dropSession(sessionId);
+        this.themeStarts.finish(sessionId);
         this.ledger.forgetSession(sessionId);
         for (const siteKey of [...this.pausedSites.keys()]) {
             if (siteKey.startsWith(`${sessionId}\u0000`))
@@ -270,7 +302,7 @@ export class ExtensionHost {
     retireRealmInSession(realmKey, sessionId) {
         this.registry.expireWhere((record) => record.sessionId === sessionId && issuedUses(record, realmKey));
         this.invalidateWhere((evaluation) => evaluation.sessionId === sessionId && evaluation.realmKeys.has(realmKey));
-        this.dropSubscriptions((sub) => sub.realmKey === realmKey && sub.sessionId === sessionId);
+        this.callbacks.drop((sub) => sub.realmKey === realmKey && sub.sessionId === sessionId);
         const slot = this.supervisor.slotHosting(realmKey);
         slot?.dropSession(realmKey, sessionId);
         const sessions = this.realmSessions.get(realmKey);
@@ -293,6 +325,9 @@ export class ExtensionHost {
     }
     releaseViewLease(lease) {
         this.registry.releaseLease(lease);
+    }
+    issueRenderSeq() {
+        return this.registry.nextSeq();
     }
     applied(request) {
         this.registry.applied(siteKeyOf(request.sessionId, request.slot, request.key), request.renderSeq);
@@ -350,6 +385,40 @@ export class ExtensionHost {
     // -------------------------------------------------------------------------------------------
     // Render
     async render(request) {
+        const claimed = this.claimRenderSite(request);
+        if ('kind' in claimed)
+            return claimed;
+        const { site, target, siteKey } = claimed;
+        const activations = [...(this.activations.get(request.sessionId)?.values() ?? [])];
+        const prepared = prepareRenderTarget({
+            site,
+            sites: this.sites,
+            props: request.props,
+            claim: target,
+            activations,
+            ledger: this.ledger,
+        });
+        const disabled = this.disabledSite(request, prepared.sites, siteKey, {
+            ...target,
+            layers: prepared.layers,
+            activations,
+        });
+        if (disabled)
+            return disabled;
+        this.pausedSites.delete(siteKey);
+        const cached = this.registry.evaluation(siteKey);
+        if (cached && this.reusable(cached, request, prepared.composite))
+            return cached.response;
+        return this.evaluate({
+            request,
+            site,
+            siteKey,
+            layers: prepared.layers,
+            composite: prepared.composite,
+            ...(prepared.band ? { band: prepared.band } : {}),
+        });
+    }
+    claimRenderSite(request) {
         if (this.lifetime.signal.aborted)
             return errorResponse('EXTENSION_HOST_CLOSED', 'host closed');
         const site = this.sites.get(request.slot);
@@ -367,27 +436,22 @@ export class ExtensionHost {
             return errorResponse('EXTENSION_REQUEST_INVALID', 'unknown view lease');
         if (claim === 'held')
             return errorResponse('VIEW_LEASE_HELD', 'site is mounted in another view');
-        const layers = this.resolveLayers(request.sessionId, site, target);
-        const disabled = this.disabledSite(request, site, siteKey, { ...target, layers });
-        if (disabled)
-            return disabled;
-        this.pausedSites.delete(siteKey);
-        const composite = layers.map((layer) => layer.activation.realmKey).join(',');
-        const cached = this.registry.evaluation(siteKey);
-        if (cached && this.reusable(cached, request, composite))
-            return cached.response;
-        return this.evaluate({ request, site, siteKey, layers, composite });
+        return { site, target, siteKey };
     }
     /**
      * Why a site instance answers `EXTENSION_DISABLED`, if it does: every layer it has is paused, or
      * the plugin a pane belongs to is not active (the tab is its; other plugins' layers do not keep
      * it drawing).
      */
-    disabledSite(request, site, siteKey, target) {
+    disabledSite(request, sites, siteKey, target) {
         const ownerGone = target.owner !== undefined && !this.liveActivation(request.sessionId, target.owner);
         if (target.layers.length > 0 && !ownerGone)
             return undefined;
-        const paused = target.layers.length === 0 ? this.pausedLayers(request.sessionId, site, target) : [];
+        const paused = target.layers.length === 0
+            ? [
+                ...new Set(sites.flatMap((site) => pausedLayersOf(target.activations, site, target, this.ledger))),
+            ]
+            : [];
         if (paused.length > 0) {
             this.pausedSites.set(siteKey, paused);
             return errorResponse('EXTENSION_DISABLED', latestFailure(this.diagnostics, request.sessionId, paused));
@@ -418,36 +482,8 @@ export class ExtensionHost {
             return current[dep.key] !== dep.version;
         });
     }
-    /** The session's activations whose revision is not disabled, in chain order. */
     liveRecords(sessionId) {
-        return [...(this.activations.get(sessionId)?.values() ?? [])]
-            .filter((record) => !this.ledger.isRealmDisabled(record.realmKey))
-            .sort((a, b) => EXTENSION_TIER_ORDER.indexOf(a.input.tier) - EXTENSION_TIER_ORDER.indexOf(b.input.tier) ||
-            a.seq - b.seq);
-    }
-    /** The instance's live layers, in chain order. */
-    resolveLayers(sessionId, site, claim) {
-        const layers = [];
-        for (const record of this.liveRecords(sessionId)) {
-            const layer = layerOf(record, site, claim);
-            if (layer && !this.ledger.isHookDisabled(layer.breakerKey))
-                layers.push(layer);
-        }
-        return layers;
-    }
-    /** Plugins with a layer on this site that the breaker or a crash took out in this session. */
-    pausedLayers(sessionId, site, claim) {
-        const paused = [];
-        for (const record of this.activations.get(sessionId)?.values() ?? []) {
-            const layer = layerOf(record, site, claim);
-            if (!layer)
-                continue;
-            if (this.ledger.isRealmDisabled(record.realmKey) ||
-                this.ledger.isHookDisabled(layer.breakerKey)) {
-                paused.push(record.input.pluginId);
-            }
-        }
-        return paused;
+        return liveActivationsOf(this.activations.get(sessionId)?.values() ?? [], this.ledger);
     }
     async evaluate(job) {
         this.inflight.get(job.siteKey)?.abort(SUPERSEDED);
@@ -456,7 +492,9 @@ export class ExtensionHost {
         const deadline = this.clock.setTimeout(() => controller.abort(DEADLINE), this.limits.renderDeadlineMs);
         try {
             for (let attempt = 0;; attempt += 1) {
-                const pass = await this.renderPass(job.request, job.site, job.layers, controller.signal);
+                const pass = job.band
+                    ? await this.bandPass(job.request, job.band, controller.signal)
+                    : await this.renderPass(job.request, job.site, job.layers, controller.signal);
                 if (pass.result.abortReason)
                     return this.aborted(job, pass);
                 if (attempt < this.limits.maxDirtyReruns &&
@@ -477,29 +515,39 @@ export class ExtensionHost {
         const renderSeq = this.registry.nextSeq();
         const deps = [];
         const result = await dispatchRender({
+            ...this.passOptions(request, signal),
             layers,
+            core: siteCore(site),
+            run: (input) => this.runRenderLayer(input, { renderSeq, site, deps }),
+        });
+        recordSettledLayers(result.layers, layers, (layer) => this.ledger.recordSuccess(layer.breakerKey));
+        return { renderSeq, result, deps };
+    }
+    async bandPass(request, band, signal) {
+        const renderSeq = this.registry.nextSeq();
+        const deps = [];
+        const { result, handles } = await dispatchBand({
+            ...band,
+            ...this.passOptions(request, signal),
+            run: (input, site) => this.runRenderLayer(input, { renderSeq, site, deps }),
+            onSuccess: (layer) => this.ledger.recordSuccess(layer.breakerKey),
+        });
+        return { renderSeq, result, deps, handles };
+    }
+    passOptions(request, signal) {
+        return {
             event: {
                 slot: request.slot,
                 key: request.key,
                 surface: request.surface ?? 'desktop',
                 props: request.props,
             },
-            core: siteCore(site),
             signal,
             budgetMs: this.limits.ownTimeBudgetMs,
             clock: this.clock,
-            run: (input) => this.runRenderLayer(input, { renderSeq, site, deps }),
             onFailure: (layer, failure) => this.recordFailure(layer, failure, request),
-            onTimedOutWaiting: (layer, failure) => this.recordFailure(layer, failure, request, false),
-        });
-        for (const layer of result.layers) {
-            if (layer.outcome !== 'returned' && layer.outcome !== 'passthrough')
-                continue;
-            const resolved = layers.find((candidate) => candidate.plugin === layer.plugin);
-            if (resolved)
-                this.ledger.recordSuccess(resolved.breakerKey);
-        }
-        return { renderSeq, result, deps };
+            onUncountedFailure: (layer, failure) => this.recordFailure(layer, failure, request, false),
+        };
     }
     async runRenderLayer(input, pass) {
         const { layer } = input;
@@ -513,20 +561,16 @@ export class ExtensionHost {
             signal: input.signal,
             budget: input.budget,
             site: { slot: input.event.slot, key: input.event.key },
-            // A `ui.render` hook sees the instance it draws: `{ site }`, or `{ site: 'pane', id }`.
-            event: layer.hook.slot === UI_RENDER_EVENT
-                ? uiRenderEventOf(site, input.event.key)
-                : {
-                    slot: input.event.slot,
-                    key: input.event.key,
-                    surface: input.event.surface,
-                    props: input.event.props,
-                },
+            event: renderLayerEvent(layer, site, input.event),
             render: { renderSeq: pass.renderSeq, spec: site },
             onNext: (event) => input.next(event),
         });
         pass.deps.push(...result.deps);
-        return { tree: result.invocation.tree ?? siteCore(site), own: result.invocation.own ?? [] };
+        return {
+            tree: result.invocation.tree ?? siteCore(site),
+            own: result.invocation.own ?? [],
+            ...(result.invocation.limitExceeded ? { limitExceeded: result.invocation.limitExceeded } : {}),
+        };
     }
     aborted(job, pass) {
         this.discard(pass, job.layers);
@@ -552,8 +596,16 @@ export class ExtensionHost {
     publish(job, pass) {
         const { request } = job;
         const tree = pass.result.tree;
+        const coreOnly = isCoreOnly(tree, siteCore(job.site));
+        const pausedRows = pausedBandRows(job.band, coreOnly);
+        if (pausedRows) {
+            this.discard(pass, job.layers);
+            this.pushTrace(request, job.composite, pass);
+            this.pausedSites.set(job.siteKey, pausedRows);
+            return errorResponse('EXTENSION_DISABLED', latestFailure(this.diagnostics, request.sessionId, pausedRows));
+        }
         const coreProps = this.coreProps(request, pass.result.core?.props);
-        const response = isCoreOnly(tree, siteCore(job.site))
+        const response = coreOnly
             ? { kind: 'hostDefault', renderSeq: pass.renderSeq, coreProps }
             : {
                 kind: 'tree',
@@ -561,22 +613,13 @@ export class ExtensionHost {
                 tree,
                 ...(pass.result.core ? { coreProps } : {}),
             };
-        const layers = new Map(job.layers.map((layer) => [
-            layer.plugin,
-            {
-                realmKey: layer.activation.realmKey,
-                pluginId: layer.plugin,
-                tier: layer.tier,
-                breakerKey: layer.breakerKey,
-            },
-        ]));
         this.registry.publish(pass.renderSeq, {
             sessionId: request.sessionId,
             slot: request.slot,
             key: request.key,
             siteKey: job.siteKey,
-            handles: handleSites(tree),
-            layers,
+            handles: handleSites(tree, pass.handles),
+            layers: issuedLayersOf(job.layers),
         });
         this.registry.remember({
             sessionId: request.sessionId,
@@ -602,17 +645,13 @@ export class ExtensionHost {
             layers: pass.result.layers,
         });
     }
-    /** `next(e')` may only rewrite site props with values of the same JSON kind (two.md §7). */
     coreProps(request, props) {
         if (!props)
             return request.props;
-        const valid = Object.entries(props).every(([name, value]) => {
-            const original = Object.hasOwn(request.props, name) ? request.props[name] : undefined;
-            if (original === undefined)
-                return false;
-            return original === null || value === null || jsonKind(original) === jsonKind(value);
-        });
-        if (valid)
+        if (request.slot === ABOVE_PROMPT_SITE && isAbovePromptCoreProps(request.props, props)) {
+            return props;
+        }
+        if (keepsSitePropKinds(request.props, props))
             return props;
         this.diagnose({
             code: 'EXTENSION_CORE_PROPS_INVALID',
@@ -643,11 +682,13 @@ export class ExtensionHost {
         if (!layer || !activation || activation.realmKey !== layer.realmKey) {
             return errorResponse('ACTIVATION_RETIRED', 'the plugin revision that drew this was retired');
         }
-        if (this.ledger.isRealmDisabled(layer.realmKey) ||
-            this.ledger.isHookDisabled(layer.breakerKey)) {
+        // The hook that issued the handle: a plugin may draw a band row and arrange the band's rows.
+        const breakerKey = target.record.handles.get(handleKey(request.plugin, target.handle))?.breakerKey ??
+            layer.breakerKey;
+        if (this.ledger.isRealmDisabled(layer.realmKey) || this.ledger.isHookDisabled(breakerKey)) {
             return errorResponse('EXTENSION_DISABLED', 'the plugin hook is disabled');
         }
-        return this.gestures.enqueue(request.sessionId, request.plugin, () => this.runGesture(kind, request, activation, layer.breakerKey));
+        return this.gestures.enqueue(request.sessionId, request.plugin, () => this.runGesture(kind, request, activation, breakerKey));
     }
     /**
      * The bound handle a gesture reaches. Its own while that render's handles are bound; once a newer
@@ -722,6 +763,7 @@ export class ExtensionHost {
             tier: job.activation.input.tier,
             breakerKey: job.breakerKey,
         };
+        let value;
         try {
             const failure = await dispatchGesture({
                 layer,
@@ -729,7 +771,8 @@ export class ExtensionHost {
                 budgetMs: this.limits.ownTimeBudgetMs,
                 clock: this.clock,
                 run: async ({ signal, budget }) => {
-                    await this.invoker.invoke({ ...job, writable: true, signal, budget });
+                    const done = await this.invoker.invoke({ ...job, writable: true, signal, budget });
+                    value = done.invocation.value;
                 },
                 onFailure: (failed, info) => {
                     if (info.code !== HANDLE_STALE)
@@ -738,7 +781,7 @@ export class ExtensionHost {
             });
             if (!failure) {
                 this.ledger.recordSuccess(job.breakerKey);
-                return { ok: true };
+                return value === undefined ? { ok: true } : { ok: true, value };
             }
             if (failure.code === HANDLE_STALE)
                 return { stale: true };
@@ -760,72 +803,11 @@ export class ExtensionHost {
             return Promise.resolve();
         return this.observers.dispatch(request);
     }
-    // -------------------------------------------------------------------------------------------
-    // Callbacks: clock timers and store listeners
-    /** Under the calling Invocation as it is; each change runs in an Invocation of its own. */
-    subscribe(invocation, callbackId) {
-        const { activation, breakerKey, slot, identity } = invocation;
-        const key = `${slot.key}#${slot.generation}:${callbackId}`;
-        const unsubscribe = this.services.subscribeStore(identity, (change) => {
-            this.background.add(this.runCallback({
-                slotKey: slot.key,
-                realmKey: activation.realmKey,
-                sessionId: activation.input.sessionId,
-                callbackId,
-                breakerKey,
-                kind: 'store-change',
-                args: [{ key: change.key, value: change.value ?? null }],
-            }));
-        });
-        this.subscriptions.set(key, {
-            realmKey: activation.realmKey,
-            sessionId: activation.input.sessionId,
-            unsubscribe,
-        });
-    }
-    dropSubscriptions(match) {
-        for (const [key, subscription] of [...this.subscriptions]) {
-            if (!match(subscription))
-                continue;
-            this.subscriptions.delete(key);
-            subscription.unsubscribe();
+    runHook(request) {
+        if (this.lifetime.signal.aborted) {
+            return Promise.resolve({ answered: false, reason: 'failed' });
         }
-    }
-    onOrphanNotify(slot, method, args) {
-        if (method !== 'store.unsubscribe' || typeof args[0] !== 'number')
-            return;
-        const key = `${slot.key}#${slot.generation}:${args[0]}`;
-        const subscription = this.subscriptions.get(key);
-        if (subscription)
-            this.dropSubscriptions((candidate) => candidate === subscription);
-    }
-    onFire(slotKey, message) {
-        this.background.add(this.runCallback({ ...message, slotKey, kind: 'clock' }));
-    }
-    async runCallback(job) {
-        const pluginId = job.realmKey.slice(0, job.realmKey.lastIndexOf('@'));
-        const activation = this.liveActivation(job.sessionId, pluginId);
-        if (!activation ||
-            activation.realmKey !== job.realmKey ||
-            this.ledger.isRealmDisabled(job.realmKey)) {
-            this.diagnose({
-                code: 'ACTIVATION_RETIRED',
-                message: `${job.kind} callback of a retired activation`,
-                pluginId,
-                sessionId: job.sessionId,
-            });
-            this.supervisor.slotHosting(job.realmKey)?.dropSession(job.realmKey, job.sessionId);
-            return;
-        }
-        if (this.ledger.isHookDisabled(job.breakerKey))
-            return;
-        await this.runAction({
-            activation,
-            kind: job.kind,
-            breakerKey: job.breakerKey,
-            target: { type: 'callback', id: job.callbackId },
-            args: job.args,
-        });
+        return this.observers.runHook(request);
     }
     // -------------------------------------------------------------------------------------------
     // Failures, crashes, console
@@ -873,7 +855,7 @@ export class ExtensionHost {
             this.log.info({ mode: 'per-plugin' }, 'extension isolation switched after repeated unattributed crashes');
         }
         const lost = new Set(death.realmKeys);
-        this.dropSubscriptions((subscription) => lost.has(subscription.realmKey));
+        this.callbacks.drop((subscription) => lost.has(subscription.realmKey));
         this.registry.expireWhere((record) => [...record.layers.values()].some((layer) => lost.has(layer.realmKey)));
         this.invalidateWhere((evaluation) => [...evaluation.realmKeys].some((key) => lost.has(key)));
     }
@@ -920,10 +902,11 @@ export class ExtensionHost {
     }
     async close() {
         this.lifetime.abort(CLOSED);
+        this.themeStarts.finishAll();
         for (const controller of this.inflight.values())
             controller.abort(CLOSED);
         this.inflight.clear();
-        this.dropSubscriptions(() => true);
+        this.callbacks.drop(() => true);
         this.registry.close();
         await this.supervisor.close();
     }
@@ -934,7 +917,12 @@ function isGestureTarget(value) {
 function issuedUses(record, realmKey) {
     return [...record.layers.values()].some((layer) => layer.realmKey === realmKey);
 }
-function jsonKind(value) {
-    return Array.isArray(value) ? 'array' : typeof value;
+function isAbovePromptCoreProps(original, props) {
+    if (!Object.hasOwn(props, 'rowPlugins'))
+        return false;
+    const { rowPlugins, ...rest } = props;
+    return (Array.isArray(rowPlugins) &&
+        rowPlugins.every((entry) => typeof entry === 'string' || entry === null) &&
+        keepsSitePropKinds(original, rest));
 }
 //# sourceMappingURL=host.js.map

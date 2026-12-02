@@ -1,6 +1,7 @@
 import { assignmentEntryName, validateCreateInput, taskInstruction, assignmentLink, closureReason, } from '../task-input.js';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { checkedAssignmentModel, checkComputerUseGrant, saveComputerUseGrant, } from '../permission/task-preparation.js';
 import { createBunnyAssignmentPurpose } from '@mavis/shared/bunny-assignment-purpose';
 import { AssignmentQueue } from './assignment-queue.js';
 import { taskAttachmentPaths } from '../../../infra/conversation/dispatch-attachments.js';
@@ -9,22 +10,14 @@ import { claimDirectory, claimFile, containingProject, defaultProjectOf, executi
 import { assertTaskLimit, assignerSessionOf, listAssignmentPage, listDispatchedTasks, sortTasksByDispatchOrder, } from '../dispatched-tasks.js';
 import { readReviewTarget } from '../review-target-reader.js';
 import { BUNNY_AGENT_NAME } from '../../bunny/index.js';
-import { ASSIGNMENT_ERROR, assignmentModelUnavailable, assignmentSpaceNotFound, assignmentSpaceRequired, worktreeSubPathMissing, } from '../../coordinator-text/index.js';
-import { ASSIGNMENT_SEND_REASONS, isAssignedByBunny, originChannelColumn, SPACE_ARTIFACTS_DIR, } from '../../session-system/index.js';
-import { deliveredArtifacts, spaceLinkOf, } from '../contracts.js';
+import { ASSIGNMENT_ERROR, assignmentSpaceNotFound, assignmentSpaceRequired, takeoverClosed, worktreeSubPathMissing, } from '../../coordinator-text/index.js';
+import { ASSIGNMENT_SEND_REASONS, isAssignedByBunny, SPACE_ARTIFACTS_DIR, } from '../../session-system/index.js';
+import { acceptedWith, deliveredArtifacts, spaceLinkOf, } from '../contracts.js';
 import { endedOpenRound, reviewFailed, stalled } from '../state/assignment-status-facts.js';
 import { followUpOrigin } from '../state/origin-routing.js';
 import { verdictStatus } from '../verdict/verdict-gate.js';
 import { prepareConclusion, } from '../state/conclusion-facts.js';
 import { AssignmentVerdictWiring } from '../verdict/verdict-wiring.js';
-/** A fresh dispatch's answer: where it could not run as asked, and which files the task got. */
-function acceptedWith(accepted, locationHint, attachments) {
-    return {
-        ...accepted,
-        ...(locationHint ? { locationHint } : {}),
-        ...(attachments.length ? { attachments } : {}),
-    };
-}
 export class AssignmentService {
     options;
     mark;
@@ -101,15 +94,15 @@ export class AssignmentService {
             requireTask: (sessionId) => this.require(sessionId),
             requireAssignment: (task) => this.requireSummaryAssignment(task, caller),
             conclusionBlock: (assignment) => this.verdictWiring.conclusionBlock(assignment),
+            stoppedReviewBlock: (assignment, userAskedRecheck) => this.verdictWiring.stoppedReviewBlock(assignment, userAskedRecheck),
             facts: this.options.facts,
         };
         const ids = new Set();
         const prepared = [];
-        const gateOn = this.verdictWiring.verdictGateOn();
         for (const item of input.items) {
             assertAcceptableConclusion(item, ids);
             ids.add(item.sessionId);
-            prepared.push(await prepareConclusion(ports, item, gateOn));
+            prepared.push(await prepareConclusion(ports, item));
         }
         // Every item is validated first, so a rejected batch changes nothing.
         const running = prepared
@@ -137,7 +130,7 @@ export class AssignmentService {
             const assignment = await this.closable(target.sessionId, input);
             // A queued start never ran; anything else must really stop before it is closed.
             if (input.state === 'cancelled' && !assignment.pendingStart)
-                await this.stopForCancel(target.sessionId);
+                await this.stopForCancel(target.sessionId, `assignment_cancel_by_${input.by}`);
             const closed = await this.options.tasks.close(target.sessionId, {
                 state: input.state,
                 by: input.by,
@@ -167,10 +160,7 @@ export class AssignmentService {
             // Best effort: stop the hung round so it cannot keep working after its slot is reused.
             // A stop that itself hangs or fails must not keep the slot, so the close goes ahead.
             try {
-                await this.options.conversation.ingress.interruptTurn({
-                    sessionId: input.sessionId,
-                    reason: 'user_stop',
-                });
+                await this.stopRound(input.sessionId, 'assignment_stalled');
             }
             catch {
                 // A failed stop must not keep the slot; the close goes ahead.
@@ -201,14 +191,18 @@ export class AssignmentService {
             throw new Error('Only the assigner or its current root can close this assignment');
         return assignment;
     }
+    /** Stops a task's round as a user stop does; `initiator` only tells telemetry who asked. */
+    stopRound(sessionId, initiator) {
+        const { ingress } = this.options.conversation;
+        return ingress.interruptTurn({ sessionId, reason: 'user_stop', initiator });
+    }
     /** Drops waiting messages and stops the running turn before a cancellation closes the task. */
-    async stopForCancel(sessionId, pending = {
+    async stopForCancel(sessionId, initiator, pending = {
         message: ASSIGNMENT_ERROR.cancelPending,
         code: 'ASSIGNMENT_CANCEL_PENDING',
     }) {
-        const ingress = this.options.conversation.ingress;
         await this.dropQueued(sessionId);
-        const stopped = await ingress.interruptTurn({ sessionId, reason: 'user_stop' });
+        const stopped = await this.stopRound(sessionId, initiator);
         if (stopped.status === 'abort-timeout')
             throw coded(pending.message, pending.code);
         // Messages queued while the turn was stopping.
@@ -226,7 +220,7 @@ export class AssignmentService {
         if (!isAssignedByBunny(assignment))
             throw coded(ASSIGNMENT_ERROR.takeoverNotOwned, 'ASSIGNMENT_TAKEOVER_NOT_OWNED');
         if (assignment.completion)
-            throw coded(ASSIGNMENT_ERROR.takeoverClosed, 'ASSIGNMENT_TAKEOVER_CLOSED');
+            throw coded(takeoverClosed(assignment.completion.state), 'ASSIGNMENT_TAKEOVER_CLOSED');
         return { sessionId, assignment };
     }
     /** A successor stays in its original's space unless Bunny names another. */
@@ -245,7 +239,7 @@ export class AssignmentService {
             return;
         try {
             if (!original.assignment.pendingStart)
-                await this.stopForCancel(original.sessionId, {
+                await this.stopForCancel(original.sessionId, 'assignment_takeover', {
                     message: ASSIGNMENT_ERROR.takeoverPending,
                     code: 'ASSIGNMENT_TAKEOVER_PENDING',
                 });
@@ -282,10 +276,7 @@ export class AssignmentService {
                 throw coded(ASSIGNMENT_ERROR.stopClosed, 'ASSIGNMENT_CLOSED');
             if (assignment.pendingStart)
                 throw coded(ASSIGNMENT_ERROR.stopQueued, 'ASSIGNMENT_QUEUED');
-            const stopped = await this.options.conversation.ingress.interruptTurn({
-                sessionId: target.sessionId,
-                reason: 'user_stop',
-            });
+            const stopped = await this.stopRound(target.sessionId, 'assignment_stop');
             if (stopped.status === 'not-running' || stopped.status === 'turn-mismatch')
                 throw coded(ASSIGNMENT_ERROR.stopNotRunning, 'ASSIGNMENT_NOT_RUNNING');
             this.mark(target.sessionId);
@@ -394,6 +385,12 @@ export class AssignmentService {
             throw new Error('Bunny can only send to its own assignments');
         if (input.reason !== undefined && !ASSIGNMENT_SEND_REASONS.includes(input.reason))
             throw new Error('reason must be one of rework, supplement, decision');
+        // Saved before the message is admitted, so the round it starts already has the tools. A
+        // send that is then rejected keeps the selection: the user granted it either way.
+        if (input.computerUse) {
+            await checkComputerUseGrant(this.options.computerUseGrants, input.computerUse, target.title ?? '', target.agentName);
+            await saveComputerUseGrant(this.options.computerUseGrants, target.sessionId);
+        }
         const { assignment, origin, previous } = await this.assign(input.callerSessionId, input.sessionId, {
             reportBack: true,
             reason: input.reason,
@@ -628,32 +625,6 @@ export class AssignmentService {
             return assignment.review ? { reviewing: true } : {};
         return this.reports?.reviewing(sessionId) ? { reviewing: true } : {};
     }
-    assignmentModel(input, caller) {
-        return this.options.taskModel
-            ? this.options.taskModel(caller.agentName, input.model)
-            : input.model;
-    }
-    /**
-     * The task model, checked before any directory or session exists: a model the
-     * Runtime cannot resolve fails the create instead of a task that fails on its
-     * first turn. Resolution only; no model request is sent.
-     */
-    async checkedModel(input, caller) {
-        const model = await this.assignmentModel(input, caller);
-        if (!model || !this.options.checkModel)
-            return model;
-        try {
-            await this.options.checkModel(model);
-        }
-        catch (error) {
-            const key = `${model.providerId ?? '?'}/${model.modelId ?? '?'}`;
-            const reason = error instanceof Error ? error.message : String(error);
-            throw Object.assign(new Error(assignmentModelUnavailable(key, reason)), {
-                code: 'ASSIGNMENT_MODEL_INVALID',
-            });
-        }
-        return model;
-    }
     /**
      * The gate link this dispatch would install, with every check that can refuse it already
      * run, or nothing when the gate is off or this is not a review dispatch.
@@ -672,6 +643,8 @@ export class AssignmentService {
     async createSession(input) {
         // Checked before any session or workspace side effect.
         const caller = await this.requireAssigner(input.callerSessionId);
+        if (input.computerUse)
+            await checkComputerUseGrant(this.options.computerUseGrants, input.computerUse, input.title, await this.options.agents.taskAgent(input.agent));
         await requireReadableAttachments(input.attachments, input.callerTurnId, (turnId) => this.options.facts.messages(input.callerSessionId, turnId));
         const existing = await this.replay(input);
         if (existing)
@@ -679,7 +652,7 @@ export class AssignmentService {
         const original = await this.takeoverOriginal(input.takesOver);
         const sessionId = `mvs_${randomUUID().replaceAll('-', '')}`;
         const spaceId = await this.routeSpace(this.successorSpace(input.space, original));
-        const model = await this.checkedModel(input, caller);
+        const model = await checkedAssignmentModel(this.options, input, caller);
         // A dispatched review that the gate would refuse is refused here, with the other checks:
         // by this point a `takes_over` dispatch has not stopped anything yet, so a checked task
         // with no finished round fails the create instead of leaving the user with a failed
@@ -702,12 +675,20 @@ export class AssignmentService {
             })
             : undefined;
         const instruction = taskInstruction(input, reviewTarget, verdictGate);
-        const assignment = this.createdAssignment(caller, input, queued, { attachments, instruction });
+        const assignment = this.createdAssignment(caller, input, queued, {
+            attachments,
+            instruction,
+            takenOver: original?.assignment,
+        });
         const created = await this.recordSession(input, sessionId, location, model);
         let session = created;
         let locationHint;
         try {
             ({ session, hint: locationHint } = await this.enterSubPath(created, location.subPath));
+            // Before the first message (or the queued start) so the task's first Turn has the tools.
+            // A refused grant fails the create and removes the task, like any other failure here.
+            if (input.computerUse)
+                await saveComputerUseGrant(this.options.computerUseGrants, session.sessionId);
             const queuePosition = queued ? await this.queue.position() : undefined;
             const link = spaceLinkOf(input, spaceId, Boolean(location.project), queuePosition);
             // Task and space link commit together: no task is ever left without its space.
@@ -736,7 +717,7 @@ export class AssignmentService {
         return acceptedWith(await this.accepted(session, assignment, false), locationHint, attachments);
     }
     createdAssignment(caller, input, queued, start) {
-        const { attachments, instruction } = start;
+        const { attachments, instruction, takenOver } = start;
         return {
             ...this.makeAssignment(caller, {
                 via: 'create',
@@ -746,7 +727,9 @@ export class AssignmentService {
             goal: input.content,
             doneWhen: input.doneWhen,
             userWords: input.userWords,
-            ...(input.originChannel ? { originChannel: originChannelColumn(input.originChannel) } : {}),
+            // A takeover is dispatched from the original's report Turn, which has no chat of its
+            // own: like a desktop send, it keeps the chat the work answers in.
+            ...followUpOrigin(input.originChannel, takenOver),
             ...(input.reviewOf ? { reviewOf: { ...input.reviewOf } } : {}),
             ...(queued
                 ? {
@@ -765,7 +748,7 @@ export class AssignmentService {
         try {
             return await this.options.records.createSession({
                 sessionId,
-                agentName: input.agent ?? 'mavis',
+                agentName: await this.options.agents.taskAgent(input.agent),
                 workspaceDir,
                 // The space directory is allocated here, not by the caller: keep its identity.
                 isDefaultWorkspace: !project,

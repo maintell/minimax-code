@@ -1,3 +1,4 @@
+import { markToolRejection, } from '@mavis/agent-core/tools';
 /**
  * One result shape for every namespaced desktop tool.
  *
@@ -60,13 +61,43 @@ export function desktopToolOk(name, data, options = {}) {
  */
 export function desktopToolFailure(name, code, message) {
     const text = JSON.stringify({ ok: false, command: name, error: { code, message } });
-    return {
+    const result = {
         tool_name: name,
         text,
         content: [{ type: 'text', text }],
         isError: true,
         details: { ok: false, errorCode: code },
     };
+    const rejection = classifyDesktopToolRejection(code);
+    return rejection ? markToolRejection(result, rejection) : result;
+}
+function classifyDesktopToolRejection(code) {
+    switch (code) {
+        case 'SKILL_REQUIRED':
+        case 'INVALID_ARGUMENT':
+        case 'SESSION_CREATE_INVALID_CONTENT':
+        case 'SESSION_CREATE_INVALID_LOCATION':
+        case 'SESSION_CREATE_INVALID_ARGUMENT':
+        case 'SESSION_CREATE_INVALID_WORKSPACE':
+        case 'SESSION_CREATE_UNKNOWN_PROJECT':
+        case 'SESSION_CREATE_UNKNOWN_AGENT':
+            return 'validation';
+        case 'CONTENT_BLOCKED':
+            return 'safety_block';
+        case 'NOT_FOUND':
+        case 'CONFLICT':
+        case 'SESSION_NOT_ACTIVE':
+        case 'SESSION_CREATE_NO_CALLER':
+        case 'SESSION_CREATE_MODEL_UNRESOLVED':
+            return 'business';
+        case 'UI_UNAVAILABLE':
+        case 'UI_REQUEST_FAILED':
+        case 'CONTENT_REVIEW_UNAVAILABLE':
+        case 'INTERNAL':
+        case 'SESSION_CREATE_ADMISSION_FAILED':
+        case 'SESSION_CREATE_UNEXPECTED_ERROR':
+            return undefined;
+    }
 }
 /** Maps a thrown value to a bounded error code; never leaks the raw message as a code. */
 export function desktopToolErrorCode(error) {

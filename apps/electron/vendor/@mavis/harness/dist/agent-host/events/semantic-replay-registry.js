@@ -82,23 +82,38 @@ export class SemanticReplayRegistry {
         }
     }
     trim() {
-        while (this.entries.size > this.maximum) {
-            const settled = [...this.entries].find(([, replay]) => replay.settled);
-            if (!settled)
-                return;
-            this.delete(...settled);
-        }
-        const maximumSettledBytes = this.options?.maximumSettledBytes;
-        if (maximumSettledBytes === undefined)
+        this.evictSettledIdentities();
+        this.releaseSettledResults();
+    }
+    /**
+     * Evicts the oldest settled identities in insertion order, skipping in-flight ones. The
+     * walk stops as soon as the count is back within capacity: copying every retained
+     * identity first made each event at capacity cost O(maximum).
+     */
+    evictSettledIdentities() {
+        if (this.entries.size <= this.maximum)
             return;
-        while (this.retainedSettledBytes > maximumSettledBytes) {
-            const candidate = [...this.entries].find(([, replay]) => replay.settled && replay.execution && replay.retainedBytes > 0);
-            if (!candidate)
+        for (const [identity, replay] of this.entries) {
+            if (replay.settled)
+                this.delete(identity, replay);
+            if (this.entries.size <= this.maximum)
                 return;
-            const [, replay] = candidate;
+        }
+    }
+    /** Releases the oldest retained results, in insertion order, until they fit their budget. */
+    releaseSettledResults() {
+        const maximumSettledBytes = this.options?.maximumSettledBytes;
+        if (maximumSettledBytes === undefined || this.retainedSettledBytes <= maximumSettledBytes) {
+            return;
+        }
+        for (const replay of this.entries.values()) {
+            if (!replay.settled || !replay.execution || replay.retainedBytes <= 0)
+                continue;
             this.retainedSettledBytes -= replay.retainedBytes;
             replay.retainedBytes = 0;
             replay.execution = undefined;
+            if (this.retainedSettledBytes <= maximumSettledBytes)
+                return;
         }
     }
     delete(identity, replay) {

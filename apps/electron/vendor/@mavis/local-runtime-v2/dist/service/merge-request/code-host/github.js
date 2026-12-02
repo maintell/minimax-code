@@ -1,6 +1,7 @@
-import { asBoolean, asNumber, asRecord, asString, branchKey, definedFields, emptyHostQueryResult, FAILED_JOBS_LIMIT, nextCursor, nodesOf, packByCost, parseTimeMs, probeCli, readApiLog, readAuthStatusHosts, runGraphql, someFields, } from './adapter.js';
+import { asBoolean, asNumber, asRecord, asString, branchKey, definedFields, DESCRIPTION_HTML_LIMIT, emptyHostQueryResult, FAILED_JOBS_LIMIT, limitHtml, nextCursor, nodesOf, packByCost, parseTimeMs, probeCli, readApiLog, readAuthStatusHosts, runGraphql, someFields, } from './adapter.js';
 import { CodeHostRequestError } from './cli-runner.js';
-import { byFirstNote, GITHUB_AUTHOR_FIELDS, GITHUB_COMMENT_FIELDS, GITHUB_REVIEW_FIELDS, GITHUB_THREAD_FIELDS, gitHubActions, gitHubConversationComment, gitHubReviewSummary, gitHubState, gitHubThread, splitRepository, } from './github-actions.js';
+import { byFirstNote, GITHUB_AUTHOR_FIELDS, GITHUB_COMMENT_FIELDS, GITHUB_REVIEW_FIELDS, GITHUB_THREAD_FIELDS, gitHubActions, gitHubConversationComment, gitHubPendingComments, gitHubReviewSummary, gitHubState, gitHubThread, splitRepository, } from './github-actions.js';
+import { enableGitHubAutoMerge, gitHubReviewActions } from './review/github-review.js';
 import { deriveStatus, refusalBlockers } from './status.js';
 import { mergeRequestKey, mergeRequestWebUrl, projectKey } from './urls.js';
 /**
@@ -12,14 +13,40 @@ const CONTEXT_FIELDS = '__typename ... on CheckRun { databaseId name status conc
     'checkSuite { app { slug } workflowRun { workflow { name } } } } ' +
     '... on StatusContext { context state targetUrl createdAt }';
 /**
+ * The account's own pending review, for the threads it opened: their comments
+ * are all unsent, so the details leave those threads out (gitHubThread) and the
+ * summary's count of open threads does too. A comment replying to none opened one.
+ *
+ * Read here rather than each thread's first comment: GitHub prices a query by
+ * what every connection could return, a nested one once per parent node.
+ * `comments(first: 1)` inside `reviewThreads(last: 100)` measured (rateLimit
+ * dryRun, 2026-11) 16 points instead of 1 for a request of 16 summaries and 10
+ * for one branch lookup; this connection keeps both at 1.
+ */
+const PENDING_REVIEW_THREADS = 'viewerPendingReview: reviews(states: [PENDING], first: 1) { nodes { comments(first: 100) { nodes { replyTo { id } } } } }';
+/**
+ * Each reviewer's latest approval or change request, for whether the account
+ * approved the head. Not `viewerLatestReview`: that is any review, so a comment
+ * after an approval hides the approval GitHub still counts. The author's own
+ * reviews never show here, and past 100 reviewers the account's may be left out.
+ *
+ * Measured (rateLimit dryRun, 2026-11) against `viewerLatestReview`: 16 summaries
+ * stay at 1 point, one branch lookup at 1, sixteen branch lookups go from 8 to 10
+ * points, since each of a branch's 10 pull requests reads one more connection.
+ */
+const VIEWER_OPINIONS = 'latestOpinionatedReviews(first: 100) { nodes { viewerDidAuthor state commit { oid } } }';
+/**
  * The checks come with the counts so the failed ones can be listed: GitHub can
  * neither filter them by state nor puts failures first.
  */
 const SUMMARY_FIELDS = 'id number title url state isDraft headRefName baseRefName headRefOid createdAt updatedAt ' +
     `${GITHUB_AUTHOR_FIELDS} additions deletions changedFiles viewerCanUpdate ` +
+    `viewerDidAuthor viewerCanEditFiles ${VIEWER_OPINIONS} ` +
+    'autoMergeRequest { enabledAt mergeMethod enabledBy { login } } ' +
     'headRepository { nameWithOwner } mergeable mergeStateStatus reviewDecision ' +
     // Newest first: open threads gather at the end of a busy pull request.
     'reviewThreads(last: 100) { nodes { isResolved } } ' +
+    `${PENDING_REVIEW_THREADS} ` +
     `commits(last: 1) { nodes { commit { statusCheckRollup { state contexts(first: ${String(SUMMARY_CHECKS)}) { ` +
     'checkRunCountsByState { state count } statusContextCountsByState { state count } ' +
     `nodes { ${CONTEXT_FIELDS} } } } } } }`;
@@ -33,7 +60,7 @@ function pagedConnection(list, after) {
     return (`${list}(first: 100${after ? `, after: ${JSON.stringify(after)}` : ''}) { ` +
         `pageInfo { hasNextPage endCursor } nodes { ${PAGED_FIELDS[list]} } }`);
 }
-const DETAIL_FIELDS = 'number body author { login } ' +
+const DETAIL_FIELDS = 'number body bodyHTML author { login } ' +
     'reviewRequests(first: 50) { nodes { requestedReviewer { __typename ' +
     '... on User { login name } ... on Team { combinedSlug name } ... on Bot { login } ... on Mannequin { login } } } } ' +
     `latestOpinionatedReviews(first: 50) { nodes { state ${GITHUB_AUTHOR_FIELDS} } } ` +
@@ -90,6 +117,7 @@ const STATUS_CONTEXT_STATUS = {
 };
 const MERGEABLE_STATES = new Set(['CLEAN', 'HAS_HOOKS', 'UNSTABLE']);
 export function createGitHubAdapter(nowMs) {
+    const actions = gitHubActions(nowMs);
     return {
         platform: 'github',
         cli: 'gh',
@@ -99,10 +127,20 @@ export function createGitHubAdapter(nowMs) {
         probe: probeGh,
         configuredHosts: async (call) => {
             const { result } = await call(['auth', 'status'], { raw: true });
+            // Cut off, it printed nothing; that is not the answer "no hosts".
+            if (result.timedOut)
+                throw new CodeHostRequestError('timeout', 'gh auth status timed out');
             return readAuthStatusHosts(`${result.stdout}\n${result.stderr}`);
         },
         mergeOptions: (ref, _snapshot, call) => readMergeOptions(ref, { call, nowMs }),
-        ...gitHubActions(nowMs),
+        ...actions,
+        merge: async (ref, input, snapshot, call) => {
+            if (!input.autoMerge)
+                return actions.merge(ref, input, snapshot, call);
+            await enableGitHubAutoMerge(ref, input, { call, nowMs });
+            return { queued: false, autoMergeEnabled: true };
+        },
+        ...gitHubReviewActions(nowMs),
     };
 }
 /** @internal Exported only for focused tests. */
@@ -326,12 +364,61 @@ function summaryExtras(scope, node) {
         permissions: someFields({
             canMerge: scope.viewerPermission ? WRITE_PERMISSIONS.has(scope.viewerPermission) : undefined,
             canUpdate: asBoolean(node['viewerCanUpdate']),
+            ...reviewPermissions(node),
+            canPush: canPush(scope, node),
         }),
+        autoMerge: toAutoMerge(node),
+        viewerApproved: viewerApproved(node),
         platformIds: someFields({
             nodeId: asString(node['id']),
             headRepository: asString(asRecord(node['headRepository'])?.['nameWithOwner']),
         }),
     });
+}
+/** GitHub keeps authors from approving or asking for changes on their own pull request. */
+function reviewPermissions(node) {
+    const author = asBoolean(node['viewerDidAuthor']);
+    return author === undefined ? {} : { canApprove: !author, canRequestChanges: !author };
+}
+/**
+ * Pushing to the head branch: write access to the repository for its own branch.
+ * A fork's branch belongs to the fork, and GitHub's own answer for it counts the
+ * fork's owner and maintainers the author let push.
+ */
+function canPush(scope, node) {
+    const headRepository = asString(asRecord(node['headRepository'])?.['nameWithOwner']);
+    if (headRepository?.toLowerCase() === scope.projectPath.toLowerCase())
+        return scope.viewerPermission ? WRITE_PERMISSIONS.has(scope.viewerPermission) : undefined;
+    return asBoolean(node['viewerCanEditFiles']);
+}
+/** GitHub never reports a pause: it decides itself what a push does to auto-merge. */
+function toAutoMerge(node) {
+    if (!('autoMergeRequest' in node))
+        return undefined;
+    const request = asRecord(node['autoMergeRequest']);
+    if (!request)
+        return { enabled: false };
+    return {
+        enabled: true,
+        ...definedFields({
+            enabledByLogin: asString(asRecord(request['enabledBy'])?.['login']),
+            enabledAtMs: parseTimeMs(request['enabledAt']),
+            method: MERGE_METHOD[asString(request['mergeMethod']) ?? ''],
+        }),
+    };
+}
+/**
+ * The account's latest approval or change request approved the head (see
+ * VIEWER_OPINIONS); an approval of an older head does not count.
+ */
+function viewerApproved(node) {
+    if (!('latestOpinionatedReviews' in node))
+        return undefined;
+    const review = nodesOf(node['latestOpinionatedReviews']).find((candidate) => candidate['viewerDidAuthor'] === true);
+    const commit = asString(asRecord(review?.['commit'])?.['oid']);
+    return (review?.['state'] === 'APPROVED' &&
+        commit !== undefined &&
+        commit === asString(node['headRefOid']));
 }
 function readSignals(node, pipeline) {
     const mergeable = asString(node['mergeable']);
@@ -343,12 +430,23 @@ function readSignals(node, pipeline) {
         conflict: mergeable === 'CONFLICTING' || mergeState === 'DIRTY',
         ...(pipeline ? { pipeline } : {}),
         changesRequested: decision === 'CHANGES_REQUESTED',
-        unresolvedDiscussions: nodesOf(node['reviewThreads']).filter((thread) => thread['isResolved'] !== true).length,
+        unresolvedDiscussions: openThreads(node),
         approvalRequired: decision === 'REVIEW_REQUIRED',
         needRebase: mergeState === 'BEHIND',
         checking: mergeable === 'UNKNOWN' || mergeState === 'UNKNOWN',
         platformMergeable: mergeable === 'MERGEABLE' && mergeState !== undefined && MERGEABLE_STATES.has(mergeState),
     };
+}
+/**
+ * Open review threads among the newest 100, less the ones the account's pending
+ * review opened (see PENDING_REVIEW_THREADS). Those are new, so they are among
+ * the 100 unless a hundred threads came after them.
+ */
+function openThreads(node) {
+    const open = nodesOf(node['reviewThreads']).filter((thread) => thread['isResolved'] !== true).length;
+    const pending = nodesOf(nodesOf(node['viewerPendingReview'])[0]?.['comments']);
+    const opened = pending.filter((comment) => !asRecord(comment['replyTo'])).length;
+    return Math.max(0, open - opened);
 }
 function readPipeline(host, projectPath, node, webUrl) {
     const rollup = rollupOf(node);
@@ -420,9 +518,14 @@ function toDetails(host, detail) {
         jobs: jobsOf(host, detail.projectPath, rollupOf(node)?.['contexts']),
         discussions,
         // Whole: an edit saves what the panel shows. GitHub itself caps a body at 65,536 characters.
-        ...definedFields({ description: asString(node['body']) }),
+        ...definedFields({
+            description: asString(node['body']),
+            descriptionHtml: limitHtml(node['bodyHTML'], DESCRIPTION_HTML_LIMIT),
+        }),
         reviewers: toReviewers(node),
         commits: nodesOf(node['commitList']).flatMap(toCommit),
+        // Only the account sees its own pending review; its comments sit in the threads.
+        pendingComments: lists.reviewThreads.flatMap(gitHubPendingComments),
     };
 }
 /**
@@ -528,7 +631,7 @@ async function readMergeOptions(ref, context) {
     const { owner, name } = splitRepository(ref.projectPath);
     const { data } = await runGraphql(context.call, ref.host, `query { repository(owner: ${JSON.stringify(owner)}, name: ${JSON.stringify(name)}) { ` +
         'viewerPermission squashMergeAllowed mergeCommitAllowed rebaseMergeAllowed viewerDefaultMergeMethod deleteBranchOnMerge ' +
-        `pullRequest(number: ${String(ref.number)}) { ${SUMMARY_FIELDS} isMergeQueueEnabled } } }`, context.nowMs());
+        `pullRequest(number: ${String(ref.number)}) { ${SUMMARY_FIELDS} isMergeQueueEnabled viewerCanEnableAutoMerge } } }`, context.nowMs());
     const repository = asRecord(data['repository']);
     const node = asRecord(repository?.['pullRequest']);
     const scope = {
@@ -550,6 +653,7 @@ async function readMergeOptions(ref, context) {
         deleteSourceBranchLocked: false,
         mergeQueue: node['isMergeQueueEnabled'] === true,
         blockers: refusalBlockers(snapshot),
+        ...definedFields({ autoMergeAvailable: asBoolean(node['viewerCanEnableAutoMerge']) }),
     };
 }
 function allowedMethods(repository) {

@@ -1,11 +1,18 @@
 import path from 'node:path';
-import { and, asc, eq } from 'drizzle-orm';
-import { parseMiniAppPermissionId, } from '@mavis/shared/miniapp-surface';
+import { and, asc, eq, or } from 'drizzle-orm';
+import { currentMiniAppPermissionId, parseMiniAppPermissionId, storedMiniAppPermissionKey, } from '@mavis/shared/miniapp-surface';
 import { PluginInstallationPolicy, } from '@mavis/thrift-gen/generated/desktop-service/types';
 import { pluginDisabledLocalRoots, pluginMiniAppPermissions, pluginOfficialStates, } from '../../../../infra/db/schema/plugin.js';
 const CONTENT_DIGEST = /^sha256-tree-v1:[0-9a-f]{64}$/u;
 const ARCHIVE_DIGEST = /^[0-9a-f]{64}$/u;
 const CACHE_KEY = /^sha256-tree-v1-[0-9a-f]{64}$/u;
+/**
+ * Every spelling this switch may have in the table: the key an older Host reads, plus the public
+ * id an intermediate build of this branch briefly wrote instead.
+ */
+function storedPermissionKeys(permission) {
+    return [...new Set([storedMiniAppPermissionKey(permission), permission])];
+}
 export function effectiveInstallationPolicy(installation) {
     return installation.installationPolicy === PluginInstallationPolicy.DEFAULT_INSTALLED_UNREMOVABLE
         ? PluginInstallationPolicy.DEFAULT_INSTALLED_UNREMOVABLE
@@ -164,20 +171,32 @@ export class SqlitePluginRepository {
     /** Only a disabled permission keeps a row; enabling one restores the declared default. */
     setMiniAppPermissionEnabled(pluginName, source, permission, enabled) {
         const pluginId = assertPermissionPluginId(pluginName);
-        if (!parseMiniAppPermissionId(permission)) {
+        const parsed = parseMiniAppPermissionId(permission);
+        if (!parsed) {
             fail('MINIAPP_PERMISSION_IDENTITY_INVALID', 'Mini App permission is invalid');
         }
+        const publicId = parsed.id;
         const disabled = this.disabledMiniAppPermissionSet(pluginId, source);
-        const identity = and(eq(pluginMiniAppPermissions.pluginId, pluginId), eq(pluginMiniAppPermissions.pluginSource, source), eq(pluginMiniAppPermissions.permission, permission));
+        const storedKeys = storedPermissionKeys(publicId);
+        const ownedBy = (value) => and(eq(pluginMiniAppPermissions.pluginId, pluginId), eq(pluginMiniAppPermissions.pluginSource, source), eq(pluginMiniAppPermissions.permission, value));
+        // Deleting every spelling of this switch keeps one switch from having two rows that disagree;
+        // the extra spelling only exists from an intermediate build of this branch (never released).
+        const identity = or(...storedKeys.map(ownedBy));
         if (enabled) {
             this.db.delete(pluginMiniAppPermissions).where(identity).run();
-            disabled.delete(permission);
+            disabled.delete(publicId);
             return;
         }
         const updatedAtMs = this.nowMs();
         this.db
             .insert(pluginMiniAppPermissions)
-            .values({ pluginId, pluginSource: source, permission, enabled: 0, updatedAtMs })
+            .values({
+            pluginId,
+            pluginSource: source,
+            permission: storedMiniAppPermissionKey(publicId),
+            enabled: 0,
+            updatedAtMs,
+        })
             .onConflictDoUpdate({
             target: [
                 pluginMiniAppPermissions.pluginId,
@@ -187,7 +206,7 @@ export class SqlitePluginRepository {
             set: { enabled: 0, updatedAtMs },
         })
             .run();
-        disabled.add(permission);
+        disabled.add(publicId);
     }
     deleteMiniAppPermissions(pluginName, source) {
         const pluginId = assertPermissionPluginId(pluginName);
@@ -216,7 +235,7 @@ export class SqlitePluginRepository {
                 .from(pluginMiniAppPermissions)
                 .where(and(eq(pluginMiniAppPermissions.pluginId, pluginId), eq(pluginMiniAppPermissions.pluginSource, source), eq(pluginMiniAppPermissions.enabled, 0)))
                 .all();
-            disabled = new Set(rows.map(({ permission }) => permission));
+            disabled = new Set(rows.map(({ permission }) => currentMiniAppPermissionId(permission)));
             this.disabledMiniAppPermissions.set(key, disabled);
         }
         return disabled;

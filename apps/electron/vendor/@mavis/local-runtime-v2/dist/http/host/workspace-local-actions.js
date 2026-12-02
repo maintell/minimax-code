@@ -99,6 +99,8 @@ export function createV1WorkspaceIndexingWorker(api) {
             await api.workspaceIndexingService.prewarmWorkspace(workspaceDir);
         },
         closePrewarm: () => api.workspaceIndexingService.closeWorkspacePrewarm(),
+        listSnapshotSessions: (options) => api.workspaceIndexingService.listSnapshotSessions(options),
+        reclaimSessionSnapshot: (sessionId, check) => api.workspaceIndexingService.reclaimSessionSnapshot(sessionId, check),
         deleteSession: (sessionId, completeDeletion) => api.workspaceIndexingService.deleteSession(sessionId, completeDeletion),
     };
 }

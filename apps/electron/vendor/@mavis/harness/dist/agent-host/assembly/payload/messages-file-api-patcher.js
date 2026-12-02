@@ -5,6 +5,15 @@
  */
 import { Buffer } from 'node:buffer';
 import { createHash } from 'node:crypto';
+const DEFAULT_UPLOAD_TIMEOUT_MS = 60_000;
+const MAX_ADAPTIVE_UPLOAD_TIMEOUT_MS = 90_000;
+const SLOW_UPLINK_FLOOR_BYTES_PER_SEC = 8 * 1024;
+const DEFAULT_MAX_CONCURRENCY = 2;
+const DEFAULT_MAX_PASS_DURATION_MS = 90_000;
+const FAST_UPLOAD_RECOVERY_MS = 10_000;
+const SOLO_TIMEOUT_COOLDOWN_BASE_MS = 30_000;
+const SOLO_TIMEOUT_COOLDOWN_MAX_MS = 120_000;
+const LOCAL_UPLOAD_TIMEOUT = Symbol('mavis.fileApiLocalUploadTimeout');
 class FileApiUploadError extends Error {
     status;
     apiStatusCode;
@@ -19,38 +28,170 @@ function buildFileApiUploadCacheKey(input) {
     return `${input.contentHash}:${input.endpointHash}:${input.callerIdentityHash}:${input.ttlSec}`;
 }
 export function buildMessagesFileApiPatcher(options) {
+    const endpointHash = sha256(options.uploadEndpoint);
+    const explicitUploadTimeoutMs = positiveFiniteNumber(options.uploadTimeoutMs);
     const runtime = {
         options,
         fetchImpl: options.fetchImpl ?? fetch,
         nowMs: options.nowMs ?? Date.now,
         ttlSec: Number.isFinite(options.ttlSec) && options.ttlSec >= 0 ? options.ttlSec : 43_200,
-        uploadTimeoutMs: validTimeout(options.uploadTimeoutMs),
-        endpointHash: sha256(options.uploadEndpoint),
+        explicitUploadTimeoutMs,
+        maxConcurrency: Math.max(1, Math.floor(positiveFiniteNumber(options.maxConcurrency) ?? DEFAULT_MAX_CONCURRENCY)),
+        maxPassDurationMs: positiveFiniteNumber(options.maxPassDurationMs) ??
+            Math.max(explicitUploadTimeoutMs ?? 0, DEFAULT_MAX_PASS_DURATION_MS),
+        endpointHash,
         endpointForLog: redactEndpointForLog(options.uploadEndpoint),
+        endpointState: { congested: false, soloTimeoutFailures: 0, cooldownUntilMs: 0 },
         inFlight: new Map(),
     };
     return async function patchMessagesFileApiBlocks(payload, model) {
-        if (options.signal?.aborted ||
-            model.api !== 'anthropic-messages' ||
-            !isMessagesPayload(payload)) {
+        if (!canPatchMessagesPayload(options.signal, model, payload))
             return undefined;
-        }
         const targets = collectMediaTargets(payload.messages);
         if (targets.length === 0)
             return undefined;
         let mutated = false;
         let convertedCount = 0;
-        await Promise.all(targets.map(async (target) => {
-            const fileId = await resolveFileId(runtime, target);
-            if (!fileId)
-                return;
+        const applyFileId = (target, fileId) => {
             target.block.source = { type: 'url', url: `${options.refScheme}${fileId}` };
             mutated = true;
             convertedCount += 1;
-        }));
+        };
+        const uncachedGroups = await collectUncachedGroups(runtime, targets, applyFileId);
+        if (shouldRunUncachedUploads(runtime, uncachedGroups.length)) {
+            await uploadUncachedGroups(runtime, uncachedGroups, applyFileId);
+        }
         logConversionSummary(runtime, targets, convertedCount);
         return mutated ? payload : undefined;
     };
+}
+function canPatchMessagesPayload(signal, model, payload) {
+    return !signal?.aborted && model.api === 'anthropic-messages' && isMessagesPayload(payload);
+}
+function shouldRunUncachedUploads(runtime, groupCount) {
+    return (groupCount > 0 &&
+        !runtime.options.signal?.aborted &&
+        runtime.nowMs() >= runtime.endpointState.cooldownUntilMs);
+}
+async function collectUncachedGroups(runtime, targets, applyFileId) {
+    const groups = new Map();
+    for (const target of targets) {
+        const recordKey = {
+            contentHash: hashMediaIdentity(target),
+            endpointHash: runtime.endpointHash,
+            callerIdentityHash: runtime.options.callerIdentityHash,
+            ttlSec: runtime.ttlSec,
+        };
+        const cacheKey = buildFileApiUploadCacheKey(recordKey);
+        const cached = await readCachedFileId(runtime, target, cacheKey, recordKey);
+        if (cached) {
+            applyFileId(target, cached);
+            continue;
+        }
+        if (runtime.options.signal?.aborted)
+            break;
+        addTargetToGroup(groups, cacheKey, recordKey, target);
+    }
+    return [...groups.values()];
+}
+function addTargetToGroup(groups, cacheKey, recordKey, target) {
+    const existing = groups.get(cacheKey);
+    if (existing) {
+        existing.targets.push(target);
+        return;
+    }
+    groups.set(cacheKey, {
+        cacheKey,
+        recordKey,
+        representative: target,
+        targets: [target],
+    });
+}
+async function uploadUncachedGroups(runtime, groups, applyFileId) {
+    const state = {
+        runtime,
+        groups,
+        applyFileId,
+        passStartedAtMs: runtime.nowMs(),
+        nextIndex: 0,
+        stopFurtherUploads: false,
+        uploadedAnyInPass: false,
+    };
+    const workerCount = Math.min(groups.length, runtime.endpointState.congested ? 1 : runtime.maxConcurrency);
+    await Promise.all(Array.from({ length: workerCount }, (_, index) => runUploadWorker(state, index)));
+}
+async function runUploadWorker(state, workerIndex) {
+    for (;;) {
+        if (state.runtime.endpointState.congested) {
+            if (workerIndex > 0)
+                return;
+            await waitForInFlightDrain(state.runtime);
+        }
+        const group = claimNextGroup(state.runtime, state.groups, state, workerIndex);
+        if (!group)
+            return;
+        await executeGroupUpload(state.runtime, group, state, state.applyFileId);
+    }
+}
+async function waitForInFlightDrain(runtime) {
+    while (runtime.inFlight.size > 0 && !runtime.options.signal?.aborted) {
+        await Promise.allSettled([...runtime.inFlight.values()].map((item) => item.promise));
+    }
+}
+function claimNextGroup(runtime, groups, state, workerIndex) {
+    if (runtime.options.signal?.aborted || state.stopFurtherUploads)
+        return undefined;
+    // Once congested, only worker 0 continues so the single remaining stream gets full uplink.
+    if (workerIndex > 0 && runtime.endpointState.congested)
+        return undefined;
+    if (state.nextIndex > 0 && runtime.nowMs() - state.passStartedAtMs >= runtime.maxPassDurationMs) {
+        state.stopFurtherUploads = true;
+        return undefined;
+    }
+    const group = groups[state.nextIndex];
+    state.nextIndex += 1;
+    return group;
+}
+async function executeGroupUpload(runtime, group, state, applyFileId) {
+    const startedAtMs = runtime.nowMs();
+    const remainingPassMs = Math.max(1, runtime.maxPassDurationMs - (startedAtMs - state.passStartedAtMs));
+    const handle = getOrCreateUpload(runtime, group, remainingPassMs);
+    try {
+        const fileId = await handle.promise;
+        recordUploadSuccess(runtime, startedAtMs, state);
+        for (const target of group.targets)
+            applyFileId(target, fileId);
+    }
+    catch (error) {
+        for (const target of group.targets)
+            handleUploadFailure(runtime, target, error);
+        recordUploadFailure(runtime, handle, error, state);
+    }
+}
+function recordUploadSuccess(runtime, startedAtMs, state) {
+    state.uploadedAnyInPass = true;
+    runtime.endpointState.soloTimeoutFailures = 0;
+    runtime.endpointState.cooldownUntilMs = 0;
+    if (runtime.nowMs() - startedAtMs < FAST_UPLOAD_RECOVERY_MS) {
+        runtime.endpointState.congested = false;
+    }
+}
+function recordUploadFailure(runtime, handle, error, state) {
+    if (!isLocalUploadTimeoutError(error) || runtime.options.signal?.aborted)
+        return;
+    if (handle.wasBudgetCapped()) {
+        state.stopFurtherUploads = true;
+        return;
+    }
+    runtime.endpointState.congested = true;
+    if (!handle.wasSolo())
+        return;
+    state.stopFurtherUploads = true;
+    if (state.uploadedAnyInPass)
+        return;
+    runtime.endpointState.soloTimeoutFailures += 1;
+    const backoffMs = Math.min(SOLO_TIMEOUT_COOLDOWN_MAX_MS, SOLO_TIMEOUT_COOLDOWN_BASE_MS * 2 ** (runtime.endpointState.soloTimeoutFailures - 1));
+    runtime.endpointState.cooldownUntilMs = runtime.nowMs() + backoffMs;
 }
 function logConversionSummary(runtime, targets, convertedCount) {
     const videoMimeFallbackCount = targets.filter((target) => target.videoMimeFallback).length;
@@ -63,27 +204,6 @@ function logConversionSummary(runtime, targets, convertedCount) {
         skipped_count: skippedCount,
         video_mime_fallback_count: videoMimeFallbackCount,
     }, '[messages-file-api] final payload media conversion summary');
-}
-async function resolveFileId(runtime, target) {
-    const recordKey = {
-        contentHash: hashMediaIdentity(target),
-        endpointHash: runtime.endpointHash,
-        callerIdentityHash: runtime.options.callerIdentityHash,
-        ttlSec: runtime.ttlSec,
-    };
-    const cacheKey = buildFileApiUploadCacheKey(recordKey);
-    const cached = await readCachedFileId(runtime, target, cacheKey, recordKey);
-    if (cached)
-        return cached;
-    if (runtime.options.signal?.aborted)
-        return undefined;
-    const pending = getOrCreateUpload(runtime, target, cacheKey, recordKey);
-    try {
-        return await pending;
-    }
-    catch (error) {
-        return handleUploadFailure(runtime, target, error);
-    }
 }
 async function readCachedFileId(runtime, target, cacheKey, recordKey) {
     try {
@@ -101,30 +221,52 @@ async function readCachedFileId(runtime, target, cacheKey, recordKey) {
         return undefined;
     }
 }
-function getOrCreateUpload(runtime, target, cacheKey, recordKey) {
-    const existing = runtime.inFlight.get(cacheKey);
+function getOrCreateUpload(runtime, group, remainingPassMs) {
+    const existing = runtime.inFlight.get(group.cacheKey);
     if (existing)
         return existing;
-    const pending = runTrackedUpload(runtime, target, cacheKey, recordKey);
-    runtime.inFlight.set(cacheKey, pending);
-    return pending;
+    let solo = runtime.inFlight.size === 0;
+    for (const active of runtime.inFlight.values()) {
+        active.markConcurrentPeer();
+    }
+    const naturalTimeoutMs = resolveUploadTimeoutMs(runtime, group.representative);
+    const budgetCapped = remainingPassMs < naturalTimeoutMs;
+    const timeoutMs = Math.min(naturalTimeoutMs, remainingPassMs);
+    const promise = runTrackedUpload(runtime, group, timeoutMs);
+    const handle = {
+        promise,
+        markConcurrentPeer: () => {
+            solo = false;
+        },
+        wasSolo: () => solo,
+        wasBudgetCapped: () => budgetCapped,
+    };
+    runtime.inFlight.set(group.cacheKey, handle);
+    return handle;
 }
-async function runTrackedUpload(runtime, target, cacheKey, recordKey) {
+async function runTrackedUpload(runtime, group, uploadTimeoutMs) {
     try {
         return await uploadAndRemember({
             options: runtime.options,
             fetchImpl: runtime.fetchImpl,
             nowMs: runtime.nowMs,
             ttlSec: runtime.ttlSec,
-            uploadTimeoutMs: runtime.uploadTimeoutMs,
-            cacheKey,
-            recordKey,
-            target,
+            uploadTimeoutMs,
+            cacheKey: group.cacheKey,
+            recordKey: group.recordKey,
+            target: group.representative,
         });
     }
     finally {
-        runtime.inFlight.delete(cacheKey);
+        runtime.inFlight.delete(group.cacheKey);
     }
+}
+function resolveUploadTimeoutMs(runtime, target) {
+    if (runtime.explicitUploadTimeoutMs !== undefined)
+        return runtime.explicitUploadTimeoutMs;
+    const estimatedBytes = Math.floor((target.source.data.length * 3) / 4);
+    const adaptiveMs = Math.ceil(estimatedBytes / SLOW_UPLINK_FLOOR_BYTES_PER_SEC) * 1_000;
+    return Math.min(MAX_ADAPTIVE_UPLOAD_TIMEOUT_MS, Math.max(DEFAULT_UPLOAD_TIMEOUT_MS, adaptiveMs));
 }
 function handleUploadFailure(runtime, target, error) {
     if (runtime.options.signal?.aborted)
@@ -176,7 +318,11 @@ async function uploadMedia(input) {
     form.append('purpose', input.target.purpose);
     form.append('file', new Blob([bytes], { type: input.target.source.media_type }), filenameForMediaType(input.target.source.media_type));
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), input.timeoutMs);
+    let timedOut = false;
+    const timer = setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+    }, input.timeoutMs);
     const abortForTurn = () => controller.abort(input.signal?.reason);
     if (input.signal?.aborted)
         abortForTurn();
@@ -198,10 +344,39 @@ async function uploadMedia(input) {
         }
         return fileId;
     }
+    catch (error) {
+        if (timedOut && !input.signal?.aborted) {
+            throw markLocalUploadTimeout(error);
+        }
+        throw error;
+    }
     finally {
         clearTimeout(timer);
         input.signal?.removeEventListener('abort', abortForTurn);
     }
+}
+function markLocalUploadTimeout(error) {
+    if (error && typeof error === 'object') {
+        Object.defineProperty(error, LOCAL_UPLOAD_TIMEOUT, {
+            value: true,
+            enumerable: false,
+            configurable: true,
+        });
+        return error;
+    }
+    const wrapped = new Error(String(error));
+    wrapped.name = 'AbortError';
+    Object.defineProperty(wrapped, LOCAL_UPLOAD_TIMEOUT, {
+        value: true,
+        enumerable: false,
+        configurable: true,
+    });
+    return wrapped;
+}
+function isLocalUploadTimeoutError(error) {
+    return Boolean(error &&
+        typeof error === 'object' &&
+        error[LOCAL_UPLOAD_TIMEOUT] === true);
 }
 function collectMediaTargets(messages) {
     const targets = [];
@@ -310,8 +485,8 @@ function redactEndpointForLog(value) {
         return '[invalid gateway endpoint]';
     }
 }
-function validTimeout(value) {
-    return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : 60_000;
+function positiveFiniteNumber(value) {
+    return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : undefined;
 }
 function warn(logger, fields, message) {
     logger?.warn?.(fields, message);

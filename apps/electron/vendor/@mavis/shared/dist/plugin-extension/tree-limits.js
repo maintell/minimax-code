@@ -40,11 +40,9 @@ export function checkRenderTreeLimits(tree, limits = TREE_LIMITS) {
                 return { kind: 'host', limit: limits.maxHostNodes };
         }
         if (element.props && typeof element.props === 'object') {
-            for (const prop of Object.values(element.props)) {
-                if (typeof prop === 'string' && prop.length > limits.maxTextLength) {
-                    return { kind: 'text', limit: limits.maxTextLength, length: prop.length };
-                }
-            }
+            const violation = checkPropTexts(element.type, element.props, limits);
+            if (violation)
+                return violation;
         }
         if (element.children !== undefined)
             pushChildren(element.children, depth + 1);
@@ -61,6 +59,21 @@ export function checkRenderTreeLimits(tree, limits = TREE_LIMITS) {
     const bytes = new TextEncoder().encode(serialized).length;
     if (bytes > limits.maxBytes)
         return { kind: 'bytes', limit: limits.maxBytes, bytes };
+    return undefined;
+}
+/**
+ * Every string prop against the text cap, except `Svg.source`: its own larger cap is part of the
+ * prop contract, which the tree validator refuses whole as `invalid-svg` with the reason the author
+ * reads. The byte cap still bounds it here.
+ */
+function checkPropTexts(type, props, limits) {
+    for (const [name, prop] of Object.entries(props)) {
+        if (typeof prop !== 'string' || (type === 'Svg' && name === 'source'))
+            continue;
+        const limit = limits.maxTextLength;
+        if (prop.length > limit)
+            return { kind: 'text', limit, length: prop.length };
+    }
     return undefined;
 }
 //# sourceMappingURL=tree-limits.js.map

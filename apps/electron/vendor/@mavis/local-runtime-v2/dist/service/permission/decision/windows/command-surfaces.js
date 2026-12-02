@@ -4,7 +4,7 @@
  * shell/cwd-aware surface expansion of wrapper payloads.
  */
 import path from 'node:path';
-import { isRmCommand, parseScriptPlainCommands, splitCommand, splitShellSourceSegments, unwrapCommandWrappers, } from '@mavis/permission';
+import { canonicalMavisTrashProgramName, isRmCommand, parseScriptPlainCommands, splitCommand, splitShellSourceSegments, unwrapCommandWrappers, } from '@mavis/permission';
 /**
  * Fully expand a shell surface into the individual executable-command
  * candidates that must each be inspected: split into segments, unwrap
@@ -283,9 +283,9 @@ function tokenizePosixCommand(command) {
     return isRmCommand(command) ? ['rm'] : undefined;
 }
 export function normalizeWindowsProgramName(program) {
-    return path.win32
+    return canonicalMavisTrashProgramName(path.win32
         .basename(program)
         .replace(/\.(?:exe|cmd|bat)$/i, '')
-        .toLowerCase();
+        .toLowerCase());
 }
 //# sourceMappingURL=command-surfaces.js.map

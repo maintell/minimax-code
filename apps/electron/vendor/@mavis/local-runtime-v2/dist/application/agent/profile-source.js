@@ -1,5 +1,5 @@
 import { describeAgentPromptSnapshot } from '../../service/agent/index.js';
-import { isBunnyMemoryEnabledInConfig, isBunnyVerdictGateEnabledInConfig, isLegacyMemoryRecallEnabled, isLocalSourceProvenanceEnabled, normalizePluginName, } from '@mavis/config';
+import { bunnyPromptSwitchesInConfig, isLegacyMemoryRecallEnabled, isLocalSourceProvenanceEnabled, normalizePluginName, } from '@mavis/config';
 import { omitManagedSourceCitationInstructions, restoreLegacyFileReferenceInstructions, } from '@mavis/shared/source-provenance';
 import { resolveAgentPromptSurface } from '../../service/turn-system/index.js';
 import { isPeekSession, isTaskSession, isCurrentSessionAgentDefinition, } from '../../service/session-system/index.js';
@@ -32,9 +32,7 @@ export function createV2AgentProfileSource(agentService, configGetter, runtimeOw
                     isLegacyMemoryRecallEnabled(config.memory, agent.agentName),
                 cronEnabled: !isCommandLineRuntimeOwner(runtimeOwnerKind),
                 ...bunnyPromptSwitches(config),
-                ...(supportsInlineActions(config, session, runtimeOwnerKind)
-                    ? { inlineActions: true }
-                    : {}),
+                ...(supportsInlineActions(session, runtimeOwnerKind) ? { inlineActions: true } : {}),
                 dataDirToken: config.dataDir,
                 ...turnScopedRequest(promptRead, ptcRequested, ptcStoreRequested),
             };
@@ -44,15 +42,18 @@ export function createV2AgentProfileSource(agentService, configGetter, runtimeOw
     };
 }
 /**
- * Bunny's local config.yaml switches, off by default; only Bunny's own profile reads them: the
- * read-only helper paragraphs (`bunny.helperAgents`), the memory paragraphs (`bunny.memory`) and
- * the review-dispatch paragraphs (`bunny.verdictGate`).
+ * Bunny's local config.yaml switches; only Bunny's own profile reads them: the read-only helper
+ * paragraphs (`bunny.helperAgents`), the memory paragraphs (`bunny.memory`) and the
+ * review-dispatch paragraphs (`bunny.verdictGate`).
+ *
+ * The rule lives in {@link bunnyPromptSwitchesInConfig}, shared with the fork page's prompt swap.
  */
 function bunnyPromptSwitches(config) {
+    const switches = bunnyPromptSwitchesInConfig(config);
     return {
-        ...(config.bunny?.helperAgents === true ? { bunnyHelperAgents: true } : {}),
-        ...(isBunnyMemoryEnabledInConfig(config) ? { bunnyMemory: true } : {}),
-        ...(isBunnyVerdictGateEnabledInConfig(config) ? { bunnyVerdictGate: true } : {}),
+        ...(switches.bunnyHelperAgents ? { bunnyHelperAgents: true } : {}),
+        ...(switches.bunnyMemory ? { bunnyMemory: true } : {}),
+        ...(switches.bunnyVerdictGate ? { bunnyVerdictGate: true } : {}),
     };
 }
 /** Facts that belong to this one Turn, never to the Agent definition. */
@@ -108,12 +109,11 @@ const NO_INLINE_ACTION_SESSION_KINDS = new Set([
 /**
  * Inline terminal and model actions run on the Electron host that renders the conversation.
  * SSH remotes (app-server), CLI/TUI and IM channel sessions have no such host. Cron runs and
- * hidden side questions (peek) have no user in the turn who could click Run. Builds without
- * `beta.inlineActions` (internal-only) never receive the protocol.
+ * hidden side questions (peek) have no user in the turn who could click Run. The UI's
+ * `supportsLocalInlineActions` (packages/ui services/inlineActions.ts) excludes the same kinds.
  */
-function supportsInlineActions(config, session, runtimeOwnerKind) {
-    return (config.beta?.inlineActions === true &&
-        runtimeOwnerKind === 'electron' &&
+function supportsInlineActions(session, runtimeOwnerKind) {
+    return (runtimeOwnerKind === 'electron' &&
         !NO_INLINE_ACTION_SESSION_KINDS.has(session.sessionKind) &&
         !isPeekSession(session));
 }

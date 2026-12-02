@@ -22,9 +22,12 @@ const DEFAULT_RECOVERY_BATCH_SIZE = 1000;
 export class SessionRecoveryService {
     options;
     batchSize;
+    deferredTerminalFacts = new Map();
+    inFlightReadReconciles = new Map();
     constructor(options) {
         this.options = options;
         this.batchSize = normalizeBatchSize(options.batchSize);
+        options.canonicalHistory?.bindBeforeSettledRead?.((sessionId) => this.reconcilePendingPtcBeforeSettledRead(sessionId));
     }
     /** Display-only: a failed fact replay must not keep this or later Sessions stale. */
     async recoverChildExecutions(sessionId) {
@@ -50,50 +53,93 @@ export class SessionRecoveryService {
                     : {}),
                 limit: this.batchSize,
             });
-            // Do this before changing `started` to `interrupted`. If the process
-            // stops between the two durable stores, the next startup still sees the
-            // Session as stale and retries the PTC closure instead of losing facts.
-            for (const turnId of await this.recoverInterruptedPtcState({
+            const batchPtc = await this.recoverInterruptedPtcState({
                 processStartedAtMs: input.processStartedAtMs,
                 interruptedSessionIds: candidates.map((candidate) => candidate.sessionId),
                 terminalFacts: input.terminalFacts,
-            })) {
-                recoveredPtcTurnIds.add(turnId);
-            }
+            });
+            batchPtc.recoveredTurnIds.forEach((turnId) => recoveredPtcTurnIds.add(turnId));
+            this.rememberDeferredFacts(batchPtc.deferredSessionIds, input.terminalFacts);
             for (const candidate of candidates) {
                 // Close exact durable child-turn markers before clearing stale Session state.
                 await this.recoverChildExecutions(candidate.sessionId);
-                const updated = await this.options.sessions.update(candidate.sessionId, {
-                    status: 'interrupted',
-                    errorMessage: SESSION_INTERRUPTION_MESSAGE,
-                    errorCode: undefined,
-                    errorSource: SESSION_CRASH_RECOVERY_SOURCE,
-                    errorDetail: undefined,
-                    errorProviderId: undefined,
-                });
-                if (updated?.status === 'interrupted') {
+                if (await this.markSessionInterrupted(candidate.sessionId)) {
                     interruptedSessionIds.push(candidate.sessionId);
                 }
             }
         } while (candidates.length === this.batchSize);
-        for (const turnId of await this.recoverInterruptedPtcState({
+        const factPass = await this.recoverInterruptedPtcState({
             processStartedAtMs: input.processStartedAtMs,
             interruptedSessionIds: [],
             terminalFacts: input.terminalFacts,
-        })) {
-            recoveredPtcTurnIds.add(turnId);
-        }
+        });
+        factPass.recoveredTurnIds.forEach((turnId) => recoveredPtcTurnIds.add(turnId));
+        this.rememberDeferredFacts(factPass.deferredSessionIds, input.terminalFacts);
         return {
             interruptedSessionIds,
             ...(recoveredPtcTurnIds.size > 0 ? { recoveredPtcTurnIds: [...recoveredPtcTurnIds] } : {}),
         };
     }
+    reconcilePendingPtcBeforeSettledRead(sessionId) {
+        const existing = this.inFlightReadReconciles.get(sessionId);
+        if (existing)
+            return existing;
+        const run = this.runTrackedSettledReadReconcile(sessionId);
+        this.inFlightReadReconciles.set(sessionId, run);
+        return run;
+    }
+    async runTrackedSettledReadReconcile(sessionId) {
+        try {
+            await this.runSettledReadReconcile(sessionId);
+        }
+        finally {
+            this.inFlightReadReconciles.delete(sessionId);
+        }
+    }
+    async runSettledReadReconcile(sessionId) {
+        const { messages, canonicalHistory } = this.options;
+        if (!messages || !canonicalHistory)
+            return;
+        const deferredFacts = this.deferredTerminalFacts.get(sessionId);
+        const session = await this.options.sessions.get?.(sessionId);
+        if (session?.status === 'started' && !deferredFacts)
+            return;
+        await recoverPtcCrashState({ messages, history: canonicalHistory }, {
+            processStartedAtMs: Date.now(),
+            interruptedSessionIds: [sessionId],
+            terminalFacts: deferredFacts ?? [],
+            failOnAppendError: true,
+        });
+        this.deferredTerminalFacts.delete(sessionId);
+    }
+    rememberDeferredFacts(deferredSessionIds, terminalFacts) {
+        for (const sessionId of deferredSessionIds) {
+            const matching = (terminalFacts ?? []).filter((fact) => fact.sessionId === sessionId);
+            if (matching.length > 0 || !this.deferredTerminalFacts.has(sessionId)) {
+                this.deferredTerminalFacts.set(sessionId, matching);
+            }
+        }
+    }
+    async markSessionInterrupted(sessionId) {
+        const updated = await this.options.sessions.update(sessionId, {
+            status: 'interrupted',
+            errorMessage: SESSION_INTERRUPTION_MESSAGE,
+            errorCode: undefined,
+            errorSource: SESSION_CRASH_RECOVERY_SOURCE,
+            errorDetail: undefined,
+            errorProviderId: undefined,
+        });
+        return updated?.status === 'interrupted';
+    }
     async recoverInterruptedPtcState(input) {
         const { messages, canonicalHistory } = this.options;
         if (!messages || !canonicalHistory)
-            return [];
-        return (await recoverPtcCrashState({ messages, history: canonicalHistory }, input))
-            .recoveredTurnIds;
+            return { recoveredTurnIds: [], deferredSessionIds: [] };
+        const result = await recoverPtcCrashState({ messages, history: canonicalHistory }, input);
+        return {
+            recoveredTurnIds: result.recoveredTurnIds,
+            deferredSessionIds: result.deferredSessionIds ?? [],
+        };
     }
 }
 function normalizeBatchSize(value) {

@@ -20,7 +20,7 @@ import { preemptionObserverOption } from './execution/user-steering-preemption.j
 import { continuationHintOf } from './turn-yield/continuation-hint.js';
 import { continuationRunMode } from './execution/turn-execution-policy.js';
 import { resumeAssistantMessageIdOf } from './history/canonical-user-message-identities.js';
-import { MAX_LOGGED_AGENT_HOST_FAILURES, bindTurnYield, capture, captureSync, collectTurnEndHandlerFailures, createAgentEventContext, createBaseAgentEventContext, describeAgentHostFailure, failedOutcomeFailures, flattenFailure, runTurnStartHandlers, scopeTurnControl, settleCapturedExecution, throwFailures, turnTimingField, uniqueTaskIds, } from './local-agent-host-helpers.js';
+import { MAX_LOGGED_AGENT_HOST_FAILURES, bindTurnYield, capture, captureSync, collectTurnEndHandlerFailures, createAgentEventContext, createBaseAgentEventContext, describeAgentHostFailure, failedOutcomeFailures, flattenFailure, runTurnStartHandlers, scopeTurnControl, settleCapturedExecution, throwFailures, turnTimingField, uniqueTaskIds, withinBackgroundTaskReadConfirmDeadline, } from './local-agent-host-helpers.js';
 export class AgentEventIdentityError extends Error {
     name = 'AgentEventIdentityError';
     constructor(kind) {
@@ -412,14 +412,17 @@ export class LocalAgentHost {
      * output under the same id, so the kernel writes no aborted output or
      * terminal. A `tail` stop, or any stop without aligned ids, settles as a
      * cancelled run. Also names the Display id that continuation keeps for the
-     * assistant whose tool calls it resumes.
+     * assistant whose tool calls it resumes or settles as interrupted.
      */
     yieldStopFields(input, preflight) {
         const turnYield = this.turnYield;
         const aligned = this.dependencies.alignAssistantMessageIds === true;
-        const resumeAssistantMessageId = aligned && continuationRunMode(input).startMode === 'resume-tool-calls'
-            ? resumeAssistantMessageIdOf(preflight.history)
-            : undefined;
+        const startMode = continuationRunMode({
+            request: input.request,
+            history: preflight.history,
+        }).startMode;
+        const resumesToolCalls = startMode === 'resume-tool-calls' || startMode === 'settle-interrupted-tool-calls';
+        const resumeAssistantMessageId = aligned && resumesToolCalls ? resumeAssistantMessageIdOf(preflight.history) : undefined;
         return {
             ...(aligned && turnYield?.active
                 ? { isYieldStopped: () => turnYield.stoppedAt === 'pending-tool-calls' }
@@ -474,6 +477,11 @@ export class LocalAgentHost {
                 message: 'Agent turn-end handling failed.',
             });
         }
+        // The settlement is this Turn's last History write and must land before
+        // terminal delivery: the host may hand the Session to the next run as soon
+        // as it sees the terminal, and a later write would race that run. The
+        // confirmation is bounded so a slow host cannot hold the terminal back.
+        await this.commitBackgroundTaskReads(context, outcome);
         const finalization = await capture(() => pipeline.commitOutcomeTerminal(control, terminalResult.value, outcome));
         if (!finalization.ok) {
             const failures = [...failedOutcomeFailures(outcome), ...flattenFailure(finalization.error)];
@@ -489,7 +497,7 @@ export class LocalAgentHost {
                 message: 'Agent terminal finalization failed.',
             });
         }
-        await this.commitBackgroundTaskReads(context, outcome);
+        await this.commitResumedTaskReminders(context, outcome);
         // Only now is the Turn durable: fire optional post-commit work without
         // awaiting it, so a suggestion can never delay or fail this Turn.
         this.afterSuccessfulCommit(outcome);
@@ -516,7 +524,7 @@ export class LocalAgentHost {
         }
         let confirmedTaskIds;
         try {
-            confirmedTaskIds = uniqueTaskIds(await confirm({ sessionId: context.sessionId, taskIds: candidateTaskIds })).filter((taskId) => candidateTaskIds.includes(taskId));
+            confirmedTaskIds = uniqueTaskIds(await withinBackgroundTaskReadConfirmDeadline(confirm({ sessionId: context.sessionId, taskIds: candidateTaskIds }))).filter((taskId) => candidateTaskIds.includes(taskId));
         }
         catch (error) {
             this.logBackgroundTaskReadFailure(context, 'confirmation', candidateTaskIds.length, error);
@@ -545,6 +553,44 @@ export class LocalAgentHost {
             }
         }
         this.logBackgroundTaskReadFailure(context, 'settlement', confirmedTaskIds.length, lastError);
+    }
+    /**
+     * Marks the rounds this Turn's resumed-task reminder announced. Reading the
+     * facts marked nothing, so an unconfirmed round is announced again on the
+     * next Turn: at worst the owner hears about it twice, never not at all.
+     */
+    async commitResumedTaskReminders(context, outcome) {
+        if (outcome.status !== 'completed')
+            return;
+        const taskIds = uniqueTaskIds(outcome.committedFacts?.resumedTaskReminderIds ?? []);
+        if (taskIds.length === 0)
+            return;
+        const confirm = this.dependencies.resumedTaskReminders?.confirm;
+        if (!confirm) {
+            this.logResumedTaskReminderFailure(context, taskIds.length, new Error('Resumed task reminder confirmation capability is unavailable.'));
+            return;
+        }
+        try {
+            await confirm({ sessionId: context.sessionId, taskIds });
+        }
+        catch (error) {
+            this.logResumedTaskReminderFailure(context, taskIds.length, error);
+        }
+    }
+    logResumedTaskReminderFailure(context, taskCount, error) {
+        try {
+            this.dependencies.logger?.error?.({
+                event: 'agent_host_resumed_task_reminder_confirmation_failed',
+                session_id: context.sessionId,
+                turn_id: context.turnId,
+                turn_sequence: context.turnSequence,
+                candidate_task_count: taskCount,
+                error: describeAgentHostFailure(error),
+            }, '[local-runtime-v2] resumed task reminder confirmation failed after Turn commit');
+        }
+        catch {
+            // Post-commit diagnostics cannot change the already committed Turn.
+        }
     }
     logBackgroundTaskReadFailure(context, stage, taskCount, error) {
         try {
@@ -579,6 +625,12 @@ export class LocalAgentHost {
         return createAutomaticContextCompactionHook(this.dependencies.compaction, context, input.lease.leaseId, {
             maxSerializedInputBytes: preflight.preparation.llm.maxRequestBodyBytes,
             checkpointRequestShape: resolveCheckpointRequestShape(preflight.preparation.llm, this.dependencies.compaction.checkpointSharedPrefixEnabled),
+            ...(preflight.preparation.llm.managedProvider === undefined
+                ? {}
+                : { turnManagedProvider: preflight.preparation.llm.managedProvider }),
+            ...(this.dependencies.buildRequestPayloadTransform
+                ? { buildRequestPayloadTransform: this.dependencies.buildRequestPayloadTransform }
+                : {}),
             attempts: this.compactionAttempts,
             logger: this.dependencies.logger,
             segmentTurn: options.segmentTurn,

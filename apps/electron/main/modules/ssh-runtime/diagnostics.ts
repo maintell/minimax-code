@@ -1,15 +1,27 @@
-import { randomUUID } from "node:crypto";
+import { randomUUID, createHash } from "node:crypto";
 let sink = null;
+let detailedOutput = false;
 const MAX_TEXT_BYTES = 16 * 1024;
 const NOOP = { record() { }, fail() { } };
 const SENSITIVE_KEY = /api[-_]?key|token|secret|authorization|password|credential|signature|sig/iu;
-export function setSshDiagnosticSink(value) {
+export function setSshDiagnosticSink(value, options = {}) {
     sink = value;
+    detailedOutput = options.detailedOutput ?? false;
 }
-export function shouldEnableSshDiagnostics(buildEnv) {
+export function shouldIncludeDetailedSshOutput(buildEnv) {
     return buildEnv === 'dev' || buildEnv === 'test';
 }
-export function sanitizeSshDiagnosticText(value) {
+export function sshAuthenticationDiagnosticFields(endpoint) {
+    const password = endpoint.kind === 'manual' && Boolean(endpoint.credentialId);
+    return {
+        endpointKind: endpoint.kind,
+        authentication: password ? 'password' : endpoint.identityFile ? 'identity_file' : 'default',
+        batchMode: !password,
+        platform: process.platform,
+        architecture: process.arch,
+    };
+}
+export function sanitizeSshDiagnosticText(value, redactPaths = false) {
     // Redact before truncating so a truncated credential cannot escape its matcher.
     const safe = value
         .replace(/-----BEGIN [^-]*PRIVATE KEY-----[\s\S]*?(?:-----END [^-]*PRIVATE KEY-----|$)/gu, '[redacted private key]')
@@ -18,28 +30,43 @@ export function sanitizeSshDiagnosticText(value) {
         ? '[redacted credential-bearing line]'
         : line)
         .join('\n');
-    const bytes = Buffer.from(safe, 'utf8');
+    const logText = redactPaths
+        ? safe
+            // Keep the error phrase, but never persist private local/remote path contents.
+            .replace(/(["'])(?:[A-Za-z]:[\\/]|\\\\|\/)[^\r\n]*?\1/gu, '$1[redacted path]$1')
+            .replace(/(?:[A-Za-z]:[\\/]|\\\\)[^\r\n]*?(?=:\s|\r?$)/gmu, '[redacted path]')
+            .replace(/\/(?:Users|home|root|private|tmp|var|opt|etc|usr|mnt|data|srv|run)(?:\/[^\r\n]*?)?(?=:\s|\r?$)/gmu, '[redacted path]')
+            .replace(/(^|[\s"'(=:])\/(?!\/)[^\r\n]*?(?=:\s|\r?$)/gmu, '$1[redacted path]')
+            .replace(/\b[\w.-]+@(?:[\w.-]+|\[[\da-f:]+\])/giu, '[user@host]')
+        : safe;
+    const bytes = Buffer.from(logText, 'utf8');
     return bytes.length > MAX_TEXT_BYTES
         ? `[truncated ${bytes.length - MAX_TEXT_BYTES} bytes]\n${bytes.subarray(-MAX_TEXT_BYTES).toString('utf8')}`
-        : safe;
+        : logText;
 }
 /** Only explicit lifecycle fields and bounded command output enter this diagnostic channel. */
 export function startSshDiagnostic(operation, context = {}, parentId, attemptId) {
     const target = sink;
     if (!target)
         return NOOP;
+    const includeDetailedOutput = detailedOutput;
     const id = randomUUID();
     const correlatedAttemptId = attemptId ?? parentId ?? id;
     const startedAtMs = performance.now();
     const record = (event, fields = {}) => {
         try {
-            const safe = Object.fromEntries(Object.entries({ ...context, ...fields }).map(([key, value]) => [
+            const safe = Object.fromEntries(Object.entries({ ...context, ...fields })
+                .filter(([key]) => includeDetailedOutput ||
+                (key !== 'stdout' && (key !== 'stderr' || fields.stderrComplete === true)))
+                .map(([key, value]) => [
                 key,
-                key !== 'signal' && SENSITIVE_KEY.test(key)
-                    ? '****'
-                    : typeof value === 'string'
-                        ? sanitizeSshDiagnosticText(value)
-                        : value,
+                key === 'alias' && typeof value === 'string'
+                    ? `host-${createHash('sha256').update(value).digest('hex').slice(0, 16)}`
+                    : key !== 'signal' && SENSITIVE_KEY.test(key)
+                        ? '****'
+                        : typeof value === 'string'
+                            ? sanitizeSshDiagnosticText(value, true)
+                            : value,
             ]));
             target.info(`[SshDiagnostic] ${JSON.stringify({
                 ...safe,

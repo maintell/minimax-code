@@ -66,6 +66,10 @@ async function runOwnerGates(ctx, options) {
         // that the gate must not silently disappear if a wiring step is missed.
         return 'deny';
     }
+    if (options.readOnlyOwnerCheck) {
+        const existing = await options.ownerStore.getOwner(ctx.clientName);
+        return existing?.ownerSenderId === ctx.senderId ? 'allow' : 'deny';
+    }
     const decision = await options.ownerStore.checkAndBootstrap(ctx.clientName, ctx.senderId, undefined);
     return decision === 'deny' ? 'deny' : 'allow';
 }

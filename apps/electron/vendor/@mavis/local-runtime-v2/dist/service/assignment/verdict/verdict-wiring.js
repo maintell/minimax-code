@@ -1,12 +1,20 @@
-import { VERDICT_REVIEW_GAVE_UP, VERDICT_REVIEW_RELEASED, verdictReviewTimedOut, verdictUnreadTimedOut, } from '../../coordinator-text/index.js';
+import { VERDICT_REVIEW_GAVE_UP, verdictReviewTimedOut, verdictUnreadTimedOut, } from '../../coordinator-text/index.js';
 import { parseVerdict, } from '../../session-system/index.js';
 import { deliveredArtifacts, } from '../contracts.js';
 import { underReviewBy } from '../state/assignment-status-facts.js';
-import { claimStoredVerdict, recordVerdict, startVerdictReview, verdictGateBlock, } from './verdict-gate.js';
+import { claimStoredVerdict, conclusionNotRecorded, recordVerdict, startVerdictReview, verdictGateBlock, } from './verdict-gate.js';
+import { giveUpReason } from './review-give-up.js';
 /** An error carrying the code the assignment tools report it under. */
 function coded(message, code) {
     return Object.assign(new Error(message), { code });
 }
+/**
+ * Why a task whose review the user stopped may not be concluded on Bunny's own reading, and the
+ * one way through. Shared by the check that refuses a batch and the refusal a write still finds.
+ */
+const STOPPED_REVIEW_NOTE = 'The user stopped that review, so do not re-check it or conclude it on your own. ' +
+    'Only when the user asks you to re-check it and conclude: re-check it, then submit ' +
+    'that item again with user_asked_recheck set to true.';
 /** Every verdict write, and the conclusion a gated task closes through. */
 export class AssignmentVerdictWiring {
     host;
@@ -104,6 +112,7 @@ export class AssignmentVerdictWiring {
                 reportKey: reviewTask.reportKey,
                 reason: input.reason,
                 at: input.at,
+                ...(input.stopped === true ? { stopped: true } : {}),
             });
             if (!abandoned)
                 return false;
@@ -176,27 +185,76 @@ export class AssignmentVerdictWiring {
         });
     }
     /**
-     * Closes the exact report Bunny is reviewing now, keeping its conclusion and delivered files.
+     * Why this task's conclusion is held because the user stopped its review, or undefined when it
+     * is not held. The one place that rule is decided: the check that refuses a whole batch before
+     * it writes anything, and the write itself, both read it from here.
      *
-     * Says what it did rather than returning nothing: a task whose review link is not the report
-     * under review, or that carries no review at all, has nothing this can close, and the caller
-     * has to be able to tell that apart from a closure that landed.
+     * A review the user stopped is theirs to restart: Bunny neither re-checks it nor concludes the
+     * task from its own reading, exactly as the prompt tells it. Saying so beats returning nothing,
+     * which would read as a conclusion that landed.
+     *
+     * The user asking for it is the one thing that changes that, and it arrives as an explicit
+     * statement on the conclusion rather than as anything inferred here: the difference between
+     * "the user asked" and "Bunny decided to" is not something the task graph can tell, and a
+     * stopped review is exactly the case where guessing it wrong closes a task the user deliberately
+     * stopped checking. The closure still records `reReviewed`, so a conclusion that went through
+     * this door reads as Bunny's own re-check.
+     */
+    stoppedReviewBlock(assignment, userAskedRecheck) {
+        if (assignment?.reviewError?.stopped !== true)
+            return undefined;
+        return userAskedRecheck ? undefined : STOPPED_REVIEW_NOTE;
+    }
+    /** Whether this conclusion is refused for a stopped review; logs the door the user's request opened. */
+    stoppedReviewHolds(result, assignment) {
+        const asked = result.userAskedRecheck === true;
+        if (this.stoppedReviewBlock(assignment, asked) !== undefined)
+            return true;
+        if (assignment?.reviewError?.stopped !== true)
+            return false;
+        this.host.options.logger.warn({ sessionId: result.sessionId }, 'Concluding a task whose review the user stopped, on the user\u2019s own request');
+        return false;
+    }
+    /**
+     * Closes a task through the report Bunny is reviewing now, or through Bunny's own re-check of
+     * one whose dispatched review gave up, keeping its conclusion and delivered files.
+     *
+     * Says what it did rather than returning nothing: a task nobody put under review has nothing
+     * this can close, and the caller has to tell that apart both from a closure that landed and
+     * from a write that lost a race.
      */
     closeReviewed(result, callerSessionId) {
         return this.host.serialize(async () => {
             const { sessionId, reportKey } = result;
             const assignment = await this.host.options.tasks.get(sessionId);
-            const gateReleased = assignment?.verdictGateReleased !== undefined;
             if (assignment?.completion)
-                return { outcome: 'already-closed', gateReleased };
-            if (!assignment?.review || !underReviewBy(assignment, callerSessionId, reportKey))
-                return { outcome: 'not-written', gateReleased };
+                return { outcome: 'already-closed' };
+            if (this.stoppedReviewHolds(result, assignment))
+                return { outcome: 'review-stopped' };
+            // A review that gave up left no link to close through, on either path: the report path
+            // dropped `review` when it wrote `reviewError`, and the verdict path never writes one at
+            // all. Bunny re-checking the delivered work itself is the review that was owed — the
+            // dispatched one never ran — so it may conclude here, and the closure says the conclusion
+            // is its own reading rather than the review task's.
+            //
+            // `reviewError` alone decides that, not `verdictGateReleased`. The two are written together,
+            // but only `reviewError` is the reason the panel shows a task waiting for the user, and only it is
+            // dropped when a later report arrives. A released gate that outlived its reason would
+            // otherwise close a task the panel says is fine as Bunny's own re-check, with nothing on the
+            // card telling the user a review had given up at all. With no reason left, this task reads
+            // like any other nobody put under review.
+            const reReview = assignment?.reviewError !== undefined;
+            const underReview = assignment?.review !== undefined && underReviewBy(assignment, callerSessionId, reportKey);
+            // A task nobody put under review has no conclusion of this kind to write.
+            if (!underReview && !reReview)
+                return { outcome: 'not-written' };
             const closed = await this.host.options.tasks.finishReview(sessionId, {
                 completion: {
                     state: 'completed',
                     by: 'assigner',
                     at: this.host.options.nowMs(),
                     reason: 'review_passed',
+                    ...(underReview ? {} : { reReviewed: true }),
                     summary: result.summary,
                     ...(await deliveredArtifacts(this.host.options.assets, sessionId)),
                 },
@@ -204,42 +262,45 @@ export class AssignmentVerdictWiring {
                 result: 'passed',
             });
             if (!closed?.completion)
-                return { outcome: 'not-written', gateReleased };
+                return { outcome: 'write-failed' };
             this.host.mark(sessionId);
-            return { outcome: 'written', gateReleased };
+            return { outcome: 'written' };
         });
     }
     /**
      * Writes every conclusion of a validated batch.
      *
-     * A conclusion that wrote nothing used to read as success while the task stayed open for
-     * good, with nothing to tell the caller it had. Two things can make that happen, and both
-     * are errors now, naming the tasks:
+     * Every conclusion now has somewhere to land, so the only failure left is losing a race with
+     * something that closed the task in between: a conclusion that wrote nothing used to read as
+     * success while the task stayed open for good, and it is an error naming the tasks again.
      *
-     * - a gated task whose closure the gate refused;
-     * - a task whose verdict gate was released. That task never carries `assignment.review` —
-     *   the verdict path does not write one — so once the gate is gone it falls into the branch
-     *   that has no report to close, and would report success having written nothing. This is
-     *   the path the gate's own give-up reasons take, not a rare combination.
-     *
-     * A task that is already closed, or that no review was ever dispatched for, is left exactly
-     * as it was: repeating a conclusion is not a failure, and a task nobody put under review has
-     * no conclusion of this kind to write.
+     * A task that is already closed, and one no review was ever dispatched for, are left exactly
+     * as they were: repeating a conclusion is not a failure, and a task nobody put under review
+     * has no conclusion of this kind to write.
      */
     async recordConclusions(results, gated, callerSessionId) {
-        const unrecorded = [];
+        const failed = [];
+        const stopped = [];
         for (const result of results) {
             if (gated.has(result.sessionId)) {
                 if (!(await this.closeGated(result)))
-                    unrecorded.push(result.sessionId);
+                    failed.push(result.sessionId);
                 continue;
             }
-            const { outcome, gateReleased } = await this.closeReviewed(result, callerSessionId);
-            if (outcome === 'not-written' && gateReleased)
-                unrecorded.push(result.sessionId);
+            const { outcome } = await this.closeReviewed(result, callerSessionId);
+            if (outcome === 'write-failed')
+                failed.push(result.sessionId);
+            if (outcome === 'review-stopped')
+                stopped.push(result.sessionId);
         }
-        if (unrecorded.length)
-            throw coded(`No conclusion was recorded for: ${unrecorded.join(', ')}`, 'ASSIGNMENT_CONCLUSION_NOT_RECORDED');
+        // A race-only fallback: the check before the batch writes already refused a stopped review,
+        // so reaching here means the task changed in between. Named apart from a write that lost a
+        // race, because re-submitting this one the same way only repeats the refusal — the way out is
+        // the user's request on the item, not another try.
+        if (stopped.length)
+            throw conclusionNotRecorded(stopped, STOPPED_REVIEW_NOTE);
+        if (failed.length)
+            throw conclusionNotRecorded(failed);
     }
     /**
      * A verdict-gated task concludes through the gate, not through a report Bunny happened to
@@ -487,11 +548,15 @@ export class ReportVerdictWiring {
     }
     /** Releases one gate with a reason whose first line is written for the user. */
     async releaseVerdictGate(sessionId, reviewTaskId, cause) {
+        // A review the user stopped does not owe Bunny a re-check, so it neither offers one nor
+        // lets a conclusion through on Bunny's own reading.
+        const stopped = cause === 'session.abort';
         await this.port?.abandon({
             sessionId,
             reviewTaskId,
-            reason: `${this.gaveUpHeadline(cause)}；${VERDICT_REVIEW_RELEASED}`,
+            reason: giveUpReason(this.gaveUpHeadline(cause), stopped),
             at: this.host.options.nowMs(),
+            ...(stopped ? { stopped: true } : {}),
         });
     }
     gaveUpHeadline(cause) {

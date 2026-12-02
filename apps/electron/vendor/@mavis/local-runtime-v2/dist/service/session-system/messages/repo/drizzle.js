@@ -54,6 +54,9 @@ class DrizzleMessageRepository {
         this.nowMs = options.nowMs ?? Date.now;
         this.writes = options.writeObservers ?? new MessageWriteObservers();
     }
+    watchWrites(sessionId, listener) {
+        return this.writes.watch(sessionId, listener);
+    }
     async get(sessionId, msgId) {
         this.ensureReady(sessionId);
         const db = this.options.db;

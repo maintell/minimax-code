@@ -1,11 +1,13 @@
+import { BUNNY_AGENT_NAME } from '@mavis/shared/agent-avatar';
 import { parsePluginMentions } from '@mavis/shared/plugin-mention';
-import { arrivedThroughChannel, createSecretFreeTurnAssemblyContext, } from '../assembly-context.js';
+import { createSecretFreeTurnAssemblyContext, isComputerUseDefaultEligible, } from '../assembly-context.js';
 import { createCanonicalAgentHostUserInput } from '../canonical-user-input.js';
 import { detectReferencedOfficialHostCapabilityPlugins, findTrustedHostCapabilityPlugin, } from '../assembly/local-turn-plugin-capabilities.js';
 import { captureAgentHostSession } from './session-read.js';
+import { COMPUTER_USE_GRANT_POLICY, computerUseGrantSource, computerUseInheritanceParent, isChannelTurn, } from './computer-use-grant-policy.js';
 import { copyCanonicalHistoryForPiCompatibility } from '../history/canonical-history-validation.js';
 import { readSessionAgentExecutionSnapshot } from './session-agent-execution-snapshot.js';
-import { continuationRunnerHistory, pendingToolCallRunnerHistory, } from '../history/continuation-history.js';
+import { continuationRunnerHistory, interruptedToolCallRunnerHistory, pendingToolCallRunnerHistory, settlesInterruptedToolCalls, } from '../history/continuation-history.js';
 export class AgentExecutionSnapshotNotFoundError extends Error {
     agentName;
     name = 'AgentExecutionSnapshotNotFoundError';
@@ -32,8 +34,12 @@ export class AgentEventAssociationError extends Error {
  */
 export class TurnPreflight {
     dependencies;
-    constructor(dependencies) {
+    computerUseGrantPolicy;
+    constructor(dependencies, 
+    /** Injected only by tests; production always runs {@link COMPUTER_USE_GRANT_POLICY}. */
+    computerUseGrantPolicy = COMPUTER_USE_GRANT_POLICY) {
         this.dependencies = dependencies;
+        this.computerUseGrantPolicy = computerUseGrantPolicy;
     }
     async prepare(input, desktopCapabilities) {
         const logContext = {
@@ -70,10 +76,20 @@ export class TurnPreflight {
             referenced: referencedComputerUsePlugins.length > 0,
             runtimeFacts: this.dependencies.turnRuntimeFacts,
             session,
+            policy: this.computerUseGrantPolicy,
+            agent: snapshot,
         });
         const agent = freezeTurnExecutionSnapshot(freezeExecutionOwner(snapshot), {
             runtimeFacts: turnRuntimeFacts,
             selected: selected.active,
+            grantSource: resolveComputerUseGrantSource({
+                capabilities: desktopCapabilities,
+                request: input,
+                referencedPlugins: referencedComputerUsePlugins,
+                runtimeFacts: this.dependencies.turnRuntimeFacts,
+                session,
+                policy: this.computerUseGrantPolicy,
+            }),
         });
         const history = await observeAgentTurnSetupStage(this.dependencies.logger, logContext, 'history_read', () => this.dependencies.history.read(input.lease.sessionId));
         const runnerHistory = resolveRunnerHistory(input.request, history);
@@ -119,11 +135,19 @@ export class TurnPreflight {
 function resolveRunnerHistory(request, history) {
     if (request.executionMode !== 'continuation')
         return history;
-    return request.continuation?.resumeFrom === 'pending-tool-calls'
-        ? pendingToolCallRunnerHistory(history)
-        : continuationRunnerHistory(history, {
-            ...(request.continuationAfterFailedTurn ? { previousTurnFailed: true } : {}),
-        });
+    if (request.continuation?.resumeFrom === 'pending-tool-calls') {
+        return pendingToolCallRunnerHistory(history);
+    }
+    const continuation = request.continuation;
+    const context = {
+        ...(request.continuationAfterFailedTurn ? { previousTurnFailed: true } : {}),
+        ...(continuation?.interruptedToolCalls && continuation.fromCompactionSummary
+            ? { compactedInTurn: true }
+            : {}),
+    };
+    return settlesInterruptedToolCalls(request, history.messages)
+        ? interruptedToolCallRunnerHistory(history, context)
+        : continuationRunnerHistory(history, context);
 }
 function replaceRetryContinuationPrompt(input, preparation) {
     const prompt = preparation.retryContinuationPrompt;
@@ -198,10 +222,7 @@ async function resolveTaskComputerUseSelection(input) {
     if (!input.runtimeFacts?.resolveComputerUseSelection)
         return { active: explicitSelection };
     const selection = requestSelection === false || explicitSelection ? { selection: explicitSelection } : {};
-    const selected = await input.runtimeFacts.resolveComputerUseSelection({
-        sessionId: input.request.lease.sessionId,
-        ...selection,
-    });
+    const selected = await resolveSessionOrInheritedSelection(input, input.runtimeFacts.resolveComputerUseSelection.bind(input.runtimeFacts), selection);
     if (selected || requestSelection === false)
         return { active: selected };
     if (!isComputerUseDefaultEligible(input.session, input.request.request) ||
@@ -223,6 +244,13 @@ function computerUseSelectionAdmission(input) {
     }) !== undefined;
     if (!trustedEnabled)
         return { allowed: false, referenced: false };
+    // Security, Bunny only: a Bunny IM message never uses the Session's saved selection, the default
+    // or an explicit flag; a task the user wants on the desktop gets it through a verified grant
+    // (computer-use-grant-policy.ts). Every other Agent's IM Turn keeps the rule it had before Bunny
+    // shipped (the checks below), so this branch changes nothing outside Bunny.
+    if (isBunnyExecutionOwner(input.agent) && isChannelTurn(input.request.request)) {
+        return { allowed: false, referenced: false };
+    }
     if (!input.runtimeFacts?.snapshot().computerUseRequiresInteractiveTurn) {
         return { allowed: true, referenced: input.referenced };
     }
@@ -237,18 +265,56 @@ function computerUseSelectionAdmission(input) {
         referenced: input.referenced && canonicalReference,
     };
 }
-// Positive admission only: background producers can target ordinary sessions too.
-function isComputerUseDefaultEligible(session, request) {
-    return (session.sessionKind === 'conversation' &&
-        !session.originCronId &&
-        session.visibility !== 'hidden' &&
-        !session.archived &&
-        (request.executionMode === 'continuation'
-            ? request.provenance.source === 'turn-continuation'
-            : request.provenance.source === 'api') &&
-        !arrivedThroughChannel(request) &&
-        !request.input.origin &&
-        !request.input.queuedMessages?.some((message) => message.origin));
+/**
+ * The Turn runs the built-in Bunny. Read from the execution snapshot because preflight resolves
+ * Computer Use before the profile is rendered. A mistaken match would only apply Bunny's stricter
+ * IM rule, never loosen one.
+ */
+function isBunnyExecutionOwner(agent) {
+    const owner = agent.executionOwnerName ?? agent.agentName;
+    return owner === BUNNY_AGENT_NAME && agent.metadata?.creationSource === 'builtin';
+}
+/**
+ * This Session's own selection; failing that, and unless the request clears it, the selection its
+ * parent already holds when the policy lets a sub-Agent inherit it.
+ */
+async function resolveSessionOrInheritedSelection(input, resolve, selection) {
+    const own = await resolve({ sessionId: input.request.lease.sessionId, ...selection });
+    if (own || input.request.request.input.computerUse?.enable === false)
+        return own;
+    const parentSessionId = computerUseInheritanceParent(input.session, input.policy);
+    return parentSessionId ? resolve({ sessionId: parentSessionId }) : false;
+}
+/**
+ * Which grant path, if any, lets this Turn hand Computer Use on to a task it dispatches
+ * (`assignment_create` / `assignment_send` with `computer_use`). See
+ * computer-use-grant-policy.ts for the two paths. Independent of this Session's own selection and
+ * of the conversation default, so neither is ever handed on by itself. Host preconditions: the
+ * trusted Plugin is enabled, Settings is on, the host can save a selection, and its Binding does
+ * not require an interactive Turn (such a host never authorizes task children).
+ */
+function resolveComputerUseGrantSource(input) {
+    const facts = input.runtimeFacts;
+    const pluginId = facts?.computerUsePluginId;
+    if (!facts?.resolveComputerUseSelection || pluginId === undefined)
+        return undefined;
+    const snapshot = facts.snapshot();
+    if (!snapshot.computerUseGloballyEnabled || snapshot.computerUseRequiresInteractiveTurn) {
+        return undefined;
+    }
+    const trusted = findTrustedHostCapabilityPlugin({
+        capabilities: input.capabilities,
+        capability: 'computer-use',
+        pluginId,
+    });
+    if (!trusted)
+        return undefined;
+    return computerUseGrantSource({
+        session: input.session,
+        request: input.request.request,
+        pluginId,
+        intentMentioned: input.referencedPlugins.includes(trusted.name),
+    }, input.policy);
 }
 /** Materializes the behaviour owner so every later stage reads one frozen value. */
 function freezeExecutionOwner(agent) {
@@ -256,6 +322,10 @@ function freezeExecutionOwner(agent) {
 }
 function freezeTurnExecutionSnapshot(agent, input) {
     const computerUseActive = input.runtimeFacts?.computerUseGloballyEnabled === true && input.selected;
-    return { ...agent, computerUseActive };
+    return {
+        ...agent,
+        computerUseActive,
+        ...(input.grantSource ? { computerUseGrantSource: input.grantSource } : {}),
+    };
 }
 //# sourceMappingURL=turn-preflight.js.map

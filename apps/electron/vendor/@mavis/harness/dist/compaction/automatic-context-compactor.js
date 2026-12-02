@@ -1,11 +1,10 @@
 import { randomUUID } from 'node:crypto';
-import { DEFAULT_COMPACTION_SETTINGS } from '@earendil-works/pi-coding-agent/compaction';
 import { hasThinkingPrefixBinding, } from '@mavis/agent-core/pi-turn-runner';
 import { resolveCompactionTokenBudget } from '@mavis/context-manager';
 import { compactContext, } from './algorithm/compact-context.js';
 import { checkpointGenerationObservers, createCheckpointSession, } from './execution/checkpoint-provider.js';
 import { resolveCheckpointSharedPrefix } from './execution/checkpoint-shared-prefix.js';
-import { checkpointMaxOutputTokens } from './execution/checkpoint-prompt.js';
+import { checkpointFactsFromCompactionInput } from './execution/checkpoint-model-facts.js';
 import { createLocalContextFootprintMeasurer, PAIRED_FOOTPRINT_SOURCE, } from './execution/local-context-footprint.js';
 import { ContextUsageAnchorState } from './execution/usage-anchor.js';
 export class AutomaticContextCompactor {
@@ -198,16 +197,17 @@ async function openAutomaticCheckpoint(input, hooks, providerInputLimit, context
     if (!input.streamFn) {
         throw new TypeError('Automatic context compaction requires streamFn.');
     }
+    const checkpoint = checkpointFactsFromCompactionInput(input, providerInputLimit);
     const session = await createCheckpointSession({
         projectRequestMessages: context.projectRequestMessages,
-        model: input.model,
+        model: checkpoint.model,
         streamFn: input.streamFn,
         thinkingLevel: input.thinkingLevel,
-        providerInputLimit,
-        maxOutputTokens: checkpointMaxOutputTokens(DEFAULT_COMPACTION_SETTINGS.reserveTokens, input.maxTokens ?? input.model.maxTokens, input.model.contextWindow),
-        ...(input.maxSerializedInputBytes === undefined
+        providerInputLimit: checkpoint.providerInputLimit,
+        maxOutputTokens: checkpoint.maxOutputTokens,
+        ...(checkpoint.maxSerializedInputBytes === undefined
             ? {}
-            : { maxSerializedInputBytes: input.maxSerializedInputBytes }),
+            : { maxSerializedInputBytes: checkpoint.maxSerializedInputBytes }),
         ...(input.apiKey === undefined ? {} : { apiKey: input.apiKey }),
         ...(input.headers === undefined ? {} : { headers: input.headers }),
         ...(input.payloadTransform === undefined ? {} : { payloadTransform: input.payloadTransform }),

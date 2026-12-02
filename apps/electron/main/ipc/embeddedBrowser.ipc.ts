@@ -2,7 +2,6 @@ import { trustedPreviewHost, validPreviewTarget, validPreviewBounds } from "./pr
 import { getDesktopConfig } from "./storage.ipc";
 import { ipcMain, BrowserWindow, nativeImage, clipboard } from "electron";
 import { withTimeout, BROWSER_TIMEOUTS, browserOperationFailure } from "@mavis/browser-core";
-import { LOCAL_DESKTOP_RUNTIME_ID } from "@mavis/shared/desktop-runtime";
 import { getActiveShortcutOverrides } from "@mavis/shared/keyboard-shortcuts";
 import { IPC_CHANNELS } from "../config/constants";
 import { isBrowserPreviewScope, isBrowserPreviewLayout, isBrowserDevicePreviewRequest } from "@mavis/shared/browser-device-preview";
@@ -210,8 +209,8 @@ export function setupEmbeddedBrowserIPC() {
     if (!terminalObserverWired) {
         terminalObserverWired = true;
         getTerminalManager().addDataObserver((event) => {
-            if (event.runtimeId === LOCAL_DESKTOP_RUNTIME_ID)
-                getLocalServerRegistry().ingest(event);
+            // The registry places each address on the Runtime whose terminal printed it.
+            getLocalServerRegistry().ingest(event);
         });
     }
     ipcMain.handle(IPC_CHANNELS.EMBEDDED_BROWSER_COMMENT_BRIDGE_EVENT, (event, envelope) => manager.handleCommentBridgeEvent(event.sender, envelope));
@@ -229,7 +228,7 @@ export function setupEmbeddedBrowserIPC() {
             bounds: normalizeBounds(params?.bounds),
         });
         // The invoking renderer is the window that hosts the FilePanel browser
-        // viewport — attach the WebContentsView there (works for main/archon).
+        // viewport — host the Browser webview there (works for main/archon).
         manager.setHostWindow(BrowserWindow.fromWebContents(event.sender), event.sender.id, getHostZoomFactor(event));
         const viewport = normalizeRendererViewport(params?.viewport);
         const bounds = normalizeBounds(params?.bounds);
@@ -334,21 +333,6 @@ export function setupEmbeddedBrowserIPC() {
             tabId: params.tabId,
         });
     });
-    ipcMain.handle(IPC_CHANNELS.EMBEDDED_BROWSER_SET_NATIVE_OVERLAY_OCCLUSION, async (_event, params) => {
-        const raw = params && typeof params === 'object' ? params : {};
-        const leaseId = typeof raw.leaseId === 'string' ? raw.leaseId.trim() : '';
-        if (!leaseId)
-            return { success: false, error: 'leaseId is required' };
-        if (leaseId.length > 200)
-            return { success: false, error: 'leaseId is too long' };
-        if (typeof raw.active !== 'boolean') {
-            return { success: false, error: 'active must be a boolean' };
-        }
-        if (raw.policy !== undefined && raw.policy !== 'blocking' && raw.policy !== 'resize') {
-            return { success: false, error: 'Invalid native overlay policy' };
-        }
-        return manager.setNativeOverlayOcclusion(leaseId, raw.active, raw.policy ?? 'blocking');
-    });
     ipcMain.handle(IPC_CHANNELS.EMBEDDED_BROWSER_HIDE, async (_event, params) => {
         const layoutCommandId = issueLayoutCommandId();
         return manager.hide({
@@ -438,7 +422,6 @@ export function setupEmbeddedBrowserIPC() {
         }
         return manager.takeOverAgentControl(sessionId, tabId);
     });
-    ipcMain.handle(IPC_CHANNELS.EMBEDDED_BROWSER_SET_TAKEOVER_PILL_APPEARANCE, async (_event, appearance) => manager.setTakeoverPillAppearance(appearance));
     ipcMain.handle(IPC_CHANNELS.EMBEDDED_BROWSER_CONSUME_PENDING_REVEAL, async (_event, params) => {
         const record = params && typeof params === 'object' ? params : {};
         const sessionId = typeof record.sessionId === 'string' ? record.sessionId.trim() : '';
@@ -475,6 +458,11 @@ export function setupEmbeddedBrowserIPC() {
     ipcMain.handle(IPC_CHANNELS.EMBEDDED_BROWSER_SET_COMMENT_MODE, async (_event, params) => {
         const palette = normalizeCommentThemePalette(params?.palette);
         const strings = normalizeCommentStrings(params?.strings);
+        if (params &&
+            'modeId' in params &&
+            (typeof params.modeId !== 'string' || !params.modeId || params.modeId.length > 128)) {
+            return { success: false, error: 'Invalid annotation mode ID' };
+        }
         // Only a missing field opts into legacy full-page handling.
         // Explicit malformed values must never widen the operation.
         let selectiveKeys;
@@ -487,6 +475,7 @@ export function setupEmbeddedBrowserIPC() {
         }
         return manager.setCommentMode(Boolean(params?.enabled), typeof params?.placeholder === 'string' ? params.placeholder : undefined, {
             clearComments: Boolean(params?.clearComments),
+            ...(typeof params?.modeId === 'string' ? { modeId: params.modeId } : {}),
             ...(params?.selectionMode === 'dom_node' || params?.selectionMode === 'free_rect'
                 ? { selectionMode: params.selectionMode }
                 : {}),
@@ -605,7 +594,6 @@ export function setupEmbeddedBrowserIPC() {
             : {}),
     }));
     ipcMain.handle(IPC_CHANNELS.EMBEDDED_BROWSER_OPEN_EXTERNAL, async (_event, params) => openEmbeddedBrowserExternally(normalizeBrowserTarget(params)));
-    ipcMain.handle(IPC_CHANNELS.EMBEDDED_BROWSER_CAPTURE_FRAME, async (_event, params) => manager.captureFrame(normalizeBrowserTarget(params)));
     ipcMain.handle(IPC_CHANNELS.EMBEDDED_BROWSER_LIST_LOCAL_SERVERS, async (_event, params) => ({
         success: true,
         servers: await getLocalServerRegistry().list(typeof params?.sessionId === 'string' ? params.sessionId : null),

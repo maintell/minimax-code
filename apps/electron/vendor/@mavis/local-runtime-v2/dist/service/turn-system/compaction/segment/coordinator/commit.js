@@ -64,6 +64,7 @@ export class SegmentCommits {
                 ...generatedFields(generated),
                 outcome: 'failed',
                 reason: prepared.reason,
+                stopReason: generated.response.stopReason,
                 background: true,
                 failureCount: state.failures,
                 ...(prepared.sizeTokens ? { sizeTokens: prepared.sizeTokens } : {}),

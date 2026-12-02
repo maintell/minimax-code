@@ -29,7 +29,7 @@ export async function showDialogWithoutOverlay(parentWindow, dialogFn) {
 }
 /**
  * 根据 webContents 获取所属的 BrowserWindow
- * 支持主窗口和 WebContentsView
+ * 支持主窗口、Browser / Mini App 的 webview guest，以及 PPT 预览等 WebContentsView
  */
 export function getWindowFromEvent(event) {
     const guestOwner = browserGuestRegistry.owner(event.sender);
@@ -42,7 +42,7 @@ export function getWindowFromEvent(event) {
     if (senderWindow) {
         return senderWindow;
     }
-    // 如果 sender 是 WebContentsView，尝试获取其父窗口
+    // 如果 sender 是 PPT 预览等 WebContentsView，尝试获取其父窗口
     // WebContentsView 的 webContents 没有直接关联 BrowserWindow
     // 但我们可以遍历所有窗口找到包含这个 webContents 的窗口
     const allWindows = BrowserWindow.getAllWindows();

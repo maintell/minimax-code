@@ -71,6 +71,12 @@ export const APP_SERVER_DESKTOP_SERVICE_CAPABILITIES = {
  */
 export const APP_SERVER_FEATURE_PROJECT_ICON_UPDATE = 'project.icon.update';
 /**
+ * Chunked workspace file saves through DesktopService `BeginWorkspaceFileUpload` and friends,
+ * for files that do not fit one request. Desktop reads the same value as
+ * `RUNTIME_FEATURE_WORKSPACE_FILE_CHUNKED_UPLOAD`; without it Desktop keeps `SaveWorkspaceFile`.
+ */
+export const APP_SERVER_FEATURE_WORKSPACE_FILE_CHUNKED_UPLOAD = 'workspace.file.chunked-upload';
+/**
  * Per-Session advisor model selection through DesktopService `SelectAdvisorModel`,
  * `ListModelsResp.advisor` and `SessionInfoView.advisor`. Declared only when the
  * app-server's package ships the advisor (`beta.advisor`), so it is not
@@ -79,10 +85,47 @@ export const APP_SERVER_FEATURE_PROJECT_ICON_UPDATE = 'project.icon.update';
  */
 export const APP_SERVER_FEATURE_SESSION_ADVISOR = 'session.advisor';
 /**
+ * AskUser v2: `ask_user` creates sync/async questionnaires (countdown, Goal auto-select) instead
+ * of ending the Turn. Desktop reads the same value as `RUNTIME_FEATURE_QUESTIONNAIRE_RESPONSE_MODE`.
+ */
+export const APP_SERVER_FEATURE_QUESTIONNAIRE_RESPONSE_MODE = 'questionnaire.response-mode';
+/**
+ * LLM Context Inspector through DesktopService `GetLlmContextCapture` and friends; captured
+ * context stays on the SSH host. Desktop reads the same value as
+ * `RUNTIME_FEATURE_LLM_CONTEXT_INSPECTOR`.
+ */
+export const APP_SERVER_FEATURE_LLM_CONTEXT_INSPECTOR = 'llm-context.inspector';
+/**
+ * In-conversation plugin recommendation (`search_plugins` / `request_plugin`) whose cards install
+ * and connect on the SSH host. Desktop reads the same value as
+ * `RUNTIME_FEATURE_PLUGIN_RECOMMENDATION`.
+ */
+export const APP_SERVER_FEATURE_PLUGIN_RECOMMENDATION = 'plugin.recommendation';
+/**
+ * Agent-written model access extensions (authoring tool and Skill, consent requests, relist) on
+ * the SSH host. Desktop reads the same value as `RUNTIME_FEATURE_MODEL_ACCESS_AUTHORING`.
+ */
+export const APP_SERVER_FEATURE_MODEL_ACCESS_AUTHORING = 'model-access.authoring';
+/**
+ * Memory V2 on the SSH host: the store lives under that host's dataDir, recall, capture and the
+ * memory tools run there, and the per-Session memory policy (`/memory`) controls them. Desktop
+ * reads the same value as `RUNTIME_FEATURE_MEMORY_V2`; an older host without it never assembles
+ * Memory V2, so Desktop does not offer `/memory` for it as if it worked.
+ */
+export const APP_SERVER_FEATURE_MEMORY_V2 = 'memory.v2';
+/**
  * Additive business features declared in `initialize.capabilities.features`.
  * New features extend this list without changing the protocol version.
  */
-export const APP_SERVER_FEATURES = [APP_SERVER_FEATURE_PROJECT_ICON_UPDATE];
+export const APP_SERVER_FEATURES = [
+    APP_SERVER_FEATURE_PROJECT_ICON_UPDATE,
+    APP_SERVER_FEATURE_WORKSPACE_FILE_CHUNKED_UPLOAD,
+    APP_SERVER_FEATURE_QUESTIONNAIRE_RESPONSE_MODE,
+    APP_SERVER_FEATURE_LLM_CONTEXT_INSPECTOR,
+    APP_SERVER_FEATURE_PLUGIN_RECOMMENDATION,
+    APP_SERVER_FEATURE_MODEL_ACCESS_AUTHORING,
+    APP_SERVER_FEATURE_MEMORY_V2,
+];
 /**
  * Remote Computer Use on the SSH host. Declared only when the app-server
  * process owns a Computer Use client (macOS / Windows), so it is not part of

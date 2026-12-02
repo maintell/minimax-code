@@ -1,7 +1,9 @@
 import { createBoundedLogStorage } from "./bounded-log-storage.js";
 import path from "path";
+import { app } from "electron";
 import electronLog from "electron-log";
 import { isDev } from "../config";
+import { getPackagedLaunchSmokeLogsDir } from "../config/packaged-launch-smoke";
 import { installConsoleTransportEpipeGuard } from "./console-transport-guard";
 /**
  * Electron 主进程日志工具
@@ -32,6 +34,16 @@ import { installConsoleTransportEpipeGuard } from "./console-transport-guard";
 // 初始化 electron-log（如果 initialize 方法存在）
 if (typeof electronLog.initialize === 'function') {
     electronLog.initialize();
+}
+const internalSmokeLogsDir = getPackagedLaunchSmokeLogsDir();
+if (internalSmokeLogsDir) {
+    try {
+        app.setAppLogsPath(internalSmokeLogsDir);
+    }
+    catch {
+        // Best-effort in unit-test stubs without app.setAppLogsPath.
+    }
+    electronLog.transports.file.resolvePathFn = (variables) => path.join(internalSmokeLogsDir, variables.fileName ?? `main-${getDateString()}.log`);
 }
 // 控制台配置 - 始终输出到终端
 electronLog.transports.console.level = isDev ? 'debug' : 'info';

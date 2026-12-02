@@ -34,6 +34,10 @@ export class LocalWorkspaceIndexingRemoteClient {
             gateway ??= new LocalMatrixClient({
                 ...(options.baseUrl ? { baseUrl: options.baseUrl } : {}),
                 ...(dynamicAuthContext ? { authContext: dynamicAuthContext } : {}),
+                ...(options.authContextGetter ? { authContextGetter: options.authContextGetter } : {}),
+                ...(options.authContextInvalidator
+                    ? { authContextInvalidator: options.authContextInvalidator }
+                    : {}),
                 ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
                 routingContextGetter: options.routingContextGetter,
             });

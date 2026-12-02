@@ -1,7 +1,7 @@
 import { executionLocationLabel } from './execution-location.js';
 import { BUNNY_AGENT_NAME } from '../../bunny/index.js';
-import { escapeAssignmentData, FULL_REPLY_TOKENS, PREVIEW_EDGE_TOKENS, renderTaskReport as renderTaskReportText, replyOmissionLine, replyPreviewNote, REVIEW_FAILURE_CAUSE, REVIEW_STOPPED, reviewGaveUp, ROUND_INTERRUPTED_BY_RESTART, } from '../../coordinator-text/index.js';
-import { stoppedByRestart, } from '../../session-system/index.js';
+import { escapeAssignmentData, FULL_REPLY_TOKENS, PREVIEW_EDGE_TOKENS, renderTaskReport as renderTaskReportText, replyOmissionLine, replyPreviewNote, ROUND_INTERRUPTED_BY_RESTART, } from '../../coordinator-text/index.js';
+import { stoppedByRestart, stoppedByUser, } from '../../session-system/index.js';
 import { refusalCooldownMs } from '@mavis/agent-core/pi-turn-runner';
 import { ConversationTurnRejectedError } from '@mavis/conversation-contract';
 import { createDefaultTokenEstimator } from '@mavis/context-manager';
@@ -13,12 +13,7 @@ import { taskErrorReason } from '../state/task-error-reason.js';
 import { isVerdictGated } from '../verdict/verdict-gate.js';
 import { VerdictWakeDelivery } from '../verdict/verdict-wake.js';
 import { ReportVerdictWiring } from '../verdict/verdict-wiring.js';
-/**
- * A review that does not finish (its turn fails, or a restart interrupts it)
- * redelivers its report at most this many times. The count is persisted on the
- * assignment, so restarting the runtime does not reset it.
- */
-const MAX_REVIEW_RETRIES = 2;
+import { givenUpError, MAX_REVIEW_RETRIES, reviewErrorFor, reviewRetry, } from '../verdict/review-give-up.js';
 /**
  * The backstop for a report or review that an event should have moved on and
  * did not. Every few minutes the service looks for a finished task whose report
@@ -333,11 +328,13 @@ export class AssignmentReportService {
         const coordinator = await this.options.sessions.get(task.assignment.review.sessionId);
         if (coordinator?.status === 'started')
             return false;
-        const retry = this.reviewRetry(task, true);
+        const retry = this.reviewRetryFor(task, true);
         await this.options.tasks.finishReview(task.session.sessionId, {
             ...(retry.reviewRetries ? { reviewRetries: retry.reviewRetries } : {}),
             ...(retry.gaveUp
-                ? { reviewError: this.reviewError(task.assignment.review, { restart: true }) }
+                ? {
+                    reviewError: reviewErrorFor(task.assignment.review, { restart: true }, this.options.nowMs()),
+                }
                 : {}),
             clearReportedKey: retry.retry,
             result: 'failed',
@@ -500,7 +497,7 @@ export class AssignmentReportService {
         const success = event.type === 'session.finish';
         if (success && (await this.options.facts.status(task.session)).state !== 'completed')
             return;
-        const { retry, reviewRetries, gaveUp } = this.reviewRetry(task, event.type === 'session.error');
+        const { retry, reviewRetries, gaveUp } = this.reviewRetryFor(task, event.type === 'session.error');
         const sessionId = task.session.sessionId;
         if (await reviewConclusionHeld(assignment, success, sessionId, this.options.facts)) {
             await this.options.tasks.finishReview(sessionId, {
@@ -510,7 +507,7 @@ export class AssignmentReportService {
             this.onDelivered?.(sessionId);
             return;
         }
-        const reviewError = this.givenUp(review, event, gaveUp === true);
+        const reviewError = givenUpError(review, event, gaveUp === true, this.options.nowMs());
         await this.options.tasks.finishReview(sessionId, {
             ...(reviewRetries ? { reviewRetries } : {}),
             ...(success ? { completion: await this.reviewedCompletion(task) } : {}),
@@ -538,42 +535,12 @@ export class AssignmentReportService {
             ...(await deliveredArtifacts(this.options.assets, task.session.sessionId)),
         };
     }
-    /**
-     * Only an unfinished review is retried, a bounded number of times per report.
-     * The returned count is persisted with the assignment; a finished, stopped or
-     * exhausted review clears it. An exhausted one gives up: the task then waits
-     * for the user with the reason (R6.4).
-     */
-    reviewRetry(task, unfinished) {
-        const key = task.assignment.review.reportKey;
-        const spent = task.assignment.reviewRetries?.reportKey === key ? task.assignment.reviewRetries.count : 0;
-        if (unfinished && spent < MAX_REVIEW_RETRIES)
-            return { retry: true, reviewRetries: { reportKey: key, count: spent + 1 } };
-        if (!unfinished)
-            return { retry: false };
-        this.options.logger.warn({ sessionId: task.session.sessionId, reportKey: key }, 'Assignment review kept failing; the report waits for the user');
-        return { retry: false, gaveUp: true };
-    }
-    /** A stopped review gives up at once; an unfinished one once its retries are spent. */
-    givenUp(review, event, exhausted) {
-        if (event.type === 'session.abort')
-            return this.reviewError(review, { stopped: true });
-        if (!exhausted)
-            return undefined;
-        const error = event.type === 'session.error' ? event.payload.error : undefined;
-        return this.reviewError(review, error ? { error } : {});
-    }
-    /** Why the review gave up; the first line is written for the user. */
-    reviewError(review, failure) {
-        const detail = failure.error?.trim();
-        const headline = failure.stopped
-            ? REVIEW_STOPPED
-            : reviewGaveUp(reviewFailureCause(failure.restart === true, detail), MAX_REVIEW_RETRIES);
-        return {
-            reportKey: review.reportKey,
-            reason: detail ? `${headline}\n${detail}` : headline,
-            at: this.options.nowMs(),
-        };
+    /** The retry decision for one review attempt, logging once the retries are spent. */
+    reviewRetryFor(task, unfinished) {
+        const retry = reviewRetry(task.assignment, unfinished);
+        if (retry.gaveUp)
+            this.options.logger.warn({ sessionId: task.session.sessionId, reportKey: task.assignment.review.reportKey }, 'Assignment review kept failing; the report waits for the user');
+        return retry;
     }
     /** A retry of a review a refusal cool-down failed waits `cooldownMs` before it goes out. */
     async redeliver(sessionId, deliveredKey, cooldownMs) {
@@ -670,6 +637,9 @@ export class AssignmentReportService {
             state: signal.state,
             initiator,
             ...(signal.detail ? { detail: signal.detail } : {}),
+            ...(signal.state === 'stopped' && stoppedByUser(session)
+                ? { stoppedByUser: true }
+                : {}),
         };
         const spaceName = item.worklineId
             ? ((await this.options.worklines.list()).find((space) => space.id === item.worklineId)
@@ -795,9 +765,10 @@ export class AssignmentReportService {
                 reported: this.reported,
                 initiator: pending.item.initiator,
                 state: pending.item.state,
+                alreadyPending: true,
             }) &&
                 sameAssignment(task.assignment, pending.assignment))
-                current.push(pending);
+                current.push({ ...pending, assignment: task.assignment });
             else
                 batch.pending.delete(pending.item.sessionId);
         }
@@ -887,14 +858,6 @@ function reportRound(pending) {
         return {};
     return { round: { turnId: pending.turnId, state } };
 }
-/** What stopped a review, in the user's words. */
-function reviewFailureCause(restart, detail) {
-    if (restart)
-        return REVIEW_FAILURE_CAUSE.restart;
-    if (detail && /timed?\s*out|timeout|超时/i.test(detail))
-        return REVIEW_FAILURE_CAUSE.timeout;
-    return REVIEW_FAILURE_CAUSE.failed;
-}
 /** Holds a batch until `notBeforeMs`; a delivery already scheduled sooner is moved back. */
 function holdBatch(batch, notBeforeMs) {
     if ((batch.notBeforeMs ?? 0) >= notBeforeMs)
@@ -928,14 +891,23 @@ function reportKey(assignment, signal) {
     const error = (signal.detail ?? '').split(/\r?\n/)[0].trim().slice(0, 200);
     return `${signal.sessionId}:${assignedAt}:failed:${error}`;
 }
+function allowsReportAfterCompletion(completion, gate) {
+    if (!completion)
+        return true;
+    if (gate.initiator === 'user' && completion.reason === 'user_round')
+        return true;
+    return (gate.alreadyPending === true &&
+        gate.state === 'completed' &&
+        completion.state === 'completed' &&
+        completion.reason === 'user_marked');
+}
 /** An open task reports; so does the user's round that just closed it. */
 function canReport(task, gate) {
     if (!task || task.session.archived || !roundEnded(task.session, gate.state))
         return false;
     const assignment = task.assignment;
-    const completion = assignment.completion;
     return (assignment.reportBack === true &&
-        (!completion || (gate.initiator === 'user' && completion.reason === 'user_round')) &&
+        allowsReportAfterCompletion(assignment.completion, gate) &&
         assignment.lastReportedKey !== gate.key &&
         !gate.reported.has(gate.key));
 }
@@ -995,8 +967,11 @@ function renderTaskReport({ item, assignment, text, spaceName, assets }) {
         projectName: safe(item.projectName),
         sessionId: safe(item.sessionId),
         initiator: item.initiator,
+        markedCompleteByUser: assignment.completion?.reason === 'user_marked',
         ...(item.state === 'failed' ? { error: safe(taskErrorReason(item.detail ?? '')) } : {}),
-        ...(item.state === 'stopped' ? { stopped: true } : {}),
+        ...(item.state === 'stopped'
+            ? { stopped: item.stoppedByUser ? 'user' : 'other' }
+            : {}),
         goal: safe(assignment.goal ?? ''),
         criteria: (assignment.doneWhen ?? []).map(safe),
         finalReply: finalReply(text, item.sessionId).map(safe),

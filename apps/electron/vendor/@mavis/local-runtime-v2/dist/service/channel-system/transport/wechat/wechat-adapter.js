@@ -29,11 +29,15 @@ import { isUsableWeChatBinding, LocalWeChatChannelStore } from './wechat-store.j
 import { parseLocalWeChatEvent } from './inbound/wechat-events.js';
 import { decodeWeChatAttachmentKey, resolveWeChatAttachments, writeWeChatAttachmentFile, } from './inbound/wechat-attachment-support.js';
 import { decodeAttachmentKey, extractFileName, extractWeChatAttachmentRefs, guessMimeFromKind, readMediaBuffer, } from './inbound/wechat-attachments.js';
-import { readContextTokenFromCtx, readString, WECHAT_CDN_BASE_URL, } from './wechat-adapter-helpers.js';
+import { buildDownloadResolveContext, downloadScope, readString, WeChatContextTokenCache, WECHAT_CDN_BASE_URL, } from './wechat-adapter-helpers.js';
 import { LocalWeChatMonitorWire } from './inbound/wechat-monitor-wire.js';
 import { IDLE_CHANNEL_TRANSPORT, } from '../../ingress/channel-transport-status.js';
 import { formatPermissionText, parsePermissionCommand } from './wechat-permission.js';
-import { formatQuestionnaireText, parseNumberedReply, pendingShellRequest, } from './wechat-questionnaire.js';
+import { applyWeChatPendingDecision, formatQuestionnaireText, parseNumberedReply, rememberWeChatPending, } from './wechat-questionnaire.js';
+import { ChannelTypingGate, ImQuestionnaireAnswerEntryRegistry, questionnaireReplyTargetOf, resolveQuestionnaireCreatedAt, } from '../../interaction/questionnaire-answer-entry.js';
+import { restoreAnswerEntryFromRow } from '../../interaction/questionnaire-answer-entry-recovery.js';
+import { appendLostEntryNotice } from '../../interaction/questionnaire-display.js';
+import { acceptedReplyKeepsAnswerEntry, chatTextQuestionnaireReply, } from '../../interaction/questionnaire-contracts.js';
 import { imLogger as logger } from '@mavis/shared/local-runtime-logging/im-logger';
 /**
  * `LocalChannelPlatformAdapter` for WeChat. Each instance is bound to a
@@ -49,29 +53,25 @@ export class LocalWeChatChannelAdapter {
     sdk;
     cdnBaseUrl;
     nowMs;
+    answerEntries;
+    questionnaireStatePort;
     /** Pending questionnaires keyed by chatId so a reply can be parsed back. */
     pendingByChat = new Map();
     /**
-     * Last-seen `context_token` per chatId. iLink requires the inbound message's
-     * `context_token` to be echoed back on every outbound reply (the bot can
-     * only reply within an established context). The monitor wire calls
-     * {@link rememberContextToken} on every inbound USER message so the outbound
-     * path (`sendMessage` / `renderQuestionnaire`) can recover it via
-     * {@link recallContextToken} even when the runner reconstructs the
-     * `LocalChannelContext` and drops the per-message `contextToken` field.
-     * Without this fallback, outbound replies fail with
-     * `sendTextMessage: contextToken is required` (parity with historical
-     * `imGateway/platforms/wechat.ts` which carried the token via
-     * `MessageContext.platformSpecific.contextToken`).
+     * Last-seen `context_token` per chatId; iLink requires it on every outbound.
+     * See {@link WeChatContextTokenCache}.
      */
-    contextTokenByChat = new Map();
+    contextTokens = new WeChatContextTokenCache();
     /**
-     * Active typing-refresh timers keyed by chatId. iLink typing auto-clears
-     * after ~4s, so a turn-long indicator must re-send on a timer; we keep
-     * the timer here so {@link notifyTurnEnd} can stop it. Parity with
-     * historical `IMGatewayChannelClient.typingTimers`.
+     * Typing refresh plus the chats a waiting sync questionnaire holds silent.
+     * iLink typing auto-clears after ~4s, so a turn-long indicator re-sends on a
+     * timer; the gate owns that timer and this adapter only supplies the iLink
+     * push / cancel edges. Shared implementation with the Telegram adapter.
      */
-    typingTimers = new Map();
+    typingGate = new ChannelTypingGate({
+        push: (chatId, phase) => detach(this.pushTyping(chatId, phase)),
+        cancel: (chatId) => this.pushTypingCancel(chatId),
+    });
     /**
      * Long-poll wire — owns the `ILinkMonitor` instance and the
      * `WeixinMessage → runner.dispatchInbound` translation. Created lazily on
@@ -88,6 +88,8 @@ export class LocalWeChatChannelAdapter {
         if (options.cdnBaseUrl !== undefined)
             this.cdnBaseUrl = options.cdnBaseUrl;
         this.nowMs = options.nowMs ?? (() => Date.now());
+        this.answerEntries = options.answerEntries ?? new ImQuestionnaireAnswerEntryRegistry();
+        this.questionnaireStatePort = options.questionnaireStatePort;
     }
     async bind(input) {
         const botToken = readString(input.credentials, ['botToken', 'token']) ??
@@ -200,7 +202,7 @@ export class LocalWeChatChannelAdapter {
      */
     shutdown() {
         const hadMonitor = Boolean(this.monitorWire);
-        const clearedTypingTimerCount = this.typingTimers.size;
+        const clearedTypingTimerCount = this.typingGate.armedTimerCount;
         logger.info({
             agentName: this.agentName,
             clientName: this.clientName,
@@ -210,10 +212,8 @@ export class LocalWeChatChannelAdapter {
         }, 'WeChat monitor shutdown requested (intentional)');
         this.monitorWire?.stop();
         this.monitorWire = null;
-        for (const timer of this.typingTimers.values()) {
-            clearInterval(timer);
-        }
-        this.typingTimers.clear();
+        // No refresh timer and no questionnaire pause may survive teardown.
+        this.typingGate.reset();
     }
     /**
      * Build a per-adapter inbound attachment downloader backed by the SDK's
@@ -316,17 +316,21 @@ export class LocalWeChatChannelAdapter {
             token: record.botToken,
             ...(record.baseUrl ? { baseUrl: record.baseUrl } : {}),
         });
-        const contextToken = this.resolveContextToken(outbound.ctx);
+        const contextToken = this.contextTokens.resolve(outbound.ctx);
         const cdnBaseUrl = this.cdnBaseUrl ?? WECHAT_CDN_BASE_URL;
+        // The one-time lost-entry notice is reserved and committed by the outbound
+        // boundary (the runner's client registry), which appends it to `text`
+        // before calling in. This adapter only owns the platform edge.
+        const bodyText = outbound.text;
         try {
             let messageId;
             const mediaErrors = [];
-            if (outbound.text?.trim()) {
+            if (bodyText.trim()) {
                 const sent = await this.sdk.sendText({
                     client,
                     to: outbound.ctx.chatId,
                     contextToken,
-                    text: outbound.text,
+                    text: bodyText,
                 });
                 messageId = sent.messageId;
             }
@@ -488,7 +492,7 @@ export class LocalWeChatChannelAdapter {
     // Questionnaire
     // -------------------------------------------------------------------------
     async renderQuestionnaire(input) {
-        const text = formatQuestionnaireText(input.renderable);
+        const text = appendLostEntryNotice(formatQuestionnaireText(input.renderable), input.notice);
         const record = await this.store.get(this.agentName);
         if (!isUsableWeChatBinding(record)) {
             throw new LocalChannelClientUnavailableError({
@@ -500,19 +504,29 @@ export class LocalWeChatChannelAdapter {
             token: record.botToken,
             ...(record.baseUrl ? { baseUrl: record.baseUrl } : {}),
         });
-        const contextToken = this.resolveContextToken(input.ctx);
-        const sent = await this.sdk.sendText({
-            client,
-            to: input.ctx.chatId,
-            contextToken,
-            text,
+        const contextToken = this.contextTokens.resolve(input.ctx);
+        // Throws on any failure before or during the send; the outbound boundary
+        // turns that into a released notice, so a render that dies before the
+        // platform call can no longer strand the reservation.
+        const sent = await this.typingGate.sendWithPausedTyping({
+            chatId: input.ctx.chatId,
+            requestId: input.renderable.requestId,
+            ask: input.renderable,
+            send: () => this.sdk.sendText({
+                client,
+                to: input.ctx.chatId,
+                contextToken,
+                text,
+            }),
         });
         await this.runner.outboundStore.append({
             ctx: input.ctx,
             text,
             status: 'sent',
         });
-        this.rememberPending(input, sent.messageId);
+        // Only a delivered card may open an answer entry, and only if this ask is
+        // the newest still-answerable one for the reply target.
+        await this.rememberPending(input, sent.messageId);
         return { outboundMessageId: sent.messageId };
     }
     async parseQuestionnaireReply(input) {
@@ -542,12 +556,33 @@ export class LocalWeChatChannelAdapter {
      * question) must not be re-parsed against the stale questionnaire.
      *
      * On a hit, the pending entry is marked in-flight until the host settles
-     * the reply.
+     * the reply. The hit is flagged `fromChatText`: a bare number is also an
+     * ordinary message, so when the questionnaire no longer waits (answered on
+     * Desktop, dismissed, expired) the runner forwards it to the agent.
      */
     async tryHandleQuestionnaireReply(input) {
         const pending = this.pendingByChat.get(input.ctx.chatId);
         if (!pending)
             return null;
+        const target = questionnaireReplyTargetOf(input.ctx);
+        if (!this.answerEntries.holds({ target, requestId: pending.requestId })) {
+            // The entry moved to a newer ask (or was closed by a committed state)
+            // while this pending was still mapped. A bare number must never answer a
+            // stale ask, so drop the mapping and let the text flow on.
+            this.pendingByChat.delete(input.ctx.chatId);
+            logger.info({ requestId: pending.requestId, chatId: pending.chatId, reason: 'answer_entry_moved' }, 'WeChat questionnaire reply ignored: no longer the IM answer entry');
+            return null;
+        }
+        if (input.authorize) {
+            const sessionId = pending.request.requester?.sessionId;
+            const verdict = await input.authorize({
+                ctx: input.ctx,
+                requestId: pending.requestId,
+                ...(sessionId ? { sessionId } : {}),
+            });
+            if (!verdict.allowed)
+                return null;
+        }
         if (pending.inFlight)
             return { handled: true };
         const text = (input.text ?? '').trim();
@@ -556,13 +591,22 @@ export class LocalWeChatChannelAdapter {
             return null;
         const reply = parseNumberedReply({ text, request: pending.request });
         if (!reply) {
+            // !9468: an ordinary message is a new instruction and revokes the bare
+            // numbered capture. The row itself stays pending and answerable on
+            // desktop, so the released entry owes the one-time notice.
             this.pendingByChat.delete(input.ctx.chatId);
+            this.answerEntries.markEntryLost({ target, requestId: pending.requestId });
             return null;
         }
         pending.inFlight = true;
-        return { ctx: input.ctx, reply };
+        return chatTextQuestionnaireReply(input.ctx, reply);
     }
     async settleQuestionnaireReply(input) {
+        // Any settled outcome except a retry ends this ask's wait, so the typing
+        // pause lifts before the pending bookkeeping (which may already be gone).
+        if (input.outcome.status !== 'retryable') {
+            this.typingGate.resumeWait({ requestId: input.requestId, reason: 'im_reply_settled' });
+        }
         const pending = this.pendingByChat.get(input.ctx.chatId);
         if (!pending || pending.requestId !== input.requestId)
             return;
@@ -570,7 +614,57 @@ export class LocalWeChatChannelAdapter {
             pending.inFlight = false;
             return;
         }
+        const target = questionnaireReplyTargetOf(input.ctx);
+        if (acceptedReplyKeepsAnswerEntry(input.outcome) && input.outcome.state) {
+            // Every step was skipped: accepted, yet the row stays pending and
+            // answerable. `accepted` must not mean "close the entry" — keep both the
+            // entry and the numbered capture so the user can still answer here.
+            this.answerEntries.noteState(input.outcome.state);
+            pending.inFlight = false;
+            logger.info({ requestId: input.requestId, chatId: pending.chatId, reason: 'skip_only_reply' }, 'WeChat questionnaire skipped; IM answer entry kept');
+            return;
+        }
         this.pendingByChat.delete(input.ctx.chatId);
+        this.answerEntries.release({ target, requestId: input.requestId });
+    }
+    /**
+     * Project a committed `questionnaire.state` onto this adapter's surface.
+     *
+     * WeChat's numbered-text ask has no message-edit primitive on this path, so
+     * there is nothing to morph: the projection only decides whether the IM
+     * answer entry stays open. Best-effort and display-only — the questionnaire
+     * service stays authoritative, and a row that is still `pending` (a v2 skip
+     * only sets `dismissedAt`) keeps its entry.
+     */
+    async applyQuestionnaireState(input) {
+        // A committed state can end a wait this surface never saw answered.
+        this.typingGate.projectQuestionnaireState(input.state);
+        this.answerEntries.noteState(input.state);
+        const pending = this.findPendingByRequestId(input.requestId);
+        if (!pending)
+            return;
+        if (input.state.status === 'pending') {
+            pending.inFlight = false;
+            return;
+        }
+        this.pendingByChat.delete(pending.chatId);
+        this.answerEntries.release({
+            target: questionnaireReplyTargetOf({
+                platform: 'wechat',
+                clientName: pending.clientName,
+                chatId: pending.chatId,
+                ...(pending.threadId ? { threadId: pending.threadId } : {}),
+            }),
+            requestId: input.requestId,
+        });
+        logger.info({ requestId: input.requestId, status: input.state.status }, 'WeChat questionnaire IM answer entry closed by committed state');
+    }
+    findPendingByRequestId(requestId) {
+        for (const pending of this.pendingByChat.values()) {
+            if (pending.requestId === requestId)
+                return pending;
+        }
+        return undefined;
     }
     // -------------------------------------------------------------------------
     // Permission
@@ -601,7 +695,7 @@ export class LocalWeChatChannelAdapter {
             token: record.botToken,
             ...(record.baseUrl ? { baseUrl: record.baseUrl } : {}),
         });
-        const contextToken = this.resolveContextToken(input.ctx);
+        const contextToken = this.contextTokens.resolve(input.ctx);
         const sent = await this.sdk.sendText({
             client,
             to: input.ctx.chatId,
@@ -669,17 +763,82 @@ export class LocalWeChatChannelAdapter {
             token: record.botToken,
         });
     }
-    rememberPending(input, outboundMessageId) {
-        const pending = {
+    /**
+     * Open (or refuse) the IM answer entry for a just-delivered ask.
+     *
+     * The bare-numbered-reply format carries no multi-questionnaire identifier —
+     * that is a deliberate !9468 boundary — so "IM answers only the newest ask"
+     * has to be enforced here: a denied ask keeps NO pending mapping, which means
+     * a bare number can never be parsed against it, while its row stays untouched
+     * and answerable on desktop for the rest of its TTL.
+     */
+    async rememberPending(input, outboundMessageId) {
+        const target = questionnaireReplyTargetOf(input.ctx);
+        const createdAt = resolveQuestionnaireCreatedAt(input.renderable, this.nowMs());
+        const decision = await this.answerEntries.openForRender({
+            target,
             requestId: input.renderable.requestId,
-            platform: 'wechat',
+            createdAt,
+            ...(this.questionnaireStatePort ? { port: this.questionnaireStatePort } : {}),
+        });
+        applyWeChatPendingDecision({
+            pendingByChat: this.pendingByChat,
+            input,
             clientName: this.clientName,
-            chatId: input.ctx.chatId,
-            ...(outboundMessageId ? { outboundMessageId } : {}),
-            request: pendingShellRequest(input.renderable),
-            createdAt: Date.now(),
-        };
-        this.pendingByChat.set(input.ctx.chatId, pending);
+            target,
+            createdAt,
+            decision,
+            outboundMessageId,
+        });
+    }
+    /**
+     * Restart recovery: rebuild the numbered-reply capture and the IM answer entry
+     * for an ask this chat already saw.
+     *
+     * NO message is sent and no lost-entry notice is attached — a cold start must
+     * never re-ask a question the user already has on screen, and there is no
+     * outbound to carry a notice. WeChat is the only surface that needs this: a
+     * bare numbered reply carries no questionnaire id, so without a rebuilt entry
+     * the user could no longer answer an ask that is still open.
+     *
+     * Which row may reopen is the registry's decision from the persisted order
+     * (see {@link ImQuestionnaireAnswerEntryRegistry.restoreForRecovery}).
+     */
+    async restoreQuestionnaireAnswerEntry(input) {
+        await restoreAnswerEntryFromRow({
+            ctx: input.ctx,
+            requestId: input.renderable.requestId,
+            createdAtSource: input.renderable,
+            nowMs: () => this.nowMs(),
+            answerEntries: this.answerEntries,
+            port: this.questionnaireStatePort,
+            // A live pending in THIS process is the mapping a bare numbered reply is
+            // parsed against, and it carries the outbound message id the ask was
+            // delivered as. Rebuilding it would drop that id, and the auth-context
+            // pass replays recovery on every token rotation — so a signed-in session
+            // could silently un-hook an ask that is still answerable here.
+            hasLive: () => this.pendingByChat.get(input.ctx.chatId)?.requestId === input.renderable.requestId,
+            remember: ({ target, createdAt, decision }) => {
+                rememberWeChatPending({
+                    pendingByChat: this.pendingByChat,
+                    input,
+                    clientName: this.clientName,
+                    target,
+                    createdAt,
+                    decision,
+                });
+            },
+            log: {
+                kept: 'WeChat questionnaire recovery kept the live IM answer entry',
+                denied: 'WeChat questionnaire recovery kept no IM answer entry',
+                // Restart recovery has no outbound to observe, so this line is the only
+                // proof the numbered-reply entry came back. The refusal path already
+                // logs; without this one, "did recovery take effect" was unanswerable
+                // from logs.
+                restored: 'WeChat questionnaire IM answer entry restored after restart',
+                deniedFields: { phase: 'recovered' },
+            },
+        });
     }
     /**
      * Cache the inbound message's `context_token` against the chat so the
@@ -689,112 +848,96 @@ export class LocalWeChatChannelAdapter {
      * inbound USER message.
      */
     rememberContextToken(chatId, contextToken) {
-        const trimmed = (contextToken ?? '').trim();
-        if (!trimmed)
-            return;
-        this.contextTokenByChat.set(chatId, trimmed);
-    }
-    /**
-     * Recover the `context_token` for an outbound to `chatId`. Prefers the
-     * per-message field (set by the wire on the same turn) and falls back to
-     * the chat-scoped cache so async continuations (questionnaire submit,
-     * deferred replies) still send.
-     */
-    resolveContextToken(ctx) {
-        const fromCtx = readContextTokenFromCtx(ctx);
-        if (fromCtx) {
-            this.contextTokenByChat.set(ctx.chatId, fromCtx);
-            return fromCtx;
-        }
-        return this.contextTokenByChat.get(ctx.chatId) ?? '';
+        this.contextTokens.remember(chatId, contextToken);
     }
     /**
      * Start the iLink "对方正在输入" indicator for the turn. iLink typing
-     * auto-clears after ~4s, so arm a refresh timer until {@link notifyTurnEnd}
-     * stops it. Best-effort — typing must never surface to the turn (every
-     * failure is swallowed). Parity with historical
+     * auto-clears after ~4s, so the gate arms a refresh until
+     * {@link notifyTurnEnd} stops it. Best-effort — typing must never surface to
+     * the turn (every failure is swallowed). Parity with historical
      * `imGateway/platforms/wechat.ts:sendTypingIndicator`.
+     *
+     * A chat whose sync questionnaire is still waiting stays silent; see
+     * {@link ChannelTypingGate}.
      */
-    async notifyTurnStart(ctx) {
+    notifyTurnStart(ctx) {
         logger.info({
             chatId: ctx.chatId,
             hasGetConfig: Boolean(this.sdk.getConfig),
             hasSendTyping: Boolean(this.sdk.sendTyping),
         }, 'WeChat typing indicator start requested');
-        if (!this.sdk.getConfig || !this.sdk.sendTyping)
-            return;
-        const record = await this.store.get(this.agentName);
-        if (!isUsableWeChatBinding(record)) {
-            logger.info({ reason: 'missing_binding' }, 'WeChat typing indicator skipped');
-            return;
-        }
-        const contextToken = this.resolveContextToken(ctx);
-        const client = this.sdk.createClient({
-            token: record.botToken,
-            ...(record.baseUrl ? { baseUrl: record.baseUrl } : {}),
-        });
-        const fire = async (label) => {
-            try {
-                const config = await this.sdk.getConfig({
-                    client,
-                    ilinkUserId: ctx.chatId,
-                    ...(contextToken ? { contextToken } : {}),
-                });
-                if (!config.typingTicket) {
-                    logger.info({ label, reason: 'missing_typing_ticket' }, 'WeChat typing indicator skipped');
-                    return;
-                }
-                await this.sdk.sendTyping({
-                    client,
-                    ilinkUserId: ctx.chatId,
-                    typingTicket: config.typingTicket,
-                    status: 1,
-                });
-                logger.info({ label, chatId: ctx.chatId, status: 1 }, 'WeChat typing indicator sent');
-            }
-            catch (err) {
-                logger.warn({ err, label }, 'WeChat typing indicator failed');
-            }
-        };
-        detach(fire('initial'));
-        if (this.typingTimers.has(ctx.chatId))
-            return;
-        const timer = setInterval(() => detach(fire('refresh')), 4000);
-        if (typeof timer.unref === 'function')
-            timer.unref();
-        this.typingTimers.set(ctx.chatId, timer);
+        // Keep the chat-scoped context token current; the pushes read it from there.
+        this.contextTokens.resolve(ctx);
+        this.typingGate.noteTurnStart(ctx.chatId);
+        return Promise.resolve();
     }
     /**
      * Stop the typing-refresh timer and push a CANCEL status. Best-effort.
      * Parity with `imGateway/platforms/wechat.ts:clearTypingIndicator`.
      */
     async notifyTurnEnd(ctx) {
-        const timer = this.typingTimers.get(ctx.chatId);
-        if (timer) {
-            clearInterval(timer);
-            this.typingTimers.delete(ctx.chatId);
-        }
+        this.contextTokens.resolve(ctx);
+        await this.typingGate.noteTurnEnd(ctx.chatId);
+    }
+    /** One best-effort typing push; resolves the binding and ticket per call. */
+    async pushTyping(chatId, label) {
         if (!this.sdk.getConfig || !this.sdk.sendTyping)
             return;
-        const record = await this.store.get(this.agentName);
-        if (!isUsableWeChatBinding(record))
-            return;
         try {
-            const contextToken = this.resolveContextToken(ctx);
+            const record = await this.store.get(this.agentName);
+            if (!isUsableWeChatBinding(record)) {
+                logger.info({ label, reason: 'missing_binding' }, 'WeChat typing indicator skipped');
+                return;
+            }
             const client = this.sdk.createClient({
                 token: record.botToken,
                 ...(record.baseUrl ? { baseUrl: record.baseUrl } : {}),
             });
+            const contextToken = this.contextTokens.cached(chatId);
             const config = await this.sdk.getConfig({
                 client,
-                ilinkUserId: ctx.chatId,
+                ilinkUserId: chatId,
+                ...(contextToken ? { contextToken } : {}),
+            });
+            if (!config.typingTicket) {
+                logger.info({ label, reason: 'missing_typing_ticket' }, 'WeChat typing indicator skipped');
+                return;
+            }
+            await this.sdk.sendTyping({
+                client,
+                ilinkUserId: chatId,
+                typingTicket: config.typingTicket,
+                status: 1,
+            });
+            logger.info({ label, chatId, status: 1 }, 'WeChat typing indicator sent');
+        }
+        catch (err) {
+            logger.warn({ err, label }, 'WeChat typing indicator failed');
+        }
+    }
+    /** One best-effort CANCEL push — the iLink `TypingStatus` 2. */
+    async pushTypingCancel(chatId) {
+        if (!this.sdk.getConfig || !this.sdk.sendTyping)
+            return;
+        try {
+            const record = await this.store.get(this.agentName);
+            if (!isUsableWeChatBinding(record))
+                return;
+            const client = this.sdk.createClient({
+                token: record.botToken,
+                ...(record.baseUrl ? { baseUrl: record.baseUrl } : {}),
+            });
+            const contextToken = this.contextTokens.cached(chatId);
+            const config = await this.sdk.getConfig({
+                client,
+                ilinkUserId: chatId,
                 ...(contextToken ? { contextToken } : {}),
             });
             if (!config.typingTicket)
                 return;
             await this.sdk.sendTyping({
                 client,
-                ilinkUserId: ctx.chatId,
+                ilinkUserId: chatId,
                 typingTicket: config.typingTicket,
                 status: 2,
             });
@@ -803,24 +946,5 @@ export class LocalWeChatChannelAdapter {
             // ignore
         }
     }
-}
-// ---------------------------------------------------------------------------
-// Local helpers (kept here — only the adapter uses them)
-// ---------------------------------------------------------------------------
-/** Re-export the binding record type for downstream call sites. */
-/** On-disk scope for downloaded attachments: session first, else client. */
-function downloadScope(sessionId, clientName) {
-    return sessionId?.trim() || clientName || 'wechat';
-}
-/** Resolver context for one adapter-scoped attachment download. */
-function buildDownloadResolveContext(input, record, fallbackClientName) {
-    const sessionId = input.sessionId ?? input.clientName ?? fallbackClientName;
-    return {
-        messageId: input.messageId ?? '',
-        ...(record.botToken ? { botToken: record.botToken } : {}),
-        ...(record.baseUrl ? { baseUrl: record.baseUrl } : {}),
-        ...(sessionId ? { sessionId } : {}),
-        ...(input.clientName ? { clientName: input.clientName } : {}),
-    };
 }
 //# sourceMappingURL=wechat-adapter.js.map

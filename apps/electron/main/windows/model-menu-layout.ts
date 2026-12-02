@@ -1,5 +1,5 @@
 import { isValidModelMenuAdvisor, isAdvisorAction, isAdvisorActionAllowed, isAdvisorUpgradeAllowed } from "./model-menu-advisor";
-export function positionModelMenu(anchor, direction, align, measurement, area, horizontalPadding = 16) {
+export function positionModelMenu(anchor, direction, align, measurement, area) {
     const { menu, overlay, submenu } = measurement;
     const child = submenu?.child;
     const values = [
@@ -8,10 +8,8 @@ export function positionModelMenu(anchor, direction, align, measurement, area, h
         ...(overlay ? [overlay.width, overlay.height, overlay.bottomInset] : []),
         ...(submenu ? [submenu.width, submenu.height, submenu.top] : []),
         ...(child ? [child.width, child.height, child.top] : []),
-        horizontalPadding,
     ];
     if (!values.every(Number.isFinite) ||
-        horizontalPadding < 0 ||
         menu.width <= 0 ||
         menu.height <= 0 ||
         menu.width > 2000 ||
@@ -33,11 +31,11 @@ export function positionModelMenu(anchor, direction, align, measurement, area, h
     }
     const padding = 16;
     const clamp = (value, min, max) => Math.max(min, Math.min(value, Math.max(min, max)));
-    const x = clamp(align === 'start' ? anchor.x - 4 : anchor.x + anchor.width - menu.width, area.x + horizontalPadding, area.x + area.width - menu.width - horizontalPadding);
+    const x = clamp(align === 'start' ? anchor.x - 4 : anchor.x + anchor.width - menu.width, area.x + padding, area.x + area.width - menu.width - padding);
     const y = clamp(direction === 'up' ? anchor.y - menu.height - 4 : anchor.y + anchor.height + 4, area.y + padding, area.y + area.height - menu.height - padding);
     const overlayPosition = overlay
         ? {
-            x: clamp(x + (menu.width - overlay.width) / 2, area.x + horizontalPadding, area.x + area.width - overlay.width - horizontalPadding),
+            x: clamp(x + (menu.width - overlay.width) / 2, area.x + padding, area.x + area.width - overlay.width - padding),
             y: clamp(y + menu.height - overlay.height - overlay.bottomInset, area.y + padding, area.y + area.height - overlay.height - padding),
         }
         : undefined;
@@ -60,7 +58,7 @@ export function positionModelMenu(anchor, direction, align, measurement, area, h
         const fitsRight = rightX + child.width + padding <= area.x + area.width;
         const fitsLeft = leftX - padding >= area.x;
         const preferred = subX < x ? (fitsLeft ? leftX : rightX) : fitsRight ? rightX : leftX;
-        childX = clamp(preferred, area.x + horizontalPadding, area.x + area.width - child.width - horizontalPadding);
+        childX = clamp(preferred, area.x + padding, area.x + area.width - child.width - padding);
         childY = clamp(subY + child.top, area.y + padding, area.y + area.height - child.height - padding);
     }
     const boxes = [
@@ -75,10 +73,10 @@ export function positionModelMenu(anchor, direction, align, measurement, area, h
     ];
     const menuLeft = Math.min(...boxes.map((box) => box.x));
     const menuRight = Math.max(...boxes.map((box) => box.x + box.width));
-    // Preserve the full shadow wherever it fits, trimming only at a display edge.
-    const left = menuLeft - Math.min(padding, Math.max(horizontalPadding, menuLeft - area.x));
+    // Reserve the full shadow gutter on every side; the menu itself already stays inside the area.
+    const left = menuLeft - padding;
     const top = Math.min(...boxes.map((box) => box.y)) - padding;
-    const right = menuRight + Math.min(padding, Math.max(horizontalPadding, area.x + area.width - menuRight));
+    const right = menuRight + padding;
     const bottom = Math.max(...boxes.map((box) => box.y + box.height)) + padding;
     const originalLeft = Math.floor(left);
     const originalTop = Math.floor(top);
@@ -121,11 +119,11 @@ export function positionModelMenu(anchor, direction, align, measurement, area, h
  * covers the menu and its side menus at both heights; the layout positions are for the final
  * height. Without a `fromHeight` (or with the same height) it is {@link positionModelMenu}.
  */
-export function positionResizingModelMenu(anchor, direction, align, measurement, fromHeight, area, horizontalPadding) {
-    const target = positionModelMenu(anchor, direction, align, measurement, area, horizontalPadding);
+export function positionResizingModelMenu(anchor, direction, align, measurement, fromHeight, area) {
+    const target = positionModelMenu(anchor, direction, align, measurement, area);
     if (fromHeight === undefined || fromHeight === measurement.menu.height)
         return target;
-    const from = positionModelMenu(anchor, direction, align, { ...measurement, menu: { width: measurement.menu.width, height: fromHeight } }, area, horizontalPadding);
+    const from = positionModelMenu(anchor, direction, align, { ...measurement, menu: { width: measurement.menu.width, height: fromHeight } }, area);
     const x = Math.min(target.bounds.x, from.bounds.x);
     const y = Math.min(target.bounds.y, from.bounds.y);
     const width = Math.max(target.bounds.x + target.bounds.width, from.bounds.x + from.bounds.width) - x;
@@ -219,8 +217,6 @@ export function isModelMenuActionAllowed(data, action) {
         return isAdvisorActionAllowed(data, action);
     if (action.type === 'upgrade' && isAdvisorUpgradeAllowed(data, action.key))
         return true;
-    if (action.type === 'tab-menu-hover')
-        return data.kind === 'panel-tabs' && typeof action.inside === 'boolean';
     if (action.type === 'card-list') {
         if (data.kind !== undefined || !data.card)
             return false;
@@ -233,10 +229,6 @@ export function isModelMenuActionAllowed(data, action) {
         return Boolean(data.auto);
     if (action.type === 'source')
         return Boolean(data.source && !data.source.disabled);
-    if (action.type === 'reorganize')
-        return data.panelAdd?.mode === 'menu';
-    if (action.type === 'reorganize-done')
-        return data.panelAdd?.mode === 'edit';
     if (action.type === 'card-effort' || action.type === 'card-thinking') {
         // Card actions only name the model the current card describes.
         const card = data.card;
@@ -254,24 +246,10 @@ export function isModelMenuActionAllowed(data, action) {
     if (!row || row.disabled)
         return false;
     switch (action.type) {
-        case 'close-tab':
-            return data.kind === 'panel-tabs';
-        case 'reorder-tab':
-            return (data.kind === 'panel-tabs' &&
-                action.key !== action.overKey &&
-                data.rows.some((candidate) => candidate.key === action.overKey && !candidate.disabled));
         case 'select':
-            return !row.zoom && data.panelAdd?.mode !== 'edit' && row.access !== 'upgrade';
+            return row.access !== 'upgrade';
         case 'upgrade':
             return data.kind === undefined && row.access === 'upgrade';
-        case 'toggle-pin':
-            return data.panelAdd?.mode === 'edit';
-        case 'zoom':
-            if (data.kind !== 'browser-more' || !row.zoom)
-                return false;
-            return ((action.operation === 'in' && row.zoom.factor < 3) ||
-                (action.operation === 'out' && row.zoom.factor > 0.25) ||
-                (action.operation === 'reset' && Math.round(row.zoom.factor * 100) !== 100));
         case 'thinking':
             return typeof row.thinking === 'boolean';
         case 'context':

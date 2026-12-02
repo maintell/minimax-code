@@ -1,5 +1,5 @@
 import { HTTPException } from 'hono/http-exception';
-import { DesktopMergeRequestServiceBase } from './desktop-merge-request-service-base.js';
+import { DesktopBunnyServiceBase } from './desktop-bunny-service-base.js';
 import { CronContractError } from '../../service/cron/index.js'; // desktop-service-boundary-skip: anchor=server-cron-contract owner=cron reason=legacy-cron-rpc-glue-before-facade; followup=desktop-service-domain-facades
 import { jsonError } from './desktop-service-support.js';
 /**
@@ -20,6 +20,14 @@ function cronV2Unsupported(method) {
 function llmContextInspectorUnsupported(method) {
     return new CronContractError(501, `LLM Context Inspector method ${method} is served by the local-runtime-v2 front door`, 'LLM_CONTEXT_INSPECTOR_UNSUPPORTED_ON_LEGACY_HOST');
 }
+/**
+ * v1 宿主不持有开发版 System Prompt 覆盖；覆盖文件的读写与预览只由 local-runtime-v2 前门提供。
+ */
+function systemPromptOverrideUnsupported(method) {
+    return async () => {
+        throw new CronContractError(501, `System Prompt override method ${method} is served by the local-runtime-v2 front door`, 'SYSTEM_PROMPT_OVERRIDE_UNAVAILABLE');
+    };
+}
 /** v1 宿主不持有 Sandbox；读写运行态只由 local-runtime-v2 前门提供。 */
 function sandboxUnsupported(method) {
     return async () => {
@@ -29,22 +37,7 @@ function sandboxUnsupported(method) {
     };
 }
 /** Preserves stable unavailable responses for methods owned by the V2 front door. */
-export class DesktopUnavailableServiceBase extends DesktopMergeRequestServiceBase {
-    ensureBunny = () => this.unimplementedGeneratedMethod('ensureBunny');
-    resetBunny = () => this.unimplementedGeneratedMethod('resetBunny');
-    reportBunnyViewState = () => this.unimplementedGeneratedMethod('reportBunnyViewState');
-    listAgentAssignments = () => this.unimplementedGeneratedMethod('listAgentAssignments');
-    setAssignmentCompletion = () => this.unimplementedGeneratedMethod('setAssignmentCompletion');
-    setBunnyPermissionMode = () => this.unimplementedGeneratedMethod('setBunnyPermissionMode');
-    setBunnyTaskModel = () => this.unimplementedGeneratedMethod('setBunnyTaskModel');
-    listBunnyBackups = () => this.unimplementedGeneratedMethod('listBunnyBackups');
-    restoreBunnyBackup = () => this.unimplementedGeneratedMethod('restoreBunnyBackup');
-    listWorkingStateEntries = () => this.unimplementedGeneratedMethod('listWorkingStateEntries');
-    addWorkingStateEntry = () => this.unimplementedGeneratedMethod('addWorkingStateEntry');
-    updateWorkingStateEntry = () => this.unimplementedGeneratedMethod('updateWorkingStateEntry');
-    closeWorkingStateEntry = () => this.unimplementedGeneratedMethod('closeWorkingStateEntry');
-    confirmWorkingStateEntry = () => this.unimplementedGeneratedMethod('confirmWorkingStateEntry');
-    listBunnyTraceEvents = () => this.unimplementedGeneratedMethod('listBunnyTraceEvents');
+export class DesktopUnavailableServiceBase extends DesktopBunnyServiceBase {
     listArtifacts = () => this.unimplementedGeneratedMethod('listArtifacts');
     getArtifactSpace = () => this.unimplementedGeneratedMethod('getArtifactSpace');
     getArtifactSpaceContext = () => this.unimplementedGeneratedMethod('getArtifactSpaceContext');
@@ -53,6 +46,8 @@ export class DesktopUnavailableServiceBase extends DesktopMergeRequestServiceBas
     saveArtifactSpace = () => this.unimplementedGeneratedMethod('saveArtifactSpace');
     deleteArtifactSpace = () => this.unimplementedGeneratedMethod('deleteArtifactSpace');
     importArtifact = () => this.unimplementedGeneratedMethod('importArtifact');
+    listTaskSuggestions = () => this.unimplementedGeneratedMethod('listTaskSuggestions');
+    updateTaskSuggestion = () => this.unimplementedGeneratedMethod('updateTaskSuggestion');
     // 后台任务、Session 活动、下一句建议、权限模式与 Goal 都由 local-runtime-v2
     // 前门持有；旧链路保持 fail closed，不再长出第二个 owner。
     async listBackgroundTasks() {
@@ -418,6 +413,7 @@ export class DesktopUnavailableServiceBase extends DesktopMergeRequestServiceBas
     putComposerEnterBehavior = () => this.unimplementedGeneratedMethod('PutComposerEnterBehavior');
     listSessionSourceHistory = () => this.unimplementedGeneratedMethod('ListSessionSourceHistory');
     getSessionSourceDetail = () => this.unimplementedGeneratedMethod('GetSessionSourceDetail');
+    // Full tool results after a truncated wire preview are read by Local Runtime v2 only.
     // Session file cloud sync records are owned by Local Runtime v2. Until the v2
     // implementation lands, the generated routes stay fail closed with 501.
     getSessionFileSyncs = () => this.unimplementedGeneratedMethod('getSessionFileSyncs');
@@ -498,6 +494,10 @@ export class DesktopUnavailableServiceBase extends DesktopMergeRequestServiceBas
         void req;
         throw llmContextInspectorUnsupported('clearSessionLlmContextHistory');
     }
+    getSystemPromptOverride = systemPromptOverrideUnsupported('getSystemPromptOverride');
+    putSystemPromptOverride = systemPromptOverrideUnsupported('putSystemPromptOverride');
+    deleteSystemPromptOverride = systemPromptOverrideUnsupported('deleteSystemPromptOverride');
+    previewSystemPrompt = systemPromptOverrideUnsupported('previewSystemPrompt');
     getAgentShellStatus = sandboxUnsupported('getAgentShellStatus');
     putAgentShellPreference = sandboxUnsupported('putAgentShellPreference');
     // Memory v2 与 legacy 记忆迁移不由 v1 兼容宿主持有；共享生成契约在此保持显式拒绝。
@@ -558,8 +558,6 @@ export class DesktopUnavailableServiceBase extends DesktopMergeRequestServiceBas
     requestSkillEvolveScan = () => this.unimplementedGeneratedMethod('requestSkillEvolveScan');
     revertSkillEvolve = () => this.unimplementedGeneratedMethod('revertSkillEvolve');
     mutateSkillEvolveLifecycle = () => this.unimplementedGeneratedMethod('mutateSkillEvolveLifecycle');
-    listBunnyTaskTelemetry = () => this.unimplementedGeneratedMethod('listBunnyTaskTelemetry');
-    ackBunnyTaskTelemetry = () => this.unimplementedGeneratedMethod('ackBunnyTaskTelemetry');
     getSessionToolCallResult = () => this.unimplementedGeneratedMethod('getSessionToolCallResult');
     beginWorkspaceFileUpload = () => this.unimplementedGeneratedMethod('beginWorkspaceFileUpload');
     appendWorkspaceFileUpload = () => this.unimplementedGeneratedMethod('appendWorkspaceFileUpload');

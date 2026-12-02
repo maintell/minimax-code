@@ -3,7 +3,7 @@ import { readMiniAppAgentCreateRequest } from "@mavis/shared/miniapp-surface";
 import { IPC_CHANNELS } from "../config/constants.js";
 import { getEmbeddedBrowserManager } from "../modules/browser/embedded-browser-manager.js";
 import { modelsUtilityMiniAppAgent, agentsUtilityMiniAppAgent, createUtilityMiniAppAgent } from "../modules/local-runtime/utility";
-import { failure, captureTabCaller, toFailureCode } from "./miniAppAgentIpcSupport";
+import { failure, captureTabCaller, toFailure } from "./miniAppAgentIpcSupport";
 /** `models` / `agents` take no page input; the tab alone decides what they list. */
 const readNoInput = () => ({});
 /**
@@ -27,7 +27,7 @@ export function setupMiniAppAgentCatalogIPC() {
                 return { ok: true, result: await call(caller, input) };
             }
             catch (error) {
-                return failure(toFailureCode(error, { pluginId: caller.pluginId, method }));
+                return toFailure(error, { pluginId: caller.pluginId, method });
             }
         });
     };

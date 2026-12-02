@@ -4,7 +4,12 @@ import { WorktreeCleanupRecordStore } from '../../service/workspace/index.js';
 import { ownsElectronRuntimeCapabilities } from '../agent/runtime-browser-use-composition.js';
 import { ACTIVE_TASK_STATUSES, CONTINUING_GOAL_STATUSES, TERMINAL_TASK_STATUSES, } from './activity-application.js';
 import { WorktreeCleanupService } from './worktree-cleanup.js';
-/** Child workers never get a delivery Turn, so their undelivered results do not count. */
+/**
+ * Undelivered results that can still wake the Session. Child workers never get a
+ * delivery Turn, so theirs do not count; neither do deferred rows, which scheduled no
+ * delivery. The repository drops those before applying `limit: 1`, so one deferred row
+ * cannot hide an owed result behind it.
+ */
 function listUndeliveredTasks(sources, session) {
     if (isLocalChildWorkerSession(session))
         return undefined;
@@ -13,12 +18,14 @@ function listUndeliveredTasks(sources, session) {
         statuses: [...TERMINAL_TASK_STATUSES],
         limit: 1,
         undeliveredOnly: true,
+        excludeDeliveryDeferred: true,
     });
 }
 /**
  * True while background tasks or their undelivered results, queued messages, a
  * continuing Goal or a Cron wake still use the Session. Child workers never get a
- * delivery Turn, so their undelivered results are skipped as in the activity reader.
+ * delivery Turn, so their undelivered results are skipped as in the activity reader;
+ * deferred results never schedule one, so they are skipped as well.
  *
  * @internal Exported for tests.
  */
@@ -76,8 +83,6 @@ function composeWorktreeCleanup(input) {
 }
 /** Enables cleanup only for the local Desktop runtime that recovers persisted state. */
 export function composeRuntimeWorktreeCleanup(options, composition, owners) {
-    const backgroundTasks = options.prepared?.backgroundTasks?.service;
-    const cron = owners.cron?.service;
     return composeWorktreeCleanup({
         enabled: ownsElectronRuntimeCapabilities(options.runtimeOwnerKind) &&
             options.recoverPersistedState !== false,
@@ -85,12 +90,7 @@ export function composeRuntimeWorktreeCleanup(options, composition, owners) {
         sessionSystem: composition.sessionSystem,
         pinService: composition.pinService,
         turnSystem: owners.turnSystem,
-        pendingWork: {
-            goals: composition.goalPort,
-            queue: composition.sessionSystem.queue.committed,
-            ...(backgroundTasks ? { backgroundTasks } : {}),
-            ...(cron ? { cron } : {}),
-        },
+        pendingWork: runtimeCleanupPendingWorkSources(options, composition, owners),
         config: getConfig,
         nowMs: options.nowMs ?? Date.now,
         ...(options.logger ? { logger: options.logger } : {}),
@@ -99,5 +99,16 @@ export function composeRuntimeWorktreeCleanup(options, composition, owners) {
             ? { subscribeConfigChanges: options.subscribeConfigChanges }
             : {}),
     });
+}
+/** Shared pending-work sources for cleanup of local worktrees and indexing snapshots. */
+export function runtimeCleanupPendingWorkSources(options, composition, owners) {
+    const backgroundTasks = options.prepared?.backgroundTasks?.service;
+    const cron = owners.cron?.service;
+    return {
+        goals: composition.goalPort,
+        queue: composition.sessionSystem.queue.committed,
+        ...(backgroundTasks ? { backgroundTasks } : {}),
+        ...(cron ? { cron } : {}),
+    };
 }
 //# sourceMappingURL=worktree-cleanup-composition.js.map

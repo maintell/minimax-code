@@ -7,6 +7,12 @@ import { CodeHostScheduler, ageMs } from './host-scheduler.js';
 import { classifyWellKnownHost, loginCommand } from './urls.js';
 import { settleInBackground } from '../../../infra/async/settle.js';
 const REQUEST_TIMEOUT_MS = 15_000;
+/**
+ * "auth status" without --hostname checks every configured host over the network,
+ * and glab gives an unreachable one 30 seconds before it moves on. Cut off sooner,
+ * it prints nothing, so the list it would have given comes back empty.
+ */
+const HOST_LIST_TIMEOUT_MS = 40_000;
 const PROBE_TTL_MS = 10 * 60_000;
 const CONFIGURED_HOSTS_TTL_MS = 10 * 60_000;
 const JOB_LOG_TTL_MS = 5_000;
@@ -38,8 +44,8 @@ export class CodeHostGateway {
     async fetch(platform, host, projects, options) {
         // The host can come from a link in a command's output or from a remote, so a
         // background read must not invent a request to an arbitrary host: glab and gh
-        // read tokens from the environment for any hostname. Only the hosts a CLI holds
-        // a login for are read without the user asking. A user action is theirs to make.
+        // read tokens from the environment for any hostname. Only the hosts a CLI is
+        // logged in to are read without the user asking. A user action is theirs to make.
         if (options.priority !== 'user' && !(await this.readableWithoutAsking(host, platform))) {
             incrementMetric(this.options.metrics, 'merge_request_cli_request_total', 1, {
                 platform,
@@ -133,18 +139,33 @@ export class CodeHostGateway {
         };
     }
     /**
+     * The account the last CLI check of this host found, in this run or kept from
+     * an earlier one, however old. It never runs a check, now or behind the answer,
+     * so a caller that must not wait on glab / gh sees no account until something
+     * else checked the host.
+     */
+    cachedAccountLogin(platform, host) {
+        return this.probes.get(`${platform}:${host}`)?.probe.accountLogin;
+    }
+    /**
      * Whether a background read may go to this host. A name that merely looks like a
      * code host is not enough: glab and gh hand the token from the environment to
      * whatever hostname they are given, so a link in a command's output must not turn
-     * into a request. Only github.com and hosts a CLI actually holds a login for pass;
-     * the user can still reach any host they link by asking for a refresh.
+     * into a request. github.com passes, as it always did; any other host passes when
+     * the CLI's own check (`auth status --hostname`) finds it logged in, the same answer
+     * Settings and the panel show. That check does not contact a host the CLI holds no
+     * login for, even with a token in the environment. A check that failed (timed out,
+     * crashed) says nothing about the login, so the CLI's list of logged-in hosts
+     * decides instead of locking the host out until the check is read again. The user
+     * can still reach any host they link by asking for a refresh.
      */
     async readableWithoutAsking(host, platform) {
         if (host === 'github.com')
             return true;
-        if (platform)
-            return (await this.hostsOf(platform)).has(host);
-        return (await this.configuredHosts()).has(host);
+        const { cliState } = await this.status(platform, host);
+        if (cliState === 'ready')
+            return true;
+        return cliState === 'unavailable' && (await this.hostsOf(platform)).has(host);
     }
     /**
      * The platform behind a host: well-known names first, then the hosts glab / gh
@@ -232,10 +253,13 @@ export class CodeHostGateway {
         try {
             let hosts;
             try {
-                hosts = new Set(await this.adapters[platform].configuredHosts(this.call(platform, 'probe')));
+                hosts = new Set(await this.adapters[platform].configuredHosts(this.call(platform, 'probe', undefined, HOST_LIST_TIMEOUT_MS)));
             }
             catch {
-                // A missing CLI simply contributes no hosts.
+                // A read that failed says nothing about the logins: what an earlier read found stands.
+                const known = this.hostLists.get(platform);
+                if (known)
+                    return known.hosts;
                 hosts = new Set();
             }
             this.hostLists.set(platform, { atMs: this.options.nowMs(), hosts });
@@ -315,14 +339,14 @@ export class CodeHostGateway {
      * Runs the platform's CLI. A request to a host counts against its hourly
      * budget, every page of a read included; CLI checks and host lookups do not.
      */
-    call(platform, purpose, host) {
+    call(platform, purpose, host, timeoutMs = REQUEST_TIMEOUT_MS) {
         const cli = this.adapters[platform].cli;
         return async (args, callOptions = {}) => {
             if (host !== undefined)
                 this.scheduler.countRequest(host);
             const startedAtMs = this.options.nowMs();
             const result = await this.options.exec(cli, args, {
-                timeoutMs: REQUEST_TIMEOUT_MS,
+                timeoutMs,
                 ...(callOptions.stdin !== undefined ? { stdin: callOptions.stdin } : {}),
             });
             if (callOptions.raw)
@@ -335,8 +359,10 @@ export class CodeHostGateway {
             return response ? { result, response } : { result };
         };
     }
-    recordRequest(platform, purpose, outcome, startedAtMs) {
+    recordRequest(platform, purpose, kind, startedAtMs) {
         const metrics = this.options.metrics;
+        // A CLI run never fails as 'unsupported': adapters say that before any request.
+        const outcome = kind === 'unsupported' ? 'invalid' : kind;
         incrementMetric(metrics, 'merge_request_cli_request_total', 1, { platform, purpose, outcome });
         observeMetric(metrics, 'merge_request_cli_request_ms', this.options.nowMs() - startedAtMs, {
             platform,

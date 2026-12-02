@@ -4,7 +4,7 @@ import { detach } from '../../channel-system/settle.js';
 import { MINIAPP_AGENT_MAX_STARTS_PER_MINUTE, MINIAPP_AGENT_RATE_PER_SLOT, MINIAPP_AGENT_RATE_WINDOW_MS, MINIAPP_AGENT_NAME, MiniAppAgentError, } from './contracts.js';
 import { invalidAnswer, invalidReply, invalidText, isId, readRequestedAgent, readRequestedModel, readWhenBusy, } from './gateway-input.js';
 import { bindSlot, createRunSlotPool, drain, hasFreeSlot, joinSlot, occupy, releasePool, releaseSlot, runningSlot, } from './run-slots.js';
-import { AUDIT_MESSAGE, BUSY_MESSAGES, READ_PERMISSION, RUN_PERMISSION, authorize, declares, errorName, isSwitchedOn, reject, unavailable, } from './gateway-admission.js';
+import { AUDIT_MESSAGE, BUSY_MESSAGES, READ_PERMISSION, RUN_PERMISSION, abortError, authorize, declares, errorName, isSwitchedOn, permissionError, reject, revocationError, unavailable, } from './gateway-admission.js';
 import { endObservers, getSession, listSessions, observe } from './gateway-reads.js';
 /**
  * Host-side admission for Mini App Agent runs: policy, per-plugin run slots with a bounded FIFO
@@ -135,8 +135,8 @@ function releaseArena(entry) {
         controller.abort();
 }
 /**
- * The user switched a permission off. For `agent:session.run` the plugin's in-flight runs are
- * aborted and its waiting calls refused; for `agent:session.read` its observers end (they
+ * The user switched a permission off. For `agent:run` the plugin's in-flight runs are
+ * aborted and its waiting calls refused; for `session:read` its observers end (they
  * resolve, like a cancel). The arena stays registered, so switching back on admits new calls
  * without a restart.
  */
@@ -150,7 +150,7 @@ function onPermissionRevoked(state, pluginId, permission) {
     const arena = state.arenas.get(pluginId);
     if (!arena)
         return;
-    // An observer of the plugin's own session may rest on `session.run` alone.
+    // An observer of the plugin's own session may rest on `agent.run` alone.
     if (!isSwitchedOn(state, pluginId, 'session.read') || !declares(arena.policy, 'session.read')) {
         endObservers(state, pluginId, permission);
     }
@@ -158,7 +158,7 @@ function onPermissionRevoked(state, pluginId, permission) {
     for (const entry of queued)
         entry.refuse();
     for (const controller of arena.calls)
-        controller.abort();
+        controller.abort(revocationError());
     state.options.logger.info({
         pluginId,
         processGeneration: arena.processGeneration,
@@ -271,7 +271,11 @@ function enqueue(state, arena, call) {
             },
             refuse() {
                 leave();
-                rejectWait(reject(state, call.caller, new MiniAppAgentError('NOT_PERMITTED', 'Mini App is not permitted to run the Agent'), { reason: 'switched-off', stage: 'queue', operation: call.operation }));
+                rejectWait(reject(state, call.caller, permissionError('PERMISSION_DENIED'), {
+                    reason: 'switched-off',
+                    stage: 'queue',
+                    operation: call.operation,
+                }));
             },
         };
         const onAbort = () => {
@@ -433,7 +437,7 @@ async function execute(state, admitted, call, slot) {
             bindSlot(arena, slot.session, sessionId);
         if (signal.aborted) {
             // The session may be new and hidden; leave a trace of it with the cancel.
-            throw reject(state, call.caller, new MiniAppAgentError('REQUEST_CANCELLED', 'Mini App Agent run was cancelled'), {
+            throw reject(state, call.caller, abortError(signal), {
                 stage: 'admission',
                 operation: call.operation,
                 sessionId,
@@ -465,10 +469,10 @@ async function execute(state, admitted, call, slot) {
  */
 function confirmDelivery(state, caller, signal) {
     if (!(state.switches?.isEnabled(caller.pluginId, RUN_PERMISSION) ?? true)) {
-        throw new MiniAppAgentError('NOT_PERMITTED', 'Mini App is not permitted to run the Agent');
+        throw permissionError('PERMISSION_DENIED');
     }
     if (signal.aborted) {
-        throw new MiniAppAgentError('REQUEST_CANCELLED', 'Mini App Agent run was cancelled');
+        throw abortError(signal);
     }
 }
 /**

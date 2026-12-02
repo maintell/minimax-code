@@ -45,6 +45,11 @@ export class PluginExtensionControllerBase {
         void req;
         throw new NotImplementedError('closeExtensionPane');
     }
+    async runExtensionCommand(ctx, req) {
+        void ctx;
+        void req;
+        throw new NotImplementedError('runExtensionCommand');
+    }
     async subscribeExtensionStream(ctx, req) {
         void ctx;
         void req;

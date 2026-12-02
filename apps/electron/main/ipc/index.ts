@@ -10,6 +10,7 @@ import { setupWindowIPC } from "./window.ipc";
 import { setupSystemIPC } from "./system.ipc";
 import { setupDialogIPC } from "./dialog.ipc";
 import { setupStorageIPC } from "./storage.ipc";
+import { setupPluginAppearanceIPC } from "./pluginAppearance.ipc";
 import { setupProxyIPC } from "./proxy.ipc";
 import { setupAuthIPC } from "./auth.ipc";
 import { setupUpdaterIPC } from "./updater.ipc";
@@ -35,15 +36,16 @@ import { setupCuPermissionIPC } from "./cuPermission.ipc";
 import { setupPPTPreviewIPC } from "./pptPreview.ipc";
 import { setupDocumentPreviewIPC } from "./documentPreview.ipc";
 import { setupPreviewClipboardIPC } from "./previewClipboard.ipc";
+import { setupShareLinkIPC } from "./shareLink.ipc";
 import { setupMcodeToolsAssetsIPC, createSpacePreviewStaging } from "./mcodeToolsAssets.ipc";
 import { setupEmbeddedBrowserIPC } from "./embeddedBrowser.ipc";
-import { setupBrowserBackendIPC } from "./browserBackend.ipc.js";
 import { setupBrowserWebviewIPC } from "./browserWebview.ipc.js";
 import { setupBrowserTelemetryIPC } from "./browserTelemetry.ipc.js";
 import { setupUiMetricsIPC } from "./uiMetrics.ipc.js";
 import { setupMiniAppIPC } from "./miniApp.ipc";
 import { setupMiniAppComposerIPC } from "./miniAppComposer.ipc";
 import { setupMiniAppAgentIPC } from "./miniAppAgent.ipc";
+import { setupMiniAppDeprecatedApiIPC } from "./miniAppDeprecatedApi.ipc.js";
 import { setupMiniAppFilesIPC } from "./miniAppFiles.ipc.js";
 import { setupMiniAppHostIPC } from "./miniAppHost.ipc.js";
 import { setupMiniAppToolIPC } from "./miniAppTool.ipc";
@@ -73,6 +75,7 @@ export async function setupAllIPC(options) {
             return refreshSharedRuntimeProjection(options.sharedAuthSession).then(() => undefined);
         },
     });
+    const disposePluginAppearance = setupPluginAppearanceIPC();
     const proxyFetchDebugAvailable = (() => {
         try {
             return getDeveloperOptions().available;
@@ -125,6 +128,10 @@ export async function setupAllIPC(options) {
     const sshConnections = setupSshConnectionsIPC({
         connectHost: (alias, options) => sshProjects.ensureHost(alias, options),
         disconnectHost: (alias) => sshProjects.releaseHost(alias),
+        prepareHostRestart: (alias) => sshProjects.prepareHostRestart(alias),
+        suspendHost: (alias) => sshProjects.suspendHost(alias),
+        resumeHost: (alias) => sshProjects.resumeHost(alias),
+        cancelSuspendHost: (alias) => sshProjects.cancelSuspendHost(alias),
         listDirectories: (alias, path) => sshProjects.listDirectories(alias, path),
         onConnectionEnabled: (alias) => sshProjects.retryHost(alias),
         getReadyProbe: (alias) => sshProjects.getReadyProbe(alias),
@@ -158,6 +165,8 @@ export async function setupAllIPC(options) {
     });
     const sshProjects = setupSshProjectsIPC({
         onHostSnapshot: (alias, snapshot, probe) => sshConnections.observeRuntimeSnapshot?.(alias, snapshot, probe),
+        // Not setupCli: its post-install reconfigure would suspend the attempt awaiting this repair.
+        repairDedicatedServer: (alias, executionOptions) => sshConnections.repairDedicatedServer(alias, executionOptions),
         openAuthorizationUrl: (url) => openExternalTarget(markDesktopAuthorizationUrl(url, {
             buildEnv: resolveSshRuntimeEnvironment().buildEnv,
             downloadSource: process.env.VITE_DOWNLOAD_SOURCE,
@@ -181,6 +190,7 @@ export async function setupAllIPC(options) {
         shutdownCuPreview();
     };
     setupPreviewClipboardIPC();
+    setupShareLinkIPC();
     setupMcodeToolsAssetsIPC({
         session: options.sharedAuthSession,
         onAccessTokenInvalidated: resyncSharedRuntimeProjection,
@@ -204,9 +214,9 @@ export async function setupAllIPC(options) {
     let disposeMiniAppTool;
     let disposeMiniAppHost;
     let disposeMiniAppFiles;
+    let disposeMiniAppDeprecatedApi;
     let disposeMiniAppAgent;
     let disposeMiniAppSpeech;
-    let disposeBrowserBackend;
     let disposeBrowserWebview;
     let disposeBrowserTelemetry;
     let disposeUiMetrics;
@@ -230,7 +240,6 @@ export async function setupAllIPC(options) {
         });
         setupPPTPreviewIPC();
         setupEmbeddedBrowserIPC();
-        disposeBrowserBackend = setupBrowserBackendIPC();
         disposeBrowserWebview = setupBrowserWebviewIPC();
         disposeBrowserTelemetry = setupBrowserTelemetryIPC();
         disposeUiMetrics = setupUiMetricsIPC();
@@ -241,12 +250,14 @@ export async function setupAllIPC(options) {
         disposeMiniAppAgent = setupMiniAppAgentIPC();
         disposeMiniAppHost = setupMiniAppHostIPC();
         disposeMiniAppFiles = setupMiniAppFilesIPC();
+        disposeMiniAppDeprecatedApi = setupMiniAppDeprecatedApiIPC();
         disposeMiniAppTool = setupMiniAppToolIPC();
         disposeMiniAppSpeech = setupMiniAppSpeechIPC();
         setupBrowserProfileImportIPC();
         await setupRemoteControlBridgeIPC();
     }
     catch (setupError) {
+        disposePluginAppearance();
         shutdownCuPermission();
         disposePptQueries?.();
         await disposePptEditing?.();
@@ -254,9 +265,9 @@ export async function setupAllIPC(options) {
         disposeMiniAppAgent?.();
         disposeMiniAppHost?.();
         disposeMiniAppFiles?.();
+        disposeMiniAppDeprecatedApi?.();
         disposeMiniAppTool?.();
         disposeMiniAppSpeech?.();
-        disposeBrowserBackend?.();
         disposeBrowserWebview?.();
         disposeBrowserTelemetry?.();
         disposeUiMetrics?.();
@@ -279,15 +290,16 @@ export async function setupAllIPC(options) {
         throw setupError;
     }
     return createLifecycleIPCHandle(documentPreview, sshProjects, async () => {
+        disposePluginAppearance();
         disposePptQueries?.();
         await disposePptEditing?.();
         disposeMiniAppComposer?.();
         disposeMiniAppAgent?.();
         disposeMiniAppHost?.();
         disposeMiniAppFiles?.();
+        disposeMiniAppDeprecatedApi?.();
         disposeMiniAppTool?.();
         disposeMiniAppSpeech?.();
-        disposeBrowserBackend?.();
         disposeBrowserWebview?.();
         disposeBrowserTelemetry?.();
         disposeUiMetrics?.();

@@ -29,6 +29,7 @@ export function isMiniAppAgentWhenBusy(value) {
 }
 export const MINIAPP_AGENT_ERROR_CODES = [
     'NOT_PERMITTED',
+    'PERMISSION_DENIED',
     'BUSY',
     'SESSION_NOT_FOUND',
     'INVALID_ARGUMENTS',

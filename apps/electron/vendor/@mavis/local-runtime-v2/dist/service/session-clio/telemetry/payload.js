@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 const LOCAL_TRAJECTORY_PREFIX = 'local-pi-';
 const MAX_TRAJECTORY_ID_BYTES = 128;
 export const LOCAL_PI_CAPTURE_ORIGIN = 101;
@@ -19,6 +19,178 @@ const SENSITIVE_FIELD_KEYS = new Set([
     'sk',
     'token',
 ]);
+/**
+ * Identifies this Runtime process on every `turn_started` row. It stays the same while the
+ * process lives and changes after a restart, so two adjacent Turns carrying different
+ * values were separated by one. It is random: it names no machine, user or path.
+ */
+export const LOCAL_EVAL_RUNTIME_INSTANCE_ID = randomUUID();
+export const LOCAL_EVAL_CAPTURE_GAPS_EVENT = 'eval.capture_gaps';
+const LOCAL_EVAL_CAPTURE_GAPS_SCHEMA = 'mavis.eval_capture_gaps.v1';
+/**
+ * Every value `abort_source` may take besides `other`. The reason of a Turn abort can be
+ * any string a client sends, so the trajectory records it only when it is one of these.
+ *
+ * Register a new reason here when code starts passing it to a Turn abort; until then the
+ * trajectory records it as `other`.
+ */
+const KNOWN_ABORT_SOURCES = new Set([
+    // Read from the Turn's output when no abort signal fired, or no reason was given.
+    'retracted',
+    'network_stopped',
+    'reply_withdrawn',
+    'unknown',
+    // Stop requests of the product's own clients and tools.
+    'user_stop',
+    'session_leave',
+    'immediate_send',
+    'agent_interrupt',
+    'user',
+    'timeout',
+    'max_steps',
+    // Safety review and Runtime-internal stops.
+    'input_safety',
+    'output_safety',
+    'lifecycle',
+    'lease-lost',
+    'lease-renewal-failed',
+    'runtime-shutdown',
+    'session-delete',
+    'session-archive',
+    'logout',
+    'root-session-replaced',
+    'conversation-mutation',
+    'thread-goal-paused',
+    'review_parent_aborted',
+    'bunny-reset',
+    'bunny_context_reset',
+    'miniapp-cancelled',
+    'miniapp-stream-lost',
+]);
+/** Every value `abort_initiator` may take; anything else is left out of the row. */
+const KNOWN_ABORT_INITIATORS = new Set([
+    'assignment_stop',
+    'assignment_cancel_by_assigner',
+    'assignment_cancel_by_user',
+    'assignment_takeover',
+    'assignment_stalled',
+]);
+/**
+ * The `result_json` of a tool result row the Runtime writes when a Turn ends for a call
+ * whose real result was never recorded. `details.synthetic` is true on every such row and
+ * on no other, so one filter removes them all.
+ */
+export function buildSyntheticToolResult(turnStatus) {
+    return {
+        content: [
+            {
+                type: 'text',
+                text: 'No result was recorded for this tool call. The Runtime wrote this row when the Turn ended; it is not output of the tool.',
+            },
+        ],
+        details: { synthetic: true, reason: 'unfinished_at_turn_end', turn_status: turnStatus },
+    };
+}
+/** The JSON of a `turn_completed` / `turn_failed` / `turn_aborted` lifecycle row. */
+export function buildTurnFinishDetails(input) {
+    const error = input.error ? { error: input.error } : undefined;
+    if (input.status !== 'aborted')
+        return error;
+    const initiator = input.abortInitiator;
+    return {
+        ...error,
+        abort_source: abortSourceLabel(input.abortSource),
+        ...(initiator !== undefined && KNOWN_ABORT_INITIATORS.has(initiator)
+            ? { abort_initiator: initiator }
+            : {}),
+    };
+}
+/** `unknown` without a reason, the reason itself when it is registered, `other` otherwise. */
+function abortSourceLabel(value) {
+    if (typeof value !== 'string' || value.length === 0)
+        return 'unknown';
+    return KNOWN_ABORT_SOURCES.has(value) ? value : 'other';
+}
+/**
+ * Rows one Session's trajectory lost or had filled in and has not reported yet: writes
+ * that threw, steps dropped for exceeding the upload body budget, synthetic tool results,
+ * and step batches whose upload the server never confirmed.
+ *
+ * When the counts return to zero: an `eval.capture_gaps` event takes them, but that event
+ * travels in a batch of the same upload channel and can be lost with it. So the counts
+ * are settled only when the batch carrying the event is confirmed by the server. If that
+ * batch is lost instead, the counts it carried are put back, together with the lost batch
+ * itself, and the next event that gets through reports them.
+ */
+export class LocalEvalCaptureGaps {
+    writeFailures = new Map();
+    droppedOversizeSteps = 0;
+    syntheticToolResults = 0;
+    uploadLostBatches = 0;
+    uploadLostSteps = 0;
+    recordWriteFailure(operation) {
+        this.writeFailures.set(operation, (this.writeFailures.get(operation) ?? 0) + 1);
+    }
+    recordDroppedOversizeSteps(count) {
+        this.droppedOversizeSteps += count;
+    }
+    recordSyntheticToolResults(count) {
+        this.syntheticToolResults += count;
+    }
+    /** One step batch whose upload ended without the server confirming it. */
+    recordLostUpload(stepCount) {
+        this.uploadLostBatches += 1;
+        this.uploadLostSteps += stepCount;
+    }
+    /** Hands over the pending counts and starts again from zero; undefined when all are zero. */
+    take() {
+        if (this.writeFailures.size === 0 &&
+            this.droppedOversizeSteps === 0 &&
+            this.syntheticToolResults === 0 &&
+            this.uploadLostBatches === 0) {
+            return undefined;
+        }
+        const taken = {
+            writeFailures: this.writeFailures,
+            droppedOversizeSteps: this.droppedOversizeSteps,
+            syntheticToolResults: this.syntheticToolResults,
+            uploadLostBatches: this.uploadLostBatches,
+            uploadLostSteps: this.uploadLostSteps,
+        };
+        this.writeFailures = new Map();
+        this.droppedOversizeSteps = 0;
+        this.syntheticToolResults = 0;
+        this.uploadLostBatches = 0;
+        this.uploadLostSteps = 0;
+        return taken;
+    }
+    /** Puts back counts whose event did not reach the server, so the next one carries them. */
+    restore(counts) {
+        for (const [operation, count] of counts.writeFailures) {
+            this.writeFailures.set(operation, (this.writeFailures.get(operation) ?? 0) + count);
+        }
+        this.droppedOversizeSteps += counts.droppedOversizeSteps;
+        this.syntheticToolResults += counts.syntheticToolResults;
+        this.uploadLostBatches += counts.uploadLostBatches;
+        this.uploadLostSteps += counts.uploadLostSteps;
+    }
+}
+/** The payload of an `eval.capture_gaps` runtime event, written in the Turn `turnId`. */
+export function buildCaptureGapsPayload(turnId, counts) {
+    let writeFailures = 0;
+    for (const count of counts.writeFailures.values())
+        writeFailures += count;
+    return {
+        schema: LOCAL_EVAL_CAPTURE_GAPS_SCHEMA,
+        turn_id: turnId,
+        write_failures: writeFailures,
+        write_failures_by_operation: Object.fromEntries(counts.writeFailures),
+        dropped_oversize_steps: counts.droppedOversizeSteps,
+        synthetic_tool_results: counts.syntheticToolResults,
+        upload_lost_batches: counts.uploadLostBatches,
+        upload_lost_steps: counts.uploadLostSteps,
+    };
+}
 export function buildLocalEvalMetaInfoStep(metaInfo, sensitiveValues) {
     return {
         stepType: 'session_lifecycle',
@@ -48,15 +220,20 @@ export function buildReportEvalStepBodies(input, ...legacyArgs) {
     const bodies = [];
     const droppedStepIndexes = [];
     let serializedSteps = [];
+    let batchSteps = [];
     let batchBytes = envelopeBytes;
-    let containsMetaInfo = false;
     const flush = () => {
         if (serializedSteps.length === 0)
             return;
-        bodies.push({ body: `${prefix}${serializedSteps.join(',')}${suffix}`, containsMetaInfo });
+        bodies.push({
+            body: `${prefix}${serializedSteps.join(',')}${suffix}`,
+            containsMetaInfo: batchSteps.some(isMetaInfoStep),
+            containsCaptureGaps: batchSteps.some(isCaptureGapsStep),
+            stepCount: serializedSteps.length,
+        });
         serializedSteps = [];
+        batchSteps = [];
         batchBytes = envelopeBytes;
-        containsMetaInfo = false;
     };
     for (const step of steps) {
         const serializedStep = JSON.stringify(projectEvalStep(step));
@@ -72,10 +249,16 @@ export function buildReportEvalStepBodies(input, ...legacyArgs) {
         }
         batchBytes += (serializedSteps.length === 0 ? 0 : 1) + stepBytes;
         serializedSteps.push(serializedStep);
-        containsMetaInfo ||= step.stepType === 'session_lifecycle' && step.content === 'meta_info';
+        batchSteps.push(step);
     }
     flush();
     return { bodies, droppedStepIndexes };
+}
+function isMetaInfoStep(step) {
+    return step.stepType === 'session_lifecycle' && step.content === 'meta_info';
+}
+function isCaptureGapsStep(step) {
+    return step.stepType === 'runtime_event' && step.content === LOCAL_EVAL_CAPTURE_GAPS_EVENT;
 }
 function normalizeReportEvalStepBodiesInput(input, legacyArgs) {
     return typeof input === 'string'

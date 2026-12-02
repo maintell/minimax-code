@@ -6,8 +6,8 @@ import { withoutHistoryArtifact } from './canonical-record.js';
 import { replacementArchiveId } from './generation-marker.js';
 import { HistoryLineageError } from './history-lineage.js';
 import { assertCanonicalRecordChange } from './record-identity.js';
-import { createSinkHistoryMutations, readSinkHistory, sameRecords, stageRewind, verifySinkLineage, } from './sink-mutations.js';
-import { planRetractTurn, planSettleTurnTail, validateRetractTurnInput, } from './turn-tail-mutation.js';
+import { createSinkHistoryMutations, readIndexedSinkHistory, sameRecords, stageIndexedRewind, verifySinkLineage, } from './sink-mutations.js';
+import { planIndexedRetractTurn, planSettleTurnTail, retractTurnArtifactIndex, validateRetractTurnInput, } from './turn-tail-mutation.js';
 /**
  * Every write reads the active history, plans with the shared rules and
  * publishes one sink operation under the read revision. Only compaction,
@@ -152,26 +152,30 @@ async function retractTurn(sink, mutation, rules) {
     const resumed = await createSinkHistoryMutations(sink).resumeRewind(input);
     if (resumed)
         return resumeRetraction(sink, resumed, input);
-    const history = await readSinkHistory(sink, input.sessionId);
-    const plan = planRetractTurn(history, input, rules);
+    const cache = new WeakMap();
+    const history = await readIndexedSinkHistory(sink, input.sessionId, cache);
+    const targetIndex = retractTurnArtifactIndex(history, input.turnId);
+    const targetSnapshot = history.snapshots[targetIndex];
+    const plan = planIndexedRetractTurn(history, input, targetSnapshot ? await targetSnapshot.readRecords() : undefined, rules);
     if (plan.status === 'already-retracted') {
         return turnCommit('already-retracted', { revision: history.revision, records: plan.active }, plan.deletedMessageIds);
     }
-    const staged = await stageRewind(sink, {
+    const staged = await stageIndexedRewind(sink, {
         sessionId: input.sessionId,
         operationId: input.operationId,
         expectedRevision: history.revision,
         sourceGeneration: history.activeGeneration,
         generation: plan.generation,
         active: plan.active,
-        snapshots: plan.snapshots,
+        snapshots: plan.snapshots.map(({ generation }) => ({ generation })),
         operationData: {
             semanticMutation: 'retract-turn',
             turnId: input.turnId,
             reason: input.reason,
             deletedMessageIds: plan.deletedMessageIds,
         },
-    });
+        ...(history.lineageToken ? { lineageToken: history.lineageToken } : {}),
+    }, cache);
     await staged.publish();
     return turnCommit('committed', await sink.readActive(input.sessionId), plan.deletedMessageIds);
 }

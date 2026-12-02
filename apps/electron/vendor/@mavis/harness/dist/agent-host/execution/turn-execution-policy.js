@@ -1,3 +1,4 @@
+import { settlesInterruptedToolCalls } from '../history/continuation-history.js';
 import { isUserTypedTurn } from '../preparation/turn-wake-reasons.js';
 export function hostOutputTokenCap(resolver, input) {
     const context = {
@@ -58,22 +59,27 @@ export async function requestControlledRunOptions(input, options) {
 async function resolveLlmRetryOptions(input, options) {
     return (await options.resolveLlmRetry?.(input)) ?? {};
 }
-export function attachCommittedFacts(outcome, fileChangeObservation, backgroundTaskReadCandidates, savedPtcScripts = new Map()) {
-    const confirmedCandidates = outcome.status === 'completed' ? [...backgroundTaskReadCandidates] : [];
-    // Saved scripts are already on disk, so a failed or aborted Turn reports them too.
-    const savedScripts = [...savedPtcScripts.values()];
-    if (!fileChangeObservation && confirmedCandidates.length === 0 && savedScripts.length === 0) {
-        return outcome;
-    }
-    const committedFacts = {
-        ...outcome.committedFacts,
+const NO_SAVED_SCRIPTS = new Map();
+/** `{ key: values }` for a non-empty list, and nothing at all for an empty one. */
+function listFact(key, values) {
+    return values.length === 0 ? undefined : { [key]: values };
+}
+export function attachCommittedFacts(outcome, fileChangeObservation, candidates) {
+    // Only a completed Turn durably carried its reads and its reminder block, so
+    // only it may confirm them; the next Turn announces or reads them again.
+    const completed = outcome.status === 'completed';
+    const fragments = {
         ...(fileChangeObservation ? { fileChangeObservation } : {}),
-        ...(confirmedCandidates.length > 0
-            ? { backgroundTaskReadCandidates: confirmedCandidates }
-            : {}),
-        ...(savedScripts.length > 0 ? { savedPtcScripts: savedScripts } : {}),
+        // Saved scripts are already on disk, so a failed or aborted Turn reports them too.
+        ...listFact('savedPtcScripts', [
+            ...(candidates.savedPtcScripts ?? NO_SAVED_SCRIPTS).values(),
+        ]),
+        ...listFact('backgroundTaskReadCandidates', completed ? [...candidates.backgroundTaskReadCandidates] : []),
+        ...listFact('resumedTaskReminderIds', completed ? [...new Set(candidates.resumedTaskReminderIds ?? [])] : []),
     };
-    return { ...outcome, committedFacts };
+    if (Object.keys(fragments).length === 0)
+        return outcome;
+    return { ...outcome, committedFacts: { ...outcome.committedFacts, ...fragments } };
 }
 export function attachWaitingForUser(outcome, waitingForUser) {
     return waitingForUser && outcome.status === 'completed'
@@ -126,8 +132,11 @@ export function userTypedTurnField(input) {
 export function continuationRunMode(input) {
     if (input.request.executionMode !== 'continuation')
         return {};
-    return input.request.continuation?.resumeFrom === 'pending-tool-calls'
-        ? { startMode: 'resume-tool-calls' }
+    if (input.request.continuation?.resumeFrom === 'pending-tool-calls') {
+        return { startMode: 'resume-tool-calls' };
+    }
+    return settlesInterruptedToolCalls(input.request, input.history.messages)
+        ? { startMode: 'settle-interrupted-tool-calls' }
         : { startMode: 'continue' };
 }
 /** Yield wiring the runner forwards to Pi; absent unless the run can yield. */

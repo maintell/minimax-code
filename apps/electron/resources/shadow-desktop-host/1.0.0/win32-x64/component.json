@@ -1,0 +1,13 @@
+{
+  "schemaVersion": 1,
+  "version": "1.0.0",
+  "bundleId": "com.minimax.shadow-desktop-host",
+  "platform": "win32",
+  "arch": "x64",
+  "executablePath": "minimax-background-desktop.exe",
+  "sha256": "c1c2a8da7cb0ad0c9341a95ebb6385018663871c6125446ac1b15650db21e044",
+  "files": {
+    "minimax-background-desktop.exe": "c1c2a8da7cb0ad0c9341a95ebb6385018663871c6125446ac1b15650db21e044"
+  },
+  "sourceSha256": "27b672ae1c849a9f63a5aca0e767929c28c7b90cc9849a1ac7902c25ac3bc771"
+}

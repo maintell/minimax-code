@@ -1,11 +1,14 @@
 import { randomUUID } from 'node:crypto';
 import { watchFile, unwatchFile } from 'node:fs';
-import { unlink } from 'node:fs/promises';
+import { lstat, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import { MCODE_OAUTH_AUDIENCE, MCODE_OAUTH_CLIENT_ID, MCODE_OAUTH_SCOPES, } from './contracts.js';
 import { CrossProcessAuthLock } from './cross-process-lock.js';
+import { requiresLocalCredentialReset, } from './credential-store/types.js';
 import { FileStore } from './credential-store/file-store.js';
 import { AuthCredentialSaveError, persistAuth, reportAuthDiagnostic, } from './diagnostics.js';
+import { prepareAuthDirectory } from './fs/owned-directory.js';
+import { toPosixPermissionError } from './fs/permission-error.js';
 import { AuthRefreshTrace, runWithAuthRefreshTrace, } from './refresh-diagnostics.js';
 import { currentRefreshOwner, isRefreshOwnerAlive } from './refresh-owner.js';
 import { OAuthProtocolError, } from './oauth-client.js';
@@ -114,11 +117,14 @@ export class MCodeOAuthCore {
     };
     constructor(options) {
         this.options = options;
-        this.stateStore = new AuthStateStore(options.namespace.statePath);
-        this.lock = new CrossProcessAuthLock(options.namespace.lockPath);
+        this.stateStore = new AuthStateStore(options.namespace.statePath, options.namespace.authHome);
+        this.lock = new CrossProcessAuthLock(options.namespace.lockPath, {
+            root: options.namespace.authHome,
+        });
         // Keep the existing auth.json privacy/exclusion contract for this journal.
         this.refreshStore = new FileStore({
             authHome: join(options.namespace.namespaceHome, 'refresh'),
+            root: options.namespace.authHome,
         });
         this.now = options.now ?? Date.now;
         this.sleep =
@@ -257,12 +263,57 @@ export class MCodeOAuthCore {
         }
     }
     async logout(options) {
+        try {
+            return await this.logoutStoredCredential(options);
+        }
+        catch (error) {
+            // An unreadable or corrupt auth.json must not block signing out.
+            if (!requiresLocalCredentialReset(error))
+                throw error;
+            return this.resetStoredCredentials({ revoke: options.revoke, requireJournalRemoved: false });
+        }
+    }
+    /**
+     * Local recovery for a credential file that cannot be read, repaired or parsed.
+     * Removes the stored records without reading them and commits anonymous. The
+     * server grant is not revoked because its refresh token is not readable. Rejects
+     * when the refresh journal cannot be removed either: a broken one would fail the
+     * next refresh and bring the user back here after signing in.
+     */
+    async resetLocalCredentials() {
+        return this.resetStoredCredentials({ revoke: false, requireJournalRemoved: true });
+    }
+    /**
+     * Runs the logout steps (pick the credential, bound the generation, commit
+     * anonymous) but tolerates every read failure, so a broken store cannot block
+     * signing out. A logout that falls back here still revokes a refresh token it
+     * can read, best effort. The explicit reset leaves auth.json unread.
+     */
+    async resetStoredCredentials(options) {
+        const result = await this.lock.withLock(async () => {
+            const state = await this.stateStore.read().catch(() => undefined);
+            const credential = options.revoke
+                ? await this.readLogoutCredential(state, { bestEffort: true })
+                : undefined;
+            if (credential) {
+                await this.options.oauthClient.revokeToken(credential.refreshToken).catch(() => undefined);
+            }
+            // Each cleanup can be retried, including after a partially completed reset.
+            await this.options.credentialStore.clear();
+            if (options.requireJournalRemoved)
+                await this.removeRefreshJournal();
+            return this.commitAnonymous(this.publishedGeneration(state, credential) + 1);
+        });
+        // Run the store health check again on the next request.
+        this.initializePromise = undefined;
+        return result;
+    }
+    async logoutStoredCredential(options) {
         await this.initialize();
         return this.lock.withLock(async () => {
             const state = await this.stateStore.read();
-            const committed = await this.options.credentialStore.get(this.options.namespace.credentialKey);
-            const credential = (state?.refresh && (await this.readPendingRefresh(state))) || committed;
-            const currentGeneration = Math.max(state?.generation ?? 0, credential?.generation ?? 0);
+            const credential = await this.readLogoutCredential(state, { bestEffort: false });
+            const currentGeneration = this.publishedGeneration(state, credential);
             if (!credential && (!state || state.status === 'anonymous')) {
                 return { status: 'anonymous', generation: currentGeneration };
             }
@@ -292,14 +343,38 @@ export class MCodeOAuthCore {
                 }
             }
             await this.options.credentialStore.delete(this.options.namespace.credentialKey);
-            await this.stateStore.write(baseState({
-                status: 'anonymous',
-                generation: logoutGeneration,
-                storeKind: this.options.credentialStore.kind,
-            }, this.options.namespace));
-            await this.clearPendingRefresh();
-            return { status: 'anonymous', generation: logoutGeneration };
+            return this.commitAnonymous(logoutGeneration);
         });
+    }
+    async readLogoutCredential(state, options) {
+        let unreadable = false;
+        const read = (load) => options.bestEffort
+            ? load.catch(() => {
+                unreadable = true;
+                return null;
+            })
+            : load;
+        const committed = await read(this.options.credentialStore.get(this.options.namespace.credentialKey));
+        const pending = state ? await read(this.readPendingRefresh(state)) : null;
+        return pending ?? committed ?? (unreadable ? undefined : null);
+    }
+    /**
+     * Highest generation the stored session may have handed out. Leaving the
+     * session commits a larger one because callers holding an older lease compare
+     * generations (handleUnauthorized, the mcode-tools lease broker). undefined
+     * marks a record that was not read or could not be read. auth-state.json
+     * bounds the value; without a state file a read auth.json does. Otherwise the
+     * clock is the floor so the next login still outranks every earlier generation.
+     */
+    publishedGeneration(state, credential) {
+        const bounded = state !== undefined && (state !== null || credential !== undefined);
+        return Math.max(bounded ? 0 : this.now(), state?.generation ?? 0, credential?.generation ?? 0);
+    }
+    /** Caller holds auth.lock and has already removed the stored credential. */
+    async commitAnonymous(generation) {
+        await this.stateStore.write(baseState({ status: 'anonymous', generation, storeKind: this.options.credentialStore.kind }, this.options.namespace));
+        await this.clearPendingRefresh();
+        return { status: 'anonymous', generation };
     }
     watch(listener) {
         let sequence = 0;
@@ -873,8 +948,34 @@ export class MCodeOAuthCore {
         this.pendingRefreshRollback = undefined;
         this.pendingRefreshInvalidation = undefined;
         // State is authoritative; an undeletable stale journal is never adopted by
-        // a later login/refresh because each transaction has a distinct random id.
-        await unlink(join(this.options.namespace.namespaceHome, 'refresh', 'auth.json')).catch(() => undefined);
+        // a later login/refresh because each transaction has a distinct random id. One
+        // that cannot be read still fails the next refresh; resetLocalCredentials()
+        // removes it or reports that it cannot.
+        await this.removeRefreshJournal().catch(() => undefined);
+    }
+    /**
+     * Never deletes through a directory link: a linked or foreign namespace fails
+     * closed, and for a linked refresh directory only the link is removed.
+     */
+    async removeRefreshJournal() {
+        const { namespaceHome, authHome } = this.options.namespace;
+        if (!(await prepareAuthDirectory(namespaceHome, { root: authHome })))
+            return;
+        const refreshHome = join(namespaceHome, 'refresh');
+        const entry = await lstat(refreshHome).catch((error) => {
+            if (error.code === 'ENOENT')
+                return null;
+            throw toPosixPermissionError(error);
+        });
+        if (!entry)
+            return;
+        if (entry.isSymbolicLink()) {
+            await unlink(refreshHome).catch((error) => {
+                throw toPosixPermissionError(error);
+            });
+            return;
+        }
+        await this.refreshStore.clear();
     }
 }
 function assertLoginNotCancelled(signal) {

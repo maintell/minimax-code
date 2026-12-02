@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { ASYNC_QUESTIONNAIRE_COUNTDOWN_SECONDS, } from '../../../infra/legacy-db/questionnaire-action-contracts.js';
+import { questionnaireOwnerAgentName } from '../lifecycle/request-lifecycle.js';
 /**
  * 内容安审撤回普通问卷的回答后，重开这份问卷。
  *
@@ -44,7 +45,7 @@ export async function reopenQuestionnaireAfterSafetyRecall(deps, input) {
  * the answers as prefill and drops the original tool and wait identity.
  */
 function buildReopenedRequest(source, input) {
-    const agentName = source.agentName ?? source.request.requester?.agentName;
+    const agentName = questionnaireOwnerAgentName(source);
     // The original tool wait is over; a recalled v2 answer starts an independent async request.
     const responseMode = source.responseMode ? 'async' : undefined;
     const request = {

@@ -1,9 +1,12 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { COMMAND_TEXT_MAX } from '@mavis/shared/plugin-extension';
 import { isExtensionErrorCode, ExtensionError } from '../../sdk/diagnostics.js';
 import { callAllowed, writeAttribution } from '../protocol.js';
+import { isPlainObject } from '../../contracts.js';
 import { deepFreeze } from '../render/tree-guard.js';
 import { createActivationContext, toJson } from './context.js';
 import { describeError, Realm } from './realm.js';
+import { AnswerRefused } from './serialize.js';
 const systemTimers = {
     now: () => Date.now(),
     setTimeout: (callback, ms) => setTimeout(callback, ms),
@@ -145,8 +148,11 @@ export class RealmRuntime {
             const target = this.target(call, wire);
             writeAttribution(this.attribution, entry.realmNo, call.live.hookRef);
             const value = await this.current.run(call.live, () => entry.realm.call(target.fn, target.args));
-            if (!call.aborted)
-                this.post(wire.callId, this.finish(call, wire, value));
+            if (call.aborted)
+                return;
+            // Converting the result may run plugin getters and `toJSON`.
+            writeAttribution(this.attribution, entry.realmNo, call.live.hookRef);
+            this.post(wire.callId, this.finish(call, wire, value));
         }
         catch (error) {
             if (!call.aborted) {
@@ -195,10 +201,25 @@ export class RealmRuntime {
     }
     finish(call, wire, value) {
         const reads = [...call.live.reads];
-        if (wire.kind !== 'render' || wire.renderSeq === undefined)
-            return { ok: true, reads };
-        const { tree, own } = call.entry.realm.serialize(value, { renderSeq: wire.renderSeq, sessionId: wire.sessionId }, wire.limits);
-        return { ok: true, tree, own, reads };
+        if (wire.kind !== 'render' || wire.renderSeq === undefined) {
+            const answer = this.answerOf(call, wire, value);
+            return answer === undefined ? { ok: true, reads } : { ok: true, reads, value: answer };
+        }
+        const { tree, own, limitExceeded } = call.entry.realm.serialize(value, {
+            renderSeq: wire.renderSeq,
+            sessionId: wire.sessionId,
+            ...(wire.allowOwnWireHandles ? { allowOwnWireHandles: true } : {}),
+        }, wire.limits, wire.svgScene);
+        return { ok: true, tree, own, reads, ...(limitExceeded ? { limitExceeded } : {}) };
+    }
+    /** Only a `command.run` hook answers; every other action's return value is dropped. */
+    answerOf(call, wire, value) {
+        const { target } = wire;
+        if (target.type !== 'hook')
+            return undefined;
+        if (call.entry.realm.hooks[target.index]?.slot !== 'command.run')
+            return undefined;
+        return commandAnswer(value);
     }
     async next(call, event) {
         if (call.nextCalled)
@@ -398,7 +419,7 @@ export class RealmRuntime {
         return made;
     }
     toWireError(error) {
-        if (error instanceof WireFailure)
+        if (error instanceof WireFailure || error instanceof AnswerRefused)
             return error.wire;
         const message = describeError(error);
         if (typeof error === 'object' && error !== null && this.innerErrors.has(error)) {
@@ -441,6 +462,36 @@ function hookRefOf(wire) {
     if (target.type === 'handle')
         return -target.handle;
     return 100_000 + target.id;
+}
+/** What a `command.run` hook answered when it returned neither `{ text? }` nor nothing. */
+const INVALID_ANSWER = { invalid: true };
+/**
+ * `{ text? }` as JSON, `text` cut to `COMMAND_TEXT_MAX` with `truncated` set; nothing for nothing,
+ * and `INVALID_ANSWER` for any other shape: another key, even an undefined one, or a non-string
+ * `text`. A value that is not JSON-serializable fails the hook like `ctx.state.set` does. The shape test is `contracts.ts`' `isPlainObject` — not
+ * `json-value.ts`' `isJsonObject`, whose prototype check rejects every object the plugin built
+ * inside its own realm.
+ */
+function commandAnswer(value) {
+    if (value === undefined)
+        return undefined;
+    if (!isPlainObject(value) || hasOtherKeys(value))
+        return INVALID_ANSWER;
+    const json = toJson(value, 'command.run answer');
+    if (!isPlainObject(json) || hasOtherKeys(json))
+        return INVALID_ANSWER;
+    const { text } = json;
+    // JSON drops a function or a symbol, which is still a non-string text.
+    if (text === undefined)
+        return value.text === undefined ? {} : INVALID_ANSWER;
+    if (typeof text !== 'string')
+        return INVALID_ANSWER;
+    if (text.length <= COMMAND_TEXT_MAX)
+        return { text };
+    return { text: text.slice(0, COMMAND_TEXT_MAX), truncated: true };
+}
+function hasOtherKeys(answer) {
+    return Object.keys(answer).some((key) => key !== 'text');
 }
 function errorCode(error) {
     try {

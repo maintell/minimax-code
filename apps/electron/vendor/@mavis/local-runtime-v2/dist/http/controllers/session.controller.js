@@ -103,6 +103,9 @@ export class SessionController extends SessionControllerBase {
     async getSessionSourceDetail(ctx, req) {
         return this.requireApplications().session.content.getSessionSourceDetail(ctx, req);
     }
+    async getSessionToolCallResult(ctx, req) {
+        return this.requireApplications().session.content.getSessionToolCallResult(ctx, req);
+    }
     async listSessionInputSummaries(ctx, req) {
         return this.requireApplications().session.content.listSessionInputSummaries(ctx, req);
     }

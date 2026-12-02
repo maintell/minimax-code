@@ -14,6 +14,7 @@ import {} from '../conversation/index.js';
 import { createRuntimeSkillReceipts, initializeRuntimeSandbox, } from './runtime-services-composition.js';
 import { AgentApplication, ModelProviderApplication, } from '../index.js';
 import {} from './goal-application.js';
+import {} from './task-suggestion-application.js';
 import {} from '../../service/canvas/index.js';
 import {} from './runtime-session-clio.js';
 import {} from '../../service/channel-system/index.js';

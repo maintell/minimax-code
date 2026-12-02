@@ -3,10 +3,11 @@ import { LocalRuntimeApiHost } from './host.js';
 import { copyV2LayoutMigrationReceipt } from '../../infra/legacy-db/v2-migration.js';
 import { withEffectiveAdvisorConfig } from '../../infra/config/effective-advisor.js';
 import { withEffectiveBunnyConfig } from '../../infra/config/effective-bunny.js';
+import { withEffectiveMiniAppSuggestionConfig } from '../../infra/config/effective-miniapp-suggestion.js';
 import { withEffectivePromptSuggestionConfig } from '../../infra/config/effective-prompt-suggestion.js';
 import { updateLocalConfigFile } from '../../infra/config/update.js';
 import { logger } from '../../infra/logging/logger.js';
-import { LocalEvalReporterFactory } from '../../service/session-clio/index.js';
+import { createSessionClioIdentityPort, LocalEvalReporterFactory, } from '../../service/session-clio/index.js';
 import { createDesktopErrorReporter, createLLMFailureReportHook, } from '../../infra/error-reporting/index.js';
 import { LocalSessionController } from '../../service/session-system/index.js';
 import { createLocalRuntimeTelemetrySink, createMatrixToolLogger, createObservabilityEventSink, JsonlFileObservabilitySink, } from '../../infra/observability/index.js';
@@ -143,8 +144,10 @@ export function createLocalRuntimeHost(options) {
 }
 function resolveHostConfig(options, metricsClient) {
     // Every config this host hands out carries the effective prompt-suggestion
-    // and Next Step opt-ins, the effective Bunny beta switch and the advisor switch.
-    const effective = withEffectiveBunnyConfig({
+    // and Next Step opt-ins, the Bunny and advisor switches, the advisor's join
+    // mode and review interval, and the signed-in account's MiniApp suggestion
+    // switch.
+    const bunnyConfig = withEffectiveBunnyConfig({
         ...withEffectivePromptSuggestionConfig({
             configGetter: options.configGetter ?? (() => getConfig()),
             configUpdater: options.configUpdater ?? updateLocalConfigFile,
@@ -155,7 +158,18 @@ function resolveHostConfig(options, metricsClient) {
         ...(options.bunnyBuildVariant ? { buildVariant: options.bunnyBuildVariant } : {}),
         metricsClient,
     });
-    const config = withEffectiveAdvisorConfig(effective);
+    const effective = withEffectiveMiniAppSuggestionConfig({
+        ...bunnyConfig,
+        // The signed-in account owns the MiniApp suggestion switch; hosts without
+        // an account store keep the config file's value.
+        ...(options.miniAppSuggestionAccountPreference
+            ? { accountPreference: options.miniAppSuggestionAccountPreference }
+            : {}),
+    });
+    const config = withEffectiveAdvisorConfig({
+        ...effective,
+        getAdvisorPolicy: options.getAdvisorPolicy,
+    });
     // Read the warnings off the config this host actually runs on, not off the
     // global `getConfig()`. Both product entries derive their getter from
     // `getConfig()`, so a clamped `goal` key still surfaces here; tests that
@@ -170,6 +184,16 @@ function resolveHostConfig(options, metricsClient) {
         logger.warn({ warning }, 'Agent capability config ignored unknown IDs');
     }
     return config;
+}
+function evalAccountIdentityGetter(options) {
+    const identity = createSessionClioIdentityPort({
+        authContext: () => options.authContextGetter?.(),
+    });
+    return () => {
+        const account = identity.current()?.identityKey;
+        const loginEpoch = options.authContextGetter?.()?.loginEpoch;
+        return { ...(account ? { account } : {}), ...(loginEpoch ? { loginEpoch } : {}) };
+    };
 }
 function createHostTelemetry(options) {
     const { dataDir, nowMs } = options;
@@ -196,7 +220,12 @@ function createHostTelemetry(options) {
     const uploadsEnabled = options.diagnosticUploadsEnabled !== false;
     const metricsClient = (uploadsEnabled ? options.metricsClient : undefined) ?? buildLocalRuntimeMetricsClient(options);
     const evalReporterFactory = options.evalCapture
-        ? new LocalEvalReporterFactory({ ...options.evalCapture, metricsClient })
+        ? new LocalEvalReporterFactory({
+            // Trajectory batches are tied to the same account identity Session Clio records use.
+            getAccountIdentity: evalAccountIdentityGetter(options),
+            ...options.evalCapture,
+            metricsClient,
+        })
         : undefined;
     const errorReporter = uploadsEnabled
         ? createDesktopErrorReporter({

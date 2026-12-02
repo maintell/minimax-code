@@ -8,7 +8,7 @@ const baseDefinitions = [
         labelKey: 'settings.shortcuts.actions.screenshot.label',
         descriptionKey: 'settings.shortcuts.actions.screenshot.description',
         searchKeywordsKey: 'settings.shortcuts.actions.screenshot.keywords',
-        defaults: { mac: 'Command+Shift+S', windows: 'Ctrl+Shift+S' },
+        defaults: { mac: null, windows: null },
         configurable: true,
         handledBy: 'electron-global',
     }),

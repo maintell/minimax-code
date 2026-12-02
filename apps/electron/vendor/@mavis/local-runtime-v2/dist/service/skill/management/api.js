@@ -8,7 +8,7 @@ const USER_SOURCE_TYPE = 2;
 const BUILTIN_SOURCE_TYPE = 1;
 const USER_GLOBAL_SOURCE_KIND = 'user-mavis';
 const USER_AGENT_SOURCE_KIND = 'agent-user';
-const NAME_PATTERN = /^[a-z0-9][a-z0-9-]{0,63}$/u;
+export const NAME_PATTERN = /^[a-z0-9][a-z0-9-]{0,63}$/u;
 const AGENT_NAME_PATTERN = /^[a-z][a-z0-9_-]{0,63}$/u;
 export async function createLocalSkill(input) {
     const nameError = validateSkillName(input.name);

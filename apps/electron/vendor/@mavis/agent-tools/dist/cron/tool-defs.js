@@ -1,4 +1,5 @@
 import { Type } from '@sinclair/typebox';
+import { markToolRejection } from '@mavis/agent-core/tools';
 import { BUILTIN_NAMESPACED_TOOL_NAMES } from '../shared/builtin-tool-namespaces.js';
 import { CRON_FIXED_SESSION_ID } from '../shared/cron-schedule-input.js';
 export const CRON_TOOL_NAMES = [
@@ -247,15 +248,18 @@ export const SelfReminderToolDef = {
 export function cronCommand(name, args, idField) {
     if (name === 'cron_create') {
         const choices = [args.schedule, args.after, args.at].filter((value) => value !== undefined);
-        if (choices.length !== 1)
-            throw new Error('Provide exactly one of schedule, after or at.');
-        if (args.schedule === undefined && args.enabled !== undefined)
-            throw new Error('enabled is available for recurring creation. Use cron_update to pause a one-time task.');
+        if (choices.length !== 1) {
+            throw markToolRejection(new Error('Provide exactly one of schedule, after or at.'), 'validation');
+        }
+        if (args.schedule === undefined && args.enabled !== undefined) {
+            throw markToolRejection(new Error('enabled is available for recurring creation. Use cron_update to pause a one-time task.'), 'validation');
+        }
         return args.schedule !== undefined ? 'cron create' : 'cron once';
     }
     if (name === 'cron_read') {
-        if (args.view !== 'list' && !args[idField])
-            throw new Error(`${idField} is required for detail and runs.`);
+        if (args.view !== 'list' && !args[idField]) {
+            throw markToolRejection(new Error(`${idField} is required for detail and runs.`), 'validation');
+        }
         return args.view === 'runs'
             ? 'cron sessions'
             : args.view === 'detail'
@@ -266,7 +270,13 @@ export function cronCommand(name, args, idField) {
 }
 export function cronToolFailure(name, message, code = 'CRON_INVALID_INPUT') {
     const text = JSON.stringify({ ok: false, error: { code, message } });
-    return { tool_name: name, text, content: [{ type: 'text', text }], isError: true };
+    const result = {
+        tool_name: name,
+        text,
+        content: [{ type: 'text', text }],
+        isError: true,
+    };
+    return code === 'CRON_INVALID_INPUT' ? markToolRejection(result, 'validation') : result;
 }
 /** 自提醒只接受整除一小时的整分钟间隔，两端共用同一输入规则。 */
 export function selfReminderIntervalMinutes(every) {

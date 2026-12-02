@@ -8,7 +8,7 @@ import { projects } from '../../infra/db/schema/projects.js';
 import { sessions } from '../../infra/db/schema/sessions.js';
 import { SIDEBAR_PINNED_BLOCK_ID, SIDEBAR_SECTIONS_IMPORTED_PREFERENCE_KEY, SIDEBAR_SECTIONS_PREFERENCE_KEY, } from './contracts.js';
 import { assignTarget, commitPin as commitPinRule, deleteSection as deleteSectionRule, rollbackPin as rollbackPinRule, sectionOf, } from './pin-rules.js';
-import { applyNamedBlockOrder, assignedIdsOf, normalizeOrderRecord, normalizeSectionName, orderIdsByRecord, orderSidebarBlocks, projectKey, sanitizeState, withoutSessionInOrders, } from './state.js';
+import { applyNamedBlockOrder, assignedIdsOf, isSshOwnedKey, normalizeOrderRecord, normalizeSectionName, orderIdsByRecord, orderSidebarBlocks, projectKey, sanitizeState, withoutSessionInOrders, } from './state.js';
 const UNSECTIONED_PROJECT_LIMIT = 100;
 export class SidebarSectionError extends Error {
     code;
@@ -250,12 +250,16 @@ export class SidebarSectionsService {
     }
     /**
      * Which of these chats / projects still show in the sidebar. A move reports
-     * the rest as not found instead of writing an assignment nobody can see.
+     * the rest as not found instead of writing an assignment nobody can see. An
+     * SSH project has no row here, so one a section already holds counts as shown.
      */
     visibleItems(itemType, ids) {
         if (itemType === 'session')
             return new Set(this.liveSessions(ids).keys());
-        const known = new Set(this.visibleProjects().map((row) => projectKey(row.workspaceDir)));
+        const known = new Set([
+            ...this.visibleProjects().map((row) => projectKey(row.workspaceDir)),
+            ...Object.keys(this.read().projectAssignments).filter(isSshOwnedKey),
+        ]);
         return new Set(ids.map(projectKey).filter((key) => known.has(key)));
     }
     /** Tool-facing view: each section with its chats and projects, plus the rest. */
@@ -271,6 +275,9 @@ export class SidebarSectionsService {
                     return [];
                 const row = projectByKey.get(key);
                 if (!row) {
+                    // Only its key is known here; Desktop Main owns the name and the chats.
+                    if (isSshOwnedKey(key))
+                        return [{ workspace_dir: key, name: key }];
                     stale += 1;
                     return [];
                 }
@@ -292,7 +299,8 @@ export class SidebarSectionsService {
                     ...(row?.workspaceDir ? { workspace_dir: row.workspaceDir } : {}),
                 };
             });
-            stale += assignedHere.length - sessionsInSection.length;
+            // A chat of an SSH project lives on its host; a missing row here is not stale.
+            stale += assignedHere.filter((id) => !sessionRows.has(id) && !isSshOwnedKey(id)).length;
             return {
                 section_id: section.id,
                 name: section.name,

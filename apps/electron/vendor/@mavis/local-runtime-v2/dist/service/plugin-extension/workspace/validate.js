@@ -60,6 +60,7 @@ export async function validateExtensionSource(input) {
                 bindings: scan.bindings,
                 hooks: scan.hooks,
                 calls: scan.calls,
+                commands: scan.commands,
                 state: scan.state,
             },
             compiled: compiled.compiled,

@@ -31,11 +31,11 @@
  */
 import path from 'node:path';
 import { readFileSync, statSync } from 'node:fs';
-import { getConfig, getRuntimeRegion, getRuntimeBuildEnv } from '@mavis/config';
+import { betaResolutionContextFor, getConfig, getRuntimeRegion, getRuntimeBuildEnv, resolveBetaFeature, } from '@mavis/config';
 import { configurePermissionHost, AUTO_CLASSIFIER_TIMEOUT_MS_DEFAULT, } from '@mavis/permission';
 import { logger as runtimeLogger } from '../../infra/logging/logger.js';
 import { readLocalPermissionMode } from './request-contracts.js';
-import { LocalPermissionFacade, } from './decision/facade.js';
+import { LocalPermissionFacade } from './decision/facade.js';
 function createPermissionHostLogger(bindings = {}) {
     const fields = (arg) => arg !== null && typeof arg === 'object' && !Array.isArray(arg)
         ? arg
@@ -119,7 +119,7 @@ let cachedLlmGatePrompt;
  * this hook still serves tooling/tests that import the prompt text directly.
  */
 function resolvePermissionPrompt(config, name) {
-    if (config.beta?.promptOverride) {
+    if (resolveBetaFeature('promptOverride', config.beta?.promptOverride, betaResolutionContextFor(config))) {
         const override = readOptionalPrompt(path.join(config.dataDir, 'internal', 'prompts', `${name}.md`));
         if (override)
             return override;

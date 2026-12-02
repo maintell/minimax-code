@@ -4,8 +4,8 @@ import { LocalSkillHubInstallError } from '../hub-errors.js';
 import { resolveRemoteArchiveCandidates, withResolvedGithubSha, } from './github.js';
 import { scanGithubSkillRepository } from './git.js';
 const REMOTE_SKILL_ARCHIVE_TIMEOUT_MS = 30_000;
-const REMOTE_SKILL_ARCHIVE_MAX_BYTES = 10 * 1024 * 1024;
-const REMOTE_SKILL_MARKDOWN_MAX_BYTES = 1024 * 1024;
+export const REMOTE_SKILL_ARCHIVE_MAX_BYTES = 10 * 1024 * 1024;
+export const REMOTE_SKILL_MARKDOWN_MAX_BYTES = 1024 * 1024;
 const RETRYABLE_REMOTE_CODES = new Set([
     'LOCAL_SKILL_HUB_REMOTE_DOWNLOAD_FAILED',
     'LOCAL_SKILL_HUB_REMOTE_ARCHIVE_MISSING_SKILL',
@@ -235,7 +235,7 @@ function readSkillMetadata(content) {
         return {};
     }
 }
-function normalizeRepoPath(value) {
+export function normalizeRepoPath(value) {
     const normalized = value
         ?.split(/[\\/]+/u)
         .filter((part) => part.length > 0 && part !== '.')

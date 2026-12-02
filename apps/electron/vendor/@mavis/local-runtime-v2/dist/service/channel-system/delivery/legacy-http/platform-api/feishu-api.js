@@ -14,6 +14,7 @@ import { clearOwnerAllConventions } from '../../../binding/storage/owner-store.j
 import { feishuClientId, readFeishuAgentName, } from '../../../transport/feishu/feishu-store.js';
 import { isFeishuUrlVerification, parseLocalFeishuEvent, readFeishuVerificationToken, } from '../../../transport/feishu/feishu-events.js';
 import { isUsableFeishuBinding } from '../../../transport/feishu/feishu-adapter-utils.js';
+import { createFeishuMediaCaptionPairing, } from '../../../transport/feishu/feishu-inbound-attachments.js';
 import { LocalFeishuChannelClient, } from '../../../transport/feishu/outbound/feishu-outbound-client.js';
 import { json, readFirstString, readJsonBody } from '../http-helpers.js';
 /**
@@ -37,6 +38,8 @@ export class LocalFeishuChannelApi {
     wsStatusProvider;
     wsTransportGate;
     pendingReactionStore;
+    /** Webhook file + caption pairing; one per Api, like the WS dispatcher's. */
+    captions;
     constructor(input) {
         this.store = input.store;
         this.runner = input.runner;
@@ -52,6 +55,7 @@ export class LocalFeishuChannelApi {
         this.wsStatusProvider = input.wsStatusProvider;
         this.wsTransportGate = input.wsTransportGate;
         this.pendingReactionStore = input.pendingReactionStore;
+        this.captions = createFeishuMediaCaptionPairing(input.mediaCaptionWindowMs);
     }
     registerClient(record, senderOptions = {}) {
         if (!isUsableFeishuBinding(record))
@@ -308,7 +312,12 @@ export class LocalFeishuChannelApi {
             envelope.ctx.clientName = binding.clientId;
         if (!dispatch)
             return json({ ok: true, envelope, localRuntime: true });
-        return this.dispatchEvent(envelope);
+        // A file shared with a comment arrives as two events; the caption joins the
+        // file's dispatch instead of starting a Turn of its own (same as WS).
+        if (this.captions.absorbCaption(envelope)) {
+            return json({ ok: true, captionMerged: true, localRuntime: true });
+        }
+        return this.dispatchEvent(await this.captions.awaitCaption(envelope));
     }
     /**
      * Dispatch tail: resolve attachment refs to local files (best-effort — a

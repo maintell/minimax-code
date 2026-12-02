@@ -2,7 +2,8 @@
  * Migration copy (MR1) of v1 `channels/adapters/feishu/feishu-card.ts`.
  */
 import { createDecipheriv, createHash } from 'node:crypto';
-import { decodeQuestionnaireOptionToken, } from '../../../interaction/questionnaire-bridge.js';
+import { toRenderableQuestionnaire, decodeQuestionnaireOptionToken, } from '../../../interaction/questionnaire-bridge.js';
+import { answeredElsewhereCardLabel, answeredElsewhereText, answerOnDesktopCardLabel, answerOnDesktopText, autoSelectedCardLabel, autoSelectedText, checkOnDesktopCardLabel, checkOnDesktopText, expiredQuestionnaireCardLabel, expiredQuestionnaireText, formatQuestionnaireBehaviorLines, interruptedSkippedCardLabel, questionnaireCardTagText, questionnaireImageLinkText, questionnaireSelectPlaceholder, questionnaireSubmitButtonText, recommendedOptionMarker, resolveQuestionnaireDisplayLanguage, submittedQuestionnaireLabel, } from '../../../interaction/questionnaire-display.js';
 import { DEFAULT_BOT_NAME, makeHeader } from './feishu-card-header.js';
 import { QUESTIONNAIRE_OTHER_SUFFIX, } from './feishu-card-form.js';
 // Re-exports so call sites can keep importing from `./feishu-card.js` —
@@ -44,9 +45,25 @@ function normalizeText(s) {
 function escapeMarkdownCode(s) {
     return s.replace(/`/g, '\\`');
 }
-function clampOptionLabel(label) {
+/** Feishu caps a `select_static` / `multi_select_static` option label at 100 chars. */
+const FEISHU_OPTION_LABEL_MAX = 100;
+function clampOptionLabel(label, maxLength = FEISHU_OPTION_LABEL_MAX) {
     const text = normalizeText(label) || '(empty)';
-    return text.length > 100 ? `${text.slice(0, 97)}...` : text;
+    return text.length > maxLength ? `${text.slice(0, maxLength - 3)}...` : text;
+}
+/**
+ * Clamp the RAW label first, reserving room for the recommended marker, then
+ * append it.
+ *
+ * Clamping the already-marked label is what used to drop "（推荐）" from a long
+ * option: the marker sat past the cut. Reserving its width keeps the marker
+ * always visible and still fits the Feishu cap.
+ */
+function clampRecommendedOptionLabel(label, recommended, language) {
+    if (recommended !== true)
+        return clampOptionLabel(label);
+    const marker = recommendedOptionMarker(language);
+    return `${clampOptionLabel(label, FEISHU_OPTION_LABEL_MAX - marker.length)}${marker}`;
 }
 // ---------------------------------------------------------------------------
 // Card encoders
@@ -65,6 +82,7 @@ function clampOptionLabel(label) {
  */
 export function buildQuestionnaireCard(questionnaire, botName = DEFAULT_BOT_NAME) {
     const sessionId = questionnaire.requester?.sessionId ?? '';
+    const language = resolveQuestionnaireDisplayLanguage();
     const formElements = [];
     questionnaire.steps.forEach((step, stepIndex) => {
         const headerText = step.header?.trim();
@@ -77,14 +95,18 @@ export function buildQuestionnaireCard(questionnaire, botName = DEFAULT_BOT_NAME
         }
         formElements.push({ tag: 'markdown', content: questionLines.join('\n') });
         if (step.image?.src) {
-            const linkText = step.image.alt?.trim() || '配图';
+            const linkText = step.image.alt?.trim() || questionnaireImageLinkText(language);
             formElements.push({
                 tag: 'markdown',
                 content: `[${linkText}](${step.image.src})`,
             });
         }
         const options = step.options.map((opt) => ({
-            text: { tag: 'plain_text', content: clampOptionLabel(opt.label) },
+            text: {
+                tag: 'plain_text',
+                // Display-only marker; it never authorizes an automatic answer.
+                content: clampRecommendedOptionLabel(opt.label, opt.recommended, language),
+            },
             value: opt.id,
         }));
         if (options.length > 0) {
@@ -94,7 +116,7 @@ export function buildQuestionnaireCard(questionnaire, botName = DEFAULT_BOT_NAME
                 name: step.id,
                 placeholder: {
                     tag: 'plain_text',
-                    content: step.selectionMode === 'multiple' ? '可多选' : '请选择',
+                    content: questionnaireSelectPlaceholder(step.selectionMode === 'multiple', language),
                 },
                 options,
             });
@@ -106,6 +128,18 @@ export function buildQuestionnaireCard(questionnaire, botName = DEFAULT_BOT_NAME
             placeholder: { tag: 'plain_text', content: step.otherPlaceholder },
         });
     });
+    // Static statements only: what the runtime will do, plus the absolute
+    // deadline of a Goal auto-selection. Never a remaining-seconds countdown, and
+    // an automatic selection is never described as an approval.
+    const behavior = formatQuestionnaireBehaviorLines(toRenderableQuestionnaire(questionnaire), language);
+    if (behavior.length > 0) {
+        formElements.push({
+            tag: 'markdown',
+            content: behavior
+                .map((line) => `<font color='grey'>${escapeMarkdownCode(line)}</font>`)
+                .join('\n'),
+        });
+    }
     const submitValue = {
         kind: 'questionnaire_submit',
         requestId: questionnaire.id,
@@ -113,7 +147,7 @@ export function buildQuestionnaireCard(questionnaire, botName = DEFAULT_BOT_NAME
     };
     formElements.push({
         tag: 'button',
-        text: { tag: 'plain_text', content: '提交' },
+        text: { tag: 'plain_text', content: questionnaireSubmitButtonText(language) },
         type: 'primary',
         form_action_type: 'submit',
         name: 'questionnaire_submit_btn',
@@ -128,7 +162,7 @@ export function buildQuestionnaireCard(questionnaire, botName = DEFAULT_BOT_NAME
             subtitle: 'ask',
             template: 'turquoise',
             icon: 'chat_outlined',
-            tagText: '问卷',
+            tagText: questionnaireCardTagText(language),
             tagColor: 'turquoise',
         }),
         body: {
@@ -148,6 +182,101 @@ export function buildQuestionnaireCard(questionnaire, botName = DEFAULT_BOT_NAME
  * never be re-submitted.
  */
 export function buildQuestionnaireSubmittedCard(_questionnaire, botName = DEFAULT_BOT_NAME) {
+    return buildReadOnlyQuestionnaireCard({
+        botName,
+        tagText: submittedQuestionnaireLabel(),
+        tagColor: 'green',
+        template: 'green',
+        icon: 'succeed_filled',
+        bodyPrefix: '✅ ',
+        body: submittedQuestionnaireLabel(),
+    });
+}
+/**
+ * Read-only card for a questionnaire a HUMAN answered somewhere this card never
+ * saw — desktop, or another IM chat.
+ *
+ * The runtime's automatic Goal selection is a different fact and renders
+ * {@link buildQuestionnaireAutoSelectedCard}; neither may borrow the other's
+ * wording, and neither may claim an approval. No form container and no buttons,
+ * so it can never be re-submitted.
+ *
+ * The request is optional because this card renders no part of it: a card that
+ * outlived the process that rendered it has only a requestId, and must still
+ * morph into exactly this card.
+ */
+export function buildQuestionnaireAnsweredCard(_questionnaire, botName = DEFAULT_BOT_NAME) {
+    return buildReadOnlyQuestionnaireCard({
+        botName,
+        tagText: answeredElsewhereCardLabel(),
+        tagColor: 'green',
+        template: 'green',
+        icon: 'succeed_filled',
+        body: answeredElsewhereText(),
+    });
+}
+/**
+ * Read-only card for the runtime's automatic Goal selection — the recommended
+ * options were adopted at the deadline and nobody answered.
+ *
+ * Deliberately NOT the answered-elsewhere card: calling it an answer from
+ * another surface, or an approval, would claim a human decision that never
+ * happened. Grey rather than green for the same reason.
+ */
+function buildQuestionnaireAutoSelectedCard(_questionnaire, botName = DEFAULT_BOT_NAME) {
+    return buildReadOnlyQuestionnaireCard({
+        botName,
+        tagText: autoSelectedCardLabel(),
+        tagColor: 'grey',
+        template: 'grey',
+        body: autoSelectedText(),
+    });
+}
+/**
+ * Read-only card for a questionnaire a new user message interrupted: the sync
+ * wait ended because the user sent a message instead of answering, which counts
+ * as a skip.
+ *
+ * Reuses the answer-on-desktop body — the row really is still pending and
+ * answerable — and adds its own "skipped" tag, so the card does not read as one
+ * that merely outlived the process that rendered it
+ * ({@link buildQuestionnaireAnswerOnDesktopCard}). Never says "expired", and no
+ * form container or button survives, so it can never be re-submitted.
+ */
+export function buildQuestionnaireInterruptedSkippedCard(_questionnaire, botName = DEFAULT_BOT_NAME) {
+    return buildReadOnlyQuestionnaireCard({
+        botName,
+        tagText: interruptedSkippedCardLabel(),
+        tagColor: 'grey',
+        template: 'grey',
+        body: answerOnDesktopText(),
+    });
+}
+/**
+ * Read-only card for a questionnaire that is still pending, but that this card
+ * can no longer submit — it outlived the process that rendered it.
+ *
+ * Distinct from {@link buildQuestionnaireStaleCard}: the persisted row really is
+ * answerable, so the copy names desktop as where to ANSWER it. It still never
+ * says "expired" — nothing here proves a TTL.
+ */
+function buildQuestionnaireAnswerOnDesktopCard(_questionnaire, botName = DEFAULT_BOT_NAME) {
+    return buildReadOnlyQuestionnaireCard({
+        botName,
+        tagText: answerOnDesktopCardLabel(),
+        tagColor: 'grey',
+        template: 'grey',
+        body: answerOnDesktopText(),
+    });
+}
+/**
+ * Shared shape for every read-only questionnaire card: no form container and no
+ * buttons, so none of them can ever be re-submitted.
+ *
+ * `update_multi: true` is what makes a PATCH / callback replacement actually
+ * morph the card (see buildQuestionnaireSubmittedCard).
+ */
+function buildReadOnlyQuestionnaireCard(input) {
     return {
         schema: '2.0',
         // `update_multi: true` is REQUIRED for Card 2.0 PATCH to apply at all —
@@ -156,18 +285,18 @@ export function buildQuestionnaireSubmittedCard(_questionnaire, botName = DEFAUL
         // on `buildThinkingCard` / `buildReplyCard` / `buildQuestionnaireCard`.
         config: { wide_screen_mode: true, update_multi: true },
         header: makeHeader({
-            title: botName,
+            title: input.botName,
             subtitle: 'ask',
-            template: 'green',
-            icon: 'succeed_outlined',
-            tagText: '已提交',
-            tagColor: 'green',
+            template: input.template,
+            ...(input.icon ? { icon: input.icon } : {}),
+            tagText: input.tagText,
+            tagColor: input.tagColor,
         }),
         body: {
             elements: [
                 {
                     tag: 'markdown',
-                    content: '✅ **已提交**',
+                    content: `${input.bodyPrefix ?? ''}**${input.body}**${input.bodySuffix ?? ''}`,
                 },
             ],
         },
@@ -177,28 +306,67 @@ export function buildQuestionnaireSubmittedCard(_questionnaire, botName = DEFAUL
  * Read-only "已过期" card that replaces the questionnaire when a submit arrives
  * after the request was superseded by a newer ask or expired. No form
  * container, no buttons — purely informational.
+ *
+ * The request is optional: it only contributes the title suffix, and a card that
+ * outlived the process that rendered it has no request to read one from.
  */
 export function buildQuestionnaireExpiredCard(questionnaire, botName = DEFAULT_BOT_NAME) {
-    return {
-        schema: '2.0',
-        // PATCH requires `update_multi: true` (see buildQuestionnaireSubmittedCard).
-        config: { wide_screen_mode: true, update_multi: true },
-        header: makeHeader({
-            title: botName,
-            subtitle: 'ask',
-            template: 'grey',
-            tagText: '已过期',
-            tagColor: 'grey',
-        }),
-        body: {
-            elements: [
-                {
-                    tag: 'markdown',
-                    content: `⌛ **该问卷已过期**${questionnaire.title ? ` — ${escapeMarkdownCode(questionnaire.title)}` : ''}`,
-                },
-            ],
-        },
-    };
+    return buildReadOnlyQuestionnaireCard({
+        botName,
+        tagText: expiredQuestionnaireCardLabel(),
+        tagColor: 'grey',
+        template: 'grey',
+        bodyPrefix: '⌛ ',
+        body: expiredQuestionnaireText(),
+        ...(questionnaire?.title
+            ? { bodySuffix: ` — ${escapeMarkdownCode(questionnaire.title)}` }
+            : {}),
+    });
+}
+/**
+ * Read-only card for a questionnaire whose state this layer may not name: any
+ * other terminal status, a row that is gone, and a failed read all land here.
+ *
+ * The body therefore points at desktop as the place to LOOK and promises nothing
+ * about being able to answer it — never that it expired, because nothing here
+ * proves a TTL. A row that is provably still pending renders
+ * {@link buildQuestionnaireAnswerOnDesktopCard} instead.
+ */
+function buildQuestionnaireStaleCard(botName = DEFAULT_BOT_NAME) {
+    return buildReadOnlyQuestionnaireCard({
+        botName,
+        tagText: checkOnDesktopCardLabel(),
+        tagColor: 'grey',
+        template: 'grey',
+        body: checkOnDesktopText(),
+    });
+}
+/**
+ * The read-only card ONE refusal reason morphs a rendered questionnaire into.
+ *
+ * The single mapper behind every place that has to take a live form away: a
+ * card click whose pending render is gone, a submit the persisted row refuses,
+ * a terminal state this card's own in-flight submit deferred, and a committed
+ * terminal state projection. Four separate mappers is how they drifted — one
+ * of them had no card for `stale` / `unknown` at all, so a finished row kept a
+ * submittable form while the other three closed it.
+ *
+ * `stale` and `unknown` share the card that names no state: nothing here proves
+ * WHICH terminal status the row reached, so no card may claim one.
+ *
+ * `request` is optional and only contributes the expired card's title suffix;
+ * a card that outlived the process that rendered it has none to read.
+ */
+export function buildQuestionnaireRejectionCard(reason, request) {
+    if (reason === 'answered')
+        return buildQuestionnaireAnsweredCard(request);
+    if (reason === 'answered-automatically')
+        return buildQuestionnaireAutoSelectedCard(request);
+    if (reason === 'expired')
+        return buildQuestionnaireExpiredCard(request);
+    if (reason === 'answer-on-desktop')
+        return buildQuestionnaireAnswerOnDesktopCard(request);
+    return buildQuestionnaireStaleCard();
 }
 /**
  * Extract a {@link ChannelQuestionnaireOptionToken} from a Feishu card

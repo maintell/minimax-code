@@ -19,6 +19,14 @@ export async function recoverQuestionnairesOnStartup(input) {
     if (aborted())
         return { expired, reinjected, reemitted };
     const pendingForRecovery = await deps.store.findAllPendingForRecovery();
+    // Counts only, never ids or payloads: this is the line that says whether the
+    // pass had any IM row to replay at all, and which caller ran it.
+    logger.info({
+        trigger: input.trigger ?? 'startup',
+        pendingRows: pendingForRecovery.length,
+        imRows: pendingForRecovery.filter((record) => record.originChannelContext !== undefined)
+            .length,
+    }, 'Questionnaire startup recovery replaying pending asks');
     for (const record of [...pendingForRecovery].reverse()) {
         if (aborted())
             return { expired, reinjected, reemitted };

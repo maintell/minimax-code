@@ -7,7 +7,7 @@ import logger from "../../utils/logger";
 import { unlink, open, writeFile } from "node:fs/promises";
 import { createCapturePath } from "./capture-storage";
 import { validateCaptureBytes } from "./media-validation";
-import { validateCaptureArea, captureControlsBounds, createCaptureControls, capturePreviewBounds, validateCaptureProgress } from "./capture-controls";
+import { validateCaptureArea, captureControlsPlacement, createCaptureControls, capturePreviewBounds, validateCaptureProgress } from "./capture-controls";
 import { createCaptureRegionMask } from "./capture-region-mask";
 import { captureNativeDisplaySnapshot } from "./capture-native-snapshot";
 import { attachCaptureRendererIncidentHandler } from "../../lifecycle/renderer-incident-controller";
@@ -100,6 +100,7 @@ async function runSession(owner, locale, onMode) {
     let capturing = false;
     let ready = false;
     let pendingArea;
+    let placement;
     let shutdownTimer;
     let finishing = false;
     let captureStatus;
@@ -393,6 +394,7 @@ async function runSession(owner, locale, onMode) {
             if (capturing)
                 throw new Error('Capture is already hidden or starting');
             pendingArea = area;
+            placement = captureControlsPlacement(display.bounds, area, display.workArea ?? display.bounds);
             onMode?.(area.mode);
             win.hide();
             capturing = true;
@@ -405,12 +407,13 @@ async function runSession(owner, locale, onMode) {
             }
             catch (error) {
                 end(error instanceof Error ? error : new Error(String(error)));
-                return;
+                return 0;
             }
             await regionMask.ready;
             // Give the compositor time to remove the hidden overlay, including full-display crops
             // with no mask windows. A decoded video frame alone can still contain the old overlay.
             await new Promise((resolve) => setTimeout(resolve, 350));
+            return placement.protectedTopFraction;
         });
         handle('capture:started', () => {
             const area = pendingArea;
@@ -420,7 +423,7 @@ async function runSession(owner, locale, onMode) {
             ready = true;
             resumedAt = Date.now();
             const workArea = display.workArea ?? display.bounds;
-            const bounds = captureControlsBounds(display.bounds, area.region, area.mode, workArea);
+            const bounds = placement?.bounds;
             if (bounds)
                 controls = createCaptureControls(bounds, locale, area.mode, onControlAction, showTrayFallback, area.mode === 'scroll'
                     ? capturePreviewBounds(display.bounds, area.region, workArea, bounds)

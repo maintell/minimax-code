@@ -92,12 +92,16 @@ const BROWSER_USE_PRODUCT_PATTERN = /\bbrowser[- ]?use\b/iu;
 const BROWSER_FEATURE_ACTIVATION_PATTERN = /(?:怎么|如何|怎样|想要|请)?\s*(?:开启|启用|使用|打开)|\b(?:how\s+to\s+)?(?:enable|activate|use|turn\s+on)\b/iu;
 const BROWSER_CAPABILITY_INFORMATION_PATTERN = /(?:是什么|什么意思|能做什么|可以做什么|支持(?:哪些|什么)(?:能力|功能)?|介绍(?:一下)?(?:能力|功能)?)|\b(?:what\s+is|what\s+can|capabilit(?:y|ies)|features?)\b/iu;
 const BROWSER_OPERATION_PATTERN = /(?:操作|使用|测试|试(?:一下|试)?|启动|开启|启用|打开|读取|查看|看(?:一下|下|看)|点击|填写|输入|截图|截取|访问|导航|刷新|切换|继续|关闭|上传|下载|选择|搜索)|\b(?:operate|use|test|try|launch|enable|open|read|inspect|click|fill|type|capture|screenshot|navigate|refresh|switch|continue|close|upload|download|select|search)\b/iu;
-const BROWSER_CONTROL_DISABLED_GUIDANCE_MARKER = 'The in-app Browser UI exists, but Browser Use is disabled for the Agent in this turn.';
-export const BROWSER_CONTROL_DISABLED_GUIDANCE = [
-    BROWSER_CONTROL_DISABLED_GUIDANCE_MARKER,
-    'Call `request_feature_enable` with exactly {"featureKey":"browser-use"}.',
-    'Do not call `ask_user` or ask for this permission in plain text.',
-    'Wait for the tool reply. If enabled, continue the original Browser task in the resumed turn.',
-    'Do not claim that the in-app Browser does not exist. Do not substitute WebFetch or another browser for interactive Browser work.',
+/**
+ * CLI/TUI (explicit-config) reads `beta.browserUseTooling` once at startup and
+ * creates the Browser provider then, so nothing in a running session can turn
+ * Browser control on. The guidance names the setting and the restart instead of
+ * an enable card.
+ */
+export const BROWSER_CONTROL_CONFIG_DISABLED_GUIDANCE = [
+    'Browser control is turned off for this MCode runtime: `beta.browserUseTooling` is not enabled.',
+    'Tell the user to set `beta.browserUseTooling: true` in the config.yaml of their MCode data directory and restart MCode, then retry the Browser task. It cannot be turned on during this session.',
+    'Do not call `request_feature_enable` or `ask_user` to enable it.',
+    'Do not substitute WebFetch or another browser for interactive Browser work.',
 ].join('\n');
 //# sourceMappingURL=reminders.js.map

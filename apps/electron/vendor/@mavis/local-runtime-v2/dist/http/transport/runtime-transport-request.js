@@ -31,35 +31,72 @@ async function cancelResponseBody(body) {
 }
 function configureResponseFlow(entry, method, response) {
     entry.deliveryOnly = method.toUpperCase() === 'GET' && isEventStreamResponse(response);
+    entry.finiteResponse = !isEventStreamResponse(response);
     // Only long-lived SSE responses use the v2 credit window. Ordinary
     // JSON/binary fetches preserve native buffering semantics, and legacy
     // raw clients that omit streamWindow remain wire-compatible.
     if (!isEventStreamResponse(response))
         entry.streamCredits = null;
 }
+/** Hands response bytes to the writer, waiting for wire room when the host supplies a gate. */
+function createWireFeeder(options) {
+    const { entry, writer, isClosed, maxFrameBytes, waitForOutputCapacity } = options;
+    const stopped = () => entry.clientAborted || isClosed();
+    // Only finite responses wait for wire room. An event stream is already paced by its credit
+    // window, and stalling its reader would let the Runtime subscriber queue behind it overflow
+    // and drop the live turn while a large finite response shares the connection.
+    const gate = entry.finiteResponse === true ? waitForOutputCapacity : undefined;
+    const waitForRoom = async () => {
+        if (!gate)
+            return !stopped();
+        entry.awaitingWire = true;
+        try {
+            await gate(entry.controller.signal);
+        }
+        finally {
+            entry.awaitingWire = false;
+        }
+        return !stopped();
+    };
+    // Before each further slice a finite response waits for wire room, an event stream for credit.
+    const beforeNextSlice = async () => gate ? waitForRoom() : (await writer.waitForReadCapacity()) && !stopped();
+    const feed = async (value) => {
+        if (!waitForOutputCapacity) {
+            writer.enqueueChunk(value);
+            return true;
+        }
+        // One read can hold a whole serialized response or one huge event. Hand it over a frame at a
+        // time so no single wire message outgrows the connection's frame limit.
+        for (let offset = 0; offset < value.byteLength; offset += maxFrameBytes) {
+            if (offset > 0 && !(await beforeNextSlice()))
+                return false;
+            writer.enqueueChunk(value.subarray(offset, offset + maxFrameBytes));
+        }
+        return true;
+    };
+    return { stopped, waitForRoom, feed };
+}
 async function readResponseBody(body, options) {
-    const { entry, writer, isClosed } = options;
+    const { entry, writer } = options;
+    const wire = createWireFeeder(options);
     const reader = body.getReader();
     entry.cancelBody = () => {
         entry.cancellation ??= cancelResponseBody(reader);
     };
     for (;;) {
-        if (!(await writer.waitForReadCapacity())) {
+        if (!(await writer.waitForReadCapacity()) || !(await wire.waitForRoom()))
             return false;
-        }
         const { done, value } = await reader.read();
-        if (entry.clientAborted || isClosed()) {
+        if (wire.stopped())
             return false;
-        }
         if (done)
-            break;
-        if (value)
-            writer.enqueueChunk(value);
+            return true;
+        if (value && !(await wire.feed(value)))
+            return false;
     }
-    return true;
 }
 export async function serveRuntimeTransportRequest(options) {
-    const { frame, url, entry, handleRequest, post, isClosed, isActive, onFinalize, warn, coalesceIntervalMs, maxFrameBytes, } = options;
+    const { frame, url, entry, handleRequest, post, isClosed, isActive, onFinalize, warn, coalesceIntervalMs, maxFrameBytes, waitForOutputCapacity, } = options;
     const { id, method, streamWindow } = frame;
     /** seq 0 is response-start; chunk/done/error frames continue from it. */
     let seq = 0;
@@ -143,7 +180,13 @@ export async function serveRuntimeTransportRequest(options) {
             postFrame({ type: 'stream-done', id, seq: seq + 1 });
             return;
         }
-        if (!(await readResponseBody(response.body, { entry, writer, isClosed }))) {
+        if (!(await readResponseBody(response.body, {
+            entry,
+            writer,
+            isClosed,
+            maxFrameBytes,
+            waitForOutputCapacity,
+        }))) {
             finalize();
             return;
         }

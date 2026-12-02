@@ -288,6 +288,38 @@ export function ptcChildOutputFields(result, uncappedChildren, returnSpilled) {
     };
 }
 /**
+ * How a shortened return value was cut, on the `ptc run_code finished` line
+ * only when `return_truncated` is true: structured (keys and structure kept
+ * where they fit, see execution/ptc/structured-return.ts) or head (only the
+ * beginning), the phase or the head reason, the shared string limit, counts
+ * and the time it took. Counts and enums only; never paths or content.
+ */
+function ptcReturnTruncationFields(returnTruncated, shortening) {
+    if (!returnTruncated || !shortening || shortening.mode === 'none')
+        return {};
+    const ms = { return_truncate_ms: Math.round(shortening.elapsedMs) };
+    if (shortening.mode === 'head') {
+        return {
+            return_truncation_mode: 'head',
+            return_head_reason: shortening.headReason ?? 'internal_error',
+            ...ms,
+        };
+    }
+    return {
+        return_truncation_mode: 'structured',
+        ...(shortening.phase ? { return_truncation_phase: shortening.phase } : {}),
+        ...(shortening.stringLimitBytes === undefined
+            ? {}
+            : { return_string_limit_bytes: shortening.stringLimitBytes }),
+        return_cut_strings: shortening.cutStrings,
+        return_omitted_items: shortening.omittedItems,
+        return_omitted_keys: shortening.omittedKeys,
+        return_collapsed_values: shortening.collapsedValues,
+        return_embedded_json: shortening.embeddedJson,
+        ...ms,
+    };
+}
+/**
  * `store` / `load` fields of the `ptc run_code finished` line: how much this
  * program persisted, how often it read a value back, how many writes the host
  * refused and how large the Session's store file has become. Counts, keys and
@@ -509,6 +541,7 @@ export function logRunCodeFinished(context, parentToolCallId, result, children) 
         console_bytes: result.console?.bytes ?? 0,
         console_truncated: result.console?.truncated === true,
         return_truncated: returnTruncated,
+        ...ptcReturnTruncationFields(returnTruncated, children.returnTruncation),
         ...children.childOutput,
         ...ptcStoreFields(result, children.storeBytes),
         ...ptcChildDisplayFields(context.ptcChildDisplayStats, parentToolCallId),

@@ -1,19 +1,52 @@
 import { createHash } from "node:crypto";
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { isRuntimeTransportClientFrame, RUNTIME_TRANSPORT_MAX_STREAM_WINDOW } from "@mavis/shared/runtime-transport";
 const EVENTS_PATH = '/minimax-desktop/api/v1/events';
 const MAX_PENDING_EVENTS = 256;
-function loadThriftClient() {
+const THRIFT_CLIENT_PACKAGE = '@mavis/thrift-gen-client';
+function nativeImport(specifier) {
     if (process.env.VITEST === 'true')
-        return import('@mavis/thrift-gen-client');
+        return import(specifier);
     // eslint-disable-next-line no-new-func -- Preserve native ESM import in Electron's compiled CJS host.
     const dynamicImport = new Function('specifier', 'return import(specifier)');
-    return dynamicImport('@mavis/thrift-gen-client');
+    return dynamicImport(specifier);
+}
+/**
+ * File URL of the ESM-only client entry as resolved from Electron main (exported for tests).
+ *
+ * V8 may reuse the import callback of the last loaded ES module (for example Computer Use), so a
+ * bare specifier would resolve from that package, fail, and silently end every later SSH event
+ * stream. The package exports only an `import` condition, so `require.resolve` cannot resolve it.
+ */
+export function resolveThriftClientUrl() {
+    for (const dir of require.resolve.paths(THRIFT_CLIENT_PACKAGE) ?? []) {
+        const root = join(dir, THRIFT_CLIENT_PACKAGE);
+        const manifestPath = join(root, 'package.json');
+        if (!existsSync(manifestPath))
+            continue;
+        const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
+        const rootExport = manifest.exports?.['.'];
+        const entry = (typeof rootExport === 'string' ? rootExport : rootExport?.import) ??
+            manifest.main ??
+            'index.js';
+        return pathToFileURL(join(root, entry)).href;
+    }
+    throw new Error(`Cannot resolve ${THRIFT_CLIENT_PACKAGE} from Electron main.`);
+}
+/** Exported for tests; production subscriptions use the native importer. */
+export function loadThriftClient(importModule = nativeImport) {
+    return Promise.resolve()
+        .then(() => importModule(resolveThriftClientUrl()))
+        .then((module) => module);
 }
 /** One upstream per host manager and request identity; each renderer keeps its own credits/lifetime. */
 export class SharedSshGlobalEvents {
-    constructor(fetch, post) {
+    constructor(fetch, post, loadClient = loadThriftClient) {
         this.fetch = fetch;
         this.post = post;
+        this.loadClient = loadClient;
         this.groups = new Map();
         this.subscribers = new Map();
     }
@@ -77,6 +110,7 @@ export class SharedSshGlobalEvents {
             group = {
                 key,
                 stream: null,
+                requests: [],
                 subscribers: new Set(),
                 admitted: false,
             };
@@ -100,7 +134,7 @@ export class SharedSshGlobalEvents {
     async consume(group, headers) {
         let clientModule;
         try {
-            clientModule = await loadThriftClient();
+            clientModule = await this.loadClient();
             // The last consumer may leave while the ESM module is loading.
             if (this.groups.get(group.key) !== group)
                 return;
@@ -116,7 +150,11 @@ export class SharedSshGlobalEvents {
                     const request = new Request(input, init);
                     const url = new URL(request.url);
                     url.searchParams.set('_mavis_stream_scope', scope);
-                    return this.fetch(new Request(url, request));
+                    const scopedRequest = new Request(url, request);
+                    // Node Request owns the controller that follows its input signal. Keep
+                    // both requests alive until SSE closes, or GC can break cancellation.
+                    group.requests = [request, scopedRequest];
+                    return this.fetch(scopedRequest);
                 },
             });
             group.stream = client.subscribeGlobalEvents({});
@@ -136,6 +174,7 @@ export class SharedSshGlobalEvents {
         }
         finally {
             group.stream?.close();
+            group.requests = [];
             void group.stream?.closed.catch(() => { });
         }
     }

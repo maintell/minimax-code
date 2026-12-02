@@ -3,12 +3,13 @@ export * from './public.js';
 // Storage-level config parse failure. Exposed so aggregation consumers outside
 // the Agent service (pin hydration, sidebar composition) can isolate one broken
 // agent.md without deep-importing storage internals.
+export { PRIMARY_AGENT_NAME } from './domain/names.js';
 export { AgentConfigError } from './storage/canonical-agent-config.js';
 export { createRuntimeAgentComposition, } from './composition.js';
 export { LocalPromptSnapshotSource } from './prompt-snapshot-source.js';
 export { redactedAgentRef, redactedErrorFacts } from './diagnostics.js';
 export { readPromptWithBuiltinFallback } from './prompt-template.js';
-export { renderBunnyHelperAgentSections, renderBunnyMemorySections, } from './builtin/bunny-prompt.js';
+export { BUNNY_AGENT_RENDERER_ENTRY, renderBunnyHelperAgentSections, renderBunnyMemorySections, } from './builtin/bunny-prompt.js';
 export { AgentImportService, } from './application/agent-import.js';
 export { emitSubagentTelemetry } from './runtime/subagent-telemetry.js';
 export { roleClass } from './runtime/subagent-telemetry.js';

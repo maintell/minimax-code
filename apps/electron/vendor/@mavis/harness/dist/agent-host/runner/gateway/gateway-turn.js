@@ -56,6 +56,7 @@ export class GatewayTurnRunner {
         const hooks = turnHooks(scope, direct.input.hooks);
         const contentReview = this.contentReviewOptions(scope);
         let result;
+        const signal = combineAbortSignals(input.signal, turnAbort.signal);
         try {
             result = await this.deps.piRunner.runTurn({
                 ...toPiRunTurnInput(input),
@@ -66,7 +67,7 @@ export class GatewayTurnRunner {
                 ...state.visibleText.runInput(),
                 llm: contextUsageAttempt?.llm ?? observedLlm,
                 eventWriter: contextUsageAttempt?.eventWriter ?? displayWriter,
-                signal: combineAbortSignals(input.signal, turnAbort.signal),
+                signal: signal.signal,
                 captureToolTiming: getRuntimeBuildEnv() !== 'prod',
                 eventIdGenerator: state.eventIdGenerator,
                 runtimeSeqGenerator: state.runtimeSeqGenerator,
@@ -83,6 +84,9 @@ export class GatewayTurnRunner {
         }
         catch (runFailure) {
             throw await attemptFailureAfterDrain(writer, runFailure);
+        }
+        finally {
+            signal.release();
         }
         await writer.drain();
         return result;

@@ -1,0 +1,140 @@
+import { countOccurrences, forEachString } from './request-edit.js';
+const REMINDER_OPEN = '<system-reminder>\n这是 Bunny 安排的任务。';
+const REMINDER_CLOSE = '</system-reminder>';
+const REVIEW_OPEN = '<review-target>';
+const REVIEW_CLOSE = '</review-target>';
+const VERDICT_CONTRACT_OPEN = '核对结论的输出格式（这一轮的结案依据，必须遵守）：';
+const VERDICT_CONTRACT_CLOSE = '不要把没看过的写成看过。';
+/** `[open, close)` ranges of every `open…close` block, close included. */
+function blocks(text, open, close) {
+    const found = [];
+    let from = 0;
+    for (;;) {
+        const start = text.indexOf(open, from);
+        if (start < 0)
+            return found;
+        const closeAt = text.indexOf(close, start + open.length);
+        if (closeAt < 0)
+            return found;
+        found.push([start, closeAt + close.length]);
+        from = closeAt + close.length;
+    }
+}
+/** From `heading` (inside `[from, to)`) up to the first of `stops` after it, or `to`. */
+function section(text, kind, heading, { range, stops }) {
+    const start = text.indexOf(heading, range[0]);
+    if (start < 0 || start >= range[1])
+        return undefined;
+    const ends = stops
+        .map((stop) => text.indexOf(stop, start + heading.length))
+        .filter((index) => index >= 0 && index <= range[1]);
+    return { kind, start, end: ends.length ? Math.min(...ends) : range[1] };
+}
+/** A heading followed by its `prefix` lines, as the first message writes a list. */
+function listAfter(text, kind, pattern, excluded) {
+    return [...text.matchAll(pattern)]
+        .map((match) => ({ kind, start: match.index, end: match.index + match[0].trimEnd().length }))
+        .filter((span) => !excluded.some(([from, to]) => span.start >= from && span.start < to));
+}
+function reminderSpans(text, range) {
+    const inner = [
+        section(text, 'execution-brief', '事项简报（context.md 摘录）：', {
+            range,
+            stops: ['\n\n用户的现行约束', '\n事项目录：', '\n\n本任务的目标和用户的原话'],
+        }),
+        section(text, 'execution-constraints', '用户的现行约束（Bunny 的近期约定）：', {
+            range,
+            stops: ['\n事项目录：', '\n\n本任务的目标和用户的原话'],
+        }),
+        section(text, 'execution-criteria', '完成标准（以此为准，逐条核对）：', {
+            range,
+            stops: ['\n\n执行约定：'],
+        }),
+        section(text, 'execution-conventions', '执行约定：', {
+            range,
+            stops: [`\n${REMINDER_CLOSE}`],
+        }),
+    ];
+    return [
+        { kind: 'execution-reminder', start: range[0], end: range[1] },
+        ...inner.filter((span) => span !== undefined),
+    ];
+}
+function reviewSpans(text, range) {
+    const labels = [
+        '\n完成标准：',
+        '\n最终回复：',
+        '\n交付的文件：',
+        '\n用户引用与选区',
+        `\n${REVIEW_CLOSE}`,
+    ];
+    const inner = [
+        section(text, 'review-goal', '目标：', { range, stops: ['\n'] }),
+        section(text, 'review-criteria', '完成标准：', { range, stops: labels }),
+        section(text, 'review-final-reply', '最终回复：', { range, stops: labels }),
+        section(text, 'review-files', '交付的文件：', { range, stops: labels }),
+    ];
+    return [
+        { kind: 'review-target', start: range[0], end: range[1] },
+        ...inner.filter((span) => span !== undefined),
+    ];
+}
+/**
+ * The wrapper spans of one request string.
+ * @internal Exported only for focused tests.
+ */
+export function stringSpans(text) {
+    const reminders = blocks(text, REMINDER_OPEN, REMINDER_CLOSE);
+    const reviews = blocks(text, REVIEW_OPEN, REVIEW_CLOSE);
+    const contracts = blocks(text, VERDICT_CONTRACT_OPEN, VERDICT_CONTRACT_CLOSE);
+    const fenced = [...reminders, ...reviews];
+    return [
+        ...listAfter(text, 'task-criteria', /完成标准：\n(?:- [^\n]*(?:\n|$))+/gu, fenced),
+        ...listAfter(text, 'task-user-words', /用户原话：\n(?:>[^\n]*(?:\n|$))+/gu, fenced),
+        ...reminders.flatMap((range) => reminderSpans(text, range)),
+        ...reviews.flatMap((range) => reviewSpans(text, range)),
+        ...contracts.map(([start, end]) => ({ kind: 'review-verdict-contract', start, end })),
+    ];
+}
+/** Every wrapper segment of `body`, first occurrence of each text, in document order. */
+export function findWrapperSegments(body) {
+    const segments = [];
+    const seen = new Set();
+    forEachString(body, (text, pointer) => {
+        for (const span of stringSpans(text)) {
+            const value = text.slice(span.start, span.end);
+            const key = `${span.kind}\u0000${value}`;
+            if (!value || seen.has(key))
+                continue;
+            seen.add(key);
+            segments.push({
+                kind: span.kind,
+                text: value,
+                pointer,
+                start: span.start,
+                end: span.end,
+                occurrences: countOccurrences(body, value),
+            });
+        }
+    });
+    return segments;
+}
+/** The segment for a located Bunny system prompt, so the main conversation lists one too. */
+export function textSegment(body, kind, value) {
+    let found;
+    forEachString(body, (text, pointer) => {
+        const start = found ? -1 : text.indexOf(value);
+        if (start < 0)
+            return;
+        found = {
+            kind,
+            text: value,
+            pointer,
+            start,
+            end: start + value.length,
+            occurrences: countOccurrences(body, value),
+        };
+    });
+    return found;
+}
+//# sourceMappingURL=wrapper-segments.js.map

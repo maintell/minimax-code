@@ -1,9 +1,11 @@
+import { bunnyReplyPrimaryId } from '@mavis/shared/agent-coordination';
+import { isBunnyReplyCompanion } from '../messages/query/canonical-assistant-boundaries.js';
 import { isUserMessageId } from '../shared/user-message-id.js';
 /** Display-only relation rows never participate in the conversational Fork boundary. */
 export function resolveForkDisplayBoundary(messages, assistantMessageId) {
-    const assistantIndex = assistantMessageId === undefined
+    const assistantIndex = primaryRowIndex(messages, assistantMessageId === undefined
         ? findLatestAssistantIndex(messages)
-        : messages.findIndex((message) => message.msg_id === assistantMessageId);
+        : messages.findIndex((message) => message.msg_id === assistantMessageId));
     const assistant = assistantIndex >= 0 ? messages[assistantIndex] : undefined;
     const nextUser = assistantIndex >= 0
         ? messages
@@ -18,6 +20,15 @@ export function resolveForkDisplayBoundary(messages, assistantMessageId) {
         beforeUserMessageId: nextUser?.msg_id && isUserMessageId(nextUser.msg_id) ? nextUser.msg_id : undefined,
         isLatestConversationMessage: assistant !== undefined && latestConversationMessage?.msg_id === assistant.msg_id,
     };
+}
+/** A companion bubble of a multi-part send_to_user reply cuts where its primary row does. */
+function primaryRowIndex(messages, index) {
+    const picked = index >= 0 ? messages[index] : undefined;
+    if (!picked || !isBunnyReplyCompanion(picked))
+        return index;
+    const primary = bunnyReplyPrimaryId(picked.msg_id);
+    const primaryIndex = messages.findIndex((message) => message.msg_id === primary);
+    return primaryIndex >= 0 ? primaryIndex : index;
 }
 function canonicalMessageId(message) {
     const value = message?.canonical_message_id;

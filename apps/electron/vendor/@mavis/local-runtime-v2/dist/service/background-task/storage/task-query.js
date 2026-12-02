@@ -1,4 +1,5 @@
 import { isTerminalTaskStatus, } from '@mavis/background-task/local';
+import { isDeliveryDeferred } from '../state/delivery-deferral.js';
 export function matchesQuery(task, query) {
     if (query.taskIds && !query.taskIds.includes(task.taskId))
         return false;
@@ -34,6 +35,9 @@ function matchesDelivery(task, query) {
         (!isTerminalTaskStatus(task.status) || task.deliveredAt !== undefined)) {
         return false;
     }
+    // Applied before the repository slices a page, so `limit` counts only the rows kept.
+    if (query.excludeDeliveryDeferred && isDeliveryDeferred(task))
+        return false;
     return true;
 }
 export function getOrderValue(task, orderBy) {

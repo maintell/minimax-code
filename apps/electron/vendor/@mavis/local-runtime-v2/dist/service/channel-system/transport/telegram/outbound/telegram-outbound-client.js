@@ -33,12 +33,29 @@ export class LocalTelegramChannelClient {
         const outbound = prepareChannelOutboundMessage(input);
         try {
             await this.deliver(outbound);
-            return this.recordOutbound(outbound, 'sent');
+            return await this.recordOutbound(outbound, 'sent');
         }
         catch (err) {
             await this.recordOutbound(outbound, 'error', 'CHANNEL_DELIVERY_FAILED');
             throw err;
         }
+    }
+    /**
+     * Restart recovery: rebuild the questionnaire pending for a message this chat
+     * already has on screen. No message is sent and none is edited — a cold start
+     * must never re-ask a question the user already has on screen.
+     *
+     * The pending map lives on the bound adapter (the same instance that decodes
+     * `callback_data`), so an adapterless wiring has nothing to rebuild and this
+     * is a no-op.
+     */
+    async restoreQuestionnaireAnswerEntry(input) {
+        if (!this.adapter)
+            return;
+        await this.adapter.restoreQuestionnaireAnswerEntry({
+            ctx: input.ctx,
+            request: input.questionnaire,
+        });
     }
     recordOutbound(input, status, error = input.error) {
         return this.outboundStore.append({

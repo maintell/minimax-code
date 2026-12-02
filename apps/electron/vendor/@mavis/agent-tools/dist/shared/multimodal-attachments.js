@@ -8,6 +8,8 @@
  * cloud-runtime from drifting on video/image attachment behavior.
  */
 import { encodeRequestImageDetails, } from '@mavis/context-manager';
+/** The process-wide image decode limits, for hosts that may not depend on context-manager. */
+export { imageDecodeLimits, isImageDecodeDeferral, recordImageDecodeSkipped, } from '@mavis/context-manager';
 const SUPPORTED_NATIVE_IMAGE_MIME_TYPES = new Set([
     'image/jpeg',
     'image/png',
@@ -100,7 +102,9 @@ export function base64EncodedSize(rawBytes) {
 /**
  * Encode an inline image attachment like a tool result image, so it fits every
  * provider the session may switch to. `undefined` keeps the original bytes;
- * `'undecodable'` means the bytes must not be inlined.
+ * `'undecodable'` means the bytes must not be inlined. A deferral means the
+ * process-wide decode limits did not let the image be decoded now, so whether
+ * it fits is unknown.
  */
 export function encodeAttachmentImage(bytes, mime, encoding) {
     return encodeRequestImageDetails(bytes, mime, encoding);
@@ -184,6 +188,10 @@ export function selectMultimodalAttachments(candidates, capabilities) {
         runningBase64Bytes += base64SizeBytes;
     }
     return { kept, demoted };
+}
+/** The model's limit on inline attachments of every kind in one request; 0 is unlimited. */
+export function maxMultimodalAttachments(capabilities) {
+    return integerCap(capabilities, 'max_attachments_count');
 }
 export function multimodalDemotionReasonCounts(demoted) {
     const counts = new Map();

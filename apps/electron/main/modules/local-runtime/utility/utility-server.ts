@@ -100,6 +100,7 @@ export function startLocalRuntimeUtilityServer(options) {
     let pendingContextWindowUsageEnabled = null;
     let pendingRunawayGuardConfig = null;
     let pendingPromptSuggestionPolicy = null;
+    let pendingAdvisorPolicy = null;
     let pendingBunnyPolicy = null;
     let pendingToolResultCompactionConfig = null;
     let pendingBunnyContextConfig = null;
@@ -338,6 +339,10 @@ export function startLocalRuntimeUtilityServer(options) {
                 surface.setPromptSuggestionPolicy(pendingPromptSuggestionPolicy);
                 pendingPromptSuggestionPolicy = null;
             }
+            if (pendingAdvisorPolicy !== null) {
+                surface.setAdvisorPolicy(pendingAdvisorPolicy);
+                pendingAdvisorPolicy = null;
+            }
             if (pendingBunnyPolicy !== null) {
                 surface.setBunnyPolicy(pendingBunnyPolicy);
                 pendingBunnyPolicy = null;
@@ -524,6 +529,15 @@ export function startLocalRuntimeUtilityServer(options) {
                 }
                 else if (phase === 'idle' || phase === 'starting') {
                     pendingPromptSuggestionPolicy = message.policy;
+                }
+                return;
+            case 'runtime-advisor-policy':
+                // Same startup window as the prompt-suggestion policy above.
+                if (surface && (phase === 'starting' || phase === 'ready')) {
+                    surface.setAdvisorPolicy(message.policy);
+                }
+                else if (phase === 'idle' || phase === 'starting') {
+                    pendingAdvisorPolicy = message.policy;
                 }
                 return;
             case 'runtime-bunny-policy':

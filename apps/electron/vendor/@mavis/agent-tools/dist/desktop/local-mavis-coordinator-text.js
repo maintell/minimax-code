@@ -103,19 +103,19 @@ const TURN_ONLY_REMINDER = 'This reminder applies only to the current Turn. Do n
  */
 export const PLAIN_TEXT_ENDING_FOLLOW_UP = [
     '<system-reminder>',
-    '你上一条回复是直接写的文字，没有调用 send_to_user，用户看不到，这一轮也还没结束。用户需要看到的内容用 send_to_user 发出，最后一条带 end_turn=true；这一轮还有没做完的事（比如答应过的派任务）就接着做。确实没有要说、也没有要做的，只回复“无”，这一轮就结束，“无”用户也看不到。',
+    'Your last reply used plain text without send_to_user. The user cannot see it and the turn is still open. Call send_to_user now. Use the reply guidance in <voice>. Keep a list or ready-to-copy passage in one message. Preserve clickable links. Set end_turn=true on the final delivery. Finish any outstanding work, including a promised dispatch. If there is nothing to say or do, reply only with “无” to end the turn silently.',
     TURN_ONLY_REMINDER,
     '</system-reminder>',
 ].join('\n');
 /**
  * The same follow-up once the Turn has delivered `delivered` send_to_user messages: the
- * user saw those, so the model sends the plain text whole or, when it only restates
+ * user saw those, so the model sends the remaining information or, when the text only restates
  * them, answers “无”. Telling it the user sees nothing made it send its reply again.
  */
 export function plainTextEndingFollowUpAfterDelivery(delivered) {
     return [
         '<system-reminder>',
-        `你上一条回复是直接写的文字，没有调用 send_to_user，这段文字用户看不到，这一轮也还没结束。这一轮你已经用 send_to_user 发过 ${delivered} 条，那些用户都看到了。判断刚才这段文字：如果它只是在复述已经发过的内容，也没有要做的，只回复“无”，这一轮就结束，“无”用户也看不到；否则把这段文字用 send_to_user 完整发出，派了什么任务、状态、放在哪、要问用户的问题都不要省略，最后一条带 end_turn=true。这一轮还有没做完的事（比如答应过的派任务）就接着做。`,
+        `Your last reply was plain text. You can see it; the user cannot. The user has received ${delivered} message${delivered === 1 ? '' : 's'} through send_to_user this turn. Compare the plain-text reply with that delivered message. If it contains anything new for the user, pass the entire reply to send_to_user as written, including the task link, status, location and any question. There is no need to look up the same result again. Set end_turn=true on the last delivery. If you have already told the user everything and no work remains, reply only with “无”; they will not see it. Carry out any work you still owe.`,
         TURN_ONLY_REMINDER,
         '</system-reminder>',
     ].join('\n');
@@ -126,8 +126,8 @@ export function plainTextEndingFollowUpAfterDelivery(delivered) {
  */
 export function emptyEndingFollowUp(delivered) {
     const body = delivered
-        ? `你上一条回复为空且没有调用任何工具，这一轮也还没结束。这一轮你已经用 send_to_user 发过 ${delivered} 条。如果这一轮的事已经全部做完、用户需要的结论也已经发齐了，只回复“无”，这一轮就结束，“无”用户也看不到；如果还有没做完的事（比如刚发了开场白、还没派任务或还没给出结论），请接着完成并用 send_to_user 把结果发给用户，最后一条带 end_turn=true。`
-        : '你上一条回复为空且没有调用任何工具，用户什么也没看到，这一轮也还没结束。请继续完成这一轮要做的事并用 send_to_user 回复用户，最后一条带 end_turn=true。确实没有要说、也没有要做的，只回复“无”，这一轮就结束，“无”用户也看不到。';
+        ? `Your last reply was empty and used no tools. The turn is still open. You already delivered ${delivered} messages. If the work and all deliveries are complete, reply only with “无” to end silently. If anything remains, such as dispatching after an opening message or delivering a conclusion, finish it and use send_to_user for the result. Set end_turn=true on the final delivery.`
+        : 'Your last reply was empty and used no tools. The user has seen nothing and the turn is still open. Finish the work and reply with send_to_user, setting end_turn=true on the final delivery. If there is nothing to say or do, reply only with “无” to end silently.';
     return ['<system-reminder>', body, TURN_ONLY_REMINDER, '</system-reminder>'].join('\n');
 }
 //# sourceMappingURL=local-mavis-coordinator-text.js.map

@@ -1,6 +1,7 @@
 import { dirname } from 'node:path';
 import { createSavePtcScriptTool } from '@mavis/agent-tools/desktop';
 import { mutableTitleContext } from './agent-host/preparation/text-completion.js';
+import { createHostCompactionModelWiring } from './agent-host/preparation/compaction-model/host-compaction-model-wiring.js';
 import { resolveSegmentContextBudget } from '@mavis/shared/segment-context-budget';
 import { overridesGenericReminders, readTrustedAgentProfileCoordination, } from '@mavis/shared/agent-coordination';
 import { createProductionRunawayGuardExtension } from './runaway-guard/extension.js';
@@ -12,7 +13,7 @@ import { createHostPtcWiring } from './lifecycle/ptc-session-store-composition.j
 import { parseRequestMediaConfig, parseToolResultCompactionConfig, } from '@mavis/config';
 import { createSideChatModeMessage, isSideChatModeMessage, ArchiveTitleModelAdapter, resolveSessionHistoryPaths, } from '../session-system/index.js';
 import { isPeekSession } from '../session-system/index.js';
-import { createDesktopSafetyCheck, createLocalHarness, createLocalMachineCompute, createLocalRunScopes, createNativeLocalAgentPreparation, createNativePtcResultProjection, } from './agent-host/index.js';
+import { createDesktopSafetyCheck, createLocalHarness, createLocalMachineCompute, createLocalRunScopes, withForceReleaseProbe, createNativeLocalAgentPreparation, createNativePtcResultProjection, } from './agent-host/index.js';
 import { combineAgentEventObservers, createAssetsUploadSyncRecorder, projectTurnRequestContext, readSessionAgentExecutionSnapshot, scopeSegmentCompaction, UNBOUNDED_HARNESS_LIMITS, } from '@mavis/harness';
 import { AutomaticContextCompactor, createMainRequestProjection, } from '@mavis/harness/compaction';
 import { createHostCapabilityRegistry } from './product-tools/host-capability-adapters.js';
@@ -210,6 +211,12 @@ export async function createLocalAgentHost(options) {
     const getImageEncoding = () => requestImageEncoding(getRequestMediaConfig().image);
     const { contextUsage, ...runnerSinks } = options.product.runner;
     const segmentCompaction = createProductionSegmentCompaction(options, isSideChat, mainRequest);
+    const compactionModelWiring = createHostCompactionModelWiring({
+        resolveModel: (request) => options.preparation.resolveModel(request),
+        readConfig: () => options.product.preparation.configBuilder.config(),
+        readToolResultCompactionOverride: () => readToolResultCompactionOverride(options.getToolResultCompactionConfig),
+        ...(runnerSinks.metricsClient ? { metricsClient: runnerSinks.metricsClient } : {}),
+    });
     bindCoordinatorMemoryPrompt(options);
     const dependencies = {
         policy: createHostProductPolicy(options, getImageEncoding),
@@ -218,7 +225,8 @@ export async function createLocalAgentHost(options) {
             compactionTriggerAt: () => options.product.preparation.configBuilder.config().contextManagement?.compactionTriggerAt,
             toolResults: getToolResultCompactionConfig,
             checkpointRequestMessages: (messages) => messages.filter((message) => !isSideChatModeMessage(message)),
-            checkpointSharedPrefixEnabled: createCheckpointSharedPrefixSwitch(options),
+            checkpointSharedPrefixEnabled: compactionModelWiring.checkpointSharedPrefixEnabled,
+            compactionModel: compactionModelWiring.compactionModel,
         },
         pools: {
             disposeSession: async (sessionId) => {
@@ -389,8 +397,22 @@ function createHostBinding(options, toolOutputArtifacts, contextUsage, compactio
         backgroundTasks: {
             confirm: async (input) => await options.product.inputPreparation.reminders.confirmBackgroundTaskReads(input),
         },
+        // Reading the resumed facts marks nothing, so an unconfirmed round repeats.
+        ...(options.product.inputPreparation.reminders.confirmResumedTaskReminders
+            ? {
+                resumedTaskReminders: {
+                    confirm: async (input) => (await options.product.inputPreparation.reminders.confirmResumedTaskReminders?.(input)) ?? [],
+                },
+            }
+            : {}),
         ...(options.memorySummaryContext ? { memorySummary: options.memorySummaryContext } : {}),
         turnState: () => options.coordinatorExtension?.()?.turnState,
+        ...(options.product.executor.requestTailReminders
+            ? { requestTailReminders: options.product.executor.requestTailReminders }
+            : {}),
+        ...(options.product.executor.productRequestHooks
+            ? { productRequestHooks: options.product.executor.productRequestHooks }
+            : {}),
         ...(options.turnFaults ? { turnFaults: options.turnFaults } : {}),
     };
 }
@@ -407,26 +429,6 @@ function withAssetsUploadSyncRecorder(options, base) {
     return async (input, signal) => {
         await record(input, signal);
         return base(input, signal);
-    };
-}
-/**
- * `createLocalRunScopes` lifts only the lease-scoped callbacks. The force-release probe is
- * lease-independent, so it is re-attached here for the run fence that drops every late write of
- * a Turn ended by force (context reset spec 3.2).
- */
-function withForceReleaseProbe(scopes, turnControl) {
-    const isForceReleased = turnControl.isForceReleased?.bind(turnControl);
-    if (!isForceReleased)
-        return scopes;
-    return {
-        compaction: scopes.compaction,
-        run: (lease, beforeCapabilityCapture) => {
-            const run = scopes.run(lease, beforeCapabilityCapture);
-            return {
-                ...run,
-                host: { ...run.host, control: { ...run.host.control, isForceReleased } },
-            };
-        },
     };
 }
 function createHostEventPorts(options) {
@@ -601,11 +603,6 @@ function requestImageEncoding(image) {
         maxHeight: image.max_height,
         maxBase64Bytes: image.max_base64_bytes,
     };
-}
-/** Remote kill switch: only an explicit Apollo `false` restores the isolated checkpoint request. */
-function createCheckpointSharedPrefixSwitch(options) {
-    return () => readToolResultCompactionOverride(options.getToolResultCompactionConfig)
-        ?.checkpointSharedPrefix !== false;
 }
 function createToolResultCompactionConfigGetter(options) {
     const fileConfig = parseToolResultCompactionConfig(readToolResultCompactionFileConfig(options));

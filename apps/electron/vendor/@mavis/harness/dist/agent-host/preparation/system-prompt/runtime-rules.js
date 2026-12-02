@@ -1,64 +1,124 @@
-export function miniAppSuggestionOverrides(capability, session, profile, overrides) {
-    if (!capability.available ||
-        capability.preference?.enabled === false ||
-        Boolean(session.purpose) ||
-        session.visibility === 'hidden' ||
-        !(profile ? profile.surface === 'interactive' : (session.sessionType ?? 'root') === 'root'))
-        return overrides;
-    return {
-        ...overrides,
-        appendSystemPrompt: [overrides?.appendSystemPrompt, MINIAPP_SUGGESTION_GUIDANCE]
-            .filter(Boolean)
-            .join('\n\n'),
-    };
-}
-/** Optional metadata for ordinary local Desktop conversations. */
-const MINIAPP_SUGGESTION_GUIDANCE = `
-# Optional Mini App recommendation metadata
-After completing the ordinary response to the user, check the existing conversation against ALL of these conditions:
-1. The user explicitly accepted the current result/version (not merely asked you to produce it).
-2. There is explicit intent to reuse this method with different inputs, or visible repeated use of the same workflow in this conversation. A generic approval alone is not reuse evidence; never claim cross-conversation frequency you cannot see.
-3. A concrete accepted artifact or method exists, with known fixed rules and variable inputs.
-4. An independent input/result interface provides useful value beyond an existing Skill, script, spreadsheet or cron.
-If the user explicitly asks to create or modify a Mini App, follow that request with the existing creation or maintenance workflow; do not replace it with a recommendation or require another click.
-Never suggest during corrections, unresolved errors, one-off tasks, explicit preference for another platform, or inside a Mini App creation/maintenance task. Do not invent user approval, evidence, files or dependencies. Do not suggest merely because a task could be automated. If any condition is missing, answer normally without a card or a sales pitch.
-When ALL conditions hold, you may append optional Mini App suggestion metadata after your complete ordinary answer. The answer must remain complete and useful if the metadata is removed: some clients, including remote-control clients, do not display a suggestion card. Never end the turn early, omit requested work, replace the ordinary answer with a short acknowledgment, or depend on the user clicking a card. This optional metadata does not override the user's request or general instructions to complete their work. Do not inspect the environment, run tools, read credentials, install dependencies, probe model APIs, invoke miniapp-creator, or begin building merely to produce a recommendation; the accepted result supplies the brief. Explicit requests to create or modify an app still follow the ordinary workflow.
-Emit exactly one self-closing tag outside code fences:
-<genui-miniapp-suggestion title="short app name" reason="specific benefit for next use" accepted="accepted artifact/version and approval evidence" rules="fixed rules to preserve" inputs="inputs that change every run" outputs="real result format" />
-Fill every attribute from this conversation, in the user's language. Escape XML attribute quotes as &quot; and angle brackets as &lt; and &gt;. Keep total attributes below 6000 characters. Do not put full chat history or credentials in the tag. Per-run numbers, scores, content, names and dates belong in inputs, never fixed rules. A supporting desktop client may show a dismissible banner to review/edit this brief and explicitly start the existing creator; emitting a tag does not authorize creation or installation. Do not assume a banner is visible, tell the user to click it, or add a sales pitch to the ordinary answer. If a suggestion tag already exists in this conversation, do not emit another unless the user explicitly asks to revisit it. If the user declines, do not suggest again.
-`;
+const COMMUNICATION_HEADING = '# Communication & Delivery';
 /** Inserts the Host's harness, response-style and (interactive) preamble rules into an identity prompt. */
 export function addRuntimeRules(prompt, scope) {
-    const { interactiveSurface, rootSessionPrompt, rules } = scope;
-    let result = addSectionGuidance(prompt, '# Harness', rules.harness);
-    result = addSectionGuidance(result, '## Response Style', rules.responseStyle, '# Communication & Delivery');
-    if (interactiveSurface) {
-        if (rootSessionPrompt.trim()) {
-            result = addSectionGuidance(result, '# Core Judgment', rootSessionPrompt.trim());
+    const placed = guidanceInsertions(scope).reduce(insertGuidance, {
+        text: prompt,
+        rules: [],
+    });
+    return { text: placed.text, rules: mergeRanges(placed.rules) };
+}
+/**
+ * Sorted, with overlapping ranges joined: a rule placed under a heading another
+ * rule added (`# Communication & Delivery`) lies inside that rule's range.
+ */
+function mergeRanges(ranges) {
+    const sorted = [...ranges].sort((left, right) => left.startOffset - right.startOffset);
+    return sorted.reduce((merged, range) => {
+        const last = merged.at(-1);
+        if (last && range.startOffset <= last.endOffset) {
+            merged[merged.length - 1] = {
+                startOffset: last.startOffset,
+                endOffset: Math.max(last.endOffset, range.endOffset),
+            };
         }
-        result = addSectionGuidance(result, '## Preamble messages', rules.preamble, '# Communication & Delivery');
-    }
-    return result;
+        else {
+            merged.push(range);
+        }
+        return merged;
+    }, []);
+}
+function guidanceInsertions(scope) {
+    const { interactiveSurface, rules } = scope;
+    const root = interactiveSurface ? scope.rootSessionPrompt.trim() : '';
+    const rootGuidance = root ? [{ heading: '# Core Judgment', guidance: root }] : [];
+    if (!rules)
+        return rootGuidance;
+    const preamble = interactiveSurface
+        ? [
+            {
+                heading: '## Preamble messages',
+                fallbackHeading: COMMUNICATION_HEADING,
+                guidance: rules.preamble,
+                rule: true,
+            },
+        ]
+        : [];
+    return [
+        { heading: '# Harness', guidance: rules.harness, rule: true },
+        {
+            heading: '## Response Style',
+            fallbackHeading: COMMUNICATION_HEADING,
+            guidance: rules.responseStyle,
+            rule: true,
+        },
+        ...rootGuidance,
+        ...preamble,
+    ];
+}
+function insertGuidance(identity, insertion) {
+    const placed = addSectionGuidance(identity.text, insertion);
+    return {
+        text: placed.text,
+        rules: [
+            ...identity.rules.map(({ startOffset, endOffset }) => ({
+                startOffset: placed.move(startOffset),
+                endOffset: placed.move(endOffset),
+            })),
+            ...(insertion.rule ? [placed.guidance] : []),
+        ],
+    };
 }
 /** Insert before range projection; headings inside fenced examples are data. */
-function addSectionGuidance(prompt, heading, guidance, fallbackHeading = heading) {
+function addSectionGuidance(prompt, insertion) {
+    const { heading, guidance } = insertion;
+    const fallbackHeading = insertion.fallbackHeading ?? heading;
     const lines = prompt.split('\n');
     const headings = findPromptHeadings(lines);
     const targetHeading = headings.has(headingTitle(heading)) ? heading : fallbackHeading;
     const target = headings.get(headingTitle(targetHeading));
-    if (target === undefined) {
-        return [prompt.trim(), `${fallbackHeading}\n${guidance}`].filter(Boolean).join('\n\n');
-    }
+    if (target === undefined)
+        return appendSection(prompt, `${fallbackHeading}\n${guidance}`);
     // Apollo and custom prompts may retain older levels; follow their existing hierarchy.
     const levelOffset = target.level - targetHeading.indexOf(' ');
-    const guidanceLines = alignGuidanceHeadings(guidance, levelOffset);
-    const insertionIndex = target.index + 1;
+    return insertUnderHeading(prompt, target.index, alignGuidanceHeadings(guidance, levelOffset));
+}
+/** Puts the guidance right under the heading line, in place of the blank lines after it. */
+function insertUnderHeading(prompt, headingIndex, guidanceLines) {
+    const lines = prompt.split('\n');
+    const insertionIndex = headingIndex + 1;
     let contentIndex = insertionIndex;
     while (contentIndex < lines.length && !lines[contentIndex]?.trim())
         contentIndex += 1;
     const continuesList = /^[-*+] /u.test(guidanceLines.at(-1) ?? '') && /^[-*+] /u.test(lines[contentIndex] ?? '');
+    // The blank lines between the heading and its content give way to the guidance.
+    const editStart = lineOffset(lines, insertionIndex);
+    const editEnd = lineOffset(lines, contentIndex);
     lines.splice(insertionIndex, contentIndex - insertionIndex, ...guidanceLines, ...(contentIndex < lines.length && !continuesList ? [''] : []));
-    return lines.join('\n');
+    const text = lines.join('\n');
+    const shift = text.length - prompt.length;
+    return {
+        text,
+        guidance: { startOffset: editStart, endOffset: editStart + guidanceLines.join('\n').length },
+        move: (offset) => {
+            if (offset < editStart)
+                return offset;
+            return offset < editEnd ? editEnd + shift : offset + shift;
+        },
+    };
+}
+/** A section appended after the trimmed prompt, for a prompt without the target heading. */
+function appendSection(prompt, section) {
+    const kept = prompt.trim();
+    const leading = prompt.length - prompt.trimStart().length;
+    const startOffset = kept ? kept.length + 2 : 0;
+    return {
+        text: kept ? `${kept}\n\n${section}` : section,
+        guidance: { startOffset, endOffset: startOffset + section.length },
+        move: (offset) => Math.min(Math.max(offset - leading, 0), kept.length),
+    };
+}
+function lineOffset(lines, index) {
+    return lines.slice(0, index).reduce((offset, line) => offset + line.length + 1, 0);
 }
 function alignGuidanceHeadings(guidance, levelOffset) {
     const lines = guidance.split('\n');

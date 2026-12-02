@@ -9,5 +9,5 @@ const outsideHost = {
     sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
 };
 const standalone = createExtensionTesting(outsideHost);
-export const { mount, find, findAll, press, waitFor, completeAgent, unmount, test, expect } = standalone;
+export const { mount, find, findAll, press, waitFor, completeAgent, listCommands, runCommand, unmount, test, expect, } = standalone;
 //# sourceMappingURL=testing.js.map

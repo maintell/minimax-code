@@ -162,6 +162,27 @@ export function findHistoryArtifact(source, boundary, preferLatest = false) {
         artifacts.reverse();
     return artifacts.find((artifact) => artifact.records.some((record) => record.message_id === boundary));
 }
+export function findIndexedHistoryArtifact(source, boundary, preferLatest = false) {
+    const active = { generation: source.activeGeneration };
+    if (!boundary)
+        return active;
+    const artifacts = [
+        ...[...source.snapshots]
+            .sort((left, right) => left.generation - right.generation)
+            .map((snapshot) => ({ generation: snapshot.generation, snapshot })),
+        active,
+    ];
+    if (preferLatest)
+        artifacts.reverse();
+    return artifacts.find((artifact) => artifact.snapshot
+        ? artifact.snapshot.records.some((record) => record.message_id === boundary)
+        : source.active.some((record) => record.message_id === boundary));
+}
+export async function loadIndexedHistoryArtifact(source, location) {
+    if (!location.snapshot)
+        return { generation: location.generation, records: source.active };
+    return { generation: location.generation, records: await location.snapshot.readRecords() };
+}
 export function containsHistoryMessage(source, messageId) {
     return (source.active.some((record) => record.message_id === messageId) ||
         source.snapshots.some((snapshot) => snapshot.records.some((record) => record.message_id === messageId)));
@@ -169,6 +190,9 @@ export function containsHistoryMessage(source, messageId) {
 export function snapshotsBefore(source, generation) {
     // Ancestor snapshots are immutable, revision-linked archives, not live context.
     return source.snapshots.filter((snapshot) => snapshot.generation < generation).map(copySnapshot);
+}
+export function indexedSnapshotsBefore(source, generation) {
+    return source.snapshots.filter((snapshot) => snapshot.generation < generation);
 }
 export function copySnapshot(snapshot) {
     return { ...snapshot, records: snapshot.records };
@@ -214,5 +238,33 @@ export function isStringArray(value) {
 }
 export function isRecord(value) {
     return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+const PAIRED_EAGER_METHODS = new WeakMap();
+/**
+ * Associates an indexed port method with the eager method on the same port so
+ * callers spreading `{ ...port, read }` or `{ ...port, stageFork }` are never
+ * bypassed by the unoverridden indexed method.
+ */
+export function bindIndexedPortMethod(indexedMethod, eagerMethod) {
+    PAIRED_EAGER_METHODS.set(indexedMethod, eagerMethod);
+    return indexedMethod;
+}
+export function hasActiveIndexedMethod(indexedMethod, currentEagerMethod) {
+    if (!indexedMethod)
+        return false;
+    const paired = PAIRED_EAGER_METHODS.get(indexedMethod);
+    return paired === undefined || paired === currentEagerMethod;
+}
+export function toIndexedMutationSource(source) {
+    return {
+        activeGeneration: source.activeGeneration,
+        active: source.active,
+        revision: source.revision,
+        snapshots: source.snapshots.map((snapshot) => ({
+            generation: snapshot.generation,
+            records: snapshot.records.map(({ message_id, turn_id }) => ({ message_id, turn_id })),
+            readRecords: async () => snapshot.records,
+        })),
+    };
 }
 //# sourceMappingURL=history-records.js.map

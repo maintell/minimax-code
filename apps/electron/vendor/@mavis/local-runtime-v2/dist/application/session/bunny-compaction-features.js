@@ -1,6 +1,7 @@
 import { BUNNY_AGENT_NAME } from '@mavis/shared/agent-avatar';
 import { renderTaskSnapshot, } from '../../service/assignment/index.js';
 import {} from '../../service/bunny/index.js';
+import { shadowShownTime } from '../../service/bunny-shadow/index.js';
 import { indexedAttachmentAssetId, spaceContextExcerpt, } from '../../service/session-system/index.js';
 import { defaultSegmentRecordFacts, isStateDeltaMessage, resolveMessageAuthorship, } from '../../service/turn-system/index.js';
 import { isInjectedWorkingStateEntry, } from '../../service/working-state/index.js';
@@ -14,7 +15,7 @@ export function createBunnyCompactionFeatures(input) {
     return {
         ledger: workingStateLedger(input.workingState, input.nowMs),
         deltaBlocks: { isDeltaBlock: isStateDeltaMessage },
-        status: taskStateSnapshot(input),
+        status: taskStateSnapshot({ ...input, shownTime: shadowShownTime(input.nowMs) }),
         spaces: spaceHighlights(input),
         searchIndex: conversationSearchIndex(input.conversationSearch),
         recordFacts: displayRecordFacts(input.messages),
@@ -22,9 +23,12 @@ export function createBunnyCompactionFeatures(input) {
 }
 /**
  * The header's task snapshot from the materialized view; its read time is the cutoff (9.5, 12.9).
+ * `shownTime` is the Bunny shadow clock (bunny-shadow shadowShownTime): a shadow host shows the
+ * cutoff on the forked turn's clock, as the state block shows 现在; absent elsewhere.
  * @internal Exported only for focused tests.
  */
 export function taskStateSnapshot(input) {
+    const shown = input.shownTime ?? ((ms) => ms);
     return {
         readSnapshot: async () => {
             const [view, spaces] = await Promise.all([input.stateView.read(), input.worklines.list()]);
@@ -32,7 +36,7 @@ export function taskStateSnapshot(input) {
             // A view never loaded has no read time of its own.
             return {
                 lines: renderTaskSnapshot(view, names),
-                cutoffAtMs: view.asOfMs > 0 ? view.asOfMs : input.nowMs(),
+                cutoffAtMs: shown(view.asOfMs > 0 ? view.asOfMs : input.nowMs()),
             };
         },
     };

@@ -1,9 +1,13 @@
+import { COMMAND_ARGS_MAX, COMMAND_NAME_PATTERN, COMMAND_OUTCOMES, commandRunOutcome, } from '@mavis/shared/plugin-extension';
 import { AppError } from '../errors.js';
 import { PluginExtensionControllerBase } from '../generated/plugin-extension-controller-base.gen.js';
-/** Facade failures the HTTP contract exposes; any other error becomes INTERNAL_ERROR. */
-const FACADE_ERROR_STATUS = {
+/**
+ * Facade failures the HTTP contract exposes besides a command's (`COMMAND_OUTCOMES`, which also has
+ * the `SESSION_NOT_FOUND` of every route); any other error becomes INTERNAL_ERROR.
+ * @internal Exported only for the controller test, which holds every code to a fix.
+ */
+export const EXTENSION_FACADE_ERROR_STATUS = {
     EXTENSION_REQUEST_INVALID: 400,
-    SESSION_NOT_FOUND: 404,
     /** An answer that came after the query settled; the renderer has nothing left to do. */
     EXTENSION_QUERY_UNKNOWN: 404,
     EXTENSION_DISABLED: 409,
@@ -69,6 +73,7 @@ class PluginExtensionController extends PluginExtensionControllerBase {
             renderSeq: requireSequence(req.renderSeq, 'render_seq'),
             path: requireString(req.path, 'path'),
             reason: requireText(req.reason, 'reason'),
+            ...(req.detail === undefined ? {} : { detail: requireString(req.detail, 'detail') }),
         };
         await mapFacadeError(() => facade.report(input));
         return { ok: true };
@@ -112,6 +117,23 @@ class PluginExtensionController extends PluginExtensionControllerBase {
         };
         await mapFacadeError(() => facade.closePane(input));
         return { ok: true };
+    }
+    /** The user ran a plugin's slash command; the response carries what its hook answered. */
+    async runExtensionCommand(_ctx, req) {
+        const facade = this.requireFacade();
+        const sessionId = requireText(req.sessionId, 'session_id');
+        const command = requireText(req.command, 'command');
+        if (!COMMAND_NAME_PATTERN.test(command)) {
+            throw invalidRequest(`command must match ${COMMAND_NAME_PATTERN.source}.`);
+        }
+        // `e.args` is the text after the name without surrounding whitespace, whoever calls.
+        const args = requireString(req.args, 'args').trim();
+        if (args.length > COMMAND_ARGS_MAX) {
+            // Fails fast; the command service holds every caller to the same cap and code.
+            throw new AppError(COMMAND_OUTCOMES.COMMAND_ARGS_TOO_LONG.status, 'COMMAND_ARGS_TOO_LONG', `args must be at most ${COMMAND_ARGS_MAX} characters.`);
+        }
+        const { text } = await mapFacadeError(() => facade.runCommand({ sessionId, command, args }));
+        return text === undefined ? {} : { text };
     }
     async subscribeExtensionStream(ctx, req) {
         if (!this.facade) {
@@ -228,19 +250,37 @@ function toWireFrame(event) {
                     ...(event.tone !== undefined ? { tone: event.tone } : {}),
                 },
             };
+        case 'query':
+            return { ...frame, query: toWireQuery(event) };
+        default:
+            return { ...frame, ...toWireSessionState(event) };
+    }
+}
+/** The frames that carry the session's pane tabs and commands. */
+function toWireSessionState(event) {
+    switch (event.kind) {
         case 'ui.open':
-            return { ...frame, uiOpen: toWireUiOpen(event) };
+            return { uiOpen: toWireUiOpen(event) };
         case 'ui.close':
-            return { ...frame, uiClose: { pluginId: event.pluginId, id: event.id } };
+            return { uiClose: { pluginId: event.pluginId, id: event.id } };
         case 'pane.snapshot':
             return {
-                ...frame,
                 paneSnapshot: {
                     panes: event.panes.map(({ pluginId, id, title }) => ({ pluginId, id, title })),
                 },
             };
-        case 'query':
-            return { ...frame, query: toWireQuery(event) };
+        case 'command.snapshot':
+            return {
+                commandSnapshot: {
+                    commands: event.commands.map(({ pluginId, name, description, argumentHint, displayName }) => ({
+                        pluginId,
+                        name,
+                        description,
+                        ...(argumentHint !== undefined ? { argumentHint } : {}),
+                        ...(displayName !== undefined ? { pluginDisplayName: displayName } : {}),
+                    })),
+                },
+            };
     }
 }
 function toWireUiOpen(event) {
@@ -269,7 +309,7 @@ async function mapFacadeError(operation) {
             throw error;
         const known = knownFacadeError(error);
         if (known) {
-            throw new AppError(known.status, known.code, known.message, known.code === 'GESTURE_QUEUE_FULL' ? true : undefined);
+            throw new AppError(known.status, known.code, known.message, known.retryable || undefined);
         }
         throw new AppError(500, 'INTERNAL_ERROR', 'internal error');
     }
@@ -280,10 +320,16 @@ function knownFacadeError(error) {
     const { code, message } = error;
     if (typeof code !== 'string')
         return undefined;
-    const status = FACADE_ERROR_STATUS[code];
+    const outcome = commandRunOutcome(code);
+    const status = outcome?.status ?? EXTENSION_FACADE_ERROR_STATUS[code];
     if (status === undefined)
         return undefined;
-    return { status, code, message: typeof message === 'string' && message ? message : code };
+    return {
+        status,
+        code,
+        message: typeof message === 'string' && message ? message : code,
+        retryable: outcome?.retryable ?? code === 'GESTURE_QUEUE_FULL',
+    };
 }
 function requireText(value, field) {
     if (typeof value !== 'string' || value.trim().length === 0) {

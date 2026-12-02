@@ -1,6 +1,6 @@
 import { sshExecution } from "./ssh-execution.js";
 import { SshRuntimeError, sshFailureDetails, sshOperationStatus, classifySshFailure } from "./errors.js";
-import { resolveSshRuntimeEnvironment, buildSshCliSetupSpawnSpec } from "./ssh-command.js";
+import { resolveSshRuntimeEnvironment, buildSshCliSetupSpawnSpec, SSH_DEDICATED_SERVER_LAUNCHER_RELATIVE_PATH } from "./ssh-command.js";
 import { usesSshTestInstaller, readSshTestInstaller } from "./test-cli-installer.js";
 import { resolveSshCliInstallTarget } from "./cli-install-target.js";
 import { probeSshHost } from "./host-probe.js";
@@ -53,14 +53,17 @@ export async function setupRemoteMcodeCli(connection, runCommand, options = {}, 
         return result;
     };
     try {
-        // Discover before choosing an install target. Authentication/probe failures
-        // must never trigger a fresh install in the default directory.
+        // Verify SSH reachability/authentication before running the installer.
+        // SSH installations always target the isolated app-server-daemon package
+        // and never touch or fail on the user's standalone CLI installation.
         probe = await dependencies.probe(connection, {
             ...options,
             diagnostics,
-            requiredMcodePath: connection.mcodePath,
         });
-        if (probe.status !== 'ready' && probe.status !== 'cli_missing') {
+        if (probe.status !== 'ready' &&
+            probe.status !== 'cli_missing' &&
+            probe.status !== 'cli_incompatible' &&
+            !(probe.status === 'probe_failed' && probe.cliFailureReason === 'cli_start_failed')) {
             return finish({
                 success: false,
                 error: probe.status === 'unreachable'
@@ -72,10 +75,9 @@ export async function setupRemoteMcodeCli(connection, runCommand, options = {}, 
                 probe,
             });
         }
-        const existingMcodePath = probe.mcodePath ?? connection.mcodePath;
         const environment = resolveSshRuntimeEnvironment();
         const testInstaller = usesSshTestInstaller(environment.buildEnv)
-            ? readSshTestInstaller()
+            ? readSshTestInstaller(environment.buildEnv)
             : null;
         const target = testInstaller ? null : await dependencies.resolveTarget();
         const expectedVersion = target?.version;
@@ -87,7 +89,7 @@ export async function setupRemoteMcodeCli(connection, runCommand, options = {}, 
             packageTag: testInstaller?.packageTag,
             remoteLogPath: testInstaller ? '$HOME/.minimax-code-test-logs/latest.log' : undefined,
         });
-        const makeSpec = (ready) => buildSshCliSetupSpawnSpec(connection.endpoint, target, environment, diagnostics.id, ready, existingMcodePath);
+        const makeSpec = (ready) => buildSshCliSetupSpawnSpec(connection.endpoint, target, environment, diagnostics.id, ready);
         const spec = makeSpec();
         stage = 'install';
         diagnostics.record('install.started');
@@ -105,10 +107,13 @@ export async function setupRemoteMcodeCli(connection, runCommand, options = {}, 
         stage = 'verify';
         diagnostics.record('verify.started');
         options.onVerifying?.();
+        const customLauncherRelativePath = target && target.launcherRelativePath !== SSH_DEDICATED_SERVER_LAUNCHER_RELATIVE_PATH
+            ? target.launcherRelativePath
+            : undefined;
         probe = await dependencies.probe(connection, {
-            ...(existingMcodePath
-                ? { requiredMcodePath: existingMcodePath }
-                : { requiredMcodeRelativePath: target?.launcherRelativePath ?? '.minimax-code/bin/mcode' }),
+            ...(customLauncherRelativePath
+                ? { requiredMcodeRelativePath: customLauncherRelativePath }
+                : { requireDedicatedServer: true }),
             inspectVersion: true,
             timeoutMs: 15000,
             diagnostics,

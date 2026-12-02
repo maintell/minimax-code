@@ -301,8 +301,12 @@ function logRetainedPendingRequests(beginResult, record, responseMode) {
         }, 'Questionnaire v2 request created while a Plan card is pending; the card stays pending');
     }
 }
+/** The Agent a questionnaire belongs to: the record's own, else the one that asked. */
+export function questionnaireOwnerAgentName(record) {
+    return record.agentName ?? record.request.requester?.agentName;
+}
 export function isQuestionnaireAgentAllowed(record, agentName) {
-    const owner = record.agentName ?? record.request.requester?.agentName;
+    const owner = questionnaireOwnerAgentName(record);
     return !owner || owner === agentName;
 }
 //# sourceMappingURL=request-lifecycle.js.map

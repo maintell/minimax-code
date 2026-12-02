@@ -11,7 +11,7 @@ export async function git(args, workspace, options = {}) {
         throw abortError();
     const started = startGitCommandObservation(options.trace);
     try {
-        const pending = execFile('git', ['-c', 'core.quotePath=false', '--no-optional-locks', ...args], {
+        const pending = execFile('git', gitCommandArgs(args), {
             cwd: resolve(workspace),
             encoding: 'utf-8',
             env: gitEnv(options.env),
@@ -51,7 +51,7 @@ export async function gitStream(args, workspace, options) {
     if (options.signal?.aborted)
         throw abortError();
     return new Promise((resolvePromise, reject) => {
-        const child = spawn('git', ['-c', 'core.quotePath=false', '--no-optional-locks', ...args], {
+        const child = spawn('git', gitCommandArgs(args), {
             cwd: resolve(workspace),
             env: gitEnv(),
             stdio: ['ignore', 'pipe', 'pipe'],
@@ -109,6 +109,41 @@ export function requireGitSuccess(result, operation) {
     }
     return result;
 }
+/**
+ * Commands whose arguments after `--` are workspace file paths. Those are file names, never
+ * pathspec globs or magic: on POSIX hosts `\`, `*`, `[` and a leading `:` are legal name
+ * characters, and a glob match would read or change another file. Each path gets the
+ * `:(literal)` magic rather than `--literal-pathspecs`, which Git exports to hooks, filters and
+ * fsmonitor as `GIT_LITERAL_PATHSPECS=1` and would break their own globs.
+ */
+const PATHSPEC_COMMANDS = new Set([
+    'add',
+    'diff',
+    'diff-files',
+    'diff-index',
+    'diff-tree',
+    'grep',
+    'log',
+    'ls-files',
+    'restore',
+    'rev-list',
+    'show',
+    'status',
+]);
+/**
+ * A workspace path as a pathspec that matches only that file or directory. An empty path stays
+ * empty so Git rejects it; `:(literal)` alone would match the whole working tree.
+ */
+function literalPathspec(filePath) {
+    return filePath ? `:(literal)${filePath}` : filePath;
+}
+function gitCommandArgs(args) {
+    const separator = PATHSPEC_COMMANDS.has(args[0] ?? '') ? args.indexOf('--') : -1;
+    const command = separator < 0
+        ? args
+        : [...args.slice(0, separator + 1), ...args.slice(separator + 1).map(literalPathspec)];
+    return ['-c', 'core.quotePath=false', '--no-optional-locks', ...command];
+}
 function gitEnv(extra) {
     const env = { ...process.env };
     for (const key of Object.keys(env)) {
@@ -132,8 +167,8 @@ export async function gitRoot(workspace) {
     const result = await git(['rev-parse', '--show-toplevel'], workspace);
     return result.code === 0 ? result.stdout.trim() : undefined;
 }
-export async function gitCommonDir(workspace) {
-    const result = await git(['rev-parse', '--git-common-dir'], workspace);
+export async function gitCommonDir(workspace, options = {}) {
+    const result = await git(['rev-parse', '--git-common-dir'], workspace, options);
     if (result.code !== 0 || !result.stdout.trim())
         return undefined;
     const commonDir = resolve(workspace, result.stdout.trim());

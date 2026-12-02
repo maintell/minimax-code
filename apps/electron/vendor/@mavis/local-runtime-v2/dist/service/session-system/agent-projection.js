@@ -6,7 +6,7 @@ import { streamMessageOrigin } from './messages/source.js';
 import { mergePtcDisplayToolCalls, ptcToolCallDisplayMessage, } from './messages/ptc/display-tool-calls.js';
 import { projectPtcSafetyDisplay } from './messages/ptc/safety-reconcile.js';
 import { describeRetractedInput } from './messages/retracted-input.js';
-import { stopSourceOf, } from './sessions/recovery/capabilities.js';
+import { abortInitiatorOf, stopSourceOf, } from './sessions/recovery/capabilities.js';
 import { isCommittedCompactionMethod, refreshToolCallModeAfterCompaction, } from './sessions/support/tool-call-mode.js';
 import { logger } from '../../infra/logging/logger.js';
 export function createSessionSystemAgentProjection(options) {
@@ -124,7 +124,7 @@ export function createSessionSystemAgentProjection(options) {
                     outcome: status,
                     ...(status === 'failed'
                         ? { errorMessage, errorSource: publicFailure?.code ?? 'turn-system' }
-                        : stopSourceOf(input.error)),
+                        : stopSourceOf(input.error, input.abortInitiator)),
                 });
                 assertStateWrite(result.status);
                 await projectQueryCollapse(() => options.queryCollapse?.projectFailure(input));
@@ -383,7 +383,9 @@ async function projectSessionRuntime(options, input) {
             ...(error?.code !== undefined ? { errorCode: error.code } : {}),
             ...(error?.errorSource ? { errorSource: error.errorSource } : {}),
             ...(error?.details ? { errorDetail: error.details } : {}),
-            ...(terminal === 'aborted' && !error ? stopSourceOf(input.signal?.reason) : {}),
+            ...(terminal === 'aborted' && !error
+                ? stopSourceOf(input.signal?.reason, abortInitiatorOf(input.signal))
+                : {}),
         });
         assertStateWrite(result.status);
         return { terminal: true, outcome: terminal };
@@ -583,9 +585,7 @@ async function writeCompactionFact(options, input, kind) {
         timestamp: (options.nowMs ?? Date.now)(),
         ...(input.metadata ? { metadata: input.metadata } : {}),
         ...(contextUsage ? { context_usage: contextUsage } : {}),
-        ...(kind === 'compaction_failed' && input.error !== undefined
-            ? { error: describeError(input.error) }
-            : {}),
+        ...compactionFailureFields(input, kind),
         ...(input.committedRevision !== undefined && input.operationId !== undefined
             ? {
                 operationId: input.operationId,
@@ -606,6 +606,23 @@ async function writeCompactionFact(options, input, kind) {
         kind: 'message-committed',
         data: { messages: [message] },
     });
+}
+/**
+ * The two display-only fields a failed compaction record carries, and nothing for a running or
+ * committed one. `compaction_failure` names the model that caused the failure; the upstream
+ * error text stays in the log, and a record without it renders exactly as it did before.
+ */
+function compactionFailureFields(input, kind) {
+    if (kind !== 'compaction_failed')
+        return {};
+    return {
+        ...(input.error === undefined ? {} : { error: describeError(input.error) }),
+        ...(input.failure === undefined
+            ? {}
+            : {
+                compaction_failure: { reason: input.failure.reason, model: input.failure.model },
+            }),
+    };
 }
 function readCommittedContextUsage(input, kind) {
     return kind === 'compaction' && isRecord(input.metadata)

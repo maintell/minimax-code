@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { createRuntimeTransportFetch } from "@mavis/shared/runtime-transport";
 import { RUNTIME_FAILED_CHANNEL, RUNTIME_TRANSPORT_PORT_CHANNEL, RUNTIME_READY_CHANNEL, RUNTIME_TRANSPORT_LOST_CHANNEL } from "../local-runtime/utility/control";
 import { SshAppServerClient } from "./app-server-client";
-import { SshRuntimeError } from "./errors";
+import { SshRuntimeError, SshRequestTooLargeError } from "./errors";
 import { isSshPerfEnabled, payloadByteLength, recordSshPerf, sshPerfPathKey } from "./perf";
 import { SharedSshGlobalEvents } from "./shared-global-events.js";
 const MAIN_PROCESS_REQUEST_OWNER = 'main-process';
@@ -22,6 +22,11 @@ export class SshRuntimeManager {
         this.mainLostListeners = new Set();
         this.mainFetch = null;
         this.inflightPerf = new Map();
+        /**
+         * Requests whose abort was forwarded. The host stops reading once the abort lands, but frames
+         * already on the wire still arrive; they are dropped quietly instead of logged as unknown.
+         */
+        this.canceledRequests = new Set();
         this.globalEvents = new SharedSshGlobalEvents((request) => this.fetch(request), (frame) => this.forwardServerFrame(frame));
     }
     isReady() {
@@ -58,6 +63,11 @@ export class SshRuntimeManager {
             throw result.error ?? new SshRuntimeError('ssh_cancelled', 'SSH connection cancelled.');
         this.assertCurrentClient(result.client, result.generation);
     }
+    /** Undefined when the transport is not ready or the client cannot measure inbound bytes. */
+    inboundIdleMs() {
+        const client = this.client;
+        return client?.isReady() ? client.inboundIdleMs?.() : undefined;
+    }
     async healthCheck(signal) {
         const client = this.client;
         if (!client?.isReady())
@@ -65,6 +75,13 @@ export class SshRuntimeManager {
         const generation = this.connectionGeneration;
         await client.healthCheck?.(signal);
         this.assertCurrentClient(client, generation);
+    }
+    /** Null when the service cannot be asked, so the caller must not assume it is idle. */
+    async prepareRestart() {
+        const client = this.client;
+        if (!client?.isReady() || !client.prepareRestart)
+            return null;
+        return client.prepareRestart().catch(() => null);
     }
     async remoteAccount(input) {
         const result = this.readyConnection();
@@ -232,6 +249,7 @@ export class SshRuntimeManager {
                 attemptId: this.options.attemptId,
                 diagnosticId: this.options.diagnosticId,
                 onPhase: this.options.onPhase,
+                onStartProgress: this.options.onStartProgress,
                 executionOptions: this.options.executionOptions,
                 initializeTimeoutMs: this.options.executionOptions?.timeoutMs,
                 ...(this.options.logger ? { logger: this.options.logger } : {}),
@@ -299,7 +317,9 @@ export class SshRuntimeManager {
             return;
         if (metadata.type === 'request') {
             const currentOwner = this.requestOwners.get(metadata.id);
-            if (currentOwner !== undefined && currentOwner !== connection.target.id) {
+            // A canceled id may still have tail frames on the wire; reusing it would hand them over.
+            if ((currentOwner !== undefined && currentOwner !== connection.target.id) ||
+                this.canceledRequests.has(metadata.id)) {
                 postServerFrame(connection.port, transportErrorFrame(metadata.id, 'duplicate_request_id'));
                 return;
             }
@@ -322,12 +342,17 @@ export class SshRuntimeManager {
             }
             if (this.globalEvents.handle(value))
                 return;
+            // Settle before the abort is written: the id must be refused for reuse while it queues.
+            if (metadata.type === 'abort')
+                this.cancelRequest(metadata.id);
             await client.sendFrame(value);
         }
         catch (error) {
             if (metadata.type === 'request')
                 this.releaseRequest(metadata.id);
-            postServerFrame(connection.port, transportErrorFrame(metadata.id, 'runtime_connection_lost'));
+            if (metadata.type === 'abort')
+                this.cancelRequest(metadata.id);
+            postServerFrame(connection.port, transportErrorFrame(metadata.id, forwardFailureCode(error)));
             this.options.logger?.warn(`[SshRuntime] frame forwarding failed: ${String(error)}`);
         }
     }
@@ -336,7 +361,7 @@ export class SshRuntimeManager {
         if (!metadata)
             return;
         if (metadata.type === 'request') {
-            if (this.requestOwners.has(metadata.id)) {
+            if (this.requestOwners.has(metadata.id) || this.canceledRequests.has(metadata.id)) {
                 this.emitMainFrame(transportErrorFrame(metadata.id, 'duplicate_request_id'));
                 return;
             }
@@ -353,12 +378,16 @@ export class SshRuntimeManager {
             }
             if (metadata.type === 'request')
                 this.assertCurrentClient(client);
+            if (metadata.type === 'abort')
+                this.cancelRequest(metadata.id);
             await client.sendFrame(frame);
         }
         catch (error) {
             if (metadata.type === 'request')
                 this.releaseRequest(metadata.id);
-            this.emitMainFrame(transportErrorFrame(metadata.id, 'runtime_connection_lost'));
+            if (metadata.type === 'abort')
+                this.cancelRequest(metadata.id);
+            this.emitMainFrame(transportErrorFrame(metadata.id, forwardFailureCode(error)));
             this.options.logger?.warn(`[SshRuntime] Main fetch forwarding failed: ${String(error)}`);
         }
     }
@@ -457,6 +486,12 @@ export class SshRuntimeManager {
         this.observeServerFramePerf(frame);
         const owner = this.requestOwners.get(frame.id);
         if (owner === undefined) {
+            if (this.canceledRequests.has(frame.id)) {
+                if (frame.type === 'stream-done' || frame.type === 'stream-error') {
+                    this.canceledRequests.delete(frame.id);
+                }
+                return;
+            }
             this.options.logger?.warn(`[SshRuntime] response for unknown request ${frame.id}`);
             return;
         }
@@ -489,6 +524,7 @@ export class SshRuntimeManager {
         const connections = [...this.rendererConnections.values()];
         this.rendererConnections.clear();
         this.requestOwners.clear();
+        this.canceledRequests.clear();
         for (const requestId of [...this.inflightPerf.keys()]) {
             this.finishRequestPerf(requestId, 'dropped', error.code);
         }
@@ -522,6 +558,19 @@ export class SshRuntimeManager {
                 .catch(() => undefined);
         }
         safeClosePort(connection.port);
+    }
+    /** Settle a request the client gave up on: its owner no longer expects any frame. */
+    cancelRequest(requestId) {
+        if (!this.requestOwners.has(requestId))
+            return;
+        this.finishRequestPerf(requestId, 'canceled');
+        this.releaseRequest(requestId);
+        this.canceledRequests.add(requestId);
+        if (this.canceledRequests.size > MAX_REMEMBERED_CANCELED_REQUESTS) {
+            const oldest = this.canceledRequests.values().next().value;
+            if (oldest !== undefined)
+                this.canceledRequests.delete(oldest);
+        }
     }
     releaseRequest(requestId) {
         this.finishRequestPerf(requestId, 'dropped');
@@ -587,6 +636,8 @@ function stripOrigin(value) {
     const pathStart = value.indexOf('/', schemeEnd + 3);
     return pathStart < 0 ? '/' : value.slice(pathStart);
 }
+/** Enough to absorb the tail frames of canceled requests without growing per connection. */
+const MAX_REMEMBERED_CANCELED_REQUESTS = 1024;
 function frameMetadata(value) {
     if (!isRecord(value) || typeof value.id !== 'string')
         return null;
@@ -595,14 +646,21 @@ function frameMetadata(value) {
     }
     return { type: value.type, id: value.id };
 }
+const TRANSPORT_ERROR_MESSAGES = {
+    duplicate_request_id: 'Duplicate request id.',
+    request_too_large: 'This request is too large to send to the SSH host.',
+};
 function transportErrorFrame(id, code) {
     return {
         type: 'stream-error',
         id,
         seq: 0,
         code,
-        message: code === 'duplicate_request_id' ? 'Duplicate request id.' : 'SSH Runtime unavailable.',
+        message: TRANSPORT_ERROR_MESSAGES[code] ?? 'SSH Runtime unavailable.',
     };
+}
+function forwardFailureCode(error) {
+    return error instanceof SshRequestTooLargeError ? 'request_too_large' : 'runtime_connection_lost';
 }
 function postServerFrame(port, frame) {
     try {

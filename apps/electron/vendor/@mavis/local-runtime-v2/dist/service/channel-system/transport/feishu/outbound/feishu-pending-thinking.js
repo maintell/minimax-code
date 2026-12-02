@@ -28,9 +28,13 @@ export class FeishuPendingThinkingStore {
     nowMs;
     cards = new Map();
     latestInbound = new Map();
-    /** `nowMs` drives the TTL sweep only; injectable so tests can pin it. */
+    /** `nowMs` drives TTL sweeps and elapsed-time checks; injectable so tests can pin it. */
     constructor(nowMs = Date.now) {
         this.nowMs = nowMs;
+    }
+    /** Current clock reading in Unix ms, matching `createdAtMs` stamps in this store. */
+    currentTimeMs() {
+        return this.nowMs();
     }
     /** The card rendered for one inbound message, if it has not been consumed. */
     getCard(clientName, inboundMessageId) {

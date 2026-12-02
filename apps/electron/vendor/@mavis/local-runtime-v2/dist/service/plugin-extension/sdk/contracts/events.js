@@ -2,6 +2,7 @@
  * Author-facing event model: `register(on)`, site hooks and observe events (one.md §4). Sites
  * are an open registry; adding one means adding a member here and a row to the site table.
  */
+import { commandNameKey } from '@mavis/shared/plugin-extension';
 const toolFields = Object.freeze([
     { name: 'tool', required: false },
     { name: 'server', required: false },
@@ -14,6 +15,7 @@ const OBSERVE_EVENT_TABLE = Object.freeze([
     { event: 'tool.result', matcherFields: toolFields },
     { event: 'session.measure', matcherFields: [] },
     { event: 'ui.close', matcherFields: [{ name: 'id', required: false }] },
+    { event: 'command.run', matcherFields: [{ name: 'command', required: true }] },
 ]);
 export const OBSERVE_EVENT_NAMES = Object.freeze(OBSERVE_EVENT_TABLE.map((spec) => spec.event));
 export function isObserveEventName(name) {
@@ -25,10 +27,17 @@ export function observeEventSpec(name) {
         throw new Error(`Observe event "${name}" is missing from the observe event table`);
     return spec;
 }
+/** The fields a matcher is compared by: a command name is its key, any other value is itself. */
+export function matcherIdentity(event, matcher) {
+    if (event !== 'command.run' || matcher?.command === undefined)
+        return matcher;
+    return { ...matcher, command: commandNameKey(matcher.command) };
+}
 export function matchesObserveHook(hook, event, match) {
     if (hook.slot !== event)
         return false;
-    const matcher = hook.matcher ?? {};
-    return observeEventSpec(event).matcherFields.every(({ name }) => matcher[name] === undefined || matcher[name] === match[name]);
+    const wanted = matcherIdentity(event, hook.matcher) ?? {};
+    const actual = matcherIdentity(event, match) ?? {};
+    return observeEventSpec(event).matcherFields.every(({ name }) => wanted[name] === undefined || wanted[name] === actual[name]);
 }
 //# sourceMappingURL=events.js.map

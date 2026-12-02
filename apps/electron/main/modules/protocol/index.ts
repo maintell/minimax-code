@@ -24,6 +24,7 @@ import { DOMAIN_URL } from "../../config/constants";
 import { routeProjectRuntimeMediaRequest } from "./project-runtime-media";
 import { isDeveloperBuildEligible } from "../../config/developer-build-policy";
 import { isDev, isTest, isStaging, isInternalBuild, isInsideBuild } from "../../config/env";
+import { PLUGIN_APPEARANCE_PROTOCOL } from "../plugin-appearance/protocol";
 /**
  * 注册自定义协议 scheme
  * 必须在 app ready 之前调用
@@ -57,6 +58,17 @@ export function registerProtocolScheme() {
                 secure: true,
                 supportFetchAPI: true,
                 corsEnabled: false,
+                stream: true,
+            },
+        },
+        {
+            // Read-only plugin appearance cache (fonts for product windows, page slots).
+            scheme: PLUGIN_APPEARANCE_PROTOCOL,
+            privileges: {
+                standard: true,
+                secure: true,
+                supportFetchAPI: true,
+                corsEnabled: true,
                 stream: true,
             },
         },
@@ -460,4 +472,6 @@ export function setupProtocolHandler(options = {}) {
         }
         return response;
     });
+    // The plugin appearance scheme is handled by setupPluginAppearanceIPC, which also runs in
+    // development where this app:// setup is skipped.
 }

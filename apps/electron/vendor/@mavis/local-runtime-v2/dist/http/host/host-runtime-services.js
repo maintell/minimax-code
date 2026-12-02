@@ -54,11 +54,16 @@ export function resolveHostImmediateTaskAdmission(lockOwner, capabilities) {
         (ownerKind === 'app-server' && capabilities.cliEmbedded === true));
 }
 /** Delivers a questionnaire ask to the IM channel it originated from. */
-export function deliverHostQuestionnaireAskToChannel(host, record) {
+export function deliverHostQuestionnaireAskToChannel(host, record, deliveryReason) {
     return deliverQuestionnaireAskToChannel({
         sendQuestionnaireMessage: (input) => host.requireChannelPort('questionnaire ask delivery').sendQuestionnaireMessage(input),
+        restoreQuestionnaireAnswerEntry: (input) => host
+            .requireChannelPort('questionnaire answer entry recovery')
+            .restoreQuestionnaireAnswerEntry(input),
         emitBusEvent: (type, payload) => host.emitBusEvent(type, payload),
         ...(host.metrics ? { metrics: host.metrics } : {}),
-    }, record);
+        // Read at delivery time: the Bunny composition binds it after the host exists.
+        resolveTaskChannel: async (sessionId) => host.questionnaireTaskChannel?.(sessionId),
+    }, record, deliveryReason);
 }
 //# sourceMappingURL=host-runtime-services.js.map

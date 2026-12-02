@@ -19,6 +19,8 @@ export function composeOwnerSessionClio(clio, runtime) {
         gateway: clio.gateway,
         trajectoryId: clio.trajectoryId ?? buildLocalTrajectoryId,
         enabled: clio.enabled,
+        ...(clio.shouldDeferFlush ? { shouldDeferFlush: clio.shouldDeferFlush } : {}),
+        ...(clio.registerIdleFlush ? { registerIdleFlush: clio.registerIdleFlush } : {}),
         ...(clio.bizId ? { bizId: clio.bizId } : {}),
         ...(clio.tickIntervalMs !== undefined ? { tickIntervalMs: clio.tickIntervalMs } : {}),
     });
@@ -33,25 +35,7 @@ export function composeOwnerSessionClio(clio, runtime) {
  * @internal Exported only for focused tests.
  */
 export function composeSessionClio(options) {
-    const nowMs = options.overrides?.nowMs ?? options.nowMs;
-    const capture = createSessionClioCapture({
-        store: options.overrides?.store ??
-            new DrizzleSessionClioStore({ db: options.db, deadlineMs: sessionClioDeadlineMs }),
-        transport: options.overrides?.transport ?? createSessionClioTransport(options.gateway),
-        identity: options.overrides?.identity ??
-            createSessionClioIdentityPort({
-                authContext: options.authContext,
-                ...(options.bizId ? { bizId: options.bizId } : {}),
-            }),
-        eligibility: options.overrides?.eligibility ?? createSessionClioEligibilityPort(options.db),
-        finalAnswer: options.overrides?.finalAnswer ??
-            createSessionClioFinalAnswerPort({ messages: options.messages }),
-        trajectoryId: options.trajectoryId,
-        captureOrigin: DESKTOP_CLIO_CAPTURE_ORIGIN,
-        enabled: options.enabled,
-        nowMs,
-        ...(options.reportFailure ? { reportFailure: options.reportFailure } : {}),
-    });
+    const capture = createSessionClioCapture(buildCaptureOptions(options));
     let timer;
     const detachedTicks = new WeakSet();
     return {
@@ -89,5 +73,33 @@ export function composeSessionClio(options) {
             // Diagnostics cannot break the detached capture timer.
         }
     }
+}
+function buildCaptureOptions(options) {
+    const overrides = options.overrides;
+    const nowMs = overrides?.nowMs ?? options.nowMs;
+    return {
+        store: overrides?.store ??
+            new DrizzleSessionClioStore({ db: options.db, deadlineMs: sessionClioDeadlineMs }),
+        transport: overrides?.transport ?? createSessionClioTransport(options.gateway),
+        identity: overrides?.identity ??
+            createSessionClioIdentityPort({
+                authContext: options.authContext,
+                ...(options.bizId ? { bizId: options.bizId } : {}),
+            }),
+        eligibility: overrides?.eligibility ?? createSessionClioEligibilityPort(options.db),
+        finalAnswer: overrides?.finalAnswer ?? createSessionClioFinalAnswerPort({ messages: options.messages }),
+        trajectoryId: options.trajectoryId,
+        captureOrigin: DESKTOP_CLIO_CAPTURE_ORIGIN,
+        enabled: options.enabled,
+        nowMs,
+        ...optionalFlushHooks(options),
+        ...(options.reportFailure ? { reportFailure: options.reportFailure } : {}),
+    };
+}
+function optionalFlushHooks(options) {
+    return {
+        ...(options.shouldDeferFlush ? { shouldDeferFlush: options.shouldDeferFlush } : {}),
+        ...(options.registerIdleFlush ? { registerIdleFlush: options.registerIdleFlush } : {}),
+    };
 }
 //# sourceMappingURL=initialize.js.map

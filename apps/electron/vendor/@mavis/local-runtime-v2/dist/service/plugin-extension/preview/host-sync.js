@@ -10,24 +10,15 @@ import { isExtensionErrorCode, createExtensionDiagnostic, } from '../sdk/diagnos
 export class HostActivationSync {
     host;
     activations;
-    dispose;
-    withdrawn;
+    lifecycle;
     synced = new Map();
     /** Plugins each session had a record of when last applied. */
     listed = new Map();
     nextEpoch = 0;
-    constructor(host, activations, 
-    /** Releases timers and subscriptions of a retired activation. */
-    dispose, 
-    /**
-     * The session has no record of the plugin any more. A record replaced by another revision of
-     * it, even one that is not compiled, is not this.
-     */
-    withdrawn) {
+    constructor(host, activations, lifecycle) {
         this.host = host;
         this.activations = activations;
-        this.dispose = dispose;
-        this.withdrawn = withdrawn;
+        this.lifecycle = lifecycle;
     }
     /**
      * Loads a record's revision and runs its `register` before the record may replace the live
@@ -63,7 +54,7 @@ export class HostActivationSync {
     }
     deleteSession(sessionId) {
         for (const identity of this.synced.get(sessionId)?.values() ?? []) {
-            this.dispose(sessionId, identity);
+            this.lifecycle.dispose(sessionId, identity);
         }
         this.synced.delete(sessionId);
         this.listed.delete(sessionId);
@@ -76,7 +67,8 @@ export class HostActivationSync {
             const live = current.get(record.pluginId);
             if ((live && sameActivation(live, record)) || !record.compiled)
                 continue;
-            this.host.activate(toActivationInput(sessionId, record));
+            const ready = this.lifecycle.starting(sessionId, record);
+            this.host.activate(toActivationInput(sessionId, record), ready);
             current.set(record.pluginId, { ...identityOf(record), epoch: ++this.nextEpoch });
         }
         this.synced.set(sessionId, current);
@@ -86,7 +78,7 @@ export class HostActivationSync {
         const listed = new Set(records.map((record) => record.pluginId));
         for (const pluginId of this.listed.get(sessionId) ?? []) {
             if (!listed.has(pluginId))
-                this.withdrawn(sessionId, pluginId);
+                this.lifecycle.withdrawn(sessionId, pluginId);
         }
         this.listed.set(sessionId, listed);
     }
@@ -98,7 +90,7 @@ export class HostActivationSync {
             if (record && sameActivation(identity, record))
                 continue;
             this.host.deactivate(sessionId, pluginId);
-            this.dispose(sessionId, identity);
+            this.lifecycle.dispose(sessionId, identity);
             current.delete(pluginId);
         }
     }

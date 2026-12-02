@@ -17,6 +17,7 @@ export const EXPECTED_TABLES = {
         'workspace_dir',
         'error',
         'created_at_ms',
+        'status_observed',
     ],
     ...Object.fromEntries(MESSAGE_SEARCH_TABLE_METADATA.map((table) => [table.name, table.columns])),
     local_runtime_message_search_fts: ['words', 'chars'],
@@ -119,6 +120,15 @@ export const EXPECTED_TABLES = {
         'mtime_ms',
         'drive_path',
         'updated_at_ms',
+    ],
+    local_runtime_share_installation: [
+        'kind',
+        'local_key',
+        'share_code',
+        'version_id',
+        'content_digest',
+        'sharer_profile_id',
+        'installed_at_ms',
     ],
     local_runtime_v2_memory_baseline_files: ['scope_key', 'file_name', 'content', 'updated_at_ms'],
     local_runtime_v2_memory_capture_attempts: [
@@ -442,5 +452,12 @@ export const SESSION_QUERY_INDEX_NAMES = new Set([
     'idx_local_runtime_token_usage_model_ts',
     'idx_local_runtime_token_usage_day_ts',
     'idx_local_runtime_session_assets_session_key_time',
+]);
+export const TASK_SUGGESTION_TABLE_NAMES = new Set(['local_runtime_task_suggestions']);
+export const TASK_SUGGESTION_INDEX_NAMES = new Set([
+    'idx_task_suggestions_call',
+    'idx_task_suggestions_fingerprint',
+    'idx_task_suggestions_pending',
+    'idx_task_suggestions_source',
 ]);
 //# sourceMappingURL=schema-consistency.contracts.js.map

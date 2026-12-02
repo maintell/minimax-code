@@ -48,7 +48,7 @@ function detectImageKind(buffer, filePath) {
         return 'png';
     return null;
 }
-function decodeImage(buffer, filePath) {
+export function decodeImage(buffer, filePath) {
     const kind = detectImageKind(buffer, filePath);
     if (kind === 'jpeg') {
         const decoded = jpeg.decode(buffer, { useTArray: true });
@@ -81,7 +81,8 @@ function targetSize(width, height, maxEdgePx) {
         height: Math.max(1, Math.round(height * scale)),
     };
 }
-function resizeAndFlattenToWhite(source, width, height) {
+/** Bilinear resample to width x height (down or up), with transparency flattened onto white. */
+export function resizeAndFlattenToWhite(source, width, height) {
     const out = Buffer.alloc(width * height * 4);
     const xScale = source.width / width;
     const yScale = source.height / height;
@@ -131,7 +132,7 @@ function resizeAndFlattenToWhite(source, width, height) {
 function encodeJpeg(image, quality) {
     return jpeg.encode({ data: image.data, width: image.width, height: image.height }, quality).data;
 }
-function encodeJpegWithinLimit(image, maxBytes) {
+export function encodeJpegWithinLimit(image, maxBytes) {
     let current = image;
     let smallest = null;
     while (true) {

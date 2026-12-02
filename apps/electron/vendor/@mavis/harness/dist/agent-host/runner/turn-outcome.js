@@ -1,3 +1,4 @@
+import { readMiniAppSuggestionResult } from '@mavis/shared/miniapp-suggestion';
 import { MsgType, RespDataType, Role, ToolCallStatus, } from '@mavis/agent-core/protocol/agent-message';
 import { RuntimeEventStatus, RuntimeEventType } from '@mavis/protocol';
 import { BYOK_UPSTREAM_ERROR_SOURCE, parseByokErrorAttribution, } from '@mavis/shared/byok-error-attribution';
@@ -15,6 +16,9 @@ export function deriveLocalTurnRuntimeOutcome(events) {
         ...(state.errorDetail ? { errorDetail: state.errorDetail } : {}),
         ...(state.errorProviderId ? { errorProviderId: state.errorProviderId } : {}),
         ...(state.messageId ? { messageId: state.messageId } : {}),
+        ...(state.miniAppSuggestionMessageId
+            ? { miniAppSuggestionMessageId: state.miniAppSuggestionMessageId }
+            : {}),
         ...(state.replyMessageId ? { replyMessageId: state.replyMessageId } : {}),
         ...(state.waitingForUser ? { waitingForUser: true } : {}),
     };
@@ -26,9 +30,8 @@ export function deriveLocalTurnRuntimeOutcome(events) {
  * the waiting message itself, user-role frames, and frames without msg_id
  * never clear it.
  */
-function updateWaitingForUser(state, event, eventMessageId) {
-    const parsed = parseStreamResponse(event);
-    if (hasWaitingForUserToolResult(parsed)) {
+function updateWaitingForUser(state, message, eventMessageId) {
+    if (Array.isArray(message?.tool_calls) && message.tool_calls.some(isWaitingForUserCall)) {
         state.waitingForUser = true;
         state.waitingForUserMessageId = eventMessageId ?? state.waitingForUserMessageId;
         return;
@@ -37,7 +40,7 @@ function updateWaitingForUser(state, event, eventMessageId) {
         return;
     if (eventMessageId === state.waitingForUserMessageId)
         return;
-    if (!hasAssistantOutput(parsed))
+    if (!hasAssistantOutput(message))
         return;
     state.waitingForUser = false;
     state.waitingForUserMessageId = undefined;
@@ -49,8 +52,7 @@ function readParsedAgentMessage(parsed) {
         return parsed.agent_message_chunk;
     return undefined;
 }
-function hasAssistantOutput(parsed) {
-    const message = readParsedAgentMessage(parsed);
+function hasAssistantOutput(message) {
     if (!message || message.role === Role.User)
         return false;
     if (Array.isArray(message.tool_calls) && message.tool_calls.length > 0)
@@ -62,10 +64,7 @@ function isNonEmptyString(value) {
 }
 function updateOutcome(state, event) {
     if (event.type === RuntimeEventType.STREAM_RESP) {
-        const eventMessageId = readAssistantMessageId(event);
-        state.messageId = eventMessageId ?? state.messageId;
-        state.replyMessageId = readReplyMessageId(event) ?? state.replyMessageId;
-        updateWaitingForUser(state, event, eventMessageId);
+        updateStreamOutcome(state, readParsedAgentMessage(parseStreamResponse(event)));
         return;
     }
     if (event.type !== RuntimeEventType.SESSION_STATUS)
@@ -78,6 +77,29 @@ function updateOutcome(state, event) {
     if (!isAbnormalTerminalStatus(terminalStatus))
         return;
     applyAbnormalOutcome(state, event, terminalStatus);
+}
+function updateStreamOutcome(state, message) {
+    if (!message)
+        return;
+    const eventMessageId = typeof message.msg_id === 'string' ? message.msg_id : undefined;
+    if (message.role === Role.Assistant)
+        updateMiniAppSuggestionSource(state, eventMessageId, message.tool_calls);
+    state.messageId = eventMessageId ?? state.messageId;
+    state.replyMessageId = readReplyMessageId(message) ?? state.replyMessageId;
+    updateWaitingForUser(state, message, eventMessageId);
+}
+function updateMiniAppSuggestionSource(state, eventMessageId, calls) {
+    if (eventMessageId && Array.isArray(calls) && calls.length) {
+        const last = calls.at(-1);
+        if (last?.tool_name === 'wrap_up' &&
+            last.tool_call_status === ToolCallStatus.Finished &&
+            readMiniAppSuggestionResult(last.tool_call_result_data)) {
+            state.miniAppSuggestionMessageId = eventMessageId;
+        }
+        else if (eventMessageId === state.miniAppSuggestionMessageId) {
+            state.miniAppSuggestionMessageId = undefined;
+        }
+    }
 }
 function applyCompletedOutcome(state) {
     state.status = 'completed';
@@ -122,23 +144,8 @@ function readRuntimeErrorCode(event) {
     const code = event.payload?.error?.code;
     return typeof code === 'number' ? code : undefined;
 }
-function readAssistantMessageId(event) {
-    const parsed = parseStreamResponse(event);
-    if (parsed?.type === RespDataType.AgentMessage) {
-        return typeof parsed.agent_message?.msg_id === 'string'
-            ? parsed.agent_message.msg_id
-            : undefined;
-    }
-    if (parsed?.type === RespDataType.AgentMessageChunk) {
-        return typeof parsed.agent_message_chunk?.msg_id === 'string'
-            ? parsed.agent_message_chunk.msg_id
-            : undefined;
-    }
-    return undefined;
-}
 /** msg_id of an assistant frame with visible text; see `replyMessageId`. */
-function readReplyMessageId(event) {
-    const message = readParsedAgentMessage(parseStreamResponse(event));
+function readReplyMessageId(message) {
     if (!message ||
         message.role !== Role.Assistant ||
         message.msg_type === MsgType.SystemEvent ||
@@ -147,20 +154,6 @@ function readReplyMessageId(event) {
         !message.msg_id)
         return undefined;
     return message.msg_id;
-}
-function hasWaitingForUserToolResult(parsed) {
-    const calls = readToolCalls(parsed);
-    if (!Array.isArray(calls))
-        return false;
-    return calls.some(isWaitingForUserCall);
-}
-function readToolCalls(parsed) {
-    if (parsed?.type === RespDataType.AgentMessage)
-        return parsed.agent_message?.tool_calls;
-    if (parsed?.type === RespDataType.AgentMessageChunk) {
-        return parsed.agent_message_chunk?.tool_calls;
-    }
-    return undefined;
 }
 function isWaitingForUserCall(call) {
     if (!call || typeof call !== 'object')

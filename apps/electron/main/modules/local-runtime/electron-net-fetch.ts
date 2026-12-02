@@ -8,6 +8,10 @@ const SAFE_DIAGNOSTIC_HEADER_NAME = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]{1,64}$/u;
 const SAFE_HOST = /^[a-z0-9.-]{1,253}$/u;
 const SAFE_METHOD = /^[A-Z]{1,20}$/u;
 const NULL_BODY_STATUS = new Set([101, 204, 205, 304]);
+const CERT_RELOAD_NET_ERROR_RE = /\bnet::(?:ERR_CERT_DATABASE_CHANGED|ERR_CERT_VERIFIER_CHANGED)\b/u;
+const IDEMPOTENT_CERT_RELOAD_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
+export let CERT_RELOAD_MAX_RETRIES = 2;
+export let CERT_RELOAD_RETRY_BASE_MS = 150;
 let requestSequence = 0;
 class InvalidResponseHeaderError extends Error {
     constructor(details) {
@@ -44,13 +48,75 @@ export function createElectronNetFetch(electronApi, options = {}) {
         if (!isHttpFetchInput(input)) {
             return electronFetch.call(electronNet, input, init) ?? globalThis.fetch(input, init);
         }
-        return fetchHttpResource(electronNet, electronRequest, input, init, options.onResponseHeaderRejected, options.captureTransportObserver);
+        return fetchHttpResourceWithCertReloadRetry({
+            electronNet,
+            electronRequest,
+            input,
+            init,
+            options,
+        });
     };
 }
 export function isElectronNetFetchByteStringError(error) {
     return (!!error &&
         typeof error === 'object' &&
         error.code === ELECTRON_NET_FETCH_BYTESTRING_CODE);
+}
+async function fetchHttpResourceWithCertReloadRetry(params) {
+    const { electronNet, electronRequest, input, init, options } = params;
+    // Observed calls (e.g. OAuth token refresh) keep a strict 1-to-1 transport lifecycle.
+    if (options.captureTransportObserver || !isReplayableFetchCall(input, init)) {
+        return fetchHttpResource(electronNet, electronRequest, input, init, options.onResponseHeaderRejected, options.captureTransportObserver);
+    }
+    const baseMs = options.certReloadRetryBaseMs ?? CERT_RELOAD_RETRY_BASE_MS;
+    for (let attempt = 0;; attempt += 1) {
+        try {
+            return await fetchHttpResource(electronNet, electronRequest, input, init, options.onResponseHeaderRejected);
+        }
+        catch (error) {
+            if (attempt >= CERT_RELOAD_MAX_RETRIES ||
+                init?.signal?.aborted ||
+                !isChromiumCertReloadError(error)) {
+                throw error;
+            }
+            if (!(await delayBeforeCertReloadRetry(baseMs * 2 ** attempt, init?.signal))) {
+                throw createAbortError();
+            }
+        }
+    }
+}
+function isReplayableFetchCall(input, init) {
+    if (typeof input !== 'string' && !(input instanceof URL))
+        return false;
+    const method = (init?.method ?? 'GET').toUpperCase();
+    return (IDEMPOTENT_CERT_RELOAD_METHODS.has(method) && (init?.body === undefined || init?.body === null));
+}
+export function isChromiumCertReloadError(error) {
+    for (let current = error, depth = 0; current && depth < 4; depth += 1) {
+        const { message, cause } = current;
+        if (typeof message === 'string' && CERT_RELOAD_NET_ERROR_RE.test(message))
+            return true;
+        current = cause;
+    }
+    return false;
+}
+export function delayBeforeCertReloadRetry(delayMs, signal) {
+    if (signal?.aborted)
+        return Promise.resolve(false);
+    if (delayMs <= 0)
+        return Promise.resolve(true);
+    return new Promise((resolve) => {
+        const onAbort = () => {
+            clearTimeout(timer);
+            resolve(false);
+        };
+        const timer = setTimeout(() => {
+            signal?.removeEventListener('abort', onAbort);
+            resolve(true);
+        }, delayMs);
+        timer.unref?.();
+        signal?.addEventListener('abort', onAbort, { once: true });
+    });
 }
 function fetchHttpResource(electronNet, electronRequest, input, init, onResponseHeaderRejected, captureTransportObserver) {
     return new Promise((resolve, reject) => {

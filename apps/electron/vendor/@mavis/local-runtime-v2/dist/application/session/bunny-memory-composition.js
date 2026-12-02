@@ -1,19 +1,26 @@
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { isBunnyEnabledInConfig, isBunnyMemoryEnabledInConfig } from '@mavis/config';
+import { isBunnyEnabledInConfig, isBunnyMemoryEnabledInConfig, } from '@mavis/config';
 import { readPromptWithBuiltinFallback, renderBunnyHelperAgentSections, renderBunnyMemorySections, } from '../../service/agent/index.js';
 import { resolveBuiltinPromptAssetsDir } from '../../service/prompt-config/index.js';
 import { createGlobalMemoryModelCompletion, } from '../../service/turn-system/index.js';
 import { MemoryExecutionLedger, MemorySubscriptionQuota, MemoryV2ModelGateway, resolveMemoryV2Config, } from '../../service/memory-system/index.js';
-import { BUNNY_AGENT_NAME, bunnyMemoryRoot, memoryRelativePath, BunnyMemoryFileStore, BunnyMemorySessionSource, BunnyMemoryService, BunnyConversationSearch, createBunnyRememberTool, createConversationSearchTools, bindBunnyMemoryTriggers, BunnySpaceTidyService, recordingBunnyTraceSink, BunnyDebugResetService, createBunnyTaskTelemetry, createBunnyStoreSearchSpaceLinks, storedMediaDescriptions, memoryFailure, memoryModelFailure, } from '../../service/bunny/index.js';
+import { BUNNY_AGENT_NAME, bunnyMemoryRoot, memoryRelativePath, BunnyMemoryFileStore, BunnyMemorySessionSource, BunnyMemoryService, BunnyConversationSearch, createBunnyRememberTool, createConversationSearchTools, bindBunnyMemoryTriggers, BunnySpaceTidyService, recordingBunnyTraceSink, BunnyDebugResetService, createBunnyTaskTelemetry, createBunnyStoreSearchSpaceLinks, storedMediaDescriptions, memoryFailure, memoryModelFailure, createBunnyMessageReactions, createBunnyReadStates, } from '../../service/bunny/index.js';
 import { clearWorkingStateLedger, initializeWorkingState, } from '../../service/working-state/index.js';
 import { clearDeliveryBaselines } from '../../service/assignment/index.js';
+import { createComputerUseTaskGrantStore, } from '../../service/computer-use/index.js';
 import { composeBunnyOwners } from './bunny-composition.js';
+import { isBunnyMainConversation, withShadowConclusions, } from './assignment-snapshot-product.js';
 import { createBunnyCompactionFeatures, readHandoffHeader } from './bunny-compaction-features.js';
 import { gateBunnyCommunication } from './bunny-enabled-gate.js';
 import { createTaskModelCheck } from './bunny-task-model-check.js';
 import { startupRecoveryControls } from './runtime-services-lifecycle.js';
 import { scopeEventsToCoordinatorSessions, } from './coordinator-turn-scope.js';
+/** A task grant reuses the explicit-selection store: one record, one set of gates. */
+function computerUseGrants(facts) {
+    const store = createComputerUseTaskGrantStore(facts);
+    return store ? { computerUseGrants: store } : {};
+}
 export function composeBunnyWithMemory(input, files, close, 
 /** Binds the owners that ports created before Bunny read late. */
 bindLate) {
@@ -72,6 +79,7 @@ bindLate) {
             : {}),
         ...(telemetry ? { telemetry } : {}),
         handoffHeader: (sessionId) => readHandoffHeader(input.sessionSystem.canonicalHistory, sessionId),
+        ...computerUseGrants(input.product.turnRuntimeFacts),
     }, input.sessionSystem, {
         ...input.owners,
         // The Bunny beta switch holds task reports and handoff notices for Bunny.
@@ -92,7 +100,7 @@ bindLate) {
             workingState: workingState.service,
             worklines: bunny.services.worklines,
             assignments: bunny.services.assignments,
-            stateView: bunny.services.stateView,
+            stateView: withShadowConclusions(bunny.services.stateView),
             messages: input.sessionSystem.repositories.messages,
             conversationSearch: memory.conversationSearch,
             nowMs: input.nowMs,
@@ -108,6 +116,12 @@ bindLate) {
             bunnyTaskTelemetry: createBunnyTaskTelemetry(input.options.runtimeOwnerKind, input.options.bunnyStore),
             bunnyMemory: memory.service,
             workingState: workingState.service,
+            bunnyMessageReactions: createBunnyMessageReactions({
+                db: input.options.bunnyDb,
+                nowMs: input.nowMs,
+                isMainConversation: (sessionId) => isBunnyMainConversation(input.sessionSystem, sessionId),
+            }),
+            bunnyReadStates: createBunnyReadStates({ db: input.options.bunnyDb, nowMs: input.nowMs }),
             bunnyConversationSearch: memory.conversationSearch,
             ...(state ? { bunnyTrace: state.traceStore } : {}),
             bunnyDebug: new BunnyDebugResetService({
@@ -213,7 +227,7 @@ export function initializeRuntimeBunnyMemory(input, files, extras = {}) {
             memoryWritten({ op: 'edit', outcome: 'ok' });
         }
         return result;
-    });
+    }, (path) => isMemoryFile(memoryRoot, path));
     return {
         service: memory.service,
         conversationSearch,

@@ -3,6 +3,8 @@
  * coded error the runtime builds from it. Every code carries a `fix` the agent can apply directly;
  * the skill feeds `fix` back to the model verbatim. Texts mirror the design doc.
  */
+import { COMMAND_DEADLINE_MS, COMMAND_NAME_MAX, COMMAND_TEXT_MAX, } from '@mavis/shared/plugin-extension';
+import { COMMAND_REGISTRATION } from '../services/quota.js';
 import { OBSERVE_EVENT_NAMES } from './contracts/events.js';
 const EXTENSION_ERROR_CODES = [
     'ARGUMENT_INVALID',
@@ -20,6 +22,7 @@ const EXTENSION_ERROR_CODES = [
     'EXTENSION_REGISTER_FAILED',
     'EXTENSION_ENTRY_MISMATCH',
     'EXTENSION_CALL_SHAPE_INVALID',
+    'EXTENSION_COMMAND_NAME_INVALID',
     'EXTENSION_STATE_SHAPE_INVALID',
     'EXTENSION_RENDER_SIDE_EFFECT',
     'EXTENSION_SHADOWING',
@@ -46,6 +49,19 @@ const EXTENSION_ERROR_CODES = [
     'ACTIVATION_RETIRED',
     'VIEW_LEASE_HELD',
     'EXTENSION_NEXT_TWICE',
+    'EXTENSION_ROWS_INVALID',
+    'THEME_PALETTE_REJECTED',
+    'EXTENSION_SVG_REFUSED',
+    'COMMAND_NAME_RESERVED',
+    'COMMAND_NAME_TAKEN',
+    'COMMAND_LIMIT_REACHED',
+    'COMMAND_PAUSED',
+    'COMMAND_RETIRED',
+    'COMMAND_ANSWER_INVALID',
+    'COMMAND_TIMEOUT',
+    'COMMAND_UNHANDLED',
+    'COMMAND_FAILED',
+    'COMMAND_TEXT_TRUNCATED',
 ];
 const error = (message, fix) => ({
     level: 'error',
@@ -67,12 +83,13 @@ export const EXTENSION_DIAGNOSTICS = Object.freeze({
     EXTENSION_PACKAGE_SKIPPED: warning('One package declaration was skipped; the rest loads normally', 'Fix the corresponding file using the code in `message`, or remove the declaration from the manifest if it is not needed'),
     EXTENSION_NAME_MISMATCH: error('The manifest `name` does not match the preview `pluginId`', 'Set `name` in `.minimax-plugin/plugin.json` to `pluginId`, or call `preview` with the manifest name'),
     EXTENSION_EVENT_UNSUPPORTED: error('The event is neither `ui.render` nor one of the observe events', `Use \`on('ui.render', { site: 'above-prompt' }, hook)\` for the band above the composer and \`on('ui.render', { site: 'pane', id: '<字面量>' }, hook)\` for a pane; use ${OBSERVE_EVENT_NAMES.join(', ')} for observe events`),
-    EXTENSION_MATCHER_INVALID: error('The matcher is not an object literal with string literal values, or names an unknown site or field', "Make the second argument of `on()` an object literal with string literal values (e.g. `{ site: 'above-prompt' }` or `{ site: 'pane', id: 'board' }`)"),
+    EXTENSION_MATCHER_INVALID: error('The matcher is not an object literal with string literal values, names an unknown site or field, or names a command the module never registers', "Make the second argument of `on()` an object literal with string literal values (e.g. `{ site: 'above-prompt' }`, `{ site: 'pane', id: 'board' }` or `{ command: 'custom-theme' }`); a `command.run` matcher names a command the same module passes to `ctx.command.register`"),
     EXTENSION_DUPLICATE_ENTRY: error('Two `ui.render` hooks share a site or pane `id`, or the same `id` is registered twice at a tree site', 'Register one `ui.render` for `above-prompt` (put everything in one `Box`) and one per pane `id`; register each tree-site `id` only once'),
     EXTENSION_REGISTER_SHAPE_INVALID: error('`on()` is not at the top level of the `register` body', 'Move `on()` to the top level of the `register` body, outside conditions, loops and callbacks and before any `await`'),
     EXTENSION_REGISTER_FAILED: error('`register(on)` threw during loading', 'Fix the module-top-level or `register` error in `message`, then run `preview` again; the previous version keeps running until fixed'),
     EXTENSION_ENTRY_MISMATCH: error('The `on()` calls made during loading differ from the validate record', 'Match runtime `on()` event names and matchers to the validate record; run `preview` again to refresh it'),
-    EXTENSION_CALL_SHAPE_INVALID: error('A `ctx` call is not in full form, or the `mcp.call` server is not a literal', 'Use the full `ctx.<域>.<方法>(…)` form; make the first argument of `ctx.mcp.call` a string literal'),
+    EXTENSION_CALL_SHAPE_INVALID: error('A `ctx` call is not in full form, the `mcp.call` server is not a literal, or `command.register` is not given a plain object literal with a literal `name`', 'Use the full `ctx.<域>.<方法>(…)` form; make the first argument of `ctx.mcp.call` a string literal; pass `ctx.command.register` a plain object literal of `name`, `description` and `argumentHint` whose `name` is a string literal, with no spread, computed key, accessor or method'),
+    EXTENSION_COMMAND_NAME_INVALID: error('The `ctx.command.register` name breaks the command name rule or is a built-in command', `Use 1-${COMMAND_NAME_MAX} letters, digits, \`_\` or \`-\`, not the name of a built-in command such as \`compact\` or \`goal\`; rename the \`command.run\` matcher with it`),
     EXTENSION_STATE_SHAPE_INVALID: error('The `defineState` argument is not a literal', 'Use literal keys and defaults for `defineState` and place it at module top level'),
     EXTENSION_RENDER_SIDE_EFFECT: error('A statically visible `state.set` or `state.update` appears in the render body', 'Move `ctx.state.set` / `ctx.state.update` to an interaction callback, a `clock` callback or an observe event'),
     EXTENSION_SHADOWING: warning('A site hook never references `next`, so it hides every layer after it on that site', 'Include `await next()` in the drawing (or `return next()` to add nothing) to keep the layers of other plugins and the host default view; ignore this warning if hiding them is intentional'),
@@ -99,6 +116,19 @@ export const EXTENSION_DIAGNOSTICS = Object.freeze({
     ACTIVATION_RETIRED: error('A callback from a retired Activation fired', 'Run `preview` again or wait for the installed version to load'),
     VIEW_LEASE_HELD: error('The site is already mounted in another view', 'Close the other view, then reopen this one'),
     EXTENSION_NEXT_TWICE: error('`next` was called a second time in one hook invocation', 'Call `next` only once per hook; combine multiple pieces of content into one tree'),
+    EXTENSION_ROWS_INVALID: error('An `above-prompt-list` layer passed `next(e)` rows it did not receive unchanged', 'Pass `next(e)` only rows taken from `e.props.rows` as they are: filter or reorder them, but do not edit a row, make one up or repeat one; the layer is skipped and the next one gets the rows it received'),
+    THEME_PALETTE_REJECTED: error('The theme colors cannot be read as written: a text anchor is below 3:1 on a surface of the same set before correction', 'Raise the contrast between `text-primary` and `surface-0` (or the other text and surface anchors); the message names the two colors and their ratio, and the mode when the colors are given per mode'),
+    EXTENSION_SVG_REFUSED: error('Svg refused', 'Remove what the message names from the `source` of the `backdrop` `Svg`: reference only `#id` and `url(#id)` of the same drawing, embed no bitmap, HTML or font, and write plain, well-formed markup without escapes, character references beyond the five XML names, DOCTYPE or CDATA; `element`, `attribute` and `value` name what is not standard drawing SVG, `too-many-nodes` is more nodes than a drawing or a `marker` may hold, or a `marker` inside another, and `nested-use` a `use` that reaches another `use`'),
+    COMMAND_NAME_RESERVED: error('`ctx.command.register` named a built-in command, or a name a skill answered to when the activation started: its runtime name or the label the `/` palette shows for it', 'Pick another command name and rename the `command.run` matcher with it; catch the error in `session.start` if the plugin can run without the command'),
+    COMMAND_NAME_TAKEN: error('`ctx.command.register` named a command another plugin registered in this session first', 'Pick another command name, or catch the error in `session.start` and go without the command; the first plugin keeps the name until it leaves the session'),
+    COMMAND_LIMIT_REACHED: error(`\`ctx.command.register\` went past the budget: ${COMMAND_REGISTRATION.perSession} commands per conversation, or ${COMMAND_REGISTRATION.registerCallsPerActivation} \`register\` calls that change a command per activation`, 'Register each command once in `session.start` with a literal name; do not register in a loop or on every event'),
+    COMMAND_PAUSED: error('The user ran a command whose `command.run` hook the circuit breaker paused; the user was told the plugin is paused', 'Fix the failure that paused the hook (the `thrown`, `timeout` or `EXTENSION_HOOK_EXPIRED` diagnostics before it), then preview again'),
+    COMMAND_RETIRED: warning('The user ran a command while its plugin was leaving the session or being replaced, and was told it is not available now', 'Nothing to change if the plugin was reloaded: the new revision registers its commands again in `session.start`'),
+    COMMAND_ANSWER_INVALID: warning('A `command.run` hook returned something other than `{ text }` or nothing, such as an object with keys other than `text`, or a non-string `text`; nothing was shown', 'Return `{ text }` with a string `text` and no other key, or nothing, from the `command.run` hook'),
+    COMMAND_TIMEOUT: error(`A command got no answer within ${COMMAND_DEADLINE_MS / 1000} s, waiting behind the plugin's earlier presses and commands or in a slow hook; the user was told it timed out`, 'The deadline ends only the wait: a running hook goes on to its end, an authorization card it waits on included, and holds its gesture-queue slot until then. The hook may already have run, so a retry is not idempotent: keep press callbacks and `command.run` hooks short, move slow `ctx.model.complete` or `ctx.mcp.call` work out of them, and answer first when the work can finish in a `ctx.clock.after` callback'),
+    COMMAND_UNHANDLED: error('A plugin command the user ran had no `command.run` hook that answered it: no hook names it', 'Register the handler with `on("command.run", { command: "<name>" }, (ctx, e) => ({ text }))` using the same literal `name` the module passes to `ctx.command.register`, or stop registering the command if the plugin cannot answer it'),
+    COMMAND_FAILED: error('The user ran a command whose `command.run` hook threw, ran past its budget or lost its worker; the user was told it failed', "Fix the error in the hook's own diagnostic before it (`thrown`, `timeout`, `EXTENSION_HOOK_EXPIRED` or `EXTENSION_WORKER_CRASHED`); catch what the hook can recover from and answer with `{ text }`"),
+    COMMAND_TEXT_TRUNCATED: warning(`A \`command.run\` hook answered with more than ${COMMAND_TEXT_MAX} characters; the user saw the first ${COMMAND_TEXT_MAX} and the rest was cut`, `Answer with one short sentence: the answer is a toast of at most ${COMMAND_TEXT_MAX} characters, so leave long output in \`ctx.state\` or in the pane the command opens`),
 });
 export function isExtensionErrorCode(value) {
     return (typeof value === 'string' && Object.prototype.hasOwnProperty.call(EXTENSION_DIAGNOSTICS, value));

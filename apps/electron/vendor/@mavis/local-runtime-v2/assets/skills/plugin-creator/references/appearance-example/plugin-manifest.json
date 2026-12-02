@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "name": "appearance-example",
+  "displayName": "Appearance Example",
+  "version": "1.0.0",
+  "description": "Example appearance plugin: a theme, a font, a wallpaper, a startup screen, a desktop pet and settings.",
+  "author": "MiniMax",
+  "icon": "icon.png",
+  "category": "Other",
+  "exampleQueries": [
+    "Use the Harbor theme"
+  ],
+  "apps": [],
+  "mcpServers": [],
+  "skills": [],
+  "appearance": "appearance/appearance.json"
+}

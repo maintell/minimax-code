@@ -4,10 +4,11 @@
  * session ids can never pass this boundary, whatever the emitter sends.
  */
 
-const BACKENDS = new Set(['web-contents-view', 'webview']);
+import { BROWSER_RECORDED_RENDERER_BACKENDS } from "@mavis/shared/browser-telemetry";
+// The outbox re-sanitizes persisted records, so older builds' backend values stay valid.
+const BACKENDS = BROWSER_RECORDED_RENDERER_BACKENDS;
 const SURFACE_KINDS = new Set(['browser', 'miniapp']);
 const PRESENTATIONS = new Set(['panel', 'detached', 'background', 'hidden']);
-const LAUNCH_SOURCES = new Set(['cached', 'remote', 'unavailable']);
 const URL_SCHEMES = new Set(['http', 'https', 'file', 'about', 'data', 'blob', 'chrome', 'other']);
 export let BROWSER_URL_SCHEMES = URL_SCHEMES;
 const CRASH_REASONS = new Set([
@@ -52,15 +53,10 @@ const COMMON_ENUMS = {
     surface_kind: SURFACE_KINDS,
     presentation: PRESENTATIONS,
     launch_backend: BACKENDS,
-    launch_source: LAUNCH_SOURCES,
 };
-const COMMON_NUMBERS = ['policy_revision', 'suppressed_count'];
-const COMMON_BOOLEANS = ['pending_restart'];
+const COMMON_NUMBERS = ['suppressed_count'];
+const COMMON_BOOLEANS = [];
 const EVENT_SHAPES = {
-    'browser.backend_launch': {
-        enums: { backend: BACKENDS, latest_backend: BACKENDS },
-        numbers: ['wait_ms'],
-    },
     'browser.page_crash': {
         enums: { reason: CRASH_REASONS, url_scheme: URL_SCHEMES },
         numbers: ['exit_code', 'page_age_ms'],
@@ -88,7 +84,7 @@ const EVENT_SHAPES = {
     'browser.layout_failed': { enums: { command: LAYOUT_COMMANDS }, numbers: ['attempts'] },
     'browser.tab_open': {
         enums: { result: TAB_OPEN_RESULTS, url_scheme: URL_SCHEMES },
-        numbers: ['create_ms', 'attach_ms', 'cold_wait_ms', 'first_load_ms'],
+        numbers: ['create_ms', 'attach_ms', 'first_load_ms'],
         booleans: ['restored'],
     },
     'browser.session_summary': {
@@ -123,11 +119,6 @@ const EVENT_SHAPES = {
             'drag_count',
             'drag_lag_frames_p95',
             'drag_long_frames',
-            'freeze_count',
-            'native_menu_count',
-            'parking_count',
-            'resize_relay_count',
-            'overlay_capture_count',
             'agent_op_count',
             'agent_op_failed',
             ...[...AGENT_ACTIONS].flatMap((action) => [

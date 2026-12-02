@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { buildOwnerDesktopToolAdapters, buildOwnerSidebarToolsAdapter, ownerNamespacedToolAvailability, } from './desktop-tool-adapters.js';
 import { initializeHostEnvironment, resolveHostIdentityOptions, resolveHostConfigOptions, readTuiWindowsHardSafetyOptOut, resolveHostCapabilityOptions, resolveHostModelResolver, resolveHostShellFamily, } from './host-environment.js';
 import { HostChannelRuntime } from './host-channel-runtime.js';
+import { createChannelQuestionnaireStatePort } from './questionnaire-state-port.js';
 import { createHostSessionPersistence, createHostSessionHistory, initializeHostSessionProjections, } from './session/host-session-persistence.js';
 import { LocalPermissionRuleStore, LocalPermissionApprovalService, resolveLocalPermissionService, abortLocalPermissionRequests, } from '../../service/permission/index.js';
 import { createLocalFileApiGitChangesCoordinator } from '../../service/workspace/index.js';
@@ -21,13 +22,14 @@ import { startQuestionnaireRecovery } from '../../service/questionnaire/index.js
 import { hasActiveLocalTeamOwner, runForegroundLocalTask } from '../../service/team/index.js';
 import { isLocalRuntimeStartupExecutionEnabled } from '../../infra/runtime-owner/startup-execution-policy.js';
 import { LocalHookService } from '../../service/hook/index.js';
+import { shadowReminderClock } from '../../service/bunny-shadow/index.js';
 import { LocalBrowserBroker } from '../../service/browser-use/index.js';
 import { LocalTurnFileChangeCaptureService } from '../../service/turn-system/index.js';
 import {} from '../../infra/conversation/session-record.js';
 import { createLocalGreetingSystemReminderSender, createHostHookService, } from './turn/host-turn-service-factories.js';
 import { LegacyOpencodeRuntime } from '../../infra/legacy-db/legacy-opencode-runtime.js';
 import { buildLocalRuntimeSurfaceCapabilities, buildLocalRuntimeCapabilities, legacyRuntimeEnabledForMode, } from '../../infra/runtime-owner/mode.js';
-import { buildPermissionRouteContext, buildQuestionnaireServiceDeps, createHostRouteContext, createQuestionnaireOwnedActionBinder, createQuestionnaireRequestAdmissionBinder, } from './host-route-contexts.js';
+import { buildPermissionRouteContext, buildQuestionnaireServiceDeps, createHostRouteContext, createQuestionnaireOwnedActionBinder, createQuestionnaireRequestAdmissionBinder, subscribeHostQuestionnaireStates, } from './host-route-contexts.js';
 import { hostSerializeSession, hostSerializeSessions, } from './session/host-session-state.js';
 import { resolveHostStores } from './host-stores.js';
 import { makeId } from '../../infra/transport/host-http.js';
@@ -58,6 +60,11 @@ export class LocalRuntimeApiHost {
      * Read through `buildQuestionnaireServiceDeps` at each tool assembly.
      */
     hasPendingUserSteeringProbe;
+    /**
+     * The IM chat a Bunny task was dispatched from, late-bound by the Bunny composition (unset:
+     * no Bunny, so a task's ask_user stays on the desktop). Read by questionnaire ask delivery.
+     */
+    questionnaireTaskChannel;
     /** IM follow-up active-Turn probe, late-bound by the V2 runtime (unset: IM follow-ups queue). */
     activeTurnChannelProbe;
     /** Read-only "was this IM event merged" lookup, bound with the probe (unset: check skipped). */
@@ -278,6 +285,8 @@ export class LocalRuntimeApiHost {
         const memory = createLocalMemorySubsystem({
             configGetter: this.configGetter,
             nowMs: this.nowMs,
+            // Only a shadow host (BUNNY_SHADOW_RUN_DIR) has one: the model's date starts at the fork turn.
+            reminderNowMs: shadowReminderClock(this.nowMs),
             emitBusEvent: (type, payload) => this.emitBusEvent(type, payload),
             // Lazy: `lockOwner` is assigned later in this constructor, and the
             // adapter provider only resolves once the v2 Cron bridge is bound.
@@ -704,9 +713,21 @@ export class LocalRuntimeApiHost {
     questionnaireServiceDeps() {
         return buildQuestionnaireServiceDeps(this.routeContextHost);
     }
+    /**
+     * AskUser v2 IM answer entry: the questionnaire facts seam the channel wire input
+     * carries. Built from this host's own service deps + the owner's event bus when
+     * injected (its own source has no publisher then); both are read per call.
+     */
+    questionnaireStatePort = createChannelQuestionnaireStatePort({
+        questionnaireServiceDeps: () => this.questionnaireServiceDeps(),
+        // The runtime-internal committed-state channel, NOT the public
+        // questionnaire.state event: the skip reason is not a product-event field
+        // and has to arrive together with the state it explains.
+        subscribeQuestionnaireStates: (handler) => subscribeHostQuestionnaireStates(this.routeContextHost, handler),
+    });
     bindQuestionnaireOwnedActionHandler = createQuestionnaireOwnedActionBinder(this.routeContextHost);
     bindQuestionnaireRequestAdmission = createQuestionnaireRequestAdmissionBinder(this.routeContextHost);
-    deliverQuestionnaireAskToChannel = (record) => deliverHostQuestionnaireAskToChannel(this, record);
+    deliverQuestionnaireAskToChannel = (record, deliveryReason) => deliverHostQuestionnaireAskToChannel(this, record, deliveryReason);
     /** 外部 Channel owner 只允许绑定一次。 */
     bindExternalChannelSubsystem(port) {
         this.channelRuntime.bind(port);

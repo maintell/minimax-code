@@ -71,21 +71,17 @@ export function createHostedAgentCapabilities(host, restrictions = {}) {
                 };
                 const reminderSession = {
                     ...host.localDataCollector.toSessionInfo(session, undefined, {
-                        recallEnabled: input.session.memoryPolicy?.recallEnabled !== false,
+                        recallEnabled: input.session.memoryPolicy?.recallEnabled !== false && !input.memoryOff,
                         writeEnabled: input.session.memoryPolicy?.writeEnabled !== false,
                     }),
                     environmentInSystemPrompt: true,
                     ...(input.sessionIdInContext ? { sessionIdInContext: true } : {}),
                     ...(input.reminderAllowlist ? { reminderAllowlist: input.reminderAllowlist } : {}),
+                    ...(input.reminderDenylist ? { reminderDenylist: input.reminderDenylist } : {}),
                     memoryContextCharsUsed: memoryContextCharsUsed(input.contextUsagePromptRanges),
                 };
                 const reminderMessage = host.localDataCollector.toMessage(input.promptText, input.turnId, input.model);
-                const reminder = await host.systemReminderService.buildReminder(reminderSession, reminderMessage, {
-                    ...(input.deferTelemetry ? { deferTelemetry: true } : {}),
-                    ...(input.availableSkillNames
-                        ? { availableSkillNames: input.availableSkillNames }
-                        : {}),
-                });
+                const reminder = await host.systemReminderService.buildReminder(reminderSession, reminderMessage, systemReminderBuildOptions(input));
                 return {
                     content: asSingleReminderBlock(reminder.text),
                     ...(reminder.diagnostic !== undefined ? { diagnostic: reminder.diagnostic } : {}),
@@ -281,6 +277,16 @@ function hostedToolSkillOptions(restrictions, input) {
             : { memoryReadAgentNames: input.agentMemoryReadNames }),
         ...(restrictions.disabledBuiltinSkillNames
             ? { disabledBuiltinSkillNames: restrictions.disabledBuiltinSkillNames }
+            : {}),
+    };
+}
+/** Options for one system reminder build; the override may leave mcode-tools-master out. */
+function systemReminderBuildOptions(input) {
+    return {
+        ...(input.deferTelemetry ? { deferTelemetry: true } : {}),
+        ...(input.availableSkillNames ? { availableSkillNames: input.availableSkillNames } : {}),
+        ...(input.reminderDenylist?.has('mcodeToolsMasterReminder')
+            ? { omitMcodeToolsMasterReminder: true }
             : {}),
     };
 }

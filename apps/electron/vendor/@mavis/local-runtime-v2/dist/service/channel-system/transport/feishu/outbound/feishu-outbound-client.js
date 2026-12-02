@@ -2,7 +2,7 @@ import { LocalChannelClientUnavailableError, } from '../../../ingress/runner.js'
 import { prepareChannelOutboundMessage } from '../../../delivery/outbound-message.js';
 import { isUsableFeishuBinding } from '../feishu-adapter-utils.js';
 import { FeishuSender } from './feishu-sender.js';
-import { deliverFeishuReply } from './feishu-reply-delivery.js';
+import { buildFeishuReplyDeliveryDeps, buildFeishuReplyDeliveryInput, deliverFeishuReply, } from './feishu-reply-delivery.js';
 export class LocalFeishuChannelClient {
     id;
     platform = 'feishu';
@@ -24,6 +24,7 @@ export class LocalFeishuChannelClient {
      */
     pendingReactionStore;
     onQuestionnaireRendered;
+    restoreAnswerEntry;
     constructor(options) {
         this.outboundStore = options.outboundStore;
         this.store = options.store;
@@ -32,7 +33,21 @@ export class LocalFeishuChannelClient {
         this.pendingThinkingStore = options.pendingThinkingStore;
         this.pendingReactionStore = options.pendingReactionStore;
         this.onQuestionnaireRendered = options.onQuestionnaireRendered;
+        this.restoreAnswerEntry = options.restoreQuestionnaireAnswerEntry;
         this.id = options.clientName?.trim() || options.defaultAgentName.trim() || 'feishu-local';
+    }
+    /**
+     * Restart recovery: rebuild the in-memory pending for a card this chat
+     * already has on screen. No message is sent and no card is edited — a cold
+     * start must never re-ask a question the user already has on screen.
+     *
+     * Absent seam → nothing to rebuild, which is the pre-existing behaviour for a
+     * wiring that runs no Feishu questionnaire interaction at all.
+     */
+    async restoreQuestionnaireAnswerEntry(input) {
+        if (!this.restoreAnswerEntry)
+            return;
+        await this.restoreAnswerEntry({ ctx: input.ctx, request: input.questionnaire });
     }
     sendText(input) {
         return this.sendMessage(input);
@@ -42,7 +57,7 @@ export class LocalFeishuChannelClient {
         try {
             const record = await this.requireRealBinding(outbound.ctx);
             await this.deliver(outbound, record);
-            return this.recordOutbound(outbound, 'sent');
+            return await this.recordOutbound(outbound, 'sent');
         }
         catch (err) {
             // An audit failure is retained as an error, but the SDK/credential
@@ -72,25 +87,28 @@ export class LocalFeishuChannelClient {
     }
     /**
      * Hand the message to the shared delivery so this client and
-     * `FeishuPlatformAdapter` quote, patch and settle identically.
+     * `FeishuPlatformAdapter` quote, patch and settle identically: a send only
+     * ever rewrites the placeholder card of the inbound message it answers.
      */
     async deliver(input, record) {
-        const result = await deliverFeishuReply({
+        const result = await deliverFeishuReply(buildFeishuReplyDeliveryDeps({
             sender: this.ensureSender(record),
             clientName: this.id,
             ...(this.pendingThinkingStore ? { pendingThinkingStore: this.pendingThinkingStore } : {}),
             ...(this.pendingReactionStore ? { pendingReactionStore: this.pendingReactionStore } : {}),
-            onQuestionnaireRendered: ({ chatId, request, messageId }) => {
-                this.onQuestionnaireRendered?.({ chatId, request, messageId, clientName: this.id });
-            },
-        }, {
-            ctx: input.ctx,
-            text: input.text,
-            ...(input.media ? { media: input.media } : {}),
-            ...(input.questionnaire ? { questionnaire: input.questionnaire } : {}),
-            ...(input.noticeKind ? { noticeKind: input.noticeKind } : {}),
-            ...(input.replyScope ? { replyScope: input.replyScope } : {}),
-        });
+            ...(this.onQuestionnaireRendered
+                ? {
+                    onQuestionnaireRendered: (event) => this.onQuestionnaireRendered?.({
+                        chatId: event.chatId,
+                        ...(event.chatType ? { chatType: event.chatType } : {}),
+                        request: event.request,
+                        messageId: event.messageId,
+                        clientName: this.id,
+                        replyTarget: event.replyTarget,
+                    }),
+                }
+                : {}),
+        }), buildFeishuReplyDeliveryInput(input));
         // A failed SDK call must reject the delivery so audit state cannot claim
         // a complete real-platform send.
         if (result.firstError)

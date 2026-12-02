@@ -1,6 +1,6 @@
 import { RuntimeEventStatus, RuntimeEventType, } from '@mavis/agent-core/protocol';
 import { incrementMetric, observeMetric, } from '@mavis/shared/local-runtime-logging/metrics';
-import { isUserSteeringProducer, } from '../../service/turn-system/index.js';
+import { isPreemptingUserSteering, } from '../../service/turn-system/index.js';
 /** Turns whose terminal never arrived are dropped oldest first past this many. */
 const MAX_TRACKED_TURNS = 512;
 /**
@@ -60,7 +60,7 @@ export class BunnySteerTiming {
     }
     steeringConsumed(input) {
         const { message } = input;
-        if (!isUserSteeringProducer(message.producerId))
+        if (!isPreemptingUserSteering(message))
             return;
         const now = this.nowMs();
         const record = this.steerRecords.get(message);
@@ -123,7 +123,7 @@ export function createBunnySteerTiming(options) {
     return new BunnySteerTiming(options);
 }
 function userSteeringMembers(message) {
-    return (message.batchMembers ?? [message]).filter((member) => isUserSteeringProducer(member.producerId));
+    return (message.batchMembers ?? [message]).filter(isPreemptingUserSteering);
 }
 function preemptionOutcome(result, preemptPending) {
     if (result === 'preempted')

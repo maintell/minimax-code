@@ -1,4 +1,6 @@
 import { settleInBackground } from '../../infra/async/settle.js';
+import { callApi } from './code-host/adapter.js';
+import { CodeHostRequestError } from './code-host/cli-runner.js';
 import { mergeRequestKey, parseMergeRequestUrl, projectKey } from './code-host/urls.js';
 import { MergeRequestError, } from './contracts.js';
 import { COMMIT_LIST_LIMIT, fillFromCommits, toMergeRequestCommit, } from './local-git/branch-info.js';
@@ -9,6 +11,14 @@ const REVIEWERS_TTL_MS = 5 * 60_000;
 const PROJECT_DEFAULTS_TTL_MS = 10 * 60_000;
 const SUGGESTIONS_TTL_MS = 2 * 60_000;
 const SEARCH_TTL_MS = 60_000;
+/**
+ * MiniMax Code's open-source repository: the only one the panel asks users to
+ * star. The runtime names it, so the star calls cannot be pointed elsewhere.
+ */
+const GITHUB_STAR_REPOSITORY = 'MiniMax-AI/minimax-code';
+const GITHUB_STAR_PATH = `user/starred/${GITHUB_STAR_REPOSITORY}`;
+const GITHUB_STAR_URL = `https://github.com/${GITHUB_STAR_REPOSITORY}`;
+const GITHUB_COM = { platform: 'github', host: 'github.com' };
 /** `group/project!12` or `owner/repo#12`. */
 const PROJECT_REFERENCE = /^([^\s!#/]+(?:\/[^\s!#/]+)+)([!#])(\d+)$/u;
 const REASON_ORDER = {
@@ -18,6 +28,14 @@ const REASON_ORDER = {
     review_requested: 3,
     in_repository: 4,
     search: 5,
+};
+/**
+ * Why the Session's worktree stays for a merge request only opened from a link: the
+ * cleanup check compares branch names, and another repository can use the same one.
+ */
+const NOT_OWN_WORKTREE = {
+    blocker: 'branch_not_checked_out',
+    message: 'The merge request is neither linked to this Session nor in its repository',
 };
 /** A merge request still waiting to merge keeps its worktree; the panel offers the cleanup later. */
 function notMergedYet(message) {
@@ -40,11 +58,11 @@ export class MergeRequestActionsService {
         return this.act(ref, `changes:${mergeRequestKey(ref)}@${head}`, (adapter, call) => adapter.changes(ref, call), { cacheTtlMs: CHANGES_TTL_MS });
     }
     async mergeOptions(sessionId, ref) {
-        const session = await this.options.reads.requireVisible(sessionId, ref);
+        const access = await this.options.reads.requireVisible(sessionId, ref);
         const snapshot = await this.snapshot(ref);
         const [platform, prepared] = await Promise.all([
             this.act(ref, `merge-options:${mergeRequestKey(ref)}`, (adapter, call) => adapter.mergeOptions(ref, snapshot, call)),
-            this.options.worktrees.prepare(cleanupTarget(sessionId, session, snapshot)),
+            this.prepareCleanup(sessionId, access, snapshot, { purpose: 'show' }),
         ]);
         return {
             ...platform,
@@ -53,7 +71,7 @@ export class MergeRequestActionsService {
         };
     }
     async merge(sessionId, ref, input) {
-        const session = await this.options.reads.requireVisible(sessionId, ref);
+        const access = await this.options.reads.requireVisible(sessionId, ref);
         const snapshot = await this.snapshot(ref);
         const merge = {
             expectedHeadSha: input.expectedHeadSha,
@@ -61,6 +79,7 @@ export class MergeRequestActionsService {
             ...(input.deleteSourceBranch !== undefined
                 ? { deleteSourceBranch: input.deleteSourceBranch }
                 : {}),
+            ...(input.autoMerge ? { autoMerge: true } : {}),
         };
         let outcome;
         try {
@@ -74,24 +93,32 @@ export class MergeRequestActionsService {
             throw failure;
         }
         const view = await this.options.reads.refreshAfterChange(sessionId, ref);
+        // An automatic merge happens later, so the worktree stays until it has merged.
+        if (outcome.autoMergeEnabled)
+            return { view, queued: outcome.queued, autoMergeEnabled: true };
         if (!input.cleanupWorktree)
             return { view, queued: outcome.queued };
         return {
             view,
             queued: outcome.queued,
-            cleanup: await this.cleanupAfterMerge(sessionId, session, view, input.expectedHeadSha),
+            cleanup: await this.cleanupAfterMerge(sessionId, access, view, input.expectedHeadSha),
         };
     }
+    async cancelAutoMerge(sessionId, ref) {
+        await this.options.reads.requireVisible(sessionId, ref);
+        await this.act(ref, `auto-merge:cancel:${mergeRequestKey(ref)}`, (adapter, call) => adapter.cancelAutoMerge(ref, call));
+        return this.options.reads.refreshAfterChange(sessionId, ref, { details: true });
+    }
     async cleanupPlan(sessionId, ref) {
-        const session = await this.options.reads.requireVisible(sessionId, ref);
+        const access = await this.options.reads.requireVisible(sessionId, ref);
         const snapshot = await this.snapshot(ref);
-        return (await this.options.worktrees.prepare(cleanupTarget(sessionId, session, snapshot))).plan;
+        return (await this.prepareCleanup(sessionId, access, snapshot, { purpose: 'show' })).plan;
     }
     /** For a merge request merged elsewhere, such as on the web; the Session is kept. */
     async cleanup(sessionId, ref) {
-        const session = await this.options.reads.requireVisible(sessionId, ref);
+        const access = await this.options.reads.requireVisible(sessionId, ref);
         const snapshot = await this.mergedSnapshot(sessionId, ref);
-        const prepared = await this.options.worktrees.prepare(cleanupTarget(sessionId, session, snapshot));
+        const prepared = await this.prepareCleanup(sessionId, access, snapshot, { purpose: 'remove' });
         if (!prepared.plan.available) {
             throw new MergeRequestError('MERGE_REQUEST_CLEANUP_BLOCKED', describeIssues(prepared.plan.issues));
         }
@@ -121,6 +148,40 @@ export class MergeRequestActionsService {
         const discussion = await this.act(ref, `comment:${mergeRequestKey(ref)}`, (adapter, call) => adapter.comment(ref, body, call));
         this.refreshInBackground(sessionId, ref);
         return discussion;
+    }
+    async updateNote(sessionId, ref, edit) {
+        await this.options.reads.requireVisible(sessionId, ref);
+        const result = await this.act(ref, `note:update:${mergeRequestKey(ref)}`, (adapter, call) => adapter.updateNote(ref, edit, call));
+        this.refreshInBackground(sessionId, ref);
+        return result;
+    }
+    async deleteNote(sessionId, ref, target) {
+        await this.options.reads.requireVisible(sessionId, ref);
+        const result = await this.act(ref, `note:delete:${mergeRequestKey(ref)}`, (adapter, call) => adapter.deleteNote(ref, target, call));
+        this.refreshInBackground(sessionId, ref);
+        return result;
+    }
+    /** A newer head refuses the comment; the card then shows it before the user comments again. */
+    async addDiffComment(sessionId, ref, input) {
+        await this.options.reads.requireVisible(sessionId, ref);
+        const result = await this.write(sessionId, ref, `diff-comment:${mergeRequestKey(ref)}`, (adapter, call) => adapter.addDiffComment(ref, input, call));
+        this.refreshInBackground(sessionId, ref);
+        return result;
+    }
+    async submitReview(sessionId, ref, input) {
+        await this.options.reads.requireVisible(sessionId, ref);
+        await this.write(sessionId, ref, `review:submit:${mergeRequestKey(ref)}`, (adapter, call) => adapter.submitReview(ref, input, call));
+        return this.options.reads.refreshAfterChange(sessionId, ref, { details: true });
+    }
+    async discardReview(sessionId, ref) {
+        await this.options.reads.requireVisible(sessionId, ref);
+        await this.act(ref, `review:discard:${mergeRequestKey(ref)}`, (adapter, call) => adapter.discardReview(ref, call));
+        return this.options.reads.refreshAfterChange(sessionId, ref, { details: true });
+    }
+    async revokeApproval(sessionId, ref) {
+        await this.options.reads.requireVisible(sessionId, ref);
+        await this.act(ref, `review:revoke:${mergeRequestKey(ref)}`, (adapter, call) => adapter.revokeApproval(ref, call));
+        return this.options.reads.refreshAfterChange(sessionId, ref, { details: true });
     }
     async update(sessionId, ref, change) {
         await this.options.reads.requireVisible(sessionId, ref);
@@ -187,6 +248,30 @@ export class MergeRequestActionsService {
         return this.options.reads.refreshAfterChange(sessionId, created.ref);
     }
     /**
+     * Whether the account gh is logged in to on github.com starred MiniMax Code's
+     * repository. GitHub answers 204 for a star and 404 for none; anything else,
+     * a missing or logged-out gh included, is unknown rather than an error, so
+     * the caller can simply ask again later.
+     */
+    async gitHubStar() {
+        let state;
+        try {
+            const response = await this.options.gateway.act(GITHUB_COM, 'github-star', (_adapter, call) => callApi(call, { host: GITHUB_COM.host, path: GITHUB_STAR_PATH }));
+            state = response.status === 204 ? 'starred' : 'unknown';
+        }
+        catch (error) {
+            state =
+                error instanceof CodeHostRequestError && error.kind === 'not_found'
+                    ? 'not_starred'
+                    : 'unknown';
+        }
+        return { state, repositoryUrl: GITHUB_STAR_URL };
+    }
+    /** Stars MiniMax Code's repository with the account gh is logged in to on github.com. */
+    async addGitHubStar() {
+        await this.act(GITHUB_COM, 'github-star:add', (_adapter, call) => callApi(call, { host: GITHUB_COM.host, method: 'PUT', path: GITHUB_STAR_PATH }));
+    }
+    /**
      * Merge requests to offer in the link picker: suggestions for an empty query,
      * the one a number or link names, or title matches for words. Looks in the
      * Session's repository, else on the hosts of the merge requests it links.
@@ -249,18 +334,28 @@ export class MergeRequestActionsService {
      * Removes the worktree only once the platform reports the merge request merged:
      * a queued or still-processing merge keeps it, so nothing goes before the merge does.
      */
-    async cleanupAfterMerge(sessionId, session, view, mergedHead) {
+    async cleanupAfterMerge(sessionId, access, view, mergedHead) {
         if (view.snapshot?.state !== 'merged') {
             return notMergedYet('The merge request has not merged yet; remove the worktree once it has merged');
         }
-        return this.removeWorktree(cleanupTarget(sessionId, session, view.snapshot, mergedHead));
-    }
-    async removeWorktree(target) {
-        const prepared = await this.options.worktrees.prepare(target);
+        const prepared = await this.prepareCleanup(sessionId, access, view.snapshot, {
+            purpose: 'remove',
+            headSha: mergedHead,
+        });
         if (!prepared.plan.available) {
             return { worktreeRemoved: false, branchDeleted: false, issues: prepared.plan.issues };
         }
         return this.options.worktrees.remove(prepared);
+    }
+    /**
+     * The Session's worktree is checked only for its own merge requests. Only a
+     * plan to show counts the disk space: that takes up to a second, which a
+     * removal would wait for without using the number.
+     */
+    prepareCleanup(sessionId, access, snapshot, check) {
+        if (!access.own)
+            return Promise.resolve({ plan: { available: false, issues: [NOT_OWN_WORKTREE] } });
+        return this.options.worktrees.prepare(cleanupTarget(sessionId, access.session, snapshot, check.headSha), { measure: check.purpose === 'show' });
     }
     /** The merge request as merged; a remembered open one is read again, as it may have merged on the web. */
     async mergedSnapshot(sessionId, ref) {
@@ -292,6 +387,17 @@ export class MergeRequestActionsService {
         }
         catch (error) {
             this.options.onBackgroundError(error, ref);
+        }
+    }
+    /** A write that names the head it was made on; a moved head refreshes the card before failing. */
+    async write(sessionId, ref, label, work) {
+        try {
+            return await this.act(ref, label, work);
+        }
+        catch (error) {
+            if (error instanceof MergeRequestError && error.code === 'MERGE_REQUEST_HEAD_CHANGED')
+                await this.refreshQuietly(sessionId, ref);
+            throw error;
         }
     }
     async act(at, label, work, options) {

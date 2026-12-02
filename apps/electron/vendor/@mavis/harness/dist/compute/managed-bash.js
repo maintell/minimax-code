@@ -40,15 +40,36 @@ export function createManagedForeground(options) {
         const status = await waitForExit(handle, startedAt + softYieldMs, signal);
         if (status === 'aborted') {
             await stopQuietly(handle);
-            await options.markDelivered(handle.id);
+            if (!handle.promote)
+                await options.markDelivered(handle.id);
             throw abortError(signal);
         }
         if (!status)
-            return { status: 'auto_promoted', taskId: handle.id };
-        await options.markDelivered(handle.id);
+            return promoteRunningHandle(handle, startedAt, signal);
+        if (!handle.promote)
+            await options.markDelivered(handle.id);
         const run = { handle, command: input.command, startedAt };
         return foregroundResult(options.root, input.timeout ? { ...run, timeoutSeconds: input.timeout } : run, status, ctx);
     };
+}
+async function promoteRunningHandle(handle, startedAt, signal) {
+    if (!handle.promote)
+        return { status: 'auto_promoted', taskId: handle.id };
+    try {
+        const taskId = await handle.promote({ mode: 'auto_promoted', startedAtMs: startedAt });
+        return { status: 'auto_promoted', taskId };
+    }
+    catch (error) {
+        if (signal?.aborted) {
+            await stopQuietly(handle);
+            throw abortError(signal);
+        }
+        const reason = error instanceof Error ? error.message : String(error);
+        return {
+            status: 'failed',
+            errorMessage: `Command (${handle.id}) is still running in the sandbox after 60s, but registering its background task failed: ${reason}. Check its output files or process state before running it again.`,
+        };
+    }
 }
 /**
  * core bash 在 description 缺省时把它填成命令本身；只有模型给出不同的说明时才交给 compute，
@@ -137,18 +158,12 @@ function abortError(signal) {
     return error;
 }
 async function foregroundResult(root, run, status, ctx) {
-    const taskId = run.handle.id;
     let output;
     try {
         output = await readOutput(run.handle);
     }
     catch (error) {
-        const reason = error instanceof Error ? error.message : String(error);
-        return {
-            status: 'failed',
-            taskId,
-            errorMessage: `The command finished but its output could not be read: ${reason}. Use task_output with task_id=${taskId} to read it.`,
-        };
+        return failedOutputReadResult(run, error);
     }
     // A PTC child gets the whole output back in memory (same exit as the exec
     // path): pi keeps only a head+tail preview and there is no output file on
@@ -165,7 +180,48 @@ async function foregroundResult(root, run, status, ctx) {
         exitCode: timedOut || status.state !== 'exited' ? null : (status.exitCode ?? null),
     };
     const result = await runPiBash(root, { command: run.command, ...(run.timeoutSeconds ? { timeout: run.timeoutSeconds } : {}) }, { createOperations: () => createReplayBashOperations(finished), persistOutput: false });
+    const isTruncated = result.details?.truncation?.truncated === true;
+    const taskId = await resolveCompletedTaskId(run, isTruncated, Boolean(result.isError));
     return completedResult(taskId, result);
+}
+async function failedOutputReadResult(run, error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    const taskId = run.handle.promote
+        ? await promoteQuietly(run.handle, {
+            mode: 'managed_foreground',
+            startedAtMs: run.startedAt,
+            settledStatus: 'failed',
+            delivered: true,
+        })
+        : run.handle.id;
+    return {
+        status: 'failed',
+        ...(taskId ? { taskId } : {}),
+        errorMessage: taskId
+            ? `The command finished but its output could not be read: ${reason}. Use task_output with task_id=${taskId} to read it.`
+            : `The command finished but its output could not be read: ${reason}.`,
+    };
+}
+async function resolveCompletedTaskId(run, isTruncated, isError) {
+    if (!run.handle.promote)
+        return run.handle.id;
+    if (!isTruncated)
+        return undefined;
+    return promoteQuietly(run.handle, {
+        mode: 'managed_foreground',
+        startedAtMs: run.startedAt,
+        settledStatus: isError ? 'failed' : 'succeeded',
+        delivered: true,
+    });
+}
+async function promoteQuietly(handle, opts) {
+    try {
+        const taskId = await handle.promote?.(opts);
+        return taskId || undefined;
+    }
+    catch {
+        return undefined;
+    }
 }
 /** 从头读后台进程的输出，最多 {@link MAX_OUTPUT_BYTES}。 */
 async function readOutput(handle) {
@@ -187,15 +243,15 @@ function isTimedOut(run, status) {
         return false;
     return Date.now() - run.startedAt >= run.timeoutSeconds * 1000;
 }
-/** pi 截断了输出时，同桌面附上完整输出的读取方式。 */
+/** pi 截断了输出且已有正式后台 taskId 时，同桌面附上完整输出的读取方式。 */
 function completedResult(taskId, result) {
     const truncation = result.details?.truncation;
-    const text = truncation?.truncated === true
+    const text = truncation?.truncated === true && taskId
         ? `${result.text}\n\n[Full output: task_output with task_id=${taskId}; continue with next_offset (log file bytes).]`
         : result.text;
     return {
         status: 'completed',
-        taskId,
+        ...(taskId ? { taskId } : {}),
         text,
         ...(result.details ? { details: result.details } : {}),
         ...(result.isError ? { isError: true } : {}),

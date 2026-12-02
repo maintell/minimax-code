@@ -1,5 +1,7 @@
 import { toNavigationPlainText } from '@mavis/shared/navigation-text';
 import { isUserSourcedWakeReason, resolveInputWakeReason, resolveTurnWakeReasons, } from '../../preparation/turn-wake-reasons.js';
+import { bunnyReplyCompanionId } from '@mavis/shared/agent-coordination';
+import { isOutputLimitCutOffResponse } from '../../execution/model-hooks/output-limit-cut-off.js';
 import { MsgType, Role, RespDataType, ToolCallStatus, } from '@mavis/agent-core/protocol/agent-message';
 import { PLAIN_TEXT_ENDING_FOLLOW_UP, emptyEndingFollowUp, plainTextEndingFollowUpAfterDelivery, readSendToUserDelivery, SEND_TO_USER_TOOL_NAME, } from '@mavis/agent-tools/send-to-user';
 import { RuntimeEventType } from '@mavis/protocol';
@@ -88,6 +90,7 @@ function isAssistantReplyMessage(message) {
 export class SendToUserDisplayProjectionWriter {
     inner;
     replyOrigin;
+    batchedMessages = new Set();
     streamedMessageIds = new Set();
     constructor(inner, replyOrigin) {
         this.inner = inner;
@@ -103,10 +106,13 @@ export class SendToUserDisplayProjectionWriter {
         return origin ? { origin, parent_msg_id: origin.messageId } : {};
     }
     pushRuntime(event) {
-        return this.inner.pushRuntime(this.project(event));
+        const projected = this.project(event);
+        return Array.isArray(projected)
+            ? this.inner.appendEvents(projected)
+            : this.inner.pushRuntime(projected);
     }
     appendEvents(events) {
-        return this.inner.appendEvents(events.map((event) => this.project(event)));
+        return this.inner.appendEvents(events.flatMap((event) => this.project(event)));
     }
     project(event) {
         if (event.type !== RuntimeEventType.STREAM_RESP)
@@ -124,9 +130,37 @@ export class SendToUserDisplayProjectionWriter {
         if (!isAssistantReplyMessage(message))
             return event;
         const delivered = deliveredContents(message.tool_calls ?? [], (call) => call.tool_call_status !== ToolCallStatus.Failed);
-        return projectMessage(event, delivered.length
-            ? { ...message, ...this.replyFields(message.msg_id, delivered[0]?.quoteQuestion) }
-            : message, delivered);
+        const { primary, rest } = splitDeliveryRows(delivered);
+        const first = projectMessage(event, primary.length
+            ? { ...message, ...this.replyFields(message.msg_id, primary[0]?.quoteQuestion) }
+            : message, primary);
+        if (!rest.length)
+            return first;
+        // Companion display rows share the source turn. Only the original Pi frame owns its
+        // runtime_seq. The stable row and event IDs also make a replay idempotent.
+        return [
+            first,
+            ...rest.map((content, i) => {
+                const source = { ...event, event_id: bunnyReplyCompanionId(event.event_id, i + 1) };
+                delete source.runtime_seq;
+                const id = bunnyReplyCompanionId(message.msg_id, i + 1);
+                const fields = this.replyFields(message.msg_id);
+                return withStreamResp(source, {
+                    type: RespDataType.AgentMessage,
+                    agent_message: {
+                        msg_id: id,
+                        turn_id: message.turn_id,
+                        timestamp: message.timestamp,
+                        role: Role.Assistant,
+                        msg_type: MsgType.AgentContent,
+                        msg_content: content,
+                        msg_content_source: 'send_to_user',
+                        ...fields,
+                        ...(fields.origin ? { origin: { ...fields.origin, quoteQuestion: false } } : {}),
+                    },
+                });
+            }),
+        ];
     }
     projectChunk(event, chunk) {
         if (chunk.role === Role.User || chunk.kind !== undefined)
@@ -165,15 +199,14 @@ export class SendToUserDisplayProjectionWriter {
         return next;
     }
     appendDelivered(chunk, delivered) {
-        let text = '';
-        let streamed = this.streamedMessageIds.has(chunk.msg_id);
-        for (const { content } of delivered) {
-            text += (streamed ? DELIVERY_SEPARATOR : '') + content;
-            streamed = true;
-        }
-        if (streamed && chunk.msg_id)
-            this.streamedMessageIds.add(chunk.msg_id);
-        return text;
+        if (!delivered.length || this.batchedMessages.has(chunk.msg_id))
+            return '';
+        const { primary, rest } = splitDeliveryRows(delivered, this.streamedMessageIds.has(chunk.msg_id));
+        if (rest.length || delivered.some(part => part.messages))
+            this.batchedMessages.add(chunk.msg_id);
+        const prefix = this.streamedMessageIds.has(chunk.msg_id) ? DELIVERY_SEPARATOR : '';
+        this.streamedMessageIds.add(chunk.msg_id);
+        return primary.length ? prefix + primary.map((part) => part.content).join(DELIVERY_SEPARATOR) : '';
     }
 }
 function projectMessage(event, message, delivered) {
@@ -189,8 +222,10 @@ function projectMessage(event, message, delivered) {
         delete projected.tool_calls;
         projected.msg_type = MsgType.AgentContent;
     }
-    if (delivered.length)
+    if (delivered.length) {
+        projected.msg_content_source = 'send_to_user';
         projected.msg_content = delivered.map((part) => part.content).join(DELIVERY_SEPARATOR);
+    }
     else
         delete projected.msg_content;
     return withStreamResp(event, { type: RespDataType.AgentMessage, agent_message: projected });
@@ -198,6 +233,29 @@ function projectMessage(event, message, delivered) {
 /** Top-level calls only; a run_code child named send_to_user is refused by PTC policy. */
 function isSendToUserCall(call) {
     return call.tool_name === SEND_TO_USER_TOOL_NAME && !call.parent_tool_call_id;
+}
+function splitDeliveryRows(deliveries, hasPrimary = false) {
+    const primary = [];
+    const rest = [];
+    let sawArray = false;
+    for (const delivery of deliveries) {
+        if (sawArray) {
+            rest.push(...(delivery.messages ?? [delivery.content]));
+        }
+        else if (delivery.messages && (hasPrimary || primary.length)) {
+            rest.push(...delivery.messages);
+        }
+        else if (delivery.messages && delivery.messages.length > 1) {
+            primary.push({ ...delivery, content: delivery.messages[0] });
+            rest.push(...delivery.messages.slice(1));
+        }
+        else {
+            primary.push(delivery);
+        }
+        if (delivery.messages)
+            sawArray = true;
+    }
+    return { primary, rest };
 }
 function deliveredContents(calls, include) {
     return calls.flatMap((call) => {
@@ -293,12 +351,15 @@ export function createPlainTextEndingFollowUp(input, repliesThroughSendToUser, b
     // This Turn's send_to_user calls with content to show. A later hook may still reject
     // the response that carries one, so a call counts only once its tool result is in
     // the transcript.
-    const sendCalls = new Set();
+    const sendCalls = new Map();
     return {
         afterLlmCall: ({ message, messages }) => {
             if (message.stopReason === 'error' || message.stopReason === 'aborted')
                 return undefined;
             recordSendCalls(sendCalls, message.content);
+            // Reasoning the output limit cut off is not an ending: output-limit recovery continues it.
+            if (isOutputLimitCutOffResponse(message))
+                return undefined;
             if (asked || !tookUserInput || hasToolCallBlock(message.content))
                 return undefined;
             asked = true;
@@ -321,12 +382,11 @@ export function createPlainTextEndingFollowUp(input, repliesThroughSendToUser, b
 }
 function recordSendCalls(sendCalls, content) {
     for (const block of content) {
-        if (block.type === 'toolCall' &&
-            block.id &&
-            block.name &&
-            showsSendToUserText(block.name, block.arguments)) {
-            sendCalls.add(block.id);
-        }
+        if (block.type !== 'toolCall' || !block.id || block.name !== SEND_TO_USER_TOOL_NAME)
+            continue;
+        const delivery = readSendToUserDelivery(block.arguments);
+        if (delivery)
+            sendCalls.set(block.id, delivery.messages?.length ?? 1);
     }
 }
 function hasToolCallBlock(content) {
@@ -339,10 +399,10 @@ function joinedText(content) {
         .trim();
 }
 function countDeliveredSendCalls(messages, sendCalls) {
-    return messages.filter((item) => item.role === 'toolResult' &&
-        item.toolCallId !== undefined &&
-        sendCalls.has(item.toolCallId) &&
-        !item.isError).length;
+    return messages.reduce((count, item) => count +
+        (item.role === 'toolResult' && item.toolCallId && !item.isError
+            ? (sendCalls.get(item.toolCallId) ?? 0)
+            : 0), 0);
 }
 function endingFollowUpPrompt(text, delivered) {
     if (!text)

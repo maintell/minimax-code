@@ -23,7 +23,16 @@ export const assignmentTransitions = {
             throw new Error('Session has no assignment');
         return { ...withoutKeys(current, ['pendingStart', 'reviewError']), completion };
     },
-    /** A cancelled or taken-over task is over for good: no later turn reopens it. */
+    /**
+     * A cancelled or taken-over task is over for good: no later turn reopens it.
+     *
+     * A reopened task is a new round whose work nobody has checked, so everything the last round's
+     * review left goes with it. `reviewError` is the fact that decides whether a conclusion may
+     * close a task as Bunny's own re-check (see closeReviewed); dropping it puts the reopened round
+     * back on the normal path, where it is reviewed like any other. `verdictGateReleased` is
+     * dropped with it only to keep the record tidy: nothing reads it to decide a conclusion, and a
+     * release outliving the round it belonged to would only mislead the next reader.
+     */
     reopen: (startedAt) => (current) => {
         const completion = current?.completion;
         if (!current ||
@@ -31,7 +40,7 @@ export const assignmentTransitions = {
             (completion !== undefined &&
                 (completion.at > startedAt || completion.state !== 'completed')))
             return SKIP;
-        return withoutKeys(current, ['completion', 'review', 'reviewError']);
+        return withoutKeys(current, ['completion', 'review', 'reviewError', 'verdictGateReleased']);
     },
     clearPendingStart: () => (current) => current ? withoutKeys(current, ['pendingStart']) : SKIP,
     recordReport: (expected, input) => (current) => {
@@ -40,7 +49,7 @@ export const assignmentTransitions = {
         return {
             ...withoutKeys(current, ['reviewError']),
             lastReportedKey: input.reportKey,
-            ...(input.review ? { review: input.review } : {}),
+            ...(input.review && !current.completion ? { review: input.review } : {}),
         };
     },
     resumeReview: (turnId) => (current) => current?.review ? { ...current, review: { ...current.review, turnId } } : SKIP,
@@ -48,6 +57,11 @@ export const assignmentTransitions = {
      * A review task starts checking this one. A fresh review has concluded nothing, so any
      * verdict and claim an earlier review left are dropped: the close gate is shut again
      * until the new review reports. Re-linking the very same review changes nothing.
+     *
+     * Why the earlier review gave up (`reviewError`, including the user's `stopped` mark) goes
+     * too, as it does in beginReview and reopen: it described a review that is over. Keeping it
+     * refused the new review's own passing verdict as "the user stopped that review", and left the
+     * card saying so while the new review ran.
      */
     startVerdictReview: (reviewTask) => (current) => {
         if (!current || current.completion)
@@ -56,7 +70,7 @@ export const assignmentTransitions = {
             current.reviewTask?.reportKey === reviewTask.reportKey)
             return SKIP;
         return {
-            ...withoutKeys(current, ['verdict', 'verdictClaim', 'verdictGateReleased']),
+            ...withoutKeys(current, ['verdict', 'verdictClaim', 'verdictGateReleased', 'reviewError']),
             reviewTask: { ...reviewTask },
         };
     },
@@ -125,7 +139,12 @@ export const assignmentTransitions = {
         return {
             ...withoutKeys(current, ['reviewTask']),
             verdictGateReleased: { reviewTaskId: current.reviewTask.sessionId, at: input.at },
-            reviewError: { reportKey: input.reportKey, reason: input.reason, at: input.at },
+            reviewError: {
+                reportKey: input.reportKey,
+                reason: input.reason,
+                at: input.at,
+                ...(input.stopped ? { stopped: true } : {}),
+            },
         };
     },
     finishReview: (input) => (current) => {

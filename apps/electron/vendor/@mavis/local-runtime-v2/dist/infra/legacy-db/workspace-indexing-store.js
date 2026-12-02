@@ -24,6 +24,14 @@ export class SqliteWorkspaceIndexingStore {
             .prepare(`SELECT * FROM local_runtime_workspace_indexing_sessions WHERE session_id = ?`)
             .get(sessionId)));
     }
+    async listSessions() {
+        return this.withDb((db) => db
+            .prepare(`SELECT * FROM local_runtime_workspace_indexing_sessions ORDER BY updated_at_ms ASC`)
+            .all().flatMap((row) => {
+            const record = toSessionRecord(row);
+            return record ? [record] : [];
+        }));
+    }
     async putSession(record) {
         this.withDb((db) => this.putSessionInDb(db, record));
     }

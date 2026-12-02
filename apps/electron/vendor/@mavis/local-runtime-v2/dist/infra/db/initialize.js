@@ -11,6 +11,7 @@ import { assertDatabaseSchemaConsistent } from './schema-consistency.js';
 import { ensureSchemaSnapshot } from './safe-mode-snapshot-ensure.js';
 import { disableLegacyCronsWithoutFutureRun } from './legacy-cron-recovery.js';
 import { ensureCurrentLocalRuntimeDataMigratedToV2OrThrow } from '../legacy-db/v2-migration.js';
+import { assertHardLinkPublicationSupported } from '../file/jsonl.js';
 import { resolveAgentBashEnvPolicy } from '../process/ensure-rm-shim.js';
 import { repairCronSessionResourcesVersionCollision } from './migrations/cron/migration-0033-repair-cron-session-resources-version-collision.js';
 import { recoverLegacySessionRecordsBeforeBackfill } from './legacy-session-recovery.js';
@@ -18,7 +19,7 @@ import { recoverProjectPreferencesBeforeBackfill, recoverSessionProjectMetadataB
 import { repairTurnIngressAllocatorHighWater, } from './turn-ingress-allocator-recovery.js';
 // Startup reporting over the result belongs to the initializer's surface, so
 // the runtime composition root keeps depending on this module only.
-export { databaseInitializationTimingFields, migrationSafeModeWarning, } from './initialization-report.js';
+export { backupReuseWarning, databaseInitializationTimingFields, migrationSafeModeWarning, } from './initialization-report.js';
 export { recordBunnyStoreOpenMetric } from './bunny-store-open.js';
 /**
  * The PRE_SESSION strict lanes (legacy cron copy, session backfill) cover the
@@ -129,6 +130,9 @@ export async function initializeDatabase(options) {
         return {
             pendingVersions,
             backup,
+            ...(backup.reused === true && backup.retentionRefreshError
+                ? { backupToKeep: backup.fileName }
+                : {}),
             timings: {
                 totalMs: Math.max(0, Date.now() - startedAtMs),
                 backupMs,
@@ -402,6 +406,10 @@ export async function initializeRuntimeStorage(options) {
             options.stageTimings[stage] = Math.max(0, Date.now() - started);
         }
     };
+    // Data files are first published with atomic hard links. One probe here names the data
+    // directory and the filesystem requirement before migration or the database touch it, instead
+    // of failing later on whichever file the runtime happens to write first.
+    await assertHardLinkPublicationSupported(options.dataDir);
     const layoutMigration = measure('layout_migration_ms', () => ensureCurrentLocalRuntimeDataMigratedToV2OrThrow(() => options.dataDir, options.nowMs));
     const database = measure('db_open_ms', () => new DatabaseClient({
         dataDir: options.dataDir,

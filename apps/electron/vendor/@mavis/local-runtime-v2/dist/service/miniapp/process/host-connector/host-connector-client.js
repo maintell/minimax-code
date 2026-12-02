@@ -2,6 +2,7 @@ import { format } from 'node:util';
 import { MiniAppAgentError, } from '../../agent/contracts.js';
 import { MINIAPP_TOOL_ERROR_MESSAGES, } from '../../contracts.js';
 import { bindMiniAppIpcChannel, encodeMiniAppIpcMessage, sendMiniAppIpcMessage, } from '../node-runtime/ipc-transport.js';
+import { createMiniAppDeprecationReporter, } from './host-connector-deprecation.js';
 import { agentClientError, decodeAgentResult, decodeAgentWireError, encodeAgentAnswerParams, encodeAgentCreateParams, encodeAgentObserveParams, encodeAgentReplyParams, encodeAgentRunParams, } from './host-connector-agent.js';
 import { decodeAgentRunEvent } from './host-connector-agent-events.js';
 import { decodeToolResult, encodeToolCallParams, encodeToolRequestParams, toolClientError, toolRequestOutcome, } from './host-connector-tool.js';
@@ -134,25 +135,45 @@ export function createMiniAppHostConnectorRuntimeClient(options) {
             return (await send('connector.call', { toolRef, arguments: arguments_ }, callOptions?.signal));
         },
     });
-    const agent = createChildAgentClient(send);
+    const { agent, session } = createChildAgentClients(send, options.deprecation ?? createMiniAppDeprecationReporter(undefined));
     const tool = createToolClient(send);
     return {
         client,
         agent,
+        session,
         tool,
         close() {
             fatal(new HostConnectorProtocolError('Host Connector client closed'));
         },
     };
 }
-/** Child-side `context.agent` over one connector channel's `send`. */
-function createChildAgentClient(send) {
+/** Child-side `context.agent` and `context.session` over one connector channel's `send`. */
+function createChildAgentClients(send, deprecation) {
+    const deprecated = deprecation.once.bind(deprecation);
     async function sendAgentTurn(method, params, turnOptions) {
         const onEvent = typeof turnOptions?.onEvent === 'function' ? turnOptions.onEvent : undefined;
         // Without `observe` the Host runs the turn with no listener, so its approvals are denied.
         const wireParams = onEvent ? { ...params, observe: true } : params;
         return (await send(method, wireParams, turnOptions?.signal, onEvent ? { observed: false, onEvent } : undefined));
     }
+    async function listAgents() {
+        return (await send('agent.agents', {}));
+    }
+    const session = Object.freeze({
+        async list() {
+            return (await send('agent.sessions', {}));
+        },
+        async get(sessionId) {
+            if (!isBoundedIdentifier(sessionId))
+                throw agentClientError('INVALID_ARGUMENTS');
+            return (await send('agent.session', { sessionId }));
+        },
+        async observe(target, observeOptions) {
+            const params = encodeAgentObserveParams(target, observeOptions);
+            const { onEvent, signal } = observeOptions;
+            return endObservation(send('agent.observe', params, signal, { observed: true, onEvent }), signal);
+        },
+    });
     const agent = Object.freeze({
         async run(input, runOptions) {
             return sendAgentTurn('agent.run', encodeAgentRunParams(input), runOptions);
@@ -166,27 +187,16 @@ function createChildAgentClient(send) {
         async models() {
             return (await send('agent.models', {}));
         },
-        async agents() {
-            return (await send('agent.agents', {}));
-        },
+        list: listAgents,
+        agents: deprecated('MINIAPP-DEP-001', listAgents),
         async create(input) {
             return (await send('agent.create', encodeAgentCreateParams(input)));
         },
-        async observe(target, observeOptions) {
-            const params = encodeAgentObserveParams(target, observeOptions);
-            const { onEvent, signal } = observeOptions;
-            return endObservation(send('agent.observe', params, signal, { observed: true, onEvent }), signal);
-        },
-        async sessions() {
-            return (await send('agent.sessions', {}));
-        },
-        async session(sessionId) {
-            if (!isBoundedIdentifier(sessionId))
-                throw agentClientError('INVALID_ARGUMENTS');
-            return (await send('agent.session', { sessionId }));
-        },
+        observe: deprecated('MINIAPP-DEP-004', session.observe),
+        sessions: deprecated('MINIAPP-DEP-002', session.list),
+        session: deprecated('MINIAPP-DEP-003', session.get),
     });
-    return agent;
+    return { agent, session };
 }
 /** A subscription the author cancelled ended normally, even if it never reached the Host. */
 async function endObservation(sending, cancelled) {

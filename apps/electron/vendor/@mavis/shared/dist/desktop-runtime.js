@@ -19,6 +19,27 @@ export const RUNTIME_FEATURE_SESSION_ADVISOR = 'session.advisor';
  * owns a Computer Use client; permissions are granted on that host only.
  */
 export const RUNTIME_FEATURE_COMPUTER_USE = 'computer.use';
+/**
+ * Chunked workspace file saves (DesktopService `BeginWorkspaceFileUpload` and friends). Without
+ * it an SSH Runtime only accepts whole-file `SaveWorkspaceFile`, bounded by one request.
+ */
+export const RUNTIME_FEATURE_WORKSPACE_FILE_CHUNKED_UPLOAD = 'workspace.file.chunked-upload';
+/**
+ * AskUser v2 sync/async questionnaires on the SSH host. Older hosts end the Turn on `ask_user`;
+ * Desktop renders whichever protocol the request carries.
+ */
+export const RUNTIME_FEATURE_QUESTIONNAIRE_RESPONSE_MODE = 'questionnaire.response-mode';
+/** LLM Context Inspector served by the SSH host; captured context stays there. */
+export const RUNTIME_FEATURE_LLM_CONTEXT_INSPECTOR = 'llm-context.inspector';
+/** In-conversation plugin recommendation cards whose actions run on the SSH host. */
+export const RUNTIME_FEATURE_PLUGIN_RECOMMENDATION = 'plugin.recommendation';
+/** Agent-written model access extensions and their consent cards on the SSH host. */
+export const RUNTIME_FEATURE_MODEL_ACCESS_AUTHORING = 'model-access.authoring';
+/**
+ * Memory V2 served by the SSH host (store under its dataDir, recall, capture, memory tools); the
+ * per-Session `/memory` policy controls it. Older hosts do not assemble Memory V2.
+ */
+export const RUNTIME_FEATURE_MEMORY_V2 = 'memory.v2';
 export function sshProjectRuntimeId(projectId) {
     if (!PROJECT_ID_PATTERN.test(projectId)) {
         throw new Error('invalid_ssh_project_id');

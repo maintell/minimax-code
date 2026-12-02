@@ -1,4 +1,4 @@
-export { isUserSteeringProducer } from '@mavis/harness';
+export { isPreemptingUserSteering, isUserSteeringProducer } from '@mavis/harness';
 export { steeringReceiptId } from './steering-identity.js';
 export { digestTurnInput } from './execution/turn-input-identity.js';
 export { THREAD_GOAL_PAUSED_ABORT_REASON } from './execution/queue-pause-on-abort.js';
@@ -19,6 +19,7 @@ export * from '../memory-system/index.js';
 export * from './persistence/global-instructions.js';
 export { createLocalStaticPromptReader, resolveRuntimeLocale, } from './agent-host/preparation/index.js';
 export { scopeAgentExtension } from '@mavis/harness';
+export { readPromptOverrideTurnFacts } from '@mavis/harness';
 export { readLocalInstructionSources } from './agent-host/preparation/static-prompt-reader.js';
 export { requireAgentRuntime, requireHarnessHistory, requireTurnSystem, } from './lifecycle/runtime-initialization-guards.js';
 export { composeTurnSubmissionPreparations, createGoalTurnSubmissionPreparation, createSubmissionMemoryMetricsPreparation, } from './execution/submission-preparation.js';
@@ -38,7 +39,8 @@ export { AgentHostTurnCapabilityLifecycle, createPluginAgentRoster, pluginMcpRul
 export { ADVISOR_TOOL_NAME, createLocalAgentCapabilitySelector, filterLocalTurnCapabilityInventory, isAgentSelectorMcpToolName, isLocalTurnBuiltinToolAllowed, resolveToolsAllowlistScope, withUserQuestionTools, } from '@mavis/harness';
 export { readTrustedAgentCoordination } from '@mavis/harness';
 export { resolveAgentPromptSurface } from '@mavis/harness';
-export { readAdvisorBinding, readSessionAgentExecutionSnapshot } from '@mavis/harness';
+export { readAdvisorBinding, readAdvisorToolBinding, readSessionAgentExecutionSnapshot, } from '@mavis/harness';
+export { escapeQuotedTags, isFinalResponse } from '@mavis/harness';
 export { WAKE_LINE_CUSTOM_TYPE, isSilentTurn, isUserSourcedWakeReason, renderWakeLine, resolveInputWakeReason, resolveTurnWakeReasons, wakeReasonsAllowSilence, } from '@mavis/harness';
 export { assistantReplyProgress, hasVisibleAssistantText, } from '@mavis/harness';
 export { buildLocalRequestPayloadTransform, buildLocalTurnPayloadTransform } from '@mavis/harness';
@@ -76,4 +78,5 @@ export { evaluatePromptSuggestionPolicy, PROMPT_SUGGESTION_VERSION, promptSugges
 export { createMiniAppIdeasCompletion } from './agent-host/miniapp-ideas-completion.js';
 export { createProductionModelTextCompletion } from './execution/model-text-completion.js';
 export { PtcSessionStore } from '@mavis/harness';
+export { createMiniAppQualityReviewer } from '@mavis/harness';
 //# sourceMappingURL=index.js.map

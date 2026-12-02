@@ -1,5 +1,7 @@
 import { findDegenerateImageReason, findProviderVideoProblem, } from '@mavis/agent-core/pi-turn-runner';
-import { encodeAttachmentImage, nativeMultimodalKindForMime, selectMultimodalAttachments, } from '@mavis/agent-tools/multimodal-attachments';
+import { encodeAttachmentImage, imageDecodeLimits, isImageDecodeDeferral, maxMultimodalAttachments, nativeMultimodalKindForMime, recordImageDecodeSkipped, selectMultimodalAttachments, } from '@mavis/agent-tools/multimodal-attachments';
+/** Images of one input decoded at once; the process-wide decode gate bounds all inputs together. */
+const IMAGE_DECODE_BATCH = 2;
 /**
  * Inline media selection; file bytes come from the run's compute file system.
  *
@@ -7,6 +9,15 @@ import { encodeAttachmentImage, nativeMultimodalKindForMime, selectMultimodalAtt
  * so a large original that encodes small enough is still sent inline. An
  * image that cannot be decoded is never inlined and stays a path reference:
  * history would replay its bytes into every later request.
+ *
+ * Decoding a photo takes far more memory than its file, so images are read
+ * and decoded in order, a few at a time, and only while they can still be
+ * inlined: once the images kept reach the process-wide `maxImagesPerInput`
+ * or every attachment the model takes (`max_attachments_count`), the rest
+ * are neither read nor decoded and stay path references. An image file over
+ * the decode source size limit is not read, and one the decode limits defer
+ * is not inlined; both stay path references too (see image-decode-gate.ts in
+ * context-manager).
  *
  * Media the model provider would reject on its own is not inlined either,
  * for every model alike, and its reason is returned by key: an image with an
@@ -18,7 +29,7 @@ import { encodeAttachmentImage, nativeMultimodalKindForMime, selectMultimodalAtt
  * to the outbound guard.
  */
 export async function prepareLocalInlineMedia(candidates, capabilities, encoding, fs) {
-    const encoded = (await Promise.all(candidates.map((candidate) => encodeInlineImage(candidate, capabilities, encoding, fs)))).filter((candidate) => candidate !== undefined);
+    const encoded = await encodeInlineImages(candidates, capabilities, encoding, fs);
     const selected = selectMultimodalAttachments(encoded.filter((candidate) => candidate.rejectedReason === undefined), capabilities);
     // A video is checked only once selected, so a file over the size limits is
     // never read; a rejected one still counts toward the count and body limits
@@ -37,6 +48,64 @@ export async function prepareLocalInlineMedia(candidates, capabilities, encoding
         inlinedKeys: new Set(available.map(({ key }) => key)),
         dimensionNotes: new Map(available.flatMap(({ key, dimensionNote }) => dimensionNote ? [[key, dimensionNote]] : [])),
     };
+}
+/**
+ * Every candidate in order, images encoded; an image left out was not read,
+ * deferred or cannot be decoded. Selection keeps candidates greedily in order,
+ * so once the kept images or attachments reach a limit no later image is kept:
+ * images wait in a small batch while there is room for them, and the batch is
+ * decoded once it is full or an image may not fit, since a decoded image can
+ * still turn out rejected and leave its room to the next one.
+ */
+async function encodeInlineImages(candidates, capabilities, encoding, fs) {
+    const caps = {
+        images: imageDecodeLimits().maxImagesPerInput,
+        attachments: maxMultimodalAttachments(capabilities),
+    };
+    const encoded = [];
+    let pending = [];
+    const decodePending = async () => {
+        const images = await Promise.all(pending.map((image) => encodeInlineImage(image, capabilities, encoding, fs)));
+        pending = [];
+        for (const image of images)
+            if (image)
+                encoded.push(image);
+    };
+    for (const candidate of candidates) {
+        if (!decodesInlineImage(candidate, capabilities)) {
+            await decodePending();
+            encoded.push(candidate);
+            continue;
+        }
+        let room = inlineImageRoom(encoded, capabilities, caps);
+        if (pending.length > 0 && Math.min(room.images, room.attachments) <= pending.length) {
+            await decodePending();
+            room = inlineImageRoom(encoded, capabilities, caps);
+        }
+        if (Math.min(room.images, room.attachments) <= pending.length) {
+            // Past the model's own limit the image would be demoted anyway; only the process limit is a skip.
+            if (room.images <= pending.length)
+                recordImageDecodeSkipped('max_images_per_input');
+            continue;
+        }
+        pending.push(candidate);
+        if (pending.length >= IMAGE_DECODE_BATCH)
+            await decodePending();
+    }
+    await decodePending();
+    return encoded;
+}
+/** How many more images the candidates kept so far leave room for, under each limit. */
+function inlineImageRoom(encoded, capabilities, caps) {
+    const { kept } = selectMultimodalAttachments(encoded.filter((item) => item.rejectedReason === undefined), capabilities);
+    const keptImages = kept.filter(({ kind }) => kind === 'image').length;
+    return {
+        images: caps.images > 0 ? caps.images - keptImages : Number.POSITIVE_INFINITY,
+        attachments: caps.attachments > 0 ? caps.attachments - kept.length : Number.POSITIVE_INFINITY,
+    };
+}
+function decodesInlineImage(candidate, capabilities) {
+    return (nativeMultimodalKindForMime(candidate.mime) === 'image' && capabilities?.support_image === true);
 }
 async function materializeInlineMedia(candidate, kind, mime, fs) {
     const data = candidate.data ?? (await readInlineMediaData(candidate, fs));
@@ -57,11 +126,15 @@ async function materializeInlineMedia(candidate, kind, mime, fs) {
  * The original is checked first, so the reason names the size the user's
  * file has rather than the scaled copy; the encoded copy is checked too,
  * because formats other than PNG and JPEG are only measured once re-encoded.
+ * A file over the decode source size limit is not read at all.
  */
 async function encodeInlineImage(candidate, capabilities, encoding, fs) {
-    if (nativeMultimodalKindForMime(candidate.mime) !== 'image' ||
-        capabilities?.support_image !== true) {
+    if (!decodesInlineImage(candidate, capabilities))
         return candidate;
+    const { maxSourceBytes } = imageDecodeLimits();
+    if (!candidate.data && maxSourceBytes > 0 && candidate.sizeBytes > maxSourceBytes) {
+        recordImageDecodeSkipped('image_too_large_to_decode');
+        return undefined;
     }
     const bytes = await readInlineMediaBytes(candidate, fs);
     if (!bytes)
@@ -75,10 +148,13 @@ async function encodeInlineImage(candidate, capabilities, encoding, fs) {
     const rejectedReason = findDegenerateImageReason(image.data, image.mime);
     return rejectedReason === undefined ? image : { ...image, rejectedReason };
 }
-/** The candidate with its inline image data; undefined when the image cannot be decoded. */
+/**
+ * The candidate with its inline image data; undefined when the image cannot be
+ * decoded or the decode limits deferred it.
+ */
 async function encodedInlineImage(candidate, bytes, encoding) {
     const encoded = await encodeAttachmentImage(bytes, candidate.mime, encoding);
-    if (encoded === 'undecodable')
+    if (encoded === 'undecodable' || isImageDecodeDeferral(encoded))
         return undefined;
     if (!encoded) {
         return candidate.data

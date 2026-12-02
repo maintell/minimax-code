@@ -1,6 +1,7 @@
 import { isDefaultThinkingModelId } from '@earendil-works/pi-ai';
 import { normalizeMaxImagesPerRequest } from '@mavis/agent-core/pi-turn-runner';
 import { ThinkingLevel, ThinkingMode, } from '@mavis/protocol';
+import { normalizeThinkingEffortList, sortThinkingEffortOptions, } from '@mavis/shared/thinking-effort';
 import { LocalModelProviderError, } from '../contracts.js';
 import { CUSTOM_PROVIDER_ID_PREFIX } from '../identity.js';
 import { OPENPLATFORM_THINKING_VARIANTS_CAPABILITY, } from './openplatform-thinking.js';
@@ -518,12 +519,7 @@ function canDisableModelThinking(config, disabled) {
 }
 function minimumEnabledEffort(options, fixedEffort) {
     const enabled = options.filter((effort) => !isThinkingEffortDisabled(effort) && effort !== 'default');
-    // Standard effort names have a known order. Vendor-specific names retain
-    // the catalog's order; never invent an effort the provider did not offer.
-    const order = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
-    const minimum = enabled.every((effort) => order.includes(effort))
-        ? order.find((effort) => enabled.includes(effort))
-        : enabled[0];
+    const minimum = sortThinkingEffortOptions(enabled)[0];
     return minimum ?? (isThinkingEffortDisabled(fixedEffort) ? undefined : fixedEffort);
 }
 function minimumModelThinkingBudget(model, config, effort) {
@@ -540,15 +536,7 @@ function minimumModelThinkingBudget(model, config, effort) {
 export function normalizeModelThinkingEffortOptions(value) {
     if (!Array.isArray(value))
         return undefined;
-    const options = [];
-    const seen = new Set();
-    for (const candidate of value) {
-        const option = normalizeModelThinkingEffort(candidate);
-        if (!option || seen.has(option))
-            continue;
-        seen.add(option);
-        options.push(option);
-    }
+    const options = normalizeThinkingEffortList(value);
     return options.length > 0 ? options : undefined;
 }
 //# sourceMappingURL=model-ref.js.map

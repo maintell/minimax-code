@@ -1,26 +1,30 @@
+import { formatQuestionnaireBehaviorLines, markRecommendedOptionLabel, resolveQuestionnaireDisplayLanguage, } from '../../interaction/questionnaire-display.js';
+import { imLogger as logger } from '@mavis/shared/local-runtime-logging/im-logger';
 /**
- * Render the questionnaire as a numbered-text WeChat message body. Mirrors
- * the historical `feat/im-genui-full-mr` `renderQuestionnaireText` (introduced
- * by §4.1 round 2 W1, ported from the main branch's
- * `packages/daemon/src/channel-bridge/plugin-runner/questionnaire-ask-handler`):
+ * Render the questionnaire as a numbered-text WeChat message body:
  *   - Title line is `【请补充信息】<title>` (trailing space trimmed when no
  *     title).
- *   - Each step is `N. [<header> · ]<question>` (1-based, header is the
- *     optional context label the prompt may set; the bullet "·" only renders
- *     when a header exists).
- *   - Optional `(<description>)` and `[配图](<src>)` lines indented 3 spaces.
+ *   - Each step is `N. [<header> · ]<question>` (1-based).
+ *   - Optional `(<description>)` lines indented 3 spaces.
  *   - Options use a CONTINUOUS global counter spanning all steps so a typed
  *     integer maps unambiguously back to `(stepId, optionId)` — step 2's
  *     first option continues from step 1's last number.
- *   - Zero-option steps print `（请直接输入文字作答）`.
- *   - Trailer hint: `请回复编号选择（多选/多题用逗号分隔，中英文逗号均可，如 1,3 或 1，3）；无合适项可直接输入文字作答。`
+ *   - Zero-option steps print a "type your answer" hint.
+ *   - Trailer hint explaining the numbered-reply format.
+ *   - AskUser v2 appends a STATIC behaviour block (sync / async / Goal
+ *     auto-select deadline) and marks recommended options inline.
  *
- * Copy is hardcoded to zh-Hans because WeChat has no client-language signal
- * (parity with the historical implementation).
+ * Copy follows the resolved display language rather than being pinned to one
+ * language: WeChat's inbound shape carries no per-sender language signal, so
+ * the shared runtime locale is the signal (see `questionnaire-display.ts`).
+ * The numbering itself is language-neutral and unchanged.
  */
 export function formatQuestionnaireText(renderable) {
+    const language = resolveQuestionnaireDisplayLanguage();
     const lines = [];
-    lines.push(`【请补充信息】${renderable.title ?? ''}`.trimEnd());
+    lines.push(language === 'zh'
+        ? `【请补充信息】${renderable.title ?? ''}`.trimEnd()
+        : `[More information needed] ${renderable.title ?? ''}`.trimEnd());
     let counter = 0;
     renderable.steps.forEach((step, stepIndex) => {
         lines.push('');
@@ -30,14 +34,22 @@ export function formatQuestionnaireText(renderable) {
         for (const opt of step.options) {
             counter += 1;
             const desc = opt.description ? ` — ${opt.description}` : '';
-            lines.push(`   ${counter}) ${opt.label}${desc}`);
+            const label = markRecommendedOptionLabel(opt.label, opt.recommended, language);
+            lines.push(`   ${counter}) ${label}${desc}`);
         }
         if (step.options.length === 0) {
-            lines.push('   （请直接输入文字作答）');
+            lines.push(language === 'zh' ? '   （请直接输入文字作答）' : '   (Type your answer directly.)');
         }
     });
     lines.push('');
-    lines.push('请回复编号选择（多选/多题用逗号分隔，中英文逗号均可，如 1,3 或 1，3）；无合适项可直接输入文字作答。');
+    lines.push(language === 'zh'
+        ? '请回复编号选择（多选/多题用逗号分隔，中英文逗号均可，如 1,3 或 1，3）；无合适项可直接输入文字作答。'
+        : 'Reply with the option number(s), comma-separated for multiple choices or questions (e.g. 1,3). If none of them fits, just type your answer.');
+    // Static statements only: what the runtime will do, and the absolute
+    // deadline for a Goal auto-selection. Never a remaining-seconds countdown.
+    for (const line of formatQuestionnaireBehaviorLines(renderable, language)) {
+        lines.push(line);
+    }
     return lines.join('\n');
 }
 /**
@@ -103,12 +115,25 @@ export function parseNumberedReply(input) {
  * The adapter stores this so a numbered reply can be mapped back to a
  * questionnaire even when the original `AskQuestionnaireRequest` is not on
  * hand (the questionnaire bridge keeps its own authoritative copy).
+ *
+ * The v2 metadata (`createdAt` / `responseMode` / `expiresAt` / `syncWaiting`
+ * and each option's `recommended` marker) is carried through verbatim. A shell
+ * that dropped it would leave the pending entry unable to re-render the same
+ * static statements after a step advance or a recovery replay, and unable to
+ * order itself against a newer ask.
+ *
+ * @internal Exported only for focused tests; production callers go through
+ * {@link applyWeChatPendingDecision}.
  */
 export function pendingShellRequest(renderable) {
     return {
         schemaVersion: 2,
         id: renderable.requestId,
         ...(renderable.title ? { title: renderable.title } : {}),
+        ...(typeof renderable.createdAt === 'number' ? { createdAt: renderable.createdAt } : {}),
+        ...(renderable.responseMode ? { responseMode: renderable.responseMode } : {}),
+        ...(typeof renderable.expiresAt === 'number' ? { expiresAt: renderable.expiresAt } : {}),
+        ...(typeof renderable.syncWaiting === 'boolean' ? { syncWaiting: renderable.syncWaiting } : {}),
         presentation: {
             replaceComposer: true,
             showProgress: true,
@@ -126,6 +151,7 @@ export function pendingShellRequest(renderable) {
                 id: option.optionId,
                 label: option.label,
                 ...(option.description ? { description: option.description } : {}),
+                ...(option.recommended === true ? { recommended: true } : {}),
             })),
         })),
     };
@@ -162,5 +188,63 @@ function buildNumberedAnswers(input) {
             : { stepId: step.id, selectedOptionIds: selected, selectedOther: false });
     }
     return answers;
+}
+/**
+ * Record (or refuse) the per-chat pending a bare numbered reply is parsed
+ * against, for the RENDER path.
+ *
+ * Lives here rather than on the adapter so `wechat-adapter.ts` stays inside
+ * the layout line budget; the adapter owns the map and passes it in, exactly
+ * as the Feishu recovery module takes the composition-owned interaction.
+ *
+ * A denied decision records NOTHING: a bare number must never be parsed
+ * against an ask that lost the entry, while its row stays untouched and
+ * answerable on desktop for the rest of its TTL.
+ *
+ * Restart recovery does NOT come through here: it shares one flow with Feishu
+ * and Telegram (see `restoreAnswerEntryFromRow`), which owns its own kept /
+ * denied / restored lines and calls {@link rememberWeChatPending} for the write.
+ */
+export function applyWeChatPendingDecision(scope) {
+    const { input, createdAt, decision } = scope;
+    if (decision.kind === 'denied') {
+        logger.info({
+            requestId: input.renderable.requestId,
+            chatId: input.ctx.chatId,
+            createdAt,
+            reason: decision.reason,
+        }, 'WeChat questionnaire delivered without an IM answer entry');
+        return;
+    }
+    rememberWeChatPending({ ...scope, decision });
+}
+/**
+ * Write the per-chat pending for a GRANTED decision.
+ *
+ * The one place the WeChat pending is built, so the render path and restart
+ * recovery cannot disagree about the shape a bare numbered reply is parsed
+ * against. Logging the displacement stays here because it is a property of the
+ * write, not of the flow that asked for it.
+ */
+export function rememberWeChatPending(scope) {
+    const { input, target, createdAt, decision } = scope;
+    const pending = {
+        requestId: input.renderable.requestId,
+        platform: 'wechat',
+        clientName: scope.clientName,
+        chatId: input.ctx.chatId,
+        ...(target.threadId ? { threadId: target.threadId } : {}),
+        ...(scope.outboundMessageId ? { outboundMessageId: scope.outboundMessageId } : {}),
+        request: pendingShellRequest(input.renderable),
+        createdAt,
+    };
+    if (decision.supersededRequestId) {
+        logger.info({
+            requestId: pending.requestId,
+            supersededRequestId: decision.supersededRequestId,
+            chatId: pending.chatId,
+        }, 'WeChat questionnaire superseded an older IM answer entry');
+    }
+    scope.pendingByChat.set(input.ctx.chatId, pending);
 }
 //# sourceMappingURL=wechat-questionnaire.js.map

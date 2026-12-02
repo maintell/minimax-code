@@ -2,7 +2,7 @@ import { isAssignedByBunny, originChannelColumn, } from '../../session-system/in
 import { isVerdictGated } from '../verdict/verdict-gate.js';
 /** Bunny checks its own rounds of its own tasks; the user's round is not Bunny's to check. */
 export function checkedByBunny(pending) {
-    return isAssignedByBunny(pending.assignment) && pending.item.initiator === 'assigner';
+    return !pending.assignment.completion && isAssignedByBunny(pending.assignment) && pending.item.initiator === 'assigner';
 }
 /**
  * The reports that share the first report's chat, in batch order; one Turn answers one

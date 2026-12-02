@@ -85,5 +85,25 @@ export class BunnyControllerBase {
         void req;
         throw new NotImplementedError('ackBunnyTaskTelemetry');
     }
+    async listBunnyMessageReactions(ctx, req) {
+        void ctx;
+        void req;
+        throw new NotImplementedError('listBunnyMessageReactions');
+    }
+    async setBunnyMessageReaction(ctx, req) {
+        void ctx;
+        void req;
+        throw new NotImplementedError('setBunnyMessageReaction');
+    }
+    async getBunnyReadState(ctx, req) {
+        void ctx;
+        void req;
+        throw new NotImplementedError('getBunnyReadState');
+    }
+    async saveBunnyReadState(ctx, req) {
+        void ctx;
+        void req;
+        throw new NotImplementedError('saveBunnyReadState');
+    }
 }
 //# sourceMappingURL=bunny-controller-base.gen.js.map

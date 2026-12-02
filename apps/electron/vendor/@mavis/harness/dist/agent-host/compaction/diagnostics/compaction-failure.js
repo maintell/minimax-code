@@ -3,8 +3,34 @@ const STABLE_COMPACTION_FAILURES = [
     ['INVALID_CHECKPOINT', 'llm_checkpoint'],
     ['CHECKPOINT_PROVIDER_FAILED', 'llm_checkpoint'],
     ['COMPACTION_INPUT_TOO_LARGE', 'llm_checkpoint'],
+    ['COMPACTION_MODEL_UNAVAILABLE', 'llm_checkpoint'],
     ['POST_ADMISSION_FAILED', 'post_admission'],
 ];
+/**
+ * The failures a model caused, and how the failure card explains each one. Every other code —
+ * an unusable history, an input that fits no candidate, a post-admission rejection — is not
+ * something naming a model explains, so the card keeps showing its title alone.
+ */
+const MODEL_CAUSED_FAILURES = {
+    COMPACTION_MODEL_UNAVAILABLE: 'model_unavailable',
+    CHECKPOINT_PROVIDER_FAILED: 'model_error',
+    INVALID_CHECKPOINT: 'model_error',
+};
+/**
+ * What the Desktop's failure card shows under its title, or `undefined` when this failure is
+ * not one a model caused. The model is the one this compaction used or would have used; the
+ * upstream error text stays in the log rather than reaching the conversation.
+ */
+export function compactionFailureDisplay(error, model) {
+    const key = model?.trim();
+    if (!key)
+        return undefined;
+    const failure = captureStableCompactionFailure(error);
+    if (!failure)
+        return undefined;
+    const reason = MODEL_CAUSED_FAILURES[failure[0]];
+    return reason === undefined ? undefined : { reason, model: key };
+}
 export function logCompactionFailureBestEffort(logger, input) {
     try {
         const failure = captureStableCompactionFailure(input.error) ??
@@ -19,6 +45,7 @@ export function logCompactionFailureBestEffort(logger, input) {
             attempt_id: input.attemptId,
             phase: input.phase,
             thinking_level: input.thinkingLevel,
+            ...(input.model === undefined ? {} : { model: input.model }),
             ...(input.checkpoint === undefined
                 ? {}
                 : {

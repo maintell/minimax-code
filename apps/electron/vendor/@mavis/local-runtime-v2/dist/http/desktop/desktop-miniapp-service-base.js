@@ -9,5 +9,8 @@ export class DesktopMiniAppServiceBase extends DesktopHookServiceBase {
     maintainMiniAppCreation = () => this.unimplementedGeneratedMethod('maintainMiniAppCreation');
     getMiniAppCreation = () => this.unimplementedGeneratedMethod('getMiniAppCreation');
     listMiniAppLaunchpad = () => this.unimplementedGeneratedMethod('listMiniAppLaunchpad');
+    reviewMiniAppSuggestion = () => this.unimplementedGeneratedMethod('reviewMiniAppSuggestion');
+    dismissMiniAppSuggestion = () => this.unimplementedGeneratedMethod('dismissMiniAppSuggestion');
+    cancelMiniAppSuggestion = () => this.unimplementedGeneratedMethod('cancelMiniAppSuggestion');
 }
 //# sourceMappingURL=desktop-miniapp-service-base.js.map

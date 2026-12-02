@@ -2,7 +2,7 @@
  * Explains a permission decision to logs and metrics without changing it:
  * structured-reason log fields, and which layer produced each verdict.
  */
-import { emitFastAllowMetric, emitPermissionCheckMetric, } from '../approval/permission-metrics.js';
+import { emitAskBypassMetric, emitFastAllowMetric, emitPermissionCheckMetric, } from '../approval/permission-metrics.js';
 const REASON_CODES = {
     rule: 'persisted_rule',
     safetyCheck: 'safety_check',
@@ -105,6 +105,10 @@ export function tagDecision(result, source, allowKind) {
     decisionTags.set(result, allowKind ? { source, allowKind } : { source });
     return result;
 }
+/** Metrics-only: the layer that produced an ask verdict, carried onto its card. */
+export function decisionSourceOf(verdict) {
+    return decisionTags.get(verdict)?.source ?? 'unknown';
+}
 export function emitDecisionMetrics(metrics, input) {
     if (!metrics)
         return;
@@ -121,6 +125,9 @@ export function emitDecisionMetrics(metrics, input) {
         toolName,
         platform,
     });
+    if (source === 'ask_gate_bypass') {
+        emitAskBypassMetric(metrics, { mode, askSource: tag?.source, toolName });
+    }
     if (source === 'engine_allow' && finalVerdict.behavior === 'allow' && tag?.allowKind) {
         emitFastAllowMetric(metrics, tag.allowKind, platform);
     }

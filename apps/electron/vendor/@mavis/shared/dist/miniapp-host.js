@@ -1,6 +1,7 @@
 export const MINIAPP_HOST_ERROR_CODES = Object.freeze([
     'invalid_request',
     'not_permitted',
+    'permission_denied',
     'host_unavailable',
     'unsupported_source',
     'unsupported_target',

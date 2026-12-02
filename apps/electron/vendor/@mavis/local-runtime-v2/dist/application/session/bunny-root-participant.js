@@ -1,5 +1,8 @@
 import { isBunnyAgentName } from '@mavis/shared/agent-avatar';
 import { withBunnyMainEffort } from './bunny-model-defaults.js';
+export function bunnyRootOwnsModelDefaults(session) {
+    return session.sessionKind === 'conversation' && session.sessionType === 'root' && isBunnyAgentName(session.agentName);
+}
 /**
  * Applies Bunny's main-conversation model default to every Root the Root application hands out,
  * on both of the timings that produce one.

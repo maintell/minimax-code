@@ -2,14 +2,14 @@ import { buildLocalBrowserRuntimeTools, CONTROL_IN_APP_BROWSER_SKILL_NAME, } fro
 import { logger } from '../../infra/logging/logger.js';
 import { readBrowserUseBuiltinSkillAsset, readBrowserUseProgramSkillAsset, readBrowserUseShortSkillAsset, withBrowserOnDemandNote, withBrowserProgramSection, } from './assets/browser-skill-asset.js';
 import { createBrowserUseExtension, createBrowserUseTurnToolSafetyGuard, isBrowserUseToolingAvailable, } from './policy.js';
-import { BROWSER_CONTROL_DISABLED_GUIDANCE, buildInAppBrowserContext, hasExplicitInAppBrowserOperationIntent, } from './reminders.js';
+import { BROWSER_CONTROL_CONFIG_DISABLED_GUIDANCE, buildInAppBrowserContext, hasExplicitInAppBrowserOperationIntent, } from './reminders.js';
 import { createBrowserScreenshotPreprocessor } from './assets/screenshot-preprocessor.js';
 import { BrowserSkillSessionStore, BrowserTurnContextStore } from './session-state.js';
 import { createWorkspaceBrowserAssetAdapter } from './assets/workspace-assets.adapter.js';
 import { createBrowserUseMetrics } from './browser-use-metrics.js';
 import { createBrowserProgramExecutor } from './program/program-executor.js';
 import { BrowserProgramStateStore } from './program/state-store.js';
-const DESKTOP_PLUGIN_DISABLED_GUIDANCE = 'Browser control is unavailable in this turn. Report the unavailable Browser capability; do not call request_feature_enable.';
+const BROWSER_UNAVAILABLE_GUIDANCE = 'Browser control is unavailable in this turn. Report the unavailable Browser capability; do not call request_feature_enable.';
 export class LocalBrowserUseService {
     options;
     turnContext = new BrowserTurnContextStore();
@@ -184,7 +184,7 @@ export class LocalBrowserUseService {
         const surfaceVisible = inAppBrowser?.visible === true;
         // Tabs are worth reporting even while the panel is closed: the Agent may reuse one.
         const hasTabs = (inAppBrowser?.tabs?.length ?? 0) > 0;
-        const disabledGuidance = resolveDisabledGuidance(this.options.activationMode, browserDisabledGuidanceInjected);
+        const disabledGuidance = resolveDisabledGuidance(this.options.activationMode, browserDisabledGuidanceInjected, this.options.readConfig().browserUseToolingEnabled);
         const content = [
             inAppBrowser && (surfaceVisible || hasTabs)
                 ? buildInAppBrowserContext({ ...inAppBrowser, controlAuthorized })
@@ -334,12 +334,14 @@ export class LocalBrowserUseService {
         return isBrowserUseToolingAvailable(config.filePanelBrowserEnabled, config.browserUseToolingEnabled, this.options.adapter?.getCapabilities?.().provider);
     }
 }
-function resolveDisabledGuidance(mode, shouldInject) {
+function resolveDisabledGuidance(mode, shouldInject, browserUseToolingEnabled) {
     if (!shouldInject)
         return '';
-    if (mode === 'desktop-plugin')
-        return DESKTOP_PLUGIN_DISABLED_GUIDANCE;
-    return BROWSER_CONTROL_DISABLED_GUIDANCE;
+    // Only the config switch is fixable by the user; a missing provider is not.
+    if (mode === 'explicit-config' && browserUseToolingEnabled === false) {
+        return BROWSER_CONTROL_CONFIG_DISABLED_GUIDANCE;
+    }
+    return BROWSER_UNAVAILABLE_GUIDANCE;
 }
 function resolveDesktopRequiredSkill(capabilities, allowedExtensionSkillNames, surface) {
     if (!capabilities || surface !== 'interactive')

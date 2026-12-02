@@ -1,4 +1,6 @@
 import { randomUUID } from 'node:crypto';
+import { TERMINAL_TASK_STATUSES } from './status.js';
+export { TERMINAL_TASK_STATUSES } from './status.js';
 export const BACKGROUND_TASK_CHECKPOINT_DETAILS_HINT = 'Call task_query for the live task list, then task_output(task_id) for progress or results.';
 export function readPluginSpawnOrigin(task) {
     const origin = task.metadata?.['spawnedBy'];
@@ -45,7 +47,7 @@ export function createBackgroundTaskId() {
     return `bg_${randomUUID()}`;
 }
 export function isTerminalTaskStatus(status) {
-    return ['succeeded', 'failed', 'canceled', 'lost'].includes(status);
+    return TERMINAL_TASK_STATUSES.includes(status);
 }
 export function canTransitionTaskStatus(from, to) {
     if (from === to)

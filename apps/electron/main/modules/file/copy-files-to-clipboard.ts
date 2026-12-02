@@ -3,6 +3,11 @@ import { realpath, stat } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
 const execFileAsync = promisify(execFile);
+let onClipboardFilesReplaced = null;
+/** Registers a callback notified before local workspace files replace the system clipboard. */
+export function setOnClipboardFilesReplaced(listener) {
+    onClipboardFilesReplaced = listener;
+}
 // Use native file lists so receiving applications can paste attachments with their original bytes.
 const MAC_COPY_FILES = `ObjC.import('AppKit');
 function run(paths) {
@@ -35,6 +40,11 @@ export async function copyWorkspaceFilesToClipboard(workspaceDir, relativePaths)
         }
         return file;
     }));
+    await writeFileListToClipboard(files);
+    onClipboardFilesReplaced?.();
+}
+/** Put absolute paths of files on this Desktop on the system clipboard as a native file list. */
+export async function writeFileListToClipboard(files) {
     if (process.platform === 'darwin') {
         await execFileAsync('/usr/bin/osascript', ['-l', 'JavaScript', '-e', MAC_COPY_FILES, ...files], { timeout: 5000 });
         return;

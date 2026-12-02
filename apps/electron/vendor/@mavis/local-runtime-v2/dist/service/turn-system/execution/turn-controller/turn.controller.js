@@ -1,5 +1,5 @@
 import { waitForRelease } from './wait-for-release.js';
-import { isHandedBackOnClose, isUserSteeringProducer, } from '@mavis/harness';
+import { isHandedBackOnClose, isPreemptingUserSteering, isUserSteeringProducer, noteAbortInitiator, } from '@mavis/harness';
 const DEFAULT_ABORT_TIMEOUT_MS = 5_000;
 const DEFAULT_RENEWAL_INTERVAL_MS = 10_000;
 /** Turns ended by force whose late writes are still dropped; older ones have long stopped. */
@@ -125,6 +125,7 @@ export function createTurnController(options) {
             drainSteering: () => drainSteering(entries, lease),
             steeringSignal: () => matchingEntry(entries, lease)?.steeringWake.signal,
             hasPendingUserSteering: () => holdsUserSteering(matchingEntry(entries, lease)),
+            hasPreemptingUserSteering: () => holdsPreemptingUserSteering(matchingEntry(entries, lease)),
             ackSteering: (messages) => ackSteering(entries, lease, messages),
             restoreSteering: (messages) => restoreSteering(entries, lease, messages, discardSteering),
             tryBeginClose: (closeOptions) => tryBeginClose(entries, lease, discardSteering, closeOptions),
@@ -161,7 +162,7 @@ export function createTurnController(options) {
         register,
         scope,
         backgroundTaskWait: (sessionId) => entries.get(sessionId)?.backgroundTaskWait,
-        abort: async ({ sessionId, turnId, reason, onAccepted, onReleased }) => {
+        abort: async ({ sessionId, turnId, reason, initiator, onAccepted, onReleased }) => {
             const entry = entries.get(sessionId);
             if (!entry)
                 return { status: 'not-running' };
@@ -179,7 +180,7 @@ export function createTurnController(options) {
                     : { status: 'abort-timeout', turnId: entry.turn.turnId };
             }
             if (!entry.turn.signal.aborted)
-                abortEntry(entry, reason, discardSteering);
+                abortEntry(entry, reason, discardSteering, initiator);
             await onAccepted?.();
             const released = await waitForRelease(entry.released, abortTimeoutMs);
             return released
@@ -394,6 +395,9 @@ function wakeOrdinarySteering(entry, lane) {
 function holdsUserSteering(entry) {
     return entry?.steering.some((message) => isUserSteeringProducer(message.producerId)) ?? false;
 }
+function holdsPreemptingUserSteering(entry) {
+    return entry?.steering.some(isPreemptingUserSteering) ?? false;
+}
 function drainSteering(entries, lease) {
     const entry = matchingEntry(entries, lease);
     if (!entry || entry.phase === 'aborted')
@@ -520,12 +524,15 @@ function matchingEntry(entries, turn) {
         ? entry
         : undefined;
 }
-function abortEntry(entry, reason, onDiscarded) {
+function abortEntry(entry, reason, onDiscarded, initiator) {
     clearInterval(entry.renewalTimer);
     entry.phase = 'aborted';
     entry.abortReason = reason;
     onDiscarded(entry, entry.steering.slice(), 'abort');
     clearControl(entry, true);
+    // Noted before the signal fires: whoever reads the reason can read the initiator too.
+    if (initiator)
+        noteAbortInitiator(entry.turn.signal, initiator);
     entry.abortController.abort(reason);
 }
 function clearControl(entry, preserveSteeringClaims = false) {

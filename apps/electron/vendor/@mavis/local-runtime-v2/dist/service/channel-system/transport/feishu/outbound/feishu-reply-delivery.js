@@ -1,3 +1,5 @@
+import { questionnaireReplyTargetOf } from '../../../interaction/questionnaire-answer-entry.js';
+import { resolveQuestionnaireDisplayLanguage, } from '../../../interaction/questionnaire-display.js';
 import { buildQuestionnaireCard, buildReplyCard } from '../cards/feishu-card.js';
 import { errorMessage } from '../feishu-adapter-utils.js';
 import { markFeishuReactionQueued, removeAckReaction, } from './feishu-reactions.js';
@@ -17,6 +19,96 @@ const ANSWER_RECEIVED_CARD_TEXT = '✅ 已收到你的回答';
 /** Reply card body for a turn that answered with media and no text. */
 const MEDIA_ONLY_REPLY_TEXT = '[已发送媒体]';
 /**
+ * Elapsed threshold after which an in-place placeholder PATCH sends a follow-up text reminder.
+ * @public Exercised directly by focused unit tests.
+ */
+export const FEISHU_PATCH_REMINDER_THRESHOLD_MS = 30_000;
+const FEISHU_OPEN_ID_PATTERN = /^ou_[A-Za-z0-9_-]+$/u;
+/**
+ * Thread-reply option for a card that must land inside a Feishu thread/topic
+ * (permission asks). Normal replies decide quoting and `reply_in_thread` from
+ * the same ctx inside {@link deliverFeishuReply}.
+ *
+ * The anchor is the message the card answers (`ctx.sourceMessageId`). A
+ * permission ask has none — its ctx comes from the permission bridge, which only
+ * knows the chat and the thread the turn started in — so it falls back to the
+ * newest inbound message of THAT thread, which is what keeps the card inside the
+ * originating topic instead of the top-level conversation. No threadId, or
+ * neither anchor available → `undefined` (top-level send).
+ *
+ * Lives with the delivery because that is what it decides: where a card lands.
+ */
+export function resolveFeishuThreadReply(input) {
+    const threadId = input.ctx.threadId;
+    if (!threadId)
+        return undefined;
+    const anchorId = input.ctx.sourceMessageId?.trim() ||
+        // Same client namespace as the WS writer: it keys on the envelope's
+        // `clientName`, which `normalizeInbound` stamps from the adapter's own.
+        input.pendingThinkingStore?.getLatestInboundMessageId(input.clientName, input.ctx.chatId, threadId);
+    if (!anchorId)
+        return undefined;
+    return { replyToMessageId: anchorId, inThread: true };
+}
+/**
+ * Assemble the shared-delivery deps for one Feishu outbound surface.
+ *
+ * Both surfaces namespace the shared stores by their own client name and both
+ * have to forward a rendered card to the host with the reply target the card
+ * landed in, so this is the single place that builds the deps object. The
+ * reply-target guard lives here too: the delivery reports the target only when
+ * the input carried one, and a caller that runs no AskUser v2 answer entry must
+ * not have a card forwarded with a re-derived key.
+ */
+export function buildFeishuReplyDeliveryDeps(input) {
+    const { onQuestionnaireRendered } = input;
+    return {
+        sender: input.sender,
+        clientName: input.clientName,
+        ...(input.nowMs ? { nowMs: input.nowMs } : {}),
+        ...(input.pendingThinkingStore ? { pendingThinkingStore: input.pendingThinkingStore } : {}),
+        ...(input.pendingReactionStore ? { pendingReactionStore: input.pendingReactionStore } : {}),
+        ...(onQuestionnaireRendered
+            ? {
+                onQuestionnaireRendered: (event) => {
+                    // Always supplied by buildFeishuReplyDeliveryInput; absent only for
+                    // a caller that does not run the AskUser v2 answer entry.
+                    if (!event.replyTarget)
+                        return undefined;
+                    return onQuestionnaireRendered({
+                        chatId: event.chatId,
+                        ...(event.chatType ? { chatType: event.chatType } : {}),
+                        request: event.request,
+                        messageId: event.messageId,
+                        replyTarget: event.replyTarget,
+                    });
+                },
+            }
+            : {}),
+    };
+}
+/**
+ * Project one prepared outbound onto the shared-delivery input.
+ *
+ * The reply target is derived here rather than by each surface, so a
+ * card-action click can never validate against a key that differs from the one
+ * the host claimed the IM answer entry for.
+ */
+export function buildFeishuReplyDeliveryInput(outbound) {
+    const questionnaire = outbound.questionnaire;
+    return {
+        ctx: outbound.ctx,
+        text: outbound.text,
+        ...(outbound.media ? { media: outbound.media } : {}),
+        ...(questionnaire ? { questionnaire } : {}),
+        ...(questionnaire
+            ? { questionnaireReplyTarget: questionnaireReplyTargetOf(outbound.ctx) }
+            : {}),
+        ...(outbound.noticeKind ? { noticeKind: outbound.noticeKind } : {}),
+        ...(outbound.replyScope ? { replyScope: outbound.replyScope } : {}),
+    };
+}
+/**
  * Deliver one outbound message: questionnaire card, media, then the reply
  * card, then the inbound reaction transition. Never throws — the first
  * failure is reported on the result so each caller keeps its own contract.
@@ -26,7 +118,14 @@ export async function deliverFeishuReply(deps, input) {
     const plan = planCardDelivery(deps, input, anchor);
     const result = { lastMessageId: '' };
     if (input.questionnaire) {
-        await deliverCardPart({
+        logger.info({
+            requestId: input.questionnaire.id,
+            clientName: deps.clientName,
+            chatId: input.ctx.chatId,
+            inboundMessageId: anchor?.replyToMessageId ?? null,
+            pendingThinkingMsgId: plan.mode === 'patch' ? plan.messageId : null,
+        }, 'Feishu questionnaire delivery started');
+        result.questionnaireDelivered = await deliverCardPart({
             deps,
             input,
             anchor,
@@ -34,6 +133,7 @@ export async function deliverFeishuReply(deps, input) {
             card: buildQuestionnaireCard(input.questionnaire),
             request: input.questionnaire,
             result,
+            kind: 'questionnaire',
         });
     }
     const mediaDelivered = await deliverMediaParts(deps, input, anchor, result);
@@ -42,7 +142,15 @@ export async function deliverFeishuReply(deps, input) {
     // actually went out: an all-failed send leaves the card and the reaction alone.
     const cardText = input.text.trim() || (mediaDelivered ? MEDIA_ONLY_REPLY_TEXT : '');
     if (cardText && !input.questionnaire) {
-        await deliverCardPart({ deps, input, anchor, plan, card: buildReplyCard(cardText), result });
+        result.replyCardDelivered = await deliverCardPart({
+            deps,
+            input,
+            anchor,
+            plan,
+            card: buildReplyCard(cardText),
+            result,
+            kind: 'reply',
+        });
     }
     // Nothing reached the chat (every part failed) → the turn is not answered,
     // so its ack reaction must stay exactly as the user last saw it.
@@ -78,7 +186,12 @@ function planCardDelivery(deps, input, anchor) {
     if (!card)
         return { mode: 'fresh', inboundMessageId };
     if (input.noticeKind) {
-        return { mode: 'patch', inboundMessageId, messageId: card.messageId };
+        return {
+            mode: 'patch',
+            inboundMessageId,
+            messageId: card.messageId,
+            cardCreatedAtMs: card.createdAtMs,
+        };
     }
     // Scoped to this message's own topic: a newer message in a SIBLING topic of
     // the same chat must not force a fresh quoted card here.
@@ -87,29 +200,41 @@ function planCardDelivery(deps, input, anchor) {
     // newer inbound forces the fresh quoted card, so a chat that never recorded
     // one keeps today's single-bubble behaviour.
     if (latest === undefined || latest === inboundMessageId) {
-        return { mode: 'patch', inboundMessageId, messageId: card.messageId };
+        return {
+            mode: 'patch',
+            inboundMessageId,
+            messageId: card.messageId,
+            cardCreatedAtMs: card.createdAtMs,
+        };
     }
     return { mode: 'fresh', inboundMessageId, settleMessageId: card.messageId };
 }
 /** Patch the owned card, else send a fresh quoted card and settle the old one. */
 async function deliverCardPart(part) {
-    const { deps, input, anchor, plan, card, result } = part;
+    const { deps, input, anchor, card, result } = part;
+    const plan = claimPlaceholder(deps, part.plan);
     try {
         if (plan.mode === 'patch' && (await patchOwnCard(deps, plan, card))) {
             result.lastMessageId = plan.messageId;
-            notifyQuestionnaireRendered(deps, part, plan.messageId);
-            return;
+            if (part.request) {
+                logger.info({ clientName: deps.clientName, messageId: plan.messageId }, 'Feishu questionnaire patched thinking card');
+            }
+            await notifyQuestionnaireRendered(deps, part, plan.messageId);
+            await maybeSendLongTurnPatchReminder({ deps, input, plan, kind: part.kind });
+            return true;
         }
         const sent = await deps.sender.sendCard(input.ctx.chatId, card, 'chat_id', anchor);
         if (sent?.messageId)
             result.lastMessageId = sent.messageId;
-        notifyQuestionnaireRendered(deps, part, sent?.messageId);
+        await notifyQuestionnaireRendered(deps, part, sent?.messageId);
         logCardSent(deps, input, anchor, sent?.messageId);
         if (plan.mode === 'fresh')
             await settleSupersededCard(deps, plan);
+        return Boolean(sent?.messageId);
     }
     catch (err) {
         result.firstError ??= errorMessage(err);
+        return false;
     }
 }
 /** One line per card send, so a later "which card went where" is answerable. */
@@ -123,13 +248,36 @@ function logCardSent(deps, input, anchor, cardMessageId) {
         cardMessageId: cardMessageId ?? null,
     }, 'Feishu outbound card sent');
 }
-/** Consume the pending entry either way; a failed PATCH falls back to a fresh card. */
+/**
+ * Take the placeholder card before the first await of a card write.
+ *
+ * Two deliveries for the same message can overlap: ask_user sends its
+ * questionnaire while the Turn is still running, and the Turn's text reply
+ * follows as soon as it ends — often before Feishu has answered the
+ * questionnaire PATCH. Planning only reads the store, so both would patch the
+ * same card and the later one would erase the other. Removing the entry here
+ * (synchronously) makes the first writer the owner; a later one finds the card
+ * gone and sends a fresh quoted card instead.
+ */
+function claimPlaceholder(deps, plan) {
+    const store = deps.pendingThinkingStore;
+    if (plan.mode === 'none' || !store)
+        return plan;
+    const owned = plan.mode === 'patch' ? plan.messageId : plan.settleMessageId;
+    if (!owned)
+        return plan;
+    if (store.getCard(deps.clientName, plan.inboundMessageId)?.messageId === owned) {
+        store.deleteCard(deps.clientName, plan.inboundMessageId);
+        return plan;
+    }
+    return { mode: 'fresh', inboundMessageId: plan.inboundMessageId };
+}
+/** The entry was claimed already; a failed PATCH falls back to a fresh card. */
 async function patchOwnCard(deps, plan, card) {
     try {
         await deps.sender.patchCard(plan.messageId, card);
     }
     catch (err) {
-        deps.pendingThinkingStore?.deleteCard(deps.clientName, plan.inboundMessageId);
         logger.warn({
             clientName: deps.clientName,
             inboundMessageId: plan.inboundMessageId,
@@ -138,7 +286,6 @@ async function patchOwnCard(deps, plan, card) {
         }, 'Feishu placeholder card patch failed; sending a fresh quoted card');
         return false;
     }
-    deps.pendingThinkingStore?.deleteCard(deps.clientName, plan.inboundMessageId);
     logger.info({
         decision: 'patch_in_place',
         clientName: deps.clientName,
@@ -152,7 +299,6 @@ async function settleSupersededCard(deps, plan) {
     const settleMessageId = plan.settleMessageId;
     if (!settleMessageId)
         return;
-    deps.pendingThinkingStore?.deleteCard(deps.clientName, plan.inboundMessageId);
     try {
         await deps.sender.patchCard(settleMessageId, buildReplyCard(SUPERSEDED_CARD_TEXT));
         logger.info({
@@ -263,10 +409,79 @@ async function settleInboundReaction(deps, input) {
         remove: (messageId, reactionId) => sender.removeReaction(messageId, reactionId),
     });
 }
-function notifyQuestionnaireRendered(deps, part, messageId) {
+async function notifyQuestionnaireRendered(deps, part, messageId) {
     const request = part.request;
     if (!request || !messageId)
         return;
-    deps.onQuestionnaireRendered?.({ chatId: part.input.ctx.chatId, request, messageId });
+    const replyTarget = part.input.questionnaireReplyTarget;
+    // Awaited: the host claims the IM answer entry here, and a click that raced
+    // an unsettled claim would be rejected as "not the newest".
+    await deps.onQuestionnaireRendered?.({
+        chatId: part.input.ctx.chatId,
+        ...(part.input.ctx.chatType ? { chatType: part.input.ctx.chatType } : {}),
+        request,
+        messageId,
+        ...(replyTarget ? { replyTarget } : {}),
+    });
+}
+function patchReminderBodyText(kind, language) {
+    if (kind === 'questionnaire') {
+        return language === 'zh' ? '任务待确认，请查看卡片。' : 'Action needed. Please check the card.';
+    }
+    return language === 'zh'
+        ? '任务已完成，请查看结果。'
+        : 'Task completed. Please check the result.';
+}
+function buildPatchReminderText(ctx, kind) {
+    const bodyText = patchReminderBodyText(kind, resolveQuestionnaireDisplayLanguage());
+    const rawOpenId = (ctx.feishuSenderOpenId ?? ctx.senderId)?.trim();
+    if (rawOpenId && FEISHU_OPEN_ID_PATTERN.test(rawOpenId)) {
+        return `<at user_id="${rawOpenId}"></at> ${bodyText}`;
+    }
+    return bodyText;
+}
+function resolveDeliveryNowMs(deps) {
+    if (deps.nowMs)
+        return deps.nowMs();
+    if (deps.pendingThinkingStore)
+        return deps.pendingThinkingStore.currentTimeMs();
+    return Date.now();
+}
+/**
+ * Feishu card PATCHes trigger no OS notification. When an original thinking
+ * placeholder card is patched in place after >= 30 s for a real reply or
+ * questionnaire (never notices or empty/superseded settles), send one best-effort
+ * text ping in-thread under the patched card so main chat streams stay uncluttered.
+ */
+async function maybeSendLongTurnPatchReminder(scope) {
+    const { deps, input, plan, kind } = scope;
+    if (input.noticeKind)
+        return;
+    const elapsedMs = resolveDeliveryNowMs(deps) - plan.cardCreatedAtMs;
+    if (elapsedMs < FEISHU_PATCH_REMINDER_THRESHOLD_MS)
+        return;
+    const reminderText = buildPatchReminderText(input.ctx, kind);
+    const thread = { replyToMessageId: plan.messageId, inThread: true };
+    try {
+        const reminder = await deps.sender.sendText(input.ctx.chatId, reminderText, 'chat_id', thread);
+        logger.info({
+            clientName: deps.clientName,
+            chatId: input.ctx.chatId,
+            cardMessageId: plan.messageId,
+            reminderMessageId: reminder?.messageId ?? null,
+            kind,
+            elapsedMs,
+        }, 'Feishu long-turn patch reminder sent');
+    }
+    catch (err) {
+        logger.warn({
+            clientName: deps.clientName,
+            chatId: input.ctx.chatId,
+            cardMessageId: plan.messageId,
+            kind,
+            elapsedMs,
+            err: errorMessage(err),
+        }, 'Feishu long-turn patch reminder failed');
+    }
 }
 //# sourceMappingURL=feishu-reply-delivery.js.map

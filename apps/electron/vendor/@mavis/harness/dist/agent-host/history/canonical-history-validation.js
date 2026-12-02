@@ -447,7 +447,12 @@ function todoSummaryMatches(summary, todos) {
         summary.cancelled === cancelled &&
         summary.active === todos.length - completed - cancelled);
 }
-function escapeJsonForSystemReminder(value) {
+/**
+ * JSON written as data inside a `<system-reminder>`: angle brackets and ampersands cannot close or
+ * open markup around it, and line and paragraph separators cannot start a line of their own.
+ * `JSON.parse` reads the escaped text back unchanged.
+ */
+export function escapeJsonForSystemReminder(value) {
     return value.replace(/[<>&\u2028\u2029]/gu, (character) => `\\u${character.charCodeAt(0).toString(16).padStart(4, '0')}`);
 }
 function readNonEmptyString(value) {

@@ -1,6 +1,8 @@
+import { logger } from '@mavis/shared/local-runtime-logging';
 import { configReviewBlocks, } from '../../content-safety/index.js';
 import { createLocalSkill } from './api.js';
-import { LocalSkillHubInstallError, } from './hub-api.js';
+import { LocalSkillHubInstallError, skillLocationUri, } from './hub-api.js';
+import { officialHubLocationUris, withShareProjection, } from '../registry/share-projection.js';
 export function createLocalSkillService(deps) {
     const runtime = deps.runtime;
     const notifyRuntimeSkillsChanged = () => runtime.notifyRuntimeSkillsChanged();
@@ -47,12 +49,17 @@ export function createLocalSkillService(deps) {
             return runtime.withRegistry(async (lease) => {
                 const scope = await resolveReadScope(input.agentName, input.excludeAgentResources || Boolean(input.expectedAgentInstanceId));
                 const installedHubMetadataByLocationUri = await deps.skillHubStore?.getInstalledGlobalMetadataByLocation();
-                return lease.registry.listSkills({
+                const page = await lease.registry.listSkills({
                     ...input,
                     agentName: scope.canonicalName,
                     ...(deps.resolveAgentReadScope ? { compatibleAgentNames: scope.compatibleNames } : {}),
                     betaFlags: betaFlags(),
                 }, installedHubMetadataByLocationUri);
+                const officialHub = officialHubLocationUris(installedHubMetadataByLocationUri);
+                return {
+                    ...page,
+                    skills: page.skills.map((skill) => withShareProjection(skill, officialHub)),
+                };
             });
         },
         listRuntimeSkills: (scope) => runtime.listRuntimeSkills(scope),
@@ -121,7 +128,9 @@ export function createLocalSkillService(deps) {
                 // direct domain callers without the field still resolve through the
                 // default agent scope and retain the exact-delete contract.
                 const transportGlobalDelete = Object.hasOwn(input, 'agentName') && !input.agentName && !input.locationUri;
-                const deleted = await lease.registry.deleteSkill(transportGlobalDelete ? input : await resolveRequestScope(input));
+                const scopedInput = transportGlobalDelete ? input : await resolveRequestScope(input);
+                const target = await readShareProvenanceTarget(deps, lease.registry, scopedInput);
+                const deleted = await lease.registry.deleteSkill(scopedInput);
                 if (deleted === 'protected')
                     return 'protected';
                 if (!deleted) {
@@ -140,6 +149,8 @@ export function createLocalSkillService(deps) {
                 // identity install stores under.
                 if (!input.agentName)
                     await deps.skillHubStore?.uninstall(deleted.name);
+                if (target)
+                    forgetShareProvenance(deps, target);
                 notifyRuntimeSkillsChanged();
                 return deleted;
             });
@@ -173,6 +184,11 @@ export function createLocalSkillService(deps) {
                     publisher_source_type: input.publisherSourceType,
                 });
                 await lease.registry.refresh({ agentName });
+                // The global copy was rewritten from another source; any share provenance for
+                // this location no longer describes it.
+                const written = agentName ? undefined : installedSkillLocationUri(resp.skill);
+                if (written)
+                    forgetShareProvenance(deps, written);
                 notifyRuntimeSkillsChanged();
                 return { ok: resp.ok, skill: resp.skill };
             });
@@ -197,5 +213,30 @@ async function resolveManagementReadScope(deps, requestedName, skipAgentResoluti
     const compatibleNames = [canonicalName, ...(resolved.compatibleNames ?? [])].filter((name, index, names) => name.trim().length > 0 &&
         names.findIndex((candidate) => candidate.trim() === name.trim()) === index);
     return { canonicalName, compatibleNames };
+}
+/** Location whose share provenance must be dropped if this delete succeeds. */
+async function readShareProvenanceTarget(deps, registry, input) {
+    if (!deps.shareInstallations)
+        return undefined;
+    return (await registry.getSkillDetail(input))?.skill.locationUri;
+}
+/**
+ * Share provenance is display-only; the delete or install already happened, so a failed
+ * cleanup is logged instead of failing the operation.
+ */
+function forgetShareProvenance(deps, locationUri) {
+    try {
+        deps.shareInstallations?.forgetSkill(locationUri);
+    }
+    catch (error) {
+        logger.warn({ locationUri, error: error instanceof Error ? error.message : String(error) }, 'Failed to clear Work Share provenance for a Skill');
+    }
+}
+/** `files://` location of the SKILL.md a hub install wrote (registry `locationUri` form). */
+function installedSkillLocationUri(skill) {
+    const location = skill?.location;
+    if (typeof location !== 'string' || !location)
+        return undefined;
+    return skillLocationUri(location);
 }
 //# sourceMappingURL=skill-service.js.map

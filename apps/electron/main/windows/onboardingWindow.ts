@@ -5,6 +5,7 @@
 import * as path from "path";
 import { app } from "electron";
 import { ONBOARDING_WINDOW_WIDTH, ONBOARDING_WINDOW_HEIGHT, MAIN_WINDOW_TITLE, isDev, PAGE_URLS } from "../config";
+import { isPackagedLaunchSmokeEnabled } from "../config/packaged-launch-smoke";
 import { setupLoginMenu } from "../modules/menu";
 import { waitForServer } from "../utils";
 import { getTitleBarStyle, getBackgroundColor, DEFAULT_SECURE_WEB_PREFERENCES } from "./utils";
@@ -32,8 +33,10 @@ export async function createOnboardingWindow(context) {
     });
     context.setWindow(window);
     context.setWindowType('onboarding');
-    // 窗口准备好后显示
+    // 窗口准备好后显示（打包冒烟模式下保持后台静默）
     window.once('ready-to-show', () => {
+        if (isPackagedLaunchSmokeEnabled())
+            return;
         window?.show();
         window?.focus();
     });

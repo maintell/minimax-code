@@ -1,4 +1,5 @@
 import { prepareChannelOutboundMessage } from '../../delivery/outbound-message.js';
+import { appendLostEntryNotice } from '../../interaction/questionnaire-display.js';
 export class LocalWeChatChannelClient {
     outboundStore;
     adapter;
@@ -18,6 +19,31 @@ export class LocalWeChatChannelClient {
         return this.sendMessage(input);
     }
     async sendMessage(input) {
+        return (await this.deliverOutbound(input, undefined)).message;
+    }
+    /**
+     * Restart recovery: rebuild the numbered-reply capture and the IM answer
+     * entry for an ask this chat already saw. No message is sent — a cold start
+     * must never re-ask a question the user already has on screen.
+     */
+    async restoreQuestionnaireAnswerEntry(input) {
+        const { toRenderableQuestionnaire } = await import('../../interaction/questionnaire-bridge.js');
+        await this.adapter.restoreQuestionnaireAnswerEntry({
+            ctx: input.ctx,
+            renderable: toRenderableQuestionnaire(input.questionnaire),
+        });
+    }
+    /**
+     * Deliver an outbound that must carry a reserved lost-entry notice.
+     *
+     * The adapter owns the platform edge, so the notice is handed to it rather
+     * than reserved here: a render that fails BEFORE the send must leave the
+     * notice owed, and only the outbound boundary can release it on that path.
+     */
+    async sendMessageCarryingLostEntryNotice(input, notice) {
+        return this.deliverOutbound(input, notice);
+    }
+    async deliverOutbound(input, notice) {
         const outbound = prepareChannelOutboundMessage(input);
         // Questionnaire branch — render via the adapter's WeChat questionnaire
         // helper (numbered-text fallback; WeChat has no native interactive
@@ -26,18 +52,30 @@ export class LocalWeChatChannelClient {
         if (outbound.questionnaire) {
             const { toRenderableQuestionnaire } = await import('../../interaction/questionnaire-bridge.js');
             const renderable = toRenderableQuestionnaire(outbound.questionnaire);
-            await this.adapter.renderQuestionnaire({ ctx: outbound.ctx, renderable });
-            return this.requireRecordedOutbound({ ctx: outbound.ctx });
+            // Throws on any pre-send failure (unusable binding, missing context
+            // token), which the outbound boundary turns into a released notice.
+            await this.adapter.renderQuestionnaire({
+                ctx: outbound.ctx,
+                renderable,
+                ...(notice ? { notice: notice.text } : {}),
+            });
+            return {
+                message: await this.requireRecordedOutbound({ ctx: outbound.ctx }),
+                noticeDelivered: true,
+            };
         }
         await this.adapter.sendMessage({
             ctx: outbound.ctx,
-            text: outbound.text,
+            text: notice ? appendLostEntryNotice(outbound.text, notice.text) : outbound.text,
             ...(outbound.media ? { media: outbound.media } : {}),
             ...(outbound.sessionId ? { sessionId: outbound.sessionId } : {}),
             ...(outbound.queueItemId ? { queueItemId: outbound.queueItemId } : {}),
             ...(outbound.error ? { error: outbound.error } : {}),
         });
-        return this.requireRecordedOutbound(outbound);
+        const message = await this.requireRecordedOutbound(outbound);
+        // The adapter records a failed platform send as an error row instead of
+        // throwing, so the audit status is what says whether the body went out.
+        return { message, noticeDelivered: message.status !== 'error' };
     }
     async requireRecordedOutbound(input) {
         const list = await this.outboundStore.list();

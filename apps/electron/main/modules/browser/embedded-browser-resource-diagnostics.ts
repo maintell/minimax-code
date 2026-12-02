@@ -94,7 +94,6 @@ export function collectEmbeddedBrowserResourceSnapshot(args) {
             sessionId: tab.sessionId,
             hidden: tab.hidden,
             operationCount: tab.operationCount,
-            rendererBackend: tab.rendererBackend ?? 'web-contents-view',
             webContentsId: contents?.id ?? null,
             rendererPid: contents && !destroyed ? safeRendererPid(contents) : null,
             destroyed,
@@ -177,7 +176,6 @@ export class EmbeddedBrowserResourceDiagnostics {
     constructor(options) {
         this.options = options;
         this.sampleTimer = null;
-        this.compatibilityCalls = {};
         this.counters = {
             created: 0,
             destroyed: 0,
@@ -203,22 +201,15 @@ export class EmbeddedBrowserResourceDiagnostics {
     onGuestRebuilt() {
         this.counters.guestRebuilt = (this.counters.guestRebuilt ?? 0) + 1;
     }
-    recordCompatibilityCall(backend, action) {
-        const key = `${backend}:${action}`;
-        this.compatibilityCalls[key] = (this.compatibilityCalls[key] ?? 0) + 1;
-    }
     onRenderProcessGone() {
         this.counters.renderProcessGone += 1;
     }
     sample(reason) {
-        this.options.log({
-            ...collectEmbeddedBrowserResourceSnapshot({
-                reason,
-                counters: { ...this.counters },
-                tabs: this.options.getTabs(),
-            }),
-            compatibilityCalls: { ...this.compatibilityCalls },
-        });
+        this.options.log(collectEmbeddedBrowserResourceSnapshot({
+            reason,
+            counters: { ...this.counters },
+            tabs: this.options.getTabs(),
+        }));
     }
     ensureSampleTimer() {
         if (this.options.periodicSamplingEnabled !== true ||

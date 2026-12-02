@@ -19,7 +19,7 @@ export function newHistory(turn, agent) {
         }
         catch (err) {
             deliveryFailure = err instanceof Error ? err : new Error(String(err));
-            turn.metrics.tryRecordTerminalFailure({ errorSource: 'history', errorKind: 'persistence' }, err);
+            turn.metrics.tryRecordTerminalFailure({ errorSource: 'history', errorKind: historyFailureKind(err) }, err);
             try {
                 const errors = flattenHistoryErrors(err);
                 const loggedErrors = errors.slice(0, MAX_LOGGED_HISTORY_ERRORS);
@@ -191,6 +191,49 @@ function flattenHistoryErrors(error) {
     if (!(error instanceof AggregateError))
         return [error];
     return error.errors.flatMap(flattenHistoryErrors);
+}
+const DUPLICATE_APPEND_MESSAGE = 'Canonical history append identity is duplicated';
+/**
+ * @internal Exported only for focused tests.
+ *
+ * Which kind of history write failure this is.
+ *
+ * The three concurrency and ordering conflicts are counted apart from a real
+ * storage failure: they all used to land in `persistence`, which left the
+ * dashboards and alerts unable to tell "the object store is unhealthy" from
+ * "two writers raced" or "an append reused an existing identity".
+ *
+ * - `revision_conflict`: the revision checked before writing no longer matches,
+ *   so another writer moved the object and this write was refused;
+ * - `duplicate_append`: an append reuses an identity the history already holds
+ *   with different content (an unchanged replay is dropped by `planAppend`
+ *   before it gets here);
+ * - `late_write`: a Turn whose ownership was taken away by force wrote anyway.
+ *
+ * Anything else stays `persistence`.
+ */
+export function historyFailureKind(error) {
+    for (const candidate of flattenHistoryErrors(error)) {
+        const kind = classifyHistoryError(candidate);
+        if (kind !== undefined)
+            return kind;
+    }
+    return 'persistence';
+}
+function classifyHistoryError(error) {
+    if (typeof error !== 'object' || error === null)
+        return undefined;
+    const { name, code } = error;
+    if (name === 'HistoryMutationError' && code === 'revision-conflict')
+        return 'revision_conflict';
+    if (name === 'ForceReleasedTurnWriteError')
+        return 'late_write';
+    // Only the append identity conflict is split out. A duplicate identity in a
+    // replacement or a user message is a planning error and stays `persistence`.
+    if (error instanceof TypeError && error.message.startsWith(DUPLICATE_APPEND_MESSAGE)) {
+        return 'duplicate_append';
+    }
+    return undefined;
 }
 function summarizeHistoryError(error) {
     if (error instanceof Error) {

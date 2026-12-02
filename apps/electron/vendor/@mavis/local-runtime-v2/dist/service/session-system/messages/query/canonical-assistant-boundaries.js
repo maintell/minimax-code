@@ -1,5 +1,6 @@
 import { isAbandonedStreamClosingMessage } from '@mavis/agent-core/protocol';
 import { Role } from '@mavis/agent-core/protocol/agent-message';
+import { bunnyReplyPrimaryId } from '@mavis/shared/agent-coordination';
 /** Turns whose committed Assistant identities still wait for a Display row; oldest dropped past this. */
 const MAX_WAITING_TURNS = 256;
 /**
@@ -118,6 +119,18 @@ function isCanonicalAssistantDisplayMessage(message) {
     return (message.role === Role.Assistant &&
         !(typeof message.kind === 'string' && message.kind.length > 0) &&
         !(typeof message.displayKind === 'string' && message.displayKind.length > 0) &&
-        !isAbandonedStreamClosingMessage(message));
+        !isAbandonedStreamClosingMessage(message) &&
+        !isBunnyReplyCompanion(message));
+}
+/**
+ * An extra bubble of a multi-part send_to_user reply (`<primary>-msg-N`). It
+ * shows part of the primary row's message and has no canonical message of its
+ * own, so it never takes an identity: the primary row keeps it, and the next
+ * message's identity is not paired with a companion row instead of its own.
+ */
+export function isBunnyReplyCompanion(message) {
+    return (message.msg_content_source === 'send_to_user' &&
+        typeof message.msg_id === 'string' &&
+        bunnyReplyPrimaryId(message.msg_id) !== message.msg_id);
 }
 //# sourceMappingURL=canonical-assistant-boundaries.js.map

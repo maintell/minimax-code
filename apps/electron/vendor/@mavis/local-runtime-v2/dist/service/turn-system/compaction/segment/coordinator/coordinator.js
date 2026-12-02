@@ -45,6 +45,10 @@ export class SegmentCompactionCoordinator {
         });
         this.resets = new SegmentContextReset(core, this.background, this.commits, this.emergencies);
     }
+    /** The Session's profile, which the Host reads before it considers a dedicated model. */
+    usesSegmentProfile(sessionId) {
+        return this.core.profileEnabled(sessionId);
+    }
     /** Test and diagnostics view of one Session's in-memory state. */
     inspect(sessionId) {
         const state = this.core.sessions.get(sessionId);

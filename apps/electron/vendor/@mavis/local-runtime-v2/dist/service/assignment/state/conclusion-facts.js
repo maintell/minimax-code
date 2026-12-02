@@ -1,4 +1,4 @@
-import { isVerdictGated } from '../verdict/verdict-gate.js';
+import { conclusionNotRecorded, isVerdictGated } from '../verdict/verdict-gate.js';
 /** An error carrying the code the assignment tools report it under. */
 function coded(message, code) {
     return Object.assign(new Error(message), { code });
@@ -24,7 +24,7 @@ export async function reviewConclusionHeld(assignment, success, sessionId, facts
  * Checks and shapes one conclusion, writing nothing: a batch is validated in full before any
  * of it lands, so a refusal here leaves every task in it exactly as it was.
  */
-export async function prepareConclusion(ports, item, gateOn) {
+export async function prepareConclusion(ports, item) {
     const task = await ports.requireTask(item.sessionId);
     const assignment = await ports.requireAssignment(task);
     // A reviewed task may only be concluded once its verdict landed and Bunny read it.
@@ -33,6 +33,10 @@ export async function prepareConclusion(ports, item, gateOn) {
     const blocked = ports.conclusionBlock(assignment);
     if (blocked)
         throw coded(blocked, 'ASSIGNMENT_VERDICT_REQUIRED');
+    // A review the user stopped is refused here too, so a batch holding one writes nothing at all.
+    const stopped = ports.stoppedReviewBlock(assignment, item.userAskedRecheck === true);
+    if (stopped)
+        throw conclusionNotRecorded([task.sessionId], stopped);
     const turn = await ports.facts.lastTurn(task.sessionId);
     if (!turn)
         throw new Error('Task has no result to summarize');
@@ -42,6 +46,8 @@ export async function prepareConclusion(ports, item, gateOn) {
             sessionId: task.sessionId,
             reportKey: `${task.sessionId}:${turn.turnId}:${turn.state}`,
             summary,
+            // Carried through rather than re-derived: only the caller knows whether the user asked.
+            ...(item.userAskedRecheck === true ? { userAskedRecheck: true } : {}),
         },
         summaryItem: {
             sessionId: task.sessionId,
@@ -52,7 +58,11 @@ export async function prepareConclusion(ports, item, gateOn) {
             // No files: Bunny's conversation shows none. They stay with the task, in its panel
             // and in the completion closeReviewed records below.
         },
-        gated: isVerdictGated(assignment) || (!gateOn && assignment.verdictGateReleased !== undefined),
+        // Only a gate that is still linked routes the conclusion through closeGated. A released gate
+        // goes through closeReviewed whichever way the switch is set, so one fact records one way:
+        // closeGated writes no reReviewed mark, and the same task concluded with the switch on would
+        // carry one. It also keeps an already-closed task benign there instead of a failed write.
+        gated: isVerdictGated(assignment),
         // A task whose own background commands or subagents are still running is not done,
         // whichever path would close it: its result reaches the task, not the conclusion.
         backgroundRunning: (await ports.facts.hasRunningBackgroundTask?.(task.sessionId)) === true,

@@ -7,23 +7,11 @@ import { McpAuthService } from './auth/mcp-auth.service.js';
 import { publicAuthTarget } from './auth/bindings.js';
 export function initializeMcpService(options) {
     let runtime;
-    const metrics = options.metrics;
     const logger = createMcpRuntimeLogger(options.diagnostics, options.logger);
     const pool = options.enableLiveMcp
         ? new McpConnectionPool({
             getResolvedServer: (name) => runtime.getServerLookup().getResolvedServer(name),
-        }, {
-            ...(logger ? { logger } : {}),
-            ...(metrics
-                ? {
-                    metrics: {
-                        incr: (name, tags) => metrics.counter(name, 1, tags),
-                        latency: (name, value, tags) => metrics.histogram(name, value, tags),
-                    },
-                }
-                : {}),
-            ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
-        })
+        }, buildLivePoolOptions(options, logger))
         : undefined;
     runtime = new LocalMcpService(() => options.dataDir, {
         ...(options.nowMs ? { nowMs: options.nowMs } : {}),
@@ -76,6 +64,24 @@ export function initializeMcpService(options) {
             })();
             return closePromise;
         },
+    };
+}
+function buildLivePoolOptions(options, logger) {
+    const { metrics } = options;
+    return {
+        ...(logger ? { logger } : {}),
+        ...(metrics
+            ? {
+                metrics: {
+                    incr: (name, tags) => metrics.counter(name, 1, tags),
+                    latency: (name, value, tags) => metrics.histogram(name, value, tags),
+                },
+            }
+            : {}),
+        ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
+        ...(options.maxStandaloneSsePerOrigin !== undefined
+            ? { maxStandaloneSsePerOrigin: options.maxStandaloneSsePerOrigin }
+            : {}),
     };
 }
 function mutableConfig(config) {

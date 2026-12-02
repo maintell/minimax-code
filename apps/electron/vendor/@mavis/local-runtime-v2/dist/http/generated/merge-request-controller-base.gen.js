@@ -100,5 +100,50 @@ export class MergeRequestControllerBase {
         void req;
         throw new NotImplementedError('searchMergeRequestLinkCandidates');
     }
+    async cancelMergeRequestAutoMerge(ctx, req) {
+        void ctx;
+        void req;
+        throw new NotImplementedError('cancelMergeRequestAutoMerge');
+    }
+    async updateMergeRequestNote(ctx, req) {
+        void ctx;
+        void req;
+        throw new NotImplementedError('updateMergeRequestNote');
+    }
+    async deleteMergeRequestNote(ctx, req) {
+        void ctx;
+        void req;
+        throw new NotImplementedError('deleteMergeRequestNote');
+    }
+    async addMergeRequestDiffComment(ctx, req) {
+        void ctx;
+        void req;
+        throw new NotImplementedError('addMergeRequestDiffComment');
+    }
+    async submitMergeRequestReview(ctx, req) {
+        void ctx;
+        void req;
+        throw new NotImplementedError('submitMergeRequestReview');
+    }
+    async discardMergeRequestReview(ctx, req) {
+        void ctx;
+        void req;
+        throw new NotImplementedError('discardMergeRequestReview');
+    }
+    async revokeMergeRequestApproval(ctx, req) {
+        void ctx;
+        void req;
+        throw new NotImplementedError('revokeMergeRequestApproval');
+    }
+    async getGitHubStar(ctx, req) {
+        void ctx;
+        void req;
+        throw new NotImplementedError('getGitHubStar');
+    }
+    async addGitHubStar(ctx, req) {
+        void ctx;
+        void req;
+        throw new NotImplementedError('addGitHubStar');
+    }
 }
 //# sourceMappingURL=merge-request-controller-base.gen.js.map

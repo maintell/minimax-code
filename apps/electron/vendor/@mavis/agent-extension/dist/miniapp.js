@@ -114,17 +114,41 @@ function createMiniAppTool(lifecycle) {
             }
             const input = rawInput;
             try {
-                const result = await dispatch(lifecycle, input, {
+                const result = await untilAborted(dispatch(lifecycle, input, {
                     sessionId: context.sessionId,
                     turnId: context.turnId,
                     ...(signal ? { signal } : {}),
-                });
+                }), signal);
                 return successResult(input.action, result);
             }
             catch (error) {
                 return errorResult(input.action, normalizeError(error, signal));
             }
         },
+    });
+}
+/**
+ * Ends the call as soon as the Turn is stopped. A Host step that has not reached its own
+ * cancellation check (a Mini App runtime that never answers) would otherwise hold the Turn
+ * open after the user pressed stop. The step keeps the same signal and settles on its own;
+ * its late outcome is dropped.
+ */
+function untilAborted(operation, signal) {
+    if (!signal)
+        return operation;
+    return new Promise((resolve, reject) => {
+        const abort = () => reject(signal.reason);
+        if (signal.aborted)
+            abort();
+        else
+            signal.addEventListener('abort', abort, { once: true });
+        operation.then((value) => {
+            signal.removeEventListener('abort', abort);
+            resolve(value);
+        }, (error) => {
+            signal.removeEventListener('abort', abort);
+            reject(error);
+        });
     });
 }
 async function dispatch(lifecycle, input, context) {

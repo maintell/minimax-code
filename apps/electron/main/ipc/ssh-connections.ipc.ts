@@ -1,6 +1,6 @@
 import { ipcMain } from "electron";
 import { getCategoryLogger } from "../utils/logger";
-import { setSshDiagnosticSink, shouldEnableSshDiagnostics } from "../modules/ssh-runtime/diagnostics";
+import { setSshDiagnosticSink, shouldIncludeDetailedSshOutput } from "../modules/ssh-runtime/diagnostics";
 import { resolveSshRuntimeEnvironment } from "../modules/ssh-runtime/ssh-command";
 import { IPC_CHANNELS } from "../config/constants";
 import { isSafeSshHost } from "../modules/ssh-runtime/config";
@@ -10,9 +10,9 @@ import { discoverSshHosts } from "../modules/ssh-runtime/host-discovery";
 import { hostKeyConfirmation } from "../modules/ssh-runtime/host-key-dialog.js";
 import { createPersistentSshProjectRepository } from "../modules/ssh-runtime/project-repository";
 export function setupSshConnectionsIPC(options = {}) {
-    setSshDiagnosticSink(shouldEnableSshDiagnostics(resolveSshRuntimeEnvironment().buildEnv)
-        ? getCategoryLogger('main', 'ssh-diagnostics')
-        : null);
+    setSshDiagnosticSink(getCategoryLogger('main', 'ssh-diagnostics'), {
+        detailedOutput: shouldIncludeDetailedSshOutput(resolveSshRuntimeEnvironment().buildEnv),
+    });
     const logger = getCategoryLogger('archon', 'ssh-connections');
     const pending = new Map();
     const manualProbes = new Map();
@@ -217,6 +217,12 @@ export function setupSshConnectionsIPC(options = {}) {
         }
         return service.setupCli(alias);
     });
+    ipcMain.handle(IPC_CHANNELS.SSH_CONNECTIONS_RESTART_SERVICE, (_event, alias, force) => {
+        if (typeof alias !== 'string' || !isSafeSshHost(alias)) {
+            return Promise.resolve({ success: false, error: 'invalid_input' });
+        }
+        return service.restartService(alias, force === true);
+    });
     ipcMain.handle(IPC_CHANNELS.SSH_CONNECTIONS_LIST_DIRECTORIES, async (_event, alias, path) => {
         if (typeof alias !== 'string' || typeof path !== 'string') {
             return {
@@ -231,7 +237,22 @@ export function setupSshConnectionsIPC(options = {}) {
 }
 function createSshConnectionsService(repository = createPersistentSshConnectionRepository(), projects = createPersistentSshProjectRepository(), onCliSetupVerified, getReadyProbe, transport = {}) {
     const lifecycle = new SshConnectionService(repository, undefined, projects, onCliSetupVerified, getReadyProbe, transport.connectHost && transport.disconnectHost
-        ? { connectHost: transport.connectHost, disconnectHost: transport.disconnectHost }
+        ? {
+            connectHost: transport.connectHost,
+            disconnectHost: transport.disconnectHost,
+            ...(transport.suspendHost && transport.resumeHost
+                ? {
+                    suspendHost: transport.suspendHost,
+                    resumeHost: transport.resumeHost,
+                    ...(transport.cancelSuspendHost
+                        ? { cancelSuspendHost: transport.cancelSuspendHost }
+                        : {}),
+                }
+                : {}),
+            ...(transport.prepareHostRestart
+                ? { prepareHostRestart: transport.prepareHostRestart }
+                : {}),
+        }
         : undefined);
     return {
         list: () => Promise.resolve(lifecycle.list()),
@@ -244,7 +265,9 @@ function createSshConnectionsService(repository = createPersistentSshConnectionR
         getOperationStates: async () => lifecycle.operations.snapshot(),
         onOperationState: (listener) => lifecycle.operations.subscribe(listener),
         observeRuntimeSnapshot: (alias, snapshot, probe) => lifecycle.observeRuntimeSnapshot(alias, snapshot, probe),
+        repairDedicatedServer: (alias, options) => lifecycle.repairDedicatedServer(alias, options),
         setupCli: (alias) => lifecycle.setupCli(alias),
+        restartService: (alias, force) => lifecycle.restartService(alias, { force: force === true }),
         listDirectories: async (alias, path) => {
             const connection = repository.get(alias);
             if (!connection?.enabled) {

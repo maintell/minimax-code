@@ -1,6 +1,7 @@
 import { lstat, readdir, realpath } from 'node:fs/promises';
 import path from 'node:path';
 import { mcpServerLaunchConfig } from '../../mcp/config.js';
+import { APPEARANCE_PACKAGE_SIZE_LIMITS } from '../appearance/size-limits.js';
 import { readAgentPluginPackage } from './agent-plugin-reader.js';
 import { readCompatiblePluginPackage } from './compatibility-reader.js';
 import { canonicalizePluginRoot, pluginPathExists } from './filesystem.js';
@@ -19,7 +20,18 @@ export function hasSupportedCapability(plugin) {
         (plugin.hooks?.length ?? 0) > 0 ||
         (plugin.agents?.length ?? 0) > 0 ||
         Boolean(plugin.miniapp) ||
-        Boolean(plugin.extension));
+        Boolean(plugin.extension) ||
+        Boolean(plugin.appearance));
+}
+/**
+ * Size limits for reading and digesting a package. A package whose appearance declaration is
+ * valid as a whole gets `APPEARANCE_PACKAGE_SIZE_LIMITS`, also when every item of it was dropped:
+ * the items are judged one by one (spec 1.6), not by the package scan. An invalid declaration
+ * never widens the limits. `undefined` keeps the contract defaults. The official archive path
+ * decides by the same condition (`parsePluginArchive`).
+ */
+export function pluginPackageSizeLimits(plugin) {
+    return plugin.appearanceDeclarationValid ? APPEARANCE_PACKAGE_SIZE_LIMITS : undefined;
 }
 export function readMiniMaxPlugin(packageRoot, options) {
     return readMiniMaxPluginPackage(packageRoot, options);
@@ -189,10 +201,12 @@ async function detectLocalPluginPackage(rootPath, root, dataDir = path.dirname(p
 }
 async function digestScannedPackage(pluginPackage, options = {}) {
     const miniapp = pluginPackage.miniapp;
+    const sizeLimits = pluginPackageSizeLimits(pluginPackage);
     if (miniapp) {
         const hasStdioMcp = pluginPackage.mcpServers.some((server) => server.resolvedServer.transport.type === 'stdio');
         const digests = await computeMiniAppPackageDigests(pluginPackage.rootPath, miniapp.artifacts, {
             ...options,
+            ...(sizeLimits ? { sizeLimits } : {}),
             includeOrdinaryContentDigest: hasStdioMcp,
         });
         return {
@@ -210,6 +224,7 @@ async function digestScannedPackage(pluginPackage, options = {}) {
     }
     const { contentDigest } = await computePluginDirectoryDigest(pluginPackage.rootPath, {
         pathPolicy: pluginPackage.manifestKind === 'MINIMAX' ? 'minimax-portable' : 'agent-plugin',
+        ...(sizeLimits ? { sizeLimits } : {}),
         ...options,
     });
     return { plugin: withoutMiniAppContribution(pluginPackage), contentDigest };

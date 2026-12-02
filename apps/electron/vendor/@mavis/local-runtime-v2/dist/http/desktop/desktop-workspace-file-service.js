@@ -2,6 +2,15 @@ import { Buffer } from 'node:buffer';
 import { HTTPException } from 'hono/http-exception';
 import { DesktopModelProviderServiceBase } from './desktop-model-provider-service-base.js';
 const LOCAL_RUNTIME_ORIGIN = 'http://local-runtime.test';
+function chunkedUploadRequiresV2() {
+    return new HTTPException(501, {
+        res: new Response(JSON.stringify({
+            code: 501,
+            key: 'NOT_IMPLEMENTED',
+            message: 'Chunked upload requires Runtime V2.',
+        }), { status: 501, headers: { 'Content-Type': 'application/json' } }),
+    });
+}
 /** Thin DesktopService adapter over the existing /mavis/api/file and /fs facades. */
 export class DesktopWorkspaceFileServiceBase extends DesktopModelProviderServiceBase {
     async watchWorkspaceFiles(_ctx, _req) {
@@ -13,6 +22,19 @@ export class DesktopWorkspaceFileServiceBase extends DesktopModelProviderService
     }
     async getWorkspaceFileMetadata(_ctx, _req) {
         throw new HTTPException(501, { message: 'Workspace file metadata requires Runtime V2.' });
+    }
+    // Chunked upload is served only by the V2 workspace file controller.
+    async beginWorkspaceFileUpload() {
+        throw chunkedUploadRequiresV2();
+    }
+    async appendWorkspaceFileUpload() {
+        throw chunkedUploadRequiresV2();
+    }
+    async commitWorkspaceFileUpload() {
+        throw chunkedUploadRequiresV2();
+    }
+    async abortWorkspaceFileUpload() {
+        throw chunkedUploadRequiresV2();
     }
     async listWorkspaceFileTree(_ctx, req) {
         if (req.cursor !== undefined ||

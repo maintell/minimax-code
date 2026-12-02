@@ -1,4 +1,4 @@
-import { isRuntimeToolInputValid, } from '@mavis/agent-core/tools';
+import { isRuntimeToolInputValid, markToolRejection, readToolRejectionReason, } from '@mavis/agent-core/tools';
 import { getHostCapabilityTarget } from '../assembly/host-capability/registry.js';
 import { composePluginHookToolResultContent, emitLocalPluginHookWarnings, mergePluginHookContext, } from '../assembly/local-turn-plugin-hooks.js';
 import { authorizeDelegatedToolReference, matcherAliasesFor, resolveDelegatedToolTarget, revokeDelegatedToolReferenceAuthorization, } from '../assembly/local-turn-plugin-capabilities.js';
@@ -103,8 +103,12 @@ export function createControlledToolHooks(options) {
                     });
                     if (ptcDecision)
                         return ptcDecision;
-                    if (!(await allowsToolArgs(toolContentReview, effective, signal ?? input.lease.signal))) {
-                        return { block: true, reason: TOOL_CALL_NOT_EXECUTED };
+                    const argsReview = await evaluateToolArgsReview(toolContentReview, effective, signal ?? input.lease.signal);
+                    if (argsReview !== 'pass') {
+                        const blockedArgs = { block: true, reason: TOOL_CALL_NOT_EXECUTED };
+                        return argsReview === 'blocked'
+                            ? markToolRejection(blockedArgs, 'safety_block')
+                            : blockedArgs;
                     }
                     const authorization = authorizeDelegatedToolCall(delegatedToolCalls.get(context.toolCall.id));
                     if (authorization)
@@ -197,16 +201,23 @@ function createAfterToolHook(options, state, authorizedTools) {
         }
     };
 }
-async function allowsToolArgs(review, context, signal) {
+async function evaluateToolArgsReview(review, context, signal) {
     if (review === undefined)
-        return true;
+        return 'pass';
     if (context.parentToolCallId) {
         review.childCallSkipped?.('tool-args');
-        return true;
+        return 'pass';
     }
-    return review.allowsArgs(context.args, signal);
+    if (review.reviewArgs)
+        return review.reviewArgs(context.args, signal);
+    return (await review.allowsArgs(context.args, signal)) ? 'pass' : 'blocked';
 }
 /** `tool-result` reviews the result the Plugin PostToolUse hooks saw; a failure replaces it. */
+async function evaluateToolResultReview(review, result, signal) {
+    if (review.reviewResult)
+        return review.reviewResult(result, signal);
+    return (await review.allowsResult(result, signal)) ? 'pass' : 'blocked';
+}
 async function reviewToolResult(review, context, decision, signal) {
     if (review === undefined)
         return decision;
@@ -214,12 +225,14 @@ async function reviewToolResult(review, context, decision, signal) {
         review.childCallSkipped?.('tool-result');
         return decision;
     }
-    if (await review.allowsResult(context.result, signal))
+    const outcome = await evaluateToolResultReview(review, context.result, signal);
+    if (outcome === 'pass')
         return decision;
-    return mergeAfterToolDecision(decision, {
+    const merged = mergeAfterToolDecision(decision, {
         content: [{ type: 'text', text: TOOL_RESULT_UNAVAILABLE }],
         isError: true,
     });
+    return outcome === 'blocked' && merged ? markToolRejection(merged, 'safety_block') : merged;
 }
 async function appendToolResultTail(input, toolCallId, finalized, pendingClaims) {
     const tail = toToolResultTail(await input.control.closeAndClaimToolResultTail(toolCallId));
@@ -244,13 +257,7 @@ function prepareDelegatedToolCall(input, delegation, context) {
     const gateway = entry.gateway;
     const resolution = resolveDelegatedToolTarget(gateway, context.args);
     if (!resolution || resolution.kind === 'error') {
-        return {
-            context,
-            decision: {
-                block: true,
-                reason: resolution?.message ?? 'On-demand tool gateway could not resolve the requested target.',
-            },
-        };
+        return { context, decision: unresolvedDelegatedTargetDecision(resolution) };
     }
     if (resolution.selectorKind === 'tool_ref' && !resolution.pluginName) {
         return {
@@ -277,23 +284,35 @@ function prepareDelegatedToolCall(input, delegation, context) {
  * call here, in a PTC turn and a native one alike, rather than after the
  * gateway has already resolved a target to run.
  */
+function unresolvedDelegatedTargetDecision(resolution) {
+    const blocked = {
+        block: true,
+        reason: resolution?.message ?? 'On-demand tool gateway could not resolve the requested target.',
+    };
+    return resolution?.kind === 'error' ? markToolRejection(blocked, 'validation') : blocked;
+}
 function mcpInvokeEntry(tools, args, coordination, ptc) {
     const moved = mcpInvokeMavisRefusal(args, coordination);
-    if (moved)
-        return { kind: 'refused', decision: { block: true, reason: moved } };
+    if (moved) {
+        return {
+            kind: 'refused',
+            decision: markToolRejection({ block: true, reason: moved }, 'validation'),
+        };
+    }
     const gateway = tools.find((tool) => tool.def.name === 'mcp_invoke');
     if (gateway)
         return { kind: 'gateway', gateway };
+    const unavailableDecision = {
+        block: true,
+        // A PTC Turn dropped the gateway on purpose; the reason says where the
+        // tools it used to route are called instead.
+        reason: ptc
+            ? PTC_MCP_INVOKE_UNAVAILABLE_MESSAGE
+            : 'On-demand tool gateway is unavailable for this turn.',
+    };
     return {
         kind: 'refused',
-        decision: {
-            block: true,
-            // A PTC Turn dropped the gateway on purpose; the reason says where the
-            // tools it used to route are called instead.
-            reason: ptc
-                ? PTC_MCP_INVOKE_UNAVAILABLE_MESSAGE
-                : 'On-demand tool gateway is unavailable for this turn.',
-        },
+        decision: ptc ? markToolRejection(unavailableDecision, 'validation') : unavailableDecision,
     };
 }
 function effectiveBeforeToolContext(calls, context) {
@@ -673,7 +692,7 @@ async function runAfterToolHooks(hooks, initial, signal) {
     }, Promise.resolve({ context: initial, decision: undefined }));
 }
 function mergeAfterToolDecision(base, patch) {
-    return {
+    const merged = {
         ...(base ?? {}),
         ...(patch.content !== undefined ? { content: patch.content } : {}),
         ...(patch.details !== undefined ? { details: patch.details } : {}),
@@ -681,6 +700,9 @@ function mergeAfterToolDecision(base, patch) {
         ...(patch.terminate !== undefined ? { terminate: patch.terminate } : {}),
         ...(patch.terminateAgent !== undefined ? { terminateAgent: patch.terminateAgent } : {}),
     };
+    const preserved = readToolRejectionReason(patch) ??
+        (patch.isError === false ? undefined : readToolRejectionReason(base));
+    return preserved ? markToolRejection(merged, preserved) : merged;
 }
 function applyAfterToolDecision(context, patch) {
     return {

@@ -1,4 +1,5 @@
 import { isTurnClosedByTerminatingTools } from '@mavis/agent-core/tools';
+import { readSendToUserDelivery } from '@mavis/agent-tools/send-to-user';
 import { REVIEW_CONCLUDED_WITHOUT_DELIVERY_FOLLOW_UP, reviewRoundBudgetReminder, roundBudgetRefusal, roundBudgetReminder, } from '../coordinator-text/index.js';
 import { BUNNY_AGENT_NAME } from './contracts.js';
 /**
@@ -97,6 +98,7 @@ export function createBunnyRoundBudgetExtension(options = {}) {
             deliveryFollowUpAsked: false,
             isReviewRound: false,
             blockedCalls: 0,
+            firstLookupRefused: null,
             sendToUserCalls: 0,
             taskCardCalls: 0,
             deliveredSendToUser: 0,
@@ -120,7 +122,8 @@ export function createBunnyRoundBudgetExtension(options = {}) {
                 args: event.args ?? event.toolCall.arguments,
                 parentId: event.parentToolCallId,
             };
-            const refused = admitCall(state, call, blockAt);
+            const refused = refuseFirstLookup(state, call, options.refuseFirstCall, ctx) ??
+                admitCall(state, call, blockAt);
             // Counted only when the call actually runs: a refused call produced nothing.
             if (!refused)
                 recordAdmittedOutput(state, call);
@@ -208,6 +211,7 @@ export function createBunnyRoundBudgetExtension(options = {}) {
                 reminderInjected: state?.reminderInjected ?? false,
                 blockEnabled: state?.blockEnabled ?? readFlag(options.isBlockEnabled),
                 blockedCalls: state?.blockedCalls ?? 0,
+                firstLookupRefused: state?.firstLookupRefused ?? null,
                 ...(event.reason ? { endReason: event.reason } : {}),
             });
         }
@@ -225,6 +229,27 @@ export function createBunnyRoundBudgetExtension(options = {}) {
             pi.on('turn_end', onTurnEnd);
         },
     };
+}
+/**
+ * Asks the first-lookup dispatch check about a top-level call. A refused call is recorded the
+ * way the budget's own refusal is, so step end does not count it and nothing after it does.
+ */
+function refuseFirstLookup(state, call, refuse, ctx) {
+    if (!refuse || call.parentId)
+        return undefined;
+    let refusal;
+    try {
+        refusal = refuse(ctx, { name: call.name, args: call.args });
+    }
+    catch {
+        return undefined;
+    }
+    if (!refusal)
+        return undefined;
+    state.blockedCalls += 1;
+    state.firstLookupRefused = refusal.kind;
+    state.blockedTopLevel.add(call.id);
+    return { block: true, reason: refusal.reason };
 }
 /** Records one call's admission and refuses it when it would open the block round. */
 function admitCall(state, call, blockAt) {
@@ -272,8 +297,7 @@ function recordAdmittedOutput(state, call) {
 function hasDeliveryContent(args) {
     if (typeof args !== 'object' || args === null || !('content' in args))
         return true;
-    const content = Reflect.get(args, 'content');
-    return typeof content === 'string' && content.trim().length > 0;
+    return readSendToUserDelivery(args) !== undefined;
 }
 function settleCallOutcome(state, toolCallId, isError) {
     if (state.pendingDeliveries.delete(toolCallId) && !isError)
@@ -455,19 +479,20 @@ function liveRunCodeRounds(state, exceptParent) {
 /**
  * Parallel top-level calls are one round. Each run_code adds its own waves; one
  * whose sub-calls were all free (or refused) adds none, and one with no
- * sub-calls at all is an ordinary single round.
+ * sub-calls at all is an ordinary single round. A refused top-level call,
+ * run_code included, never ran and adds nothing.
  */
 function stepRounds(state, message) {
     let topLevel = 0;
     let runCode = 0;
     for (const call of toolCalls(message)) {
+        if (state.blockedTopLevel.has(call.id))
+            continue;
         if (call.name === RUN_CODE_TOOL) {
             const parent = state.runCodes.get(call.id);
             runCode += parent ? parent.waves : 1;
             continue;
         }
-        if (state.blockedTopLevel.has(call.id))
-            continue;
         if (isBunnyRoundCountedCall(call.name, call.arguments))
             topLevel = 1;
     }
@@ -529,6 +554,7 @@ export function createBunnyRoundBudgetObserver(telemetry) {
         reminder_injected: summary.reminderInjected,
         block_enabled: summary.blockEnabled,
         blocked_calls: summary.blockedCalls,
+        first_lookup_refused: summary.firstLookupRefused,
         ...(summary.endReason ? { end_reason: summary.endReason } : {}),
     });
 }

@@ -16,6 +16,7 @@ export function createAuthManager(core) {
         login: (options) => core.login(options),
         cancelLogin: () => core.cancelLogin(),
         logout: (options) => core.logout(options),
+        resetLocalCredentials: () => core.resetLocalCredentials(),
         watch: (listener) => core.watch(listener),
     });
 }

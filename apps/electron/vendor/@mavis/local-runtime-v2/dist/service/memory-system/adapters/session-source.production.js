@@ -33,6 +33,7 @@ export function createProductionSessionSystemPort(deps) {
             const projectId = await deps.projects.getSessionProjectId(sessionId);
             const project = projectId === undefined ? undefined : await deps.projects.getById(projectId);
             const agentName = session.agentName.trim();
+            const memoryPolicy = await effectiveMemoryPolicy(session, deps.memoryRecallOff);
             return {
                 status: 'found',
                 sessionId,
@@ -43,7 +44,7 @@ export function createProductionSessionSystemPort(deps) {
                 createdAtMs: session.createdAtMs,
                 updatedAtMs: session.updatedAtMs,
                 rootConversation: isUserConversation(session),
-                ...(session.memoryPolicy ? { memoryPolicy: session.memoryPolicy } : {}),
+                ...(memoryPolicy ? { memoryPolicy } : {}),
             };
         },
         getSessionHistory(input) {
@@ -103,6 +104,27 @@ export function createProductionSessionSystemPort(deps) {
                 ...(page.nextCursor ? { nextCursor: page.nextCursor } : {}),
             };
         },
+    };
+}
+/**
+ * 会话自身的记忆策略；开发版 System Prompt 覆盖关闭记忆时把召回视为关闭（写入不变）。
+ * 读覆盖失败时沿用会话原值，不影响 Turn。
+ */
+async function effectiveMemoryPolicy(session, memoryRecallOff) {
+    let off = false;
+    try {
+        off = (await memoryRecallOff?.(session)) === true;
+    }
+    catch {
+        off = false;
+    }
+    if (!off)
+        return session.memoryPolicy;
+    return {
+        recallLocked: false,
+        ...session.memoryPolicy,
+        writeEnabled: session.memoryPolicy?.writeEnabled !== false,
+        recallEnabled: false,
     };
 }
 /**

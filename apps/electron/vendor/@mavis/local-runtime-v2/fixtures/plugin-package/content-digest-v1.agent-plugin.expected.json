@@ -1,0 +1,107 @@
+{
+  "contractVersion": 1,
+  "pathPolicy": "agent-plugin",
+  "enforceWindowsNames": true,
+  "cases": [
+    {
+      "name": "agent-plugin-non-ascii-paths",
+      "valid": true,
+      "contentDigest": "sha256-tree-v1:b4d6b219127941f797d18230d8ac911e96fe9e79ce5c1a527b4c450c5ae1901e",
+      "fileCount": 2,
+      "totalBytes": 86
+    },
+    {
+      "name": "agent-plugin-nfd-path",
+      "valid": true,
+      "contentDigest": "sha256-tree-v1:b5c6c2c361be2101ef88bcc2f3e8aa26506291dfa4dcd5ce61abfa6c78b0496e",
+      "fileCount": 1,
+      "totalBytes": 79
+    },
+    {
+      "name": "agent-plugin-nfc-path",
+      "valid": true,
+      "contentDigest": "sha256-tree-v1:b5c6c2c361be2101ef88bcc2f3e8aa26506291dfa4dcd5ce61abfa6c78b0496e",
+      "fileCount": 1,
+      "totalBytes": 79
+    },
+    {
+      "name": "agent-plugin-spaces-and-punctuation",
+      "valid": true,
+      "contentDigest": "sha256-tree-v1:fba4b3c76df0a84e2a2d80ccfc46ca1d3924f700c1ce2ed02b82b5a814003eca",
+      "fileCount": 4,
+      "totalBytes": 8
+    },
+    {
+      "name": "agent-plugin-long-s-is-not-folded",
+      "valid": true,
+      "contentDigest": "sha256-tree-v1:567fd0bff25e91c8b8aca0220d5df7abf18969db5615331c36a74993628b4ffd",
+      "fileCount": 2,
+      "totalBytes": 4
+    },
+    {
+      "name": "agent-plugin-nfd-nfc-collision",
+      "valid": false,
+      "error": "CASE_COLLISION"
+    },
+    {
+      "name": "agent-plugin-final-sigma-collision",
+      "valid": false,
+      "error": "CASE_COLLISION"
+    },
+    {
+      "name": "agent-plugin-dotted-capital-i-collision",
+      "valid": false,
+      "error": "CASE_COLLISION"
+    },
+    {
+      "name": "agent-plugin-kelvin-sign-collision",
+      "valid": false,
+      "error": "CASE_COLLISION"
+    },
+    {
+      "name": "agent-plugin-windows-question-mark",
+      "valid": false,
+      "error": "HOST_PATH_UNSUPPORTED"
+    },
+    {
+      "name": "agent-plugin-windows-colon",
+      "valid": false,
+      "error": "HOST_PATH_UNSUPPORTED"
+    },
+    {
+      "name": "agent-plugin-windows-angle-pipe-quote-star",
+      "valid": false,
+      "error": "HOST_PATH_UNSUPPORTED"
+    },
+    {
+      "name": "agent-plugin-windows-trailing-dot",
+      "valid": false,
+      "error": "HOST_PATH_UNSUPPORTED"
+    },
+    {
+      "name": "agent-plugin-windows-trailing-space",
+      "valid": false,
+      "error": "HOST_PATH_UNSUPPORTED"
+    },
+    {
+      "name": "agent-plugin-windows-reserved-with-extension",
+      "valid": false,
+      "error": "WINDOWS_RESERVED_PATH"
+    },
+    {
+      "name": "agent-plugin-windows-reserved-lowercase-directory",
+      "valid": false,
+      "error": "WINDOWS_RESERVED_PATH"
+    },
+    {
+      "name": "agent-plugin-windows-reserved-multi-extension",
+      "valid": false,
+      "error": "WINDOWS_RESERVED_PATH"
+    },
+    {
+      "name": "agent-plugin-windows-reserved-com",
+      "valid": false,
+      "error": "WINDOWS_RESERVED_PATH"
+    }
+  ]
+}

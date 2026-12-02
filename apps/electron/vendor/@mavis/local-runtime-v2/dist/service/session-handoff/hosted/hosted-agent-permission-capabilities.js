@@ -25,6 +25,7 @@ function toHostedPermissionDecision(decision) {
         ...(decision.executionPlan ? { executionPlan: decision.executionPlan } : {}),
         ...(decision.hookAutoApprovalEligible === true ? { hookAutoApprovalEligible: true } : {}),
         ...(decision.permissionMode ? { permissionMode: decision.permissionMode } : {}),
+        ...(decision.askSource ? { askSource: decision.askSource } : {}),
     };
 }
 export function createHostedAgentPermissionCapabilities(host) {
@@ -86,8 +87,7 @@ export function createHostedAgentPermissionCapabilities(host) {
                         : {}),
                     ...(input.stopPtcOnDeny ? { stopPtcOnDeny: true } : {}),
                     ...(origin ? { origin } : {}),
-                    ...(input.permissionMode ? { permissionMode: input.permissionMode } : {}),
-                    ...(input.sessionKind ? { sessionKind: input.sessionKind } : {}),
+                    ...approvalMetricLabels(input),
                 }, input.signal);
             },
         },
@@ -107,6 +107,13 @@ export function createHostedAgentPermissionCapabilities(host) {
                     .permissionService.clearPluginHookSessionPermissions(sessionId);
             },
         },
+    };
+}
+function approvalMetricLabels(input) {
+    return {
+        ...(input.permissionMode ? { permissionMode: input.permissionMode } : {}),
+        ...(input.sessionKind ? { sessionKind: input.sessionKind } : {}),
+        ...(input.askSource ? { askSource: input.askSource } : {}),
     };
 }
 async function checkAssignmentPermission(host, ctx, request) {
@@ -154,6 +161,8 @@ async function checkAssignmentPermission(host, ctx, request) {
         // that dispatch into the same project, exactly as a `mavis` rule did.
         ruleContents: [`${request.toolName}(${pattern})`],
         ruleMatchers: [{ kind: 'command', pattern }],
+        permissionMode: mode,
+        askSource: 'assignment_project',
     };
 }
 function assignmentProjectError(error) {
@@ -201,6 +210,7 @@ function permissionOrigin(channelContext) {
         platform: channelContext.platform,
         clientName: channelContext.clientName,
         chatId: channelContext.chatId,
+        ...(channelContext.chatType?.trim() ? { chatType: channelContext.chatType } : {}),
         ...(channelContext.threadId?.trim() ? { threadId: channelContext.threadId } : {}),
     };
 }

@@ -106,8 +106,10 @@ let LocalAskUserTool = (() => {
             }
             if ('responseMode' in result)
                 return v2Result(result);
-            // Legacy questionnaire (CLI/TUI runtime, IM Turn, feature-enable): unchanged
-            // turn-ending protocol; the answer arrives later as a user message.
+            // Legacy questionnaire (CLI/TUI runtime, feature-enable): unchanged
+            // turn-ending protocol; the answer arrives later as a user message. An
+            // IM-originated Turn inside the Desktop runtime asks a v2 questionnaire like
+            // any other Turn, so it takes the branch above and never terminates.
             const text = `Questionnaire ${result.requestId} is waiting for the local user. Stop this turn until the user replies.`;
             return {
                 tool_name: LocalAskUserToolDef.name,

@@ -1,3 +1,4 @@
+import { createTaskSuggestionCapability } from './suggestions/index.js';
 import { SessionTitleReviewService, } from './sessions/title/session-title-review-service.js';
 import path, { join } from 'node:path';
 import { deleteLegacyDaemonSessionMessages } from '../../infra/legacy-db/cleanup.js';
@@ -12,6 +13,7 @@ import { createSessionFileSyncRepository } from './files/repo/file-syncs.js';
 import { createHistoryPersistenceRepository, createLegacyHistorySourceReader, LegacyOpencodeImporter, } from './legacy-migration/index.js';
 import { createLegacySessionMigrationRepository } from './legacy-migration/repo/migration-repository.js';
 import { createReleasedSessionHistoryReader, createSessionHistoryActivity, createSessionHistoryIoLane, createSessionHistoryLocationResolver, createSessionSystemCanonicalHistoryProvider, createSessionHistoryMutationAdapter, createSessionRewindCapability, ConversationActionProjectionService, MessageQueryService, SessionSourceQueryService, SessionInputSummaryService, UserMessageCommitService, } from './messages/index.js';
+import { createHistoryMutationReceiptRetentionPolicy } from './retention/history-mutation-receipt-retention.js';
 import { createMessageRepository } from './messages/repo/drizzle.js';
 import { MessageWriteObservers, } from './messages/repo/write-observers.js';
 import { createSessionSourceProjectionRepository } from './messages/repo/source-query.js';
@@ -48,7 +50,8 @@ import { recordCommittedPiUsage } from './usage/pi-usage.js';
 import { SessionUsageService } from './usage/service.js';
 import { createSessionUsageCommitSignal } from './usage/commit-signal.js';
 import { SessionLlmCallReportStore, SessionReportService } from '@mavis/session-report';
-import { createSessionStorageRetention } from './storage-retention.js';
+import { createLegacyHistoryRetentionPolicy } from './retention/legacy-history-retention.js';
+import { createTurnDiffRetentionPolicy, } from './retention/turn-diff-retention.js';
 import { formatRuntimeModelIdentity } from '../model-system/index.js';
 import { repairRootProjectHistory, } from './_migration-root-project-history-repair.js';
 import { repairLegacyDefaultProjectHistory, } from './projects/legacy-default-project-history-repair.js';
@@ -116,7 +119,7 @@ export function initializeSessionSystem(options) {
         resolveModel: options.resolveQueueModel,
     });
     const queryCollapseState = createQueryCollapseState({ db: options.db, nowMs });
-    const { canonicalHistory, historyMutation, historyPersistence, llmCalls, reporting } = createSessionHistoryCapabilities(options, sessions, historyLocations, nowMs);
+    const { canonicalHistory, historyMutation, historyPersistence, ioLane, llmCalls, reporting } = createSessionHistoryCapabilities(options, sessions, historyLocations, nowMs);
     const { legacy, onLegacyCleanupError } = createLegacySessionCapabilities({
         options,
         migrations: legacyMigrations,
@@ -127,7 +130,7 @@ export function initializeSessionSystem(options) {
     });
     const query = new MessageQueryService({ messages, sessions, sideChats, readiness: legacy });
     const stream = new SessionStreamService({ messages: query, nowMs });
-    const storageRetention = createSessionStorageRetention({ ...options.storageRetention, nowMs });
+    const storageRetentionPolicies = createStorageRetentionPolicies(options, ioLane);
     const records = createSessionRecordService({
         options,
         sessions,
@@ -249,12 +252,7 @@ export function initializeSessionSystem(options) {
                 facts: queueFacts,
             }),
         },
-        usage: {
-            repository: usage,
-            service: new SessionUsageService(usage),
-            projector: usageProjector,
-            commits: usageCommits,
-        },
+        usage: createSessionUsageCapability(usage, usageProjector, usageCommits),
         titles,
         titleReviews,
         stream,
@@ -268,10 +266,14 @@ export function initializeSessionSystem(options) {
         llmCalls,
         agentProjection,
         queryCollapse: { state: queryCollapseState },
+        taskSuggestions: createTaskSuggestionCapability(options.db, nowMs),
         ready: createSessionSystemReadyHandler(options, queryCollapseState),
-        runStorageMaintenance: () => storageRetention.run(),
+        storageRetentionPolicies,
         close: createSessionSystemCloser([titles, titleReviews], stream, artifactCatalog, coordinatorOwnership.roster),
     };
+}
+function createSessionUsageCapability(repository, projector, commits) {
+    return { repository, service: new SessionUsageService(repository), projector, commits };
 }
 function createSessionProjectRepository(options) {
     const surfaces = options.agentSurfaces;
@@ -461,7 +463,15 @@ function createSessionHistoryCapabilities(options, sessions, locations, nowMs) {
         onRewindCommitted: (input) => llmCalls.pruneAfterRewind({ sessionId: input.sessionId }),
         onForkCommitted: (input) => llmCalls.copySnapshotCompanions(input),
     });
-    return { canonicalHistory, historyMutation, historyPersistence, llmCalls, reporting };
+    return { canonicalHistory, historyMutation, historyPersistence, ioLane, llmCalls, reporting };
+}
+/** Session-owned storage retention; the Runtime runner applies config, limits and metrics. */
+function createStorageRetentionPolicies(options, ioLane) {
+    return [
+        ...(options.storageRetention ? [createTurnDiffRetentionPolicy(options.storageRetention)] : []),
+        createHistoryMutationReceiptRetentionPolicy({ dataDir: options.dataDir, ioLane }),
+        createLegacyHistoryRetentionPolicy({ db: options.db, dataDir: options.dataDir }),
+    ];
 }
 function queueRuntimeOwnerOptions(identity) {
     if (!identity)
@@ -482,6 +492,7 @@ function createSessionDeletionCapability(deletionGate, turnAdmission) {
     return {
         begin: (sessionId) => deletionGate.begin(sessionId),
         complete: (sessionId) => deletionGate.complete(sessionId),
+        isDeleting: (sessionId) => deletionGate.isDeleting(sessionId),
         turnAdmission,
     };
 }

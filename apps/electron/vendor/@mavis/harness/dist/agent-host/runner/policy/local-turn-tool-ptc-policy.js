@@ -1,6 +1,7 @@
 import { getMcpInvokeRegistries } from '@mavis/agent-tools/mcp-disclosure';
 import { BUNNY_SPACE_TOOL_NAMES, PTC_TOP_LEVEL_NAMESPACED_TOOL_NAMES, } from '@mavis/agent-tools/namespaced-tools';
 import { normalizeMavisCommand, ptcMavisChildToolName, ptcMavisRunCodeCall, readPtcMavisChildTarget, } from '@mavis/agent-tools/ptc';
+import { TASK_SUGGESTION_TOOL_NAME } from '@mavis/shared/task-suggestions';
 const PTC_DIRECT_ONLY_TOOL_NAMES = new Set([
     'ask_user',
     // Bunny's user channel: the display projection rewrites its top-level calls,
@@ -8,6 +9,7 @@ const PTC_DIRECT_ONLY_TOOL_NAMES = new Set([
     'send_to_user',
     // Bunny's ledger writes stay top-level calls in history, like its other product writers.
     'working_state',
+    TASK_SUGGESTION_TOOL_NAME,
     // A namespaced tool this Turn promotes out of the deferred registry: it is
     // listed at the top level under its own name and called directly, so neither
     // mcp_invoke nor run_code is the place for it. The Turn's loading plan keeps

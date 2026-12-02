@@ -60,7 +60,15 @@ export function resolveWakeReplyRoute(input) {
  * the desktop and the caller logs why.
  */
 export function incompleteReplyAddress(input) {
-    const channel = readRecord(assignmentAddress(input)) ?? readRecord(wakeAddress(input));
+    return missingReplyAddressFields(assignmentAddress(input) ?? wakeAddress(input));
+}
+/**
+ * The fields a stored chat address is missing before a reply can go there; undefined when it
+ * is complete or is no address at all. The one rule every Bunny reply address is checked by,
+ * whether it rides on a Turn's origin or is read from a task's stored `originChannel`.
+ */
+export function missingReplyAddressFields(value) {
+    const channel = readRecord(value);
     if (!channel)
         return undefined;
     const missing = REPLY_ADDRESS_FIELDS.filter((key) => !readString(channel, key));
@@ -104,7 +112,7 @@ const REPLY_ADDRESS_FIELDS = ['platform', 'chatType', 'chatId', 'senderId', 'cli
  * the caller says that message is the one being answered. Assignment reports
  * and schedule runs leave it out and keep their unquoted send.
  */
-function readReplyAddress(value, options = {}) {
+export function readReplyAddress(value, options = {}) {
     const channel = readRecord(value);
     if (!channel)
         return undefined;

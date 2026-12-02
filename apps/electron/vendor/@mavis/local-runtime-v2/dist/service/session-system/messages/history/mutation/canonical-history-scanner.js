@@ -55,17 +55,26 @@ export async function scanCanonicalHistoryArtifacts(paths, files = createCanonic
         ? new Map()
         : undefined;
     const read = new Map();
+    // Revisions the streaming pass already checked against the parent pointer, so the lineage
+    // rules do not hash the same records a second time.
+    const verified = new Map();
     const pointers = createParentPointerIndex(paths.snapshotsPath);
-    const lineage = await resolveSnapshotLineage(activeBase.records, names, pointers.codec, async (entry) => {
-        const scanned = await streamSnapshotArtifact({
-            path: entry.path,
-            revision: pointers.revisionOf(entry),
-            collectEntries,
-        });
-        read.set(entry, { records: scanned.records, byteLength: scanned.byteLength });
-        if (snapshotEntries && scanned.entries)
-            snapshotEntries.set(entry.fileName, scanned.entries);
-        return scanned.records;
+    const lineage = await resolveSnapshotLineage(activeBase.records, names, pointers.codec, {
+        read: async (entry) => {
+            const revision = pointers.revisionOf(entry);
+            const scanned = await streamSnapshotArtifact({
+                path: entry.path,
+                revision,
+                collectEntries,
+            });
+            read.set(entry, { records: scanned.records, byteLength: scanned.byteLength });
+            if (revision !== undefined)
+                verified.set(entry, revision);
+            if (snapshotEntries && scanned.entries)
+                snapshotEntries.set(entry.fileName, scanned.entries);
+            return scanned.records;
+        },
+        verifiedRevision: (entry) => verified.get(entry),
     });
     const reachable = lineage.chain.map(({ entry, revision }) => {
         const artifact = read.get(entry);
@@ -183,13 +192,14 @@ function createParentPointerIndex(snapshotsPath) {
         revisionOf: (entry) => pointers.get(entry)?.revision,
     };
 }
-async function resolveSnapshotLineage(active, names, codec, readArchive) {
+async function resolveSnapshotLineage(active, names, codec, archives) {
     try {
         return await resolveHistoryLineage({
             active,
             codec,
             listArchives: () => Promise.resolve(names),
-            readArchive,
+            readArchive: archives.read,
+            verifiedRevision: archives.verifiedRevision,
         });
     }
     catch (error) {

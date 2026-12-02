@@ -1,6 +1,6 @@
 import { withLocalRuntimeDb } from './db.js';
 import {} from './database-contracts.js';
-import { pruneExpiredTurnDiffs } from './turn-diff-retention.js';
+import { deleteTerminalTurnToolRows, pruneExpiredTurnDiffs, } from './turn-diff-retention.js';
 import { cloneJson, numericOrZero, parseJson } from './sqlite-persistence-values.js';
 export class SqliteLocalTurnDiffStore {
     dataDir;
@@ -156,6 +156,9 @@ export class SqliteLocalTurnDiffStore {
       `).run(status, Date.now(), sessionId, keepTurnId);
         });
     }
+    async deleteTerminalToolCaptures(sessionId) {
+        this.withDb((db) => deleteTerminalTurnToolRows(db, sessionId));
+    }
     async upsert(record) {
         this.withDb((db) => {
             const updatedAtMs = record.updatedAtMs ?? record.capturedAtMs;
@@ -305,8 +308,8 @@ export class SqliteLocalTurnDiffStore {
             }
         });
     }
-    async pruneExpired(cutoffMs, batchSize) {
-        return this.withDb((db) => pruneExpiredTurnDiffs(db, cutoffMs, batchSize));
+    async pruneExpired(cutoffMs, batchSize, protectedSessionIds) {
+        return this.withDb((db) => pruneExpiredTurnDiffs(db, cutoffMs, batchSize, protectedSessionIds));
     }
     async deleteTurns(sessionId, turnIds) {
         if (turnIds.length === 0)

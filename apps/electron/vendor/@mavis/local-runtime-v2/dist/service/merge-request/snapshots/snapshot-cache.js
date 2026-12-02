@@ -63,8 +63,18 @@ export function summaryOnly(snapshot) {
     delete copy.jobs;
     delete copy.discussions;
     delete copy.description;
+    delete copy.descriptionHtml;
     delete copy.reviewers;
     delete copy.commits;
+    delete copy.pendingComments;
+    if (copy.autoMerge?.pausedForNewCommits !== undefined) {
+        // Read from the activity with details, so a stored summary does not carry it.
+        const autoMerge = {
+            ...copy.autoMerge,
+        };
+        delete autoMerge.pausedForNewCommits;
+        copy.autoMerge = autoMerge;
+    }
     return copy;
 }
 function toCachedSnapshot(entry) {

@@ -3,6 +3,9 @@
  * Bunny's main conversation emits, kept in a bounded window per session in
  * memory. A restart clears it; Session Clio still receives every event.
  */
+import { appendFileSync, mkdirSync } from 'node:fs';
+import path from 'node:path';
+import { getRuntimeBuildEnv } from '@mavis/config';
 /**
  * Events per session kept for reading; older ones are dropped first.
  * @internal Exported only for focused tests.
@@ -111,12 +114,39 @@ const UNPREFIXED_BUNNY_EVENTS = new Set([
 function isBunnyTraceEvent(eventType) {
     return eventType.startsWith('bunny.') || UNPREFIXED_BUNNY_EVENTS.has(eventType);
 }
+/**
+ * Directory a Bunny shadow run sets so the trace outlives the process: every
+ * recorded event is appended to `<dir>/<sessionId>.jsonl` as it happens, with
+ * no window. Only dev and test builds (never inside) honour it, and nothing
+ * else sets it, so a user's runtime keeps the memory-only window.
+ */
+const BUNNY_TRACE_JOURNAL_ENV = 'MAVIS_BUNNY_TRACE_JOURNAL_DIR';
+export function bunnyTraceJournalFromEnv(env = process.env, buildEnv = getRuntimeBuildEnv()) {
+    const dir = env[BUNNY_TRACE_JOURNAL_ENV]?.trim();
+    if (!dir || !['dev', 'test'].includes(buildEnv) || env.__MAVIS_BUILD_INSIDE === 'true') {
+        return undefined;
+    }
+    return (record) => {
+        mkdirSync(dir, { recursive: true });
+        const line = JSON.stringify({
+            seq: record.seq,
+            eventType: record.eventType,
+            sessionId: record.sessionId,
+            ...(record.turnId ? { turnId: record.turnId } : {}),
+            occurredAtMs: record.occurredAtMs,
+            payload: parsedPayload(record.payloadJson),
+        });
+        appendFileSync(path.join(dir, `${record.sessionId.replace(/[^\w.-]/g, '_')}.jsonl`), `${line}\n`);
+    };
+}
 export class BunnyTraceStore {
     nowMs;
+    journal;
     sessions = new Map();
     seq = 0;
-    constructor(nowMs = Date.now) {
+    constructor(nowMs = Date.now, journal) {
         this.nowMs = nowMs;
+        this.journal = journal;
     }
     record(sessionId, event) {
         if (!sessionId || !isBunnyTraceEvent(event.eventType))
@@ -124,15 +154,22 @@ export class BunnyTraceStore {
         const payloadJson = serialize(event.payload);
         const turnId = event.origin?.turnId ?? payloadTurnId(event.payload);
         const window = this.window(sessionId);
-        window.records.push({
+        const record = {
             seq: ++this.seq,
             eventType: event.eventType,
             sessionId,
             ...(turnId ? { turnId } : {}),
             occurredAtMs: this.nowMs(),
             payloadJson,
-        });
+        };
+        window.records.push(record);
         window.bytes += payloadJson.length;
+        try {
+            this.journal?.(record);
+        }
+        catch {
+            // The journal is a shadow-run export; a full disk never changes the Turn.
+        }
         while (window.records.length > BUNNY_TRACE_EVENTS_PER_SESSION ||
             (window.bytes > BUNNY_TRACE_BYTES_PER_SESSION && window.records.length > 1))
             window.bytes -= window.records.shift()?.payloadJson.length ?? 0;

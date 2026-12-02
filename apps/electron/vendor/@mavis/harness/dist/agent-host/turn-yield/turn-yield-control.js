@@ -1,3 +1,4 @@
+import { forwardAbortSignals } from './abort-forwarding.js';
 import { TurnYieldHistoryFence } from './history-fence.js';
 const MAX_TIMER_MS = 2 ** 31 - 1;
 const LIMIT_FIELDS = ['approvalHoldMs', 'userInputHoldMs', 'yieldGraceMs'];
@@ -61,6 +62,8 @@ export class TurnYieldControl {
     stopController = new AbortController();
     holds = new Map();
     leaseSignal;
+    /** Takes down the forwarding into the bound lease signals; the run is over once `dispose` runs. */
+    releaseBoundSignals = [];
     resumable = false;
     requested;
     stopReason;
@@ -109,10 +112,12 @@ export class TurnYieldControl {
         this.leaseSignal = kernel.lease.signal;
         this.resumable = kernel.resumable;
         const fence = new TurnYieldHistoryFence(kernel.initialMessages, () => this.stopReason?.resumeFrom);
-        const lease = Object.freeze({
-            ...kernel.lease,
-            signal: AbortSignal.any([kernel.lease.signal, this.stopController.signal]),
-        });
+        // Not `AbortSignal.any`: listeners nobody removes would keep that composite, and
+        // with it this run's input, in Node's process-wide set while this control
+        // (which `isYieldStopped` reaches from the run) keeps both sources alive.
+        const bound = forwardAbortSignals([kernel.lease.signal, this.stopController.signal]);
+        this.releaseBoundSignals.push(bound.release);
+        const lease = Object.freeze({ ...kernel.lease, signal: bound.signal });
         this.advance();
         return {
             ...kernel,
@@ -140,8 +145,10 @@ export class TurnYieldControl {
         const controller = new AbortController();
         if (this.stopReason)
             controller.abort(this.stopReason);
-        // The hold's own reason comes first: a composite signal reads its reason from the first aborted source.
-        const merged = signal ? AbortSignal.any([controller.signal, signal]) : controller.signal;
+        // The hold's own reason comes first: the merged signal reads its reason from the first aborted source.
+        // Forwarded, not `AbortSignal.any`, for the same reason as `bindKernel`: the Host may leave listeners on it.
+        const forwarded = signal ? forwardAbortSignals([controller.signal, signal]) : undefined;
+        const merged = forwarded?.signal ?? controller.signal;
         this.holds.set(controller, kind);
         const timer = this.startHoldTimer(kind, controller);
         try {
@@ -150,12 +157,15 @@ export class TurnYieldControl {
         finally {
             clearTimeout(timer);
             this.holds.delete(controller);
+            forwarded?.release();
         }
     }
-    /** Releases the timers and the yield signal listener; the run is over. */
+    /** Releases the timers, the yield signal listener and the bound lease signals; the run is over. */
     dispose() {
         clearTimeout(this.graceTimer);
         this.yieldSignal?.removeEventListener('abort', this.onYieldSignal);
+        for (const release of this.releaseBoundSignals.splice(0))
+            release();
     }
     onYieldSignal = () => {
         this.requested ??= this.yieldSignal?.reason === 'memory-pressure' ? 'memory-pressure' : 'drain';

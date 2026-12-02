@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { failureReason, generateRebuild } from '../rebuild-pipeline.js';
+import { failureDetail, failureReason, generateRebuild } from '../rebuild-pipeline.js';
 import { traceSegmentCompaction } from '../trace.js';
 /** Manual `/compact` on the segment profile: the whole active segment, rebuilt at once. */
 export class SegmentManualCompaction {
@@ -49,6 +49,7 @@ export class SegmentManualCompaction {
                 trigger: 'manual',
                 outcome: 'failed',
                 reason: failureReason(error),
+                ...failureDetail(error),
                 background: false,
             });
             return undefined;

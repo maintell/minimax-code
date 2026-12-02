@@ -62,10 +62,15 @@ export class SshOutputProtocol {
         this.started = true;
         return remainder;
     }
-    acceptCommand(chunk) {
-        const bytes = this.acceptStart(chunk);
-        if (bytes === null)
+    /**
+     * `filter` sees every byte after the start marker first and returns the bytes that are still
+     * command text. A binary consumer uses it to take a length-prefixed body out of the stream.
+     */
+    acceptCommand(chunk, filter) {
+        const started = this.acceptStart(chunk);
+        if (started === null)
             return null;
+        const bytes = filter ? filter(started) : started;
         this.buffer = Buffer.concat([this.buffer, bytes]);
         const index = this.buffer.indexOf(this.end);
         if (index < 0) {

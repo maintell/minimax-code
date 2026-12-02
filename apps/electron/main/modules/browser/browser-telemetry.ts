@@ -1,3 +1,4 @@
+import { BROWSER_RENDERER_BACKEND } from "@mavis/shared/browser-telemetry";
 export let BROWSER_TELEMETRY_COOLDOWN_MS = 30000;
 /** Shared outbox holds 200 events; browser events may occupy at most this many per window. */
 export let BROWSER_TELEMETRY_QUOTA = 50;
@@ -149,11 +150,10 @@ export class BrowserTelemetry {
         this.cooldowns = new Map();
         this.quotaWindowStart = 0;
         this.quotaUsed = 0;
-        this.sessions = new Map();
+        this.current = null;
         this.recent = [];
         this.resourceTimer = null;
         this.idleTimer = null;
-        this.launchReported = false;
         this.lastResources = null;
     }
     setDependencies(deps) {
@@ -196,38 +196,28 @@ export class BrowserTelemetry {
             return false;
         }
     }
-    reportLaunch(fields) {
-        if (this.launchReported)
-            return;
-        this.launchReported = true;
-        this.report('browser.backend_launch', {}, {
-            backend: fields.backend,
-            wait_ms: fields.waitMs,
-            ...(fields.latestBackend ? { latest_backend: fields.latestBackend } : {}),
-        });
-    }
     // ---- session aggregation --------------------------------------------
-    count(backend, counter, by = 1) {
-        const session = this.session(backend);
+    count(counter, by = 1) {
+        const session = this.session();
         session.bump(counter, by);
     }
-    tabOpened(backend) {
-        const session = this.session(backend);
+    tabOpened() {
+        const session = this.session();
         session.bump('tabs_created');
         session.tabsCurrent += 1;
         session.tabsMax = Math.max(session.tabsMax, session.tabsCurrent);
         this.ensureTimers();
     }
-    tabClosed(backend) {
-        const session = this.session(backend);
+    tabClosed() {
+        const session = this.session();
         session.tabsCurrent = Math.max(0, session.tabsCurrent - 1);
     }
-    guestCount(backend, count) {
-        const session = this.session(backend);
+    guestCount(count) {
+        const session = this.session();
         session.guestsMax = Math.max(session.guestsMax, count);
     }
-    agentOperation(backend, tool, durationMs, ok, background) {
-        const session = this.session(backend);
+    agentOperation(tool, durationMs, ok, background) {
+        const session = this.session();
         const action = classifyBrowserAgentAction(tool);
         let entry = session.agent.get(action);
         if (!entry) {
@@ -246,11 +236,11 @@ export class BrowserTelemetry {
             entry.background += 1;
         entry.durations.add(durationMs);
         if (!ok)
-            this.remember('agent_op_failed', { rendererBackend: backend }, { action }, undefined);
+            this.remember('agent_op_failed', {}, { action }, undefined);
     }
-    /** Renderer-side layout/drag/compat signals, batched over IPC. */
+    /** Renderer-side layout/drag signals, batched over IPC. */
     rendererBatch(batch) {
-        const session = this.session(batch.rendererBackend);
+        const session = this.session();
         for (const value of batch.layoutRoundtripMs ?? [])
             session.layoutRoundtrip.add(value);
         if (batch.layoutCommands)
@@ -261,21 +251,14 @@ export class BrowserTelemetry {
             session.dragLag.add(drag.lagFrames);
             this.deps.log({
                 msg: '[BrowserTelemetry] drag',
-                rendererBackend: batch.rendererBackend,
                 durationMs: drag.durationMs,
                 lagFrames: drag.lagFrames,
                 longFrames: drag.longFrames,
             });
         }
-        if (batch.compatibility?.freeze)
-            session.bump('freeze_count', batch.compatibility.freeze);
-        if (batch.compatibility?.nativeMenu)
-            session.bump('native_menu_count', batch.compatibility.nativeMenu);
-        if (batch.compatibility?.parking)
-            session.bump('parking_count', batch.compatibility.parking);
         for (const failure of batch.layoutFailures ?? []) {
             session.bump('layout_failed_count');
-            this.report('browser.layout_failed', { rendererBackend: batch.rendererBackend }, { command: failure.command, attempts: failure.attempts }, { cooldownKey: `layout:${failure.command}` });
+            this.report('browser.layout_failed', {}, { command: failure.command, attempts: failure.attempts }, { cooldownKey: `layout:${failure.command}` });
         }
     }
     sampleResources(reason) {
@@ -285,7 +268,8 @@ export class BrowserTelemetry {
                 return null;
             const now = this.deps.now();
             this.lastResources = { ...sample, ts: now };
-            for (const session of this.sessions.values()) {
+            const session = this.current;
+            if (session) {
                 session.rss.add(sample.browserRssMb);
                 session.cpu.add(sample.browserCpuPct);
                 session.mainRssMax = Math.max(session.mainRssMax, sample.mainRssMb);
@@ -300,23 +284,23 @@ export class BrowserTelemetry {
     /** Flushes summaries: on quit, after idle, or every segment for long sessions. */
     flushSessions(reason) {
         const now = this.deps.now();
-        for (const [backend, session] of [...this.sessions]) {
-            if (!session.hasActivity())
-                continue;
-            const tabsOpen = session.tabsCurrent;
-            this.report('browser.session_summary', { rendererBackend: backend }, this.summaryFields(session, now, reason));
-            const next = new SessionAggregate(now);
-            next.tabsCurrent = tabsOpen;
-            next.tabsMax = tabsOpen;
-            this.sessions.set(backend, next);
-        }
+        const session = this.current;
+        if (!session?.hasActivity())
+            return;
+        const tabsOpen = session.tabsCurrent;
+        this.report('browser.session_summary', {}, this.summaryFields(session, now, reason));
+        const next = new SessionAggregate(now);
+        next.tabsCurrent = tabsOpen;
+        next.tabsMax = tabsOpen;
+        this.current = next;
     }
     // ---- diagnostics ----------------------------------------------------
     snapshot() {
         const now = this.deps.now();
+        // Keyed by backend so the feedback bundle keeps its earlier shape.
         const sessions = {};
-        for (const [backend, session] of this.sessions) {
-            sessions[backend] = this.summaryFields(session, now, 'segment');
+        if (this.current) {
+            sessions[BROWSER_RENDERER_BACKEND] = this.summaryFields(this.current, now, 'segment');
         }
         return { sessions, recentEvents: [...this.recent], lastResources: this.lastResources };
     }
@@ -330,27 +314,19 @@ export class BrowserTelemetry {
     }
     // ---- internals ------------------------------------------------------
     commonFields(page) {
-        const launch = this.deps.launch();
         return {
-            ...(page.rendererBackend ? { renderer_backend: page.rendererBackend } : {}),
+            renderer_backend: BROWSER_RENDERER_BACKEND,
             ...(page.surfaceKind ? { surface_kind: page.surfaceKind } : {}),
             ...(page.presentation ? { presentation: page.presentation } : {}),
-            ...(launch.launchBackend ? { launch_backend: launch.launchBackend } : {}),
-            ...(launch.launchSource ? { launch_source: launch.launchSource } : {}),
-            policy_revision: launch.policyRevision,
-            pending_restart: launch.pendingRestart,
+            launch_backend: BROWSER_RENDERER_BACKEND,
         };
     }
-    session(backend) {
-        const key = backend ?? 'web-contents-view';
+    session() {
         const now = this.deps.now();
-        let session = this.sessions.get(key);
-        if (!session) {
-            session = new SessionAggregate(now);
-            this.sessions.set(key, session);
-        }
-        session.lastActivityAt = now;
-        return session;
+        if (!this.current)
+            this.current = new SessionAggregate(now);
+        this.current.lastActivityAt = now;
+        return this.current;
     }
     summaryFields(session, now, reason) {
         const fields = {
@@ -400,7 +376,6 @@ export class BrowserTelemetry {
         this.recent.push({
             ts: now,
             event,
-            ...(page.rendererBackend ? { rendererBackend: page.rendererBackend } : {}),
             ...(page.surfaceKind ? { surfaceKind: page.surfaceKind } : {}),
             ...(host ? { host } : {}),
             fields,
@@ -426,8 +401,7 @@ export class BrowserTelemetry {
     ensureTimers() {
         if (!this.resourceTimer) {
             this.resourceTimer = setInterval(() => {
-                const hasTabs = [...this.sessions.values()].some((session) => session.tabsCurrent > 0);
-                if (hasTabs)
+                if ((this.current?.tabsCurrent ?? 0) > 0)
                     this.sampleResources('interval');
             }, BROWSER_RESOURCE_SAMPLE_INTERVAL_MS);
             this.resourceTimer.unref?.();
@@ -435,19 +409,15 @@ export class BrowserTelemetry {
         if (!this.idleTimer) {
             this.idleTimer = setInterval(() => {
                 const now = this.deps.now();
-                for (const session of this.sessions.values()) {
-                    if (!session.hasActivity())
-                        continue;
-                    if (session.tabsCurrent === 0 &&
-                        now - session.lastActivityAt >= BROWSER_SESSION_IDLE_MS) {
-                        this.flushSessions('idle');
-                        return;
-                    }
-                    if (now - session.startedAt >= BROWSER_SESSION_SEGMENT_MS) {
-                        this.flushSessions('segment');
-                        return;
-                    }
+                const session = this.current;
+                if (!session?.hasActivity())
+                    return;
+                if (session.tabsCurrent === 0 && now - session.lastActivityAt >= BROWSER_SESSION_IDLE_MS) {
+                    this.flushSessions('idle');
+                    return;
                 }
+                if (now - session.startedAt >= BROWSER_SESSION_SEGMENT_MS)
+                    this.flushSessions('segment');
             }, 60000);
             this.idleTimer.unref?.();
         }

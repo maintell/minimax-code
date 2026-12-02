@@ -42,7 +42,6 @@ async function beginLocalAskUserQuestionnaire(host, toolCtx, toolInput, signal) 
     const decision = await decideQuestionnaireResponseMode(ctx, {
         sessionId: toolCtx.sessionId,
         toolInput,
-        fromImChannel: toolCtx.channelContext !== undefined,
         fromMiniAppSession: toolCtx.askUserMiniAppSession === true,
         planActive: toolCtx.askUserPlanActive === true,
     });
@@ -209,26 +208,50 @@ async function waitForSyncAnswer(ctx, toolCtx, result, wait) {
         return { kind: 'dismissed' };
     }
     const outcome = await waitWithAutoSelect({ ctx, syncWaits, toolCtx, result }, wait);
-    if (outcome.kind === 'dismissed') {
-        const answers = result.record.request.steps.map((step) => ({
-            stepId: step.id,
-            selectedOptionIds: [],
-            selectedOther: false,
-            skipped: true,
-        }));
-        return {
-            kind: 'dismissed',
-            answers: resolveQuestionnaireAnswers(result.record.request, answers, ctx.resolveLocale?.()),
-            content: serializeQuestionnaireResponseMessage(result.record.request, {
-                schemaVersion: 2,
-                requestId: result.requestId,
-                submittedAt: ctx.nowMs(),
-                answers,
-            }, ctx.resolveLocale?.()),
-        };
+    const target = { ctx, toolCtx, result };
+    if (isNewMessageEnding(outcome) && result.record.originChannelContext) {
+        // IM only. On an IM-originated ask a new message instead of an answer
+        // counts as a skip: the row records `dismissed_at`, so the IM surface stops
+        // waiting and a Goal no longer adopts its recommended options at the
+        // deadline. A pure Desktop ask has no IM surface to release and keeps the
+        // baseline — the row stays pending and a Goal still answers at its deadline.
+        // The tool result is untouched either way: the model still learns that the
+        // question is unanswered, that a new message arrived, and that the question
+        // stays open.
+        await markInterruptedByNewMessage(ctx, result.requestId);
     }
+    if (outcome.kind === 'dismissed')
+        return dismissedSyncOutcome(target);
     if (outcome.kind !== 'answered')
         return outcome;
+    return answeredSyncOutcome(target, outcome, wait);
+}
+/** The wait ended because the user sent a new message instead of answering. */
+function isNewMessageEnding(outcome) {
+    return outcome.kind === 'new_message' || outcome.kind === 'new_message_queued';
+}
+/** A skip / close: every step reads as skipped and the question stays answerable. */
+function dismissedSyncOutcome(target) {
+    const { ctx, result } = target;
+    const answers = result.record.request.steps.map((step) => ({
+        stepId: step.id,
+        selectedOptionIds: [],
+        selectedOther: false,
+        skipped: true,
+    }));
+    return {
+        kind: 'dismissed',
+        answers: resolveQuestionnaireAnswers(result.record.request, answers, ctx.resolveLocale?.()),
+        content: serializeQuestionnaireResponseMessage(result.record.request, {
+            schemaVersion: 2,
+            requestId: result.requestId,
+            submittedAt: ctx.nowMs(),
+            answers,
+        }, ctx.resolveLocale?.()),
+    };
+}
+async function answeredSyncOutcome(target, outcome, wait) {
+    const { ctx, toolCtx, result } = target;
     const media = await buildQuestionnaireImageResult(ctx, {
         sessionId: toolCtx.sessionId,
         reply: outcome.reply,
@@ -267,6 +290,18 @@ async function waitForSyncAnswer(ctx, toolCtx, result, wait) {
 function modelCapabilities(toolCtx) {
     const model = toolCtx.parentAgentConfig?.model;
     return model?.capabilities;
+}
+/**
+ * Best-effort: a failed skip write must never cost the model its tool result,
+ * and the questionnaire service stays authoritative over the row.
+ */
+async function markInterruptedByNewMessage(ctx, requestId) {
+    try {
+        await new LocalQuestionnaireService(ctx).markInterruptedByNewMessage(requestId);
+    }
+    catch (error) {
+        logger.warn({ requestId, reason: 'new_message_skip_failed', err: error }, 'ask_user could not record the new-message skip');
+    }
 }
 /** Wait for the sync answer; in Goal + skip the recommended options answer at `autoSelectAt`. */
 async function waitWithAutoSelect(target, { autoSelectAt, signal }) {

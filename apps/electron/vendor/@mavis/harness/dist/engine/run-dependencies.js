@@ -89,6 +89,7 @@ function agentHostScopedDependencies(dependencies, scope, state) {
         events,
         historyFailure: events,
         backgroundTaskReads: host.backgroundTasks,
+        resumedTaskReminders: host.resumedTaskReminders,
         turnCapabilities: host.hooks?.capabilities,
         resolvePluginHookRuntimeContext: host.hooks?.resolveRuntimeContext,
         logger,

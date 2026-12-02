@@ -64,35 +64,35 @@ export const BUNNY_MAVIS_COMMANDS = [
 export const BUNNY_MAVIS_COMMAND_DOCS = {
     'space list': {
         args: [],
-        summary: '列出事项：ID、名称、目标、关联项目、进行中任务数。无参数。',
+        summary: 'List spaces with ID, name, goal, associated projects and active task count. No arguments.',
     },
     'space get': {
         args: ['space_id'],
-        summary: '一个事项的详情：目标、关联项目、事项目录、事项简报（context.md）的 summary、进行中的任务、最近的资产。space_id（必填）。',
+        summary: 'Read a space by its required space_id. Returns its goal, projects, directory, context.md summary, active tasks and recent assets.',
     },
     'space create': {
         args: ['name', 'goal?', 'projects? (string[])'],
-        summary: '新建事项，返回 { space }。name（必填）、goal、projects。任何一轮都能调用，任务回传、定时这类系统事件唤醒的一轮也可以。',
+        summary: 'Create a space and return {space}. Requires name; goal and projects are optional. Available on any turn, including a task report or scheduled wake-up.',
     },
     'space update': {
         args: ['space_id', 'name?', 'goal?', 'projects? (string[])'],
-        summary: '修改事项的名称、目标、关联项目，只改这三项。space_id（必填）、name、goal（同步写进 context.md 的 <goal>）、projects。instructions、decisions、next_steps 已取消：约定、已定事项、下一步改用 bunny_task_space_context_write。',
+        summary: 'Update only the name, goal or projects for the given space_id. The goal also updates <goal> in context.md. Use bunny_task_space_context_write for agreements, decisions and next steps; instructions, decisions and next_steps are retired arguments.',
     },
     'space context read': {
         args: ['space_id'],
-        summary: '读事项简报 context.md，返回 { goal, summary, revision, directory }。goal 是事项目标，summary 是简报正文（最新进展 / 推进建议 / 约定 / 已定事项 / 进展 / 待定问题 / 下一步）。space_id（必填）。',
+        summary: 'Read context.md for the required space_id. Returns {goal, summary, revision, directory}. The summary contains current progress, suggestions, agreements, decisions, progress history, open questions and next steps.',
     },
     'space context write': {
         args: ['space_id', 'summary', 'sections', 'revision', 'end_turn'],
-        summary: '改写 context.md 的 <summary>（<goal> 只能用 bunny_task_space_update 改）。space_id、revision（必填，取自最近一次 bunny_task_space_context_read 的完整 12 位 revision，不要用状态块里的版本前缀）；summary（整段新的 <summary>，不含标签）和 sections（[{heading, content}]，只改这几节：heading 是标题整行，按整行匹配，一节到下一个同级或更高级标题为止，传入的一节整段替换原节；content 为空删掉这一节；找不到的标题加在末尾；“## 最新进展”“## 推进建议”两节例外，写入后总在开头，按这个顺序）只给一个。end_turn=true 时写成功后立即结束这一轮。版本不一致返回 SPACE_CONTEXT_CONFLICT，这次没有写入：错误里同时给出你传的 revision、当前 revision，以及你要改的内容现在的样子（写 sections 时是 current_sections 里这几节，写 summary 时是 current_summary 整段）。把里面的改动并进你要写的内容，用当前 revision 再写一次，不用重读。summary 有变化时返回事项里没关闭的任务 openTasks。',
+        summary: 'Replace <summary> in context.md. Update <goal> with bunny_task_space_update. Supply space_id and the full 12-character revision from the latest bunny_task_space_context_read, rather than the abbreviated status version. Supply either the complete summary without tags or sections as [{heading, content}]. Each complete heading line matches a section through the next equal or higher heading. Replace it in full, pass empty content to delete it, or supply a new heading to append it. The two reserved headings “## 最新进展” and “## 推进建议” always appear first in that order. Set end_turn=true to finish after success. SPACE_CONTEXT_CONFLICT means nothing was written. The error returns both revisions and current_sections or current_summary. Incorporate the concurrent changes and retry with the current revision without rereading. A changed summary returns openTasks for this space.',
     },
     'task model list': {
         args: [],
-        summary: '读任务模型：current 是设置里现在的任务模型（没设过时没有这一项），models 是设置里可选的模型（name、providerId、modelId）。读不到时 models 是空数组。无参数。',
+        summary: 'Read current and available task models from settings. If no model was set, current is absent. Each models entry includes name, providerId and modelId. If the catalog is unavailable, models is empty. No arguments.',
     },
     'task model set': {
         args: ['model'],
-        summary: '把设置里的任务模型改成用户选的或填的模型，返回回读确认后的 { model, confirmed }。只在用户选定后调用。model（必填）：用户选的模型名或在“其他”里填的内容，原样传。只接受和可选模型的名称、模型 ID 或 provider/model 完全一致的写法；对不上返回 BUNNY_TASK_MODEL_NOT_FOUND，同名模型有多个返回 BUNNY_TASK_MODEL_AMBIGUOUS，读不到可选模型返回 BUNNY_TASK_MODEL_CATALOG_UNAVAILABLE，这三种都不保存。',
+        summary: 'Set the task model after the user selects one. Pass their selection or custom entry verbatim in model. Returns {model, confirmed} after reading back settings. An exact name, model ID or provider/model match is required. Nothing is saved on BUNNY_TASK_MODEL_NOT_FOUND, BUNNY_TASK_MODEL_AMBIGUOUS or BUNNY_TASK_MODEL_CATALOG_UNAVAILABLE.',
     },
 };
 /** Internal command vocabulary reused by the standalone Cron adapters. */

@@ -1,4 +1,4 @@
-import { splitCommand, unwrapCommandWrappers } from '@mavis/permission';
+import { findGitSubcommand, shellTokenize, splitCommand, unwrapCommandWrappers, } from '@mavis/permission';
 import { parseMergeRequestUrl, parseRemoteUrl } from './code-host/urls.js';
 /**
  * Finds the merge request an agent command created: "glab mr create" or
@@ -13,23 +13,34 @@ export function detectCreatedMergeRequest(command, output) {
     const url = extractMergeRequestUrl(output, platform);
     return url ? parseMergeRequestUrl(url) : undefined;
 }
+/** Variable assignments and "command" ahead of the program a command segment runs. */
+const INVOCATION_PREFIX = /^(?:[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|\S*)\s+)*(?:command\s+)?/u;
 /**
- * Matches the CLI at the start of a command segment, after optional variable
- * assignments, "command" or a path. Anchoring keeps
- * "printf 'gh pr create'" from counting.
+ * The first answer `match` gives for a program a command runs, each read from
+ * the start of a segment after the {@link INVOCATION_PREFIX}. Anchoring keeps
+ * "printf 'gh pr create'" from counting. The repository's shell splitter
+ * handles heredocs, "if ...; then ...", comments and line continuations;
+ * unwrapping first lets "timeout 60 gh pr create" still count.
  */
-const CREATE_INVOCATION = /^(?:[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|\S*)\s+)*(?:command\s+)?(?:\S*\/)?(gh\s+pr|glab\s+mr)\s+create\b/u;
-function detectCreatePlatform(command) {
-    // The repository's shell splitter handles heredocs, "if ...; then ...", comments
-    // and line continuations; unwrap first so "timeout 60 gh pr create" still counts.
+function findInvocation(command, match) {
     for (const segment of splitCommand(command)) {
         for (const inner of unwrapCommandWrappers(segment)) {
-            const match = CREATE_INVOCATION.exec(inner.trim());
-            if (match?.[1])
-                return match[1].startsWith('gh') ? 'github' : 'gitlab';
+            const found = match(inner.trim().replace(INVOCATION_PREFIX, ''));
+            if (found !== undefined)
+                return found;
         }
     }
     return undefined;
+}
+/** The merge request CLI, optionally named by its path. */
+const CREATE_INVOCATION = /^(?:\S*\/)?(gh\s+pr|glab\s+mr)\s+create\b/u;
+function detectCreatePlatform(command) {
+    return findInvocation(command, (invocation) => {
+        const cli = CREATE_INVOCATION.exec(invocation)?.[1];
+        if (!cli)
+            return undefined;
+        return cli.startsWith('gh') ? 'github' : 'gitlab';
+    });
 }
 const URL_PATTERN = {
     github: /https?:\/\/[^\s/]+\/[^\s]+?\/pull\/\d+\b/gu,
@@ -57,8 +68,6 @@ function isOwnLine(output, match) {
     const lineEnd = output.indexOf('\n', start);
     return output.slice(lineStart, lineEnd === -1 ? undefined : lineEnd).trim() === match[0];
 }
-/** `git push` at the start of a segment, after variables and git's global options such as -C. */
-const PUSH_INVOCATION = /^(?:[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|\S*)\s+)*(?:command\s+)?(?:\S*\/)?git(?:\s+(?:-[Cc]\s+(?:"[^"]*"|'[^']*'|\S+)|--[A-Za-z-]+(?:=\S+)?))*\s+push\b/u;
 const PUSH_REMOTE = /^To (\S+)$/u;
 /**
  * One updated ref: ` <flag> <summary> <from> -> <to>`. The flag is blank for a
@@ -120,14 +129,12 @@ function namedMergeRequests(output, pushed) {
     }
     return named;
 }
+/**
+ * `git push`, after git's global options such as -C and --work-tree; the
+ * permission checker's own reader skips them, so the two agree on the subcommand.
+ */
 function invokesPush(command) {
-    for (const segment of splitCommand(command)) {
-        for (const inner of unwrapCommandWrappers(segment)) {
-            if (PUSH_INVOCATION.test(inner.trim()))
-                return true;
-        }
-    }
-    return false;
+    return (findInvocation(command, (invocation) => findGitSubcommand(shellTokenize(invocation), ['push']) ? true : undefined) === true);
 }
 function movedBranch(line) {
     const match = PUSH_REF.exec(line);

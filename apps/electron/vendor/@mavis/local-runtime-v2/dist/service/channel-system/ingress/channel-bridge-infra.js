@@ -12,10 +12,10 @@ import { buildAccessControlKey, } from '../access-control/access-control-store.j
 import { buildAgentChannelConfig, buildAgentChannelConfigForAgents, } from '../binding/storage/agent-channel-config.js';
 import { serializeChannelBinding } from '../binding/channel-binding-codec.js';
 import { validateImBindingTargetSession } from '../binding/im-binding-target-validation.js';
-import { channelImNewCreatedReceiptText, channelRouteBrokenReceiptText, imReceiptForRoute, imReceiptFromRouteError, isMissingEnqueueSessionError, keepImReceiptInternal, logImReceipt, resolveChannelEnqueueRejectionInboundResult, } from '../delivery/channel-im-receipts.js';
+import { channelRouteBrokenReceiptText, imReceiptForRoute, imReceiptFromRouteError, isMissingEnqueueSessionError, keepImReceiptInternal, logImReceipt, resolveChannelEnqueueRejectionInboundResult, } from '../delivery/channel-im-receipts.js';
 import { imLogger as logger } from '@mavis/shared/local-runtime-logging/im-logger';
-import { buildEnqueueChannelContext, handleChannelCompactCommand, enqueueOutcomeFields, mapAccessDenial, } from './channel-inbound-helpers.js';
-import { coordinatorNewCommandReply, denyCoordinatorInbound, isCoordinatorAgentName, withCoordinatorOrigin, } from './coordinator-inbound.js';
+import { authorizeChannelInteractiveAction, buildEnqueueChannelContext, handleChannelCompactCommand, enqueueOutcomeFields, mapAccessDenial, rootlessNewErrorReceipt, settleRootlessNewSuccess, } from './channel-inbound-helpers.js';
+import { coordinatorNewCommandReply, coordinatorRequiresCreatorProof, gateCoordinatorInbound, isCoordinatorAgentName, withCoordinatorOrigin, } from './coordinator-inbound.js';
 export class LocalChannelBridgeInfra {
     options;
     bindingStore;
@@ -109,16 +109,15 @@ export class LocalChannelBridgeInfra {
             return true;
         return isCoordinatorAgentName((await this.routeResolver.preview(ctx)).agentId);
     }
+    /** Creator-proof coordinator route; a Telegram Bunny route keeps the ordinary first-DM owner path. */
+    async isCreatorGatedCoordinatorContext(ctx) {
+        return coordinatorRequiresCreatorProof(ctx.platform) && (await this.isCoordinatorContext(ctx));
+    }
     /** Also used before questionnaire/permission interception, not just text enqueue. */
     async denyCoordinatorAccess(ctx, lane = ctx.lane ?? 'interactive') {
         if (!(await this.isCoordinatorContext(ctx)))
             return undefined;
-        const checkCreator = this.checkCoordinatorCreator;
-        return denyCoordinatorInbound({
-            ctx,
-            lane,
-            checkCreator: checkCreator ? (context) => checkCreator(context, 'inbound') : undefined,
-        });
+        return gateCoordinatorInbound(ctx, lane, this.checkCoordinatorCreator);
     }
     /** Revalidate old persisted reply targets; no verified creator DM means no outbound. */
     async canDeliverToChannel(ctx, sessionId) {
@@ -128,7 +127,45 @@ export class LocalChannelBridgeInfra {
             return true;
         if (!coordinatorRoute)
             return false;
+        // No creator proof on Telegram: a live Bunny route delivers like an ordinary Agent's.
+        if (!coordinatorRequiresCreatorProof(ctx.platform))
+            return true;
         return (await this.checkCoordinatorCreator?.(ctx, 'delivery')) === true;
+    }
+    /**
+     * Side-effect-free authorization for interactive IM actions (permission cards,
+     * inline-keyboard buttons, questionnaire submits, numbered/slash replies).
+     * Preserves coordinator creator boundaries, skips `groupMentionPolicy` on
+     * ordinary Agents, touches no dedup cache, and never bootstraps a DM owner.
+     */
+    async authorizeInteractiveAction(input) {
+        return authorizeChannelInteractiveAction({
+            ctx: input.ctx,
+            ...(input.targetSessionId ? { targetSessionId: input.targetSessionId } : {}),
+            canDeliverToChannel: (c, s) => this.canDeliverToChannel(c, s),
+            denyCoordinatorAccess: (c) => this.denyCoordinatorAccess(c),
+            isCreatorGatedCoordinator: (c) => this.isCreatorGatedCoordinatorContext(c),
+            bindingStore: this.bindingStore,
+            ...(this.options.accessControlStore
+                ? { accessControlStore: this.options.accessControlStore }
+                : {}),
+            ...(this.options.ownerStore ? { ownerStore: this.options.ownerStore } : {}),
+            ...(this.options.requiresOwnerGate
+                ? { requiresOwnerGate: this.options.requiresOwnerGate }
+                : {}),
+        });
+    }
+    /**
+     * An IM Computer Use grant: this chat belongs to a coordinator (Bunny) Bot and its sender is that
+     * Bot's verified registration creator. First-DM owners and allow-lists (ordinary Agents, and
+     * Bunny on Telegram) are not identity proof, so their chats never qualify.
+     */
+    async isVerifiedCoordinatorCreator(ctx) {
+        if (!coordinatorRequiresCreatorProof(ctx.platform))
+            return false;
+        if (!(await this.isCoordinatorContext(ctx)))
+            return false;
+        return (await this.checkCoordinatorCreator?.(ctx, 'grant')) === true;
     }
     /**
      * Run the same inbound access pipeline as `handleInbound`, without routing,
@@ -138,7 +175,7 @@ export class LocalChannelBridgeInfra {
     async preflightInbound(input) {
         const command = parseLocalChannelSlashCommand(input.text);
         const lane = input.ctx.lane ?? (command ? 'control' : 'interactive');
-        const coordinator = await this.isCoordinatorContext(input.ctx);
+        const coordinator = await this.isCreatorGatedCoordinatorContext(input.ctx);
         const creatorDenied = await this.denyCoordinatorAccess(input.ctx, lane);
         if (creatorDenied)
             return { allowed: false, inbound: creatorDenied };
@@ -285,18 +322,14 @@ export class LocalChannelBridgeInfra {
         });
     }
     /**
-     * Bunny's main conversation admits only the owner's direct messages, and
+     * Bunny's main conversation admits only the owner's direct messages (on
+     * Telegram: the ordinary Agent gates already run in preflight), and
      * each admitted message carries its IM origin so Bunny can tell it apart
      * from desktop input. Delivery back to IM still follows the Turn's
      * channelContext, exactly like an ordinary IM route.
      */
     async enqueueCoordinatorInbound(input, route, lane) {
-        const checkCreator = this.checkCoordinatorCreator;
-        const denied = await denyCoordinatorInbound({
-            ctx: input.ctx,
-            lane,
-            checkCreator: checkCreator ? (ctx) => checkCreator(ctx, 'inbound') : undefined,
-        });
+        const denied = await gateCoordinatorInbound(input.ctx, lane, this.checkCoordinatorCreator);
         if (denied)
             return denied;
         return this.enqueueRoutedInbound({ ...input, text: withCoordinatorOrigin(input.ctx, input.text) }, route, lane);
@@ -690,7 +723,7 @@ export class LocalChannelBridgeInfra {
                 logger.warn({ ...baseFields, outcome: 'no_route', durationMs: Date.now() - startedAt }, 'Channel /new skipped because no Rootless route is active');
                 return { handled: true, command: command.name, reply: 'No active route.', route, lane };
             }
-            return this.settleRootlessNewSuccess({
+            return settleRootlessNewSuccess({
                 route,
                 command,
                 lane,
@@ -700,7 +733,7 @@ export class LocalChannelBridgeInfra {
             });
         }
         catch (error) {
-            const receiptReply = this.rootlessNewErrorReceipt({ ctx, command, lane, requestId, error });
+            const receiptReply = rootlessNewErrorReceipt({ ctx, command, lane, requestId, error });
             if (receiptReply)
                 return receiptReply;
             logger.error({
@@ -803,46 +836,7 @@ export class LocalChannelBridgeInfra {
             throw err;
         }
     }
-    /** Advanced-route success settle for /new: receipt + operator log + reply. */
-    settleRootlessNewSuccess(settle) {
-        const { route, command, lane } = settle;
-        const imReceipt = imReceiptForRoute(route, 'CHANNEL_IM_NEW_CREATED', 'new_receipt', hashLocalChannelRequestId(settle.requestId));
-        logger.info({ ...settle.baseFields, outcome: 'ok', durationMs: Date.now() - settle.startedAt }, 'Channel /new advanced the concrete Session binding');
-        return keepImReceiptInternal({
-            handled: true,
-            command: command.name,
-            reply: route.imRoute
-                ? channelImNewCreatedReceiptText()
-                : `New session created: ${route.sessionId}`,
-            route,
-            ...(route.sessionId ? { sessionId: route.sessionId } : {}),
-            ...(imReceipt ? { imReceipt } : {}),
-            lane,
-        });
-    }
-    /** Route-validation failures on /new become localized receipts, not throws. */
-    rootlessNewErrorReceipt(receipt) {
-        const { ctx, command, lane, requestId, error } = receipt;
-        if (!(error instanceof LocalChannelRootlessError))
-            return undefined;
-        const imReceipt = imReceiptFromRouteError(error, 'route_validation', hashLocalChannelRequestId(requestId));
-        if (!imReceipt)
-            return undefined;
-        logImReceipt({
-            ctx,
-            receipt: imReceipt,
-            outcome: 'receipt_generated',
-            message: '[im-guard] IM /new route validation failed; generated receipt',
-        });
-        return keepImReceiptInternal({
-            handled: true,
-            command: command.name,
-            reply: channelRouteBrokenReceiptText(ctx.platform, error.code),
-            ...(imReceipt.sessionId ? { sessionId: imReceipt.sessionId } : {}),
-            imReceipt,
-            lane,
-        });
-    }
+    // settleRootlessNewSuccess / rootlessNewErrorReceipt live in ./channel-inbound-helpers.ts.
     // [本期隐藏] /btw 本期不作为受支持命令。parser 已不识别 `/btw`(当普通消息发
     // LLM),注册表也不含 btw 项。逻辑保留休眠不丢。恢复:向
     // LOCAL_CHANNEL_SLASH_COMMANDS 加回 'btw' + 注册表加回

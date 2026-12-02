@@ -495,9 +495,10 @@ export function openLocalRuntimeDb(dataDir) {
     fs.mkdirSync(dbDir, { recursive: true, mode: 0o700 });
     fs.chmodSync(dbDir, 0o700);
     const Database = loadBetterSqlite3();
+    const isNewDatabaseFile = !fs.existsSync(dbPath) || fs.statSync(dbPath).size === 0;
     const db = new Database(dbPath);
     fs.chmodSync(dbPath, 0o600);
-    configureDb(db);
+    configureDb(db, isNewDatabaseFile);
     ensureSchema(db);
     for (const suffix of ['-wal', '-shm']) {
         const sidecarPath = `${dbPath}${suffix}`;
@@ -519,11 +520,17 @@ export function closeLocalRuntimeDb(dataDir) {
 export function resolveLocalRuntimeDbPath(dataDir) {
     return resolveV2DirectoryContract(dataDir).db;
 }
-function configureDb(db) {
+/** Keep in sync with the PRAGMAs in infra/db/client.ts: both connections open the same file. */
+function configureDb(db, isNewDatabaseFile) {
+    // Only a file without tables can switch to incremental auto-vacuum. On a database that is
+    // already incremental the pragma still takes the write lock, so it runs for new files only.
+    if (isNewDatabaseFile)
+        db.exec('PRAGMA auto_vacuum = INCREMENTAL;');
     db.exec(`
     PRAGMA journal_mode = WAL;
     PRAGMA busy_timeout = 5000;
     PRAGMA foreign_keys = ON;
+    PRAGMA journal_size_limit = 67108864;
   `);
 }
 function ensureSchema(db) {

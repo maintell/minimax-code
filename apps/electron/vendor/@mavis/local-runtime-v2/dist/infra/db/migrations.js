@@ -12,6 +12,7 @@ import { migration as m0005 } from './migrations/plugin/migration-0005-adopt-plu
 import { migration as m0050 } from './migrations/plugin/migration-0050-create-plugin-miniapp-permission.js';
 import { migration as m0068 } from './migrations/plugin/migration-0068-create-extension-preview-consents.js';
 import { migration as m0051 } from './migrations/goal/migration-0051-add-goal-cache-write-unreported.js';
+import { migration as m0075 } from './migrations/share/migration-0075-create-share-installation.js';
 import { migration as m0023 } from './migrations/miniapp/migration-0023-create-miniapp-state.js';
 import { migration as m0030 } from './migrations/miniapp/migration-0030-repair-liveboard-state-version-collision.js';
 import { migration as m0001 } from './migrations/runtime/migration-0001-runtime-v2-baseline.js';
@@ -63,6 +64,8 @@ import { migration as m0069 } from './migrations/skill/migration-0069-create-ski
 import { migration as m0070 } from './migrations/session/migration-0070-add-project-listed-at.js';
 import { migration as m0071 } from './migrations/session/migration-0071-create-session-merge-requests.js';
 import { migration as m0072 } from './migrations/session/migration-0072-drop-turn-end-merge-request-links.js';
+import { migration as m0073 } from './migrations/miniapp/migration-0073-add-miniapp-creation-status-observed.js';
+import { migration as m0074 } from './migrations/session/migration-0074-task-suggestions.js';
 export const ALL_MIGRATIONS = [
     m0001,
     m0002,
@@ -129,5 +132,8 @@ export const ALL_MIGRATIONS = [
     m0070,
     m0071,
     m0072,
+    m0073,
+    m0074,
+    m0075,
 ];
 //# sourceMappingURL=migrations.js.map

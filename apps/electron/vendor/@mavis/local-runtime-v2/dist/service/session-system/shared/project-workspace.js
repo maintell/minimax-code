@@ -39,15 +39,20 @@ function hasWorkspaceProjectRunLocation(runLocation) {
     return runLocation !== undefined;
 }
 /**
+ * Whether a stored Session is in the default Project. A stored record carries the flag it was
+ * classified with; an explicit run location keeps its worktree Project even under a stale flag.
+ */
+export function isStoredDefaultProjectSession(session) {
+    return session.isDefaultWorkspace === true && session.runLocation === undefined;
+}
+/**
  * Recover daemon-era Sessions that reused another default Session's runtime-owned workspace.
  * Persisted false values are not authoritative for legacy-opencode rows because the old source
  * schema did not store this provenance.
  */
 export function deriveLegacyDefaultProjectSessionIds(input) {
     const existingById = new Map(input.existing.map((session) => [session.sessionId, session]));
-    const defaultWorkspaces = new Set(input.existing.flatMap((session) => session.isDefaultWorkspace === true && session.runLocation === undefined
-        ? normalizedWorkspace(session.workspaceDir)
-        : []));
+    const defaultWorkspaces = new Set(input.existing.flatMap((session) => isStoredDefaultProjectSession(session) ? normalizedWorkspace(session.workspaceDir) : []));
     const eligibleWorkspaceById = new Map();
     const defaults = new Set();
     input.sources.forEach((source) => {

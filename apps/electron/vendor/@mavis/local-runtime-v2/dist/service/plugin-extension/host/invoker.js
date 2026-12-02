@@ -1,5 +1,5 @@
 import { ExtensionError } from '../sdk/diagnostics.js';
-import { TREE_PROFILE_SPECS } from '@mavis/shared/plugin-extension';
+import { ABOVE_PROMPT_LIST_SITE, TREE_PROFILE_SPECS } from '@mavis/shared/plugin-extension';
 import { LayerAborted, LayerError } from './dispatcher.js';
 import { callAllowed, realmKeyOf } from './protocol.js';
 import { RealmLoadError } from './supervisor.js';
@@ -20,10 +20,14 @@ const HOST_CALL_METHODS = new Set([
     'ui.toast',
     'ui.open',
     'ui.close',
+    'theme.set',
+    'theme.clear',
     'prompt.fill',
     'prompt.suggest',
     'prompt.read',
     'session.usage',
+    'command.register',
+    'command.list',
 ]);
 function sameHook(left, right) {
     return (left.slot === right.slot &&
@@ -174,6 +178,7 @@ export class Invoker {
     }
     wire(request, callId, input) {
         const profile = request.render?.spec.treeProfile;
+        const allowOwnWireHandles = request.render?.spec.slot === ABOVE_PROMPT_LIST_SITE;
         return {
             callId,
             kind: request.kind,
@@ -185,6 +190,8 @@ export class Invoker {
             ...(request.args ? { args: request.args } : {}),
             ...(request.render ? { renderSeq: request.render.renderSeq } : {}),
             ...(profile ? { limits: TREE_PROFILE_SPECS[profile].limits } : {}),
+            ...(allowOwnWireHandles ? { allowOwnWireHandles: true } : {}),
+            ...(request.render?.spec.svgScene ? { svgScene: true } : {}),
             state: input.state,
             writable: request.writable,
             breakerKey: request.breakerKey,

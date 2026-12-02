@@ -73,14 +73,33 @@ function planReplyTurnTail(active, input, rules) {
 function isFailedAssistantReply(message) {
     return message.role === 'assistant' && Reflect.get(message, 'stopReason') === 'error';
 }
+/**
+ * Index of the artifact holding the target Turn's first record: `0..snapshots.length - 1`
+ * for an archive, `snapshots.length` for the active history, or `-1` when absent.
+ */
+export function retractTurnArtifactIndex(history, turnId) {
+    const artifacts = [
+        ...history.snapshots,
+        { generation: history.activeGeneration, records: history.active },
+    ];
+    return artifacts.findIndex(({ records }) => records.some(({ turn_id }) => turn_id === turnId));
+}
 /** Plans a target-Turn suffix removal across the reachable compaction lineage. */
 export function planRetractTurn(history, input, rules = {}) {
+    const artifactIndex = retractTurnArtifactIndex(history, input.turnId);
+    return planIndexedRetractTurn(history, input, history.snapshots[artifactIndex]?.records, rules);
+}
+/**
+ * Plans a Turn retraction over indexed archives; `targetSnapshotRecords` is only
+ * needed when `retractTurnArtifactIndex` names an archive (`0..snapshots.length - 1`).
+ */
+export function planIndexedRetractTurn(history, input, targetSnapshotRecords, rules = {}) {
     validateRetractTurnInput(input);
     const artifacts = [
         ...history.snapshots.map(({ generation, records }) => ({ generation, records })),
         { generation: history.activeGeneration, records: history.active },
     ];
-    const artifactIndex = artifacts.findIndex(({ records }) => records.some(({ turn_id }) => turn_id === input.turnId));
+    const artifactIndex = retractTurnArtifactIndex(history, input.turnId);
     if (artifactIndex < 0) {
         if (containsCompactionMarker(artifacts, input.turnId)) {
             throw new Error('Retracted Turn source boundary is missing from canonical history');
@@ -96,14 +115,17 @@ export function planRetractTurn(history, input, rules = {}) {
     const target = artifacts[artifactIndex];
     if (!target)
         throw new Error('Retracted Turn source boundary is missing from canonical history');
-    const firstTargetIndex = target.records.findIndex(({ turn_id }) => turn_id === input.turnId);
-    const targetSuffix = target.records.slice(firstTargetIndex);
+    const targetRecords = artifactIndex === history.snapshots.length ? history.active : targetSnapshotRecords;
+    if (!targetRecords)
+        throw new Error('Retracted Turn snapshot records were not loaded');
+    const firstTargetIndex = targetRecords.findIndex(({ turn_id }) => turn_id === input.turnId);
+    const targetSuffix = targetRecords.slice(firstTargetIndex);
     if (targetSuffix.some(({ turn_id }) => turn_id !== input.turnId)) {
         throw new Error('Retracted Turn is not the canonical history tail');
     }
-    const active = target.records.slice(0, firstTargetIndex);
+    const active = targetRecords.slice(0, firstTargetIndex);
     assertTargetIsCurrentTail(history.active, input.turnId, active);
-    assertSettled(active, target.records, 'Turn retraction prefix', rules);
+    assertSettled(active, targetRecords, 'Turn retraction prefix', rules);
     if (target.generation > 0 && active.length === 0) {
         throw new Error('Turn retraction cannot preserve a non-zero generation without its marker');
     }

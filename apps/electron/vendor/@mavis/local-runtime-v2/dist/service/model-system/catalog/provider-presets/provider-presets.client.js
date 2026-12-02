@@ -78,10 +78,19 @@ async function fetchModelsDevDescriptor(options) {
  * Throws on HTTP or business failure; callers own parsing and fallback.
  */
 export async function fetchCommonConfig(key, options = {}) {
+    return (await fetchCommonConfigValues([key], options))[key];
+}
+/**
+ * Reads several Desktop `common_config` keys in one request and returns the raw value of each
+ * requested key; a key Apollo does not have is absent from the result. Same transport, `pre_`
+ * override and failures as `fetchCommonConfig`.
+ */
+export async function fetchCommonConfigValues(keys, options = {}) {
     const origin = (options.originGetter ?? resolveCommonConfigOrigin)();
     const readsPreKeys = options.readsPreKeys ?? getRuntimeBuildEnv() === 'staging';
+    const filter = keys.join(',');
     const url = new URL(COMMON_CONFIG_PATH, origin);
-    url.searchParams.set('filter', readsPreKeys ? withPreCommonConfigKeys(key) : key);
+    url.searchParams.set('filter', readsPreKeys ? withPreCommonConfigKeys(filter) : filter);
     url.searchParams.set('client', 'desktop');
     const response = await (options.fetchImpl ?? fetch)(url, {
         headers: commonConfigRequestHeaders(options.previewSecret, options.lane),
@@ -91,12 +100,18 @@ export async function fetchCommonConfig(key, options = {}) {
         throw new Error(`common_config returned HTTP ${response.status}`);
     const body = await response.json();
     assertCommonConfigBusinessSuccess(body);
-    return readCommonConfigKey(body, key, readsPreKeys);
+    return readCommonConfigKeys(body, keys, readsPreKeys);
 }
-function readCommonConfigKey(body, key, readsPreKeys) {
+function readCommonConfigKeys(body, keys, readsPreKeys) {
     if (!isRecord(body) || !isRecord(body.data))
-        return undefined;
-    return (readsPreKeys ? applyPreCommonConfigOverrides(body.data) : body.data)[key];
+        return {};
+    const document = readsPreKeys ? applyPreCommonConfigOverrides(body.data) : body.data;
+    const values = {};
+    for (const key of keys) {
+        if (Object.hasOwn(document, key))
+            values[key] = document[key];
+    }
+    return values;
 }
 export async function fetchPinnedProviderIdsConfig(options) {
     return fetchCommonConfig(PINNED_PROVIDER_IDS_CONFIG_KEY, options);

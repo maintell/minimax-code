@@ -1,4 +1,4 @@
-import { sha256Base64Url } from './canonical-record.js';
+import { semanticHistoryRevision, sha256Base64Url, withoutHistoryArtifact, } from './canonical-record.js';
 import { preserveHistoryArtifact } from './generation-marker.js';
 const USER_MESSAGE_ID = /^msg-user-v1-[A-Za-z0-9_-]+$/u;
 export function isUserMessageId(value) {
@@ -65,6 +65,38 @@ export function assertAppendIdentityBoundary(existing, appended) {
         }
         identities.add(message_id);
     }
+}
+/**
+ * Drops appended records the history already holds unchanged.
+ *
+ * An append whose outcome was unknown (the request was written but no response
+ * came back) is retried, and the retry replays records the first attempt already
+ * stored. Without this the boundary assert fails the whole Turn and the rest of
+ * its history is never written, for a change that is in fact already durable.
+ *
+ * An identity that exists with *different* content is a real conflict: it stays
+ * in the result, so {@link assertAppendIdentityBoundary} still fails closed.
+ */
+export function dropReplayedAppends(existing, appended) {
+    const byIdentity = new Map(existing.map((record) => [record.message_id, record]));
+    const kept = [];
+    for (const record of appended) {
+        const previous = byIdentity.get(record.message_id);
+        if (previous !== undefined && sameCanonicalRecord(previous, record))
+            continue;
+        byIdentity.set(record.message_id, record);
+        kept.push(record);
+    }
+    return kept;
+}
+/**
+ * Structural equality over the canonical envelope (recursively key-sorted JSON).
+ * The generation marker rides only on the first active record, so it is left
+ * out, as in the lineage fingerprint.
+ */
+function sameCanonicalRecord(left, right) {
+    return (semanticHistoryRevision([withoutHistoryArtifact(left)]) ===
+        semanticHistoryRevision([withoutHistoryArtifact(right)]));
 }
 /** A replacement names every identity; a missing or partial plan fails closed. */
 export function planReplacementRecords(change, existing) {

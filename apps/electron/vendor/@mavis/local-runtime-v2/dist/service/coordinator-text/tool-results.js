@@ -12,7 +12,6 @@ export const ASSIGNMENT_ERROR = {
     sendCancelled: '这个任务已取消，不能续派。要接着做，用 assignment_create 新派一个任务，把原任务做到哪、留下的文件和结论写进任务说明',
     cancelPending: '任务还在停止中，请稍后再取消',
     takeoverNotOwned: 'takes_over 只能接手 Bunny 自己派的任务',
-    takeoverClosed: '原任务已经结束，不用接手；直接新派任务，把它的结论写进说明',
     takeoverPending: '原任务还在停止中，请稍后再接手',
     stopNotOwned: '只能停止 Bunny 自己派的任务',
     stopClosed: '这个任务已经结束，不用停止',
@@ -23,6 +22,12 @@ export const ASSIGNMENT_ERROR = {
 };
 export function assignmentTakenOver(successorSessionId) {
     return `这个任务已被新任务（${successorSessionId ?? '未知'}）接手，不能续派；要补充就发给接手的任务`;
+}
+/** A completed task carries on through assignment_send; a cancelled or taken-over one cannot. */
+export function takeoverClosed(state) {
+    return state === 'completed'
+        ? '原任务已完成，不用接手；要接着做，直接用 assignment_send 发给它'
+        : '原任务已取消或已被接手，不用接手；直接新派任务，把它的结论写进说明';
 }
 export function assignmentModelUnavailable(modelKey, reason) {
     return `任务模型 ${modelKey} 不可用，没有创建任务：${reason}`;
@@ -86,6 +91,11 @@ export function spaceContextTidyDidNotShrink(before, after) {
 export const SPACE_CONTEXT_SUMMARY_TAG = 'summary 里不能出现 </summary> 标签';
 // Session commands (session-system/session-send/mavis-tool-adapters.ts).
 export const SESSION_FOREIGN_TARGET = 'Bunny 只能停止、修改或发消息给自己派出的任务；其他对话只读。要接着做，用 assignment_create 派一个新任务，把它的进展写进任务说明。';
+/**
+ * 影子 Bunny（轻分叉）里，分叉前就有的任务属于用户真实的对话，不归这次对比。
+ * 见 service/bunny-shadow/pre-fork-tasks.ts。
+ */
+export const SHADOW_PRE_FORK_TASK = '这个任务在分叉前就有了，属于用户真实的对话，不在这次影子对比里：这里不能停止、取消、修改或接手它，可以读。';
 // File writes the permission layer refuses (assignment/permission/).
 export const PERMISSION_RUNTIME_DIRECTORY = '这里用不了：Bunny 的数据库目录 data/ 和回收站 .trash/ 只由运行时维护，不能直接写或删。';
 export const PERMISSION_SPACE_CONTEXT_ARCHIVE = '这里用不了：事项的 context-archive.md 是系统整理 context.md 时留下的原文存档，只能读，不能写或删。要找回整理掉的内容，读出来再用 bunny_task_space_context_write 写回 context.md。';

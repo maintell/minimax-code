@@ -1,10 +1,14 @@
 import { execFile } from 'node:child_process';
-/** Keeps glab / gh non-interactive and colour-free while their output is captured. */
+/**
+ * Keeps glab / gh non-interactive and colour-free while their output is captured.
+ * glab takes GLAB_NO_PROMPT: given the older NO_PROMPT, glab 1.75 to 1.105 print a
+ * deprecation warning on stdout, ahead of the response.
+ */
 const CLI_ENV = {
     GH_PROMPT_DISABLED: '1',
     GH_NO_UPDATE_NOTIFIER: '1',
     GLAB_CHECK_UPDATE: 'false',
-    NO_PROMPT: 'true',
+    GLAB_NO_PROMPT: 'true',
     NO_COLOR: '1',
     CLICOLOR: '0',
 };
@@ -48,11 +52,15 @@ function toResult(error, stdout, stderr) {
 /**
  * Splits "api --include" output into status line, headers and body. Output
  * without a status line is all body. A redirect followed by the CLI prints one
- * header block per hop; the last one describes the body.
+ * header block per hop; the last one describes the body. Lines a CLI printed
+ * ahead of the status line, such as a deprecation warning, are dropped.
  */
 export function parseIncludedResponse(stdout) {
-    if (!stdout.startsWith('HTTP/'))
+    const start = statusLineStart(stdout);
+    if (start === undefined)
         return { headers: {}, body: stdout };
+    if (start > 0)
+        return parseIncludedResponse(stdout.slice(start));
     const separator = /\r?\n\r?\n/u.exec(stdout);
     const head = separator ? stdout.slice(0, separator.index) : stdout;
     const body = separator ? stdout.slice(separator.index + separator[0].length) : '';
@@ -60,14 +68,36 @@ export function parseIncludedResponse(stdout) {
     const status = Number(/^HTTP\/\S+\s+(\d{3})/u.exec(statusLine)?.[1]);
     if (status >= 300 && status < 400 && body.startsWith('HTTP/'))
         return parseIncludedResponse(body);
+    const headers = readHeaders(headerLines);
+    return { ...(Number.isInteger(status) ? { status } : {}), headers, body };
+}
+/** Header lines by lowercased name. */
+function readHeaders(lines) {
     const headers = {};
-    for (const line of headerLines) {
+    for (const line of lines) {
         const colon = line.indexOf(':');
         if (colon <= 0)
             continue;
         headers[line.slice(0, colon).trim().toLowerCase()] = line.slice(colon + 1).trim();
     }
-    return { ...(Number.isInteger(status) ? { status } : {}), headers, body };
+    return headers;
+}
+const STATUS_LINE = /^HTTP\/\S+\s+\d{3}\b/u;
+/**
+ * Where the status line starts. Only lines before the first blank line are
+ * looked at, so text inside a body is never taken for one.
+ */
+function statusLineStart(stdout) {
+    let offset = 0;
+    for (;;) {
+        const end = stdout.indexOf('\n', offset);
+        const line = stdout.slice(offset, end === -1 ? undefined : end).replace(/\r$/u, '');
+        if (STATUS_LINE.test(line))
+            return offset;
+        if (!line.trim() || end === -1)
+            return undefined;
+        offset = end + 1;
+    }
 }
 export class CodeHostRequestError extends Error {
     kind;
@@ -92,13 +122,25 @@ export class CodeHostRequestError extends Error {
             this.platformMessage = answer.platformMessage;
     }
 }
-const AUTH_HINT = /not logged in|not been authenticated|not authenticated|auth login|no token|token .*invalid|bad credentials|\b401\b/iu;
+/** "not found among authenticated" is gh 2.32's answer for a host it holds no login for. */
+const AUTH_HINT = /not logged in|not been authenticated|not authenticated|not found among authenticated|auth login|no token|token .*invalid|bad credentials|\b401\b/iu;
+/**
+ * glab prints this on every run whose token sits in its config file in plain text,
+ * logged in or not. It names `glab auth login`, which must not read as a missing login.
+ */
+const GLAB_KEYRING_ADVICE = /To store this token more securely/u;
 /** Whether CLI output reads like a missing or rejected login. */
 export function looksUnauthenticated(text) {
-    return AUTH_HINT.test(text);
+    return text
+        .split(/\r?\n/u)
+        .some((line) => !GLAB_KEYRING_ADVICE.test(line) && AUTH_HINT.test(line));
 }
-/** glab prints this warning on every run when it finds two config files. */
-const GLAB_CONFIG_NOISE = /Multiple config files found|^\s*Using:|^\s*Ignoring:|Consider consolidating/u;
+/**
+ * Lines glab adds to its own: a warning on every run when it finds two config
+ * files, and the release notice glab 1.36 to 1.52 print on every run, which no
+ * environment variable turns off in those versions.
+ */
+const GLAB_CONFIG_NOISE = /Multiple config files found|^\s*Using:|^\s*Ignoring:|Consider consolidating|^A new version of glab has been released|^https:\/\/gitlab\.com\/gitlab-org\/cli\/-\/releases\//u;
 /**
  * Maps a CLI run onto a failure kind. Returns undefined when the request
  * reached the platform and came back 2xx: a GraphQL error body is the
@@ -200,7 +242,7 @@ function errorText(item) {
 function classifyExitFailure(result, message) {
     if (result.exitCode === 0)
         return undefined;
-    if (AUTH_HINT.test(result.stderr))
+    if (looksUnauthenticated(result.stderr))
         return new CodeHostRequestError('not_authenticated', message);
     return new CodeHostRequestError('upstream', message || `The CLI exited with ${String(result.exitCode)}`);
 }

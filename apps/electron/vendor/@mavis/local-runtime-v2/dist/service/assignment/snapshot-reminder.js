@@ -107,9 +107,13 @@ export function createAssignmentStateDelivery(options) {
                     options.prefixes.segmentRebuilt(sessionId);
                     return;
                 }
+                // Any other replacement (a stop or a review settling the Turn's tail, a retraction)
+                // repeats the whole history: only an append holds what this Turn added.
+                if (input.change.reason !== 'messageDelta')
+                    return;
                 options.trace?.committed(sessionId, turnId, input.change.messages);
                 const delivery = pending.get(sessionId);
-                if (!delivery || delivery.turnId !== turnId || input.change.reason !== 'messageDelta')
+                if (!delivery || delivery.turnId !== turnId)
                     return;
                 if (!advancesOn(delivery, input.change.messages))
                     return;

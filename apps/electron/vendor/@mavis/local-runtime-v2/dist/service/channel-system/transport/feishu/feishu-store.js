@@ -131,7 +131,12 @@ export class LocalFeishuChannelStore {
         const record = this.bindings.get(feishuClientId(agentName.trim()));
         return record ? { ...record } : undefined;
     }
-    /** No bootstrap: old owner YAML, manual credentials and other ID namespaces are not proof. */
+    /**
+     * No bootstrap: old owner YAML, manual credentials and other ID namespaces are not proof.
+     * `grant` checks an address kept from an already admitted inbound message (a Computer Use grant):
+     * the live WS source fields are gone by then, so the confirmed creator chat and the creator's
+     * open_id as sender stand for them.
+     */
     async checkCreator(ctx, mode) {
         await this.load();
         const record = this.bindings.get(ctx.clientName);
@@ -140,6 +145,8 @@ export class LocalFeishuChannelStore {
         const creator = activeRegistrationCreator(record);
         if (!record || !creator || this.pendingCreatorChats.has(record.clientId))
             return false;
+        if (mode === 'grant')
+            return record.creatorChatId === ctx.chatId && ctx.senderId === creator.openId;
         if (mode === 'delivery')
             return record.creatorChatId === ctx.chatId;
         if (!isCreatorSender(ctx, record, creator.openId))

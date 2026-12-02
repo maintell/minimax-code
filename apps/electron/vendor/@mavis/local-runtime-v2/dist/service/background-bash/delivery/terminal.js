@@ -1,6 +1,7 @@
 import { formatSavedPtcScripts } from '@mavis/agent-tools/desktop';
 import { logger } from '../../../infra/logging/logger.js';
 import { readPluginSpawnOrigin } from '@mavis/background-task/local';
+import { DELIVERY_DEFERRED_MARK } from '../../background-task/index.js';
 import { scheduleLocalBackgroundTaskDelivery } from './delivery.js';
 import { isTerminalTaskStatus, normalizeTaskError, } from '../../../infra/legacy-db/background-task-contracts.js';
 const THROWN_OUTPUT_PREFIX = 'Background task failed: ';
@@ -26,6 +27,7 @@ export async function persistLocalSubagentTaskTerminal(input) {
         outputRef,
         ...(terminal.lastError ? { lastError: terminal.lastError } : {}),
         ...(input.delivery === 'already-delivered' ? { deliveredAt: now } : {}),
+        ...(input.delivery === 'undelivered' ? { metadata: { [DELIVERY_DEFERRED_MARK]: true } } : {}),
     });
     // task_stop (or any earlier terminal writer) wins the status race; the late
     // result may only backfill the output pointer.
@@ -72,6 +74,9 @@ async function deliverTerminal(host, task, delivery) {
         logger.info({ taskId: task.taskId, delivery: 'skipped-plugin-owned' }, 'Plugin-spawned subagent task is not delivered to the main agent');
         return;
     }
+    // Only `schedule` wakes the owner. `already-delivered` and `undelivered` both
+    // end the task without a delivery Turn; they differ in the latch, which the
+    // terminal patch above already wrote.
     if (delivery === 'schedule') {
         scheduleLocalBackgroundTaskDelivery(host, task.taskId);
     }
@@ -85,6 +90,11 @@ async function patchTerminalTaskOutput({ host, taskId, delivery }, outputRef, no
         endedAt: existing.endedAt ?? now,
         ...(delivery === 'already-delivered' && existing.deliveredAt === undefined
             ? { deliveredAt: now }
+            : {}),
+        // The mark is what the notification projection reads, so the row that lost the
+        // status race still has to carry it.
+        ...(delivery === 'undelivered' && existing.metadata?.[DELIVERY_DEFERRED_MARK] !== true
+            ? { metadata: { [DELIVERY_DEFERRED_MARK]: true } }
             : {}),
     });
 }

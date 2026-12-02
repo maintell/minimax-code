@@ -1,5 +1,6 @@
 import { buildMavisSessionAdapter, createRemoteSessionReader, toAgentMessages, } from '../../../service/session-system/index.js';
 import { managedBackendRoutingHeaders } from '../../../infra/config/routing-headers.js';
+import { preForkConclusions, preForkOpenTaskReader, preForkSendRecorder, preForkTaskReader, } from '../../../service/bunny-shadow/index.js';
 /** 每个 Host 一个远端会话读取器：路由表要跨 Turn 保留。 */
 const remoteSessionReaders = new WeakMap();
 function hostRemoteSessions(host) {
@@ -21,7 +22,21 @@ function hostRemoteSessions(host) {
 }
 /** Session 工具的消息和生命周期均进入同一 Conversation owner。 */
 export function buildHostMavisSessionAdapter(host, conversation, serializers) {
+    // Only a shadow host (BUNNY_SHADOW_RUN_DIR) has these: a send to a pre-fork task is only
+    // recorded, a conclusion is accepted, reads answer from the task row, other writes are refused.
+    const isPreForkTask = preForkTaskReader();
+    const isOpenPreForkTask = preForkOpenTaskReader();
+    const recordPreForkSend = preForkSendRecorder();
+    const conclusions = preForkConclusions();
     return buildMavisSessionAdapter({
+        ...(isPreForkTask ? { isPreForkTask } : {}),
+        ...(isOpenPreForkTask ? { isOpenPreForkTask } : {}),
+        ...(recordPreForkSend ? { recordPreForkSend } : {}),
+        ...(conclusions
+            ? {
+                recordPreForkConclusion: (sessionId) => conclusions.record(sessionId, Date.now()),
+            }
+            : {}),
         remoteSessions: hostRemoteSessions(host),
         ...(host.metricsClient ? { metrics: host.metricsClient } : {}),
         conversation,

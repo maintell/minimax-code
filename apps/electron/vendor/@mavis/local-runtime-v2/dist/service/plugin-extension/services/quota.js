@@ -3,6 +3,16 @@ export const EXTENSION_QUOTAS = {
     mcpCall: 60,
     toast: 6,
 };
+/**
+ * `ctx.command.register` budgets. A session's snapshot is one renderer frame: past `perSession`
+ * commands it could no longer fit the stream and the session's palette would reconnect-loop, so
+ * the excess registration is refused. `registerCallsPerActivation` bounds the calls that change a
+ * command, each of which costs a snapshot; a plugin registers its commands once, in `session.start`.
+ */
+export const COMMAND_REGISTRATION = {
+    perSession: 32,
+    registerCallsPerActivation: 64,
+};
 const WINDOW_MS = 60_000;
 /** Sliding one-minute window keyed by plugin id, on an injected clock. */
 export class PerPluginRateLimiter {

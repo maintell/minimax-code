@@ -1,4 +1,3 @@
-import { composeStreamFn, recordPiLLMCallMetrics, withLLMRetry, withTurnRequestPhase, } from '@mavis/agent-core/pi-turn-runner';
 import { readSessionAgentExecutionSnapshot } from '../preparation/session-agent-execution-snapshot.js';
 import { createSecretFreeModelContextAssemblyContext } from '../assembly-context.js';
 import { AgentHostDependencyUnavailableError } from '../empty-dependencies.js';
@@ -6,11 +5,15 @@ import { hasAcceptedLeaseIdentity, isAbortSignalLike } from '../accepted-lease.j
 import { copyCanonicalHistoryForPiCompatibility, validateCanonicalHistoryChange, } from '../history/canonical-history-validation.js';
 import { AgentHostCommittedHistoryWriter } from '../history/committed-history-writer.js';
 import { captureSemanticSnapshot } from '../history/semantic-identity.js';
-import { captureContextCompactionResult, ContextCompactionAttemptFactory, ContextCompactionResultValidationError, createCompactionTokenUsageAccumulator, describeUnknownError, logCheckpointGeneratedBestEffort, logCompactionFailureBestEffort, observeCompactionBestEffort, recordCheckpointAttemptBestEffort, recordHistoryRepairBestEffort, } from './context-compaction.js';
+import { captureContextCompactionResult, compactionFailureDisplay, ContextCompactionAttemptFactory, ContextCompactionResultValidationError, createCompactionTokenUsageAccumulator, describeUnknownError, logCheckpointGeneratedBestEffort, logCompactionFailureBestEffort, observeCompactionBestEffort, recordCheckpointAttemptBestEffort, recordHistoryRepairBestEffort, } from './context-compaction.js';
 import { recordSharedPrefixFallbackBestEffort, resolveCheckpointRequestShape, } from './checkpoint-request-shape.js';
+import { modelKey } from './model/compaction-model-plan.js';
+import { persistedCompactionTokenUsage, rememberCompactionModelRole } from './token-usage.js';
+import { createManualCompactionRequest, manualBaseRequestPlan, manualRequestPlans, } from './model/manual-compaction-request.js';
+import { manualCompactionStreamFn, resolveManualCompactionBinding, } from './model/manual-compaction-model.js';
 import { segmentCompactionRoute, withSegmentSessionIdentity } from './segment-turn.js';
 import { createCompactionLifecycleMetadata, createManualCompactionChange, } from './compaction-history.js';
-import { joinPrompt, readPreparedContextUsagePromptRanges, readPreparedSystemPrompt, resolveProviderContextMode, } from '../execution/prompt.js';
+import { readPreparedSystemPrompt, resolveProviderContextMode, sentSystemPrompt, } from '../execution/prompt.js';
 import {} from '../assembly/local-turn-plugin-hooks.js';
 import {} from '../tools/index.js';
 export class AgentHostCompactionLeaseError extends Error {
@@ -94,6 +97,97 @@ async function notifyPostCompact(plan) {
         ? (result.decision.stopReason ?? 'Processing stopped by PostCompact Plugin Hook.')
         : undefined;
 }
+/** The one-shot 'started' observation of a manual compaction. */
+function manualStartedObserver(compactionDependencies, context, attemptId) {
+    let started = false;
+    return () => {
+        if (started)
+            return;
+        started = true;
+        observeCompactionBestEffort(compactionDependencies.observer, {
+            context,
+            attemptId,
+            status: 'started',
+            reason: 'manual',
+        });
+    };
+}
+/**
+ * One manual checkpoint attempt on the model the decision picked, and nothing else: a dedicated
+ * model that cannot finish it fails this compaction rather than handing it to the Turn's model.
+ */
+async function runManualCompactionAttempt(input) {
+    const { compactionDependencies, state } = input;
+    const requestPlan = input.dedicatedRequestPlan ?? input.turnRequestPlan;
+    const dedicated = requestPlan.dedicated;
+    const requestedModel = dedicated?.model ?? requestPlan.preparation.llm.model;
+    const requestModel = modelKey(requestedModel);
+    // The checkpoint observers below name the route the request actually went to. The failure
+    // record keeps the configured key the decision already named, the way the automatic path
+    // does, so both cards show one model for one setting even when an OAuth provider runs it
+    // under a different runtime key.
+    if (!dedicated)
+        state.requestModel = requestModel;
+    return captureContextCompactionResult(await compactionDependencies.manual.compactManual(createManualCompactionRequest(requestPlan), {
+        ...manualCheckpointObservers({
+            logger: input.logger,
+            metricsClient: compactionDependencies.metricsClient,
+            context: input.context,
+            attemptId: input.attemptId,
+            // The level the checkpoint request actually carries, which is the dedicated model's
+            // own when one runs it.
+            thinkingLevel: dedicated?.thinkingLevel ?? input.thinkingLevel,
+            requestModel,
+            // The protocol of the model the checkpoint request actually went to.
+            api: requestedModel.api,
+            onCheckpointGenerated: (checkpoint) => {
+                state.checkpoint = checkpoint;
+            },
+            onHistoryRepaired: input.onHistoryRepaired,
+            tokenUsage: state.tokenUsage,
+        }),
+        onStarted: input.observeStarted,
+    }), input.messageCount);
+}
+/** The failure log's `model` field, absent until the attempt named a model. */
+function attemptModelField(model) {
+    return model === undefined ? {} : { model };
+}
+/** The checkpoint observers of one manual compaction; each is best effort. */
+function manualCheckpointObservers(input) {
+    const facts = {
+        context: input.context,
+        attemptId: input.attemptId,
+        phase: 'manual',
+        thinkingLevel: input.thinkingLevel,
+    };
+    return {
+        onCheckpointGenerated: (metadata) => {
+            input.onCheckpointGenerated(logCheckpointGeneratedBestEffort(input.logger, {
+                ...facts,
+                checkpoint: metadata,
+                model: input.requestModel,
+            }));
+        },
+        onCheckpointAttemptSettled: (metadata) => {
+            recordCheckpointAttemptBestEffort(input.logger, input.metricsClient, {
+                ...facts,
+                checkpoint: metadata,
+                model: input.requestModel,
+            });
+        },
+        onCheckpointSharedPrefixFallback: (reason) => recordSharedPrefixFallbackBestEffort(input.logger, input.metricsClient, {
+            context: input.context,
+            attemptId: input.attemptId,
+            phase: 'manual',
+            api: input.api,
+            reason,
+        }),
+        onHistoryRepaired: input.onHistoryRepaired,
+        onProviderRequestSettled: (event) => input.tokenUsage.observe(event),
+        getProviderTokenUsage: input.tokenUsage.snapshot,
+    };
+}
 export class AgentHostCompactionExecutor {
     dependencies;
     committedHistory;
@@ -137,6 +231,7 @@ export class AgentHostCompactionExecutor {
                     phase: 'manual',
                     thinkingLevel: state.thinkingLevel,
                     checkpoint: state.checkpoint,
+                    ...attemptModelField(state.requestModel),
                     error: captured.error,
                 });
                 return await this.failPrepared({
@@ -144,6 +239,7 @@ export class AgentHostCompactionExecutor {
                     attemptId,
                     error: captured.error,
                     tokenUsage: state.tokenUsage,
+                    model: state.requestModel,
                 });
             }
             return await this.runManualCompaction({
@@ -211,6 +307,7 @@ export class AgentHostCompactionExecutor {
                     phase: 'manual',
                     thinkingLevel: state.thinkingLevel,
                     checkpoint: state.checkpoint,
+                    ...attemptModelField(state.requestModel),
                     error: prepared.error,
                 });
                 return this.failPrepared({
@@ -219,6 +316,7 @@ export class AgentHostCompactionExecutor {
                     error: prepared.error,
                     ...(aborted ? { abortedReason: abortReason(input) } : {}),
                     tokenUsage: state.tokenUsage,
+                    model: state.requestModel,
                 });
             }
             if (prepared.value.status === 'unchanged') {
@@ -236,6 +334,8 @@ export class AgentHostCompactionExecutor {
                 attemptId,
                 compaction: prepared.value.compaction,
                 change: prepared.value.change,
+                modelRole: state.tokenUsage.role(),
+                requestModel: state.requestModel,
             });
             await runSegmentFollowUp(outcome, prepared.value.afterCommit);
             return this.finishCommittedPluginCompaction({
@@ -280,15 +380,12 @@ export class AgentHostCompactionExecutor {
                 history: piHistory,
             });
             const assembly = await this.dependencies.assembleModelContext(assemblyContext, desktopCapabilities);
-            // Like automatic compaction, every request of a manual one carries the
-            // compaction phase; the host names the header for the managed route only.
-            const streamFn = withTurnRequestPhase(withLLMRetry(composeStreamFn(preparation.llm), {
+            const streamFn = manualCompactionStreamFn({
+                llm: preparation.llm,
                 sessionId: input.lease.sessionId,
                 turnId: input.lease.turnId,
-                scope: 'compaction',
-                lifecycle: preparation.llm.callLifecycle,
-                onCallSettled: (event) => recordPiLLMCallMetrics(compactionDependencies.metricsClient, 'compact', event, preparation.llm.route),
-            }), () => 'compaction', preparation.llm.turnPhaseHeader);
+                metricsClient: compactionDependencies.metricsClient,
+            });
             const payloadTransform = this.dependencies.buildRequestPayloadTransform?.({
                 agentConfig: preparation.agentConfig,
                 llm: preparation.llm,
@@ -296,28 +393,15 @@ export class AgentHostCompactionExecutor {
                 signal: input.lease.signal,
             });
             const baseSystemPrompt = readPreparedSystemPrompt(preparation.agentConfig);
-            const contextUsagePromptRanges = readPreparedContextUsagePromptRanges(preparation.agentConfig, assembly.systemPromptPrefix, baseSystemPrompt);
             const providerContext = resolveProviderContextMode(session, {
-                systemPrompt: joinPrompt(assembly.systemPromptPrefix, baseSystemPrompt),
+                ...sentSystemPrompt(preparation.agentConfig, assembly.systemPromptPrefix, baseSystemPrompt),
                 tools: assembly.tools.map(({ def }) => ({
                     name: def.name,
                     description: def.description,
                     parameters: def.schema,
                 })),
-                ...(contextUsagePromptRanges === undefined ? {} : { contextUsagePromptRanges }),
             }, 'compaction');
-            let started = false;
-            const observeStarted = () => {
-                if (started)
-                    return;
-                started = true;
-                observeCompactionBestEffort(compactionDependencies.observer, {
-                    context,
-                    attemptId,
-                    status: 'started',
-                    reason: 'manual',
-                });
-            };
+            const observeStarted = manualStartedObserver(compactionDependencies, context, attemptId);
             const segmentCommit = await compactionDependencies.segments?.compactManual({
                 sessionId: input.lease.sessionId,
                 turnId: input.lease.turnId,
@@ -350,46 +434,60 @@ export class AgentHostCompactionExecutor {
                     afterCommit: segmentCommit.afterCommit,
                 };
             }
-            const compaction = captureContextCompactionResult(await compactionDependencies.manual.compactManual(createManualCompactionRequest({
+            const turnRequestShape = resolveCheckpointRequestShape(preparation.llm, compactionDependencies.checkpointSharedPrefixEnabled);
+            const binding = await resolveManualCompactionBinding({
+                compactionDependencies,
+                // Set before the binding is resolved, so a dedicated model that cannot be resolved
+                // fails with the role of the model this compaction wanted.
+                onModelSelected: (selectedModel) => {
+                    state.requestModel = selectedModel;
+                    state.tokenUsage.setModelRole('dedicated');
+                },
+                logger: this.dependencies.logger,
+                buildRequestPayloadTransform: this.dependencies.buildRequestPayloadTransform,
+                context,
+                attemptId,
+                lease: input.lease,
+                llm: preparation.llm,
+                messages: history.messages,
+                requestShape: turnRequestShape,
+            });
+            const baseRequestPlan = manualBaseRequestPlan({
                 input,
                 messages: piHistory,
                 preparation,
                 thinkingLevel,
                 streamFn,
                 payloadTransform,
-                systemPrompt: providerContext.systemPrompt,
-                tools: [...providerContext.tools],
-                contextUsagePromptRanges: providerContext.contextUsagePromptRanges,
-                checkpointRequestShape: resolveCheckpointRequestShape(preparation.llm, compactionDependencies.checkpointSharedPrefixEnabled),
-            }), {
-                onStarted: observeStarted,
-                onCheckpointGenerated: (metadata) => {
-                    state.checkpoint = logCheckpointGeneratedBestEffort(this.dependencies.logger, {
-                        context,
-                        attemptId,
-                        phase: 'manual',
-                        thinkingLevel,
-                        checkpoint: metadata,
-                    });
+                providerContext: {
+                    systemPrompt: providerContext.systemPrompt,
+                    tools: [...providerContext.tools],
+                    ...(providerContext.contextUsagePromptRanges === undefined
+                        ? {}
+                        : { contextUsagePromptRanges: providerContext.contextUsagePromptRanges }),
                 },
-                onCheckpointAttemptSettled: (metadata) => recordCheckpointAttemptBestEffort(this.dependencies.logger, compactionDependencies.metricsClient, {
-                    context,
-                    attemptId,
-                    phase: 'manual',
-                    thinkingLevel,
-                    checkpoint: metadata,
-                }),
-                onCheckpointSharedPrefixFallback: (reason) => recordSharedPrefixFallbackBestEffort(this.dependencies.logger, compactionDependencies.metricsClient, {
-                    context,
-                    attemptId,
-                    phase: 'manual',
-                    api: preparation.llm.model.api,
-                    reason,
-                }),
+            });
+            const { turnRequestPlan, dedicatedRequestPlan } = manualRequestPlans({
+                base: baseRequestPlan,
+                turnRequestShape,
+                binding,
+                turnMaxRequestBodyBytes: preparation.llm.maxRequestBodyBytes,
+            });
+            // One compaction, one attempt: a dedicated model that cannot finish it fails this
+            // compaction rather than handing it to the conversation model.
+            const compaction = await runManualCompactionAttempt({
+                compactionDependencies,
+                logger: this.dependencies.logger,
+                context,
+                attemptId,
+                state,
+                turnRequestPlan,
+                dedicatedRequestPlan,
+                thinkingLevel,
+                observeStarted,
                 onHistoryRepaired: (repair) => this.recordManualHistoryRepair(plan, repair),
-                onProviderRequestSettled: state.tokenUsage.observe,
-                getProviderTokenUsage: state.tokenUsage.snapshot,
-            }), history.messages.length);
+                messageCount: history.messages.length,
+            });
             if (compaction.status === 'unchanged')
                 return { status: 'unchanged', compaction };
             const completed = requireManualCompletedCompaction(compaction);
@@ -421,7 +519,7 @@ export class AgentHostCompactionExecutor {
         return hookStopReason ? { ...plan.outcome, hookStopReason } : plan.outcome;
     }
     async commitPrepared(plan) {
-        const { input, context, attemptId, compaction, change } = plan;
+        const { input, context, attemptId, compaction, change, requestModel } = plan;
         const metadata = createCompactionLifecycleMetadata(compaction, 'manual', attemptId);
         const compactionDependencies = this.requireCompaction();
         if (input.lease.signal.aborted) {
@@ -431,11 +529,20 @@ export class AgentHostCompactionExecutor {
                 error: abortError(input.lease.signal),
                 metadata,
                 abortedReason: abortReason(input),
+                model: requestModel,
+                modelRole: plan.modelRole,
             });
         }
         const close = captureSync(() => compactionDependencies.control.beginClose(input.lease));
         if (!close.ok) {
-            return this.failPrepared({ context, attemptId, error: close.error, metadata });
+            return this.failPrepared({
+                context,
+                attemptId,
+                error: close.error,
+                metadata,
+                model: requestModel,
+                modelRole: plan.modelRole,
+            });
         }
         if (!close.value.closed) {
             const closeError = new AgentCompactionCloseError(close.value.reason);
@@ -448,10 +555,22 @@ export class AgentHostCompactionExecutor {
                     abortedReason: close.value.reason === 'aborted'
                         ? (close.value.abortReason ?? 'aborted')
                         : 'stale-lease',
+                    model: requestModel,
+                    modelRole: plan.modelRole,
                 });
             }
-            return this.failPrepared({ context, attemptId, error: closeError, metadata });
+            return this.failPrepared({
+                context,
+                attemptId,
+                error: closeError,
+                metadata,
+                model: requestModel,
+                modelRole: plan.modelRole,
+            });
         }
+        // The metric labels the tokens with the model that sent them; the role travels beside the
+        // commit and never becomes part of the change the history persists.
+        rememberCompactionModelRole(attemptId, plan.modelRole);
         const committed = await capture(() => this.committedHistory.commit(context, change, {
             compactionAttemptId: attemptId,
         }));
@@ -471,20 +590,15 @@ export class AgentHostCompactionExecutor {
         const { context, attemptId, error, metadata, abortedReason } = plan;
         const compactionDependencies = this.requireCompaction();
         const tokenUsage = metadata?.tokenUsage ?? plan.tokenUsage?.snapshot();
+        const failure = compactionFailureDisplay(error, plan.model);
         const lifecycle = await capture(() => compactionDependencies.lifecycle.failCommittedHistory({
             context,
             attemptId,
             error,
             ...(metadata ? { metadata } : {}),
+            ...(failure === undefined ? {} : { failure }),
         }));
-        observeCompactionBestEffort(compactionDependencies.observer, {
-            context,
-            attemptId,
-            status: abortedReason ? 'aborted' : 'failed',
-            ...(metadata ? { compactionId: metadata.compactionId } : {}),
-            reason: abortedReason ?? describeUnknownError(error),
-            ...(tokenUsage === undefined ? {} : { tokenUsage }),
-        });
+        observeCompactionBestEffort(compactionDependencies.observer, preparedFailureObservation(plan, tokenUsage));
         if (lifecycle.ok && abortedReason) {
             return { status: 'aborted', ...(abortedReason ? { reason: abortedReason } : {}) };
         }
@@ -500,32 +614,21 @@ export class AgentHostCompactionExecutor {
         return compaction;
     }
 }
-function createManualCompactionRequest(plan) {
-    const { input, messages, preparation, thinkingLevel, streamFn, payloadTransform, systemPrompt } = plan;
+/**
+ * The fact one failed prepared attempt publishes: the token totals alone, with the model that
+ * billed them beside them. A subscriber never sees which model ran the checkpoint.
+ */
+function preparedFailureObservation(plan, tokenUsage) {
+    const { context, attemptId, error, metadata, abortedReason } = plan;
+    const modelRole = plan.modelRole ?? plan.tokenUsage?.role();
     return {
-        sessionId: input.lease.sessionId,
-        messages,
-        model: preparation.llm.model,
-        thinkingLevel,
-        maxSerializedInputBytes: preparation.llm.maxRequestBodyBytes,
-        ...(preparation.llm.apiKey === undefined ? {} : { apiKey: preparation.llm.apiKey }),
-        ...(preparation.llm.headers === undefined ? {} : { headers: preparation.llm.headers }),
-        streamFn,
-        ...(preparation.llm.maxTokens === undefined ? {} : { maxTokens: preparation.llm.maxTokens }),
-        ...(preparation.llm.cacheRetention === undefined
-            ? {}
-            : { cacheRetention: preparation.llm.cacheRetention }),
-        ...(payloadTransform === undefined ? {} : { payloadTransform }),
-        signal: input.lease.signal,
-        ...(input.customInstructions ? { customInstructions: input.customInstructions } : {}),
-        systemPrompt,
-        tools: plan.tools,
-        ...(plan.contextUsagePromptRanges === undefined
-            ? {}
-            : { contextUsagePromptRanges: plan.contextUsagePromptRanges }),
-        ...(plan.checkpointRequestShape === 'isolated'
-            ? {}
-            : { checkpointRequestShape: plan.checkpointRequestShape }),
+        context,
+        attemptId,
+        status: abortedReason ? 'aborted' : 'failed',
+        ...(metadata ? { compactionId: metadata.compactionId } : {}),
+        reason: abortedReason ?? describeUnknownError(error),
+        ...(tokenUsage === undefined ? {} : { tokenUsage: persistedCompactionTokenUsage(tokenUsage) }),
+        ...(modelRole === undefined ? {} : { modelRole }),
     };
 }
 async function createManualCompactionHookTranscript(pluginHooks, hostTranscriptPath, transcript) {

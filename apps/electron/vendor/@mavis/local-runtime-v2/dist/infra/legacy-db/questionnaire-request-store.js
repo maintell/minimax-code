@@ -334,6 +334,9 @@ export class SqliteQuestionnaireRequestStore {
     async findUnansweredV2BySession(sessionId, createdAtCutoff) {
         return this.queries.findUnansweredV2BySession(sessionId, createdAtCutoff);
     }
+    async findLatestOrdinaryByOriginChannelTarget(sessionId, target) {
+        return this.queries.findLatestOrdinaryByOriginChannelTarget(sessionId, target);
+    }
     async findLatestBySession(sessionId) {
         return this.queries.findLatestBySession(sessionId);
     }

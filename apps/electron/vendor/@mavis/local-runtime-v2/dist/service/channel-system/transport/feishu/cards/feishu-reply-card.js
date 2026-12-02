@@ -70,11 +70,12 @@ function parseReplyTextToElements(text) {
  * card into the final green reply — Feishu silently no-ops PATCH calls on
  * cards that don't declare update_multi.
  *
- * Deliberately omits `header.icon`: `thinking_outlined` is not part of the
- * `standard_icon` set on every tenant / custom-app scope, so when the SDK
- * cannot resolve the token it falls back to a broken-code glyph next to the
- * bot avatar. The other three cards (reply / questionnaire / submitted) use
- * well-known tokens (`chat_outlined`, `succeed_outlined`) and keep theirs.
+ * Deliberately omits `header.icon`: every `standard_icon` token must exist in
+ * Feishu's official icon library
+ * (https://open.feishu.cn/document/feishu-cards/enumerations-for-icons), or the
+ * client renders a broken placeholder glyph next to the bot avatar.
+ * `thinking_outlined` is not in that library, so this card ships no icon; the
+ * other cards use tokens that are (`chat_outlined`, `succeed_filled`).
  */
 export function buildThinkingCard(botName = DEFAULT_BOT_NAME) {
     return {

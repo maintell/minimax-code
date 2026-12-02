@@ -1,3 +1,4 @@
+import { PROMPT_OVERRIDE_REMINDERS_OFF_KEY } from './preparation/prompt-override-turn-fields.js';
 import { isLightweightRootSession } from './preparation/session-read.js';
 const AGENT_CONFIG_ALLOWLIST = [
     'system_prompt',
@@ -21,10 +22,13 @@ const AGENT_CONFIG_ALLOWLIST = [
     'resourceAgentName',
     'builtinCapabilities',
     'computerUseActive',
+    'hostCapabilityNeedsTools',
+    'computerUseGrantable',
     'desktopPluginSkills',
     'ptc_enabled',
     'capability_ceiling',
     'agent_profile',
+    PROMPT_OVERRIDE_REMINDERS_OFF_KEY,
 ];
 const MODEL_ALLOWLIST = [
     'provider',
@@ -74,6 +78,7 @@ export function createSecretFreeTurnAssemblyContext(scope) {
         userInput: { text: canonicalUserInput.text },
         // A continuation re-enters the loop without appending a message, so this
         // Turn renders no user prompt prefix that has to reach the model.
+        directUserInput: isDirectUserInput(input.request),
         sendsUserMessage: input.request.executionMode !== 'continuation',
         ...nextStepContext(input, scope.session, sideChat, turnIntent?.kind),
         ...(outputSchema !== undefined || scope.preparation.outputRevisionInstruction !== undefined
@@ -223,6 +228,29 @@ function readRecord(value) {
 export function arrivedThroughChannel(request) {
     return Boolean(request.input.channelContext ||
         request.input.queuedMessages?.some((message) => message.channelContext));
+}
+/**
+ * A user's own send (or its continuation) to an ordinary visible conversation: no cron, IM,
+ * task child or other origin. Positive admission only: background producers can target ordinary
+ * sessions too.
+ */
+export function isComputerUseDefaultEligible(session, request) {
+    return (session.sessionKind === 'conversation' &&
+        !session.originCronId &&
+        session.visibility !== 'hidden' &&
+        !session.archived &&
+        (request.executionMode === 'continuation'
+            ? request.provenance.source === 'turn-continuation'
+            : request.provenance.source === 'api') &&
+        !hasExternalInputOrigin(request));
+}
+function isDirectUserInput(request) {
+    return FOREGROUND_USER_SOURCES.has(request.provenance.source) && !hasExternalInputOrigin(request);
+}
+function hasExternalInputOrigin(request) {
+    return Boolean(arrivedThroughChannel(request) ||
+        request.input.origin ||
+        request.input.queuedMessages?.some((message) => message.origin));
 }
 const FOREGROUND_USER_SOURCES = new Set([
     'api',

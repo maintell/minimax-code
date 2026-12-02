@@ -1,5 +1,6 @@
+import { evalTurnErrorOutcome, evalTurnOutcome } from '@mavis/harness';
 import { LocalEventSink } from '../../../../infra/events/sink.js';
-import { beginLocalEvalTurn, failLocalEvalTurn, finishLocalEvalTurn, observeApprovedLocalEvalAssistantMessages, withLocalEvalReporting, } from '../../../session-clio/index.js';
+import { beginLocalEvalTurn, finishLocalEvalTurn, observeApprovedLocalEvalAssistantMessages, withLocalEvalReporting, } from '../../../session-clio/index.js';
 import { deriveLocalRuntimeTurnOutcome } from './turn-outcome.js';
 /**
  * Owns the fail-open eval lifecycle around one local runtime turn. The observed
@@ -29,12 +30,15 @@ export async function runLocalRuntimeEvalTurn(options) {
                 ? { hooks: withLocalEvalReporting(input.hooks, reporter, input.llm.model) }
                 : {}),
         });
-        const outcome = deriveLocalRuntimeTurnOutcome(output.events);
-        finishLocalEvalTurn(reporter, output.retracted || output.networkStopped ? { ...outcome, status: 'aborted' } : outcome);
+        finishLocalEvalTurn(reporter, evalTurnOutcome({
+            retracted: output.retracted,
+            networkStopped: output.networkStopped,
+            outcome: deriveLocalRuntimeTurnOutcome(output.events),
+        }, input.signal));
         return output;
     }
     catch (error) {
-        failLocalEvalTurn(reporter, error, Boolean(input.signal?.aborted));
+        finishLocalEvalTurn(reporter, evalTurnErrorOutcome(error, input.signal));
         throw error;
     }
     finally {

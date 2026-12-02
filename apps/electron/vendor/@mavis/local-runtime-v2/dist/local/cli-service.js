@@ -12,11 +12,15 @@ export class CliService {
     listSessions(req, ctx = {}) {
         return this.options.applications.session.query.listSessions(ctx, req);
     }
-    createSession(req, ctx = {}) {
+    createSession(req, ctx = {}, options = {}) {
         if (req.workspaceDir?.trim()) {
-            return this.options.applications.session.lifecycle.createExplicitWorkspaceSession(ctx, req);
+            return this.options.applications.session.lifecycle.createExplicitWorkspaceSession(ctx, req, options);
         }
-        return this.options.applications.session.lifecycle.createSession(ctx, req);
+        return this.options.applications.session.lifecycle.createSession(ctx, req, options);
+    }
+    /** A Session identity a later {@link createSession} can use; nothing is written until then. */
+    newSessionId() {
+        return this.options.applications.session.lifecycle.newSessionId();
     }
     configureSessionMcpServers(req) {
         return this.requireCapability('mcp', 'MCP').configureSessionServers(req);

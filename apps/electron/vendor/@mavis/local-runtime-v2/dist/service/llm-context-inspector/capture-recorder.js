@@ -31,6 +31,7 @@ export function createLlmCaptureRecorder(options) {
             if (settings.scope !== CAPTURED_SCOPE)
                 return inner;
             return (async (model, context, streamOptions) => {
+                await safePrepare(options.prepare);
                 const capture = safeCaptureState(options.captureState);
                 if (!capture.enabled)
                     return inner(model, context, streamOptions);
@@ -252,6 +253,14 @@ function byteLengthOf(value) {
     }
     catch {
         return value.length;
+    }
+}
+async function safePrepare(prepare) {
+    try {
+        await prepare?.();
+    }
+    catch {
+        // Capture must never block or fail the provider call.
     }
 }
 function safeCaptureState(read) {

@@ -4,7 +4,7 @@ import { getConfig, getConfigPath, minimaxApiModels, parseConfigText, resetConfi
 import lockfile from 'proper-lockfile';
 import { writeFileAtomically } from '../file/atomic-write.js';
 import { LocalConfigValidationError, readLocalRawConfig } from './raw-config.js';
-import { ASK_USER_POLICY_FIELDS, assertMutableConfigField, assertSafeConfigRecord, DANGEROUS_CONFIG_PATH_SEGMENTS, isPlainRecord, validateAskUserConfigRecord, validateEnabledOnlyConfigRecord, validateBunnyConfigRecord, validateLocalConfigValue, validateReviewConfigRecord, validatePluginRecommendationConfigRecord, validateSubagentConfigRecord, } from './update-policy.js';
+import { ASK_USER_POLICY_FIELDS, assertMutableConfigField, assertSafeConfigRecord, DANGEROUS_CONFIG_PATH_SEGMENTS, isPlainRecord, validateAdvisorConfigRecord, validateAskUserConfigRecord, validateEnabledOnlyConfigRecord, validateBunnyConfigRecord, validateLocalConfigValue, validateReviewConfigRecord, validatePluginRecommendationConfigRecord, validateSubagentConfigRecord, } from './update-policy.js';
 const LOCAL_CONFIG_WRITE_ERROR_MESSAGE = 'Local runtime failed to update config file';
 const LOCAL_CONFIG_FILE_MODE = 0o600;
 class LocalConfigWriteError extends Error {
@@ -264,12 +264,16 @@ const PUT_REJECTED_LEAF_FIELDS = new Set([
     'review.turnDiffCard',
     'permission.nativeDelete',
     'worktreeRefreshBeforeCreate',
+    'taskSuggestion.enabled',
     'worktreeAutoCleanupEnabled',
     'worktreeKeepCount',
     'promptSuggestion.enabled',
     'quotaAutoResume.enabled',
     'nextStepBox.enabled',
+    'smartCleanup.enabled',
     'advisor.enabled',
+    'advisor.mode',
+    'advisor.reviewEverySteps',
     'bunny.enabled',
     'pluginRecommendation.enabled',
     // Arrays are replaced with `set`; a deep-merge put would drop the list.
@@ -286,7 +290,9 @@ const PUT_RECORD_VALIDATORS = new Map([
     ['promptSuggestion', (record) => validateEnabledOnlyConfigRecord('promptSuggestion', record)],
     ['quotaAutoResume', (record) => validateEnabledOnlyConfigRecord('quotaAutoResume', record)],
     ['nextStepBox', (record) => validateEnabledOnlyConfigRecord('nextStepBox', record)],
-    ['advisor', (record) => validateEnabledOnlyConfigRecord('advisor', record)],
+    ['taskSuggestion', (record) => validateEnabledOnlyConfigRecord('taskSuggestion', record)],
+    ['smartCleanup', (record) => validateEnabledOnlyConfigRecord('smartCleanup', record)],
+    ['advisor', validateAdvisorConfigRecord],
     ['pluginRecommendation', validatePluginRecommendationConfigRecord],
 ]);
 function applyLocalConfigPut(raw, field, value) {

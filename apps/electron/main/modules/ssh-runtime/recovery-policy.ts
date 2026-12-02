@@ -27,6 +27,7 @@ const ACTION_REQUIRED_CODES = new Set([
     'remote_mcode_not_found',
     'remote_mcode_incompatible',
     'remote_mcode_start_failed',
+    'remote_mcode_runtime_unusable',
     'remote_mcode_profile_mismatch',
     'cli_missing',
     'cli_incompatible',
@@ -36,6 +37,7 @@ const ACTION_REQUIRED_CODES = new Set([
     'cli_start_failed',
     'protocol_mismatch',
     'app_server_protocol_mismatch',
+    'remote_protocol_newer',
     'app_server_protocol_error',
     'ssh_channel_invalid',
     'channel_invalid',
@@ -53,7 +55,13 @@ const STOPPED_CODES = new Set([
     'host_connection_disposed',
 ]);
 /** Unknown failures get at most three attempts, including the first failure. */
-export function classifyHostRecoveryError(error, unknownFailures = 1) {
+/** Consecutive start timeouts after SSH connected before retrying stops: the service is stuck. */
+export let SERVICE_START_TIMEOUTS_BEFORE_ACTION = 2;
+export function isServiceStartTimeout(error) {
+    const code = error?.code;
+    return code === 'app_server_initialize_timeout' || code === 'host_connection_timeout';
+}
+export function classifyHostRecoveryError(error, unknownFailures = 1, serviceStartTimeouts = 0) {
     const record = typeof error === 'object' && error !== null ? error : {};
     const code = 'code' in record && typeof record.code === 'string'
         ? record.code
@@ -63,9 +71,10 @@ export function classifyHostRecoveryError(error, unknownFailures = 1) {
     const message = 'message' in record && typeof record.message === 'string'
         ? record.message
         : 'The SSH connection failed for an unknown reason.';
+    const stuck = serviceStartTimeouts >= SERVICE_START_TIMEOUTS_BEFORE_ACTION;
     const disposition = STOPPED_CODES.has(code)
         ? 'stopped'
-        : ACTION_REQUIRED_CODES.has(code)
+        : ACTION_REQUIRED_CODES.has(code) || (stuck && isServiceStartTimeout(error))
             ? 'action_required'
             : RETRYABLE_CODES.has(code) || unknownFailures < 3
                 ? 'retry'

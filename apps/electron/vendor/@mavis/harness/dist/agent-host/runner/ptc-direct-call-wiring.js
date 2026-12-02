@@ -36,8 +36,8 @@ export function directPtcChildCallWiring(input, ptcTools, context, metrics) {
  * A run_code child the model called directly although the top-level catalog omits it runs
  * as that native tool, as it would with PTC off, after the argument repair in
  * `ptc/direct-call-arguments.ts`; the last such call of a reply gets the reminder of
- * `ptc/direct-call-reminder.ts`. The events name the tool, the call, the repair kinds and
- * whether the reminder was appended, never argument values or content.
+ * `ptc/direct-call-reminder.ts`. The events name the tool, the call, whether the repair
+ * changed the arguments and whether the reminder was appended, never argument values or content.
  */
 function resolveDirectPtcChildTool(toolCall, childTools, context, deps) {
     const { reminder, metrics } = deps;
@@ -74,11 +74,11 @@ function resolveDirectPtcChildTool(toolCall, childTools, context, deps) {
     }
     catch {
         // The tool's own preparation threw; Pi reports that error when it prepares the call.
-        prepared = { fixes: [], valid: false };
+        prepared = { repaired: false, valid: false };
     }
     writePtcDirectCallEvent(context, 'ptc hidden tool arguments prepared', {
         ...call,
-        fixes: [...prepared.fixes],
+        repaired: prepared.repaired,
         valid: prepared.valid,
     });
     // Before noteResolved: an invalid call is settled (and logged) inside it.

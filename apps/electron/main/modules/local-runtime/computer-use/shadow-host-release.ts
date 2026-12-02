@@ -1,0 +1,2 @@
+export const packagedShadowHostRelease = "minimax-shadow-host-release-v1.eyJ3aW4zMi1hcm02NCI6IjFkNTQ3MzVhZTY4Y2UyNTg1ODgyMzJkYmY5ZjhlNDhjZmYwMDU5ZDUwMmJmODBhNjg0NWJhY2Q3NmFjYWI1NjQiLCJ3aW4zMi14NjQiOiJjZmYzMjc0ZGY1ZWFkMjdhMGM3ZDhjMDY3ZjA4ZGI0MThhNzNjYjg0Yjg3NTczMjc1ODU2ZWQ3YTA1ZGEzOTEzIn0";
+export const readDesktopDevelopmentShadowHost = () => null;

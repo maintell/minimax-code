@@ -186,6 +186,7 @@ export function bindBackgroundTaskApplications(prepared, turnSystem, writeGlobal
     return {
         backgroundTask: new BackgroundTaskApplication(backgroundTasks),
         backgroundTaskWait: turnSystem.inspection?.backgroundTaskWait,
+        purgeSessionBackgroundTasks: backgroundTasks.retention.purgeSettledTasksForSession,
     };
 }
 //# sourceMappingURL=background-task-application.js.map

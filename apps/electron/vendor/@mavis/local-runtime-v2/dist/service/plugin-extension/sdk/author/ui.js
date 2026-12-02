@@ -4,6 +4,6 @@
  * serves the same names bound to its own handle registrar.
  */
 import { defaultElementRuntime } from '../element-runtime.js';
-export const { Box, Text, Markdown, Code, Tag, Button, Input, Select, Switch, Spinner } = defaultElementRuntime.ui;
+export const { Box, Text, Markdown, Code, Tag, Button, Input, Select, Switch, Spinner, Progress, Link, Svg, } = defaultElementRuntime.ui;
 export { Icon, ICON_NAMES } from '@mavis/shared/plugin-extension';
 //# sourceMappingURL=ui.js.map

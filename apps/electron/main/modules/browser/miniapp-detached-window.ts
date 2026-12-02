@@ -1,4 +1,3 @@
-import { DEFAULT_VIEW_BACKGROUND } from "./controller";
 import { OFFSCREEN_BOUNDS, nowMs } from "./embedded-browser-manager-helpers";
 import { resolveDetachedWindowMinSize } from "./miniapp-window-handle";
 /**
@@ -15,7 +14,7 @@ export async function openDetachedWindow(host, tab, signal, initialSize,
  * (miniapp-window-handle.ts): gates whether the pop-out is allowed to
  * take OS focus when it first appears (Bug 2 / P2).
  */
-userActivated = true) {
+userActivated = true, reveal = true) {
     // Batched with the existing await so loading memory adds no new suspension point.
     const [, { readMiniAppWindowMemory, attachMiniAppWindowBoundsPersistence }] = await Promise.all([
         host.claimForeground(tab),
@@ -36,9 +35,7 @@ userActivated = true) {
     // Page request > memory > manifest declaration > wherever the tab last sat in the panel.
     const memory = pluginId ? readMiniAppWindowMemory(pluginId) : null;
     const { minWidth, minHeight } = resolveDetachedWindowMinSize(declaredWindow);
-    const window = (host.createWindow
-        ? (options) => host.createWindow(tab, options)
-        : host.detachedWindowFactory)({
+    const window = host.createWindow(tab, {
         title: miniApp ? (miniApp.displayName ?? miniApp.pluginId) : tab.title,
         width: Math.max(minWidth, Math.round(initialSize?.width ?? memory?.width ?? declaredWindow?.width ?? initialPanelSize.width)),
         height: Math.max(minHeight, Math.round(initialSize?.height ?? memory?.height ?? declaredWindow?.height ?? initialPanelSize.height)),
@@ -88,20 +85,16 @@ userActivated = true) {
         await attachPageToWindow(host, tab, window, signal);
     }
     catch (error) {
-        if (tab.backendSelection?.rendererBackend === 'webview') {
-            clearDetachedWindowState(tab);
-            if (tab.controller === previousController) {
-                tab.bounds = previousBounds;
-            }
-            else {
-                tab.bounds = OFFSCREEN_BOUNDS;
-                host.markTabHidden(tab);
-            }
-            if (!window.isDestroyed())
-                window.destroy();
+        clearDetachedWindowState(tab);
+        if (tab.controller === previousController) {
+            tab.bounds = previousBounds;
         }
-        else
-            attachDetachedTab(host, tab);
+        else {
+            tab.bounds = OFFSCREEN_BOUNDS;
+            host.markTabHidden(tab);
+        }
+        if (!window.isDestroyed())
+            window.destroy();
         throw error;
     }
     tab.hiddenAt = null;
@@ -111,10 +104,14 @@ userActivated = true) {
     // `focus` above that pulls the page's own keyboard focus in with it;
     // `showInactive()` (agent-initiated pop-outs, e.g. background opens)
     // shows it without taking focus away from whatever the user is doing.
-    if (userActivated)
-        window.show();
+    if (reveal) {
+        if (userActivated)
+            window.show();
+        else
+            window.showInactive();
+    }
     else
-        window.showInactive();
+        tab.hiddenAt = nowMs();
     // Shown, so in view; the window's minimize/hide/restore/show listeners track it from here.
     host.onVisibilityChanged(tab);
     // The panel may never observe an intermediate `detached: true` if a fast
@@ -218,23 +215,21 @@ function bindDetachedWindow(host, tab, window) {
             if (tab.detachedWindow !== window || host.isAppQuitting())
                 return;
             event.preventDefault();
-            requestAttach(host, tab);
+            requestClose(host, tab);
         },
         closed: () => {
             if (tab.detachedWindow !== window)
                 return;
-            // Closed without an attach (app quit or owner teardown): the view has no
-            // live parent anymore, so only the bookkeeping needs to follow.
+            // Closed without an attach (app quit or owner teardown): the guest has no
+            // live host anymore, so only the bookkeeping needs to follow.
             clearDetachedWindowState(tab);
-            tab.controller.setBackgroundColor(DEFAULT_VIEW_BACKGROUND);
             tab.bounds = OFFSCREEN_BOUNDS;
             host.markTabHidden(tab);
         },
         // Cmd/Ctrl+W only reached the page once (Bug 2); later activation
         // (Cmd+Shift+`, a title-bar click or alt-tab) never did (P2).
-        // A `BaseWindow` becoming key hands the OS focus to itself, not to a
-        // child `WebContentsView` — pull it in on every real focus, not just the
-        // first one.
+        // A window becoming key hands the OS focus to itself, not to the page's
+        // webview guest — pull it in on every real focus, not just the first one.
         focus: () => {
             if (tab.detachedWindow !== window || window.isDestroyed())
                 return;
@@ -246,17 +241,15 @@ function bindDetachedWindow(host, tab, window) {
         restore: onShown,
         show: onShown,
     });
-    // Cmd/Ctrl+W inside the pop-out is equivalent to the close button: return
-    // to the panel instead of falling through to the app menu's `role:
-    // 'close'`. See BrowserController's before-input-event handler.
-    tab.controller.setOnRequestCloseDetached(() => requestAttach(host, tab));
+    // Cmd/Ctrl+W follows the native close button without moving or rebuilding the page.
+    tab.controller.setOnRequestCloseDetached(() => requestClose(host, tab));
 }
-/** Returns the page to the panel: the host's own attach when it has one, else the plain path. */
-function requestAttach(host, tab) {
-    if (host.requestAttach)
-        host.requestAttach(tab);
+/** Native close and Cmd/Ctrl+W close the page instead of moving it to the main window. */
+function requestClose(host, tab) {
+    if (host.requestClose)
+        host.requestClose(tab);
     else
-        void attachDetachedTab(host, tab);
+        closeDetachedWindow(tab);
 }
 /** Adds `listeners` to `window`; the returned disposer removes exactly these again. */
 function listen(window, listeners) {
@@ -277,56 +270,31 @@ function detachedContentBounds(window) {
 /** Fills the window's content area with the tab's page. */
 async function attachPageToWindow(host, tab, window, signal) {
     tab.bounds = detachedContentBounds(window);
-    if (host.transferPage)
-        await host.transferPage(tab, window, tab.bounds, signal);
-    else
-        tab.controller.attachToParent(window, tab.bounds);
+    await host.transferPage(tab, window, tab.bounds, signal);
     // A transfer may hand the tab a new controller; the close path must follow it.
-    tab.controller.setOnRequestCloseDetached(() => requestAttach(host, tab));
-    // BaseWindow transparency alone leaves the WebContentsView's own
-    // background opaque; a `frame:false, transparent:true` Mini App needs
-    // both cleared to an alpha-channel color.
-    if (tab.miniApp?.window?.transparent)
-        tab.controller.setBackgroundColor('#00000000');
+    tab.controller.setOnRequestCloseDetached(() => requestClose(host, tab));
 }
 /** Returns a detached page to the File Panel host, parked offscreen; a no-op when inline. */
 export function attachDetachedTab(host, tab, signal) {
     const window = tab.detachedWindow;
     if (!window)
         return;
-    if (tab.backendSelection?.rendererBackend === 'webview' && host.transferPage) {
-        const target = host.getHostWindow();
-        if (!target)
-            return Promise.reject(new Error('BROWSER_WEBVIEW_HOST_UNAVAILABLE'));
-        return host.transferPage(tab, target, OFFSCREEN_BOUNDS, signal).then(() => {
-            tab.detachedWindowBoundsPersistence?.flush();
-            clearDetachedWindowState(tab);
-            tab.bounds = OFFSCREEN_BOUNDS;
-            tab.presentationRevision += 1;
-            host.markTabHidden(tab);
-            if (!window.isDestroyed())
-                window.destroy();
-        });
-    }
-    // Final write before the window goes away: resize/move only persist on a
-    // throttle, so a quick pop-out/attach could otherwise lose the latest bounds.
-    tab.detachedWindowBoundsPersistence?.flush();
-    clearDetachedWindowState(tab);
-    // Park before reparenting so window-local bounds never paint in the host.
-    // The File Panel reveals it with real bounds on its next layout sync.
-    void tab.controller.setBounds(OFFSCREEN_BOUNDS);
-    tab.bounds = OFFSCREEN_BOUNDS;
-    const hostWindow = host.getHostWindow();
-    if (hostWindow)
-        tab.controller.addToParent(hostWindow);
-    // A transparent detached window leaves an alpha-channel background on the
-    // WebContentsView; restore Electron's opaque default before it rejoins the panel.
-    tab.controller.setBackgroundColor(DEFAULT_VIEW_BACKGROUND);
-    // See the matching comment in openDetachedWindow: same reasoning, opposite direction.
-    tab.presentationRevision += 1;
-    host.markTabHidden(tab);
-    if (!window.isDestroyed())
-        window.destroy();
+    const target = host.getHostWindow();
+    if (!target)
+        return Promise.reject(new Error('BROWSER_WEBVIEW_HOST_UNAVAILABLE'));
+    // Parked offscreen: the File Panel reveals it with real bounds on its next layout sync.
+    return host.transferPage(tab, target, OFFSCREEN_BOUNDS, signal).then(() => {
+        // Final write before the window goes away: resize/move only persist on a
+        // throttle, so a quick pop-out/attach could otherwise lose the latest bounds.
+        tab.detachedWindowBoundsPersistence?.flush();
+        clearDetachedWindowState(tab);
+        tab.bounds = OFFSCREEN_BOUNDS;
+        // See the matching comment in openDetachedWindow: same reasoning, opposite direction.
+        tab.presentationRevision += 1;
+        host.markTabHidden(tab);
+        if (!window.isDestroyed())
+            window.destroy();
+    });
 }
 /** Destroys a detached tab's window as part of tearing the tab down; a no-op when inline. */
 export function closeDetachedWindow(tab) {
@@ -338,7 +306,6 @@ export function closeDetachedWindow(tab) {
     tab.detachedWindowBoundsPersistence?.flush();
     // Clearing the state first turns the window's close/closed handlers into no-ops.
     clearDetachedWindowState(tab);
-    tab.controller.setBackgroundColor(DEFAULT_VIEW_BACKGROUND);
     if (!window.isDestroyed())
         window.destroy();
 }

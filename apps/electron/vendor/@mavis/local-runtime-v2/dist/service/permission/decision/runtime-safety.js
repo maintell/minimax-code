@@ -4,7 +4,7 @@
  * approval cannot authorize an unrecoverable delete or a protected-path write.
  */
 import path from 'node:path';
-import { parseWindowsNativeDelete } from '@mavis/permission';
+import { parseWindowsNativeDelete, windowsTrashLauncherPath } from '@mavis/permission';
 import { inspectTrashRuntime, isGitBashTrashLauncherTrusted, } from '../../../infra/process/ensure-trash-script.js';
 import { inspectAndRepairWindowsTrashRuntime } from '../../../infra/process/repair-windows-trash-runtime.js';
 import { evaluateLocalPermissionCheck, evaluateWindowsPathSafetyCheck } from './checkers.js';
@@ -57,7 +57,7 @@ function evaluateWindowsTrashDelete(deps, command, shell) {
             : trash.reason;
         return safetyDenial(`Local hard safety policy blocked deletion: the Windows mavis-trash launcher is unavailable (${unavailableReason}). The agent must not fall back to a permanent delete command. ${UNAVAILABLE_TRASH_INSTRUCTION}`);
     }
-    const launcherPath = path.win32.join(dataDir, 'bin', shell.posix ? 'mavis-trash' : 'mavis-trash.cmd');
+    const launcherPath = windowsTrashLauncherPath(dataDir, shell.posix);
     if (hasUntrustedMavisTrashExecutable(command, launcherPath, shell.posix)) {
         return safetyDenial(`Local hard safety policy blocked deletion: bare or non-canonical mavis-trash is untrusted because PATH/CWD may select a different executable. The target was not deleted. Retry with one top-level rm command; the runtime will use the trusted launcher at "${launcherPath}". Do not bypass this with a permanent delete command, wrapper, script, or filesystem API.`);
     }

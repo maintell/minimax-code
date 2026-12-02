@@ -301,6 +301,7 @@ const COMPUTER_USE_TOOLS = [
     'computer_scroll',
     'computer_secondary_action',
     'computer_verify_state',
+    'computer_zoom',
 ];
 const VERIFIED_TOOL_MARKERS = new Map([
     // grep (desktop/local-grep.ts, shared/grep-parse.ts):

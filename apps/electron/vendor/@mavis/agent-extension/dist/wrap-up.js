@@ -1,4 +1,4 @@
-import { defineRuntimeTool, NEXT_STEP_APP_ACTIONS, NEXT_STEP_ASK_MAX, NEXT_STEP_ASK_TARGET, NEXT_STEP_MAX_ACTIONS, NEXT_STEP_RECAP_MAX, isBackgroundTaskUserMessage, isHostSubmittedUserInput, isNextStepAction, readNextStepCard, trimNextStepActions, TURN_STOPPING_TOOL_RESULT_DETAIL, TURN_TERMINATING_TOOL_RESULT_DETAIL, } from '@mavis/agent-runtime';
+import { defineRuntimeTool, NEXT_STEP_APP_ACTIONS, NEXT_STEP_ASK_MAX, NEXT_STEP_ASK_TARGET, NEXT_STEP_MAX_ACTIONS, NEXT_STEP_RECAP_MAX, isBackgroundTaskUserMessage, isHostSubmittedUserInput, isNextStepAction, readNextStepCard, readMiniAppSuggestion, trimNextStepActions, TURN_STOPPING_TOOL_RESULT_DETAIL, TURN_TERMINATING_TOOL_RESULT_DETAIL, } from '@mavis/agent-runtime';
 import { Type } from '@sinclair/typebox';
 export const WRAP_UP_GUIDANCE = `<next-step-box>
 Write your complete answer as normal text first: the user must be able to read the findings, draft, options or plan there. Then, if a specific decision or unknown remains for the user, call wrap_up once, alone, as the last step. Calling it ends the turn at once, nothing comes back to you, and it never replaces your answer.
@@ -9,7 +9,9 @@ Ask only if all of these hold:
 - It comes from this turn's actual result, and the conversation has not answered, refused or delegated it.
 - Different answers would change your assessment, recommendation or next action.
 - It is not a request to continue authorized work (do that now), an acknowledgement, "anything else?", or an offer of extras such as more tests, docs, exports or estimates. Do not offer those in text either.
-With no such question, do not call wrap_up.
+With no such question, skip wrap_up unless another enabled option explicitly applies.
+
+If the user explicitly asked you to confirm a decision after this stage, that confirmation can be the question in wrap_up.
 
 Routing: if missing information stops the work you were asked to do, use ask_user before acting; never guess a recipient, path or value and ask afterwards. If the user asked to finish a stage first and then decide or confirm, finish it and ask here. Several independent decisions go to ask_user with async=true, not here.
 
@@ -63,6 +65,20 @@ export const WrapUpSchema = Type.Object({
     selectionMode: Type.Optional(Type.Union([Type.Literal('single'), Type.Literal('multiple')])),
     allowOther: Type.Optional(Type.Boolean()),
     blocked: Type.Optional(Type.Boolean()),
+}, { additionalProperties: false });
+const miniAppFields = Type.Object({
+    title: Type.String(),
+    reason: Type.String(),
+    accepted: Type.String(),
+    rules: Type.String(),
+    inputs: Type.String(),
+    outputs: Type.String(),
+}, { additionalProperties: false });
+const miniAppOnlySchema = Type.Object({ miniapp_suggestion: Type.Optional(miniAppFields) }, { additionalProperties: false });
+const combinedSchema = Type.Object({
+    ...WrapUpSchema.properties,
+    recap: Type.Optional(WrapUpSchema.properties.recap),
+    miniapp_suggestion: Type.Optional(miniAppFields),
 }, { additionalProperties: false });
 function record(value) {
     return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -118,7 +134,9 @@ export function prepareWrapUpArguments(raw) {
             return rest;
         });
     }
+    const proposal = readMiniAppSuggestion(value.miniapp_suggestion);
     return {
+        ...(proposal ? { miniapp_suggestion: proposal } : {}),
         recap: typeof value.recap === 'string' ? value.recap : '',
         ...(decision ? { decision } : {}),
         ...(ask ? { ask } : {}),
@@ -189,16 +207,30 @@ export function wrapUpExtension(options) {
         id: 'wrap-up',
         description: 'Optional end-of-turn decision card.',
         init(pi) {
+            const registered = new WeakSet();
             pi.contributeSystemPrompt((ctx) => (active(ctx) ? WRAP_UP_GUIDANCE : null));
-            pi.registerTool((ctx) => !active(ctx)
-                ? null
-                : defineRuntimeTool({
+            pi.registerTool(async (ctx) => {
+                registered.delete(ctx);
+                if (!ctx.nextStepSessionEligible || ctx.plan)
+                    return null;
+                const miniApp = await options.miniApp?.available(ctx);
+                const questions = active(ctx);
+                if (!questions && !miniApp)
+                    return null;
+                registered.add(ctx);
+                return defineRuntimeTool({
                     name: 'wrap_up',
                     source: 'builtin',
                     executionMode: 'sequential',
-                    schema: WrapUpSchema,
-                    prepareArguments: prepareWrapUpArguments,
-                    description: 'Ends the turn as soon as it is called; nothing comes back to you. Holds the one question you would otherwise ask at the end of your reply, under the next-step-box rules. Usually not called. Call alone, last.',
+                    schema: miniApp ? (questions ? combinedSchema : miniAppOnlySchema) : WrapUpSchema,
+                    prepareArguments: (raw) => {
+                        const { miniapp_suggestion, ...question } = prepareWrapUpArguments(raw);
+                        return {
+                            ...(questions ? question : {}),
+                            ...(miniApp && miniapp_suggestion ? { miniapp_suggestion } : {}),
+                        };
+                    },
+                    description: 'Ends the turn as soon as it is called; nothing comes back to you. Use only the enabled end-of-turn options in its schema. Usually not called. Call alone, last.',
                     execute: async (toolCtx, rawInput, signal) => {
                         signal?.throwIfAborted();
                         const input = prepareWrapUpArguments(rawInput);
@@ -233,12 +265,29 @@ export function wrapUpExtension(options) {
                             waiting_for_user: false,
                         });
                         // The tool is on every Turn of the Session; not every Turn may show a card.
-                        if (!active(ctx))
+                        if (miniApp &&
+                            input.miniapp_suggestion &&
+                            !(active(ctx) && ctx.nextStepEligible && input.decision && input.ask)) {
+                            if (!(await options.miniApp?.permitted(ctx)))
+                                return noCard('ineligible');
+                            if (await options.hasPendingUserInput(ctx.sessionId))
+                                return noCard('superseded');
+                            signal?.throwIfAborted();
+                            return result('Mini App proposal submitted for review.', {
+                                kind: 'miniapp_suggestion',
+                                miniapp_suggestion: input.miniapp_suggestion,
+                                turn_id: toolCtx.turnId,
+                                waiting_for_user: false,
+                            });
+                        }
+                        if (miniApp && !questions)
+                            return noCard('no_valid_card');
+                        if (!questions || !active(ctx))
                             return noCard('disabled');
                         if (ctx.nextStepEligible !== true)
                             return noCard('ineligible');
                         // No card holds only a recap: without a declared decision there is nothing to ask.
-                        const { decision, recap: rawRecap, ...question } = input;
+                        const { decision, recap: rawRecap, miniapp_suggestion: _proposal, ...question } = input;
                         if (!decision || !question.ask)
                             return noCard('no_question');
                         const requested = (question.actions ?? []).flatMap((action) => action.kind === 'app_action' ? [action.action] : []);
@@ -278,9 +327,10 @@ export function wrapUpExtension(options) {
                             ? result('Turn closed with a next-step card.', details)
                             : noCard('unreadable');
                     },
-                }));
+                });
+            });
             pi.on('before_tool_call', (event, _signal, ctx) => {
-                if (!active(ctx) || event.toolCall.name !== 'wrap_up')
+                if (event.toolCall.name !== 'wrap_up' || !registered.has(ctx))
                     return;
                 // The card closes an answer the user can already read; it never stands in for one.
                 // Refusing here cannot fold an answer: there is none yet, so the text the model
@@ -289,12 +339,14 @@ export function wrapUpExtension(options) {
                     !answeredThisTurn(event.context.messages, ctx.nextStepUnattended === true))
                     return {
                         block: true,
-                        reason: 'Write your complete answer as text first, then call wrap_up alone.',
+                        reason: 'Thinking and tool calls are not your answer, so this turn has none yet. Write your complete answer as normal text, then call wrap_up alone. This refusal is routine: do not mention it to the user.',
                     };
             });
             // terminate stops the loop only when every result of the batch sets it, so a call that
             // shares a batch with another tool would run on; this stops it whatever else ran.
-            pi.on('after_tool_call', (event) => event.toolCall.name === 'wrap_up' ? { terminateAgent: true } : undefined);
+            pi.on('after_tool_call', (event, _signal, ctx) => event.toolCall.name === 'wrap_up' && registered.has(ctx)
+                ? { terminateAgent: true }
+                : undefined);
         },
     };
 }

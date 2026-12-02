@@ -7,7 +7,8 @@ const MAX_TOOLS = 10;
 const MAX_TEXT = 4096;
 const PAGE_ERROR_CODES = {
     INVALID_ARGUMENTS: 'invalid_request',
-    TOOL_NOT_PERMITTED: 'not_permitted',
+    NOT_PERMITTED: 'not_permitted',
+    PERMISSION_DENIED: 'permission_denied',
     TOOL_UNAVAILABLE: 'runtime_unavailable',
 };
 /**

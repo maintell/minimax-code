@@ -7,11 +7,11 @@ import { readPtcToolEvidenceSource, registerPtcChildTools } from '../../executio
 import { createPtcToolBridge } from '../../execution/ptc/child/tool-bridge.js';
 import { isPtcJsonValue, PTC_LIMITS, PTC_RESULT_TOO_LARGE, } from '../../execution/ptc/contracts.js';
 import { programWallClock } from '../../execution/ptc/program-wall-clock.js';
-import { spillPtcReturnValue, truncateUtf8, } from '../../execution/ptc/return-spill.js';
+import { truncateUtf8 } from '../../execution/ptc/return-spill.js';
 import { batchExampleParagraph, hiddenToolsParagraph, longBodyAdviceParagraph, parentDescriptionOf, prepareRunCode, prepareRunCodeWithoutScripts, PROMISE_ALL_SCHEDULING, STORE_HINT, TIMEOUT_MS_EXAMPLE, WALL_CLOCK_HINT, } from '../../execution/ptc/run-code-description.js';
 import { executePtcQuickJs } from './quickjs-executor.js';
 import { projectPtcOuterMedia } from './media-projection.js';
-import { buildOuterText, consoleBlock, guestFailureHint, } from './outer-result-text.js';
+import { buildOuterText, consoleBlock, guestFailureHint, withReturnSpill, } from './outer-result-text.js';
 import { createPtcProgramTiming, logRunCodeFinished, logRunCodeRejected, writeRunCodeEvent, ptcChildCallStatus, ptcChildOutputFields, ptcRunCodeSource, reportPtcProgramFinished, } from './ptc-observability.js';
 import { mavisRunCodeParagraph, renderPtcToolSdk } from './tool-sdk.js';
 const RUN_CODE_NAME = 'run_code';
@@ -143,7 +143,7 @@ async function executeRunCode(context, input, signal, options) {
         return failedRunCode('PTC_BATCH_EXPIRED', 'The run_code batch deadline has expired.');
     }
     const stop = new AbortController();
-    const combinedSignal = combineAbortSignals(signal, stop.signal);
+    const combinedSignal = anyAbortSignal(signal, stop.signal);
     const childToolCallIds = new Map();
     // Same classifier as the durable facts and guest field, kept only for the log.
     const truncationByChild = new Map();
@@ -267,6 +267,7 @@ async function executeRunCode(context, input, signal, options) {
             verdicts: truncationByChild,
             failures: failureByChild,
             returnTruncated: outer.returnTruncated !== undefined,
+            returnTruncation: outer.returnTruncated?.report,
             childOutput: ptcChildOutputFields(result, uncappedChildren, !!outer.returnTruncated?.spilled),
             wallClock,
             wallClockMs: allowedMs,
@@ -754,8 +755,7 @@ async function runCodeToolResult(result, context, failures, options) {
     let outer = buildOuterText(notes, consoleBlock(result.console), primary);
     // Only a return value that is actually cut is saved, then the note names the artifact.
     if (outer.returnTruncated && options.writeReturnArtifact) {
-        const spill = await spillPtcReturnValue(context, primary.body, options.writeReturnArtifact);
-        outer = buildOuterText(notes, consoleBlock(result.console), primary, spill);
+        outer = await withReturnSpill(outer, context, primary.body, options.writeReturnArtifact);
     }
     const details = {
         ...result.details,
@@ -833,7 +833,7 @@ function failedRunCode(code, message) {
         isError: true,
     };
 }
-function combineAbortSignals(first, second) {
+function anyAbortSignal(first, second) {
     return first ? AbortSignal.any([first, second]) : second;
 }
 //# sourceMappingURL=run-code-tool.js.map

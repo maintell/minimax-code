@@ -1,5 +1,7 @@
 import { isAbandonedStreamClosingMessage, MsgType, Role } from '@mavis/agent-core/protocol';
 import { queryCollapseSteeringProjection, } from '../conversation/index.js';
+import { isUserProvenanceSource, isUserTaskChildResumeSource, taskChildResumeRequestedTurnId, } from '../conversation/task-child-resume-port.js';
+import { DESKTOP_SUBAGENT_CONCURRENCY_REJECTION, } from '../../service/turn-system/index.js';
 import { sessionClioQueuedQueryId } from '../../service/session-clio/index.js';
 /**
  * Turn-system message delivery adapters split out of `services.ts` to keep that
@@ -35,7 +37,13 @@ function activationDeliveryFields(delivery) {
         ...(delivery?.beforeStart ? { beforeStart: delivery.beforeStart } : {}),
     };
 }
-export function createTurnSystemMessageDelivery(delivery) {
+/**
+ * `taskChildResume` covers the third entry that can open a round in a task
+ * child Session: a message typed while the child was running waits in the
+ * Session Queue and is dispatched once the task settled. Without it that round
+ * belongs to no task, so its result never reaches the owner Session.
+ */
+export function createTurnSystemMessageDelivery(delivery, taskChildResume) {
     return ({ execution }) => ({
         activation: {
             execute: (input) => delivery.deliver({
@@ -76,66 +84,135 @@ export function createTurnSystemMessageDelivery(delivery) {
             }),
         },
         queue: {
-            execute: (input) => {
-                let deliveryTurnId;
-                return delivery.deliver({
-                    sessionId: input.sessionId,
-                    input: input.input,
-                    createdAt: input.candidateCreatedAtMs,
-                    immediateSendBatch: input.immediateSendBatch,
-                    provenance: input.ingress.provenance,
-                    // The queued Query was admitted at enqueue; delivery only binds it to the
-                    // Turn that actually consumed it, stamped with the real enqueue instant.
-                    queryOccurredAtMs: input.candidateCreatedAtMs,
-                    admittedQueryId: sessionClioQueuedQueryId(input.ingress.itemId),
-                    propagateDeliveryFailure: true,
-                    onAccepted: input.onAccepted,
-                    unstartedFromTurnIds: input.unstartedFromTurnIds,
-                    beforeSubmit: async (turnId) => {
-                        deliveryTurnId = turnId;
-                        await input.beforeSubmit?.(turnId);
-                    },
-                    beforeStart: async () => {
-                        await input.beforeStart?.(deliveryTurnId);
-                    },
-                    ...(input.ingress.provenance.source === 'api' ||
-                        input.ingress.provenance.source === 'code_review'
-                        ? { sourceMessageId: input.ingress.itemId }
-                        : {}),
-                    ...(input.requestedTurnId ? { requestedTurnId: input.requestedTurnId } : {}),
-                    ...(input.clientIntent ? { clientIntent: input.clientIntent } : {}),
-                    ...(input.hideUserMessage ? { hideUserMessage: true } : {}),
-                    ...(input.displayContent !== undefined ? { displayContent: input.displayContent } : {}),
-                    ...(input.displayAttachments ? { displayAttachments: input.displayAttachments } : {}),
-                    ...(input.userMessageId ? { userMessageId: input.userMessageId } : {}),
-                    submit: ({ requestedTurnId, executionStart, genuineUserQueryText, requiresInputReview, }) => execution.execute({
-                        sessionId: input.sessionId,
-                        input: input.input,
-                        immediateSendBatch: input.immediateSendBatch,
-                        genuineUserQueryText,
-                        ...(input.inputSafetyDecision
-                            ? { inputSafetyDecision: input.inputSafetyDecision }
-                            : {}),
-                        requiresInputReview,
-                        ingress: input.ingress,
-                        ...(input.queueSelection ? { queueSelection: input.queueSelection } : {}),
-                        // GOAL-05: the rows that yielded their FIFO position for this
-                        // claim have to reach the admitting transaction, or the priority
-                        // fence re-blocks the claim on the row selection just skipped.
-                        ...(input.yieldedQueueItemIds && input.yieldedQueueItemIds.length > 0
-                            ? { yieldedQueueItemIds: input.yieldedQueueItemIds }
-                            : {}),
-                        candidateCreatedAtMs: input.candidateCreatedAtMs,
-                        requestedTurnId,
-                        executionStart,
-                        ...(input.clientIntent ? { clientIntent: input.clientIntent } : {}),
-                        ...((input.userMessageId ?? input.ingress.userMessageId)
-                            ? { userMessageId: input.userMessageId ?? input.ingress.userMessageId }
-                            : {}),
-                    }),
-                });
+            execute: async (input) => {
+                const resume = await prepareQueuedTaskChildResume(taskChildResume, input);
+                if (resume.kind === 'rejected')
+                    return resume.result;
+                const binding = resume.kind === 'resume' ? resume.binding : undefined;
+                try {
+                    const result = await deliverQueuedTurn(delivery, execution, input, binding);
+                    if (!binding)
+                        return result;
+                    if (result.accepted) {
+                        binding.registerCompletion({ turnId: result.turnId, completion: result.completion });
+                        return result;
+                    }
+                    await binding.fail(new Error(`Queued delivery was rejected: ${result.reason}`), {
+                        // The row exists from `beforeSubmit`, before admission. Whichever
+                        // reason the admission transaction gave, this round never ran and
+                        // the message stays queued for the next dispatch, so the owner must
+                        // not be told it failed — and the row is marked, so that dispatch
+                        // chains onto the last task that really ran instead of this one.
+                        delivery: 'already-delivered',
+                        admissionRejected: true,
+                    });
+                    return result;
+                }
+                catch (error) {
+                    await binding?.fail(error);
+                    throw error;
+                }
             },
         },
+    });
+}
+/**
+ * The same decision the composer entries make, taken while the claim is still
+ * held. `skip` keeps today's behavior; `rejected` hands the dispatcher a reason
+ * `settleRejected` retains, so the message stays queued for the next wake.
+ *
+ * A queued item whose `requestedTurnId` is absent falls back to the
+ * server-owned `turn_task_bg_` form.
+ *
+ * Only the user's own queued message may open a round of its own; see
+ * `isUserTaskChildResumeSource` for which producers that covers.
+ */
+async function prepareQueuedTaskChildResume(taskChildResume, input) {
+    if (!taskChildResume ||
+        !isUserTaskChildResumeSource({
+            source: input.ingress.provenance.source,
+            batch: input.immediateSendBatch,
+        })) {
+        return { kind: 'skip' };
+    }
+    const childSessionId = input.sessionId;
+    // A queued item already carries the Turn identity TurnSystem reserved for it,
+    // so the round continues under that id instead of minting a second one.
+    const resume = await taskChildResume.prepare({
+        childSessionId,
+        ...(input.requestedTurnId ? { requestedTurnId: input.requestedTurnId } : {}),
+    });
+    if (resume?.kind === 'rejected') {
+        return {
+            kind: 'rejected',
+            result: { accepted: false, reason: DESKTOP_SUBAGENT_CONCURRENCY_REJECTION },
+        };
+    }
+    if (resume?.kind === 'resume')
+        return { kind: 'resume', binding: resume.binding };
+    return { kind: 'skip' };
+}
+async function deliverQueuedTurn(delivery, execution, input, binding) {
+    let deliveryTurnId;
+    return await delivery.deliver({
+        sessionId: input.sessionId,
+        input: input.input,
+        createdAt: input.candidateCreatedAtMs,
+        immediateSendBatch: input.immediateSendBatch,
+        provenance: input.ingress.provenance,
+        // The queued Query was admitted at enqueue; delivery only binds it to the
+        // Turn that actually consumed it, stamped with the real enqueue instant.
+        queryOccurredAtMs: input.candidateCreatedAtMs,
+        admittedQueryId: sessionClioQueuedQueryId(input.ingress.itemId),
+        propagateDeliveryFailure: true,
+        onAccepted: input.onAccepted,
+        unstartedFromTurnIds: input.unstartedFromTurnIds,
+        beforeSubmit: async (turnId) => {
+            deliveryTurnId = turnId;
+            // Before the claim is prepared for delivery: a task row that cannot be
+            // persisted must reject this claim instead of leaving an unbound Turn.
+            await binding?.accept(turnId);
+            await input.beforeSubmit?.(turnId);
+        },
+        beforeStart: async () => {
+            await input.beforeStart?.(deliveryTurnId);
+        },
+        // The queued item's own source, and only that: the receipt keeps its
+        // pre-existing rule, so a batch that happens to carry a machine message does
+        // not lose it. The batch members decide whether the round is taken over as a
+        // resumed task (`prepareQueuedTaskChildResume`), which is a different question.
+        ...(isUserProvenanceSource(input.ingress.provenance.source)
+            ? { sourceMessageId: input.ingress.itemId }
+            : {}),
+        ...taskChildResumeRequestedTurnId(binding, input.requestedTurnId),
+        ...(input.clientIntent ? { clientIntent: input.clientIntent } : {}),
+        ...(input.hideUserMessage ? { hideUserMessage: true } : {}),
+        ...(input.displayContent !== undefined ? { displayContent: input.displayContent } : {}),
+        ...(input.displayAttachments ? { displayAttachments: input.displayAttachments } : {}),
+        ...(input.userMessageId ? { userMessageId: input.userMessageId } : {}),
+        submit: ({ requestedTurnId, executionStart, genuineUserQueryText, requiresInputReview }) => execution.execute({
+            sessionId: input.sessionId,
+            input: input.input,
+            immediateSendBatch: input.immediateSendBatch,
+            genuineUserQueryText,
+            ...(input.inputSafetyDecision ? { inputSafetyDecision: input.inputSafetyDecision } : {}),
+            requiresInputReview,
+            ingress: input.ingress,
+            ...(input.queueSelection ? { queueSelection: input.queueSelection } : {}),
+            // GOAL-05: the rows that yielded their FIFO position for this
+            // claim have to reach the admitting transaction, or the priority
+            // fence re-blocks the claim on the row selection just skipped.
+            ...(input.yieldedQueueItemIds && input.yieldedQueueItemIds.length > 0
+                ? { yieldedQueueItemIds: input.yieldedQueueItemIds }
+                : {}),
+            candidateCreatedAtMs: input.candidateCreatedAtMs,
+            requestedTurnId,
+            executionStart,
+            ...(input.clientIntent ? { clientIntent: input.clientIntent } : {}),
+            ...((input.userMessageId ?? input.ingress.userMessageId)
+                ? { userMessageId: input.userMessageId ?? input.ingress.userMessageId }
+                : {}),
+        }),
     });
 }
 function executionOptionsFields(input) {

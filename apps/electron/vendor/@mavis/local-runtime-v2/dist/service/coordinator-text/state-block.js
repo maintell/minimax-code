@@ -84,12 +84,16 @@ export function taskRow(label, parts) {
     return `- [${label}] ${parts.join(' · ')}`;
 }
 export const TASK_STOPPED_DETAIL = '已停止';
+/** A task whose last round the user stopped; going on is theirs to ask for. */
+export const TASK_STOPPED_BY_USER_DETAIL = '已停止（用户手动停止，等用户说继续再派）';
 export function taskTakenOverDetail(successorSessionId) {
     return `由任务 ${successorSessionId} 接手`;
 }
 /** How a row names each way a task closes. */
 export const TASK_CLOSURE_LABEL = {
     review_passed: '已关闭（核对后结案）',
+    /** Bunny reached this one by re-checking the work itself, after the dispatched review gave up. */
+    reReviewed: '已关闭（Bunny 重新核对后结案）',
     user_marked: '已关闭（用户标记完成）',
     user_round: '已关闭（用户完成）',
     cancelled: '已取消',

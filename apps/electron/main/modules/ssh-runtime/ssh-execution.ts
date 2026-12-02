@@ -4,7 +4,8 @@ import { SshOutputProtocol } from "./ssh-output-protocol.js";
 import { spawnOwnedSsh, stopOwnedSsh } from "./ssh-process.js";
 import { createPersistentSshModeCache } from "./ssh-mode-cache.js";
 import { prepareSshAuthentication } from "./ssh-authentication";
-import { startSshDiagnostic } from "./diagnostics.js";
+import { startSshDiagnostic, sshAuthenticationDiagnosticFields } from "./diagnostics.js";
+import { observeSshProcess } from "./process-diagnostics.js";
 /** Main-owned execution boundary. Business writes never participate in mode selection. */
 export class SshExecutionService {
     constructor(spawnProcess = spawnOwnedSsh, _legacyProbeTimeoutMs = 15000, modeCache) {
@@ -49,7 +50,10 @@ export class SshExecutionService {
         if (remaining <= 0)
             throw new SshRuntimeError('ssh_command_timeout', 'SSH operation deadline exceeded.');
         try {
-            return await this.runSelected(endpoint, mode, script, { ...options, timeoutMs: remaining });
+            return await this.runSelected(endpoint, mode, script, {
+                ...options,
+                timeoutMs: options.idleTimeoutMs ?? remaining,
+            });
         }
         catch (error) {
             if (!options.signal?.aborted &&
@@ -67,7 +71,7 @@ export class SshExecutionService {
         options.signal?.throwIfAborted();
         const protocol = new SshOutputProtocol(options.maxOutputBytes);
         const wrapped = protocol.commandScript(typeof script === 'string' ? script : script(protocol.readyScript()));
-        const diagnostics = startSshDiagnostic('ssh-command', { mode }, options.diagnostics?.id, options.attemptId ?? options.diagnostics?.attemptId);
+        const diagnostics = startSshDiagnostic('ssh-command', { mode, ...sshAuthenticationDiagnosticFields(endpoint) }, options.diagnostics?.id, options.attemptId ?? options.diagnostics?.attemptId);
         let spawned;
         try {
             spawned = await this.spawn(endpoint, mode, wrapped, options);
@@ -84,6 +88,10 @@ export class SshExecutionService {
             throw failure;
         }
         const { child, input } = spawned;
+        observeSshProcess(child, diagnostics, {
+            commandStarted: () => protocol.hasStarted(),
+            captureOutput: () => !protocol.hasStarted() || options.captureDiagnosticOutput === true,
+        });
         diagnostics.record('ssh-command.spawned', { pid: child.pid, commandStarted: false });
         let stderr = '';
         let stdoutBytes = 0;
@@ -97,14 +105,20 @@ export class SshExecutionService {
                 let settled = false;
                 let readyBuffer = Buffer.alloc(0);
                 let inputSent = false;
-                let inputWritten = options.input === undefined;
+                const hasInput = options.input !== undefined || options.inputStream !== undefined;
+                let inputWritten = !hasInput;
                 let inputError;
+                let inputSource;
                 let completed = null;
                 const finish = (error, stdout = '') => {
                     if (settled)
                         return;
                     settled = true;
                     clearTimeout(timer);
+                    if (inputSource) {
+                        inputSource.unpipe(child.stdin);
+                        inputSource.destroy();
+                    }
                     options.signal?.removeEventListener('abort', onAbort);
                     child.stdout.off('data', onData);
                     child.stderr.off('data', onStderr);
@@ -138,22 +152,33 @@ export class SshExecutionService {
                     stderrBytes += chunk.byteLength;
                     stderr = `${stderr}${chunk.toString('utf8')}`.slice(-64 * 1024);
                 };
+                const flow = {
+                    pause: () => child.stdout.pause(),
+                    resume: () => {
+                        if (!settled)
+                            child.stdout.resume();
+                    },
+                };
                 const onData = (chunk) => {
                     stdoutBytes += chunk.byteLength;
+                    touch();
                     const hadStarted = protocol.hasStarted();
                     try {
-                        const result = protocol.acceptCommand(chunk);
+                        const result = protocol.acceptCommand(chunk, options.filterOutput ? (bytes) => options.filterOutput(bytes, flow) : undefined);
                         if (!hadStarted && protocol.hasStarted())
                             diagnostics.record('ssh-command.started', evidence());
-                        if (options.input !== undefined && !inputSent && protocol.hasStarted()) {
+                        if (hasInput && !inputSent && protocol.hasStarted()) {
                             readyBuffer = Buffer.concat([readyBuffer, chunk]);
                             if (readyBuffer.includes(protocol.inputReady)) {
                                 inputSent = true;
-                                child.stdin.write(options.input, (error) => {
-                                    inputError ?? (inputError = error ?? undefined);
-                                    inputWritten = !inputError;
-                                    complete();
-                                });
+                                if (options.inputStream)
+                                    startInputStream(options.inputStream);
+                                else
+                                    child.stdin.write(options.input, (error) => {
+                                        inputError ?? (inputError = error ?? undefined);
+                                        inputWritten = !inputError;
+                                        complete();
+                                    });
                             }
                             readyBuffer = readyBuffer.subarray(-protocol.inputReady.length);
                         }
@@ -166,6 +191,31 @@ export class SshExecutionService {
                         finish(new SshRuntimeError('ssh_channel_invalid', 'Invalid SSH command output.'));
                     }
                 };
+                const startInputStream = (open) => {
+                    let sentBytes = 0;
+                    try {
+                        inputSource = open();
+                    }
+                    catch (error) {
+                        finish(error instanceof Error ? error : new Error(String(error)));
+                        return;
+                    }
+                    inputSource.on('data', (part) => {
+                        sentBytes += part.byteLength;
+                        touch();
+                        options.onInputProgress?.(sentBytes);
+                    });
+                    inputSource.once('error', (error) => {
+                        inputError ?? (inputError = error);
+                        finish(error);
+                    });
+                    inputSource.once('end', () => {
+                        inputWritten = true;
+                        complete();
+                    });
+                    // The receiver reads an exact byte count, so stdin stays open for the framing trailer.
+                    inputSource.pipe(child.stdin, { end: false });
+                };
                 const complete = () => {
                     if (!completed)
                         return;
@@ -176,7 +226,16 @@ export class SshExecutionService {
                     else if (inputWritten)
                         finish(undefined, completed.stdout);
                 };
-                const timer = setTimeout(() => finish(new SshRuntimeError('ssh_command_timeout', 'Remote command did not complete in time.')), options.timeoutMs ?? 15000);
+                const timeoutMs = options.timeoutMs ?? 15000;
+                const onTimeout = () => finish(new SshRuntimeError('ssh_command_timeout', 'Remote command did not complete in time.'));
+                let timer = setTimeout(onTimeout, timeoutMs);
+                // With an idle timeout, any output or input progress restarts the deadline.
+                const touch = () => {
+                    if (options.idleTimeoutMs === undefined || settled)
+                        return;
+                    clearTimeout(timer);
+                    timer = setTimeout(onTimeout, timeoutMs);
+                };
                 child.stdout.on('data', onData);
                 child.stderr.on('data', onStderr);
                 child.on('error', (error) => finish(error));
@@ -195,7 +254,7 @@ export class SshExecutionService {
                     try {
                         if (input)
                             child.stdin.write(input);
-                        else if (options.input === undefined)
+                        else if (!hasInput)
                             child.stdin.end();
                     }
                     catch (error) {
@@ -211,6 +270,12 @@ export class SshExecutionService {
     /** Return an unstarted input script so consumers can bind readers before writing it. */
     async spawn(endpoint, mode, script, options = {}) {
         const args = buildSshExecArgs(endpoint, '-T', `exec sh -c ${quoteRemoteShellArg(script)}`, true, Boolean(options.confirmHostKey));
+        // Command-line options win over ssh_config, so this cannot be turned off by a Host block.
+        if (options.compression)
+            args.splice(1, 0, '-o', 'Compression=yes');
+        // Loopback only, and fail instead of running without the forward when the port is taken.
+        if (options.localForward)
+            args.splice(1, 0, '-o', 'ExitOnForwardFailure=yes', '-L', `127.0.0.1:${options.localForward.localPort}:localhost:${options.localForward.remotePort}`);
         if (mode === 'shell-stdin')
             args.pop();
         const authentication = await prepareSshAuthentication(endpoint, options);

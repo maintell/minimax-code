@@ -35,14 +35,24 @@ async function readDefaultBranch(remote, workspaceDir, runGit) {
         ? short.slice(prefix.length)
         : undefined;
 }
+/**
+ * HEAD's commit, its branch and where the workspace sits in the repository, from
+ * one git call that prints a line for each.
+ */
 async function readHead(workspaceDir, runGit) {
-    const head = await runGit(['rev-parse', 'HEAD', '--abbrev-ref', 'HEAD'], workspaceDir);
+    const head = await runGit(['rev-parse', 'HEAD', '--abbrev-ref', 'HEAD', '--show-prefix'], workspaceDir);
     if (head.code !== 0)
         return undefined;
-    const [headSha = '', abbrev = ''] = head.stdout.trim().split(/\r?\n/u);
+    // At the repository root the prefix line is empty, so only the final line break goes.
+    const [headSha = '', abbrev = '', pathPrefix] = head.stdout
+        .replace(/\r?\n$/u, '')
+        .split(/\r?\n/u);
     return {
         ...(abbrev && abbrev !== 'HEAD' ? { branch: abbrev } : {}),
         ...(/^[0-9a-f]{40,64}$/u.test(headSha) ? { headSha } : {}),
+        ...(pathPrefix !== undefined && (pathPrefix === '' || pathPrefix.endsWith('/'))
+            ? { pathPrefix }
+            : {}),
     };
 }
 async function readRemoteUrls(workspaceDir, runGit) {

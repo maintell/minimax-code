@@ -2,6 +2,7 @@
  * 认证相关 IPC 处理
  */
 import { ipcMain } from "electron";
+import { requiresLocalCredentialReset } from "@mavis/oauth-core";
 import { classifyDesktopLoginError } from "@mavis/shared/desktop-login-diagnostics";
 import { IPC_CHANNELS } from "../config/constants";
 import { windowManager } from "../windows";
@@ -10,6 +11,7 @@ import { isOffline } from "../modules/connectivity/offline-mode";
 import { logger } from "../utils";
 import { stopLocalRuntime, prepareLocalRuntime } from "../modules/local-runtime";
 import { clearSharedRuntimeProjection, refreshSharedRuntimeProjection } from "../modules/auth/runtime-projection";
+import { pluginAppearanceAccountInitDelay, pluginAppearanceAccountInitFault } from "../modules/plugin-appearance/startup-fault";
 import { clearUserInfo } from "./storage.ipc";
 /**
  * 设置认证 IPC 处理器
@@ -34,7 +36,18 @@ export function setupAuthIPC(options) {
     });
     // 检查登录状态
     ipcMain.handle(IPC_CHANNELS.AUTH_CHECK_STATUS, async () => {
-        const status = await options.sharedAuthSession.getStatus();
+        // Test-only (ignored in production builds): hold or fail account initialization (verify G6).
+        await pluginAppearanceAccountInitDelay();
+        if (pluginAppearanceAccountInitFault())
+            throw new Error('injected account init failure');
+        const status = await options.sharedAuthSession.getStatus().catch((error) => {
+            if (requiresLocalCredentialReset(error))
+                return undefined;
+            throw error;
+        });
+        // Only the login page offers Reset sign-in; the app surface can only retry.
+        if (!status)
+            return { isLoggedIn: false, mode: 'shared-local' };
         const isLoggedIn = await resolveSharedOAuthAuthState(options.sharedAuthSession);
         // Offline diagnosis: a second check within a second of startup means
         // useInitFetch.d() failed and called ensureLoggedIn; this line plus the
@@ -46,22 +59,35 @@ export function setupAuthIPC(options) {
             mode: status.mode === 'legacy-compatible' ? 'legacy-compatible' : 'shared-local',
         };
     });
+    // 登录日志只记阶段、耗时和白名单诊断字段，不记授权链接、用户码或原始错误文本。
     ipcMain.handle(IPC_CHANNELS.AUTH_LOGIN, async (event) => {
+        const startedAtMs = Date.now();
+        logger.info('[Auth] Login started');
         try {
             await options.sharedAuthSession.login((prompt) => {
+                logger.info({
+                    msg: '[Auth] Device authorization received',
+                    elapsedMs: Date.now() - startedAtMs,
+                });
                 event.sender.send(IPC_CHANNELS.AUTH_DEVICE_AUTHORIZATION, prompt);
             });
+            logger.info({ msg: '[Auth] Login succeeded', elapsedMs: Date.now() - startedAtMs });
             return { success: true };
         }
         catch (error) {
-            return {
-                success: false,
-                error: String(error),
-                diagnostics: classifyDesktopLoginError(error, 'login_failed', process.platform),
-            };
+            const diagnostics = classifyDesktopLoginError(error, 'login_failed', process.platform);
+            const entry = { ...diagnostics, elapsedMs: Date.now() - startedAtMs };
+            if (diagnostics.errorCode === 'cancelled') {
+                logger.info({ msg: '[Auth] Login cancelled', ...entry });
+            }
+            else {
+                logger.warn({ msg: '[Auth] Login failed', ...entry });
+            }
+            return { success: false, error: String(error), diagnostics };
         }
     });
     ipcMain.handle(IPC_CHANNELS.AUTH_CANCEL_LOGIN, async () => {
+        logger.info('[Auth] Login cancel requested');
         try {
             await options.sharedAuthSession.cancelLogin();
             return { success: true };
@@ -73,6 +99,37 @@ export function setupAuthIPC(options) {
                 diagnostics: classifyDesktopLoginError(error, 'cancel_failed', process.platform),
             };
         }
+    });
+    // 重置登录：凭据文件权限无法改回或内容损坏时，清除本机登录信息，由登录页重新发起登录。
+    ipcMain.handle(IPC_CHANNELS.AUTH_RESET_CREDENTIALS, async () => {
+        logger.info('[Auth] Credential reset requested');
+        try {
+            await options.sharedAuthSession.resetLocalCredentials();
+        }
+        catch (error) {
+            const diagnostics = {
+                ...classifyDesktopLoginError(error, 'reset_failed', process.platform),
+                errorCode: 'reset_failed',
+            };
+            logger.warn({ msg: '[Auth] Credential reset failed', ...diagnostics });
+            // 不提供终端修复命令：各平台的权限与锁定情况差异大，登录页只提示重试「重置登录」。
+            return { success: false, error: String(error), diagnostics };
+        }
+        // 凭据已清除；下面只清理缓存，失败不影响重新登录，登录完成后会重新投影。
+        try {
+            await clearSharedRuntimeProjection();
+        }
+        catch (error) {
+            logger.warn(`[Auth] Failed to clear runtime auth after credential reset: ${String(error)}`);
+        }
+        try {
+            clearUserInfo();
+        }
+        catch {
+            logger.warn('[Auth] Failed to clear cached user info after credential reset');
+        }
+        logger.info('[Auth] Credential reset succeeded');
+        return { success: true };
     });
     // 切换到登录窗口（用于 Electron 环境中需要重新登录时，如 token 过期）
     // 会销毁当前主窗口，创建新的登录窗口

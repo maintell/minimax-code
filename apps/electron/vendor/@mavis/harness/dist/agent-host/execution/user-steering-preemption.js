@@ -2,7 +2,7 @@ import { buildRuntimeWarningEvent, buildStreamRespEvent } from '@mavis/agent-cor
 import { createLLMCallPreemption, } from '@mavis/agent-core/pi-turn-runner';
 import { MsgType, RespDataType } from '@mavis/agent-core/protocol';
 import { isTrustedCoordinatorTurn } from '../assembly/payload/local-turn-payload-transform.js';
-import { isUserSourcedWakeReason, resolveInputWakeReason, resolveTurnWakeReasons, } from '../preparation/turn-wake-reasons.js';
+import { resolveInputWakeReason, resolveTurnWakeReasons, } from '../preparation/turn-wake-reasons.js';
 import { showsSendToUserText } from '../runner/output/send-to-user-display-projection.js';
 /** @internal `runtime.warning` code of the receipt shown when a preemption could not be requested. */
 export const USER_STEERING_QUEUED_CODE = 'USER_STEERING_QUEUED';
@@ -38,7 +38,7 @@ sideEvents) {
         return undefined;
     const { control } = input;
     const steeringSignal = control.steeringSignal;
-    const hasPendingUserSteering = control.hasPendingUserSteering;
+    const hasPendingUserSteering = control.hasPreemptingUserSteering ?? control.hasPendingUserSteering;
     if (!steeringSignal || !hasPendingUserSteering)
         return undefined;
     const { sessionId, turnId } = input.lease;
@@ -69,11 +69,9 @@ sideEvents) {
         }
     };
     const wakeReasons = new Set(resolveTurnWakeReasons(input.request));
-    let latestUserWords = startingUserWords(input.request);
     const llmPreemption = createLLMCallPreemption({
         onResendFallback: notifyQueued,
         wakeReasons: () => [...wakeReasons],
-        interruptedUserMessage: () => latestUserWords,
         deliversOnToolStart: showsSendToUserText,
         ...(reporter
             ? {
@@ -119,17 +117,13 @@ sideEvents) {
     watch();
     return {
         llmPreemption,
-        recordConsumedSteering: (item, options) => {
+        recordConsumedSteering: (item) => {
             const reason = resolveInputWakeReason({
                 provenance: item.provenance,
                 origin: item.message.origin,
             });
             if (reason)
                 wakeReasons.add(reason);
-            // A Plugin Hook replaced this message with its rejection reminder, so the model never
-            // read the words: they must not come back to it through the preemption notice.
-            if (options?.hookDenied !== true && isUserSourcedWakeReason(reason))
-                latestUserWords = steeringUserWords(item);
         },
         close: () => {
             closed = true;
@@ -137,32 +131,6 @@ sideEvents) {
             watched = undefined;
         },
     };
-}
-/** What the person typed to start the Turn; undefined when a system event started it. */
-function startingUserWords(request) {
-    const members = request.immediateSendBatch?.members ?? [];
-    if (members.length > 0) {
-        return joinWords(members
-            .filter((member) => isUserSourcedWakeReason(resolveInputWakeReason({ provenance: member.provenance })))
-            .map((member) => member.genuineUserQueryText));
-    }
-    const reason = resolveInputWakeReason({
-        provenance: request.provenance ?? { source: '' },
-        origin: request.input?.origin,
-    });
-    return isUserSourcedWakeReason(reason) ? joinWords([request.genuineUserQueryText]) : undefined;
-}
-/** A steered user message's words; a batch keeps each member's words in order. */
-function steeringUserWords(item) {
-    const members = item.batchMembers?.length ? item.batchMembers : [item];
-    return joinWords(members.map((member) => member.genuineUserQueryText));
-}
-function joinWords(parts) {
-    const text = parts
-        .map((part) => part?.trim() ?? '')
-        .filter(Boolean)
-        .join('\n\n');
-    return text || undefined;
 }
 /** The runner option that enables a Turn's preemption; empty when it is off. */
 export function preemptionRunOption(preemption) {

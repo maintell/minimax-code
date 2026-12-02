@@ -3,7 +3,7 @@ import { isBunnyAgentName } from '@mavis/shared/agent-avatar';
 import { isAgentNotFoundError, } from '../../agent/index.js';
 import { applyPermissionReplyFromChannel } from '../../permission/index.js';
 import { LocalQuestionnaireError, LocalQuestionnaireService, } from '../../questionnaire/index.js';
-import { classifyQuestionnaireReplyError } from '../../questionnaire/index.js';
+import { classifyQuestionnaireReplyError, questionnaireOwnerAgentName, } from '../../questionnaire/index.js';
 import { canonicalProjectWorkspaceDir, projectKeyForWorkspace, workspaceDirFromProjectKey, } from '../../../infra/legacy-db/project-canonical-workspace.js';
 import { hostCreateRootSession } from '../../session-system/index.js';
 import { makeId } from '../../../infra/transport/host-http.js';
@@ -126,28 +126,30 @@ export function buildHostChannelWireInput(host, options) {
             ...(onStarted ? { onStarted } : {}),
         }),
         emitBusEvent: (type, payload) => host.emitBusEvent(type, payload),
+        ...(host.questionnaireStatePort ? { questionnaireStatePort: host.questionnaireStatePort } : {}),
         // MR3: the v1 store/infra/runner test-override seams are gone with the
         // v1 implementation; only production injection points remain below.
-        ...(options.wechatRuntimeSdk ? { wechatRuntimeSdkOverride: options.wechatRuntimeSdk } : {}),
-        ...(options.telegramTokenVerifyFetcher
-            ? { telegramTokenVerifyFetcher: options.telegramTokenVerifyFetcher }
-            : {}),
-        ...(options.wechatOnboardFetcher ? { wechatOnboardFetcher: options.wechatOnboardFetcher } : {}),
-        ...(options.feishuWsEnabled === false ? { feishuWsEnabled: false } : {}),
-        ...(options.capabilityProfile === 'cli'
-            ? { channelCapabilityPolicy: 'disabled' }
-            : {}),
-        ...(options.deferChannelStartup === true ? { deferChannelStartup: true } : {}),
-        ...(options.metricsReporter ? { metricsReporter: options.metricsReporter } : {}),
+        ...buildChannelOptionOverrides(options),
         getQuestionnaireSessionId: async (requestId) => (await host.questionnaireServiceDeps().store.get(requestId))?.sessionId,
+        getQuestionnaireAgentName: async (requestId) => {
+            const record = await host.questionnaireServiceDeps().store.get(requestId);
+            return record ? questionnaireOwnerAgentName(record) : undefined;
+        },
         submitQuestionnaireReply: async ({ agentName, requestId, reply, }) => {
             try {
-                await new LocalQuestionnaireService(host.questionnaireServiceDeps()).reply({
+                const result = await new LocalQuestionnaireService(host.questionnaireServiceDeps()).reply({
                     agentName,
                     requestId,
                     reply,
                 });
-                return { status: 'accepted' };
+                // v2 rows carry the committed state. An accepted outcome is NOT proof
+                // the questionnaire is finished: an all-skipped reply leaves it
+                // `pending` with `dismissedAt`, so the IM surface keeps its answer
+                // entry instead of closing it. Legacy rows carry no state.
+                return {
+                    status: 'accepted',
+                    ...(result.state ? { state: result.state } : {}),
+                };
             }
             catch (error) {
                 if (error instanceof LocalQuestionnaireError) {
@@ -174,6 +176,28 @@ export function buildHostChannelWireInput(host, options) {
         // optional legacy projection absent and let permission delivery use the
         // committed event origin.
         runLegacyImCredentialMigration: options.runLegacyImCredentialMigration,
+    };
+}
+/**
+ * The optional production injection points the host passes through.
+ *
+ * Split out of {@link buildHostChannelWireInput} so the assembly stays inside
+ * the complexity budget; the conditional spreads, their key order and the
+ * absent-key behaviour are unchanged.
+ */
+function buildChannelOptionOverrides(options) {
+    return {
+        ...(options.wechatRuntimeSdk ? { wechatRuntimeSdkOverride: options.wechatRuntimeSdk } : {}),
+        ...(options.telegramTokenVerifyFetcher
+            ? { telegramTokenVerifyFetcher: options.telegramTokenVerifyFetcher }
+            : {}),
+        ...(options.wechatOnboardFetcher ? { wechatOnboardFetcher: options.wechatOnboardFetcher } : {}),
+        ...(options.feishuWsEnabled === false ? { feishuWsEnabled: false } : {}),
+        ...(options.capabilityProfile === 'cli'
+            ? { channelCapabilityPolicy: 'disabled' }
+            : {}),
+        ...(options.deferChannelStartup === true ? { deferChannelStartup: true } : {}),
+        ...(options.metricsReporter ? { metricsReporter: options.metricsReporter } : {}),
     };
 }
 function buildChannelAgentResolution(host) {

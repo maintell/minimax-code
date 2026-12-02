@@ -1,7 +1,24 @@
 import { userInfo } from "node:os";
-import { isValidSshConnectionEndpoint, isSafeAbsoluteRemotePath } from "./config";
+import { isSafeAbsoluteRemotePath, isValidSshConnectionEndpoint } from "./config";
 import { usesSshTestInstaller, readSshTestInstaller } from "./test-cli-installer";
 export let MCODE_PUBLIC_INSTALLER_URL = 'https://filecdn.minimax.chat/public/install.sh';
+export let SSH_DEDICATED_SERVER_LAUNCHER_RELATIVE_PATH = '.minimax/packages/app-server-daemon/bin/mcode';
+export function isDedicatedAppServerLauncherPath(value) {
+    return Boolean(value &&
+        isSafeAbsoluteRemotePath(value) &&
+        value.endsWith('/packages/app-server-daemon/bin/mcode'));
+}
+export function isDefaultUserCliLauncherPath(value) {
+    return Boolean(value && isSafeAbsoluteRemotePath(value) && value.endsWith('/.minimax-code/bin/mcode'));
+}
+function buildRemoteServerPathsPrologue() {
+    return [
+        `mcode_data_dir="\${MINIMAX_DATA_DIR:-\${MAVIS_DATA_DIR:-}}"`,
+        'if [ -z "$mcode_data_dir" ]; then if [ -d "$HOME/.minimax" ] || [ ! -d "$HOME/.mavis" ]; then mcode_data_dir="$HOME/.minimax"; else mcode_data_dir="$HOME/.mavis"; fi; fi',
+        'mcode_server_dir="$mcode_data_dir/packages/app-server-daemon"',
+        'mcode_server_bin="$mcode_server_dir/bin/mcode"',
+    ].join('; ');
+}
 /** Quote one argument for the remote POSIX shell used by OpenSSH. */
 export function quoteRemoteShellArg(value) {
     return `'${value.replace(/'/gu, `'"'"'`)}'`;
@@ -26,11 +43,14 @@ const SSH_NONINTERACTIVE_OPTIONS = [
     '-o',
     'ForkAfterAuthentication=no',
 ];
+// Link liveness belongs to OpenSSH: a black-holed link exits 255 after about
+// interval * (count + 1) = 30 s (measured 29.7 s against codex-dev; 15 x 3 took 59.6 s).
+// Remote busyness never trips it, so application heartbeats must not tear down the link.
 const SSH_KEEPALIVE_OPTIONS = [
     '-o',
-    'ServerAliveInterval=15',
+    'ServerAliveInterval=10',
     '-o',
-    'ServerAliveCountMax=3',
+    'ServerAliveCountMax=2',
 ];
 /** Build fixed OpenSSH options plus one validated Main-owned endpoint. */
 export function buildSshConnectionArgs(endpoint) {
@@ -128,7 +148,9 @@ export function buildSshAppServerSpawnSpec(target, environment, confirmHostKey =
         'rm -f "$startup_log" "$startup_log.stdout"',
         'rmdir "$startup_dir"',
         'trap - EXIT HUP INT TERM',
-        `exec ${launcher} app-server proxy`,
+        target.mcodePath
+            ? `exec ${launcher} app-server proxy`
+            : `if [ -x "$mcode_server_bin" ]; then exec "$mcode_server_bin" app-server proxy; else exec ${launcher} app-server proxy; fi`,
     ]
         .join('; ')
         .replace('then;', 'then');
@@ -188,11 +210,9 @@ export function buildSshTerminalSpawnSpec(target) {
  * every shell token stay owned by Main, and the temporary script is removed
  * after execution.
  */
-export function buildSshCliSetupSpawnSpec(endpoint, target = null, runtimeEnvironment = resolveSshRuntimeEnvironment(), diagnosticId, inputReady = ':', existingMcodePath) {
-    if (existingMcodePath && !isSafeAbsoluteRemotePath(existingMcodePath))
-        throw new Error('invalid_mcode_install_path');
+export function buildSshCliSetupSpawnSpec(endpoint, target = null, runtimeEnvironment = resolveSshRuntimeEnvironment(), diagnosticId, inputReady = ':') {
     const testInstaller = usesSshTestInstaller(runtimeEnvironment.buildEnv)
-        ? readSshTestInstaller()
+        ? readSshTestInstaller(runtimeEnvironment.buildEnv)
         : null;
     const url = target?.installer.url ?? MCODE_PUBLIC_INSTALLER_URL;
     const environment = testInstaller && diagnosticId
@@ -213,22 +233,34 @@ export function buildSshCliSetupSpawnSpec(endpoint, target = null, runtimeEnviro
             'else exit 127',
             'fi',
         ];
+    const customRelativePrefix = target && target.launcherRelativePath !== SSH_DEDICATED_SERVER_LAUNCHER_RELATIVE_PATH
+        ? resolveRelativeInstallPrefix(target.launcherRelativePath)
+        : undefined;
     const remoteCommand = [
         'set -eu',
-        ...(existingMcodePath
+        'umask 077',
+        ...(customRelativePrefix
             ? [
-                `existing_mcode=${quoteRemoteShellArg(existingMcodePath)}`,
-                // Use only the existing or remembered prefix. Never choose a fallback
-                // directory when an installed launcher cannot be updated safely.
-                `case "$existing_mcode" in */bin/mcode) MCODE_INSTALL_DIR="\${existing_mcode%/bin/mcode}" ;; *) echo 'MCODE_EXISTING_INSTALL_UNSUPPORTED: expected a managed bin/mcode launcher' >&2; exit 82 ;; esac`,
-                `case "$MCODE_INSTALL_DIR" in ''|/) echo 'MCODE_EXISTING_INSTALL_UNSUPPORTED: expected a dedicated installation prefix' >&2; exit 82 ;; esac`,
-                // A deleted prefix can be recreated at its remembered location. An
-                // existing unknown installation (including a dangling symlink) stays protected.
-                `if [ ! -e "$MCODE_INSTALL_DIR" ] && [ ! -L "$MCODE_INSTALL_DIR" ]; then :; elif { ! grep -Eq '"product"[[:space:]]*:[[:space:]]*"minimax-code"' "$MCODE_INSTALL_DIR/install.json" 2>/dev/null && [ ! -f "$MCODE_INSTALL_DIR/lib/node_modules/@minimax/code/package.json" ] && [ ! -f "$MCODE_INSTALL_DIR/lib/node_modules/@minimax-ai/code/package.json" ]; } || [ -d "$MCODE_INSTALL_DIR/lib/node_modules/@minimax/mcode" ]; then echo 'MCODE_EXISTING_INSTALL_UNSUPPORTED: update this CLI with its original package manager; no alternative installation was created' >&2; exit 82; fi`,
+                `MCODE_INSTALL_DIR="$HOME"/${quoteRemoteShellArg(customRelativePrefix)}`,
+                'if [ -L "$MCODE_INSTALL_DIR" ]; then exit 82; fi',
+                'mkdir -p "$MCODE_INSTALL_DIR"',
+                'chmod 700 "$MCODE_INSTALL_DIR"',
                 'export MCODE_INSTALL_DIR',
                 'export MCODE_NO_MODIFY_PATH=1',
+                'export MCODE_FORCE_MANAGED_NODE=1',
             ]
-            : []),
+            : [
+                buildRemoteServerPathsPrologue(),
+                'case "$mcode_data_dir" in /*) ;; *) exit 82 ;; esac',
+                'case "/$mcode_data_dir/" in */../*) exit 82 ;; esac',
+                'if [ -L "$mcode_data_dir/packages" ] || [ -L "$mcode_server_dir" ]; then exit 82; fi',
+                'mkdir -p "$mcode_server_dir"',
+                'chmod 700 "$mcode_data_dir/packages" "$mcode_server_dir"',
+                'MCODE_INSTALL_DIR="$mcode_server_dir"',
+                'export MCODE_INSTALL_DIR',
+                'export MCODE_NO_MODIFY_PATH=1',
+                'export MCODE_FORCE_MANAGED_NODE=1',
+            ]),
         `installer="$(mktemp "\${TMPDIR:-/tmp}/mcode-install.XXXXXX")"`,
         `cleanup() { rm -f "$installer"; }`,
         'trap cleanup EXIT HUP INT TERM',
@@ -239,13 +271,25 @@ export function buildSshCliSetupSpawnSpec(endpoint, target = null, runtimeEnviro
                 `test "\${digest%% *}" = ${quoteRemoteShellArg(target.installer.sha256)}`,
             ]
             : []),
-        `${environment ? `${environment} ` : ''}bash "$installer" </dev/null`,
+        `${environment ? `${environment} ` : ''}bash "$installer"${testInstaller ? ` --version ${quoteRemoteShellArg(testInstaller.packageTag)}` : ''} </dev/null`,
     ].join('; ');
     return {
         command: 'ssh',
         args: buildSshExecArgs(endpoint, '-T', remoteCommand, true),
         ...(input ? { input } : {}),
     };
+}
+function resolveRelativeInstallPrefix(launcherRelativePath) {
+    if (!launcherRelativePath.endsWith('/bin/mcode')) {
+        throw new Error('invalid_mcode_install_path');
+    }
+    const prefix = launcherRelativePath.slice(0, -'/bin/mcode'.length);
+    if (!prefix ||
+        !/^[.A-Za-z0-9_-]+(?:\/[.A-Za-z0-9_-]+)*$/u.test(prefix) ||
+        prefix.split('/').some((part) => part === '.' || part === '..')) {
+        throw new Error('invalid_mcode_install_path');
+    }
+    return prefix;
 }
 function buildInstallerEnvironment(target) {
     const values = {
@@ -297,8 +341,179 @@ export function parseSshAttachmentUploadPath(output) {
     const value = output.slice(markerIndex + SSH_ATTACHMENT_UPLOAD_MARKER.length).split(/\r?\n/u)[0];
     return value?.trim() || null;
 }
+/** Exit status of the folder upload when its destination already exists on the host. */
+export let SSH_FOLDER_UPLOAD_TARGET_EXISTS = 73;
+/**
+ * Receive one local folder as a tar stream of exactly `archiveBytes` bytes (see
+ * `local-folder-archive.ts`). In one pass the bytes are extracted by the host's `tar` into a
+ * private staging directory next to the destination, counted and hashed. Only when `tar`
+ * succeeded, every byte arrived and `folderName` exists in the staging directory is it moved to
+ * `~/.minimax/ssh-uploads/<uploadId>/<folderName>`; the move never replaces anything there
+ * (`SSH_FOLDER_UPLOAD_TARGET_EXISTS`). On any failure, a cancel (SSH closes and the byte count
+ * falls short) or a signal, the staging directory and its readers are removed. Output and
+ * receipt are the same as for one file; `size` and `sha256` describe the archive.
+ */
+export function buildSshFolderUploadSpawnSpec(target, uploadId, folderName, archiveBytes, readyCommand) {
+    if (!Number.isSafeInteger(archiveBytes) || archiveBytes <= 0) {
+        throw new Error('invalid_upload_size');
+    }
+    const quotedName = quoteRemoteShellArg(folderName);
+    const remoteCommand = [
+        'set -eu',
+        'umask 077',
+        `upload_dir="$HOME"/${quoteRemoteShellArg(`.minimax/ssh-uploads/${uploadId}`)}`,
+        `upload_path="$upload_dir"/${quotedName}`,
+        'mkdir -p "$upload_dir"',
+        `if [ -e "$upload_path" ] || [ -L "$upload_path" ]; then exit ${SSH_FOLDER_UPLOAD_TARGET_EXISTS}; fi`,
+        'staging="$(mktemp -d "$upload_dir/.partial.XXXXXX")"',
+        'readers=""',
+        'cleanup() { for pid in $readers; do kill "$pid" 2>/dev/null || :; done; rm -rf "$staging"; }',
+        'trap cleanup EXIT',
+        "trap 'exit 129' HUP INT TERM PIPE",
+        'if command -v sha256sum >/dev/null 2>&1; then checksum=sha256sum; elif command -v shasum >/dev/null 2>&1; then checksum=shasum; else exit 127; fi',
+        'command -v tar >/dev/null 2>&1 || exit 127',
+        'head -c 1 </dev/null >/dev/null',
+        'mkdir "$staging/root"',
+        'mkfifo "$staging/archive" "$staging/count"',
+        // `-o`: owners from this Desktop are never applied, also when the host account is root.
+        'tar -x -o -f - -C "$staging/root" < "$staging/archive" & tar_pid=$!',
+        'wc -c < "$staging/count" > "$staging/received" & count_pid=$!',
+        'readers="$tar_pid $count_pid"',
+        readyCommand,
+        `head -c ${archiveBytes} | tee "$staging/archive" "$staging/count" | if [ "$checksum" = sha256sum ]; then sha256sum; else shasum -a 256; fi > "$staging/digest"`,
+        'tar_status=0',
+        'wait "$tar_pid" || tar_status=$?',
+        'wait "$count_pid" || :',
+        'readers=""',
+        'test "$tar_status" = 0',
+        'received="$(tr -d \'[:space:]\' < "$staging/received")"',
+        `test "$received" = '${archiveBytes}'`,
+        'digest="$(cat "$staging/digest")"',
+        `digest="\${digest%% *}"`,
+        `test -d "$staging/root"/${quotedName}`,
+        `if [ -e "$upload_path" ] || [ -L "$upload_path" ]; then exit ${SSH_FOLDER_UPLOAD_TARGET_EXISTS}; fi`,
+        `mv "$staging/root"/${quotedName} "$upload_path"`,
+        `printf '\\n${SSH_ATTACHMENT_UPLOAD_MARKER}%s\\n' "$upload_path"`,
+        'printf \'size=%s\\nsha256=%s\\n\' "$received" "$digest"',
+    ].join('; ');
+    return {
+        command: 'ssh',
+        args: buildSshExecArgs(target.endpoint, '-T', remoteCommand, true),
+    };
+}
+/** Header printed by the download script before any file byte; ends with one newline. */
+export let SSH_FILE_DOWNLOAD_HEADER = '__MCODE_SSH_DOWNLOAD_V1__ ';
+/** Line a host-scope script prints before the size header: the path it is about to read. */
+export let SSH_FILE_DOWNLOAD_REAL_PATH_HEADER = '__MCODE_SSH_DOWNLOAD_REAL_PATH_V1__ ';
+/** Exit status the download script uses for a missing or non-regular file. */
+export let SSH_FILE_DOWNLOAD_NOT_FOUND = 66;
+/** Exit status the download script uses for an unreadable file. */
+export let SSH_FILE_DOWNLOAD_DENIED = 77;
+/** Exit status the download script uses when the path no longer leads to the file it opened. */
+export let SSH_FILE_DOWNLOAD_CHANGED = 75;
+/**
+ * Stream one regular file from the SSH host. Output is `<header><size>\n`, `size` raw bytes,
+ * then `sha256=<hex>\n`. The bytes are streamed straight from the file (no copy in the host's
+ * temp directory, which a large file could fill, and no silent phase that would trip the idle
+ * timeout); the host hashes the same `size` bytes in a parallel read. If the file changes during
+ * the transfer, the count or the digest no longer matches what this Desktop received and the
+ * download fails instead of publishing a mix of two versions.
+ *
+ * Neither scope has a containment check: a link inside the workspace that leads out of it is
+ * followed to the real file, as a host-scope path would be. The file must still be a readable
+ * regular file; the request is bound to the host and account by the project it names.
+ *
+ * `host` scope is for a file the user was shown outside every project workspace (a tool's output
+ * log, an uploaded attachment, an absolute deliverable). It prints the resolved path before any
+ * byte so this Desktop can judge what the path really is. With `probeOnly` it stops after that
+ * line and the size, sending no file bytes.
+ *
+ * The checks above judge a path, so the file is opened once, on two descriptors (one sent, one
+ * hashed, each with its own offset), and the type, the size and every byte then come from those
+ * descriptors, never from the path again. Both must be the file the checked path leads to: the
+ * path is resolved again and must lead to the same inode (`ls -id` without `-L`, so a link
+ * swapped in at the leaf does not match), and where Linux lists descriptors their kernel path
+ * must equal the checked one. A path switched to a link to another file after the checks
+ * therefore changes nothing that is read. Without `/proc/self/fd` or `/dev/fd` the opened file
+ * cannot be tied to its path and the download is refused. As in `buildRealFileDigestScript`,
+ * only the inode is compared (BSD `/dev/fd` reports the device of devfs), and without
+ * `/proc/self/fd` a parent directory switched back and forth between the open and the check can
+ * still pass.
+ */
+export function buildSshFileDownloadScript(workspaceDir, absolutePath, options = {}) {
+    if (!isSafeAbsoluteRemotePath(workspaceDir) || !isSafeAbsoluteRemotePath(absolutePath)) {
+        throw new Error('invalid_download_path');
+    }
+    const hostScope = options.scope === 'host';
+    const announceRealPath = hostScope
+        ? [`printf '${SSH_FILE_DOWNLOAD_REAL_PATH_HEADER}%s\\n' "$real_source"`]
+        : [];
+    const changed = `exit ${SSH_FILE_DOWNLOAD_CHANGED}`;
+    return [
+        'set -eu',
+        'umask 077',
+        `source_path=${quoteRemoteShellArg(absolutePath)}`,
+        // Without realpath a symlinked file cannot be resolved portably, so it is refused.
+        `resolve_source() { if command -v realpath >/dev/null 2>&1; then resolved="$(realpath "$source_path" 2>/dev/null)" || return ${SSH_FILE_DOWNLOAD_NOT_FOUND}; elif [ -L "$source_path" ]; then return ${SSH_FILE_DOWNLOAD_DENIED}; else resolved="$(cd -P "$(dirname "$source_path")" 2>/dev/null && pwd -P)" || return ${SSH_FILE_DOWNLOAD_NOT_FOUND}; resolved="$resolved/$(basename "$source_path")"; fi; }`,
+        `resolved=''; resolve_source || exit $?; real_source="$resolved"`,
+        ...(hostScope
+            ? [
+                // The real path travels as one line; a name with a line break cannot be announced.
+                `nl="$(printf '\\nx')"; nl="\${nl%x}"`,
+                `case "$real_source" in *"$nl"*) exit ${SSH_FILE_DOWNLOAD_DENIED};; esac`,
+            ]
+            : []),
+        // Checked on the path too: opening a FIFO would block.
+        `if [ ! -f "$real_source" ]; then exit ${SSH_FILE_DOWNLOAD_NOT_FOUND}; fi`,
+        `if [ ! -r "$real_source" ]; then exit ${SSH_FILE_DOWNLOAD_DENIED}; fi`,
+        'if command -v sha256sum >/dev/null 2>&1; then checksum=sha256sum; elif command -v shasum >/dev/null 2>&1; then checksum=shasum; else exit 127; fi',
+        // From here on the file is reached only through descriptors 3 (sent) and 4 (hashed).
+        `exec 3<"$real_source" || exit ${SSH_FILE_DOWNLOAD_DENIED}`,
+        `exec 4<"$real_source" || exit ${SSH_FILE_DOWNLOAD_DENIED}`,
+        `if [ -d /proc/self/fd ]; then fd_dir=/proc/self/fd; elif [ -e /dev/fd/3 ]; then fd_dir=/dev/fd; else exit ${SSH_FILE_DOWNLOAD_DENIED}; fi`,
+        `if [ ! -f "$fd_dir/3" ]; then exit ${SSH_FILE_DOWNLOAD_NOT_FOUND}; fi`,
+        'set -f',
+        `resolve_source || ${changed}; if [ "$resolved" != "$real_source" ]; then ${changed}; fi`,
+        // The inode of each opened file, and of what the path leads to now without following a leaf link.
+        `fd_inode() { mcode_i="$(LC_ALL=C ls -Lid "$fd_dir/$1" 2>/dev/null)" || return 1; set -- $mcode_i; case "\${1:-}" in ''|*[!0-9]*) return 1;; esac; printf '%s' "$1"; }`,
+        `inode3="$(fd_inode 3)" || ${changed}; inode4="$(fd_inode 4)" || ${changed}`,
+        `path_inode="$(LC_ALL=C ls -id "$real_source" 2>/dev/null)" || ${changed}; set -- $path_inode`,
+        `if [ "$inode3" != "\${1:-}" ] || [ "$inode4" != "$inode3" ]; then ${changed}; fi`,
+        `if [ "$fd_dir" = /proc/self/fd ]; then for fd in 3 4; do fd_path="$(readlink "/proc/self/fd/$fd" 2>/dev/null)" || ${changed}; if [ "$fd_path" != "$real_source" ]; then ${changed}; fi; done; fi`,
+        'set +f',
+        // GNU, BSD, then BusyBox built without `stat -c`. `wc -c` is the last resort: BusyBox reads
+        // the whole file to count it, which on a large file trips the idle timeout before any output.
+        // Each names the descriptor, not the path. On Linux that opens a fresh description of the same
+        // file; BSD and macOS share the offset, but always answer `stat -f` before `wc` would read.
+        `valid_size() { case "$1" in ''|*[!0-9]*) return 1;; esac; }`,
+        `size="$(stat -L -c %s "$fd_dir/3" 2>/dev/null || :)"`,
+        `valid_size "$size" || size="$(stat -L -f %z "$fd_dir/3" 2>/dev/null || :)"`,
+        `valid_size "$size" || size="$(LC_ALL=C LS_BLOCK_SIZE=1 BLOCK_SIZE=1 ls -Lnd "$fd_dir/3" 2>/dev/null | awk '{print $5}' || :)"`,
+        `valid_size "$size" || size="$(wc -c < "$fd_dir/3" | tr -d '[:space:]')"`,
+        ...(options.probeOnly
+            ? [...announceRealPath, `printf '${SSH_FILE_DOWNLOAD_HEADER}%s\\n' "$size"`, 'exit 0']
+            : []),
+        // `head -c` (GNU, BSD, BusyBox) sends exactly the announced size even if the file grows;
+        // without it a grown file shows up as extra output and fails the digest check. BSD refuses
+        // `head -c 0`, both as a probe and to read an empty file.
+        `if [ "$size" = 0 ]; then read_source() { :; }; hash_input() { :; }; elif [ "$(printf x | head -c 1 2>/dev/null)" = x ]; then read_source() { head -c "$size" <&3; }; hash_input() { head -c "$size" <&4; }; else read_source() { cat <&3; }; hash_input() { cat <&4; }; fi`,
+        `hash_source() { if [ "$checksum" = sha256sum ]; then hash_input | sha256sum; else hash_input | shasum -a 256; fi; }`,
+        // Only the 64-byte digest touches the temp directory.
+        `digest_file="$(mktemp "\${TMPDIR:-/tmp}/mcode-download.XXXXXX")"`,
+        `hash_pid=''`,
+        `trap 'if [ -n "$hash_pid" ]; then kill "$hash_pid" 2>/dev/null || :; fi; rm -f "$digest_file"' EXIT HUP INT TERM`,
+        'hash_source > "$digest_file" & hash_pid=$!',
+        ...announceRealPath,
+        `printf '${SSH_FILE_DOWNLOAD_HEADER}%s\\n' "$size"`,
+        'read_source',
+        'wait "$hash_pid"',
+        `hash_pid=''`,
+        'digest="$(cat "$digest_file")"',
+        `printf 'sha256=%s\\n' "\${digest%% *}"`,
+    ].join('; ');
+}
 export let SSH_BOOTSTRAP_PROBE_END = '__MCODE_SSH_BOOTSTRAP_V1__';
-export function buildRemoteProbeCommand(configuredMcodePath, requiredRelativePath, requiredPath, inspectVersion = false) {
+export function buildRemoteProbeCommand(configuredMcodePath, requiredRelativePath, requiredPath, inspectVersion = false, requireDedicatedServer = false) {
     if (requiredPath && !isSafeAbsoluteRemotePath(requiredPath))
         throw new Error('invalid_mcode_install_path');
     const trustedConfiguredPath = configuredMcodePath && isSafeAbsoluteRemotePath(configuredMcodePath) ? configuredMcodePath : '';
@@ -310,13 +525,16 @@ export function buildRemoteProbeCommand(configuredMcodePath, requiredRelativePat
             requiredRelativePath.split('/').some((part) => part === '.' || part === '..'))) {
         throw new Error('invalid_mcode_install_path');
     }
-    const defaultCandidates = '"$HOME/.minimax-code/bin/mcode" "$(command -v mcode 2>/dev/null || true)" "$HOME/.local/bin/mcode" "$HOME/.mcode/bin/mcode" "$HOME/.minimax/bin/mcode" /usr/local/bin/mcode';
+    const defaultCandidates = '"$mcode_server_bin" "$HOME/.minimax-code/bin/mcode" "$(command -v mcode 2>/dev/null || true)" "$HOME/.local/bin/mcode" "$HOME/.mcode/bin/mcode" "$HOME/.minimax/bin/mcode" /usr/local/bin/mcode';
     const candidates = requiredPath
         ? quoteRemoteShellArg(requiredPath)
         : requiredRelativePath
             ? `"$HOME"/${quoteRemoteShellArg(requiredRelativePath)}`
-            : `${quotedConfiguredPath || "''"} ${defaultCandidates}`;
+            : requireDedicatedServer
+                ? '"$mcode_server_bin"'
+                : `${quotedConfiguredPath || "''"} ${defaultCandidates}`;
     return [
+        buildRemoteServerPathsPrologue(),
         `printf '__MCODE_SSH_PROBE_V1__\\n'`,
         `printf 'hostname=%s\\n' "$(hostname 2>/dev/null || true)"`,
         `printf 'remote_user=%s\\n' "$(id -un 2>/dev/null || true)"`,

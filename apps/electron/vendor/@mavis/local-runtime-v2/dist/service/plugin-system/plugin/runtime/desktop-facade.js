@@ -3,6 +3,7 @@ import { InstalledPluginSource, MarketplaceCategory, PluginInstallationPolicy, }
 import { withConnectorCatalog } from '../../app/plugin-apps.js';
 import { findInstalledLocalPlugin, findLocalPlugin } from '../../plugin-system-helpers.js';
 import { installedLocalPlugin } from '../local/local-plugin-lifecycle.js';
+import { pluginMatchesKeyword } from '../marketplace/keyword-match.js';
 import { declaredMiniAppPermissions } from '../package/miniapp/permissions.js';
 import { PluginRegistryClient } from './registry-client.js';
 import { effectiveInstallationPolicy } from './repository.js';
@@ -125,8 +126,9 @@ export class PluginDesktopFacade {
         return installedSnapshotPage([...official, ...local], filter, limit, cursor?.stage === 'snapshot' ? cursor.offset : 0);
     }
     async listEnabledPlugins(_req) {
+        const snapshot = await this.readRosterSnapshot();
         const names = new Set();
-        const plugins = this.options.system.currentSnapshot.enabledPlugins.flatMap((plugin) => {
+        const plugins = snapshot.enabledPlugins.flatMap((plugin) => {
             const key = normalizedName(plugin.name);
             if (names.has(key))
                 return [];
@@ -170,11 +172,9 @@ export class PluginDesktopFacade {
         });
     }
     async listEnabledPluginSkillSummaries() {
-        const enabledPlugins = new Map(this.options.system.currentSnapshot.enabledPlugins.map((plugin) => [
-            normalizedName(plugin.name),
-            plugin,
-        ]));
-        const skills = this.options.system.currentSnapshot.turnCapabilities.skills.flatMap((skill) => {
+        const snapshot = await this.readRosterSnapshot();
+        const enabledPlugins = new Map(snapshot.enabledPlugins.map((plugin) => [normalizedName(plugin.name), plugin]));
+        const skills = snapshot.turnCapabilities.skills.flatMap((skill) => {
             const plugin = enabledPlugins.get(normalizedName(skill.pluginName));
             if (!plugin)
                 return [];
@@ -197,6 +197,15 @@ export class PluginDesktopFacade {
             ];
         });
         return skills;
+    }
+    /**
+     * Waits out an in-flight Renderer -> Main -> Utility auth handoff (`pending`),
+     * then reads the published snapshot or the cold-start disk projection without
+     * blocking on stdio MCP child startup.
+     */
+    async readRosterSnapshot() {
+        await this.options.waitForOfficialAuth();
+        return this.options.system.readReadyRosterSnapshot();
     }
     installPlugin(req) {
         return this.mutate(req, 'install');
@@ -804,9 +813,6 @@ function isOffset(value) {
 }
 function normalizedKeyword(value) {
     return normalizedName(value ?? '');
-}
-function pluginMatchesKeyword(texts, keyword) {
-    return texts.some((text) => text !== undefined && normalizedName(text).includes(keyword));
 }
 function normalizedName(value) {
     return value.trim().normalize('NFKC').toLocaleLowerCase('en-US');

@@ -234,7 +234,11 @@ function mapMessageExecution(obj) {
         toolCalls: asArray(obj.toolCalls ?? obj.tool_calls).map(mapSessionToolCallView),
         attachments: asArray(obj.attachments).map(mapAttachmentView),
         usage: mapSessionMessageUsageView(obj.usage),
-        ...(isObject(obj.contextUsage ?? obj.context_usage) || isObject(obj.preparation_error)
+        ...(isObject(obj.contextUsage ?? obj.context_usage) ||
+            isObject(obj.preparation_error) ||
+            // A compaction failure card reads its reason back out of rawJson; without this the
+            // reloaded history drops the line the live frame already showed.
+            isObject(obj.compaction_failure ?? obj.compactionFailure)
             ? { rawJson: JSON.stringify(obj) }
             : {}),
     };

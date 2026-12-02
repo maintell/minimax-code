@@ -1,23 +1,15 @@
 import { randomUUID } from "node:crypto";
 import { ipcMain } from "electron";
-import { isMiniAppAgentBusyReason, readMiniAppAgentOpenSessionReply, readMiniAppAgentRunRequest, readMiniAppAgentAnswerRequest, readMiniAppAgentReplyRequest, readMiniAppAgentObserveRequest, readMiniAppAgentSessionRequest, readMiniAppAgentOpenRequest, HOME_PANEL_OWNER, readMiniAppAgentOpenSessionRequest, isMiniAppAgentRequestId } from "@mavis/shared/miniapp-surface";
+import { readMiniAppAgentOpenSessionReply, readMiniAppAgentRunRequest, readMiniAppAgentAnswerRequest, readMiniAppAgentReplyRequest, readMiniAppAgentObserveRequest, readMiniAppAgentSessionRequest, readMiniAppAgentOpenRequest, HOME_PANEL_OWNER, readMiniAppAgentOpenSessionRequest, isMiniAppAgentRequestId } from "@mavis/shared/miniapp-surface";
 import { IPC_CHANNELS } from "../config/constants.js";
 import { getEmbeddedBrowserManager } from "../modules/browser/embedded-browser-manager.js";
 import { panelClosedUtilityMiniAppAgent, runUtilityMiniAppAgent, answerUtilityMiniAppAgent, replyUtilityMiniAppAgent, observeUtilityMiniAppAgent, listUtilityMiniAppAgentSessions, getUtilityMiniAppAgentSession, openUtilityMiniAppAgent, panelOpenedUtilityMiniAppAgent } from "../modules/local-runtime/utility";
 import { getCategoryLogger } from "../utils/logger";
 import { setupMiniAppAgentCatalogIPC } from "./miniAppAgentCatalog.ipc.js";
-import { toFailureCode, failure, captureTabCaller } from "./miniAppAgentIpcSupport.js";
+import { captureTabCaller, failure, toFailure } from "./miniAppAgentIpcSupport.js";
 import { trustedHost } from "./miniAppComposer.ipc.js";
 /** How long Main waits for the Host renderer to report whether it showed the session tab. */
 const OPEN_SESSION_REPLY_TIMEOUT_MS = 10000;
-/** A `busy` keeps the runtime's reason (carried by the broker error as `busyReason`). */
-function toFailure(error, context) {
-    const code = toFailureCode(error, context);
-    if (code !== 'busy' || !error || typeof error !== 'object')
-        return failure(code);
-    const reason = error.busyReason;
-    return failure(code, isMiniAppAgentBusyReason(reason) ? reason : undefined);
-}
 /**
  * Main -> Host renderer request/reply for `agent.open` (mirrors the composer channel): the
  * Host preload answers every request with the same `requestId`. Resolves `null` when the Host
@@ -277,7 +269,7 @@ export function setupMiniAppAgentIPC() {
             return { ok: true };
         }
         catch (error) {
-            return failure(toFailureCode(error, { pluginId: caller.pluginId, method: 'agent.reply' }));
+            return toFailure(error, { pluginId: caller.pluginId, method: 'agent.reply' });
         }
     });
     // An observer ends normally when the page cancels it or the runtime ends it; the page
@@ -345,7 +337,7 @@ export function setupMiniAppAgentIPC() {
             opened = await openUtilityMiniAppAgent({ caller, sessionId: request.sessionId });
         }
         catch (error) {
-            return failure(toFailureCode(error, { pluginId: caller.pluginId, method: 'agent.open' }));
+            return toFailure(error, { pluginId: caller.pluginId, method: 'agent.open' });
         }
         const owner = source.ownerWebContents;
         if (!owner || owner.isDestroyed())

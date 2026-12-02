@@ -3,82 +3,36 @@
  * 落到 compute 上，工具逻辑与桌面共用一份。
  *
  * - fs：每个方法入口先过 reserved 守卫（EACCES）。FileStat 表达不了 FIFO / socket / 块设备，
- *   这三项判定恒为 false；symlink 先 realpath 再 stat（同 node stat 跟随链接）。open 返回惰性
- *   句柄，按 range 读取，不额外 stat。realpath 走 compute：pi 的 mutation queue 以它为 key，
- *   不同 compute 里的同名路径会排进同一队列（只影响并发度）；缺失路径依赖 compute 报 ENOENT。
+ *   这三项判定恒为 false；symlink 先 realpath 再校验 reserved 守卫并跟随链接。在单次工具调用期内复用
+ *   invocation-fs-cache 折叠重复 stat / realpath / read，并在底层支持 readFileChunk 时一次往返
+ *   同时拿回 stat + 内容前缀。
  * - rg：argv 经 process.exec 在 compute 内执行，选项语义对齐桌面 runRg（stdoutLineRegex /
- *   maxStdoutLines / maxStdoutBytes）；compute 截断输出时丢掉被切断的末行；落在 reserved
- *   目录里的结果行被滤掉。
+ *   maxStdoutLines / maxStdoutBytes）；非流式 compute 上对带行正则的搜索在沙箱内流式截断提前停 rg；
+ *   compute 截断输出时丢掉被切断的末行；落在 reserved 目录里的结果行被滤掉。
  * - homedir = workspace.home；没有 home 时 core 拒绝 `~` 路径。
  */
 import { Buffer } from 'node:buffer';
 import { posix } from 'node:path';
-import { computeFsError, readWholeFile, requireComputeFs, requireComputeProcess, } from './compute-paths.js';
-import { RG_TIMEOUT_MS, rgCommand } from './rg-command.js';
+import { requireComputeProcess } from './compute-paths.js';
+import { createCachedComputeToolFs } from './invocation-fs-cache.js';
+import { normalizeRgMatchLine, RG_STREAM_CFG_ENV, RG_TIMEOUT_MS, rgCommand, statelessRegex, streamingRgCommand, } from './rg-command.js';
 /** 与桌面 runRg 的 stdout 安全上限一致。 */
 const MAX_RG_STDOUT_BYTES = 8 * 1024 * 1024;
 export function createComputeToolHost(env, guard) {
+    const { fs, controller } = createCachedComputeToolFs(env, guard);
     return {
-        fs: createComputeToolFs(env, guard),
-        runRg: createComputeRgRunner(env, guard),
+        fs,
+        runRg: createComputeRgRunner({ env, guard }),
         homedir: () => env.workspace.home,
+        fsCache: controller,
     };
 }
-function createComputeToolFs(env, guard) {
-    const allowed = (path) => {
-        guard.assertAllowed(path);
-        return requireComputeFs(env);
-    };
-    return {
-        access: async (path) => {
-            await statFollowingLinks(allowed(path), path, 'access');
-        },
-        open: async (path) => rangeHandle(allowed(path), path),
-        readFile: async (path) => readWholeFile(allowed(path), path),
-        realpath: async (path) => allowed(path).realpath(path),
-        stat: async (path) => toStats(await statFollowingLinks(allowed(path), path, 'stat')),
-        writeFile: async (path, data) => {
-            const bytes = typeof data === 'string' ? Buffer.from(data, 'utf8') : data;
-            await allowed(path).writeFile(path, bytes, { mkdirp: true });
-        },
-        mkdir: async (path, options) => allowed(path).mkdir(path, options),
-    };
-}
-/** 路径不存在时的报错文案与 node fs 一致（`ENOENT: no such file or directory, stat '<path>'`）。 */
-async function statFollowingLinks(fs, path, syscall) {
-    const stat = await fs.stat(path);
-    const target = stat?.type === 'symlink' ? await fs.stat(await fs.realpath(path)) : stat;
-    if (!target)
-        throw computeFsError('ENOENT', `no such file or directory, ${syscall} '${path}'`);
-    return target;
-}
-function toStats(stat) {
-    return {
-        size: stat.size,
-        mtimeMs: stat.mtimeMs,
-        isFile: () => stat.type === 'file',
-        isDirectory: () => stat.type === 'dir',
-        isFIFO: () => false,
-        isSocket: () => false,
-        isBlockDevice: () => false,
-    };
-}
-function rangeHandle(fs, path) {
-    return {
-        read: async (buffer, offset, length, position) => {
-            const chunk = await fs.readFile(path, { range: { offset: position, length } });
-            const bytes = Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
-            return { bytesRead: bytes.copy(buffer, offset, 0, length) };
-        },
-        close: () => Promise.resolve(),
-    };
-}
-function createComputeRgRunner(env, guard) {
+function createComputeRgRunner(target) {
     return async (args, cwd, opts = {}) => {
-        const result = await execRg(env, args, cwd, opts);
+        const result = await execRg(target, args, cwd, opts);
         const pathOf = rgLinePath(args);
-        const lines = completeLines(result).filter((line) => !guard.isReserved(posix.resolve(cwd, pathOf(line))));
-        const collected = collectStdout(lines, opts);
+        const lines = completeLines(result).filter((line) => !target.guard.isReserved(posix.resolve(cwd, pathOf(line))));
+        const collected = collectRgStdout(lines, opts);
         return {
             exitCode: result.exitCode,
             stdout: collected.stdout,
@@ -88,16 +42,54 @@ function createComputeRgRunner(env, guard) {
         };
     };
 }
+function reservedNegativeGlobArgs(cwd, reservedDirs) {
+    const resolvedCwd = posix.resolve(cwd);
+    const out = [];
+    for (const dir of reservedDirs) {
+        const rel = posix.relative(resolvedCwd, dir);
+        if (rel && !rel.startsWith('..') && !posix.isAbsolute(rel)) {
+            out.push(`--iglob=!/${rel}`, `--iglob=!/${rel}/**`);
+        }
+    }
+    return out;
+}
+function withReservedExcludes(args, extraExcludes) {
+    if (extraExcludes.length === 0)
+        return args;
+    const end = args.indexOf('--');
+    if (end < 0)
+        return [...args, ...extraExcludes];
+    return [...args.slice(0, end), ...extraExcludes, ...args.slice(end)];
+}
+function prepareRgInvocation(target, args, cwd, opts) {
+    if (target.env.capabilities.streamingOutput || !opts.stdoutLineRegex) {
+        return { command: rgCommand(args) };
+    }
+    const effectiveArgs = withReservedExcludes(args, reservedNegativeGlobArgs(cwd, target.guard.reservedDirs));
+    const cfg = {
+        args: effectiveArgs,
+        reSrc: opts.stdoutLineRegex.source,
+        reFlags: opts.stdoutLineRegex.flags,
+        maxLines: opts.maxStdoutLines ?? null,
+        maxBytes: opts.maxStdoutBytes ?? MAX_RG_STDOUT_BYTES,
+    };
+    return {
+        command: streamingRgCommand(effectiveArgs),
+        env: { [RG_STREAM_CFG_ENV]: JSON.stringify(cfg) },
+    };
+}
 /** 取消统一报 `Operation aborted`，与桌面 runRg 一致。 */
-async function execRg(env, args, cwd, opts) {
+async function execRg(target, args, cwd, opts) {
     const { signal } = opts;
     if (signal?.aborted)
         throw new Error('Operation aborted');
+    const prepared = prepareRgInvocation(target, args, cwd, opts);
     let result;
     try {
-        result = await requireComputeProcess(env).exec(rgCommand(args), {
+        result = await requireComputeProcess(target.env).exec(prepared.command, {
             cwd,
             timeoutMs: opts.timeoutMs ?? RG_TIMEOUT_MS,
+            ...(prepared.env ? { env: prepared.env } : {}),
             ...(signal ? { signal } : {}),
         });
     }
@@ -110,13 +102,16 @@ async function execRg(env, args, cwd, opts) {
         throw new Error('Operation aborted');
     return result;
 }
+function rgOptionFlags(args) {
+    const end = args.indexOf('--');
+    return end < 0 ? args : args.slice(0, end);
+}
 /**
  * 结果行里的路径：`--null` 为 NUL 之前（content 模式），`--count-matches` 为最后一个 `:`
  * 之前，其余整行即路径。只看 `--` 之前的选项，pattern 本身可能长得像选项。
  */
 function rgLinePath(args) {
-    const end = args.indexOf('--');
-    const flags = end < 0 ? args : args.slice(0, end);
+    const flags = rgOptionFlags(args);
     if (flags.includes('--null'))
         return (line) => line.slice(0, Math.max(0, line.indexOf('\0')));
     if (flags.includes('--count-matches')) {
@@ -135,11 +130,9 @@ function completeLines(result) {
     return lines;
 }
 /** 桌面 runRg 的行筛选与上限：regex 作用于去掉 `\r`、`\` 换成 `/` 的行；行数上限只在有 regex 时生效。 */
-function collectStdout(lines, opts) {
-    const regex = opts.stdoutLineRegex;
-    const matched = regex
-        ? lines.filter((line) => regex.test(line.replace(/\r$/, '').replaceAll('\\', '/')))
-        : lines;
+function collectRgStdout(lines, opts) {
+    const regex = opts.stdoutLineRegex ? statelessRegex(opts.stdoutLineRegex) : undefined;
+    const matched = regex ? lines.filter((line) => regex.test(normalizeRgMatchLine(line))) : lines;
     const maxLines = opts.maxStdoutLines;
     const lineLimited = regex !== undefined && maxLines !== undefined && matched.length >= maxLines;
     const selected = lineLimited ? matched.slice(0, maxLines) : matched;

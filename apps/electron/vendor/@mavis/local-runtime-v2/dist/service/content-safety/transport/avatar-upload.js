@@ -1,13 +1,10 @@
 import { Buffer } from 'node:buffer';
 import { getRuntimeBuildEnv, getRuntimeRegion } from '@mavis/config';
 import { managedBackendRoutingHeaders } from '@mavis/agent-tools/desktop';
-import { isSafetyCheckV2Record, SafetyCheckV2Error } from '@mavis/shared/safety-check-v2';
+import { SafetyCheckV2Error } from '@mavis/shared/safety-check-v2';
 import { resolveSafetyApiBase } from './api-base.js';
+import { validatePrivateUploadInstruction } from './private-upload.js';
 const MAX_BYTES = 10 * 1024 * 1024;
-const UPLOAD_HOSTS = new Set([
-    'matrix-internal-cn.oss-cn-shanghai.aliyuncs.com',
-    'matrix-internal.oss-us-east-1.aliyuncs.com',
-]);
 /** 私有 CONTENT_SAFETY 对象仅用于审核；Agent 持久化仍使用原始本地头像。 */
 export async function uploadAvatarForSafety(input) {
     const { bytes, mime } = decodeAvatar(input.content);
@@ -30,7 +27,11 @@ export async function uploadAvatarForSafety(input) {
         signal: AbortSignal.timeout(10_000),
     });
     validatePrepareResponse(response);
-    const instruction = validateInstruction(await response.json(), mime, bytes.length);
+    const instruction = validatePrivateUploadInstruction(await response.json(), {
+        mime,
+        size: bytes.length,
+        purpose: 'CONTENT_SAFETY',
+    });
     const form = new FormData();
     for (const [key, value] of Object.entries(instruction.fields))
         form.append(key, value);
@@ -64,63 +65,5 @@ function decodeAvatar(content) {
     if (!bytes.length || bytes.length > MAX_BYTES || bytes.toString('base64') !== base64)
         throw new Error('Invalid avatar bytes');
     return { bytes, mime };
-}
-function validateInstruction(raw, mime, size) {
-    if (!isSafetyCheckV2Record(raw))
-        throw new Error('Invalid upload instruction');
-    const payload = raw.object_key ? raw : raw.data;
-    if (!isSafetyCheckV2Record(payload))
-        throw new Error('Invalid upload envelope');
-    const key = payload.object_key;
-    const instruction = payload.upload_instruction;
-    if (typeof key !== 'string' ||
-        !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(key))
-        throw new Error('Invalid object key');
-    if (!isSafetyCheckV2Record(instruction) ||
-        instruction.method !== 'POST' ||
-        typeof instruction.url !== 'string')
-        throw new Error('Invalid upload instruction');
-    const url = validateUploadURL(instruction.url);
-    const fields = validateFormFields(instruction.form_fields, { key, mime, size });
-    return { key, url, fields };
-}
-function validateUploadURL(value) {
-    const url = new URL(value);
-    if (url.protocol !== 'https:' ||
-        url.username ||
-        url.password ||
-        url.port ||
-        url.pathname !== '/' ||
-        url.search ||
-        url.hash ||
-        !UPLOAD_HOSTS.has(url.hostname))
-        throw new Error('Untrusted upload URL');
-    return url.toString();
-}
-function validateFormFields(raw, expected) {
-    if (!isSafetyCheckV2Record(raw))
-        throw new Error('Invalid upload fields');
-    const fields = {};
-    for (const [key, value] of Object.entries(raw)) {
-        if (typeof value !== 'string' || key === 'file')
-            throw new Error('Invalid upload field');
-        fields[key] = value;
-    }
-    const required = {
-        key: expected.key,
-        'Content-Type': expected.mime,
-        'x-oss-object-acl': 'private',
-        'x-oss-content-type': expected.mime,
-        'x-oss-forbid-overwrite': 'true',
-        success_action_status: '204',
-        'x-oss-meta-mxa-size': String(expected.size),
-        'x-oss-meta-mxa-purpose': 'CONTENT_SAFETY',
-    };
-    if (Object.entries(required).some(([key, value]) => fields[key] !== value) ||
-        !fields.OSSAccessKeyId ||
-        !fields.policy ||
-        !fields.Signature)
-        throw new Error('Invalid private upload policy');
-    return fields;
 }
 //# sourceMappingURL=avatar-upload.js.map

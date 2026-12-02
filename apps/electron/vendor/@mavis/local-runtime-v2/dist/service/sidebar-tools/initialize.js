@@ -1,4 +1,4 @@
-import { initializeSidebarSections, } from '../sidebar-sections/index.js';
+import { initializeSidebarSections, isSshOwnedKey, } from '../sidebar-sections/index.js';
 import { SidebarToolsService } from './sidebar-tools-service.js';
 /**
  * One sidebar owner shared by the Runtime; the Electron host asks it for a tool
@@ -30,13 +30,24 @@ export function createSidebarToolsOwner(options) {
  * 置顶 state for the sections service. Moving an item into a section has to
  * unpin it first, and the pin itself lives in the Application use cases the
  * sidebar already drives.
+ *
+ * An SSH project's pin lives in Desktop Main, not in this Runtime's projects. The
+ * sidebar releases it before it asks for the move, so there is nothing to release here.
  */
 function sectionPinPort(options) {
     return {
-        isPinned: async (target) => 'sessionId' in target
-            ? (await options.applications.getPinnedItemsOrder()).items?.some((item) => item.session?.sessionId === target.sessionId) === true
-            : (await options.projects.resolve({ workspaceDir: target.projectKey }, false)).pinned,
+        isPinned: async (target) => {
+            if ('sessionId' in target) {
+                const pinned = await options.applications.getPinnedItemsOrder();
+                return pinned.items?.some((item) => item.session?.sessionId === target.sessionId) === true;
+            }
+            if (isSshOwnedKey(target.projectKey))
+                return false;
+            return (await options.projects.resolve({ workspaceDir: target.projectKey }, false)).pinned;
+        },
         releasePin: async (target) => {
+            if ('projectKey' in target && isSshOwnedKey(target.projectKey))
+                return true;
             try {
                 if ('sessionId' in target) {
                     await options.applications.pinSession({ sessionId: target.sessionId, pinned: false });

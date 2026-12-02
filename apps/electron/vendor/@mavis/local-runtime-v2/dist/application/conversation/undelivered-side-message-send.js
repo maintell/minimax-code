@@ -60,7 +60,9 @@ async function retrySideMessage(req, messageId, messages, directSend) {
     });
     switch (result.status) {
         case 'delivered':
-            return mapV2TurnStreamResult(result.value);
+            return mapV2TurnStreamResult(result.value, {
+                toolResultInlineBytes: req.toolResultInlineBytes,
+            });
         case 'failed':
             // The same row stays undelivered; a race answers like the first failure.
             return !result.value.accepted && result.value.reason === 'side-message-undelivered'

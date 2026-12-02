@@ -1,7 +1,14 @@
+import { createHash } from "node:crypto";
 import { posix } from "node:path";
 import { sshProjectIdFromRuntimeId, sshProjectRuntimeId } from "@mavis/shared/desktop-runtime";
 import { isSafeAbsoluteRemotePath } from "./config";
 const WORKSPACE_FILE_CONTENT_PATH = '/minimax-desktop/api/v1/file/content';
+/**
+ * How long a media request outside every known root waits for its host to become ready
+ * (which reveals the Runtime attachment roots). After this it answers 503 so the renderer
+ * retries once the host is ready rather than holding the image request open.
+ */
+const MEDIA_SCOPE_CONNECT_WAIT_MS = 10000;
 /**
  * One remote read per stream pull. Kept small on purpose: an SSH Runtime shares
  * a single bandwidth-capped link with every interactive request, so a large
@@ -55,12 +62,30 @@ export class SshWorkspaceFileReader {
         if (!target)
             return mediaError(404, 'project_not_found');
         const url = new URL(request.url);
-        const location = this.resolveMediaLocation(target, url.searchParams.get('workspace'), url.searchParams.get('path'));
-        if (url.pathname !== '/mavis/api/file/media' || !location) {
+        const requestedWorkspace = url.searchParams.get('workspace');
+        const requestedPath = url.searchParams.get('path');
+        if (url.pathname !== '/mavis/api/file/media' ||
+            !isValidMediaReference(requestedWorkspace, requestedPath)) {
             return mediaError(403, 'workspace_scope_mismatch');
         }
+        let location = this.resolveMediaLocation(target, requestedWorkspace, requestedPath);
+        let manager = null;
+        if (!location) {
+            // Runtime attachment roots are only known once the host is ready. Until then an
+            // asset path cannot be told apart from an out-of-scope one: wait for the
+            // connection (bounded) instead of answering a permanent 403 for a transient state.
+            if (this.knownRuntimeMediaRoots(target.host).length > 0) {
+                return mediaError(403, 'workspace_scope_mismatch');
+            }
+            manager = await this.resolveConnectionWithin(runtimeId, this.options.mediaScopeConnectWaitMs ?? MEDIA_SCOPE_CONNECT_WAIT_MS);
+            if (!manager)
+                return mediaError(503, 'project_runtime_unavailable');
+            location = this.resolveMediaLocation(target, requestedWorkspace, requestedPath);
+            if (!location)
+                return mediaError(403, 'workspace_scope_mismatch');
+        }
         const { workspace, path } = location;
-        const manager = await this.options.resolveConnection(runtimeId);
+        manager ?? (manager = await this.options.resolveConnection(runtimeId));
         if (!manager)
             return mediaError(503, 'project_runtime_unavailable');
         const rangeHeader = request.headers.get('range');
@@ -115,13 +140,26 @@ export class SshWorkspaceFileReader {
             headers,
         });
     }
+    knownRuntimeMediaRoots(host) {
+        return (this.options.runtimeMediaRoots?.(host) ?? []).filter(isSafeAbsoluteRemotePath);
+    }
+    async resolveConnectionWithin(runtimeId, waitMs) {
+        let timer;
+        const timeout = new Promise((resolve) => {
+            timer = setTimeout(() => resolve(null), waitMs);
+        });
+        try {
+            return await Promise.race([
+                this.options.resolveConnection(runtimeId).catch(() => null),
+                timeout,
+            ]);
+        }
+        finally {
+            clearTimeout(timer);
+        }
+    }
     resolveMediaLocation(source, workspace, path) {
-        if (!workspace ||
-            !isSafeAbsoluteRemotePath(workspace) ||
-            !path ||
-            posix.isAbsolute(path) ||
-            /[\u0000-\u001f\u007f]/u.test(path) ||
-            path.split('/').includes('..'))
+        if (workspace === null || path === null || !isValidMediaReference(workspace, path))
             return null;
         // SSH paths are POSIX paths, even when Desktop itself runs on Windows.
         // Preserve the exact requested file: never try an alternative basename.
@@ -132,7 +170,7 @@ export class SshWorkspaceFileReader {
                 const target = this.options.repository.getRuntimeTarget(project.id);
                 return target?.host === source.host ? [target.workspaceDir] : [];
             }),
-            ...(this.options.runtimeMediaRoots?.(source.host) ?? []).filter(isSafeAbsoluteRemotePath),
+            ...this.knownRuntimeMediaRoots(source.host),
         ].sort((left, right) => right.length - left.length);
         for (const root of candidates) {
             const relativePath = posix.relative(root, absolutePath);
@@ -155,15 +193,52 @@ export class SshWorkspaceFileReader {
      * budget fails instead of being silently truncated.
      */
     async readWorkspaceFileBytes(runtimeId, workspaceDir, relativePath, options) {
+        const sink = new MemoryFileSink();
+        const legacyRest = options.readRest;
+        const result = await this.streamWorkspaceFile(runtimeId, workspaceDir, relativePath, {
+            maxBytes: options.maxBytes,
+            ...(options.signal ? { signal: options.signal } : {}),
+            sink,
+            ...(legacyRest
+                ? {
+                    readRest: async ({ offset, size, signal, write }) => {
+                        const parts = await legacyRest({ offset, size, signal });
+                        if (!parts)
+                            return false;
+                        for (const part of parts)
+                            await write(part);
+                        return true;
+                    },
+                }
+                : {}),
+        });
+        if (!result || result.stopped)
+            return null;
+        return {
+            bytes: sink.bytes(),
+            ...(result.mimeType ? { mimeType: result.mimeType } : {}),
+            ...(result.revision ? { revision: result.revision } : {}),
+        };
+    }
+    /**
+     * Stream one complete workspace file into `sink`, writing each range at its file position.
+     *
+     * The first range always comes from the Runtime, which authorizes the path and reports size
+     * and revision. `onMetadata` may then stop the transfer (a cache already holds that revision).
+     * The rest goes over `readRest` when given and is checked against the Runtime revision; if
+     * that fails part-way, the Runtime continues from the same offset and overwrites whatever the
+     * data channel wrote. A file that changes mid-transfer fails instead of being spliced.
+     */
+    async streamWorkspaceFile(runtimeId, workspaceDir, relativePath, options) {
         const release = this.options.retainOperation(runtimeId);
         try {
-            return await this.readWorkspaceFileWithConnection(runtimeId, workspaceDir, relativePath, options);
+            return await this.streamWorkspaceFileWithConnection(runtimeId, workspaceDir, relativePath, options);
         }
         finally {
             release();
         }
     }
-    async readWorkspaceFileWithConnection(runtimeId, workspaceDir, relativePath, options) {
+    async streamWorkspaceFileWithConnection(runtimeId, workspaceDir, relativePath, options) {
         if (!Number.isSafeInteger(options.maxBytes) || options.maxBytes < 0)
             return null;
         const projectId = this.projectIdForWorkspace(runtimeId, workspaceDir);
@@ -173,15 +248,22 @@ export class SshWorkspaceFileReader {
         if (!manager)
             return null;
         const signal = options.signal ?? new AbortController().signal;
-        const chunks = [];
+        const { sink } = options;
+        const firstChunkBytes = Math.max(1, Math.min(options.firstChunkBytes ?? MEDIA_READ_CHUNK_BYTES, MEDIA_READ_CHUNK_BYTES));
+        // Hash of the Runtime bytes so far, so the data channel rest can be checked against a
+        // sha256 revision without reading the file back.
+        const hash = createHash('sha256');
         let offset = 0;
+        let reads = 0;
         let revision;
         let mimeType;
         let sizeBytes;
+        let triedRest = false;
         for (;;) {
             if (signal.aborted)
                 return null;
-            const chunk = await readRemoteFileChunk(manager, workspaceDir, relativePath, offset, Math.min(MEDIA_READ_CHUNK_BYTES, options.maxBytes - offset + 1), signal);
+            const chunk = await readRemoteFileChunk(manager, workspaceDir, relativePath, offset, Math.min(reads === 0 ? firstChunkBytes : MEDIA_READ_CHUNK_BYTES, options.maxBytes - offset + 1), signal);
+            reads += 1;
             if (signal.aborted || chunk instanceof Response)
                 return null;
             if (offset === 0) {
@@ -190,6 +272,15 @@ export class SshWorkspaceFileReader {
                 sizeBytes = chunk.sizeBytes;
                 if (chunk.sizeBytes !== undefined && chunk.sizeBytes > options.maxBytes)
                     return null;
+                const metadata = {
+                    ...(revision ? { revision } : {}),
+                    ...(mimeType ? { mimeType } : {}),
+                    ...(sizeBytes !== undefined ? { sizeBytes } : {}),
+                };
+                if ((await options.onMetadata?.(metadata)) === 'stop')
+                    return { ...metadata, stopped: true };
+                if (signal.aborted)
+                    return null;
             }
             else if (chunk.revision !== revision || chunk.sizeBytes !== sizeBytes) {
                 // The remote file changed mid-transfer; a spliced copy would be worse
@@ -197,8 +288,10 @@ export class SshWorkspaceFileReader {
                 return null;
             }
             if (chunk.bytes.byteLength > 0) {
-                chunks.push(chunk.bytes);
+                await sink.write(chunk.bytes, offset);
+                hash.update(chunk.bytes);
                 offset += chunk.bytes.byteLength;
+                options.onProgress?.(offset, sizeBytes ?? offset);
             }
             if (offset > options.maxBytes)
                 return null;
@@ -209,20 +302,49 @@ export class SshWorkspaceFileReader {
                 return null;
             if (offset === chunk.sizeBytes)
                 break;
+            if (!triedRest && chunk.truncated && revision && options.readRest) {
+                triedRest = true;
+                const restHash = hash.copy();
+                const total = chunk.sizeBytes;
+                let position = offset;
+                const ok = await options
+                    .readRest({
+                    offset,
+                    size: total,
+                    signal,
+                    write: async (bytes) => {
+                        if (position + bytes.byteLength > total)
+                            throw new Error('data channel overrun');
+                        await sink.write(bytes, position);
+                        restHash.update(bytes);
+                        position += bytes.byteLength;
+                        options.onProgress?.(position, total);
+                    },
+                })
+                    .catch(() => false);
+                if (signal.aborted)
+                    return null;
+                if (ok &&
+                    position === total &&
+                    (await runtimeConfirmsRevision(manager, workspaceDir, relativePath, signal, {
+                        revision,
+                        sizeBytes: total,
+                        sha256: restHash.digest('hex'),
+                    }))) {
+                    offset = total;
+                    break;
+                }
+                // Otherwise continue on the Runtime exactly as before, overwriting from `offset`.
+                options.onProgress?.(offset, total);
+            }
             // An empty/terminal chunk before the declared end is a failed transfer,
             // never a valid partial document to hand to a local previewer.
             if (chunk.bytes.byteLength === 0 || !chunk.truncated)
                 return null;
         }
-        const total = chunks.reduce((sum, part) => sum + part.byteLength, 0);
-        const bytes = new Uint8Array(total);
-        let written = 0;
-        for (const part of chunks) {
-            bytes.set(part, written);
-            written += part.byteLength;
-        }
+        await sink.truncate(offset);
         return {
-            bytes,
+            sizeBytes: offset,
             ...(mimeType ? { mimeType } : {}),
             ...(revision ? { revision } : {}),
         };
@@ -288,11 +410,52 @@ function retainMediaResponse(response, release, signal) {
         headers: response.headers,
     });
 }
+function isValidMediaReference(workspace, path) {
+    return Boolean(workspace &&
+        isSafeAbsoluteRemotePath(workspace) &&
+        path &&
+        !posix.isAbsolute(path) &&
+        posix.normalize(path) !== '.' &&
+        !/[\u0000-\u001f\u007f]/u.test(path) &&
+        !path.split('/').includes('..'));
+}
 function mediaError(status, error) {
     return new Response(JSON.stringify({ error }), {
         status,
         headers: { 'Content-Type': 'application/json' },
     });
+}
+/** The data channel bytes must be the file the Runtime authorized, unchanged. */
+async function runtimeConfirmsRevision(manager, workspace, path, signal, expected) {
+    if (expected.revision.startsWith('sha256:'))
+        return `sha256:${expected.sha256}` === expected.revision;
+    const current = await readRemoteFileChunk(manager, workspace, path, 0, 1, signal).catch(() => null);
+    return (current !== null &&
+        !(current instanceof Response) &&
+        current.revision === expected.revision &&
+        current.sizeBytes === expected.sizeBytes);
+}
+/** Collects positional writes in memory; later writes win where ranges overlap. */
+class MemoryFileSink {
+    constructor() {
+        this.writes = [];
+        this.size = 0;
+    }
+    write(bytes, position) {
+        this.writes.push({ position, bytes });
+    }
+    truncate(size) {
+        this.size = size;
+    }
+    bytes() {
+        const out = new Uint8Array(this.size);
+        for (const { position, bytes } of this.writes) {
+            if (position >= this.size)
+                continue;
+            out.set(bytes.subarray(0, this.size - position), position);
+        }
+        return out;
+    }
 }
 async function readRemoteFileChunk(manager, workspace, path, offset, length, signal) {
     const url = new URL(WORKSPACE_FILE_CONTENT_PATH, 'http://project-runtime.local');

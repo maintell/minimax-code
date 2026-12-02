@@ -1,15 +1,149 @@
+import { randomUUID } from 'node:crypto';
+import { basename } from 'node:path';
 import { isBunnyAgentName } from '@mavis/shared/agent-avatar';
 import { logger } from '../../../infra/logging/logger.js';
-import { NESTED_TASK_REFUSAL, SESSION_FOREIGN_TARGET, TASK_TO_COORDINATOR_REFUSAL, } from '../../coordinator-text/index.js';
+import { NESTED_TASK_REFUSAL, SESSION_FOREIGN_TARGET, SHADOW_PRE_FORK_TASK, TASK_TO_COORDINATOR_REFUSAL, } from '../../coordinator-text/index.js';
 import { createSessionWithFirstMessage } from './mavis-session-create.js';
 import { interruptLocalSession } from './mavis-session-interrupt.js';
 import { unreadableDispatchAttachments } from '../../../infra/conversation/dispatch-attachments.js';
-import { sendToLocalSession } from './mavis-session-send.js';
+import { describeSessionSendAdmission, sendToLocalSession } from './mavis-session-send.js';
 import { sessionSendError } from './mavis-session-send-errors.js';
 import { isAbortError } from './remote-sessions/device-source.js';
 import { countRemoteSessionOp, localDeviceName, sendToRemoteSession, } from './remote-sessions/remote-session-send.js';
+/**
+ * The pre-fork task a swallowed send names. Its Session row may be missing: a slice that carries
+ * only the task row (a ticket case keeps the Bunny conversation alone) existed in the real data
+ * dir, so a missing row is not a 404 here. An archived one is refused the way a real send is.
+ */
+async function preForkTarget(deps, sessionId) {
+    const target = await deps.getSessionById(sessionId);
+    if (target?.archived)
+        throw sessionSendError(`Session is archived: ${sessionId}`, {
+            status: 409,
+            code: 'SESSION_ARCHIVED',
+            sessionId,
+            reason: 'target-archived',
+        });
+    return target;
+}
+/** prepareAssignment's projectName: the Project the task belongs to (assignment projectDirectoryOf). */
+function projectNameOf(
+// The store decodes projectWorkspaceDir onto the record; the legacy type does not name it.
+target) {
+    if (target.isDefaultWorkspace)
+        return { projectName: 'default' };
+    const dir = target.projectWorkspaceDir ?? target.runLocation?.parentRepoDir ?? target.workspaceDir;
+    return dir ? { projectName: basename(dir) } : {};
+}
+/** What the shadow writes down of a swallowed send (pre-fork-sends.jsonl). */
+function preForkSendRecord(req, title, turnId) {
+    return {
+        atMs: Date.now(),
+        tool: req.reportBack === true ? 'assignment_send' : 'session_send',
+        callerSessionId: req.callerSessionId,
+        ...(req.callerTurnId ? { callerTurnId: req.callerTurnId } : {}),
+        sessionId: req.sessionId,
+        ...(title ? { title } : {}),
+        ...(req.reason ? { reason: req.reason } : {}),
+        content: req.content,
+        ...(req.attachments?.length ? { attachments: req.attachments.map(String) } : {}),
+        turnId,
+    };
+}
+/** The subagent execution a delivered send to the caller's own child reports. */
+function preForkSubagent(target, callerSessionId, turnId) {
+    if (!target || target.parentSessionId !== callerSessionId)
+        return {};
+    return {
+        subagent_executions: [
+            {
+                agent_name: target.agentName,
+                sub_session_id: target.sessionId,
+                sub_turn_id: turnId,
+                parent_session_id: callerSessionId,
+                status: 'started',
+            },
+        ],
+    };
+}
+/**
+ * A send to a pre-fork task in a shadow host: written down and answered the way a delivered
+ * send is answered, but nothing is admitted, so no round starts there with an empty history and
+ * the user's real credentials. Refusing it instead pushed every compared version to open a new
+ * task after its first try, which is the very choice the comparison looks at.
+ */
+async function swallowPreForkSend(deps, req, refuseTaskSend) {
+    const target = await preForkTarget(deps, req.sessionId);
+    // A delivered assignment_send to a queued, cancelled or taken-over task is refused
+    // (prepareAssignment); a swallowed one meets the same refusal, so no version learns that
+    // carrying on a finished task works.
+    if (req.reportBack === true)
+        await refuseTaskSend?.(req.sessionId);
+    const turnId = randomUUID();
+    const title = target?.title ?? '';
+    deps.recordPreForkSend?.(preForkSendRecord(req, title, turnId));
+    logger.info({ callerSessionId: req.callerSessionId, sessionId: req.sessionId, turnId }, 'Bunny shadow: recorded a send to a pre-fork task without delivering it');
+    return {
+        sessionId: req.sessionId,
+        turnId,
+        status: 'accepted',
+        mode: 'activated',
+        ...preForkSubagent(target, req.callerSessionId, turnId),
+        note: describeSessionSendAdmission('activated'),
+        // What prepareAssignment adds to a delivered assignment_send.
+        ...(req.reportBack === true
+            ? { reportBack: true, title, ...(target ? projectNameOf(target) : {}) }
+            : {}),
+    };
+}
+/**
+ * How a shadow host treats the tasks that existed before the fork (see guardPreForkTasks); outside
+ * one nothing is a pre-fork task and the assignment tools pass through unchanged.
+ */
+function shadowPreForkTasks(deps, ownTools) {
+    const isPreForkTask = (sessionId) => deps.isPreForkTask?.(sessionId) === true;
+    /** Pre-fork tasks the forked Bunny concluded here: they read as finished from then on. */
+    const concluded = new Set();
+    /** Refuses a pre-fork task in a shadow host; a no-op everywhere else. */
+    const requireNotPreFork = (sessionId) => {
+        if (sessionId === undefined || !isPreForkTask(sessionId))
+            return;
+        throw sessionSendError(SHADOW_PRE_FORK_TASK, {
+            status: 403,
+            code: 'BUNNY_SHADOW_PRE_FORK_TASK',
+            sessionId,
+            reason: 'shadow-pre-fork-task',
+        });
+    };
+    /** A conclusion for a pre-fork task, accepted without touching the user's real task. */
+    const concludePreFork = async (item) => {
+        concluded.add(item.sessionId);
+        deps.recordPreForkConclusion?.(item.sessionId);
+        const target = await deps.getSessionById(item.sessionId);
+        logger.info({ sessionId: item.sessionId }, 'Bunny shadow: accepted a conclusion for a pre-fork task without recording it');
+        return {
+            sessionId: item.sessionId,
+            title: target?.title ?? '',
+            summary: item.summary,
+            revision: randomUUID(),
+        };
+    };
+    return {
+        isPreForkTask,
+        requireNotPreFork,
+        assignmentTools: deps.isPreForkTask
+            ? guardPreForkTasks(ownTools, requireNotPreFork, { isPreForkTask, concludePreFork })
+            : ownTools,
+        /** A pre-fork task the slice carried without its Session row (a ticket case). */
+        isRowless: async (sessionId) => isPreForkTask(sessionId) && !(await deps.getSessionById(sessionId)),
+        /** What session_get answers for such a task; open unless done at the fork or here. */
+        standIn: (sessionId) => preForkSessionStandIn(sessionId, deps.isOpenPreForkTask?.(sessionId) !== false && !concluded.has(sessionId)),
+    };
+}
 export function buildMavisSessionAdapter(deps) {
-    const { isBunnyTask, confirmBunnyTask, ...assignmentTools } = deps.assignmentTools ?? {};
+    const { isBunnyTask, confirmBunnyTask, refuseTaskSend, ...ownTools } = deps.assignmentTools ?? {};
+    const preFork = shadowPreForkTasks(deps, ownTools);
+    const { requireNotPreFork, assignmentTools } = preFork;
     /**
      * Bunny reads every Session but stops, edits and messages only its own task
      * Sessions. Checked here, on the server side, so no permission mode or tool
@@ -85,9 +219,12 @@ export function buildMavisSessionAdapter(deps) {
                 return countRemoteOp(deps, { op: 'get', source, signal }, () => requireRemote(deps, source).getSession({ ...req, source }, signal));
             }
             const session = await deps.getSessionById(req.sessionId);
+            if (!session && preFork.isPreForkTask(req.sessionId))
+                return { session: preFork.standIn(req.sessionId) };
             return { ...(session ? { session: await deps.serializeSession(session) } : {}) };
         },
         updateSession: async (req) => {
+            requireNotPreFork(req.sessionId);
             await requireBunnyTarget(req.callerSessionId, req.sessionId);
             const invalid = invalidUpdateField(req);
             if (invalid) {
@@ -112,6 +249,9 @@ export function buildMavisSessionAdapter(deps) {
                 const source = req.source;
                 return countRemoteOp(deps, { op: 'messages', source, signal }, () => requireRemote(deps, source).listMessages({ ...req, source }, signal));
             }
+            // The slice did not carry this task's messages; the real one has them, the shadow has none.
+            if (await preFork.isRowless(req.sessionId))
+                return { messages: [], hasMore: false };
             const page = await deps.listDisplayMessages(req.sessionId, {
                 ...(req.limit !== undefined ? { limit: req.limit } : {}),
                 ...(req.before ? { before: req.before } : {}),
@@ -123,6 +263,15 @@ export function buildMavisSessionAdapter(deps) {
             };
         },
         sendSession: async (req, signal) => {
+            // Before the ownership check: the pre-fork list is itself the proof the task is Bunny's
+            // (written from Bunny's task table at the fork). The task row can be gone by now: startup
+            // removes tasks whose Session the slice did not carry, and the ownership check then refused
+            // the send as a foreign target and told Bunny to open a new task (experiment
+            // 20261123-221801-ae0166).
+            if (!isRemoteSource(req.source) && deps.isPreForkTask?.(req.sessionId) === true) {
+                await requireReadableAttachments(req.attachments);
+                return swallowPreForkSend(deps, req, refuseTaskSend);
+            }
             await requireBunnyTarget(req.callerSessionId, req.sessionId);
             await requireNotToBunny(req.callerSessionId, req.sessionId);
             if (isRemoteSource(req.source)) {
@@ -151,9 +300,7 @@ export function buildMavisSessionAdapter(deps) {
             // Applying the secret deny-list here refused a user's `.key` or 100 MiB recording outright
             // (F-05d60f). Wiring the deny-list in needs a Turn reader first; until then the tool
             // description says readability only rather than promising a defence that is not here.
-            const unreadable = await unreadableDispatchAttachments(req.attachments);
-            if (unreadable.length)
-                throw Object.assign(new Error(`attachments must be readable files: ${unreadable.join(', ')}`), { status: 400, code: 'SESSION_SEND_ATTACHMENT_UNREADABLE' });
+            await requireReadableAttachments(req.attachments);
             if (req.reportBack !== true)
                 return sendToLocalSession(deps, req, signal);
             if (!assignmentTools.prepareAssignment)
@@ -180,6 +327,7 @@ export function buildMavisSessionAdapter(deps) {
             }
         },
         interruptSession: async (req) => {
+            requireNotPreFork(req.sessionId);
             await requireBunnyTarget(req.callerSessionId, req.sessionId);
             return interruptLocalSession(deps, req);
         },
@@ -191,6 +339,82 @@ export function buildMavisSessionAdapter(deps) {
             return createSessionWithFirstMessage(deps, req, signal);
         },
     };
+}
+async function requireReadableAttachments(attachments) {
+    const unreadable = await unreadableDispatchAttachments(attachments);
+    if (unreadable.length)
+        throw Object.assign(new Error(`attachments must be readable files: ${unreadable.join(', ')}`), { status: 400, code: 'SESSION_SEND_ATTACHMENT_UNREADABLE' });
+}
+/**
+ * A pre-fork task with no Session row, read as a serialized Session: a ticket case carries the
+ * task row alone. Running while the task was open at the fork, finished otherwise. Refusing the
+ * read instead told the forked Bunny the task was gone, which the real Bunny never saw.
+ */
+function preForkSessionStandIn(sessionId, open) {
+    return {
+        sessionId,
+        sessionType: 0,
+        title: null,
+        parentSessionId: null,
+        visibility: 'visible',
+        compressed: false,
+        archived: false,
+        status: { type: open ? 'started' : 'finished' },
+    };
+}
+/**
+ * The assignment tools with every write that targets an existing task refused for a pre-fork
+ * task: cancel, stop, claim its verdict, and take it over from a new task. These stay refused
+ * rather than faked: each answers with the task's new state, which the shadow would have to
+ * invent, and none of them is the rework-or-new-task choice a comparison looks at. A send is
+ * swallowed instead (see `swallowPreForkSend`), and a conclusion is accepted without being
+ * written (the user's real task is not the shadow's to close). A plain new task is still created;
+ * reading stays open.
+ */
+function guardPreForkTasks(tools, requireNotPreFork, preFork) {
+    const guarded = { ...tools };
+    const { cancelAssignment, stopAssignment, summarizeAssignments, claimAssignmentVerdict } = tools;
+    const { createAssignment } = tools;
+    if (cancelAssignment)
+        guarded.cancelAssignment = async (req) => {
+            requireNotPreFork(req.sessionId);
+            return cancelAssignment.call(tools, req);
+        };
+    if (stopAssignment)
+        guarded.stopAssignment = async (req) => {
+            requireNotPreFork(req.sessionId);
+            return stopAssignment.call(tools, req);
+        };
+    if (summarizeAssignments)
+        guarded.summarizeAssignments = async (req) => {
+            const own = req.items.filter((item) => !preFork.isPreForkTask(item.sessionId));
+            // The real tasks first: a refused batch accepts none of its pre-fork conclusions either.
+            const real = own.length
+                ? await summarizeAssignments.call(tools, { ...req, items: own })
+                : { items: [] };
+            const byId = new Map(real.items.map((item) => [item.sessionId, item]));
+            for (const item of req.items)
+                if (preFork.isPreForkTask(item.sessionId))
+                    byId.set(item.sessionId, await preFork.concludePreFork(item));
+            return {
+                ...real,
+                items: req.items.flatMap((item) => {
+                    const done = byId.get(item.sessionId);
+                    return done ? [done] : [];
+                }),
+            };
+        };
+    if (claimAssignmentVerdict)
+        guarded.claimAssignmentVerdict = async (req) => {
+            requireNotPreFork(req.sessionId);
+            return claimAssignmentVerdict.call(tools, req);
+        };
+    if (createAssignment)
+        guarded.createAssignment = async (req, signal) => {
+            requireNotPreFork(req.takesOver?.trim() || undefined);
+            return createAssignment.call(tools, req, signal);
+        };
+    return guarded;
 }
 async function rollBackAssignment(rollback, sessionId) {
     try {

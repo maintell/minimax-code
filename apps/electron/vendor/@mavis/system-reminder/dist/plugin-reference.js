@@ -34,6 +34,8 @@ export function buildPluginReferenceReminder(plugins, unavailablePluginIds = [],
     if (plugins.length === 0 && unavailablePluginIds.length === 0)
         return undefined;
     const ptc = options.ptc === true;
+    const hostCapabilityUnavailable = new Set(options.hostCapabilityUnavailablePluginIds ?? []);
+    const hostCapabilityDelegable = new Set(options.hostCapabilityDelegablePluginIds ?? []);
     const blocks = plugins.slice(0, 8).map((plugin) => {
         const name = inlineCode(plugin.name);
         const displayName = pluginDisplayName(plugin);
@@ -93,7 +95,11 @@ export function buildPluginReferenceReminder(plugins, unavailablePluginIds = [],
         ...blocks,
         ...unavailablePluginIds
             .slice(0, 8)
-            .map((id) => `Selected Plugin \`${inlineCode(id)}\` is unavailable for this turn. Tell the user it could not be used; do not substitute a same-named Plugin or enable/install it automatically.`),
+            .map((id) => hostCapabilityDelegable.has(id)
+            ? `Selected Plugin \`${inlineCode(id)}\` (电脑操控, Computer Use): you cannot operate the desktop yourself, because its desktop control tools (computer_*) are not in your tools. The user's message this turn authorizes a task you dispatch to use it: pass computer_use: true on the assignment_create or assignment_send call for the task that needs it. Do not tell the user desktop control is unavailable or ask them to select it again. Do not load its Skill, and do not use shell, AppleScript or browser automation yourself instead.`
+            : hostCapabilityUnavailable.has(id)
+                ? `Selected Plugin \`${inlineCode(id)}\` is not enabled in this session: its desktop control tools (computer_*) are not available in this turn, so its Skill cannot act even if it can be read. Tell the user desktop control is not available in this turn. Do not guess why: in a desktop conversation it may work after they select @电脑操控 (Computer Use) themselves in a message, provided Computer Use is turned on; it may also be off in settings or unsupported for this kind of conversation. Do not load its Skill as a substitute, do not use shell, AppleScript or browser automation instead, and do not enable it automatically.`
+                : `Selected Plugin \`${inlineCode(id)}\` is unavailable for this turn. Tell the user it could not be used; do not substitute a same-named Plugin or enable/install it automatically.`),
     ]) {
         if (block.length + 2 > remaining) {
             omitted = true;

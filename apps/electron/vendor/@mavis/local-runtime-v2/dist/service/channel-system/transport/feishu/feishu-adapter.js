@@ -2,13 +2,16 @@ import { prepareChannelOutboundMessage } from '../../delivery/outbound-message.j
 import { feishuClientId, } from './feishu-store.js';
 import { feishuMessageSnapshotToQuotedMessage, parseLocalFeishuEvent } from './feishu-events.js';
 import { unwrapMaybeEncryptedFeishuEvent } from './cards/feishu-card.js';
+import { ImQuestionnaireAnswerEntryRegistry } from '../../interaction/questionnaire-answer-entry.js';
+import { restoreFeishuQuestionnaireAnswerEntry } from './cards/feishu-questionnaire-recovery.js';
 import { buildPermissionCard, extractPermissionActionValue, } from './cards/feishu-permission-card.js';
-import { FeishuSender, } from './outbound/feishu-sender.js';
+import { FeishuSender } from './outbound/feishu-sender.js';
 import { enrichFeishuSenderName } from './outbound/feishu-sender-name.js';
-import { deliverFeishuReply, settleUnansweredFeishuCard, } from './outbound/feishu-reply-delivery.js';
+import { buildFeishuReplyDeliveryDeps, buildFeishuReplyDeliveryInput, deliverFeishuReply, resolveFeishuThreadReply, settleUnansweredFeishuCard, } from './outbound/feishu-reply-delivery.js';
 import { markFeishuReactionExecuting, } from './outbound/feishu-reactions.js';
 import { makeFeishuWsAttachmentDownloader, startFeishuEventDispatcher, } from './feishu-ws.js';
 import { errorMessage, isUsableFeishuBinding, sameWsCredentials, validateFeishuBindCredentials, pickString, } from './feishu-adapter-utils.js';
+import { applyFeishuQuestionnaireState, } from './cards/feishu-questionnaire-state.js';
 import { imLogger as logger } from '@mavis/shared/local-runtime-logging/im-logger';
 import { buildFeishuSdkLoggerBridge, clearFeishuWsError, describeFeishuWsStatus, transitionFeishuWsStatus, } from './feishu-sdk-logger.js';
 import { summarizeFeishuSdkMessage } from './feishu-sdk-message-summary.js';
@@ -32,6 +35,7 @@ export class FeishuPlatformAdapter {
     senderOptions;
     wsClientFactory;
     onQuestionnaireRendered;
+    questionnaireInteraction;
     onPermissionRendered;
     onBindingChanged;
     pendingThinkingStore;
@@ -71,6 +75,7 @@ export class FeishuPlatformAdapter {
         // exactOptionalPropertyTypes-friendly: only assign what was provided.
         this.attachmentDownloader = options.attachmentDownloader;
         this.onQuestionnaireRendered = options.onQuestionnaireRendered;
+        this.questionnaireInteraction = options.questionnaireInteraction;
         this.onPermissionRendered = options.onPermissionRendered;
         this.onBindingChanged = options.onBindingChanged;
         this.pendingThinkingStore = options.pendingThinkingStore;
@@ -272,31 +277,6 @@ export class FeishuPlatformAdapter {
         }
     }
     /**
-     * Thread-reply option for a card that must land inside a Feishu
-     * thread/topic (permission asks). Normal replies go through
-     * {@link deliverFeishuReply}, which decides quoting and `reply_in_thread`
-     * from the same ctx.
-     *
-     * The anchor is the message the card answers (`ctx.sourceMessageId`). A
-     * permission ask has none — its ctx comes from the permission bridge, which
-     * only knows the chat and the thread the turn started in — so it falls back
-     * to the newest inbound message of THAT thread, which is what keeps the card
-     * inside the originating topic instead of the top-level conversation. No
-     * threadId, or neither anchor available → `undefined` (top-level send).
-     */
-    resolveThreadReply(ctx) {
-        const threadId = ctx.threadId;
-        if (!threadId)
-            return undefined;
-        const anchorId = ctx.sourceMessageId?.trim() ||
-            // Same client namespace as the WS writer: it keys on the envelope's
-            // `clientName`, which `normalizeInbound` stamps from `this.clientName`.
-            this.pendingThinkingStore?.getLatestInboundMessageId(this.clientName, ctx.chatId, threadId);
-        if (!anchorId)
-            return undefined;
-        return { replyToMessageId: anchorId, inThread: true };
-    }
-    /**
      * Send an outbound message through the shared Feishu delivery, so this
      * adapter and `LocalFeishuChannelClient` quote the inbound message, patch
      * only that message's placeholder card and settle its ack reaction
@@ -315,27 +295,15 @@ export class FeishuPlatformAdapter {
                 error: 'feishu binding is not configured',
             };
         }
-        const sender = this.ensureSender(record);
-        const result = await deliverFeishuReply({
-            sender,
+        const result = await deliverFeishuReply(buildFeishuReplyDeliveryDeps({
+            sender: this.ensureSender(record),
             clientName: this.clientName,
             ...(this.pendingThinkingStore ? { pendingThinkingStore: this.pendingThinkingStore } : {}),
             ...(this.pendingReactionStore ? { pendingReactionStore: this.pendingReactionStore } : {}),
             ...(this.onQuestionnaireRendered
-                ? {
-                    onQuestionnaireRendered: ({ chatId, request, messageId }) => {
-                        this.onQuestionnaireRendered?.({ chatId, request, messageId });
-                    },
-                }
+                ? { onQuestionnaireRendered: this.onQuestionnaireRendered }
                 : {}),
-        }, {
-            ctx: outbound.ctx,
-            text: outbound.text,
-            ...(outbound.media ? { media: outbound.media } : {}),
-            ...(outbound.questionnaire ? { questionnaire: outbound.questionnaire } : {}),
-            ...(outbound.noticeKind ? { noticeKind: outbound.noticeKind } : {}),
-            ...(outbound.replyScope ? { replyScope: outbound.replyScope } : {}),
-        });
+        }), buildFeishuReplyDeliveryInput(outbound));
         if (result.firstError) {
             return { id: result.lastMessageId, status: 'error', error: result.firstError };
         }
@@ -501,11 +469,47 @@ export class FeishuPlatformAdapter {
     setWsAttachmentDownloader(downloader) {
         this.wsAttachmentDownloader = downloader;
     }
+    /**
+     * Project a committed `questionnaire.state` onto a rendered card. Narrow by
+     * contract (requestId + state, no chat target) and best-effort; the projection
+     * itself lives in `feishu-questionnaire-interaction.ts`.
+     */
+    async applyQuestionnaireState(input) {
+        await applyFeishuQuestionnaireState({
+            interaction: this.questionnaireInteraction,
+            requestId: input.requestId,
+            state: input.state,
+            ...(input.answeredAutomatically !== undefined
+                ? { answeredAutomatically: input.answeredAutomatically }
+                : {}),
+            ...(input.dismissReason !== undefined ? { dismissReason: input.dismissReason } : {}),
+            // Identify this bot: every registered Feishu adapter receives every
+            // state event while the pending map is shared, so a card rendered by
+            // another client must be left completely alone instead of burning a
+            // PATCH that can only fail and then deleting its pending entry.
+            clientName: this.clientName,
+            patchCard: (messageId, card) => this.patchCard(messageId, card),
+        });
+    }
     async patchCard(messageId, card) {
         const record = await this.store.get(this.agentName);
         if (!isUsableFeishuBinding(record))
             throw new Error('feishu patchCard: not bound');
         await this.ensureSender(record).patchCard(messageId, card);
+    }
+    /**
+     * Restart recovery: rebuild the pending for a card this chat already has on
+     * screen, WITHOUT sending or editing anything. The rebuild itself lives in
+     * `cards/feishu-questionnaire-recovery.ts`; this only supplies the
+     * composition-owned interaction it writes into.
+     */
+    async restoreQuestionnaireAnswerEntry(input) {
+        await restoreFeishuQuestionnaireAnswerEntry({
+            interaction: this.questionnaireInteraction,
+            clientName: this.clientName,
+            ctx: input.ctx,
+            request: input.request,
+        });
     }
     /**
      * Render a pending permission ask into the bound Feishu conversation as an
@@ -539,11 +543,20 @@ export class FeishuPlatformAdapter {
             // Thread-aware delivery: same anchor resolution as `sendMessage`, so a
             // thread-originated ask renders its card inside the thread instead of
             // the top-level conversation. Non-thread ctx → undefined → unchanged.
-            const thread = this.resolveThreadReply(input.ctx);
+            const thread = resolveFeishuThreadReply({
+                ctx: input.ctx,
+                clientName: this.clientName,
+                pendingThinkingStore: this.pendingThinkingStore,
+            });
             const result = await this.ensureSender(record).sendCard(chatId, card, 'chat_id', thread);
             const messageId = result?.messageId;
             if (messageId) {
-                this.onPermissionRendered?.({ chatId, renderable: input.renderable, messageId });
+                this.onPermissionRendered?.({
+                    chatId,
+                    chatType: input.ctx.chatType,
+                    renderable: input.renderable,
+                    messageId,
+                });
                 return { outboundMessageId: messageId };
             }
         }

@@ -1,6 +1,15 @@
-import { isMiniAppAgentFailureCode, toMiniAppAgentFailureCode } from "@mavis/shared/miniapp-surface";
+import { isMiniAppAgentFailureRetryable, isMiniAppAgentFailureCode, toMiniAppAgentFailureCode, isMiniAppAgentBusyReason } from "@mavis/shared/miniapp-surface";
 import { getCategoryLogger } from "../utils/logger";
-export const failure = (code, reason) => ({ ok: false, code, ...(code === 'busy' && reason ? { reason } : {}) });
+/**
+ * Every failure Main answers carries `retryable`: the runtime's flag when the error had one, else
+ * the shared default (only `runtime_unavailable` is retryable).
+ */
+export const failure = (code, detail = {}) => ({
+    ok: false,
+    code,
+    ...(code === 'busy' && detail.reason ? { reason: detail.reason } : {}),
+    retryable: isMiniAppAgentFailureRetryable({ code, retryable: detail.retryable }),
+});
 
 export function captureTabCaller(manager, event) {
     const source = manager.captureMiniAppComposerSource(event.sender, event.senderFrame);
@@ -34,4 +43,19 @@ export function toFailureCode(error, context) {
         message: error instanceof Error ? error.message : undefined,
     });
     return 'result_unknown';
+}
+/**
+ * The failure a broker error settles as. A `busy` keeps the runtime's reason (carried by the
+ * broker error as `busyReason`); `retryable` is the runtime `MiniAppAgentError.retryable` the
+ * broker carried.
+ */
+export function toFailure(error, context) {
+    const code = toFailureCode(error, context);
+    if (!error || typeof error !== 'object')
+        return (0, failure)(code);
+    const { busyReason, retryable } = error;
+    return (0, failure)(code, {
+        ...(isMiniAppAgentBusyReason(busyReason) ? { reason: busyReason } : {}),
+        ...(typeof retryable === 'boolean' ? { retryable } : {}),
+    });
 }

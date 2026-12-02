@@ -96,6 +96,7 @@ async function checkLocalPermission(ctx, request) {
             persistWholeToolRuleOnReply: true,
             reason: decision.reason,
             ...(decision.permissionMode ? { permissionMode: decision.permissionMode } : {}),
+            ...(decision.askSource ? { askSource: decision.askSource } : {}),
         });
         return json({
             behavior: 'ask',

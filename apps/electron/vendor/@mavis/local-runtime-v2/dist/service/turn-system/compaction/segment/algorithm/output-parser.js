@@ -1,7 +1,9 @@
 import { SEGMENT_LEDGER_BLOCK, SEGMENT_MEDIA_BLOCK, SEGMENT_SUMMARY_HEADINGS, SEGMENT_UNSEEN_MEDIA_PREFIX, } from '../../../../coordinator-text/index.js';
 /**
- * The output broke the Bunny protocol; the whole result is discarded (12.1).
- * @internal Exported only for focused tests.
+ * The output broke the Bunny protocol; the whole result is discarded (12.1). The message names
+ * the broken rule and is traced as written, so it is a fixed phrase with at most a line or
+ * section number this parser counted: nothing the output wrote goes into it.
+ * @internal Exported for the rebuild pipeline, which traces the message, and for focused tests.
  */
 export class SegmentCheckpointFormatError extends Error {
     name = 'SegmentCheckpointFormatError';
@@ -187,8 +189,10 @@ function isValidScope(kind, scope) {
 }
 function expectKeys(value, allowed, label) {
     for (const key of Object.keys(value)) {
-        if (!allowed.includes(key))
-            throw new SegmentCheckpointFormatError(`${label} has field ${key}`);
+        // The key is the output's own text: the message says only that there is one.
+        if (!allowed.includes(key)) {
+            throw new SegmentCheckpointFormatError(`${label} has an unexpected field`);
+        }
     }
 }
 function requireText(value, label) {

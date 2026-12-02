@@ -109,6 +109,9 @@ export function resolvePluginRepositoryScope(input) {
 export function scopeKey(scope) {
     return scope ? `${scope.principalId}\0${scope.deployment}` : 'custom-only';
 }
+export function toSelector(selector) {
+    return typeof selector === 'string' ? { name: selector } : selector;
+}
 export function normalizedPluginName(value) {
     return value.trim().normalize('NFKC').toLocaleLowerCase('en-US');
 }

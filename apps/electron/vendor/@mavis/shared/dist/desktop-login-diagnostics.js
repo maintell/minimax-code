@@ -30,6 +30,11 @@ const LOCAL_ERROR_CODES = new Set([
     'timeout',
     'unexpected_redirect',
     'auth_session_changed',
+    // 本机凭据文件权限异常且无法自动改回，需要重置登录。
+    'credential_store_permission',
+    // 本机凭据文件内容损坏，需要重置登录。
+    'credential_store_corrupt',
+    'reset_failed',
 ]);
 const NATIVE_ERROR_CODES = new Set([
     '0x483',
@@ -140,6 +145,12 @@ export function classifyDesktopLoginError(error, fallback, platform) {
         nativeErrorCode &&
         ['0x483', '0x80070483', '0x800401f5'].includes(nativeErrorCode)) {
         errorCode = 'no_default_browser';
+    }
+    else if (original.name === 'CredentialStorePermissionError') {
+        errorCode = 'credential_store_permission';
+    }
+    else if (original.name === 'CredentialRecordCorruptError') {
+        errorCode = 'credential_store_corrupt';
     }
     else if (original.name === 'AuthLoginCancelledError' || original.name === 'AbortError') {
         errorCode = 'cancelled';

@@ -1,5 +1,5 @@
 import { RETAINED_FINAL_REPLY, RETAINED_USER_MESSAGE, retainedFinalText, retainedOmission, retainedPreview, retainedUserWords, } from '../../../../coordinator-text/index.js';
-import { coordinatorVisibleTexts, cardConclusions, userText, userWordsText } from './transcript.js';
+import { failedToolCallIds, coordinatorVisibleTexts, cardConclusions, userText, userWordsText, } from './transcript.js';
 /** Hidden host record type for text the rebuild rewrote (previews, reports, media). */
 const SEGMENT_NOTE_TYPE = 'bunny_segment_note';
 const PREVIEW_START_CHARS = 600;
@@ -145,10 +145,11 @@ function reduceLastTurn(input, turn) {
     };
 }
 function lastVisibleText(input, turn) {
+    const failedCalls = failedToolCallIds(input.records.map((record) => record.message));
     for (let position = turn.indexes.length - 1; position >= 0; position -= 1) {
         const index = turn.indexes[position];
         const record = input.records[index];
-        const text = coordinatorVisibleTexts(record.message).at(-1);
+        const text = coordinatorVisibleTexts(record.message, failedCalls).at(-1);
         if (text)
             return { text, displayMessageId: input.facts.displayMessageId(record), index };
     }

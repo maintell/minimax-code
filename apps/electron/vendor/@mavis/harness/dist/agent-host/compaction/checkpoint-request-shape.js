@@ -1,10 +1,14 @@
 /**
- * Managed MiniMax routes always keep the isolated checkpoint request. Other
- * routes share the main request's prefix while the remote switch allows it; an
+ * Every route shares the main request's prefix while the switch allows it; an
  * unreadable switch keeps the isolated request.
+ *
+ * `_llm` is accepted and ignored: managed routes used to be pinned to the isolated
+ * request here, and every caller already has its resolved route at hand. The switch
+ * (Apollo `tool_result_compaction.checkpoint_shared_prefix`, plus the local
+ * `compaction.requestShape`) is now the only thing that decides the shape.
  */
-export function resolveCheckpointRequestShape(llm, sharedPrefixEnabled) {
-    if (llm.managedProvider === true || !sharedPrefixEnabled)
+export function resolveCheckpointRequestShape(_llm, sharedPrefixEnabled) {
+    if (!sharedPrefixEnabled)
         return 'isolated';
     try {
         return sharedPrefixEnabled() === true ? 'shared_prefix' : 'isolated';

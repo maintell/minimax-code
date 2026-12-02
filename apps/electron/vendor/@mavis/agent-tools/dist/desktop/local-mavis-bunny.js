@@ -109,6 +109,7 @@ export function buildCreateAssignmentRequest(input) {
         ...(input.reviewOf ? { reviewOf: input.reviewOf } : {}),
         ...(input.callerTurnId ? { callerTurnId: input.callerTurnId } : {}),
         ...(input.originChannel ? { originChannel: input.originChannel } : {}),
+        ...(input.computerUse ? { computerUse: input.computerUse } : {}),
     };
 }
 function requireBunnyCaller(ctx, message) {

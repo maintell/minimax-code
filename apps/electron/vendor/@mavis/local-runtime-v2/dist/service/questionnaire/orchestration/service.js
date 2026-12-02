@@ -242,6 +242,37 @@ export class LocalQuestionnaireService extends QuestionnaireServiceSupport {
         const record = await this.requestLifecycle.getPending(input);
         return record ? projectQuestionnaireRecord(this.deps, record) : null;
     }
+    /**
+     * IM answer entry: the newest ordinary questionnaire of one IM reply target in
+     * the session, in ANY status, or null when the session has none for that chat.
+     *
+     * Not filtered by status on purpose: once the newest row for a target was
+     * answered or expired elsewhere, an older pending row must not become "the
+     * newest" again, or a cold-start replay would revive an old IM card. The
+     * caller decides whether the returned row is still answerable; older rows stay
+     * answerable from the desktop regardless.
+     *
+     * Ordering is the stored one, so two rows created in the same millisecond
+     * resolve by which was written last. Scoped to one session: an index-friendly
+     * point query, never a whole-table scan.
+     */
+    async findLatestChannelQuestionnaire(input) {
+        return this.deps.store.findLatestOrdinaryByOriginChannelTarget(input.sessionId, input.channelContext);
+    }
+    /**
+     * The same lookup anchored on a request id: the session comes from that row, so
+     * a caller holding only a request id (an IM card, a replayed callback) needs no
+     * separate session lookup and no whole-table scan. Null when the row is gone.
+     */
+    async findLatestChannelQuestionnaireForRequest(input) {
+        const anchor = await this.deps.store.get(input.requestId);
+        if (!anchor)
+            return null;
+        return this.findLatestChannelQuestionnaire({
+            sessionId: anchor.sessionId,
+            channelContext: input.channelContext,
+        });
+    }
     /** getPending `includeUnanswered`: every unanswered v2 questionnaire, newest first. */
     async listUnansweredV2(input) {
         return (await this.v2Lifecycle.listUnanswered(input)).map((record) => projectQuestionnaireRecord(this.deps, record));
@@ -253,6 +284,14 @@ export class LocalQuestionnaireService extends QuestionnaireServiceSupport {
     /** v2 Turn system hook: the answer reached the model (admission, consumption or teardown). */
     async markAnswerAdmitted(input) {
         return this.v2Lifecycle.markAnswerAdmitted(input);
+    }
+    /**
+     * v2: a new user message ended the sync wait, so the row is recorded as
+     * skipped. Best-effort — the waiting call already returned and its tool
+     * result is fixed.
+     */
+    async markInterruptedByNewMessage(requestId) {
+        return this.v2Lifecycle.markInterruptedByNewMessage(requestId);
     }
     async snapshotUnresolvedForRewind(sessionId) {
         const records = await this.deps.store.findUnresolvedForRewind(sessionId);

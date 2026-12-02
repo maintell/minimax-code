@@ -29,10 +29,7 @@ async function prepareTurnStateLayer(input, port, prefix, options) {
     if (!state)
         return undefined;
     const sessionId = input.lease.sessionId;
-    const cacheTtlMs = resolvePromptCacheTtlMs({
-        api: input.preparation.llm.model.api,
-        managedProvider: input.preparation.llm.managedProvider === true,
-    });
+    const cacheTtlMs = turnPromptCacheTtlMs(input.preparation.llm);
     const frozen = port.prefixes.apply({
         sessionId,
         nowMs: options.nowMs,
@@ -72,6 +69,13 @@ async function prepareTurnStateLayer(input, port, prefix, options) {
         tools: frozen.tools,
     };
 }
+function turnPromptCacheTtlMs(llm) {
+    return resolvePromptCacheTtlMs({
+        api: llm.model.api,
+        managedProvider: llm.managedProvider === true,
+        ...(llm.cacheRetention === undefined ? {} : { cacheRetention: llm.cacheRetention }),
+    });
+}
 async function readState(input, port, options) {
     const lastRequestAtMs = lastModelRequestAtMs(input.history.messages);
     try {
@@ -105,6 +109,14 @@ function startingMessageIds(request) {
 }
 /** When the conversation last got a model answer: the newest assistant message in history. */
 function lastModelRequestAtMs(messages) {
+    return lastModelRequestFacts(messages)?.atMs;
+}
+/**
+ * The newest assistant message in history: when it was written and, when the record names
+ * one, which model wrote it. A prompt cache is per model, so a reader that only knows the
+ * timestamp cannot tell a warm cache from one another model wrote.
+ */
+export function lastModelRequestFacts(messages) {
     for (let index = messages.length - 1; index >= 0; index -= 1) {
         const message = messages[index];
         if (!message || typeof message !== 'object')
@@ -112,10 +124,22 @@ function lastModelRequestAtMs(messages) {
         if (Reflect.get(message, 'role') !== 'assistant')
             continue;
         const timestamp = Reflect.get(message, 'timestamp');
-        if (typeof timestamp === 'number' && Number.isFinite(timestamp))
-            return timestamp;
+        if (typeof timestamp !== 'number' || !Number.isFinite(timestamp))
+            continue;
+        const modelKey = assistantModelKey(message);
+        return modelKey === undefined ? { atMs: timestamp } : { atMs: timestamp, modelKey };
     }
     return undefined;
+}
+/** `provider/model` of an assistant record, or `undefined` when it names neither. */
+function assistantModelKey(message) {
+    const provider = Reflect.get(message, 'provider');
+    const model = Reflect.get(message, 'model');
+    if (typeof provider !== 'string' || !provider.trim())
+        return undefined;
+    if (typeof model !== 'string' || !model.trim())
+        return undefined;
+    return `${provider.trim()}/${model.trim()}`;
 }
 /**
  * How a Bunny Turn takes steered user messages: every trusted coordinator Turn

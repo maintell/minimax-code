@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import {} from '../../service/session-system/index.js';
 import {} from '../../service/turn-system/index.js';
-import { WorkspaceInitialSnapshotGateError, } from './workspace-snapshot-gate.js';
+import {} from './workspace-snapshot-gate.js';
+import { activatedSteer, createTaskChildResumePreDelivery, settleTaskChildRound, taskChildConcurrencyRejectionFor, taskChildResumeRejection, taskChildResumeRequestedTurnId, } from './task-child-resume-port.js';
 const directSendObservations = new WeakSet();
 /** Adds send_msg SSE and Session activation callbacks around no-Queue submit. */
 export class DirectSendDeliveryService {
@@ -12,65 +13,101 @@ export class DirectSendDeliveryService {
         this.options = options;
     }
     async open(input) {
-        const workspaceGate = this.options.workspaceGate;
         const reservation = this.options.stream.reserve(input.sessionId);
+        let binding;
         try {
-            const steerSend = this.openSteerIntentSend(input, reservation);
+            const resume = await this.prepareTaskChildResume(input.sessionId, input.requestedTurnId);
+            if (resume.kind === 'rejected') {
+                reservation.discardIfEmpty();
+                return resume.result;
+            }
+            binding = resume.binding;
+            const steerSend = this.openSteerIntentSend(input, reservation, binding);
             if (steerSend)
                 return await steerSend;
-            const result = await this.options.turns.submit({
-                sessionId: input.sessionId,
-                input: input.input,
-                ...(input.outputContract ? { outputContract: input.outputContract } : {}),
-                ...(input.executionDeadlineAtMs !== undefined
-                    ? { executionDeadlineAtMs: input.executionDeadlineAtMs }
-                    : {}),
-                allowQueue: false,
-                provenance: input.provenance,
-                ...(input.requestedTurnId ? { requestedTurnId: input.requestedTurnId } : {}),
-                ...(input.clientIntent ? { clientIntent: input.clientIntent } : {}),
-                ...(input.resumePausedQueue ? { resumePausedQueue: true } : {}),
-                delivery: {
-                    ...directSendDisplayOptions(input),
-                    onAccepted: ({ turnId }) => reservation.bindTurn(turnId),
-                    ...(workspaceGate
-                        ? {
-                            preDelivery: {
-                                accept: async () => {
-                                    try {
-                                        await workspaceGate.prepareForSessionStart(input.sessionId);
-                                    }
-                                    catch (cause) {
-                                        throw new WorkspaceInitialSnapshotGateError({ cause });
-                                    }
-                                },
-                            },
-                        }
-                        : {}),
-                    beforeStart: async () => {
-                        await retryOnce(() => this.options.activation.prepareForUserActivation(input.sessionId));
-                    },
-                },
-            });
-            if (!result.accepted) {
-                reservation.discardIfEmpty();
-                return classifyQueuePauseBlock(this.options.queue, input.sessionId, result);
-            }
-            observeCompletion(result.completion, reservation.complete);
-            return {
-                accepted: true,
-                turnId: result.turnId,
-                completion: result.completion,
-                frames: reservation.source,
-            };
+            return await this.submitDirectSend(input, reservation, binding);
         }
         catch (error) {
+            await binding?.fail(error);
             reservation.discardIfEmpty();
             throw error;
         }
     }
+    /** The ordinary no-Queue submit, optionally bound to an appended task round. */
+    async submitDirectSend(input, reservation, binding) {
+        const workspaceGate = this.options.workspaceGate;
+        const result = await this.options.turns.submit({
+            sessionId: input.sessionId,
+            ...taskChildResumeRequestedTurnId(binding, input.requestedTurnId),
+            input: input.input,
+            ...(input.outputContract ? { outputContract: input.outputContract } : {}),
+            ...(input.executionDeadlineAtMs !== undefined
+                ? { executionDeadlineAtMs: input.executionDeadlineAtMs }
+                : {}),
+            allowQueue: false,
+            provenance: input.provenance,
+            ...(input.clientIntent ? { clientIntent: input.clientIntent } : {}),
+            ...(input.resumePausedQueue ? { resumePausedQueue: true } : {}),
+            delivery: {
+                ...directSendDisplayOptions(input),
+                onAccepted: ({ turnId }) => reservation.bindTurn(turnId),
+                ...(workspaceGate || binding
+                    ? {
+                        // The shared accept: a row that cannot be persisted rejects the
+                        // admission before any session-start work, then the reservation
+                        // binds and the workspace snapshot gate runs.
+                        preDelivery: createTaskChildResumePreDelivery({
+                            binding,
+                            reservation,
+                            sessionId: input.sessionId,
+                            workspaceGate,
+                        }),
+                    }
+                    : {}),
+                beforeStart: async () => {
+                    await retryOnce(() => this.options.activation.prepareForUserActivation(input.sessionId));
+                },
+            },
+        });
+        if (!result.accepted) {
+            // Read before the claim is released: an admission rejection carries no
+            // occupancy of its own, and the cap is what the user has to act on.
+            const concurrency = await taskChildConcurrencyRejectionFor(this.options.taskChildResume, input.sessionId, result.reason);
+            await binding?.fail(new Error(`Turn submission was rejected: ${result.reason}`));
+            reservation.discardIfEmpty();
+            if (concurrency)
+                return concurrency;
+            return classifyQueuePauseBlock(this.options.queue, input.sessionId, result);
+        }
+        binding?.registerCompletion({ turnId: result.turnId, completion: result.completion });
+        observeCompletion(result.completion, reservation.complete);
+        return {
+            accepted: true,
+            turnId: result.turnId,
+            completion: result.completion,
+            frames: reservation.source,
+        };
+    }
+    /**
+     * One decision for a composer send in a task child Session: today's behavior
+     * (`skip`), a surfaced rejection, or the binding that owns the appended round.
+     */
+    async prepareTaskChildResume(sessionId, requestedTurnId) {
+        // The client already reserved this Turn: browser context, replay receipts
+        // and UI state are registered under it, so the round keeps it.
+        const resume = await this.options.taskChildResume?.prepare({
+            childSessionId: sessionId,
+            ...(requestedTurnId ? { requestedTurnId } : {}),
+        });
+        if (resume?.kind === 'rejected') {
+            return { kind: 'rejected', result: taskChildResumeRejection(resume) };
+        }
+        if (resume?.kind === 'resume')
+            return { kind: 'resume', binding: resume.binding };
+        return { kind: 'skip', binding: undefined };
+    }
     /** Routes steer client intents to their authoritative steer-or-activate flow. */
-    openSteerIntentSend(input, reservation) {
+    openSteerIntentSend(input, reservation, binding) {
         if (input.executionDeadlineAtMs !== undefined &&
             (isPausedQueueSend(input) || isComposerSteerSend(input.clientIntent))) {
             reservation.discardIfEmpty();
@@ -78,10 +115,10 @@ export class DirectSendDeliveryService {
         }
         const changesPlanMode = input.clientIntent === 'plan-entry' || input.clientIntent === 'plan-exit';
         if (isPausedQueueSend(input) && !changesPlanMode) {
-            return this.openPausedQueueSend(input, reservation);
+            return this.openPausedQueueSend(input, reservation, binding);
         }
         if (isComposerSteerSend(input.clientIntent)) {
-            return this.openComposerSteerSend(input, reservation);
+            return this.openComposerSteerSend(input, reservation, binding);
         }
         return undefined;
     }
@@ -89,8 +126,7 @@ export class DirectSendDeliveryService {
      * Composer steer-intent send: joins the running Turn instead of queueing;
      * an idle Session falls back to normal activation semantics.
      */
-    async openComposerSteerSend(input, reservation) {
-        const workspaceGate = this.options.workspaceGate;
+    async openComposerSteerSend(input, reservation, binding) {
         const idempotencyKey = input.requestedTurnId ?? `composer-steer:${randomUUID()}`;
         const request = {
             sessionId: input.sessionId,
@@ -100,7 +136,7 @@ export class DirectSendDeliveryService {
             idempotencyKey,
             modelSelectionScope: 'activation-only',
             ...(input.outputContract ? { outputContract: input.outputContract } : {}),
-            ...(input.requestedTurnId ? { requestedTurnId: input.requestedTurnId } : {}),
+            ...taskChildResumeRequestedTurnId(binding, input.requestedTurnId),
             ...(input.clientIntent ? { clientIntent: input.clientIntent } : {}),
             ...(input.resumePausedQueue ? { resumePausedQueue: true } : {}),
             delivery: {
@@ -109,29 +145,38 @@ export class DirectSendDeliveryService {
                     await retryOnce(() => this.options.activation.prepareForUserActivation(input.sessionId));
                 },
             },
-            preDelivery: {
-                accept: async ({ mode, turnId }) => {
-                    reservation.bindTurn(turnId);
-                    if (mode === 'activated' && workspaceGate) {
-                        try {
-                            await workspaceGate.prepareForSessionStart(input.sessionId);
-                        }
-                        catch (cause) {
-                            throw new WorkspaceInitialSnapshotGateError({ cause });
-                        }
-                    }
-                },
-            },
+            preDelivery: createTaskChildResumePreDelivery({
+                binding,
+                reservation,
+                sessionId: input.sessionId,
+                workspaceGate: this.options.workspaceGate,
+            }),
         };
-        const result = await (input.recordUndelivered === false
-            ? this.options.turns.deliverSideMessage(request, { recordUndelivered: false })
-            : this.options.turns.deliverSideMessage(request));
+        // No `fail` here: the outer `open` catch owns the failure path, and the
+        // binding writes its terminal row only once.
+        const result = input.recordUndelivered === false
+            ? await this.options.turns.deliverSideMessage(request, { recordUndelivered: false })
+            : await this.options.turns.deliverSideMessage(request);
+        const concurrency = await taskChildConcurrencyRejectionFor(this.options.taskChildResume, input.sessionId, result.status === 'rejected' ? result.reason : undefined);
+        await settleTaskChildRound(binding, {
+            activated: activatedSideMessage(result),
+            instead: result.status,
+        });
+        if (concurrency) {
+            reservation.discardIfEmpty();
+            return concurrency;
+        }
         return composerSideMessageResult(input.sessionId, reservation, result);
     }
-    async openPausedQueueSend(input, reservation) {
-        const workspaceGate = this.options.workspaceGate;
+    /**
+     * A paused Queue is exactly what a failed task child leaves behind, so this
+     * path can also open a round of its own and gets the same binding.
+     */
+    async openPausedQueueSend(input, reservation, binding) {
         const idempotencyKey = input.requestedTurnId ?? `paused-queue-send:${randomUUID()}`;
         const observedPause = await readQueuePause(this.options.queue, input.sessionId);
+        // No `fail` here: the outer `open` catch owns the failure path, and the
+        // binding writes its terminal row only once.
         const result = await this.options.turns.steer({
             sessionId: input.sessionId,
             input: input.input,
@@ -140,7 +185,7 @@ export class DirectSendDeliveryService {
             idempotencyKey,
             modelSelectionScope: 'activation-only',
             ...(input.outputContract ? { outputContract: input.outputContract } : {}),
-            ...(input.requestedTurnId ? { requestedTurnId: input.requestedTurnId } : {}),
+            ...taskChildResumeRequestedTurnId(binding, input.requestedTurnId),
             ...(input.clientIntent ? { clientIntent: input.clientIntent } : {}),
             ...(input.resumePausedQueue ? { resumePausedQueue: true } : {}),
             delivery: {
@@ -149,20 +194,22 @@ export class DirectSendDeliveryService {
                     await retryOnce(() => this.options.activation.prepareForUserActivation(input.sessionId));
                 },
             },
-            preDelivery: {
-                accept: async ({ mode, turnId }) => {
-                    reservation.bindTurn(turnId);
-                    if (mode === 'activated' && workspaceGate) {
-                        try {
-                            await workspaceGate.prepareForSessionStart(input.sessionId);
-                        }
-                        catch (cause) {
-                            throw new WorkspaceInitialSnapshotGateError({ cause });
-                        }
-                    }
-                },
-            },
+            preDelivery: createTaskChildResumePreDelivery({
+                binding,
+                reservation,
+                sessionId: input.sessionId,
+                workspaceGate: this.options.workspaceGate,
+            }),
         });
+        const concurrency = await taskChildConcurrencyRejectionFor(this.options.taskChildResume, input.sessionId, result.delivered ? undefined : result.reason);
+        await settleTaskChildRound(binding, {
+            activated: activatedSteer(result),
+            instead: result.delivered ? result.mode : 'undelivered',
+        });
+        if (concurrency) {
+            reservation.discardIfEmpty();
+            return concurrency;
+        }
         return this.handlePausedQueueSendResult(input, reservation, result, observedPause);
     }
     async handlePausedQueueSendResult(input, reservation, result, observedPause) {
@@ -210,6 +257,14 @@ export class DirectSendDeliveryService {
             this.pendingQueuePauseCleanups.delete(cleanupKey);
         }
     }
+}
+function activatedSideMessage(result) {
+    if (result.status !== 'delivered')
+        return undefined;
+    const delivered = result.result;
+    return delivered.mode === 'activated'
+        ? { turnId: delivered.turnId, completion: delivered.completion }
+        : undefined;
 }
 function composerSideMessageResult(sessionId, reservation, result) {
     if (result.status === 'delivered') {

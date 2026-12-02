@@ -39,6 +39,8 @@ export const LLM_ERROR_REASONS = [
     'overloaded',
     'network',
     'empty_response',
+    /** The reply was cut because it kept repeating itself (agent-core's loop guard). */
+    'reply_loop',
     'unknown',
     'length',
 ];

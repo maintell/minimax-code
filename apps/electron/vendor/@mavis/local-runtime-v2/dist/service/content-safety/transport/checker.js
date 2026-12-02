@@ -47,7 +47,8 @@ function createRequest(deps, content, scene, authContext) {
 async function retryAfterAuthRefresh({ deps, rejectedToken, loginEpoch, request, result, callApi, }) {
     try {
         // A review belongs to the login that submitted its content, even across refresh.
-        if (deps.authContextGetter?.()?.loginEpoch !== loginEpoch)
+        const currentEpoch = deps.authContextGetter?.()?.loginEpoch;
+        if (currentEpoch !== undefined && currentEpoch !== loginEpoch)
             return result;
         await deps.authContextInvalidator?.(rejectedToken, loginEpoch);
         const freshAuth = deps.authContextGetter?.();

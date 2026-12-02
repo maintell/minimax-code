@@ -281,7 +281,7 @@ export class PluginMiniAppPublicationController {
      * Stores one switch. The Mini App keeps running: its gateways read the switch at every call,
      * so an off permission refuses new calls at once and an on one admits them again. Listeners
      * hear the change after it is stored (the Agent gateway aborts runs of a revoked
-     * `agent:session.run`). Writing the stored value again changes nothing.
+     * `agent:run`). Writing the stored value again changes nothing.
      */
     async setPermission(input) {
         const host = this.options.host;

@@ -24,6 +24,7 @@ import { logger } from "../../utils";
 import { IPC_CHANNELS } from "../../config/constants";
 import { detectShell } from "./shell-detect";
 import { resolveTerminalCwd } from "./cwd";
+import { resolveWindowsPtyCommand, formatWindowsMissingPtyCommandError } from "./windows-command";
 import { OscTitleParser } from "./osc-parser";
 import { ScrollbackBuffer } from "./ring-buffer";
 let cachedSpawner = null;
@@ -55,6 +56,7 @@ export class TerminalManager {
             spawner: options.spawner ?? null,
             scrollbackCapacity: options.scrollbackCapacity ?? 10000,
             titleBroadcastDebounceMs: options.titleBroadcastDebounceMs ?? TITLE_BROADCAST_DEBOUNCE_MS,
+            windowsCommandDeps: options.windowsCommandDeps,
         };
     }
     /**
@@ -138,9 +140,22 @@ export class TerminalManager {
         const shellInfo = detectShell();
         const spawner = this.options.spawner ?? loadDefaultSpawner();
         const env = buildTerminalEnv(spec.env ?? process.env);
+        let spawnCommand = spec.command;
+        if (shellInfo.isWindows) {
+            const resolution = resolveWindowsPtyCommand(spec.command, env, {
+                platform: 'win32',
+                cwd: spawnCwd,
+                ...this.options.windowsCommandDeps,
+            });
+            if (!resolution.resolvedPath) {
+                logger.error(`[TerminalManager] executable not found on Windows: command=${spec.command} cwd=${spawnCwd} checkedSystemFallback=${resolution.checkedSystemFallback}`);
+                throw new Error(formatWindowsMissingPtyCommandError(spec.command, resolution.checkedSystemFallback));
+            }
+            spawnCommand = resolution.resolvedPath;
+        }
         let ptyHandle;
         try {
-            ptyHandle = spawner(spec.command, [...spec.args], {
+            ptyHandle = spawner(spawnCommand, [...spec.args], {
                 name: 'xterm-256color',
                 cwd: spawnCwd,
                 env,
@@ -151,7 +166,7 @@ export class TerminalManager {
             });
         }
         catch (err) {
-            logger.error(`[TerminalManager] failed to spawn pty: command=${spec.command} cwd=${spawnCwd} err=${String(err)}`);
+            logger.error(`[TerminalManager] failed to spawn pty: command=${spec.command}${spawnCommand !== spec.command ? ` resolved=${spawnCommand}` : ''} cwd=${spawnCwd} err=${String(err)}`);
             throw err instanceof Error ? err : new Error(String(err));
         }
         const id = v4();
@@ -160,7 +175,7 @@ export class TerminalManager {
             sessionId,
             runtimeId: spec.runtimeId,
             cwd: spawnCwd,
-            shell: spec.command,
+            shell: spawnCommand,
             shellType: spec.shellType,
             title: spec.title,
             createdAt: Date.now(),
@@ -200,7 +215,7 @@ export class TerminalManager {
                 throw error;
             }
         }
-        logger.info(`[TerminalManager] created terminal id=${id} session=${sessionId} runtime=${spec.runtimeId} command=${spec.command} cwd=${spawnCwd}`);
+        logger.info(`[TerminalManager] created terminal id=${id} session=${sessionId} runtime=${spec.runtimeId} command=${spec.command}${spawnCommand !== spec.command ? ` resolved=${spawnCommand}` : ''} cwd=${spawnCwd}`);
         return {
             terminalId: id,
             title: record.title,

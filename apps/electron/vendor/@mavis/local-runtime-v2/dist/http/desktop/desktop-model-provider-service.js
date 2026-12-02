@@ -10,6 +10,7 @@ import { modelSelectionFromSession } from '../host/session/host-model-helpers.js
 import { listLocalRuntimeModels } from '../host/host-support.js';
 import { formatModelKey, modelConfigForRef } from '../../service/model-system/index.js';
 import { LocalModelProviderError, } from '../../service/model-system/index.js';
+import { toDiscoveredModel } from '../controllers/model-provider-mappers.js';
 import { toCandidateView, toModelInfo, toModelInputView, toModelStatus, toProviderInfo, } from './desktop-model-provider-mappers.js';
 import { jsonError } from './desktop-service-support.js';
 import { readPersistedLocalModelThinkingSelection } from '../../infra/conversation/model-selection.js';
@@ -220,10 +221,7 @@ export class DesktopModelProviderService {
     discoverUserModelsCandidate(ctx, req) {
         void ctx;
         return this.mapErrors(async () => ({
-            models: (await this.require().service.discoverUserModelsCandidate(toCandidateView(req.candidate))).map((model) => ({
-                modelId: model.modelId,
-                ...(model.displayName ? { displayName: model.displayName } : {}),
-            })),
+            models: (await this.require().service.discoverUserModelsCandidate(toCandidateView(req.candidate))).map(toDiscoveredModel),
         }));
     }
     saveUserModelProviderCandidate(ctx, req) {
@@ -248,10 +246,7 @@ export class DesktopModelProviderService {
     discoverUserModels(ctx, req) {
         void ctx;
         return this.mapErrors(async () => ({
-            models: (await this.require().service.discoverModels(req.providerId)).map((model) => ({
-                modelId: model.modelId,
-                ...(model.displayName ? { displayName: model.displayName } : {}),
-            })),
+            models: (await this.require().service.discoverModels(req.providerId)).map(toDiscoveredModel),
         }));
     }
     updateMinimaxModelContext(ctx, req) {

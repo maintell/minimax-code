@@ -1,4 +1,5 @@
 import { pptPreviewArtifacts, pptPreviewRequests, pptPreviewEvents } from './ppt-preview.js';
+import { taskSuggestions } from './task-suggestions.js';
 import { getTableConfig, SQLiteSyncDialect } from 'drizzle-orm/sqlite-core';
 import { fileHistoryMigrations, legacyMigrations, legacyOwnerMigrations, legacyPiHistoryRowMigrations, legacyPiHistoryRows, } from './legacy-session.js';
 import { legacyMessages, messageRowMigrations, messageRows, sessionAssetIndexState, sessionAssets, } from './messages.js';
@@ -18,6 +19,7 @@ import { sessionClioOutbox, sessionClioState } from './session-clio.js';
  */
 export const SESSION_STORAGE_SCHEMA = {
     active: [
+        taskSuggestions,
         sessions,
         sessionFtsKeys,
         sessionAgentState,

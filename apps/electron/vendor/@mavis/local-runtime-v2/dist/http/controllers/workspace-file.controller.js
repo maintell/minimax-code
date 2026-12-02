@@ -86,6 +86,51 @@ class WorkspaceFileController extends WorkspaceFileControllerBase {
             throw new AppError(422, 'FILE_SAVE_FAILED', describeError(error));
         }
     }
+    async beginWorkspaceFileUpload(ctx, req) {
+        void ctx;
+        try {
+            return await this.requireWorkspaceFile().beginUpload({
+                workspace: req.workspace,
+                filePath: req.path,
+                sizeBytes: Number(req.sizeBytes),
+                ...(req.expectedRevision !== undefined ? { expectedRevision: req.expectedRevision } : {}),
+            });
+        }
+        catch (error) {
+            throw mapWorkspaceFileError(error);
+        }
+    }
+    async appendWorkspaceFileUpload(ctx, req) {
+        void ctx;
+        try {
+            return await this.requireWorkspaceFile().appendUpload({
+                uploadId: req.uploadId,
+                offset: Number(req.offset),
+                contentBase64: req.contentBase64,
+            });
+        }
+        catch (error) {
+            throw mapWorkspaceFileError(error);
+        }
+    }
+    async commitWorkspaceFileUpload(ctx, req) {
+        void ctx;
+        try {
+            return await this.requireWorkspaceFile().commitUpload({ uploadId: req.uploadId });
+        }
+        catch (error) {
+            throw mapWorkspaceFileError(error);
+        }
+    }
+    async abortWorkspaceFileUpload(ctx, req) {
+        void ctx;
+        try {
+            return await this.requireWorkspaceFile().abortUpload({ uploadId: req.uploadId });
+        }
+        catch (error) {
+            throw mapWorkspaceFileError(error);
+        }
+    }
     async streamWorkspaceFileSearch(ctx, req) {
         try {
             return { ok: true, source: await this.requireWorkspaceFile().streamSearch(req, ctx.signal) };
@@ -291,7 +336,7 @@ class WorkspaceFileController extends WorkspaceFileControllerBase {
         return this.requireWorkspaceGit().probe(req.workspace);
     }
     async getWorkspaceGitChanges(ctx, req) {
-        return this.requireWorkspaceGit().getChanges(req.workspace, readMode(req.mode), (observation) => {
+        return this.requireWorkspaceGit().getChangesForResponse(req.workspace, readMode(req.mode), (observation) => {
             try {
                 const encoded = encodeWorkspaceGitObservation(observation);
                 if (encoded)

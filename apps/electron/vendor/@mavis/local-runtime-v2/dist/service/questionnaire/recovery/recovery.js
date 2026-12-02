@@ -11,7 +11,7 @@ export function startQuestionnaireRecovery(host, channelRestoreReady) {
 async function recoverQuestionnaireOnStartup(host, channelRestoreReady) {
     try {
         await (channelRestoreReady ?? Promise.resolve());
-        const stats = await new LocalQuestionnaireService(host.questionnaireServiceDeps()).recoverOnStartup();
+        const stats = await new LocalQuestionnaireService(host.questionnaireServiceDeps()).recoverOnStartup({ trigger: 'startup' });
         if (stats.expired > 0 || stats.reinjected > 0 || stats.reemitted > 0) {
             host.emitBusEvent('questionnaire.recovery', { ...stats });
         }

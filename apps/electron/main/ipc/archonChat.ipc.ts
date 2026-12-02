@@ -6,7 +6,7 @@
 import { ipcMain } from "electron";
 import { IPC_CHANNELS } from "../config/constants";
 import { windowManager } from "../windows";
-import { getLocalRuntimeFailReason, isLocalRuntimeReady, setLocalRuntimeRunawayGuardConfig, setLocalRuntimePromptSuggestionPolicy, setLocalRuntimeBunnyPolicy, setLocalRuntimeToolResultCompactionConfig, setLocalRuntimeBunnyContextConfig, setLocalRuntimeCollectionPolicyConfig, createLocalAsrNativeSession, parseLocalAsrNativeControlFrame } from "../modules/local-runtime";
+import { getLocalRuntimeFailReason, isLocalRuntimeReady, setLocalRuntimeRunawayGuardConfig, setLocalRuntimePromptSuggestionPolicy, setLocalRuntimeAdvisorPolicy, setLocalRuntimeBunnyPolicy, setLocalRuntimeToolResultCompactionConfig, setLocalRuntimeBunnyContextConfig, setLocalRuntimeCollectionPolicyConfig, createLocalAsrNativeSession, parseLocalAsrNativeControlFrame } from "../modules/local-runtime";
 import { connectRendererToUtilityRuntime, disconnectRendererFromUtilityRuntime } from "../modules/local-runtime/utility";
 import { getDeviceInfo } from "../utils/device-info";
 import { getCategoryLogger } from "../utils/logger";
@@ -59,6 +59,10 @@ export function setupArchonChatIPC(runtimeTransportMode) {
     });
     ipcMain.handle(IPC_CHANNELS.RUNTIME_SET_PROMPT_SUGGESTION_POLICY, (_event, config) => {
         setLocalRuntimePromptSuggestionPolicy(config);
+        return { success: true };
+    });
+    ipcMain.handle(IPC_CHANNELS.RUNTIME_SET_ADVISOR_POLICY, (_event, config) => {
+        setLocalRuntimeAdvisorPolicy(config);
         return { success: true };
     });
     ipcMain.handle(IPC_CHANNELS.RUNTIME_SET_BUNNY_POLICY, (_event, config) => {

@@ -7,8 +7,11 @@
  * 唤醒、换回原账号时立即处理一次。同一时间只处理一个任务，退出 app 不等上传。
  * 只处理当前账号的任务，上传和回填前都再核对一次账号；发请求时还会核对这次拿到的登录凭证确实属于任务的
  * 账号（防止核对完、发请求前换了号），对不上就放回队列、不计失败。建单 3 天后仍没成功就报结果（已有 upload_id
- * 报 UPLOADED，否则报 FAILED）；建单满 7 天的任务不管属于哪个账号都直接丢弃。回填接口只有“工单不存在”
- * 和参数错误视为永久失败，其余业务码按重试处理。
+ * 报 UPLOADED，否则报 FAILED）；建单满 7 天的任务不管属于哪个账号都直接丢弃。这两项不占处理锁，上传卡住时也照常执行。
+ * 上传和回填各有看门狗，到点请求还没结束（取消没生效）就按这次失败处理、放开队列，不让一个单堵住后面的单。
+ * 被放手的上传结束前，同一单不重传、也不报到期结果；它迟到的成功会被采用（记下 upload_id 再回填），免得工单报了
+ * FAILED、OSS 上却有这个包。
+ * 回填接口只有“工单不存在”和参数错误视为永久失败，其余业务码按重试处理。
  */
 import * as fs from "fs";
 import path from "path";
@@ -19,7 +22,7 @@ import { isDev, isTest, isStaging } from "../../config";
 import logger from "../../utils/logger";
 import { getUserInfo, getDesktopConfig, onUserInfoChanged } from "../../ipc/storage.ipc";
 import { writeFeedbackDiagnosticArchive, sanitizeFeedbackLogRequest } from "../../ipc/system.ipc";
-import { resolveMatrixApiOrigin, fetchWithSharedAuth, SharedAuthAccountMismatchError, uploadToOSS } from "../oss";
+import { resolveMatrixApiOrigin, fetchWithSharedAuth, SharedAuthAccountMismatchError, uploadToOSS, settleWithin } from "../oss";
 /** 回填接口只接受这两个状态（IDL FeedbackDiagnosticLogStatus）。 */
 const DIAGNOSTIC_LOG_STATUS = {
     UPLOADED: 3,
@@ -43,12 +46,32 @@ const PERMANENT_REJECTION_CODES = new Set([400, 404, 1406010011]);
 const REPORT_TIMEOUT_MS = 30000;
 /** 上传日志包的总超时（含取预签名地址），放得比较宽，超时按失败重试。 */
 const UPLOAD_TIMEOUT_MS = 15 * 60000;
+/**
+ * 看门狗比请求自己的超时多等这么久。到点请求还没结束，说明取消没生效（曾经出现过上传卡住 3 小时、
+ * 处理锁一直不放），就不再等，按这次失败处理。
+ */
+const WATCHDOG_GRACE_MS = 60000;
+const UPLOAD_WATCHDOG_MS = UPLOAD_TIMEOUT_MS + WATCHDOG_GRACE_MS;
+/** 回填的看门狗：请求超时之外，取登录凭证最多 30 秒、401 后重取一次也是 30 秒。 */
+const REPORT_WATCHDOG_MS = REPORT_TIMEOUT_MS + 2 * 30000 + WATCHDOG_GRACE_MS;
+const WATCHDOG_EXPIRED = Symbol('feedback-log-watchdog-expired');
+/**
+ * 看门狗放手的上传最多同时留几个。每个都还占着一份整包内存；到了这个数就先不起新的上传，
+ * 等其中一个结束，内存里最多只有一份整包。处理锁照常放开，到期报结果和过期清理不受影响。
+ */
+const MAX_UNSETTLED_UPLOADS = 1;
 /** 与 renderer 请求签名一致（packages/ui/src/services/mmx-agent/axios.ts）。 */
 const REQUEST_SIGNATURE_SECRET = 'I*7Cf%WZ#S&%1RlZJ&C2';
 function currentUserId() {
     const userInfo = getUserInfo();
     const userId = userInfo.realUserID || userInfo.userID;
     return typeof userId === 'string' && userId ? userId : undefined;
+}
+/** 上传成功时的 upload_id，否则为空串。 */
+function uploadIdOf(result) {
+    if (result.success !== 1 || !result.upload_id)
+        return '';
+    return String(result.upload_id).trim();
 }
 /** 第 n 次失败后多久再试：1 分钟、5 分钟、30 分钟，之后每 2 小时。 */
 export function feedbackLogRetryDelayMs(attempts) {
@@ -97,7 +120,7 @@ function routingHeaders() {
     return lane ? { lane, bedrock_lane: lane, 'bedrock-lane': lane } : {};
 }
 /** 调回填接口。网络错误、超时、非 2xx 和非永久业务码返回 retry；工单不存在、参数错误返回 rejected。 */
-async function reportDiagnosticLog(task, status) {
+async function reportDiagnosticLog(task, status, signal) {
     const url = new URL(FEEDBACK_DIAGNOSTIC_LOG_PATH, resolveMatrixApiOrigin());
     url.searchParams.set('client', 'desktop');
     // 与渲染进程公共参数同名：安装包版本带通道后缀（内测包是 -preview），服务端据此区分内测上报。
@@ -120,6 +143,7 @@ async function reportDiagnosticLog(task, status) {
         response = await fetchWithSharedAuth(url.toString(), {
             body,
             timeoutMs: REPORT_TIMEOUT_MS,
+            signal,
             expectedUserId: task.userId,
             extraHeaders: () => {
                 const second = String(Math.floor(Date.now() / 1000));
@@ -171,7 +195,15 @@ export class FeedbackLogQueue {
         this.loaded = false;
         /** 正在装包的工单；装包期间不处理，避免把还没写完的 zip 当成丢失。 */
         this.building = new Set();
+        /** 正在处理的工单（上传、回填或到期报结果），同一时间只由一处处理。 */
+        this.busy = new Set();
+        /**
+         * 看门狗放手后仍在后台跑的上传；结束前不再传同一个单（免得整包一份份读进内存叠起来），也不报它的到期结果。
+         */
+        this.unsettledUploads = new Set();
         this.buildTail = Promise.resolve();
+        /** 到期报结果正在跑时又来了 force 的调用，本轮结束后按 force 再跑一轮。 */
+        this.pendingOverdueForce = false;
         this.stopped = false;
     }
     get queueFilePath() {
@@ -281,12 +313,19 @@ export class FeedbackLogQueue {
     }
     /**
      * 处理队列。force 为 true 时（启动、唤醒、换回账号）不等重试时间，把当前账号的任务都处理一次；
-     * 否则只处理到点的任务。正在处理时再次调用会在本轮结束后补跑一轮。
+     * 否则只处理到点的任务。正在处理时再次调用会在本轮结束后补跑一轮。7 天丢弃和 3 天报结果不等处理锁，
+     * 每次调用都先做。
      */
     kick(options = {}) {
         if (this.stopped)
             return Promise.resolve();
         const force = !!options.force;
+        this.load();
+        this.expireStaleTasks();
+        const overdue = this.reportOverdueTasks(force);
+        return Promise.all([overdue, this.runQueue(force)]).then(() => undefined);
+    }
+    runQueue(force) {
         if (this.processing) {
             this.pendingRun = { force: force || !!this.pendingRun?.force };
             return this.processing;
@@ -318,14 +357,70 @@ export class FeedbackLogQueue {
     eligibleTasks(userId) {
         if (!userId)
             return [];
-        return this.tasks.filter((task) => task.userId === userId && !this.building.has(task.ticketId));
+        return this.tasks.filter((task) => task.userId === userId &&
+            !this.building.has(task.ticketId) &&
+            !this.busy.has(task.ticketId));
+    }
+    isOverdue(task, nowMs) {
+        return nowMs - task.createdAtMs >= GIVE_UP_AFTER_MS;
+    }
+    /**
+     * 建单满 3 天还没成功的任务报结果，规则同处理流程（force 时不等重试时间）。不占处理锁：
+     * 某个单的上传卡住时，其他到期的单也能报。正在处理的单由处理流程自己报。
+     */
+    reportOverdueTasks(force) {
+        if (this.overdueRun) {
+            if (force)
+                this.pendingOverdueForce = true;
+            return this.overdueRun;
+        }
+        this.overdueRun = (async () => {
+            const handled = new Set();
+            for (;;) {
+                if (this.stopped)
+                    return;
+                const nowMs = Date.now();
+                const task = this.eligibleTasks(currentUserId()).find((candidate) => !handled.has(candidate.ticketId) &&
+                    this.isOverdue(candidate, nowMs) &&
+                    (force || candidate.nextAttemptAtMs <= nowMs));
+                if (!task)
+                    return;
+                handled.add(task.ticketId);
+                await this.whileBusy(task, () => this.giveUp(task));
+            }
+        })()
+            .catch((error) => logger.warn(`[FeedbackLog] Overdue report run failed: ${String(error)}`))
+            .finally(() => {
+            this.overdueRun = undefined;
+            if (this.pendingOverdueForce && !this.stopped) {
+                this.pendingOverdueForce = false;
+                void this.reportOverdueTasks(true);
+                return;
+            }
+            // 处理流程在跑时由它结束后排下一轮；这里再排会因为等锁的到点任务算出 0 延迟，反复空转。
+            if (!this.processing)
+                this.scheduleNext();
+        });
+        return this.overdueRun;
+    }
+    async whileBusy(task, work) {
+        this.busy.add(task.ticketId);
+        try {
+            await work();
+        }
+        finally {
+            this.busy.delete(task.ticketId);
+        }
     }
     /** 本地过期清理：建单满 7 天的任务不管属于哪个账号、有没有登录，直接删任务和 zip。 */
     expireStaleTasks() {
         const nowMs = Date.now();
         for (const task of [...this.tasks]) {
-            if (this.building.has(task.ticketId) || nowMs - task.createdAtMs < ABANDON_AFTER_MS)
+            if (this.building.has(task.ticketId) ||
+                this.busy.has(task.ticketId) ||
+                nowMs - task.createdAtMs < ABANDON_AFTER_MS) {
                 continue;
+            }
             logger.warn(`[FeedbackLog] Abandoning diagnostic log task for ${task.ticketId} after 7 days without a successful report`);
             this.remove(task);
         }
@@ -336,27 +431,47 @@ export class FeedbackLogQueue {
     }
     async runOnce(force) {
         this.load();
-        this.expireStaleTasks();
         const handled = new Set();
         for (;;) {
             if (this.stopped)
                 return;
             const nowMs = Date.now();
-            // 每次都重新读当前账号：处理途中换了账号，剩下的任务先放着。
-            const task = this.eligibleTasks(currentUserId()).find((candidate) => !handled.has(candidate.ticketId) && (force || candidate.nextAttemptAtMs <= nowMs));
+            // 每次都重新读当前账号：处理途中换了账号，剩下的任务先放着。到期的单只由 reportOverdueTasks 报，
+            // 两边都选会在同一轮里报两次。
+            const task = this.eligibleTasks(currentUserId()).find((candidate) => !handled.has(candidate.ticketId) &&
+                !this.isOverdue(candidate, nowMs) &&
+                (force || candidate.nextAttemptAtMs <= nowMs));
             if (!task)
                 return;
             handled.add(task.ticketId);
-            await this.process(task);
+            await this.whileBusy(task, () => this.process(task));
         }
     }
-    async process(task) {
-        if (Date.now() - task.createdAtMs >= GIVE_UP_AFTER_MS) {
-            // 日志已经传上、只是回填一直失败时仍报 UPLOADED，不浪费已上传的日志。
-            await this.report(task, task.uploadId ? DIAGNOSTIC_LOG_STATUS.UPLOADED : DIAGNOSTIC_LOG_STATUS.FAILED);
-            return;
+    /**
+     * 到期报结果：日志已经传上、只是回填一直失败时仍报 UPLOADED，不浪费已上传的日志。
+     * 被放手的上传还在跑时先不报：它之后可能成功，这时报 FAILED 并删包，工单状态就和 OSS 上的包对不上。
+     * 等它结束——成功会记下 upload_id 并立刻再报，失败就到点照常报 FAILED。
+     */
+    giveUp(task) {
+        if (this.unsettledUploads.has(task.ticketId)) {
+            logger.info(`[FeedbackLog] Previous upload for ${task.ticketId} has not settled yet; holding its overdue report`);
+            this.deferWithoutCounting(task);
+            return Promise.resolve();
         }
+        return this.report(task, task.uploadId ? DIAGNOSTIC_LOG_STATUS.UPLOADED : DIAGNOSTIC_LOG_STATUS.FAILED);
+    }
+    async process(task) {
         if (!task.uploadId) {
+            if (this.unsettledUploads.has(task.ticketId)) {
+                logger.info(`[FeedbackLog] Previous upload for ${task.ticketId} has not settled yet; keeping task queued`);
+                this.deferWithoutCounting(task);
+                return;
+            }
+            if (this.unsettledUploads.size >= MAX_UNSETTLED_UPLOADS) {
+                logger.info(`[FeedbackLog] ${this.unsettledUploads.size} abandoned uploads still running; keeping ${task.ticketId} queued`);
+                this.deferWithoutCounting(task);
+                return;
+            }
             if (!task.zipPath || !fs.existsSync(task.zipPath)) {
                 if (!task.request) {
                     logger.warn(`[FeedbackLog] Diagnostic archive for ${task.ticketId} is missing`);
@@ -372,12 +487,15 @@ export class FeedbackLogQueue {
             // 装包可能花了一阵子，期间换了账号就放回队列，不计失败。
             if (!this.ownedByCurrentUser(task))
                 return;
+            const controller = new AbortController();
+            const upload = uploadToOSS({ file_path: task.zipPath }, true, {
+                timeoutMs: UPLOAD_TIMEOUT_MS,
+                expectedUserId: task.userId,
+                signal: controller.signal,
+            });
             let result;
             try {
-                result = await uploadToOSS({ file_path: task.zipPath }, true, {
-                    timeoutMs: UPLOAD_TIMEOUT_MS,
-                    expectedUserId: task.userId,
-                });
+                result = await settleWithin(upload, UPLOAD_WATCHDOG_MS, () => WATCHDOG_EXPIRED);
             }
             catch (error) {
                 if (!(error instanceof SharedAuthAccountMismatchError))
@@ -387,8 +505,15 @@ export class FeedbackLogQueue {
                 this.deferWithoutCounting(task);
                 return;
             }
-            const uploadId = result.upload_id ? String(result.upload_id).trim() : '';
-            if (result.success !== 1 || !uploadId) {
+            if (result === WATCHDOG_EXPIRED) {
+                controller.abort();
+                logger.warn(`[FeedbackLog] Diagnostic archive upload for ${task.ticketId} did not finish within ${UPLOAD_WATCHDOG_MS / 60000} minutes; failing this attempt`);
+                this.trackUnsettledUpload(task, upload);
+                this.backoff(task);
+                return;
+            }
+            const uploadId = uploadIdOf(result);
+            if (!uploadId) {
                 logger.warn(`[FeedbackLog] Diagnostic archive upload for ${task.ticketId} failed: ${result.err_msg ?? 'unknown error'}`);
                 this.backoff(task);
                 return;
@@ -421,7 +546,14 @@ export class FeedbackLogQueue {
         // 上传途中换了账号：不用新账号的登录态回填旧账号的工单，放回队列、不计失败。
         if (!this.ownedByCurrentUser(task))
             return;
-        const outcome = await reportDiagnosticLog(task, status);
+        const controller = new AbortController();
+        const outcome = await settleWithin(reportDiagnosticLog(task, status, controller.signal), REPORT_WATCHDOG_MS, () => WATCHDOG_EXPIRED);
+        if (outcome === WATCHDOG_EXPIRED) {
+            controller.abort();
+            logger.warn(`[FeedbackLog] Diagnostic log report for ${task.ticketId} did not finish in time; will retry`);
+            this.backoff(task);
+            return;
+        }
         // 发请求前换了号：同样放回队列、不计失败，保留已拿到的 upload_id。
         if (outcome === 'account_changed') {
             this.deferWithoutCounting(task);
@@ -435,6 +567,30 @@ export class FeedbackLogQueue {
             logger.info(`[FeedbackLog] Reported ${status === DIAGNOSTIC_LOG_STATUS.UPLOADED ? 'uploaded' : 'failed'} diagnostic log for ${task.ticketId}`);
         }
         this.remove(task);
+    }
+    /**
+     * 记下看门狗放手后仍在跑的上传，结束时移出并处理一轮队列。迟到的成功照样采用：结束前同一单不会再传，
+     * 不会和别的上传抢着写 upload_id；任务已经不在队列里（7 天丢弃）就不管了。
+     */
+    trackUnsettledUpload(task, upload) {
+        this.unsettledUploads.add(task.ticketId);
+        void upload
+            .then((result) => this.adoptLateUpload(task, result), () => undefined)
+            .finally(() => {
+            this.unsettledUploads.delete(task.ticketId);
+            logger.info(`[FeedbackLog] Abandoned upload for ${task.ticketId} settled`);
+            void this.kick();
+        });
+    }
+    adoptLateUpload(task, result) {
+        const uploadId = uploadIdOf(result);
+        if (!uploadId || task.uploadId || !this.tasks.includes(task))
+            return;
+        task.uploadId = uploadId;
+        // 不等原来的重试时间，马上回填。
+        task.nextAttemptAtMs = Date.now();
+        this.persist();
+        logger.info(`[FeedbackLog] Abandoned upload for ${task.ticketId} finished late; using its upload id`);
     }
     /**
      * 凭证已经换成别的账号、但本地账号信息还没跟上时，任务仍算当前账号的，不推后会被立刻再排一轮、

@@ -50,21 +50,69 @@ export const initializeApplications = (options) => {
             : {}),
     });
     const deletion = options.sessionSystem.session.deletion.create();
+    // Optional cleanup: a failure keeps the files for the age-based retention pass instead of
+    // blocking the user's deletion.
+    const purgeBackgroundTasks = async (sessionId) => {
+        try {
+            await options.purgeSessionBackgroundTasks?.(sessionId);
+        }
+        catch {
+            // Retention deletes the remaining finished tasks after their retention period.
+        }
+    };
     const createSideSession = options.conversationMutationWorkflow?.createSideSession;
     const deleteOwnedSession = (sessionId) => options.workspaceIndexing.deleteSession(sessionId, async () => {
         await deletion.deleteSession(sessionId);
     });
+    // Task children (sub-agents, background tasks, reviews) only exist for their parent. Session
+    // deletion would otherwise reparent them to the parent's parent, which turns a deleted root
+    // task's children into top-level tasks that reappear in the sidebar.
+    const listTaskChildSessionIds = async (sessionId) => (await options.sessionSystem.repositories.sessions.listChildren(sessionId))
+        .filter((child) => child.sessionKind === 'task' && child.sessionId !== sessionId)
+        .map((child) => child.sessionId);
+    const assertSessionDeletionAllowed = options.assertSessionDeletionAllowed;
+    // Checked before any destructive step, so a protected task child (such as a scheduled task's
+    // fixed target) keeps both itself and its parent.
+    const assertTaskChildrenDeletable = async (sessionId) => {
+        if (!assertSessionDeletionAllowed)
+            return;
+        for (const childId of await listTaskChildSessionIds(sessionId)) {
+            await assertSessionDeletionAllowed(childId);
+            await assertTaskChildrenDeletable(childId);
+        }
+    };
+    const deleteTaskChildren = async (sessionId) => {
+        // Listed again until none is left: a child created outside the parent's Turn (a plugin spawn)
+        // while earlier children were being deleted is removed too instead of being reparented.
+        const attempted = new Set();
+        for (;;) {
+            const pending = (await listTaskChildSessionIds(sessionId)).filter((id) => !attempted.has(id));
+            if (pending.length === 0)
+                return;
+            for (const childId of pending) {
+                attempted.add(childId);
+                await assertSessionDeletionAllowed?.(childId);
+                await deleteSession(childId);
+            }
+        }
+    };
     const deleteSession = (sessionId) => options.turn.sessionDeletion(sessionId, async () => {
         for (const sideId of options.sessionSystem.sideChats.activeSessionIds(sessionId)) {
             await deleteSession(sideId);
         }
-        if (!options.memory)
-            return deleteOwnedSession(sessionId);
-        await options.memory.deleteSession({
-            sessionId,
-            requestedAtMs: (options.nowMs ?? Date.now)(),
-            deleteOwnedSession: () => deleteOwnedSession(sessionId),
-        });
+        // Inside the parent's fence: its Turn is quiesced and can no longer start children.
+        await deleteTaskChildren(sessionId);
+        if (options.memory) {
+            await options.memory.deleteSession({
+                sessionId,
+                requestedAtMs: (options.nowMs ?? Date.now)(),
+                deleteOwnedSession: () => deleteOwnedSession(sessionId),
+            });
+        }
+        else {
+            await deleteOwnedSession(sessionId);
+        }
+        await purgeBackgroundTasks(sessionId);
     });
     const lifecycle = new SessionLifecycleApplication({
         lifecycle: options.sessionSystem.session.lifecycle,
@@ -77,7 +125,12 @@ export const initializeApplications = (options) => {
             : {}),
         resolveAgentWriteTarget: options.resolveAgentWriteTarget,
         ...sessionEndOptions(options),
-        deletion: { deleteSession },
+        deletion: {
+            deleteSession: async (sessionId) => {
+                await assertTaskChildrenDeletable(sessionId);
+                await deleteSession(sessionId);
+            },
+        },
         ...(options.assertSessionDeletionAllowed
             ? { assertSessionDeletionAllowed: options.assertSessionDeletionAllowed }
             : {}),

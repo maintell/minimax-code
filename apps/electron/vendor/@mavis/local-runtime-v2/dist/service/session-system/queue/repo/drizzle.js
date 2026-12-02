@@ -3,6 +3,7 @@ import { and, asc, eq, inArray, isNotNull, lte, sql } from 'drizzle-orm';
 import { legacyQueues, queueItems, queuePauses, queueRowMigrations, } from '../../../../infra/db/schema/queue.js';
 import { QueueClaimNotAcceptedError, QueueClaimNotFoundError, QueueEnqueueAdmissionError, } from './contract.js';
 import { decodeQueueRow, encodeQueueItem, isQueueItem } from './codec.js';
+import { enqueueBatchInTransaction, writeQueuePause } from './enqueue-batch.js';
 import { completePermutation, groupRecoverable, transferExpired, makeQueued, routingFingerprint, validEnqueue, validUpdate, replaceItemMessage, } from './policy.js';
 import { ensureQueueRowsReadyInTransaction } from './readiness.js';
 import { queueExecutionSource, queueRoutingProvenance } from '../routing.js';
@@ -47,18 +48,7 @@ class DrizzleQueueRepository {
             const nowMs = this.nowMs();
             const expiredItems = this.deleteExpired(db, input.sessionId, nowMs);
             this.reconcilePause(db, input.sessionId);
-            const inserted = this.pendingCount(db, input.sessionId) > 0
-                ? db
-                    .insert(queuePauses)
-                    .values({
-                    sessionId: input.sessionId,
-                    cause: input.cause,
-                    triggerTurnId: input.triggerTurnId,
-                    pausedAtMs: nowMs,
-                })
-                    .onConflictDoNothing({ target: queuePauses.sessionId })
-                    .run().changes > 0
-                : false;
+            const inserted = this.pendingCount(db, input.sessionId) > 0 ? writeQueuePause(db, input, nowMs) : false;
             return committed(this.executionSnapshot(db, input.sessionId), [
                 ...expiredItems.map((item) => removalFact(item, 'expired', nowMs)),
                 ...(inserted ? [executionStateFact(input.sessionId, true)] : []),
@@ -107,6 +97,16 @@ class DrizzleQueueRepository {
         if (!validEnqueue(input))
             return committed(undefined);
         return this.mutationTransaction(input.session.sessionId, (db) => this.enqueueInTransaction(db, input));
+    }
+    async enqueueBatch(input) {
+        const sessionId = input.inputs[0]?.session.sessionId;
+        if (sessionId === undefined)
+            return committed([]);
+        return this.mutationTransaction(sessionId, (db) => enqueueBatchInTransaction(db, input, {
+            nowMs: this.nowMs,
+            enqueueInTransaction: (txDb, one) => this.enqueueInTransaction(txDb, one),
+            pendingCount: (txDb, id) => this.pendingCount(txDb, id),
+        }));
     }
     async updateQueued(input) {
         if (!validUpdate(input))

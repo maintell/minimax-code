@@ -7,6 +7,7 @@ export { countMessagesWithVisualPricing, estimateImageBlockTokens, estimateMiniM
 export { measureSkillCatalogDescriptionTokens, normalizeSkillCatalogDescription, normalizeSkillUsageKey, renderLocalSkillsCatalogResult, resolveSkillCatalogBudgetTokens, SKILL_NAME_ONLY_NOTICE, skillCatalogDescription, } from './skill-catalog.js';
 export { buildCountTokensRequestBody, cjkFallbackTokens, cjkFallbackTokensForBody, estimateCharsToTokensCjkAware, } from './count-tokens-body.js';
 export { estimatePreparedContextUsage, readContextWindowTokens, } from './context-usage-estimator.js';
+export { acquireImageDecode, configureImageDecoding, IMAGE_DECODE_DEFER_REASONS, IMAGE_DECODE_SKIP_REASONS, imageDecodeLimits, imageDecodeStats, isImageDecodeDeferral, recordImageDecodeSkipped, } from './image-decode-gate.js';
 export { boundRequestMedia, checkpointImageText, DEFAULT_REQUEST_IMAGE_ENCODING, encodeRequestImage, encodeRequestImageBlocks, encodeRequestImageDetails, isRequestMediaRejection, omittedRequestImageText, PROVIDER_IMAGE_MAX_BASE64_BYTES, resolveRequestMediaBudget, selectRequestImages, withoutThinking, } from './request-media.js';
-export { decideOutputLimitRecovery, DEFAULT_OUTPUT_LIMIT_MAX_RETRIES, OUTPUT_LIMIT_EXHAUSTED_REASON, OUTPUT_LIMIT_RETRY_REASON, } from './output-limit.js';
+export { decideOutputLimitRecovery, DEFAULT_OUTPUT_LIMIT_MAX_RETRIES, isOutputLimitCutOff, OUTPUT_LIMIT_COMPACTED_PROMPT, OUTPUT_LIMIT_EXHAUSTED_REASON, OUTPUT_LIMIT_RETRY_REASON, } from './output-limit.js';
 //# sourceMappingURL=index.js.map

@@ -24,11 +24,38 @@ export class SshProjectRepository {
         this.createId = createId;
     }
     list() {
-        return this.readProjects().map(toPublicProject);
+        const projects = this.readProjects();
+        return projects.map((project) => toPublicProject(project, projects));
     }
     get(projectId) {
-        const project = this.getStored(projectId);
-        return project ? toPublicProject(project) : null;
+        const projects = this.readProjects();
+        const project = projects.find((candidate) => candidate.id === projectId);
+        return project ? toPublicProject(project, projects) : null;
+    }
+    /** Projects on `host` whose physical path was never resolved. */
+    unresolvedWorkspaces(host) {
+        return this.readProjects()
+            .filter((project) => project.host === host && project.canonicalWorkspaceDir === undefined)
+            .map(({ id, workspaceDir }) => ({ id, workspaceDir }));
+    }
+    /**
+     * Record the physical path of a project's folder. Ignored when the project is gone, its folder
+     * changed meanwhile or the path is unsafe. True when the visible project changed.
+     */
+    setCanonicalWorkspaceDir(projectId, workspaceDir, canonical) {
+        const normalized = normalizeRemotePath(canonical);
+        if (!normalized)
+            return false;
+        const projects = this.readProjects();
+        const index = projects.findIndex((project) => project.id === projectId);
+        const project = projects[index];
+        if (!project || project.workspaceDir !== workspaceDir)
+            return false;
+        if (project.canonicalWorkspaceDir === normalized)
+            return false;
+        projects[index] = { ...project, canonicalWorkspaceDir: normalized };
+        this.writeProjects(projects);
+        return normalized !== workspaceDir;
     }
     getRuntimeTarget(projectId) {
         const project = this.getStored(projectId);
@@ -70,11 +97,11 @@ export class SshProjectRepository {
             throw new SshProjectRepositoryError('invalid_project', 'Failed to create SSH project.');
         }
         this.writeProjects([...projects, project]);
-        return toPublicProject(project);
+        return toPublicProject(project, [...projects, project]);
     }
     update(input) {
-        const name = normalizeExplicitProjectName(input.name);
-        if (!name) {
+        const name = input.name === undefined ? undefined : normalizeExplicitProjectName(input.name);
+        if (name === null || (name === undefined && input.pinned === undefined)) {
             throw new SshProjectRepositoryError('invalid_project', 'Invalid SSH project name.');
         }
         const projects = this.readProjects();
@@ -82,10 +109,21 @@ export class SshProjectRepository {
         if (index < 0) {
             throw new SshProjectRepositoryError('project_not_found', 'SSH project not found.');
         }
-        const updated = { ...projects[index], name, updatedAtMs: this.now() };
+        let updated = { ...projects[index] };
+        // A name change is what `updatedAtMs` records; pinning is a sidebar preference only.
+        if (name !== undefined)
+            updated = { ...updated, name, updatedAtMs: this.now() };
+        if (input.pinned === true && updated.pinnedAtMs === undefined) {
+            updated = { ...updated, pinnedAtMs: this.now() };
+        }
+        else if (input.pinned === false && updated.pinnedAtMs !== undefined) {
+            const { pinnedAtMs: _unpinned, ...rest } = updated;
+            void _unpinned;
+            updated = rest;
+        }
         projects[index] = updated;
         this.writeProjects(projects);
-        return toPublicProject(updated);
+        return toPublicProject(updated, projects);
     }
     remove(projectId) {
         const projects = this.readProjects();
@@ -140,15 +178,22 @@ export function createPersistentSshProjectRepository() {
     });
     return new SshProjectRepository(store);
 }
-function toPublicProject(project) {
+function toPublicProject(project, all) {
+    const canonical = project.canonicalWorkspaceDir;
+    // A project registered at the physical path itself owns the sessions filed there.
+    const exposeCanonical = canonical !== undefined &&
+        canonical !== project.workspaceDir &&
+        !all.some((other) => other.id !== project.id && other.host === project.host && other.workspaceDir === canonical);
     return {
         id: project.id,
         runtimeId: sshProjectRuntimeId(project.id),
         name: normalizeLegacyDefaultProjectName(project),
         host: project.host,
         workspaceDir: project.workspaceDir,
+        ...(exposeCanonical ? { canonicalWorkspaceDir: canonical } : {}),
         createdAtMs: project.createdAtMs,
         updatedAtMs: project.updatedAtMs,
+        ...(project.pinnedAtMs !== undefined ? { pinnedAtMs: project.pinnedAtMs } : {}),
     };
 }
 function normalizeRemotePath(value) {
@@ -199,7 +244,14 @@ function isStoredProject(value) {
         Number.isSafeInteger(value.createdAtMs) &&
         typeof value.updatedAtMs === 'number' &&
         Number.isSafeInteger(value.updatedAtMs) &&
-        value.updatedAtMs >= value.createdAtMs);
+        value.updatedAtMs >= value.createdAtMs &&
+        (value.pinnedAtMs === undefined ||
+            (typeof value.pinnedAtMs === 'number' &&
+                Number.isSafeInteger(value.pinnedAtMs) &&
+                value.pinnedAtMs >= 0)) &&
+        (value.canonicalWorkspaceDir === undefined ||
+            (typeof value.canonicalWorkspaceDir === 'string' &&
+                normalizeRemotePath(value.canonicalWorkspaceDir) === value.canonicalWorkspaceDir)));
 }
 function isRecord(value) {
     return typeof value === 'object' && value !== null && !Array.isArray(value);

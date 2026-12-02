@@ -1,5 +1,8 @@
 import { isAdvisorReleasedInConfig, resolveAdvisorSwitch } from '@mavis/config';
 import { lookupLocalModelLimits } from '../../../infra/config/model-catalog.js';
+import { MANAGED_MINIMAX_PROVIDER_ID, MINIMAX_API_PROVIDER_ID } from '../identity.js';
+import { parseProviderId } from '../resolution/model-key.js';
+import { BYOK_FALLBACK_CONTEXT_WINDOW, CODEX_OAUTH_FALLBACK_CONTEXT_WINDOW, isCodexOAuthProviderConfig, } from '../resolution/model-resolver-byok.js';
 import { AgentModelSelectionError, resolveEffectiveAgentModelSelection, } from './agent-model-selection.js';
 const DROPPABLE_PARAMETER = {
     MODEL_EFFORT_UNSUPPORTED: 'effort',
@@ -99,17 +102,34 @@ export function validateAdvisorModel(config, selection) {
     if (!resolved) {
         throw new AgentModelSelectionError('MODEL_SELECTION_INCOMPLETE', 'No advisor model selected.');
     }
-    return withLimitFallback(resolved);
+    return withLimitFallback(config, resolved);
 }
-/** Catalog limits first; otherwise the same global fallback the local model resolver uses. */
-function withLimitFallback(resolved) {
-    const fallback = lookupLocalModelLimits(resolved.providerId, resolved.modelId);
+/** Catalog limits first; otherwise the same fallback window the local model resolver uses. */
+function withLimitFallback(config, resolved) {
+    const isMinimaxApiRoute = resolved.providerId === MINIMAX_API_PROVIDER_ID ||
+        (resolved.providerId === MANAGED_MINIMAX_PROVIDER_ID &&
+            config.minimaxModelSource === 'minimax_api_key');
+    const fallback = lookupLocalModelLimits(isMinimaxApiRoute ? MANAGED_MINIMAX_PROVIDER_ID : resolved.providerId, resolved.modelId);
+    const contextFallback = resolveAdvisorFallbackContextWindow(config, resolved.providerId, isMinimaxApiRoute, fallback);
     return {
         providerId: resolved.providerId,
         modelId: resolved.modelId,
         ...(resolved.effort === undefined ? {} : { effort: resolved.effort }),
-        contextWindow: resolved.contextWindow ?? fallback.contextWindow,
+        contextWindow: resolved.contextWindow ?? contextFallback,
         maxOutputTokens: resolved.maxOutputTokens ?? fallback.maxTokens,
     };
+}
+function resolveAdvisorFallbackContextWindow(config, providerId, isMinimaxApiRoute, fallback) {
+    if (isMinimaxApiRoute) {
+        return fallback.fromCatalog ? fallback.contextWindow : BYOK_FALLBACK_CONTEXT_WINDOW;
+    }
+    const parsed = parseProviderId(providerId);
+    if (parsed?.source === 'custom_provider') {
+        const providerConfig = config.custom_provider?.[parsed.providerKey];
+        return isCodexOAuthProviderConfig(providerConfig)
+            ? CODEX_OAUTH_FALLBACK_CONTEXT_WINDOW
+            : BYOK_FALLBACK_CONTEXT_WINDOW;
+    }
+    return fallback.contextWindow;
 }
 //# sourceMappingURL=advisor-selection.js.map

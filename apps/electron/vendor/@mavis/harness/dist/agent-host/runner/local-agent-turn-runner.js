@@ -184,16 +184,23 @@ export class LocalAgentTurnRunner {
         let attemptIndex = 0;
         while (regenerationCount <= this.outputSafetyMaxRegenerations) {
             const safetyAbort = new AbortController();
-            const safetyWriter = this.createSafetyWriter(input, state, safetyAbort, attemptIndex);
-            state.activeWriter = safetyWriter;
-            // Side events raised outside Pi join this attempt's queue so safety
-            // buffering cannot deliver them ahead of an older buffered event.
-            await input.sideEventRouter?.attach(safetyWriter);
-            if (state.inputRejected)
-                safetyWriter.block();
-            state.finalAttemptEventStart = input.eventWriter.events.length;
+            // Listeners this attempt puts on the Turn signal (its Pi run and review waits); taken down
+            // once the attempt settled, so an input rejection during its drain and settle still aborts it.
+            const attemptSignals = [];
+            const safetyWriter = this.createSafetyWriter(input, state, {
+                safetyAbort,
+                attemptIndex,
+                attemptSignals,
+            });
             try {
-                await this.runPiAttempt({
+                state.activeWriter = safetyWriter;
+                // Side events raised outside Pi join this attempt's queue so safety
+                // buffering cannot deliver them ahead of an older buffered event.
+                await input.sideEventRouter?.attach(safetyWriter);
+                if (state.inputRejected)
+                    safetyWriter.block();
+                state.finalAttemptEventStart = input.eventWriter.events.length;
+                await this.runPiAttemptAndDrain({
                     input,
                     toolContext,
                     observedLlm,
@@ -202,37 +209,48 @@ export class LocalAgentTurnRunner {
                     safetyWriter,
                     regenerationCount,
                     attemptIndex,
+                    attemptSignals,
                 });
-            }
-            catch (attemptFailure) {
-                try {
-                    await safetyWriter.drain();
+                await waitForInputReview(state.inputReview, input.signal);
+                const decision = await this.settleAttempt({
+                    input,
+                    state,
+                    safetyWriter,
+                    regenerationCount,
+                    attemptIndex,
+                });
+                input.sideEventRouter?.detach(safetyWriter);
+                if (decision === 'break')
+                    return;
+                attemptIndex += 1;
+                if (decision === 'continue') {
+                    regenerationCount += 1;
+                    observation.regenerations += 1;
                 }
-                catch (deliveryFailure) {
-                    throw new AggregateError([attemptFailure, deliveryFailure], 'Pi attempt and event delivery failed.');
-                }
-                throw attemptFailure;
             }
-            await safetyWriter.drain();
-            await waitForInputReview(state.inputReview, input.signal);
-            const decision = await this.settleAttempt({
-                input,
-                state,
-                safetyWriter,
-                regenerationCount,
-                attemptIndex,
-            });
-            input.sideEventRouter?.detach(safetyWriter);
-            if (decision === 'break')
-                return;
-            attemptIndex += 1;
-            if (decision === 'continue') {
-                regenerationCount += 1;
-                observation.regenerations += 1;
+            finally {
+                releaseAll(attemptSignals);
             }
         }
     }
-    createSafetyWriter(input, state, safetyAbort, attemptIndex) {
+    /** Runs the Pi attempt and drains its writer; a delivery failure joins an attempt failure. */
+    async runPiAttemptAndDrain(scope) {
+        try {
+            await this.runPiAttempt(scope);
+        }
+        catch (attemptFailure) {
+            try {
+                await scope.safetyWriter.drain();
+            }
+            catch (deliveryFailure) {
+                throw new AggregateError([attemptFailure, deliveryFailure], 'Pi attempt and event delivery failed.');
+            }
+            throw attemptFailure;
+        }
+        await scope.safetyWriter.drain();
+    }
+    createSafetyWriter(input, state, attempt) {
+        const { safetyAbort, attemptIndex, attemptSignals } = attempt;
         return new LocalOutputSafetyEventWriter(state.visibleText.watch(gateTerminalOnInputReview(input, state)), {
             sessionId: input.sessionId,
             turnId: input.turnId,
@@ -257,23 +275,26 @@ export class LocalAgentTurnRunner {
                 ? { persistApprovedPartialOnNetworkStop: false }
                 : {}),
             ptcEnabled: input.ptcTools !== undefined || readPtcChildTools(input.tools) !== undefined,
-            ...this.reviewOfflineWaitOption(input, safetyAbort.signal),
+            ...this.reviewOfflineWaitOption(input, attemptSignals, safetyAbort.signal),
             ...(input.signal ? { signal: input.signal } : {}),
             ...firstChunkTiming(input, attemptIndex),
         });
     }
-    reviewOfflineWaitOption(input, safetySignal) {
+    /** The wait's listeners on the Turn signal go into `releases`; the caller takes them down when its reviews are over. */
+    reviewOfflineWaitOption(input, releases, safetySignal) {
         const create = this.options.reviewOfflineWait;
         // A host lease (model access, BYOK keys) bounds the model call without an
         // offline wait; its reviews do not wait either, or they would hold a failed
         // Turn open for hours.
         if (!create || input.llm.callLifecycle)
             return {};
+        const signal = combineAbortSignals(input.signal, safetySignal);
+        releases.push(signal.release);
         return {
             offlineWait: create({
                 sessionId: input.sessionId,
                 turnId: input.turnId,
-                signal: combineAbortSignals(input.signal, safetySignal),
+                signal: signal.signal,
             }),
         };
     }
@@ -292,6 +313,8 @@ export class LocalAgentTurnRunner {
         const direct = directPtcChildCallWiring(input, ptcTools, toolContext, this.options.metricsClient);
         const deferred = ptcTools ? undefined : deferredToolDirectCallWiring(input.tools);
         const resolveMissingTool = chainedResolveMissingTool(direct.toolConfig.resolveMissingTool, deferred?.resolveMissingTool);
+        const signal = combineAbortSignals(input.signal, safetyAbort.signal);
+        scope.attemptSignals.push(signal.release);
         await this.piRunner.runTurn({
             ...toPiRunTurnInput(input),
             ...direct.input,
@@ -300,7 +323,7 @@ export class LocalAgentTurnRunner {
             llm: contextUsageAttempt?.llm ?? observedLlm,
             systemPrompt,
             eventWriter: contextUsageAttempt?.eventWriter ?? displayWriter,
-            signal: combineAbortSignals(input.signal, safetyAbort.signal),
+            signal: signal.signal,
             captureToolTiming: getRuntimeBuildEnv() !== 'prod',
             eventIdGenerator: state.eventIdGenerator,
             runtimeSeqGenerator: state.runtimeSeqGenerator,
@@ -411,14 +434,22 @@ export class LocalAgentTurnRunner {
         const reviewText = input.reviewUserInput;
         if (!reviewText?.trim())
             return false;
-        const [observe, observeNetworkFailure, observeSlowReview] = observers;
+        const reviewSignals = [];
+        try {
+            return await this.reviewInputWith(input, reviewText, reviewSignals, observers);
+        }
+        finally {
+            releaseAll(reviewSignals);
+        }
+    }
+    reviewInputWith(input, reviewText, reviewSignals, [observe, observeNetworkFailure, observeSlowReview]) {
         return reviewInputText(
         // The shared module reports the resolution with `reviewBlocks`; a dialog input review
         // fails closed, so this runner reports it itself once the verdict is in.
         { ...input, deferInputReviewResolution: true }, reviewText, {
             // The dialog review port: policy timeout, stage gate and safety metrics.
             reviewContent: this.dialogSafety.review,
-            ...this.reviewOfflineWaitOption(input),
+            ...this.reviewOfflineWaitOption(input, reviewSignals),
         }, (rejected, variant, safetyReviewUnknown, result) => {
             // A review that gave no verdict is counted as unavailable and blocks.
             if (result)
@@ -660,5 +691,9 @@ function deriveReconcile(state, status) {
         return { kind: 'abort-reconcile', approvedContent: state.approvedPartial?.content };
     }
     return undefined;
+}
+function releaseAll(releases) {
+    for (const release of releases.splice(0))
+        release();
 }
 //# sourceMappingURL=local-agent-turn-runner.js.map

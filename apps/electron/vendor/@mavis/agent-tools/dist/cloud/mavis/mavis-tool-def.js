@@ -20,7 +20,6 @@ const MavisArgsSchema = Type.Object({
     // paging
     cursor: Type.Optional(Type.String({ description: 'Opaque pagination cursor.' })),
     limit: Type.Optional(Type.Number({ description: 'Non-negative integer page size.' })),
-    offset: Type.Optional(Type.Number({ description: 'Non-negative integer offset.' })),
     // agent
     agent_name: Type.Optional(Type.String({ description: 'Agent display name, or "me".' })),
     name: Type.Optional(Type.String({ description: 'New agent display name.' })),
@@ -42,19 +41,6 @@ const MavisArgsSchema = Type.Object({
     extra_data_json: Type.Optional(Type.String({ description: 'Opaque extra JSON string.' })),
     archived: Type.Optional(Type.Boolean({ description: 'Whether a session is archived.' })),
     before: Type.Optional(Type.String({ description: 'Message pagination cursor.' })),
-    // drive
-    parent_id: Type.Optional(Type.String({ description: 'Drive parent node id; empty string means root.' })),
-    node_type: Type.Optional(Type.Union([Type.Literal('Folder'), Type.Literal('File')])),
-    node_id: Type.Optional(Type.String({ description: 'Drive node id.' })),
-    keyword: Type.Optional(Type.String({ description: 'Search keyword.' })),
-    category: Type.Optional(Type.String({ description: 'Drive file category filter.' })),
-    source: Type.Optional(Type.Union([
-        Type.Literal('UserUpload'),
-        Type.Literal('AgentDeliverable'),
-        Type.Literal('SystemGenerated'),
-    ])),
-    is_favorited: Type.Optional(Type.Boolean({ description: 'Favorite filter.' })),
-    new_parent_id: Type.Optional(Type.String({ description: 'New drive parent node id.' })),
 }, {
     additionalProperties: true,
     description: 'Subcommand-specific arguments object. This schema lists the known field superset; dispatcher validates exact fields for the selected command.',
@@ -71,13 +57,13 @@ export function createMavisBaseToolDef(options) {
     return {
         name: 'mavis',
         operationClassifier: createMavisOperationClassifier(CLOUD_MAVIS_COMMANDS),
-        description: `CLI-style management tool for Mavis Agent. Run agent / drive CRUD on behalf of the current user. Session list, get, update, and messages are standalone on-demand tools: search for session_* with tool_search, then call mcp_invoke. For sending messages to peer sessions use the standalone \`communicate\` tool${teamClause}.
+        description: `CLI-style management tool for Mavis Agent. Manage Mavis Agents on behalf of the current user. Session list, get, update, and messages are standalone on-demand tools: search for session_* with tool_search, then call mcp_invoke. For sending messages to peer sessions use the standalone \`communicate\` tool${teamClause}.
 
 USAGE
   mavis({ command: "<group> <action> [subaction]", args: { ... } })
 
   Each group exposes a small set of high-frequency commands inline below.
-  Less-used commands (update / delete / trigger / sessions / rename / move, ...)
+  Less-used commands (update / delete, ...)
   are NOT listed inline — call \`mavis({ command: "<group> help" })\` to get
   the full per-group spec (args + examples) on demand. \`-h\` is accepted as
   an alias for \`help\` (e.g. \`agent -h\` ≡ \`agent help\`).
@@ -104,13 +90,13 @@ OUTPUT
   Failure: { ok: false, command, error: { kind: "validation"|"archon_server"|"workspace"|"unknown", message: string, ...details } }
   Help:    { ok: true, command, response: { group, summary, commands: [{ command, summary, args: [...], examples: [...] }] } }
 
-ID fields (task_id, template_id, plan_id, node_id, ...) are always JSON strings to preserve snowflake int64 precision — never pass them as numbers.
+ID fields (task_id, template_id, plan_id, ...) are always JSON strings to preserve snowflake int64 precision — never pass them as numbers.
 
 "me" SHORTHAND
   For self-referential calls you can pass the literal string "me" instead of looking up your own ids:
     - agent_name: "me"                        → current agent's display_name
     - session_id / parent_session_id: "me"    → current session
-  Other id fields (task_id, node_id, plan_id, template_id, ...) do NOT accept "me".
+  Other id fields (task_id, plan_id, template_id, ...) do NOT accept "me".
 
 EXAMPLES
   mavis({ command: "agent list", args: { limit: 20 } })

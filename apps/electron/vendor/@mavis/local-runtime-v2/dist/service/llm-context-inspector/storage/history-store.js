@@ -1,4 +1,4 @@
-import { readFile, readdir, rm, stat } from 'node:fs/promises';
+import { lstat, readFile, readdir, rm, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { KeyedOperationLane } from '@mavis/shared/keyed-operation-lane';
 import { appendJsonl, publishFileIfAbsent, publishJsonlIfAbsent, readJsonl, replaceFileAtomically, } from '../../../infra/file/jsonl.js';
@@ -202,6 +202,73 @@ export class LlmContextInspectorHistoryStore {
             };
         });
     }
+    /** The request side of one Call plus the identity a replay needs; no response read. */
+    readCallRequest(sessionId, callId) {
+        return this.lane.run(sessionId, async () => {
+            const paths = await this.paths(sessionId);
+            if (!paths)
+                return undefined;
+            const events = await readEvents(paths.events);
+            const event = events.find((candidate) => candidate.type === 'call.captured' && candidate.callId === callId);
+            if (!event)
+                return undefined;
+            const request = await readRequest(requestReader(paths.payloads, events), event);
+            return {
+                callId,
+                turnId: event.turnId,
+                startedAtMs: event.startedAtMs,
+                providerId: event.providerId,
+                modelId: event.modelId,
+                apiId: event.apiId,
+                ...(event.outcome ? { outcome: event.outcome } : {}),
+                request,
+                requestPayloadMissing: event.requestState === 'AVAILABLE' && request.state !== 'AVAILABLE',
+            };
+        });
+    }
+    /**
+     * Every Call of a Session in capture order, with its request state and response, from one read
+     * of the event log. Requests are rebuilt in capture order, so each delta reuses the request
+     * rebuilt just before it; per-call reads would re-read the whole log for each Call.
+     */
+    readCallListing(sessionId) {
+        return this.lane.run(sessionId, async () => {
+            const paths = await this.paths(sessionId);
+            if (!paths)
+                return [];
+            const events = await readEvents(paths.events);
+            const requests = requestReader(paths.payloads, events);
+            const listing = [];
+            for (const event of events) {
+                if (event.type !== 'call.captured')
+                    continue;
+                const request = await readRequest(requests, event);
+                listing.push({
+                    callId: event.callId,
+                    turnId: event.turnId,
+                    startedAtMs: event.startedAtMs,
+                    durationMs: event.durationMs,
+                    providerId: event.providerId,
+                    modelId: event.modelId,
+                    apiId: event.apiId,
+                    ...(event.attemptStartedAtMs === undefined
+                        ? {}
+                        : { attemptStartedAtMs: event.attemptStartedAtMs }),
+                    ...(event.firstEventAtMs === undefined ? {} : { firstEventAtMs: event.firstEventAtMs }),
+                    requestState: request.state,
+                    requestPayloadMissing: event.requestState === 'AVAILABLE' && request.state !== 'AVAILABLE',
+                    response: await readPayload({
+                        payloadDirectory: paths.payloads,
+                        callId: event.callId,
+                        side: 'response',
+                        state: event.responseState,
+                        byteLength: event.responseByteLength,
+                    }),
+                });
+            }
+            return listing;
+        });
+    }
     deleteTurns(sessionId, turnIds) {
         if (turnIds.length === 0)
             return Promise.resolve();
@@ -242,6 +309,29 @@ export class LlmContextInspectorHistoryStore {
             await rm(this.sessionIndexPath(sessionId), { force: true });
         });
     }
+    /** Remove a whole diagnostic history under the same lane as capture and delta-chain writes. */
+    clearSessionForCleanup(sessionId, controls, canRemove) {
+        return this.lane.run(sessionId, async () => {
+            if (controls.shouldStop())
+                return { deletedEntries: 0, deletedBytes: 0, truncated: true };
+            if (!canRemove())
+                return { deletedEntries: 0, deletedBytes: 0 };
+            const paths = await this.paths(sessionId);
+            if (!paths)
+                return { deletedEntries: 0, deletedBytes: 0 };
+            const bytes = await cleanupTreeBytes(paths.directory, controls, 2);
+            if (bytes === undefined)
+                return { deletedEntries: 0, deletedBytes: 0, truncated: true };
+            if (controls.shouldStop())
+                return { deletedEntries: 0, deletedBytes: 0, truncated: true };
+            if (!canRemove())
+                return { deletedEntries: 0, deletedBytes: 0 };
+            await rm(paths.directory, { recursive: true, force: true });
+            await rm(this.sessionIndexPath(sessionId), { force: true });
+            this.mutationIdentities.delete(sessionId);
+            return { deletedEntries: 1, deletedBytes: bytes };
+        });
+    }
     async publishSessionIndex(sessionId) {
         await publishJsonlIfAbsent(this.sessionIndexPath(sessionId), [
             {
@@ -260,9 +350,12 @@ export class LlmContextInspectorHistoryStore {
     }
     async loadMutationIdentities(sessionId, eventPath) {
         const cached = this.mutationIdentities.get(sessionId);
-        if (cached)
+        const eventIdentity = await inspectorFileIdentity(eventPath);
+        // Another owner may have cleared the diagnostic history. Never reference its deleted delta base.
+        if (cached && eventIdentity !== undefined && cached.eventIdentity === eventIdentity)
             return cached;
         const identities = {
+            eventIdentity,
             callIds: new Set(),
             compactionAttemptIds: new Set(),
             requests: new RequestChainIndex(),
@@ -279,6 +372,10 @@ export class LlmContextInspectorHistoryStore {
         this.mutationIdentities.set(sessionId, identities);
         return identities;
     }
+    /** Owner Agent of a Session, used to pick the build's default capture. */
+    async resolveSessionAgent(sessionId) {
+        return (await this.options.resolveSession(sessionId))?.agentName;
+    }
     async paths(sessionId) {
         const session = await this.options.resolveSession(sessionId);
         if (!session || session.sessionId !== sessionId)
@@ -291,6 +388,34 @@ export class LlmContextInspectorHistoryStore {
             payloads: join(directory, PAYLOAD_DIRECTORY),
         };
     }
+}
+async function inspectorFileIdentity(path) {
+    try {
+        const info = await lstat(path);
+        return info.isFile() ? `${info.dev}:${info.ino}:${info.birthtimeMs}` : undefined;
+    }
+    catch {
+        return undefined;
+    }
+}
+async function cleanupTreeBytes(path, controls, depth) {
+    if (!controls.consumeEntry())
+        return undefined;
+    const info = await lstat(path);
+    if (info.isSymbolicLink())
+        return undefined;
+    if (info.isFile())
+        return info.size;
+    if (!info.isDirectory() || depth < 0)
+        return undefined;
+    let bytes = 0;
+    for (const entry of await readdir(path)) {
+        const size = await cleanupTreeBytes(join(path, entry), controls, depth - 1);
+        if (size === undefined)
+            return undefined;
+        bytes += size;
+    }
+    return bytes;
 }
 function recordStoredRequest(index, event) {
     if (event.requestState !== 'AVAILABLE')

@@ -118,6 +118,10 @@ export function createLocalSkillRegistryProvider(configGetter, rootsGetter, diag
             enabledState,
             readMcpServerNames,
         }),
+        listAllEntries: async (scope) => {
+            const registry = await (await getHandleForAgent(scope)).registryPromise;
+            return (registry.getSnapshot() ?? (await registry.refresh())).entries;
+        },
         close: () => {
             for (const handle of handles.values())
                 handle.close();

@@ -7,17 +7,33 @@ import { isUndeliveredRetryCopy } from './undelivered-side-messages.js';
 import { turnAdmissionError } from './errors.js';
 import { queryCollapseSteeringProjection } from './query-collapse-identity.js';
 import { projectPeerMessageOrigin } from './peer-message-origin.js';
-export function mapV2TurnStreamResult(result) {
+import { slimMessageToolResultsForWire, slimStreamResponseForWire, toolResultInlineBytes, } from './tool-result-wire-projection.js';
+import { SUBAGENT_CONCURRENCY_LIMIT_STREAM_KEY, subagentConcurrencyLimitMessage, } from './task-child-resume-port.js';
+export function mapV2TurnStreamResult(result, wire = {}) {
     if (!result.accepted) {
         if (result.reason === 'side-message-undelivered') {
             return streamError(undeliveredSideMessageError(result));
+        }
+        if (isTaskChildResumeRejection(result)) {
+            return streamError({
+                status: 409,
+                key: SUBAGENT_CONCURRENCY_LIMIT_STREAM_KEY,
+                message: subagentConcurrencyLimitMessage(result.limit),
+                // The localized surface needs the cap itself; the message stays readable
+                // for transports that only relay text. An unreadable occupancy omits it
+                // and the client falls back to its own no-count sentence.
+                ...(result.limit === undefined ? {} : { detail: JSON.stringify({ limit: result.limit }) }),
+            });
         }
         const error = directSendAdmissionError(result.reason);
         return streamError(error);
     }
     if ('outcome' in result)
         return { ok: true, source: sideMessageOutcomeFrames(result) };
-    return { ok: true, source: mapV2SessionFrames(result.frames) };
+    return { ok: true, source: mapV2SessionFrames(result.frames, wire) };
+}
+function isTaskChildResumeRejection(result) {
+    return !result.accepted && result.reason === 'subagent-concurrency-limit';
 }
 /**
  * A composer side message settled without a stream of its own: a successful
@@ -80,10 +96,11 @@ export function undeliveredSideMessageError(result) {
 export async function* staticFrames(frames) {
     yield* frames;
 }
-export function openV2SessionStream(frames) {
-    return { ok: true, source: mapV2SessionFrames(frames) };
+export function openV2SessionStream(frames, wire = {}) {
+    return { ok: true, source: mapV2SessionFrames(frames, wire) };
 }
-function mapV2SessionFrames(frames) {
+function mapV2SessionFrames(frames, wire) {
+    const inlineBytes = toolResultInlineBytes(wire.toolResultInlineBytes);
     const upstream = frames[Symbol.asyncIterator]();
     const queued = [{ dataJson: '{"type":10}' }];
     let closed = false;
@@ -116,7 +133,7 @@ function mapV2SessionFrames(frames) {
                 closed = true;
                 return { done: false, value: { dataJson: '[DONE]' } };
             }
-            const data = mapV2Frame(result.value);
+            const data = mapV2Frame(result.value, inlineBytes);
             const mapped = data.map((value, index) => withCursor(result.value, value, index === data.length - 1));
             const first = mapped.shift();
             if (!first)
@@ -153,14 +170,14 @@ function mapV2SessionFrames(frames) {
     };
     return mapped;
 }
-function mapV2SessionFrame(frame) {
+function mapV2SessionFrame(frame, inlineBytes) {
     if (frame.kind === 'query-collapse-view') {
         const view = toQueryCollapseSseView(frame.data);
         return view ? [{ type: 'query_collapse_view', query_collapse_view: view }] : [];
     }
-    return mapStandardV2Frame(frame);
+    return mapStandardV2Frame(frame, inlineBytes);
 }
-function mapStandardV2Frame(frame) {
+function mapStandardV2Frame(frame, inlineBytes) {
     if (frame.kind === 'resync-required')
         return [{ type: 'resume_overflow' }];
     if (frame.kind === 'message-committed' || frame.kind === 'durable-message') {
@@ -170,7 +187,7 @@ function mapStandardV2Frame(frame) {
             .filter((message) => !isUndeliveredRetryCopy(message))
             .map((message) => ({
             type: 2,
-            agent_message: toSseMessage(message),
+            agent_message: slimMessageToolResultsForWire(toSseMessage(message), inlineBytes),
         }));
     }
     if (frame.kind === 'session-status') {
@@ -189,7 +206,16 @@ function mapStandardV2Frame(frame) {
             },
         ];
     }
-    if (frame.kind === 'runtime-event' || frame.kind === 'action-required')
+    if (frame.kind === 'runtime-event') {
+        // Stream responses carry full tool results; slim them on the wire only so
+        // in-process subscribers of the Session stream keep the original frame.
+        return [
+            typeof frame.data === 'string'
+                ? slimStreamResponseForWire(frame.data, inlineBytes)
+                : frame.data,
+        ];
+    }
+    if (frame.kind === 'action-required')
         return [frame.data];
     return [{ type: frame.kind, data: frame.data }];
 }
@@ -215,8 +241,8 @@ function toQueryCollapseSseView(value) {
             : {}),
     };
 }
-function mapV2Frame(frame) {
-    const mapped = mapV2SessionFrame(frame).map(jsonFrame);
+function mapV2Frame(frame, inlineBytes) {
+    const mapped = mapV2SessionFrame(frame, inlineBytes).map(jsonFrame);
     return frame.kind === 'turn-terminal' &&
         frame.messageActionDeltas &&
         frame.messageActionDeltas.length > 0

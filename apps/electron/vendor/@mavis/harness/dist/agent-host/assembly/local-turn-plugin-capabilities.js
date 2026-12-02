@@ -86,11 +86,19 @@ export function pluginMcpRuleSubjectsInput(bindings, tools) {
     const subjects = pluginMcpRuleSubjects(bindings, tools);
     return subjects.size > 0 ? { pluginMcpRuleSubjects: subjects } : {};
 }
+/**
+ * An official or builtin Plugin that declares the host capability. The Skill catalog
+ * (local-runtime-v2 config builder), reference detection and the capability inventory all
+ * read this one rule.
+ */
+export function isTrustedHostCapabilityPlugin(plugin, capability) {
+    return ((plugin.source === 'official' || plugin.source === 'builtin') &&
+        plugin.hostCapabilities?.includes(capability) === true);
+}
 /** Resolves explicit references to trusted official or builtin host capabilities. */
 export function detectReferencedOfficialHostCapabilityPlugins(input) {
     const candidates = input.capabilities?.plugins
-        .filter((plugin) => (plugin.source === 'official' || plugin.source === 'builtin') &&
-        plugin.hostCapabilities?.includes(input.capability) === true)
+        .filter((plugin) => isTrustedHostCapabilityPlugin(plugin, input.capability))
         .map((plugin) => ({
         name: plugin.name,
         pluginId: turnPluginId(plugin),
@@ -148,24 +156,53 @@ export function mergeAgentHostTurnCapabilities(input) {
         plan: merged.plan,
     });
     const delegable = delegablePluginIds(capabilities.agents, merged.tools);
+    // Where the Host asks for it (a coordinator's Sessions and its tasks), a host-capability Plugin
+    // (Computer Use) is its host tools: without them in this Turn's final catalog it is unavailable,
+    // even though its Skill may still be listed or readable. Elsewhere its Skill alone still counts.
+    const hostCapabilityUnavailable = new Set(input.hostCapabilityNeedsTools === true
+        ? inventory.flatMap((plugin) => plugin.pluginId && hostCapabilityWithoutTools(plugin) ? [plugin.pluginId] : [])
+        : []);
     const unavailable = [
         ...new Set(parsePluginMentions(input.userText).map((mention) => mention.pluginId)),
     ].filter((id) => !delegable.has(id) &&
-        !inventory.some((plugin) => plugin.pluginId === id &&
-            (plugin.skills.length > 0 ||
-                plugin.appCliProviders?.length ||
-                plugin.appTools.length > 0 ||
-                plugin.mcpTools.length > 0 ||
-                plugin.hostTools?.some((group) => group.tools.length > 0))));
+        (hostCapabilityUnavailable.has(id) ||
+            !inventory.some((plugin) => plugin.pluginId === id &&
+                (plugin.skills.length > 0 ||
+                    plugin.appCliProviders?.length ||
+                    plugin.appTools.length > 0 ||
+                    plugin.mcpTools.length > 0 ||
+                    plugin.hostTools?.some((group) => group.tools.length > 0)))));
+    const unavailableHostCapabilities = unavailable.filter((id) => hostCapabilityUnavailable.has(id));
     const reminder = [
-        buildPluginReferenceReminder(detectPluginReferencesForMessages([{ content: input.userText }], input.userText, inventory), unavailable, 
-        // PTC Turn: Tool Search results are called inside run_code, not via mcp_invoke.
-        input.ptc ? { ptc: true } : {}),
-        renderPluginAgentRoster(capabilities.agents, merged.tools),
+        buildPluginReferenceReminder(detectPluginReferencesForMessages([{ content: input.userText }], input.userText, inventory.filter((plugin) => !plugin.pluginId || !hostCapabilityUnavailable.has(plugin.pluginId))), unavailable, pluginReminderOptions(input, unavailableHostCapabilities)),
+        input.pluginAgentRoster === false
+            ? undefined
+            : renderPluginAgentRoster(capabilities.agents, merged.tools),
     ]
         .filter(Boolean)
         .join('\n\n');
     return { ...attributed, ...(reminder ? { reminder } : {}) };
+}
+/**
+ * PTC Turn: Tool Search results are called inside run_code, not via mcp_invoke. A host capability
+ * this Session cannot run is delegable when the Turn froze a grant for its tasks.
+ */
+function pluginReminderOptions(input, unavailableHostCapabilities) {
+    const hostCapabilityIds = unavailableHostCapabilities.length > 0;
+    return {
+        ...(input.ptc ? { ptc: true } : {}),
+        ...(hostCapabilityIds ? { hostCapabilityUnavailablePluginIds: unavailableHostCapabilities } : {}),
+        ...(hostCapabilityIds && input.computerUseGrantable === true
+            ? { hostCapabilityDelegablePluginIds: unavailableHostCapabilities }
+            : {}),
+    };
+}
+/**
+ * A trusted Plugin that declares a host capability gets a `hostTools` entry in the inventory
+ * (see {@link buildCapabilityInventory}); it is usable only when that entry lists a tool.
+ */
+function hostCapabilityWithoutTools(plugin) {
+    return (plugin.hostTools !== undefined && !plugin.hostTools.some((group) => group.tools.length > 0));
 }
 /** Plugin Agents are callable only through `task`; the id keeps each Agent's source. */
 function delegablePluginIds(agents, tools) {
@@ -404,8 +441,7 @@ function buildCapabilityInventory(input) {
         name: plugin.name,
         ...(plugin.displayName ? { displayName: plugin.displayName } : {}),
         pluginId: turnPluginId(plugin),
-        ...((plugin.source === 'official' || plugin.source === 'builtin') &&
-            plugin.hostCapabilities?.includes('computer-use')
+        ...(isTrustedHostCapabilityPlugin(plugin, 'computer-use')
             ? {
                 hostTools: [
                     {

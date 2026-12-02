@@ -184,6 +184,7 @@ export class AgentShellService {
     async runDiscovery() {
         // Publish the in-flight promise before invoking even a synchronously throwing detector.
         await Promise.resolve();
+        this.reportDiscoveryActivity(true);
         try {
             const candidates = await this.options.detector.detect();
             this.discovered = {
@@ -198,6 +199,16 @@ export class AgentShellService {
         }
         finally {
             this.discovery = undefined;
+            this.reportDiscoveryActivity(false);
+        }
+    }
+    /** Discovery is single-flight, so one boolean edge describes it completely. */
+    reportDiscoveryActivity(active) {
+        try {
+            this.options.onDiscoveryActivityChanged?.(active);
+        }
+        catch (error) {
+            logger.warn({ active, error: error instanceof Error ? error.message : String(error) }, '[agent-shell] discovery activity observer failed');
         }
     }
     async serializeSession(operation) {

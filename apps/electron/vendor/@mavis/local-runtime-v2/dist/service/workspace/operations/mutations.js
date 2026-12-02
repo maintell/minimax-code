@@ -1,5 +1,5 @@
 import { rm, writeFile } from 'node:fs/promises';
-import { isAbsolute, join, posix, resolve } from 'node:path';
+import { isAbsolute, join, posix, resolve, sep } from 'node:path';
 import { isGitRepo, parsePorcelainStatus } from './changes.js';
 import { git } from './git-process.js';
 import { isPathInside, resolveWorkspaceWritePath } from './filesystem/workspace-path.js';
@@ -115,15 +115,26 @@ function normalizeGitActionPaths(workspaceRoot, paths) {
     }
     return Array.from(normalizedPaths);
 }
-function normalizeGitActionPath(filePath) {
-    const trimmed = filePath.trim();
-    if (!trimmed ||
-        trimmed.includes('\0') ||
-        isAbsolute(trimmed) ||
-        /^[a-zA-Z]:[\\/]/u.test(trimmed)) {
+function isUnusableGitPath(filePath) {
+    return (!filePath.trim() ||
+        filePath.includes('\0') ||
+        isAbsolute(filePath) ||
+        /^[a-zA-Z]:[\\/]/u.test(filePath));
+}
+/**
+ * Converts a workspace-relative path into a Git pathspec. Backslash is a path
+ * separator only on Windows; on POSIX hosts (including SSH remotes) it is a
+ * legal file-name character and must stay literal so the action does not hit a
+ * different file. Surrounding spaces are part of a POSIX file name; Windows
+ * keeps its previous trimming.
+ */
+export function normalizeGitActionPath(filePath, pathSeparator = sep) {
+    // Trim before the checks so a padded absolute path cannot pass them on Windows.
+    const candidate = pathSeparator === '\\' ? filePath.trim() : filePath;
+    if (isUnusableGitPath(candidate))
         throw new Error(`Invalid git path: ${filePath}`);
-    }
-    const normalized = posix.normalize(trimmed.replace(/\\/gu, '/'));
+    const portable = pathSeparator === '\\' ? candidate.replace(/\\/gu, '/') : candidate;
+    const normalized = posix.normalize(portable);
     if (!normalized || normalized === '.' || normalized === '..' || normalized.startsWith('../')) {
         throw new Error(`Invalid git path: ${filePath}`);
     }

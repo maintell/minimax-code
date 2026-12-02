@@ -1,3 +1,4 @@
+import { rebaseMediaPath } from '../ingress/media/media-path-resolve.js';
 import { isChineseLocale, resolveLocalRuntimeLocale } from './receipt-locale.js';
 const ELECTRON_NET_FETCH_BYTESTRING_CODE = 'ELECTRON_NET_FETCH_BYTESTRING';
 const ELECTRON_NET_FETCH_BYTESTRING_MESSAGE = 'Electron network response header is not supported';
@@ -33,5 +34,31 @@ function executionFailureReplyText(error) {
         return chinese ? unsupportedUpstreamResponseZh : unsupportedUpstreamResponseEn;
     }
     return chinese ? executionFailedZh : executionFailedEn;
+}
+/**
+ * Rebase relative media paths to `<workspace>/<path>` so IM senders don't ENOENT
+ * on bare basenames. `undefined` when the turn failed or carried no media.
+ */
+function collectedMedia(collected, workspaceDir) {
+    if (collected.error || !collected.media || collected.media.length === 0)
+        return undefined;
+    return collected.media.map((ref) => rebaseMediaPath(ref, workspaceDir));
+}
+/** The outbound message a collected turn response becomes, or nothing to send. */
+export function buildCollectedOutbound(send) {
+    const { ctx, sessionId, queueItemId, collected } = send;
+    const text = collected.error ? '' : collected.text.trim();
+    const media = collectedMedia(collected, send.workspaceDir);
+    if (!text && !media && !collected.error)
+        return undefined;
+    return {
+        ctx,
+        text,
+        ...(media ? { media } : {}),
+        sessionId,
+        queueItemId,
+        ...(collected.error ? { error: collected.error } : {}),
+        ...(send.replyScope ? { replyScope: send.replyScope } : {}),
+    };
 }
 //# sourceMappingURL=outbound-message.js.map

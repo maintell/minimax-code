@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { describeEvalTurnAbort } from '@mavis/harness';
 import { normalizeAbortSource } from '@mavis/agent-core/pi-turn-runner';
 import { admissionInput, compactionAdmission, compactionInput, digestTurnInput, hostRequest, isQueueSubmission, submissionProvenance, } from './turn-input-identity.js';
 import { contextResetRoute } from './context-reset/requests.js';
@@ -282,9 +283,11 @@ class PendingSubmissions {
             sessionId,
             turnId,
             stopped: signal?.aborted === true,
+            ...(signal?.aborted ? { stop: signalStop(signal) } : {}),
         };
         if (signal && !signal.aborted) {
             const onAbort = () => {
+                submission.stop ??= signalStop(signal);
                 submission.stopped = true;
                 submission.onStop?.();
             };
@@ -304,11 +307,19 @@ class PendingSubmissions {
             if (submission.sessionId !== input.sessionId)
                 continue;
             if (!input.turnId || input.turnId === submission.turnId) {
+                submission.stop ??= {
+                    reason: input.reason,
+                    ...(input.initiator ? { initiator: input.initiator } : {}),
+                };
                 submission.stopped = true;
                 submission.onStop?.();
             }
         }
     }
+}
+function signalStop(signal) {
+    const { abortInitiator } = describeEvalTurnAbort({ signal });
+    return { reason: signal.reason, ...(abortInitiator ? { initiator: abortInitiator } : {}) };
 }
 class StoppedBeforeRegistrationError extends DOMException {
     constructor() {
@@ -576,22 +587,36 @@ async function failAcceptedBeforeRegistration(options, failure) {
         completion: failed.completion,
     };
 }
-async function rollbackAcceptedSubmission(options, accepted, error) {
-    const { input, turnId, admitted, preparation } = accepted;
-    const failure = await compensateStartedPreparation(preparation, error);
+/** How a submission rolled back before registration ends: failed, or aborted and by whom. */
+function preHostOutcome(submission, failure) {
     // A pre-delivery hook throws AbortError to withdraw a delivery that a user stop
     // caught in flight. That is cancellation, not a failed Turn: project it as
     // aborted just like a stop before registration, never as a Session error.
-    const status = isAbortError(failure) ? 'aborted' : undefined;
+    if (!isAbortError(failure))
+        return { error: failure };
+    // A stop that reached the submission projects with its own reason and initiator, as a
+    // stop before AgentHost does, so a user stop is recorded as the user's.
+    const stop = submission.stopped ? submission.stop : undefined;
+    if (!stop)
+        return { error: failure, status: 'aborted' };
+    return {
+        error: stop.reason,
+        status: 'aborted',
+        ...(stop.initiator ? { abortInitiator: stop.initiator } : {}),
+    };
+}
+async function rollbackAcceptedSubmission(options, accepted, error) {
+    const { input, turnId, admitted, preparation, submission } = accepted;
+    const failure = await compensateStartedPreparation(preparation, error);
+    const outcome = preHostOutcome(submission, failure);
     let revoked = false;
     try {
         await options.failures.project({
             sessionId: input.sessionId,
             turnId,
             turnSequence: admitted.acceptedSequence,
-            eventId: `${turnId}:pre-host-${status ?? 'failed'}`,
-            error: failure,
-            ...(status ? { status } : {}),
+            eventId: `${turnId}:pre-host-${outcome.status ?? 'failed'}`,
+            ...outcome,
             provenance: { source: submissionProvenance(input).source },
         });
         revoked = await options.repository.revokeAdmission({

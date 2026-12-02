@@ -149,9 +149,12 @@ export class SystemReminderService {
             const allowlist = data.systemReminders;
             const allowedNames = allowlist ? new Set(allowlist.map((e) => e.name)) : null;
             const sessionAllowlist = session.reminderAllowlist;
+            const sessionDenylist = session.reminderDenylist;
             const namedProviders = baseProviders.filter((np) => {
                 const name = stripProviderSuffix(np.name);
                 if (allowedNames && !allowedNames.has(name))
+                    return false;
+                if (sessionDenylist?.has(name))
                     return false;
                 return !sessionAllowlist || sessionAllowlist.has(name);
             });

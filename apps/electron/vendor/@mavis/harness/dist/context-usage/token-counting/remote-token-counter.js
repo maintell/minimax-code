@@ -22,19 +22,21 @@
  * Transient failures receive bounded backoff; all fallbacks stay local.
  */
 import { estimateMessagesTokens, estimateSystemPromptAndToolTokens } from './token-estimator.js';
-import { RemoteTokenCounterFailures } from './remote-token-counter-failures.js';
+import { RemoteTokenCounterFailures, } from './remote-token-counter-failures.js';
 import { DEFAULT_REMOTE_TOKEN_COUNTER_ADAPTERS, resolveRemoteTokenCounterAdapter, } from '../token-counter-adapters/registry.js';
 import { contextUsageDiagnostics as logger } from '../context-usage-diagnostics.js';
 const DEFAULT_TIMEOUT_MS = 3_000;
 const BODY_PREVIEW_LIMIT = 500;
 export class HttpRemoteTokenCounter {
     timeoutMs;
+    customFetchFn;
     fetchFn;
     adapters;
     failures;
     resolvedFailureScopes = new Map();
     constructor(opts = {}) {
         this.timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+        this.customFetchFn = opts.fetchFn;
         this.fetchFn = opts.fetchFn ?? fetch;
         this.adapters = opts.adapters ?? DEFAULT_REMOTE_TOKEN_COUNTER_ADAPTERS;
         this.failures = new RemoteTokenCounterFailures(opts.nowMs);
@@ -49,7 +51,7 @@ export class HttpRemoteTokenCounter {
         if (shouldSkipRemoteCounting(ctx, adapter))
             return estimate('inline_media_unprepared');
         const scope = this.failures.scope(ctx, adapter.id);
-        const fallbackReason = this.failures.fallbackReason(this.resolvedFailureScopes.get(scope) ?? scope);
+        const fallbackReason = this.failures.fallbackReason(this.resolvedFailureScopes.get(scope.credential) ?? scope);
         if (fallbackReason)
             return estimate(fallbackReason);
         return this.countRemote({ ctx, adapter, estimate, scope });
@@ -69,11 +71,12 @@ export class HttpRemoteTokenCounter {
                 return estimate('counter_unavailable');
             request = { ...builtRequest, adapter };
             scope = this.failures.scope(ctx, adapter.id, request.url);
-            this.resolvedFailureScopes.set(input.scope, scope);
+            this.resolvedFailureScopes.set(input.scope.credential, scope);
             const fallbackReason = this.failures.fallbackReason(scope);
             if (fallbackReason)
                 return estimate(fallbackReason);
-            const response = await this.fetchFn(request.url, {
+            const effectiveFetch = this.customFetchFn ?? ctx.fetchFn ?? this.fetchFn;
+            const response = await effectiveFetch(request.url, {
                 method: 'POST',
                 headers: request.headers,
                 body: JSON.stringify(request.body),
@@ -84,12 +87,8 @@ export class HttpRemoteTokenCounter {
                 request,
                 estimate,
             });
-            if (!ctx.signal?.aborted) {
-                if (result.source === 'remote')
-                    this.failures.succeeded(scope);
-                else
-                    this.failures.failed(scope, response.status, response.headers.get('retry-after'));
-            }
+            if (!ctx.signal?.aborted)
+                this.recordResponse(scope, result, response);
             return result;
         }
         catch (err) {
@@ -100,6 +99,14 @@ export class HttpRemoteTokenCounter {
         }
         finally {
             clearTimeout(timer);
+        }
+    }
+    recordResponse(scope, result, response) {
+        if (result.source === 'remote') {
+            this.failures.succeeded(scope);
+        }
+        else {
+            this.failures.failed(scope, response.status, response.headers.get('retry-after'));
         }
     }
 }

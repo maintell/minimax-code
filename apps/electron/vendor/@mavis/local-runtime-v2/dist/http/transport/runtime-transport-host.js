@@ -87,6 +87,7 @@ export function createRuntimeTransportHost(options) {
             warn,
             coalesceIntervalMs,
             maxFrameBytes,
+            waitForOutputCapacity: options.waitForOutputCapacity,
         });
     }
     return {
@@ -147,7 +148,8 @@ export function createRuntimeTransportHost(options) {
             return inFlight.size;
         },
         blockingRequestCount() {
-            return [...inFlight.values()].filter((entry) => !entry.deliveryOnly).length;
+            return [...inFlight.values()].filter((entry) => !entry.deliveryOnly && !entry.awaitingWire)
+                .length;
         },
     };
 }

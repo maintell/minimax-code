@@ -374,6 +374,14 @@ export function parseDeliverAssetsContent(content, options = {}) {
     const normalizedContent = hasNormalizableAssetMarkup(recoveredContent)
         ? normalizeInternalAssetMarkup(recoveredContent)
         : recoveredContent;
+    // Every asset tag below contains one of these names, and masking protected ranges only
+    // blanks characters. Text without them has no asset markup, so skip the Markdown parse
+    // that masking needs.
+    if (!normalizedContent.includes('deliver-assets') &&
+        !normalizedContent.includes('deliver_assets') &&
+        !normalizedContent.includes('<media')) {
+        return [{ type: 'text', content: normalizedContent }];
+    }
     const searchableContent = maskMarkdownProtectedRanges(normalizedContent);
     const hasDeliverAssets = (() => {
         DELIVER_ASSETS_TAG_RE.lastIndex = 0;

@@ -1,21 +1,30 @@
 import { defineRuntimeTool, } from '@mavis/agent-runtime';
+import { isCoordinatorAgent, readTrustedAgentProfileCoordination, } from '@mavis/shared/agent-coordination';
 import { getPluginPreparationReadiness, PLUGIN_PREPARATION_READY_OPTION_ID, PLUGIN_PREPARATION_STEP_ID, QUESTIONNAIRE_TTL_MS, } from '@mavis/shared/questionnaire';
 import { createInternalTurnId } from '@mavis/shared/turn-identity';
 import { InstalledPluginSource, PluginInstallationPolicy, } from '@mavis/thrift-gen/generated/desktop-service/types';
 import { Type } from '@sinclair/typebox';
 import { Value } from '@sinclair/typebox/value';
 import { pluginPreparationToolInput, readPluginPreparation, } from '../../service/questionnaire/index.js';
-import { ownsElectronRuntimeCapabilities } from '../agent/runtime-browser-use-composition.js';
+import { ownsDesktopConversationCapabilities } from '../agent/runtime-browser-use-composition.js';
 import { createPluginMarketplaceSearch, } from './plugin-marketplace-search.js';
 const SEARCH_TOOL = 'search_plugins';
 const REQUEST_TOOL = 'request_plugin';
 const MAX_CARDS_PER_TURN = 2;
+function isCoordinator(context) {
+    return isCoordinatorAgent(readTrustedAgentProfileCoordination(context.agentConfig.agent_profile));
+}
+function isBackgroundCoordinatorTurn(context) {
+    return isCoordinator(context) && context.directUserInput !== true;
+}
+const BACKGROUND_CARD_INSTRUCTION = 'Plugin setup cards require a direct user request in this conversation; this turn came from a background update or a channel such as IM, where no card can be shown. If the user asked for work that needs this plugin, tell them in words that it must be installed or enabled from the plugin marketplace in the desktop app, and do not assign work that depends on it yet. Otherwise continue without a card.';
+const BUNNY_ROUTING_PROMPT = 'When the user asks you to work in a named service, check its plugin here before delegating. For example, for “帮我搜集今天的飞书消息”, search_plugins for 飞书. If the matching official plugin is recommendable and needs setup, call request_plugin in this conversation and wait for setup before assigning the dependent work. If it is not ready and search_plugins returns recommendable: false (for example the request came through IM, where cards cannot show), tell the user in words to set it up from the plugin marketplace in the desktop app, and do not assign the dependent work yet. If ready, assign the task using the plugin. For Feishu, the worker should follow its login flow if the account needs authorization; plugin installation alone does not establish account access. Offer only the plugin needed for the user’s request. A brand mention or a worker report alone does not call for a card.';
 /**
  * Desktop composition: Electron-owned runtimes get the recommendation
  * extension, and the single owned-action slot is shared with Plan by mode.
  */
 export function composeDesktopPluginRecommendation(input) {
-    if (!ownsElectronRuntimeCapabilities(input.runtimeOwnerKind)) {
+    if (!ownsDesktopConversationCapabilities(input.runtimeOwnerKind)) {
         return { extensions: [], questionnaires: input.questionnaires };
     }
     const owner = createPluginRecommendation(input);
@@ -103,12 +112,13 @@ function createPluginRecommendation(input) {
         const records = await input.questionnaires.createService().listPluginPreparations(sessionId);
         return summarizePreparations(records, nowMs());
     }
-    const search = createSearchTool({
+    // A coordinator turn that cannot show a card reports recommendable: false, same as the switch.
+    const createSearch = (assembly) => createSearchTool({
         searchMarketplace,
         officialDetail,
         sessionStates,
         dismissedPlugins,
-        recommendationEnabled,
+        recommendationEnabled: () => recommendationEnabled() && !isBackgroundCoordinatorTurn(assembly),
     });
     const enabledAtTurnStart = new WeakMap();
     const requestDeps = {
@@ -155,7 +165,7 @@ function createPluginRecommendation(input) {
         id: 'plugin-recommendation',
         description: 'Desktop official plugin discovery and inline preparation cards.',
         init(api) {
-            api.registerTool(async (context) => (await exposesDiscovery(context)) ? withGuidance(search, context) : null);
+            api.registerTool(async (context) => (await exposesDiscovery(context)) ? withGuidance(createSearch(context), context) : null);
             api.registerTool(async (context) => {
                 if (!(await exposesDiscovery(context)) || !recommendationEnabled())
                     return null;
@@ -173,12 +183,14 @@ function createPluginRecommendation(input) {
             api.contributeSystemPrompt(async (context) => {
                 if (!(await exposesDiscovery(context)))
                     return null;
-                return recommendationEnabled() ? ROUTING_PROMPT : SEARCH_ONLY_ROUTING_PROMPT;
+                if (!recommendationEnabled())
+                    return SEARCH_ONLY_ROUTING_PROMPT;
+                return isCoordinator(context) ? BUNNY_ROUTING_PROMPT : ROUTING_PROMPT;
             });
             api.registerReminderProvider({
                 name: 'plugin-recommendation-state',
                 compute: async (context) => {
-                    if (!(await exposesDiscovery(context)))
+                    if (isBackgroundCoordinatorTurn(context) || !(await exposesDiscovery(context)))
                         return null;
                     const states = [...(await sessionStates(context.sessionId))].filter(([, entry]) => entry.state !== 'none');
                     if (states.length === 0)
@@ -231,25 +243,52 @@ function createPluginPreparationHandler(input, officialDetail) {
 /**
  * request_plugin steps 2–5: recommendable, then a pending card is reused
  * (no further checks), then declined (unless user_requested), then the
- * per-reply card limit. Throws a model-readable reason on rejection.
+ * per-reply card limit. Returns the model-readable reason when no card may be offered.
  */
-function assertRequestAdmissible(input) {
+function requestNotOffered(input) {
     if (!input.switchEnabled) {
-        throw new Error("No card was shown: plugin recommendation cards were just turned off in the user settings. Do not retry. Report the plugin's actual readiness from search_plugins in plain words; if it is not ready, say it can be set up from the plugin marketplace.");
+        return {
+            reason: 'cards_off',
+            instruction: "No card was shown: plugin recommendation cards were just turned off in the user settings. Do not retry. Report the plugin's actual readiness from search_plugins in plain words; if it is not ready, say it can be set up from the plugin marketplace.",
+        };
     }
     if (!isRecommendable(input.summary, input.dismissed, true)) {
-        throw new Error(input.dismissed.has(input.summary.name)
-            ? 'No card was shown: the user turned off recommendations for this plugin. user_requested cannot override it. Do not retry. Report its actual readiness from search_plugins in plain words; if it is not ready, say it can be set up from the plugin marketplace.'
-            : 'No card was shown: this plugin cannot be offered as a card. user_requested cannot override it. Do not retry. Report its actual readiness from search_plugins in plain words; if it is not ready, say it can be set up from the plugin marketplace. Do not mention recommendation settings.');
+        return input.dismissed.has(input.summary.name)
+            ? {
+                reason: 'plugin_dismissed',
+                instruction: 'No card was shown: the user turned off recommendations for this plugin. user_requested cannot override it. Do not retry. Report its actual readiness from search_plugins in plain words; if it is not ready, say it can be set up from the plugin marketplace.',
+            }
+            : {
+                reason: 'not_recommendable',
+                instruction: 'No card was shown: this plugin cannot be offered as a card. user_requested cannot override it. Do not retry. Report its actual readiness from search_plugins in plain words; if it is not ready, say it can be set up from the plugin marketplace. Do not mention recommendation settings.',
+            };
     }
     if (input.current?.state === 'pending')
-        return;
+        return undefined;
     if (input.current?.state === 'declined' && !input.userRequested) {
-        throw new Error('The user declined this plugin in this conversation. Do not recommend it again unless their latest message explicitly asks for it; then retry with user_requested: true.');
+        return {
+            reason: 'declined',
+            instruction: 'No card was shown: the user declined this plugin in this conversation. Do not recommend it again unless their latest message explicitly asks for it; then retry with user_requested: true.',
+        };
     }
     if (input.turnCards >= MAX_CARDS_PER_TURN) {
-        throw new Error('This reply already offers two plugin cards. Do not offer more; continue with the answer.');
+        return {
+            reason: 'card_limit',
+            instruction: 'No card was shown: this reply already offers two plugin cards. Do not offer more; continue with the answer.',
+        };
     }
+    return undefined;
+}
+function notOfferedResult(pluginName, notOffered) {
+    return {
+        ...jsonResult(REQUEST_TOOL, {
+            status: 'not_offered',
+            reason: notOffered.reason,
+            ...(pluginName ? { plugin_name: pluginName } : {}),
+            instruction: notOffered.instruction,
+        }),
+        details: { card_offered: false, not_offered_reason: notOffered.reason },
+    };
 }
 function createSearchTool(deps) {
     return defineRuntimeTool({
@@ -395,6 +434,32 @@ function jsonResult(toolName, value) {
     const text = JSON.stringify(value);
     return { tool_name: toolName, text, content: [{ type: 'text', text }], details: {} };
 }
+/**
+ * Steps 2–5 outcome before any card is created: a not-offered result, the
+ * still-open card to reuse, or undefined when a new card may be offered.
+ */
+function admissionResult(input) {
+    const notOffered = requestNotOffered(input);
+    if (notOffered)
+        return notOfferedResult(input.pluginName, notOffered);
+    if (input.current?.state !== 'pending')
+        return undefined;
+    return jsonResult(REQUEST_TOOL, {
+        status: 'pending',
+        already_pending: true,
+        request_id: input.current.requestId,
+        plugin_name: input.pluginName,
+        instruction: 'An earlier card for this plugin is still open in the reply where it was offered. Do not create another or remind the user to choose. If part of the task waits on this plugin, you may say so in one plain sentence. Do not tell the user what to click or name buttons, do not place the card in this reply, mention plugin_name/readiness/recommendable or IDs, or imply the plugin is already prepared or connected. Respond to the latest message.',
+    });
+}
+/** A background or channel turn cannot show a card; the model is told to answer in words. */
+function backgroundTurnResult(args) {
+    const requested = args?.plugin_name;
+    return notOfferedResult(typeof requested === 'string' ? requested.trim() : undefined, {
+        reason: 'background_turn',
+        instruction: BACKGROUND_CARD_INSTRUCTION,
+    });
+}
 function createRequestPluginTool(deps, assembly) {
     return defineRuntimeTool({
         name: REQUEST_TOOL,
@@ -402,6 +467,8 @@ function createRequestPluginTool(deps, assembly) {
         schema: RequestSchema,
         description: 'Offer one official plugin the current need justifies, as an optional inline setup card in this reply (Install / Enable / Connect and Not now). It installs or authorizes nothing and does not block the conversation. Call it directly; never ask about installation through ask_user. Do not repeat a pending card or re-offer a declined plugin.',
         execute: async (context, args, signal) => {
+            if (isBackgroundCoordinatorTurn(assembly))
+                return backgroundTurnResult(args);
             if (!Value.Check(RequestSchema, args) || !args.reason.trim()) {
                 throw new Error('Invalid plugin request: plugin_name and reason are required.');
             }
@@ -413,23 +480,17 @@ function createRequestPluginTool(deps, assembly) {
             // 2–5. Recommendable, pending reuse, declined, per-reply limit.
             const states = await deps.sessionStates(context.sessionId);
             const current = states.get(pluginName);
-            assertRequestAdmissible({
+            const early = admissionResult({
                 summary: detail.summary,
                 dismissed: deps.dismissedPlugins(),
                 current,
                 userRequested: args.user_requested === true,
                 turnCards: countTurnCards(states, context.turnId),
                 switchEnabled: deps.recommendationEnabled(),
+                pluginName,
             });
-            if (current?.state === 'pending') {
-                return jsonResult(REQUEST_TOOL, {
-                    status: 'pending',
-                    already_pending: true,
-                    request_id: current.requestId,
-                    plugin_name: pluginName,
-                    instruction: 'An earlier card for this plugin is still open in the reply where it was offered. Do not create another or remind the user to choose. If part of the task waits on this plugin, you may say so in one plain sentence. Do not tell the user what to click or name buttons, do not place the card in this reply, mention plugin_name/readiness/recommendable or IDs, or imply the plugin is already prepared or connected. Respond to the latest message.',
-                });
-            }
+            if (early)
+                return early;
             // 6. Already usable: no card.
             if (getPluginPreparationReadiness(detail, requiredApps) === 'ready') {
                 return readyPluginResult(deps, assembly, pluginName);

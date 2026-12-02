@@ -2,17 +2,19 @@ import { CONTEXT_USAGE_COMPONENT_KINDS, } from '@mavis/agent-core/protocol';
 import { SEGMENT_COMPACTION_TIMEOUT } from './contracts.js';
 import { readBackgroundSegment, readSegmentCheckpointPlan, segmentPlanFields, timeSegmentCompactionWait, } from './segment-checkpoint-plan.js';
 import { copyCanonicalHistoryForPiCompatibility, validateCanonicalHistoryMessages, } from '../history/canonical-history-validation.js';
-import { captureSemanticSnapshot } from '../history/semantic-identity.js';
+import { captureSemanticSnapshot, detachJsonValue } from '../history/semantic-identity.js';
 import { recordSharedPrefixFallbackBestEffort } from './checkpoint-request-shape.js';
+import { modelKey } from './model/compaction-model-plan.js';
+import { automaticAttemptInput, planAutomaticCompactionModel, } from './model/automatic-compaction-model.js';
 import { recordCheckpointAttemptBestEffort } from './diagnostics/checkpoint-attempt.js';
 import { logCheckpointGeneratedBestEffort } from './diagnostics/checkpoint-generated.js';
-import { logCompactionFailureBestEffort } from './diagnostics/compaction-failure.js';
+import { compactionFailureDisplay, logCompactionFailureBestEffort, } from './diagnostics/compaction-failure.js';
 import { recordHistoryRepairBestEffort } from './diagnostics/history-repair.js';
-import { compactionTokenUsageMetadata, createCompactionTokenUsageAccumulator, readCompactionTokenUsage, } from './token-usage.js';
+import { compactionTokenUsageMetadata, createCompactionTokenUsageAccumulator, persistedCompactionTokenUsage, readCompactionTokenUsage, rememberCompactionModelRole, } from './token-usage.js';
 export { createCompactionTokenUsageAccumulator, readCompactionTokenUsage } from './token-usage.js';
 export { recordCheckpointAttemptBestEffort } from './diagnostics/checkpoint-attempt.js';
 export { logCheckpointGeneratedBestEffort } from './diagnostics/checkpoint-generated.js';
-export { logCompactionFailureBestEffort } from './diagnostics/compaction-failure.js';
+export { compactionFailureDisplay, logCompactionFailureBestEffort, } from './diagnostics/compaction-failure.js';
 export { recordHistoryRepairBestEffort } from './diagnostics/history-repair.js';
 // Mark fire-and-forget deliveries as consumed without retaining a pending
 // observer forever. `deliverObservation` catches both sync and async failures.
@@ -118,6 +120,11 @@ export function createAutomaticContextCompactionHook(dependencies, context, leas
         const attemptId = attempts.create(trustedContext, leaseId, input.phase);
         const attemptState = { started: false, quiet: false };
         const providerTokenUsage = createCompactionTokenUsageAccumulator();
+        // Checkpoint observers log the physical route key the request actually went to; the failure
+        // log and failure card keep the configured key selected for this attempt (or the Turn's key
+        // without a dedicated model), matching the manual path even when an OAuth provider runs it
+        // under a different runtime key.
+        let attemptModel = modelKey(input.model);
         let awaitingHistoryCommit = false;
         const startAttempt = async () => {
             if (attemptState.started)
@@ -184,44 +191,54 @@ export function createAutomaticContextCompactionHook(dependencies, context, leas
                     result: { status: 'unchanged', reason: 'nothing-to-compact' },
                 });
             }
-            const messages = captureSemanticSnapshot(input.messages).value;
-            const result = captureContextCompactionResult(await dependencies.automatic.compactBeforeLlm({
-                ...automaticInput,
-                messages,
-            }, {
-                onStarted: startAttempt,
-                onCheckpointGenerated: (metadata) => {
-                    attemptState.checkpoint = logCheckpointGeneratedBestEffort(options.logger, {
-                        context: trustedContext,
-                        attemptId,
-                        phase: input.phase,
-                        thinkingLevel: input.thinkingLevel,
-                        checkpoint: metadata,
-                    });
-                },
-                onCheckpointAttemptSettled: (metadata) => recordCheckpointAttemptBestEffort(options.logger, dependencies.metricsClient, {
+            const messages = captureCompactionMessagesSnapshot(input.messages);
+            const turnInput = { ...automaticInput, messages };
+            // A segment (Bunny) Turn always compacts with the conversation model (spec 10.4): its
+            // rebuild is a recovery of the request it is already sending, not a separate summary,
+            // so the decision is not even made. Otherwise it is synchronous: the compactor must
+            // still be reached before this hook's first await, so the borrowed History stays
+            // detached, and only a configured dedicated model adds an await.
+            const modelPlan = options.segmentTurn
+                ? undefined
+                : planAutomaticCompactionModel({
+                    dependencies,
+                    options,
                     context: trustedContext,
                     attemptId,
                     phase: input.phase,
-                    thinkingLevel: input.thinkingLevel,
-                    checkpoint: metadata,
-                }),
-                onCheckpointSharedPrefixFallback: (reason) => recordSharedPrefixFallbackBestEffort(options.logger, dependencies.metricsClient, {
+                    turnModel: input.model,
+                    ...(input.cacheRetention === undefined ? {} : { cacheRetention: input.cacheRetention }),
+                    messages,
+                });
+            // One compaction, one attempt: a dedicated model that cannot finish it fails this
+            // compaction rather than handing it to the conversation model. The input is resolved
+            // without an await unless a dedicated binding has to be, so an install without one still
+            // reaches its compactor before this hook's first await.
+            const result = await runAutomaticCompactionAttempt({
+                dependencies,
+                options,
+                context: trustedContext,
+                attemptId,
+                phase: input.phase,
+                turnModel: input.model,
+                compactionInput: automaticAttemptInput({
+                    dependencies,
+                    options,
                     context: trustedContext,
-                    attemptId,
-                    phase: input.phase,
-                    api: input.model.api,
-                    reason,
+                    turnInput,
+                    plan: modelPlan,
+                    // Set before the binding is resolved, so a dedicated model that cannot be resolved
+                    // fails with the role of the model this compaction wanted.
+                    onModelSelected: (selectedModel) => {
+                        attemptModel = selectedModel;
+                        providerTokenUsage.setModelRole('dedicated');
+                    },
                 }),
-                onHistoryRepaired: (repair) => recordHistoryRepairBestEffort(options.logger, dependencies.metricsClient, {
-                    context: trustedContext,
-                    attemptId,
-                    phase: input.phase,
-                    repair,
-                }),
-                onProviderRequestSettled: providerTokenUsage.observe,
-                getProviderTokenUsage: providerTokenUsage.snapshot,
-            }), messages.length);
+                attemptState,
+                startAttempt,
+                providerTokenUsage,
+                messageCount: messages.length,
+            });
             const decision = resolveAutomaticCompactionResult({
                 dependencies,
                 context: trustedContext,
@@ -231,41 +248,28 @@ export function createAutomaticContextCompactionHook(dependencies, context, leas
                 result,
             });
             awaitingHistoryCommit = decision.type === 'replaceMessages';
+            // The metric labels the tokens with the model that sent them; the role never becomes part
+            // of the replacement metadata the commit persists.
+            if (decision.type === 'replaceMessages') {
+                rememberCompactionModelRole(attemptId, providerTokenUsage.role());
+            }
             return decision;
         }
         catch (error) {
-            if (error instanceof AutomaticContextCompactionDeferredError) {
-                return { type: 'skip', reason: 'context_compaction_deferred_by_plugin_hook' };
-            }
-            if (error instanceof AutomaticContextCompactionHookAbortError) {
-                return { type: 'abort', reason: error.message };
-            }
-            if (!attemptState.started && input.signal?.aborted) {
-                return { type: 'skip', reason: 'context_compaction_aborted_before_start' };
-            }
-            const timedOut = ranOutOfTime(deadline, input.signal);
-            logCompactionFailureBestEffort(options.logger, {
+            return await automaticCompactionFailure({
+                error,
+                dependencies,
+                options,
                 context: trustedContext,
                 attemptId,
                 phase: input.phase,
                 thinkingLevel: input.thinkingLevel,
-                checkpoint: attemptState.checkpoint,
-                error,
+                attemptState,
+                model: attemptModel,
+                deadline,
+                signal: input.signal,
+                providerTokenUsage,
             });
-            const lifecycle = await captureFailure(() => dependencies.lifecycle.failCommittedHistory({
-                context: trustedContext,
-                attemptId,
-                error,
-                ...(attemptState.quiet ? { display: false } : {}),
-            }));
-            observeCompactionBestEffort(dependencies.observer, {
-                context: trustedContext,
-                attemptId,
-                status: compactionFailureStatus(input.signal, attemptState.checkpoint),
-                reason: describeUnknownError(error),
-                ...compactionTokenUsageMetadata(providerTokenUsage.snapshot()),
-            });
-            return failedCompactionDecision(timedOut, lifecycle.failed);
         }
         finally {
             endAutomaticCompactionBarrier(dependencies.barrier, trustedContext, attemptId, awaitingHistoryCommit);
@@ -276,7 +280,151 @@ export function createAutomaticContextCompactionHook(dependencies, context, leas
     // A segment (Bunny) Turn: how long the request was held for a compaction it had to wait for.
     return timeSegmentCompactionWait(dependencies.metricsClient, decide);
 }
+/**
+ * One automatic checkpoint attempt on the model the decision picked, and nothing else: a
+ * dedicated model that cannot finish it fails this compaction rather than handing it to the
+ * Turn's model.
+ */
+async function runAutomaticCompactionAttempt(input) {
+    // Resolved without an await unless a dedicated binding is still being prepared.
+    const compactionInput = isThenable(input.compactionInput)
+        ? await input.compactionInput
+        : input.compactionInput;
+    const requestedModel = compactionInput.checkpointModel?.model ?? input.turnModel;
+    const requestModel = modelKey(requestedModel);
+    return captureContextCompactionResult(await input.dependencies.automatic.compactBeforeLlm(compactionInput, automaticCompactionHooks({
+        dependencies: input.dependencies,
+        options: input.options,
+        context: input.context,
+        attemptId: input.attemptId,
+        phase: input.phase,
+        // The level the checkpoint request actually carries, which is the dedicated model's own
+        // when one runs it.
+        thinkingLevel: compactionInput.thinkingLevel,
+        // The protocol of the model the checkpoint request actually went to.
+        api: requestedModel.api,
+        requestModel,
+        attemptState: input.attemptState,
+        startAttempt: input.startAttempt,
+        providerTokenUsage: input.providerTokenUsage,
+    })), input.messageCount);
+}
+function isThenable(value) {
+    return typeof value.then === 'function';
+}
+/** The checkpoint observers of one automatic compaction; each is best effort. */
+function automaticCompactionHooks(input) {
+    const { dependencies, options, context, attemptId, phase, requestModel } = input;
+    const facts = {
+        context,
+        attemptId,
+        phase,
+        thinkingLevel: input.thinkingLevel,
+    };
+    return {
+        onStarted: input.startAttempt,
+        onCheckpointGenerated: (metadata) => {
+            input.attemptState.checkpoint = logCheckpointGeneratedBestEffort(options.logger, {
+                ...facts,
+                checkpoint: metadata,
+                model: requestModel,
+            });
+        },
+        onCheckpointAttemptSettled: (metadata) => {
+            recordCheckpointAttemptBestEffort(options.logger, dependencies.metricsClient, {
+                ...facts,
+                checkpoint: metadata,
+                model: requestModel,
+            });
+        },
+        onCheckpointSharedPrefixFallback: (reason) => recordSharedPrefixFallbackBestEffort(options.logger, dependencies.metricsClient, {
+            context,
+            attemptId,
+            phase,
+            api: input.api,
+            reason,
+        }),
+        onHistoryRepaired: (repair) => recordHistoryRepairBestEffort(options.logger, dependencies.metricsClient, {
+            context,
+            attemptId,
+            phase,
+            repair,
+        }),
+        onProviderRequestSettled: (event) => input.providerTokenUsage.observe(event),
+        getProviderTokenUsage: input.providerTokenUsage.snapshot,
+    };
+}
+/**
+ * What one failed automatic attempt decides. A PreCompact hook that deferred or stopped the
+ * compaction, and a stop that arrived before the attempt started, are the caller's own
+ * outcomes rather than failures; anything else fails open after the Host recorded it.
+ */
+async function automaticCompactionFailure(input) {
+    const { error, dependencies, options, context, attemptId, phase, attemptState } = input;
+    if (error instanceof AutomaticContextCompactionDeferredError) {
+        return { type: 'skip', reason: 'context_compaction_deferred_by_plugin_hook' };
+    }
+    if (error instanceof AutomaticContextCompactionHookAbortError) {
+        return { type: 'abort', reason: error.message };
+    }
+    if (!attemptState.started && input.signal?.aborted) {
+        return { type: 'skip', reason: 'context_compaction_aborted_before_start' };
+    }
+    const timedOut = ranOutOfTime(input.deadline, input.signal);
+    logCompactionFailureBestEffort(options.logger, {
+        context,
+        attemptId,
+        phase,
+        thinkingLevel: input.thinkingLevel,
+        checkpoint: attemptState.checkpoint,
+        model: input.model,
+        error,
+    });
+    const failure = compactionFailureDisplay(error, input.model);
+    const lifecycle = await captureFailure(() => dependencies.lifecycle.failCommittedHistory({
+        context,
+        attemptId,
+        error,
+        ...(failure === undefined ? {} : { failure }),
+        ...(attemptState.quiet ? { display: false } : {}),
+    }));
+    observeCompactionBestEffort(dependencies.observer, {
+        context,
+        attemptId,
+        status: compactionFailureStatus(input.signal, attemptState.checkpoint),
+        reason: describeUnknownError(error),
+        ...compactionTokenUsageMetadata(persistedCompactionTokenUsage(input.providerTokenUsage.snapshot())),
+        // Which model billed the attempt travels beside the totals; a subscriber sees the totals alone.
+        modelRole: input.providerTokenUsage.role(),
+    });
+    return failedCompactionDecision(timedOut, lifecycle.failed);
+}
 /** The default ladder ran past its deadline, not into the user's stop. */
+/**
+ * Matches `turn-commit-pipeline`'s JSON round-trip normalization so non-plain class
+ * instances (e.g. an Error subclass placed into in-memory `toolResult.details`)
+ * degrade to plain JSON objects instead of failing same-turn automatic compaction.
+ */
+const NON_PLAIN_SEMANTIC_MESSAGE = 'Semantic identity values must contain only plain objects and arrays.';
+function captureCompactionMessagesSnapshot(messages) {
+    try {
+        return captureSemanticSnapshot(messages).value;
+    }
+    catch (error) {
+        if (!(error instanceof TypeError) || error.message !== NON_PLAIN_SEMANTIC_MESSAGE) {
+            throw error;
+        }
+        return captureSemanticSnapshot(normalizeCompactionMessages(messages)).value;
+    }
+}
+function normalizeCompactionMessages(messages) {
+    try {
+        return detachJsonValue(messages);
+    }
+    catch {
+        throw new TypeError('Compaction messages must be JSON-serializable.');
+    }
+}
 function ranOutOfTime(deadline, signal) {
     return deadline?.aborted === true && signal?.aborted !== true;
 }
@@ -434,7 +582,9 @@ function validateHmidOverflowRecovery(snapshot) {
 }
 export function createCompactionReplaceMetadata(result, phase, attemptId) {
     const contextUsage = readPostCompactionContextUsage(result.contextUsage);
-    const tokenUsage = readCompactionTokenUsage(result.tokenUsage);
+    // The replace metadata is persisted and reaches the Desktop; which model ran the checkpoint
+    // is a log and metric fact, so it never becomes part of the conversation's record.
+    const tokenUsage = persistedCompactionTokenUsage(readCompactionTokenUsage(result.tokenUsage));
     return captureSemanticSnapshot({
         compactionAttemptId: attemptId,
         replacementId: result.compactionId,

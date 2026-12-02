@@ -1,12 +1,16 @@
 import { sanitizeScreenCapturePayload } from "./screen-capture";
 import { readFileSync, existsSync, renameSync, unlinkSync, statSync, writeFileSync, mkdirSync, appendFileSync } from "node:fs";
 import { sanitizeBrowserTelemetryPayload } from "./browser-telemetry-sanitizer";
+import { BROWSER_RECORDED_RENDERER_BACKENDS } from "@mavis/shared/browser-telemetry";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { app, ipcMain } from "electron";
 import { IPC_CHANNELS } from "../../config/constants";
+import { isPackagedLaunchSmokeEnabled } from "../../config/packaged-launch-smoke";
 import { boundFailureDetail } from "./failure-detail";
 import { sanitizeWorkspaceIndexingPayload } from "./workspace-indexing";
+import { MINIAPP_CREATION_STATE_EVENT, sanitizeMiniAppCreationPayload } from "./miniapp-creation";
+import { MINIAPP_DEPRECATED_API_EVENT, sanitizeMiniAppDeprecatedApiPayload } from "./miniapp-deprecated-api";
 import { AUTH_REFRESH_SUMMARY_EVENT, sanitizeAuthRefreshSummaryPayload } from "./auth-refresh-summary";
 import logger from "../../utils/logger";
 import { setupElectronStartupPerformanceIPC } from "./startup-performance";
@@ -237,6 +241,12 @@ function sanitizeGenericProbePayload(eventName, payload) {
     if (eventName === 'workspace_indexing.state') {
         return { ...safeCommonMetadata(payload), ...sanitizeWorkspaceIndexingPayload(payload) };
     }
+    if (eventName === MINIAPP_CREATION_STATE_EVENT) {
+        return { ...safeCommonMetadata(payload), ...sanitizeMiniAppCreationPayload(payload) };
+    }
+    if (eventName === MINIAPP_DEPRECATED_API_EVENT) {
+        return { ...safeCommonMetadata(payload), ...sanitizeMiniAppDeprecatedApiPayload(payload) };
+    }
     if (eventName === AUTH_REFRESH_SUMMARY_EVENT) {
         return { ...safeCommonMetadata(payload), ...sanitizeAuthRefreshSummaryPayload(payload) };
     }
@@ -276,8 +286,8 @@ function sanitizeGenericProbePayload(eventName, payload) {
                 payload.crashed_app_instance_id.length <= MAX_CRASHED_APP_INSTANCE_ID_LENGTH
                 ? { crashed_app_instance_id: payload.crashed_app_instance_id }
                 : {}),
-            ...(payload.crashed_browser_backend === 'webview' ||
-                payload.crashed_browser_backend === 'web-contents-view'
+            ...(typeof payload.crashed_browser_backend === 'string' &&
+                BROWSER_RECORDED_RENDERER_BACKENDS.has(payload.crashed_browser_backend)
                 ? { crashed_browser_backend: payload.crashed_browser_backend }
                 : {}),
         };
@@ -499,6 +509,8 @@ export function getElectronObservabilityAppInstanceId() {
     return appInstanceId;
 }
 export function enqueueElectronObservabilityEvent(eventName, payload = {}, eventKind = 'action') {
+    if (isPackagedLaunchSmokeEnabled())
+        return;
     try {
         enqueuePreparedEvent(eventName, payload, eventKind);
     }
@@ -591,6 +603,8 @@ export function setupElectronObservabilityOutbox() {
     });
     ipcMain.handle(IPC_CHANNELS.OBSERVABILITY_GET_APP_INSTANCE_ID, () => appInstanceId);
     ipcMain.handle(IPC_CHANNELS.OBSERVABILITY_DRAIN_OUTBOX, (event) => {
+        if (isPackagedLaunchSmokeEnabled())
+            return [];
         // The drainer just proved its RUM pipeline is ready; make it the live
         // delivery target until a newer drainer appears or it goes away.
         const sender = event?.sender;

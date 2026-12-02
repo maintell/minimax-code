@@ -1,7 +1,8 @@
+import { createMiniAppSuggestionAccountPreference, initializeMiniAppSuggestion, } from '../../service/miniapp-suggestion/index.js';
 import { composeLocalSandboxService, } from '../../service/sandbox/index.js';
 import { ownsElectronRuntimeCapabilities } from '../agent/runtime-browser-use-composition.js';
 import { createMiniAppControlExtension, createPptPreviewExtension, wrapUpExtension, } from '@mavis/agent-extension';
-import { isBunnyEnabledInConfig } from '@mavis/config';
+import { getConfig, isBunnyEnabledInConfig, updateLocalCompactionModel } from '@mavis/config';
 import { composeSessionPluginExtensionAuthoring } from './plugin-extension-authoring.js';
 import { isBunnyAgentName } from '@mavis/shared/agent-avatar';
 import { schedulesTargetMainConversation } from '@mavis/shared/agent-coordination';
@@ -15,13 +16,17 @@ import { composeRuntimeGlobalEventWriter } from '../events.js';
 import { settleInBackground, SkillEnabledState } from '../../service/plugin-system/index.js';
 import { resolvePluginServiceLogger } from './plugin-service-logger.js';
 import { LegacyCredentialMigrationReceipt } from '../../service/channel-system/index.js';
-import { ComposerSendBehaviorPreference, } from '../../service/session-system/index.js';
+import { ComposerSendBehaviorPreference, createComposerPreferences, } from '../../service/session-system/index.js';
+import { initializeSkillSystem } from '../../service/skill/index.js';
+import { initializeWorkShareService, } from '../../service/work-share/index.js';
 import { createLocalModelSystemConfigPort, resolveLocalRuntimeModelKey, } from '../../service/model-system/index.js';
 import { HostedCloudHandoffCapability, } from '../../service/session-handoff/index.js';
 import { initializeRuntimeWorkspaceServices, WorkspaceIndexingPolicy, } from '../../service/workspace/index.js';
 import { createProductionSessionComposition, } from './runtime-session-composition.js';
 import { scopeToCoordinatorSessions } from './coordinator-turn-scope.js';
 import { createHostSessionMiniAppLifecycle } from './miniapp-host.js';
+import { createMiniAppCreationRecommendation } from './miniapp-creation-recommendation.js';
+import { miniAppAccountId } from './miniapp-launchpad-application.js';
 import { createMemoryRecallAdmissionPolicy } from './memory-recall-admission.js';
 import { createWorktreeCleanedAdmissionPolicy } from './worktree-cleanup-admission.js';
 import { isPptPreviewPluginSkillEffective } from './ppt-preview-plugin-gate.js';
@@ -45,6 +50,18 @@ export function createRuntimeNormalExtensions(input) {
         dispatchQueue: input.dispatchQueue,
         nowMs: input.nowMs,
     });
+    const supportsMiniAppRecommendation = input.options.runtimeOwnerKind === 'electron' && input.miniApp.miniApp !== undefined;
+    const miniAppRecommendationEnabled = () => supportsMiniAppRecommendation && input.config().miniAppSuggestion?.enabled !== false;
+    const miniAppRecommendation = supportsMiniAppRecommendation
+        ? createMiniAppCreationRecommendation({
+            sessions: input.sessions,
+            enabled: miniAppRecommendationEnabled,
+            accountId: () => miniAppAccountId(input.options.compatibility.plugin.authContextGetter()),
+            store: initializeMiniAppSuggestion(input.options.db),
+            nowMs: input.nowMs,
+            logger: input.logger,
+        })
+        : undefined;
     // Office edits use source files; the workspace owns draft conflicts and refresh.
     return {
         extensions: [
@@ -58,9 +75,13 @@ export function createRuntimeNormalExtensions(input) {
             ...(miniAppLifecycle ? [createMiniAppControlExtension(miniAppLifecycle)] : []),
             ...composeSessionPluginExtensionAuthoring(input.options.runtimeOwnerKind, input.pluginExtension),
             ...recommendation.extensions,
-            ...(input.wrapUp ? [wrapUpExtension(input.wrapUp)] : []),
+            ...(miniAppRecommendation ? [miniAppRecommendation.extension] : []),
+            ...(input.wrapUp
+                ? [wrapUpExtension({ ...input.wrapUp, miniApp: miniAppRecommendation })]
+                : []),
             scopeToCoordinatorSessions(createBunnyAssetReadExtension(input.bunnyAssetRead), input.bunnyAssetRead.coordinators),
         ],
+        miniAppRecommendationEnabled,
         questionnaires: recommendation.questionnaires,
     };
 }
@@ -208,6 +229,7 @@ export function prepareRuntimeServices(options) {
         cliSunsetNotice,
         composerSendBehavior,
         v1: {
+            miniAppSuggestionAccountPreference: createMiniAppSuggestionAccountPreference(options.db, options),
             createBackgroundTaskRuntime: backgroundTasks.createRuntime,
             workspaceIndexing: { isEnabled: () => workspaceIndexingPolicy.isEnabled() },
             skillEnabledState,
@@ -216,6 +238,14 @@ export function prepareRuntimeServices(options) {
             composerSendBehavior: () => composerSendBehavior.get(),
         },
     };
+}
+/** Service-owned storage retention policies run by the owner Runtime after it becomes ready. */
+export function serviceRetentionPolicies(sessionSystem, prepared, inspector) {
+    return [
+        ...sessionSystem.storageRetentionPolicies,
+        ...(inspector?.manualCleanupPolicy ? [inspector.manualCleanupPolicy] : []),
+        ...(prepared ? [prepared.backgroundTasks.retention.policy] : []),
+    ];
 }
 /**
  * The Runtime's one managed-Skill receipt store. The composition root creates it
@@ -312,16 +342,41 @@ export function createRuntimeSessionComposition(input) {
     return createProductionSessionComposition({
         ...options,
         compatibility: options.compatibility.sessionV2,
+        taskSuggestionAccount: () => options.compatibility.plugin.authContextGetter()?.realUserID,
         goalHost: options.compatibility.goalHost,
         refreshOfficialModels: options.compatibility.modelProvider?.refreshOfficialModels,
         modelConfig: createLocalModelSystemConfigPort(options.compatibility.agentHost.preparation.configBuilder.config),
         ...dependencies,
     });
 }
-export function requirePreparedSkillState(options) {
+function requirePreparedSkillState(options) {
     if (!options.prepared)
         throw new Error('Runtime services must be prepared before Skill construction');
     return options.prepared.skillEnabledState;
+}
+export function initializeRuntimeSkillSystem(input, mcpRuntime, shareInstallations) {
+    return initializeSkillSystem({
+        ...input.options.compatibility.skillRuntime,
+        management: {
+            ...input.options.compatibility.skillRuntime.management,
+            reviewContent: input.safety.review,
+            shareInstallations,
+        },
+        enabledState: requirePreparedSkillState(input.options),
+        readMcpServerNames: () => mcpRuntime.readConfiguredServerNames(),
+    });
+}
+/** Work Share over the Plugin / Skill owners and the provenance store they already project. */
+export function initializeRuntimeWorkShare(input, plugin, skillSystem, shareInstallations) {
+    return initializeWorkShareService({
+        dataDir: input.options.dataDir,
+        installations: shareInstallations,
+        fetchImpl: input.options.compatibility.plugin.fetchImpl,
+        plugin: plugin.workShare,
+        skill: skillSystem.share,
+        nowMs: input.nowMs,
+        ...(input.options.logger ? { logger: input.options.logger } : {}),
+    });
 }
 /** One gate for the Next Step Box: the wrap_up tool and the lifecycle projection of its card. */
 export function isNextStepBoxEnabled(input) {
@@ -355,5 +410,39 @@ isSessionOwnedByScheduledTask) {
             }
         },
     };
+}
+/**
+ * config.yaml `compaction.model` and its level (`modelVariant`, `modelThinking`) for the
+ * Desktop settings row. The runtime reads the same values on every compaction, so a write
+ * applies to the next one without a restart.
+ */
+function createCompactionModelPreference() {
+    return {
+        read: () => {
+            let compaction;
+            try {
+                compaction = getConfig().compaction;
+            }
+            catch {
+                // An unreadable config shows as "follow the conversation model"; a compaction that
+                // needs a model it cannot resolve fails rather than using another one.
+                return undefined;
+            }
+            if (compaction.model === undefined)
+                return undefined;
+            return {
+                model: compaction.model,
+                ...(compaction.modelVariant === undefined ? {} : { variant: compaction.modelVariant }),
+                ...(compaction.modelThinking === undefined ? {} : { thinking: compaction.modelThinking }),
+            };
+        },
+        write: async (choice) => {
+            await updateLocalCompactionModel(choice ?? {});
+        },
+    };
+}
+/** The settings the Desktop reads and writes through the runtime: composer input and compaction model. */
+export function createRuntimePreferences(db) {
+    return { ...createComposerPreferences(db), compactionModel: createCompactionModelPreference() };
 }
 //# sourceMappingURL=runtime-services-composition.js.map

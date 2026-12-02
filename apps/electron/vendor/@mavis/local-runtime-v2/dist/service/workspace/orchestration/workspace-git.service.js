@@ -1,6 +1,6 @@
 import { basename } from 'node:path';
 import { observeGitRead } from '../git-read-observation.js';
-import { captureGitChangesBase, classifyWorkspacePathsIgnored, enrichGitChanges, getDefaultBranch, getGitBranches, listRecentGitBranches, searchGitBranches, getGitMetadata, isGitRepo, } from '../operations/changes.js';
+import { captureGitChangesBase, classifyWorkspacePathsIgnored, enrichGitChanges, getDefaultBranch, getGitBranches, listRecentGitBranches, searchGitBranches, getGitMetadata, isGitRepo, limitGitChangesFiles, } from '../operations/changes.js';
 import { getWorkspaceDiffContext, getWorkspaceFileDiff, listWorkspaceFileDiffs, } from '../operations/diffs.js';
 import { applyFileChangeAction, checkoutBranch, commit, commitAndPush, createBranch, push, saveWorkspaceFile, } from '../operations/mutations.js';
 import { createWorkspaceGitWorktree, listWorkspaceGitWorktrees } from '../operations/worktrees.js';
@@ -16,6 +16,7 @@ export class WorkspaceGitService {
     graphReader = new WorkspaceGitGraphReader();
     reviewSearchCache = new WorkspaceReviewSearchIndexCache();
     projectedChanges = new WeakMap();
+    boundedChanges = new WeakMap();
     projectedMetadata = new WeakMap();
     listRunningWorktreeDirs;
     constructor(options = {}) {
@@ -56,6 +57,20 @@ export class WorkspaceGitService {
             }
             return result;
         });
+    }
+    /**
+     * Changes as returned to clients: identical to {@link getChanges} except the
+     * `files` list is bounded (see `limitGitChangesFiles`). Internal consumers
+     * that need every path keep using {@link getChanges}.
+     */
+    async getChangesForResponse(workspace, mode, observer) {
+        const changes = await this.getChanges(workspace, mode, observer);
+        const cached = this.boundedChanges.get(changes);
+        if (cached)
+            return cached;
+        const bounded = limitGitChangesFiles(changes);
+        this.boundedChanges.set(changes, bounded);
+        return bounded;
     }
     async getMetadata(workspace) {
         const identity = await this.resolveSnapshotIdentity(workspace);

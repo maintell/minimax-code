@@ -212,11 +212,12 @@ export function registerApplicationLifecycleModules(kernel, dependencies) {
                 // does not require a token. Offline there is no login, so
                 // authenticatedAtStartup is false — but chat must still work.
                 const offline = await isOffline();
-                if (!authenticatedAtStartup && !offline)
+                if (!authenticatedAtStartup && !dependencies.warmupLocalRuntimeWhenSignedOut && !offline)
                     return;
                 void dependencies.prepareLocalRuntime().then((ready) => {
                     if (!ready)
                         dependencies.onLocalRuntimeWarmupFailed();
+                    dependencies.onLocalRuntimeWarmupSettled?.(ready);
                 });
             },
             onInitError: 'continue',
@@ -267,8 +268,9 @@ export function registerApplicationLifecycleModules(kernel, dependencies) {
             name: 'hot-update-auto-check',
             phase: 'whenReady',
             init: () => {
-                if (!dependencies.isDev)
+                if (!dependencies.isDev && !dependencies.disableHotUpdateAutoCheck) {
                     dependencies.startHotUpdateAutoCheck();
+                }
             },
             onInitError: 'continue',
             dispose: dependencies.stopHotUpdateAutoCheck,

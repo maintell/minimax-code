@@ -128,6 +128,17 @@ export class WorkspaceIndexingServiceImpl {
         }
         await completeDeletion?.();
     }
+    listSnapshotSessions(options) {
+        if (this.closed)
+            return Promise.resolve([]);
+        return this.options.worker?.listSnapshotSessions?.(options) ?? Promise.resolve([]);
+    }
+    reclaimSessionSnapshot(sessionId, shouldReclaim) {
+        if (this.closed)
+            return Promise.resolve({ status: 'skipped', reason: 'not_eligible' });
+        return (this.options.worker?.reclaimSessionSnapshot?.(sessionId, shouldReclaim) ??
+            Promise.resolve({ status: 'skipped', reason: 'not_found' }));
+    }
     close() {
         if (this.closed)
             return;

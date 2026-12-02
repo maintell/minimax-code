@@ -12,7 +12,7 @@ import { resetPromptSectionBaseline } from '../../agent-host/runner/observabilit
 import { ContextUsageAnchorState, createCompactionTriggerAtGetter, } from '../../compaction/index.js';
 import { ActiveRunScopes } from './active-runs.js';
 import { CompactionMetrics } from './compaction-metrics.js';
-import { withDefaultExtensions } from './default-extensions.js';
+import { createHarnessOutputLimitRecovery, withDefaultExtensions } from './default-extensions.js';
 /**
  * State one harness instance keeps across runs. Ordering state is memoized
  * per Host port object (WeakMap by identity), so it lives exactly as long as
@@ -30,6 +30,11 @@ export class HarnessInstanceState {
     /** One Plugin Hook coordinator shared by every run, compaction and Session action. */
     pluginHooks;
     ptcPrefixBaselines = new PtcPrefixBaselines();
+    /**
+     * Output-limit recovery shared by the normal-turn extension and the
+     * after-compaction request hook of every run, so both see the same Turn state.
+     */
+    outputLimitRecovery;
     histories = new WeakMap();
     deliveries = new WeakMap();
     extensions;
@@ -38,8 +43,9 @@ export class HarnessInstanceState {
         this.dependencies = dependencies;
         this.compactionTriggerAt = createCompactionTriggerAtGetter(dependencies.compaction.compactionTriggerAt, dependencies.observability?.logger);
         this.pluginHooks = new LocalPluginHooks(dependencies.pluginHooks);
+        this.outputLimitRecovery = createHarnessOutputLimitRecovery(dependencies.observability?.logger);
         // Built with the instance: an extension may read Host config once when it is created.
-        this.extensions = withDefaultExtensions(dependencies.extensions?.(this.runs) ?? [], dependencies, this.runs);
+        this.extensions = withDefaultExtensions(dependencies.extensions?.(this.runs) ?? [], dependencies, this.runs, this.outputLimitRecovery);
     }
     /** The normal-turn Agent runtime, initialized on first use. */
     agentRuntime() {

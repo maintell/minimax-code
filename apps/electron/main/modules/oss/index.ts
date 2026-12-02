@@ -46,6 +46,18 @@ function combineSignals(signal, timeoutMs) {
         return AbortSignal.any([signal, timeout]);
     return signal ?? timeout;
 }
+/**
+ * 等 work 的结果，最多等 ms；到点不论 work 有没有结束，都改用 onExpire() 的返回值，此后 work 的结果不再使用。
+ * 这个时限只看自己的计时器，不靠取消信号生效：Electron net.fetch 等底层请求收到 abort 后
+ * 不一定会结束，取消信号只用来尽量让底层请求停下。
+ */
+export function settleWithin(work, ms, onExpire) {
+    let timer;
+    const expired = new Promise((resolve) => {
+        timer = setTimeout(() => resolve(onExpire()), ms);
+    });
+    return Promise.race([work, expired]).finally(() => clearTimeout(timer));
+}
 /** 主进程直连 Matrix 网关的域名；开发包固定走测试环境，与 renderer 的 AUTH_API_URL 一致。 */
 export function resolveMatrixApiOrigin() {
     return isDev
@@ -149,10 +161,11 @@ export const uploadToOSS = async (fileInfo, isLog = false,
  * timeoutMs：取预签名地址加上传的总超时，超时按上传失败返回；不传不限，其他调用方行为不变。
  * expectedUserId：取预签名地址的凭证必须属于该账号，否则抛 SharedAuthAccountMismatchError
  * （不当成普通上传失败），由调用方决定怎么处理；不传不核对。
+ * signal：调用方的取消信号（如看门狗到点后让请求尽量停下），与 timeoutMs 同时生效。
  */
 options = {}) => {
     const { file_path } = fileInfo;
-    const signal = combineSignals(undefined, options.timeoutMs);
+    const signal = combineSignals(options.signal, options.timeoutMs);
     if (!file_path) {
         return {
             ...fileInfo,
@@ -196,7 +209,12 @@ options = {}) => {
         // 预签名 URL 的签名已包含这些信息，手动设置会导致签名不匹配
         const STREAM_THRESHOLD = 50 * 1024 * 1024; // 50MB
         let uploadResponse;
-        if (fileSize >= STREAM_THRESHOLD) {
+        // 诊断日志包不管多大都一次读进内存再 PUT。流式请求体并不能真正边读边传：Electron net.fetch 不支持
+        // chunked 上传，会先把请求体全部读完才发请求，而且每读一块都要把已读内容整体复制一遍。按默认 64KB
+        // 一块读 300MB 的包，内存会涨到约 5GB，读的时间也随大小成平方增长。一次读入时，内存约为文件大小
+        // 加上 Electron 网络层的拷贝；诊断包有 512MB 上限，可以接受。其他文件可能超过 readFile 能读的
+        // 2GiB，仍走原来的分支。
+        if (!isLog && fileSize >= STREAM_THRESHOLD) {
             // 大文件使用流式上传，避免 V8 OOM
             const fileStream = createReadStream(file_path);
             const body = new ReadableStream({

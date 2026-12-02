@@ -26,7 +26,7 @@ export class ContentSafetyService {
             return { pass: false, errorKind: 'local_error' };
         }
     };
-    /** 这一轮托管模型的审核是否交给网关；服务关闭后、开关读不出来时都按本地送审处理。 */
+    /** 这一轮托管模型的审核是否交给网关；服务关闭后、开关实现抛错时按本地送审处理，开关取值的默认见 `transport/review-mode.ts`。 */
     serverReviewEnabled = () => {
         if (this.closed)
             return false;

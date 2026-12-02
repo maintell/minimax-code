@@ -15,7 +15,15 @@ export async function createReviewChangeAnchor(input) {
 async function readCurrentDiffHunks(workspace, sourcePath) {
     await validateWorkspaceRelativePath(workspace, sourcePath);
     try {
-        const { stdout } = await execFileAsync('git', ['diff', '--unified=0', '--no-color', '--no-ext-diff', 'HEAD', '--', sourcePath], {
+        const { stdout } = await execFileAsync('git', [
+            'diff',
+            '--unified=0',
+            '--no-color',
+            '--no-ext-diff',
+            'HEAD',
+            '--',
+            `:(literal)${sourcePath}`,
+        ], {
             cwd: workspace,
             encoding: 'utf8',
             maxBuffer: 16 * 1024 * 1024,

@@ -1,13 +1,14 @@
-import { mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { mkdir, lstat, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { validateRetractTurnInput } from '@mavis/harness';
 import { canonicalActiveHistoryRevision, copyCanonicalHistorySnapshotFile, inspectCanonicalHistorySequence, verifyCanonicalHistorySnapshotFile, } from '../../../sessions/representation/canonical-history-contract.js';
 import { createCanonicalHistoryFileAdapter } from '../../../sessions/representation/canonical-history.js';
 import { ensureCanonicalHistoryMaterialized, } from '../canonical-history-materializer.js';
 import { assertPlannedLineage, scanCanonicalHistoryArtifacts, } from './canonical-history-scanner.js';
+import { removeSupersededHistoryMutationReceipts } from '../../../retention/history-mutation-receipt-retention.js';
 import { createSessionHistoryLocationResolver, } from '../session-history-location.js';
 import { ensureResolvedSessionHistoryPaths, resolveSessionHistoryPaths, utcSessionHistoryRelativeDir, } from '../session-history-paths.js';
-import { decodeHistoryMutationStagingManifest, historyMutationStagingPaths, toHistoryMutationStagingManifest, } from './session-history-staging.js';
+import { assertCurrentHistoryRewind, readCurrentHistoryRewind, commitHistoryRewindOwnership, resumeHistoryRewindOwnership, isTurnRetraction, decodeHistoryMutationStagingManifest, historyMutationStagingPaths, markHistoryMutationPublished, toHistoryMutationStagingManifest, } from './session-history-staging.js';
 import { createSessionHistoryIoLane, createSessionHistoryCompactionBarrier, } from './session-history-coordination.js';
 import { planRetractTurn, planSettleTurnTail, retractTurnArtifactIndex, toTurnHistoryMutationCommit, } from './session-turn-history-mutation.js';
 export { canonicalHistoryRecordEntry, } from './canonical-history-scanner.js';
@@ -150,18 +151,32 @@ export function createSessionHistoryMutationAdapter(options) {
             ? await locations.ensure(await requireSession(options, input.sourceSessionId))
             : undefined;
         if (input.kind === 'rewind') {
+            if (!isTurnRetraction(input.operationData))
+                await assertReusedRewindIsCurrent(targetPaths, input.operationId);
+            const previousRewindHash = !isTurnRetraction(input.operationData)
+                ? ((await readCurrentHistoryRewind(targetPaths.sessionDir)) ?? null)
+                : undefined;
             const staging = await createStaging(targetPaths, input.operationId);
             try {
                 await writeStagedActive(files, staging.messages, input.active);
-                await writeFile(staging.manifest, JSON.stringify(toHistoryMutationStagingManifest(input)), {
+                const manifest = toHistoryMutationStagingManifest({
+                    ...input,
+                    ...(previousRewindHash === undefined ? {} : { previousRewindHash }),
+                });
+                await writeFile(staging.manifest, JSON.stringify(manifest), {
                     encoding: 'utf8',
                     mode: 0o600,
                 });
+                // An abort retraction may happen while this rewind is recovering; it does not
+                // replace the owning rewind. A new user rewind does.
+                if (!isTurnRetraction(input.operationData))
+                    await commitHistoryRewindOwnership(targetPaths.sessionDir, staging.sessionDir, manifest);
             }
             catch (error) {
                 await cleanup(staging);
                 throw error;
             }
+            await removeSupersededHistoryMutationReceipts(targetPaths.sessionDir, input.operationId);
         }
         let published = false;
         return {
@@ -321,6 +336,8 @@ async function resumeStagedRewind(context, input, resumeOptions = {}) {
     if (raw === undefined)
         return undefined;
     const manifest = decodeHistoryMutationStagingManifest(raw, input);
+    if (!isTurnRetraction(manifest.operationData))
+        await resumeHistoryRewindOwnership(targetPaths.sessionDir, staging.sessionDir, manifest);
     const active = await context.files.readActiveStrict(staging.messages);
     // Receipts from earlier versions also hold snapshot copies; publication verifies the
     // Session's own snapshot files instead, so the copies are never read.
@@ -380,6 +397,16 @@ async function resumeTurnRetraction(context, input) {
         deletedMessageIds,
     });
 }
+async function assertReusedRewindIsCurrent(paths, operationId) {
+    try {
+        await lstat(historyMutationStagingPaths(paths, operationId).manifest);
+        await assertCurrentHistoryRewind(paths.sessionDir, operationId);
+    }
+    catch (error) {
+        if (!isRecord(error) || error.code !== 'ENOENT')
+            throw error;
+    }
+}
 function decodeTurnRetractionReceipt(data, input) {
     const reason = isRecord(data) ? data.reason : undefined;
     const deletedMessageIds = isRecord(data) ? data.deletedMessageIds : undefined;
@@ -421,6 +448,8 @@ async function publishMissingForkTarget(context, paths, active, expectedRevision
     }
 }
 async function publishRewind(context, paths, input, publishOptions) {
+    if (!isTurnRetraction(input.operationData))
+        await assertCurrentHistoryRewind(paths.sessionDir, input.operationId);
     const current = await context.files.readActiveStrict(paths.messages);
     const currentRevision = canonicalActiveHistoryRevision(current);
     const nextRevision = canonicalActiveHistoryRevision(input.active);
@@ -435,6 +464,7 @@ async function publishRewind(context, paths, input, publishOptions) {
     }
     await removeSnapshotsExcept(paths, new Set(input.snapshots.map((snapshot) => snapshot.fileName)));
     await validatePublished(paths, input.sessionId, input.generation, false);
+    await markHistoryMutationPublished(historyMutationStagingPaths(paths, input.operationId).sessionDir, nextRevision);
 }
 /**
  * Scans the staged active history against the Session's own snapshots before anything is
@@ -539,7 +569,10 @@ async function writeStagedActive(files, path, active) {
 }
 /**
  * Copies every planned snapshot into a new Session, byte for byte. A copy keeps its revision, so
- * the snapshots are independent of each other and need no ordering.
+ * the snapshots are independent of each other and need no ordering. Each copy is checked against
+ * its planned revision before it becomes visible, so a wrong plan or a source changed since the
+ * scan fails here, before the active history is written. A source the scan already verified and
+ * that has not changed since is compared byte for byte instead of being hashed again.
  */
 async function copySnapshotFiles(sourcePaths, paths, snapshots) {
     await mkdir(paths.snapshots, { recursive: true, mode: 0o700 });

@@ -15,6 +15,8 @@ export function extractWeChatAttachmentRefs(body) {
     for (const item of items) {
         if (!isRecord(item))
             continue;
+        if (isTranscribedWeChatVoice(item))
+            continue;
         const refType = itemRefType(item['type']);
         if (refType)
             refs.push(refFromMedia(item, refType));
@@ -32,6 +34,23 @@ function itemRefType(type) {
     if (type === 5 || type === 'video')
         return 'video';
     return undefined;
+}
+/**
+ * A voice note that iLink already transcribed (`voice_item.text`) reaches the
+ * model as that text (see `extractWeChatText`). Its audio is SILK-encoded,
+ * which neither the model nor common tools decode, so forwarding it as a
+ * second, file-type attachment only made the agent treat a normal voice input
+ * as an unexpected file. Untranscribed voice keeps its audio attachment.
+ *
+ * The one rule for both WeChat ref extractors (this adapter path and
+ * `wechat-attachment-support.ts`); it reads the transcript where
+ * `extractWeChatText` reads it, so text and attachment never disagree.
+ */
+export function isTranscribedWeChatVoice(item) {
+    if (itemRefType(item['type']) !== 'audio')
+        return false;
+    const voiceItem = isRecord(item['voice_item']) ? item['voice_item'] : item;
+    return readString(voiceItem, ['text']) !== undefined;
 }
 function encodeAttachmentKey(parts) {
     return `${parts.aesKey}${TEXT_KEY_DELIMITER}${parts.encryptedQueryParam}`;

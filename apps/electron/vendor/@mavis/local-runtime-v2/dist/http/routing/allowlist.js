@@ -10,6 +10,9 @@ const ALWAYS_MOUNTED_METHODS = new Set([
     'removeMiniAppCreation',
     'maintainMiniAppCreation',
     'listMiniAppLaunchpad',
+    'reviewMiniAppSuggestion',
+    'dismissMiniAppSuggestion',
+    'cancelMiniAppSuggestion',
     'ensureMiniAppHostSession',
     'getMiniAppCreation',
     'ping',
@@ -36,6 +39,10 @@ const BUNNY_METHODS = new Set([
     'listBunnyTraceEvents',
     'listBunnyTaskTelemetry',
     'ackBunnyTaskTelemetry',
+    'listBunnyMessageReactions',
+    'setBunnyMessageReaction',
+    'getBunnyReadState',
+    'saveBunnyReadState',
 ]);
 const AGENT_OWNER_METHODS = new Set([
     'listAgents',
@@ -149,6 +156,14 @@ const PLUGIN_SERVICE_METHODS = new Set([
     'removePluginMarketplace',
     'setSkillEnabled',
 ]);
+const SHARE_OWNER_METHODS = new Set([
+    'packShareWork',
+    'publishShareWork',
+    'prepareSharedInstall',
+    'commitSharedInstall',
+    'discardSharedInstall',
+    'listShareInstallations',
+]);
 const MODEL_PROVIDER_METHODS = new Set([
     'listModels',
     'selectModel',
@@ -253,6 +268,10 @@ const WORKSPACE_FILE_METHODS = new Set([
     'readWorkspaceFile',
     'watchWorkspaceFiles',
     'saveWorkspaceFile',
+    'beginWorkspaceFileUpload',
+    'appendWorkspaceFileUpload',
+    'commitWorkspaceFileUpload',
+    'abortWorkspaceFileUpload',
     'searchWorkspaceFiles',
     'streamWorkspaceFileSearch',
     'stopWorkspaceFileSearch',
@@ -298,6 +317,13 @@ const LLM_CONTEXT_INSPECTOR_METHODS = new Set([
     'getSessionLlmContextOverview',
     'getSessionLlmContextCall',
     'clearSessionLlmContextHistory',
+]);
+/** 开发版 System Prompt 覆盖：读写覆盖文件与预览，四个方法随覆盖服务一起挂载。 */
+const SYSTEM_PROMPT_OVERRIDE_METHODS = new Set([
+    'getSystemPromptOverride',
+    'putSystemPromptOverride',
+    'deleteSystemPromptOverride',
+    'previewSystemPrompt',
 ]);
 const SANDBOX_METHODS = new Set([
     'getSandboxStatus',
@@ -357,6 +383,7 @@ const OWNER_METHOD_GROUPS = {
     workspaceIndexing: WORKSPACE_INDEXING_METHODS,
     interaction: INTERACTION_METHODS,
     llmContextInspector: LLM_CONTEXT_INSPECTOR_METHODS,
+    systemPromptOverride: SYSTEM_PROMPT_OVERRIDE_METHODS,
     preference: PREFERENCE_OWNER_METHODS,
     agentShell: new Set(['getAgentShellStatus', 'putAgentShellPreference']),
     mergeRequest: new Set([
@@ -380,13 +407,24 @@ const OWNER_METHOD_GROUPS = {
         'getMergeRequestCreateDefaults',
         'createMergeRequest',
         'searchMergeRequestLinkCandidates',
+        'cancelMergeRequestAutoMerge',
+        'updateMergeRequestNote',
+        'deleteMergeRequestNote',
+        'addMergeRequestDiffComment',
+        'submitMergeRequestReview',
+        'discardMergeRequestReview',
+        'revokeMergeRequestApproval',
+        'getGitHubStar',
+        'addGitHubStar',
     ]),
     sandbox: SANDBOX_METHODS,
     globalInstructions: GLOBAL_INSTRUCTIONS_METHODS,
     channel: CHANNEL_OWNER_METHODS,
     memoryV2: MEMORY_V2_METHODS,
     goal: GOAL_OWNER_METHODS,
+    share: SHARE_OWNER_METHODS,
     bunny: BUNNY_METHODS,
+    taskSuggestions: new Set(['listTaskSuggestions', 'updateTaskSuggestion']),
     sessionActivity: SESSION_ACTIVITY_METHODS,
 };
 /** Worktree routes are always owned by the V2 front door and never fall through. */
@@ -444,6 +482,7 @@ const PLUGIN_EXTENSION_METHODS = new Set([
     'reportExtensionFallback',
     'answerExtensionQuery',
     'closeExtensionPane',
+    'runExtensionCommand',
     'subscribeExtensionStream',
 ]);
 /**
@@ -501,6 +540,7 @@ const SESSION_APPLICATION_METHODS = new Set([
     'importArtifact',
     'listSessionSourceHistory',
     'getSessionSourceDetail',
+    'getSessionToolCallResult',
     'querySidebarProjects',
     'querySidebarProjectSessions',
     'querySidebarAgents',

@@ -1,4 +1,6 @@
+import { MainOwnedStorageCleanupBroker } from "./storage-cleanup-broker";
 import { MainPptPreviewQueryClient } from "./ppt-preview-query-broker";
+import { MainPluginAppearanceClient } from "./plugin-appearance-broker";
 import { handlePptPreviewBrokerMessage } from "../../document-preview/generation-preview/render-host";
 /**
  * Local-runtime utility process lifecycle manager (Electron main side).
@@ -37,6 +39,7 @@ import { utilityBootstrapStageRank, UTILITY_MODULE_SUBSTAGES, RUNTIME_TRANSPORT_
 import { MainOwnedBrowserBroker } from "./browser-broker";
 import { MainOwnedDiagnosticsBroker } from "./diagnostics-broker";
 import { MainOwnedAuthRecoveryBroker } from "./auth-recovery-broker";
+import { MainOwnedNetworkProbeBroker } from "./network-probe-broker";
 import { MainOwnedRemoteSessionBroker } from "./remote-session-broker";
 import { MainMiniAppBrokerClient } from "./miniapp-broker";
 import { MainOwnedMiniAppSurfaceBroker } from "./miniapp-surface-broker";
@@ -288,14 +291,18 @@ export class LocalRuntimeUtilityProcessManager {
         this.rendererGenerations = new Map();
         this.activeAppVersion = 'unknown';
         this.pptQueries = new MainPptPreviewQueryClient();
+        this.pluginAppearance = new MainPluginAppearanceClient();
         /** The child whose local work keeps the computer awake; its exit releases the demand. */
         this.powerDemandChild = null;
+        /** The child whose Windows shell discovery is in flight; explains an unresponsive recycle. */
+        this.agentShellDiscoveryChild = null;
         this.miniAppBroker = new MainMiniAppBrokerClient();
         this.miniAppToolBroker = new MainMiniAppToolBroker({
             requestApproval: async (input) => (await this.options.requestMiniAppToolApproval?.(input)) ?? 'unavailable',
         });
         this.revokedMiniAppGenerations = new WeakSet();
         this.routingContext = options.getRoutingContext?.();
+        this.storageCleanupBroker = new MainOwnedStorageCleanupBroker(options.storageCleanup);
         this.browserBroker = new MainOwnedBrowserBroker({
             getAdapter: () => this.activeBrowserAdapter,
             onDeliveryFailure: ({ requestId, messageType, error }) => {
@@ -318,6 +325,11 @@ export class LocalRuntimeUtilityProcessManager {
                     throw new Error('Desktop auth recovery is unavailable');
                 return recover(rejectedAccessToken, loginEpoch);
             },
+        });
+        this.networkProbeBroker = new MainOwnedNetworkProbeBroker({
+            ...(this.options.probeNetworkReachable
+                ? { probeNetworkReachable: this.options.probeNetworkReachable }
+                : {}),
         });
         this.miniAppSurfaceBroker = new MainOwnedMiniAppSurfaceBroker({
             ...(this.options.logger ? { logger: this.options.logger } : {}),
@@ -579,6 +591,10 @@ export class LocalRuntimeUtilityProcessManager {
     async listPptArtifacts(sessionId) {
         return this.pptQueries.listArtifacts(await this.readyApplicationTarget(), sessionId);
     }
+    /** Plugin appearance of the ready runtime; see `requestUtilityAppearanceList`. */
+    async requestAppearanceList(signal) {
+        return this.pluginAppearance.list(await this.readyApplicationTarget(), signal);
+    }
     /** Main-owned UI request over the utility control plane. */
     async requestMiniApp(method, pluginId, signal) {
         return this.miniAppBroker.request(await this.readyApplicationTarget(), method, pluginId, signal);
@@ -782,6 +798,17 @@ export class LocalRuntimeUtilityProcessManager {
         }
         catch {
             (this.options.logger ?? noopLogger).warn('[UtilityRuntime] Prompt suggestion policy post failed');
+        }
+    }
+    setAdvisorPolicy(policy) {
+        const state = this.state;
+        if (state.phase !== 'starting' && state.phase !== 'ready')
+            return;
+        try {
+            state.child.postMessage({ type: 'runtime-advisor-policy', policy });
+        }
+        catch {
+            (this.options.logger ?? noopLogger).warn('[UtilityRuntime] Advisor policy post failed');
         }
     }
     /** Tells the live utility that Chromium's Network Service process exited. */
@@ -1365,6 +1392,19 @@ export class LocalRuntimeUtilityProcessManager {
     async launch(ready, settle) {
         const logger = this.options.logger ?? noopLogger;
         const startupToken = randomUUID();
+        if (this.options.beforeLaunch) {
+            let gate;
+            try {
+                gate = await this.options.beforeLaunch();
+            }
+            catch {
+                gate = { ok: true };
+            }
+            if (!gate.ok) {
+                this.failLaunch(ready, settle, startupToken, gate.message, 'env_prepare_failed');
+                return;
+            }
+        }
         const launchStartedAt = Date.now();
         this.cancelScheduledRestart();
         const preparationTimeoutMs = this.options.bootstrapTimeoutMs ?? DEFAULT_BOOTSTRAP_TIMEOUT_MS;
@@ -1544,6 +1584,7 @@ export class LocalRuntimeUtilityProcessManager {
                 const miniAppSurfaceEnabled = this.isMiniAppSurfaceEnabled();
                 const runawayGuardConfig = this.options.getRunawayGuardConfig?.();
                 const promptSuggestionPolicy = this.options.getPromptSuggestionPolicy?.();
+                const advisorPolicy = this.options.getAdvisorPolicy?.();
                 const bunnyPolicy = this.options.getBunnyPolicy?.();
                 const toolResultCompactionConfig = this.options.getToolResultCompactionConfig?.();
                 const bunnyContextConfig = this.options.getBunnyContextConfig?.();
@@ -1565,6 +1606,7 @@ export class LocalRuntimeUtilityProcessManager {
                     contextWindowUsageEnabled: this.options.getContextWindowUsageEnabled?.() === true,
                     ...(runawayGuardConfig ? { runawayGuardConfig } : {}),
                     ...(promptSuggestionPolicy ? { promptSuggestionPolicy } : {}),
+                    ...(advisorPolicy ? { advisorPolicy } : {}),
                     ...(bunnyPolicy ? { bunnyPolicy } : {}),
                     ...(toolResultCompactionConfig &&
                         (toolResultCompactionConfig.maxInlineBytes !== undefined ||
@@ -1617,6 +1659,8 @@ export class LocalRuntimeUtilityProcessManager {
             }
             if (handlePptPreviewBrokerMessage(child, raw, this.options.resolveDataDir()))
                 return;
+            if (this.storageCleanupBroker.handleMessage(child, raw))
+                return;
             if (this.browserBroker.handleMessage(child, raw))
                 return;
             if (this.diagnosticsBroker.handleMessage(child, raw))
@@ -1627,6 +1671,8 @@ export class LocalRuntimeUtilityProcessManager {
             }
             if (this.authRecoveryBroker.handleMessage(child, raw))
                 return;
+            if (this.networkProbeBroker.handleMessage(child, raw))
+                return;
             if (this.remoteSessionBroker.handleMessage(child, raw))
                 return;
             if (this.miniAppSurfaceBroker.handleMessage(child, raw))
@@ -1636,6 +1682,8 @@ export class LocalRuntimeUtilityProcessManager {
             if (this.miniAppBroker.handleMessage(child, raw))
                 return;
             if (this.pptQueries.handleMessage(child, raw))
+                return;
+            if (this.pluginAppearance.handleMessage(child, raw))
                 return;
             if (isRuntimeMemorySampleMessage(raw)) {
                 this.notifyHost('onRuntimeMemorySample', () => this.options.onRuntimeMemorySample?.({
@@ -1684,8 +1732,16 @@ export class LocalRuntimeUtilityProcessManager {
                 this.notifyHost('onWorkspaceIndexingObservation', () => this.options.onWorkspaceIndexingObservation?.(raw));
                 return;
             }
+            if (raw.type === 'runtime-miniapp-creation-observation') {
+                this.notifyHost('onMiniAppCreationObservation', () => this.options.onMiniAppCreationObservation?.(raw));
+                return;
+            }
             if (raw.type === 'runtime-network-fallback-unhealthy') {
                 this.handleNetworkFallbackUnhealthy(child, startupToken, raw.origin);
+                return;
+            }
+            if (raw.type === 'runtime-agent-shell-discovery') {
+                this.agentShellDiscoveryChild = raw.active ? child : null;
                 return;
             }
             if (raw.type === 'runtime-power-demand') {
@@ -1780,6 +1836,8 @@ export class LocalRuntimeUtilityProcessManager {
             // Ahead of the ownership check: a crashed or discarded child cannot report
             // its own demand ending, and only the child that raised it may release it.
             this.releasePowerDemandOf(child);
+            if (this.agentShellDiscoveryChild === child)
+                this.agentShellDiscoveryChild = null;
             // A discarded child (init failure, replaced handle) must not touch
             // the state machine of whatever is running now.
             if (!this.ownsChild(child))
@@ -2131,10 +2189,16 @@ export class LocalRuntimeUtilityProcessManager {
         if (state.phase !== 'ready' || state.child !== child)
             return;
         const logger = this.options.logger ?? noopLogger;
+        // Only a stall of this exact generation counts: a later child has not run discovery yet.
+        const cause = reasonCode === 'runtime_unresponsive' && this.agentShellDiscoveryChild === child
+            ? 'agent_shell_discovery_stalled'
+            : undefined;
+        if (this.agentShellDiscoveryChild === child)
+            this.agentShellDiscoveryChild = null;
         // Native surfaces are grants from this exact Utility generation. Revoke
         // them before publishing recovery or starting any replacement work.
         this.revokeMiniAppGeneration(child);
-        logger.error(`[UtilityRuntime] ${detail}; recycling utility process`);
+        logger.error(`[UtilityRuntime] ${detail}${cause ? ' during agent shell discovery' : ''}; recycling utility process`);
         this.clearRuntimeHealthWatchdog(child);
         this.openIncident();
         this.notifyLifecycle({
@@ -2142,7 +2206,7 @@ export class LocalRuntimeUtilityProcessManager {
             attemptId: startupToken,
             reasonCode,
         });
-        this.notifyHost('onRuntimeLost', () => this.options.onRuntimeLost?.({ code: 1, reasonCode }));
+        this.notifyHost('onRuntimeLost', () => this.options.onRuntimeLost?.({ code: 1, reasonCode, ...(cause ? { cause } : {}) }));
         const stableUptimeMs = this.options.stableUptimeMs ?? DEFAULT_STABLE_UPTIME_MS;
         if (Date.now() - state.readyAt >= stableUptimeMs) {
             this.restartAttempts = 0;
@@ -2212,6 +2276,7 @@ export class LocalRuntimeUtilityProcessManager {
         this.clearRuntimeHealthWatchdog(child);
         this.rejectRuntimeReportsForChild(child);
         this.rejectRuntimeMemoryMonitorRequestsForChild(child, 'utility stopped before memory monitor request completed');
+        this.storageCleanupBroker.releaseTarget(child);
         this.browserBroker.releaseTarget(child);
         this.diagnosticsBroker.releaseTarget(child);
         this.remoteSessionBroker.releaseTarget(child);
@@ -2219,6 +2284,7 @@ export class LocalRuntimeUtilityProcessManager {
         this.miniAppToolBroker.releaseTarget(child);
         this.miniAppBroker.releaseTarget(child);
         this.pptQueries.releaseTarget(child);
+        this.pluginAppearance.releaseTarget(child);
         this.activeBrowserAdapter = undefined;
         this.activeHostDiagnosticsProvider = undefined;
         this.activeAppVersion = 'unknown';

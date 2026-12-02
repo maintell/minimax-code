@@ -9,7 +9,7 @@ export function parseExplicitEnabled(value) {
 }
 /**
  * Accepts the Apollo object (`kill_switch`, `sample_rate`, `default_enabled`,
- * `next_step_default_enabled`).
+ * `next_step_default_enabled`, `task_suggestion_default_enabled`).
  * Missing or invalid fields mean "no override", like the Runaway Guard
  * override: a malformed remote value never throws and never blocks the runtime
  * from starting.
@@ -22,6 +22,7 @@ export function parsePromptSuggestionRemotePolicy(raw) {
     const sampleRate = record.sample_rate ?? record.sampleRate;
     const defaultEnabled = record.default_enabled ?? record.defaultEnabled;
     const nextStepDefaultEnabled = record.next_step_default_enabled ?? record.nextStepDefaultEnabled;
+    const taskSuggestionDefaultEnabled = record.task_suggestion_default_enabled ?? record.taskSuggestionDefaultEnabled;
     return {
         ...(typeof killSwitch === 'boolean' ? { killSwitch } : {}),
         ...(typeof sampleRate === 'number' &&
@@ -32,6 +33,7 @@ export function parsePromptSuggestionRemotePolicy(raw) {
             : {}),
         ...(typeof defaultEnabled === 'boolean' ? { defaultEnabled } : {}),
         ...(typeof nextStepDefaultEnabled === 'boolean' ? { nextStepDefaultEnabled } : {}),
+        ...(typeof taskSuggestionDefaultEnabled === 'boolean' ? { taskSuggestionDefaultEnabled } : {}),
     };
 }
 /**
@@ -50,6 +52,12 @@ export function resolveNextStepBoxEnabled(explicit, remote) {
         return explicit;
     return remote?.nextStepDefaultEnabled ?? true;
 }
+/** Task suggestion cards' effective opt-in, by the same rule as the suggestion. */
+export function resolveTaskSuggestionEnabled(explicit, remote) {
+    if (typeof explicit === 'boolean')
+        return explicit;
+    return remote?.taskSuggestionDefaultEnabled ?? true;
+}
 /**
  * Fills the effective opt-ins this policy decides (the next-message suggestion
  * and the Next Step card) into a config snapshot, so the runtime and the config
@@ -58,10 +66,12 @@ export function resolveNextStepBoxEnabled(explicit, remote) {
 export function withEffectivePromptSuggestion(config, remote) {
     const enabled = resolvePromptSuggestionEnabled(config.promptSuggestion?.enabled, remote);
     const nextStepEnabled = resolveNextStepBoxEnabled(config.nextStepBox?.enabled, remote);
+    const taskSuggestionEnabled = resolveTaskSuggestionEnabled(config.taskSuggestion?.enabled, remote);
     return {
         ...config,
         promptSuggestion: { ...config.promptSuggestion, enabled },
         nextStepBox: { ...config.nextStepBox, enabled: nextStepEnabled },
+        taskSuggestion: { ...config.taskSuggestion, enabled: taskSuggestionEnabled },
     };
 }
 //# sourceMappingURL=prompt-suggestion-config.js.map

@@ -92,7 +92,7 @@ async function collectChangedLines(workspace) {
                     '--no-color',
                     'HEAD',
                     '--',
-                    path,
+                    `:(literal)${path}`,
                 ]);
                 changedFiles.set(path, {
                     ...file,

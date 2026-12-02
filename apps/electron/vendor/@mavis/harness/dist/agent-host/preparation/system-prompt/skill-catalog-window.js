@@ -30,6 +30,7 @@ async function planTurnSkillCatalog(input) {
             : createHash('sha256').update(input.upstreamPrompt).digest('hex'),
         readUsage: (entries) => input.usage?.readCatalogUsage(entries.map((entry) => entry.name), input.nowMs, input.commit) ?? new Map(),
         commit: input.commit,
+        ...(input.predictNextTurn ? { predictNextTurn: true } : {}),
         freeze: input.freeze,
         nowMs: input.nowMs,
         ...(input.firstTurn === undefined ? {} : { firstTurn: input.firstTurn }),

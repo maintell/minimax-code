@@ -5,10 +5,7 @@ import { LLM_PARTIAL_STREAM_RESET } from '../protocol/stream-reset.js';
 import { runWithLLMCallLifecycle, } from './llm-call-lifecycle.js';
 import { LLMReplyLoopGuard, llmReplyLoopMessage, } from './llm-reply-loop-guard.js';
 import { withLLMStreamFailure } from './llm-stream-failure.js';
-import { abortError, abortableSleep, asError, callSettledEvent, captureProviderError, classifyCallOutcome, commitsOutput, createRetryBudget, createSystemWakeLatch, defaultCallId, isDeviceOffline, isEmptyReply, isFailureMessage, parseRetryAfterMs, PUBLIC_ERROR_MESSAGES, publicRetryError, readProviderUsage, releaseIterator, replayStream, retryDelayMs, retryPolicyForReason, retryTimeout, signalAborted, sleepUntilResume, throwingReplayStream, refusalWaitFields, } from './llm-retry-support.js';
-function isByokProvider(provider) {
-    return provider === 'minimax_api' || provider.startsWith('custom_provider:');
-}
+import { abortError, abortableSleep, asError, captureProviderError, classifyCallOutcome, commitsOutput, createNetworkWaitWindow, createRetryBudget, checkDeviceConnectivity, createSystemWakeLatch, defaultCallId, isByokProvider, isEmptyReply, isFailureMessage, failureRetryAfterMs, notify, notifyCallSettled, observe, observeCallSettlement, offlinePollPolicy, PUBLIC_ERROR_MESSAGES, publicRetryError, readProviderUsage, releaseIterator, replayStream, retryDelayMs, retryTimeout, settleResult, signalAborted, sleepUntilResume, throwingReplayStream, refusalWaitFields, } from './llm-retry-support.js';
 /** Symbol-keyed identity shared by physical attempts of one logical call. */
 export const LLM_RETRY_CALL_IDENTITY = Symbol('mavis.llmRetryCallIdentity');
 /** Required synchronous admission hook, called before each physical request; failures stop dispatch. */
@@ -26,32 +23,30 @@ export const SYSTEM_SLEEP_GAP_MS = 30_000;
 export function overranSystemSleep(sleptFromMs, nowMs, delayMs) {
     return nowMs - sleptFromMs > delayMs + SYSTEM_SLEEP_GAP_MS;
 }
+/**
+ * One backoff for every retryable failure, whatever its reason.
+ *
+ * Why one: the failures that reach a retry recover on the provider's clock,
+ * not ours. A 429 is metered over a rolling minute, and a 529 overload or a
+ * gateway 5xx typically lasts tens of seconds to minutes. A 1 s base spent a
+ * whole budget in ~16 s (0.5/1/2/4/8 s at zero jitter), inside the very window
+ * that had just refused the request, so the call gave up while the provider
+ * was still refusing. A timeout already spent its own wait before failing, so
+ * a few more seconds before its retry do not show; a device that is offline is
+ * waited out by network recovery instead, outside this budget.
+ *
+ * Shape: equal-jitter exponential from a 5 s base, each wait capped at 30 s
+ * (2.5–5, 5–10, 10–20 s, then 15–30 s), at most ten retries and at most 300 s
+ * from the first failure, whichever comes first. Ten waits take ~122 s at zero
+ * jitter and ~245 s at full jitter, so the elapsed window only cuts in when the
+ * failing requests themselves are slow. `Retry-After` still wins over the
+ * computed wait (`retryDelayMs`), and a refusal cool-down still sets a floor.
+ */
 export const DEFAULT_LLM_RETRY_POLICY = {
-    maxRetries: 5,
-    baseDelayMs: 1_000,
+    maxRetries: 10,
+    baseDelayMs: 5_000,
     maxDelayMs: 30_000,
-    maxRetryElapsedMs: 120_000,
-    /**
-     * Five times the ordinary base, for rate-limit retries only.
-     *
-     * Why: a rate-limit window is minute-scale. Providers meter RPM/TPM over a
-     * rolling minute, and a 429 that carries no `Retry-After` promises nothing
-     * shorter. With the ordinary 1 s base the whole budget is spent in ~16 s
-     * (0.5/1/2/4/8 s at zero jitter), so all five retries land inside the very
-     * window that just refused the request, keep adding load to it, and the
-     * call gives up while still throttled.
-     *
-     * A 5 s base spreads the same five retries over ~47 s at zero jitter and
-     * ~95 s at full jitter — still inside the unchanged 120 s budget, so no
-     * retry is lost — and makes the first wait (2.5–5 s) clearly longer than a
-     * network blip.
-     *
-     * Scope: rate limits only. Timeouts and transport errors keep the 1 s base,
-     * where a fast retry is usually right. `Retry-After` still wins over both
-     * (`retryDelayMs`), and `maxRetries` / `maxRetryElapsedMs` / `maxDelayMs`
-     * are unchanged.
-     */
-    rateLimitBaseDelayMs: 5_000,
+    maxRetryElapsedMs: 300_000,
 };
 export const DEFAULT_LLM_REPLY_GUARD_POLICY = {
     emptyRetries: 2,
@@ -168,7 +163,7 @@ admissionDeadlineAt) {
         // Offline waits are not charged. They are bounded by `maxOfflineWaitMs` from
         // the first offline verdict; only a system wake opens a fresh offline window,
         // so a probe that flips between verdicts still ends the call.
-        let offlineSinceMs;
+        const networkWaitWindow = createNetworkWaitWindow();
         let offlinePolls = 0;
         // With a host lease: retries and recovery share the retry budget from the first failure.
         let retryDeadlineAt;
@@ -291,14 +286,15 @@ admissionDeadlineAt) {
                 // A host lease bounds the whole call by its deadline, so it keeps the
                 // bounded budget only.
                 const recovery = offlineRecovery;
-                if (recovery &&
+                const connectivity = recovery &&
                     preflight.kind === 'failure' &&
                     decision.kind === 'retry' &&
                     !owned &&
-                    !isAbortFailure(failure) &&
-                    (await isDeviceOffline(recovery, model.baseUrl, preflight.failure.retryReason, options?.signal))) {
-                    offlineSinceMs ??= failureAtMs;
-                    if (failureAtMs - offlineSinceMs > recovery.maxOfflineWaitMs) {
+                    !isAbortFailure(failure)
+                    ? await checkDeviceConnectivity(recovery, model.baseUrl, preflight.failure.retryReason, options?.signal)
+                    : 'online';
+                if (recovery && connectivity !== 'online') {
+                    if (networkWaitWindow.recordAndIsExpired(connectivity, failureAtMs, recovery)) {
                         await notify(input.observer, event('exhausted', failure.error));
                         return request.settleWith(await request.guardThrow(options?.signal, () => observeTerminalFailure(failure, settlement)), options?.signal);
                     }
@@ -308,7 +304,7 @@ admissionDeadlineAt) {
                     await discardAttempt(failure);
                     if (options?.signal?.aborted)
                         throw abortError(options.signal);
-                    const offlineDelayMs = retryDelayMs(undefined, offlinePolls, policy, random);
+                    const offlineDelayMs = retryDelayMs(undefined, offlinePolls, offlinePollPolicy(policy), random);
                     await notify(input.observer, {
                         ...event('waiting', failure.error),
                         retryAttempt: 0,
@@ -334,12 +330,13 @@ admissionDeadlineAt) {
                     }
                     if (resumed) {
                         // A wake gives the network a fresh window; time asleep is not waiting.
-                        offlineSinceMs = undefined;
+                        networkWaitWindow.reset();
                         offlinePolls = 0;
                     }
                     requestAttempt += 1;
                     continue;
                 }
+                networkWaitWindow.clearCongested();
                 offlinePolls = 0;
                 // A wake since the window opened restarts it: time asleep is not time retrying.
                 if (wake.take())
@@ -350,10 +347,7 @@ admissionDeadlineAt) {
                     retryDeadlineAt = Math.min(hardDeadlineAt ?? Infinity, Date.now() + policy.maxRetryElapsedMs);
                     budget.arm(retryDeadlineAt);
                 }
-                const delayMs = Math.max(retryDelayMs(decision.retryAfterMs ?? failure.retryAfterMs, retriesUsed + 1, 
-                // A rate-limited retry starts from the longer rate-limit base;
-                // every other reason keeps the ordinary backoff.
-                retryPolicyForReason(policy, decision.retryReason ?? failure.error.reason), random), failure.cooldownMs ?? 0);
+                const delayMs = Math.max(retryDelayMs(decision.retryAfterMs ?? failure.retryAfterMs, retriesUsed + 1, policy, random), failure.cooldownMs ?? 0);
                 const expired = retryDeadlineAt !== undefined
                     ? Date.now() + delayMs >= retryDeadlineAt
                     : failureAtMs + delayMs - retryStartedAtMs > policy.maxRetryElapsedMs;
@@ -868,7 +862,7 @@ function ownedFailure(input) {
     const normalized = normalizeLLMError({
         ...(input.final.errorMessage ? { errorMessage: input.final.errorMessage } : {}),
     });
-    const reason = input.kind === 'llm_empty_response' ? 'empty_response' : 'unknown';
+    const reason = input.kind === 'llm_empty_response' ? 'empty_response' : 'reply_loop';
     const failure = {
         normalized,
         error: publicRetryError(normalized, reason),
@@ -1048,7 +1042,7 @@ function streamInterruptionFailure(drained, facts, nowMs) {
         // Fixed public wording and a numeric code only: no parameter, prompt or
         // credential from the failed attempt reaches the observer.
         error: publicRetryError(normalized, toLLMMetricErrorKind(normalized.facts)),
-        retryAfterMs: parseRetryAfterMs(facts.response?.headers, nowMs),
+        retryAfterMs: failureRetryAfterMs(facts.response?.headers, [facts.providerError, drained.kind === 'thrown' ? drained.error : undefined], nowMs),
     };
 }
 /**
@@ -1164,7 +1158,7 @@ function recoveringStream(first, firstFacts, recovery) {
     const wake = createSystemWakeLatch(networkRecovery);
     if (retryStartedAtMs !== undefined)
         wake.arm();
-    let offlineSinceMs;
+    const networkWaitWindow = createNetworkWaitWindow();
     let offlinePolls = 0;
     const event = (status, error) => ({
         sessionId: input.sessionId,
@@ -1256,12 +1250,13 @@ function recoveringStream(first, firstFacts, recovery) {
             let last;
             for (;;) {
                 const failureAtMs = nowMs();
-                if (networkRecovery &&
-                    (await isDeviceOffline(networkRecovery, model.baseUrl, retryReason, signal))) {
-                    // An offline device is waited out instead of spending the budget, as
-                    // before the commit.
-                    offlineSinceMs ??= failureAtMs;
-                    if (failureAtMs - offlineSinceMs > networkRecovery.maxOfflineWaitMs) {
+                const postCommitConnectivity = networkRecovery
+                    ? await checkDeviceConnectivity(networkRecovery, model.baseUrl, retryReason, signal)
+                    : 'online';
+                if (networkRecovery && postCommitConnectivity !== 'online') {
+                    // An offline or transport-congested device is waited out instead of
+                    // spending the retry budget, bounded by its respective window.
+                    if (networkWaitWindow.recordAndIsExpired(postCommitConnectivity, failureAtMs, networkRecovery)) {
                         await giveUp('exhausted', error, last);
                         return;
                     }
@@ -1269,7 +1264,7 @@ function recoveringStream(first, firstFacts, recovery) {
                     offlinePolls += 1;
                     last = await releaseAttempt(last);
                     ensureReset();
-                    const offlineDelayMs = retryDelayMs(undefined, offlinePolls, policy, random);
+                    const offlineDelayMs = retryDelayMs(undefined, offlinePolls, offlinePollPolicy(policy), random);
                     await notify(input.observer, {
                         ...event('waiting', error),
                         retryAttempt: 0,
@@ -1290,21 +1285,18 @@ function recoveringStream(first, firstFacts, recovery) {
                         return;
                     }
                     if (resumed) {
-                        offlineSinceMs = undefined;
+                        networkWaitWindow.reset();
                         offlinePolls = 0;
                     }
                 }
                 else {
+                    networkWaitWindow.clearCongested();
                     offlinePolls = 0;
                     if (wake.take())
                         retryStartedAtMs = undefined;
                     retryStartedAtMs ??= failureAtMs;
                     wake.arm();
-                    const delayMs = Math.max(
-                    // `error` is the failure this wait follows: the stream
-                    // interruption on the first pass, the resent attempt's failure
-                    // afterwards. A rate-limited one backs off from the longer base.
-                    retryDelayMs(retryAfterMs, retriesUsed + 1, retryPolicyForReason(policy, error.reason), random), last?.cooldownMs ?? 0);
+                    const delayMs = Math.max(retryDelayMs(retryAfterMs, retriesUsed + 1, policy, random), last?.cooldownMs ?? 0);
                     const expired = deadlineAt !== undefined
                         ? Date.now() + delayMs >= deadlineAt
                         : failureAtMs + delayMs - retryStartedAtMs > policy.maxRetryElapsedMs;
@@ -1475,25 +1467,6 @@ function observeRequestSettlement(source, requestAttempt, observer, signal) {
         result: () => result,
     };
 }
-async function settleResult(source, settle) {
-    try {
-        const final = await source.result();
-        settle(final);
-        return final;
-    }
-    catch (error) {
-        settle(undefined, error);
-        throw error;
-    }
-}
-async function observe(promise) {
-    try {
-        await promise;
-    }
-    catch {
-        // The consumer-facing result retains the rejection.
-    }
-}
 function failureResult(input) {
     // A 2xx response status only says the stream opened; a gateway that reports
     // the rejection inside the stream (an SSE `error` event after HTTP 200) has
@@ -1582,7 +1555,7 @@ function failureResult(input) {
             thrown: input.thrown,
             final: input.final,
             response: input.response,
-            retryAfterMs: parseRetryAfterMs(input.response?.headers, input.nowMs()),
+            retryAfterMs: failureRetryAfterMs(input.response?.headers, [input.providerError, input.thrown], input.nowMs()),
             ...refusalWaitFields(input.final?.errorMessage, normalized.sanitizedMessage, input.thrown),
         },
     };
@@ -1616,63 +1589,6 @@ function observeTerminalFailure(failure, context) {
         throw error;
     }
 }
-function observeCallSettlement(source, context) {
-    if (!context.input.onCallSettled)
-        return source;
-    let settled = false;
-    const settle = (final, error) => {
-        if (settled)
-            return;
-        settled = true;
-        notifyCallSettled(context, error, final);
-    };
-    const result = settleResult(source, settle);
-    observe(result);
-    return {
-        [Symbol.asyncIterator]() {
-            let inner;
-            try {
-                inner = source[Symbol.asyncIterator]();
-            }
-            catch (error) {
-                settle(undefined, error);
-                throw error;
-            }
-            const iterator = {
-                async next(...args) {
-                    try {
-                        return await inner.next(...args);
-                    }
-                    catch (error) {
-                        settle(undefined, error);
-                        throw error;
-                    }
-                },
-            };
-            if (inner.return)
-                iterator.return = inner.return.bind(inner);
-            if (inner.throw)
-                iterator.throw = inner.throw.bind(inner);
-            return iterator;
-        },
-        result: () => result,
-    };
-}
-function notifyCallSettled(context, thrown, final) {
-    const observer = context.input.onCallSettled;
-    if (!observer || context.state.settled)
-        return;
-    context.state.settled = true;
-    observeObserver(observer, callSettledEvent(context, thrown, final));
-}
-async function observeObserver(observer, event) {
-    try {
-        await observer(event);
-    }
-    catch {
-        // Final-call observability must never change provider-call behavior.
-    }
-}
 function resolvePolicy(policy) {
     return { ...DEFAULT_LLM_RETRY_POLICY, ...(policy ?? {}) };
 }
@@ -1689,13 +1605,5 @@ function resolveReplyGuardPolicy(policy) {
         loopGuard: merged.loopGuard !== false,
         loopRetries: count(merged.loopRetries, d.loopRetries),
     };
-}
-async function notify(observer, event) {
-    try {
-        await observer?.(event);
-    }
-    catch {
-        // Observability must never change provider-call correctness.
-    }
 }
 //# sourceMappingURL=llm-retry.js.map

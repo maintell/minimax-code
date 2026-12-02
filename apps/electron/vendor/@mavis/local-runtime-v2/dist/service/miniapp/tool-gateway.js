@@ -1,3 +1,4 @@
+import { miniAppPermissionVerdict, } from '@mavis/shared/miniapp-surface';
 import { ConnectorGatewayError, } from '../host-connector-system/index.js';
 import { MiniAppToolError, MINIAPP_TOOL_CALL_PERMISSION, MINIAPP_TOOL_REQUEST_MAX_NAMES, } from './contracts.js';
 import { raceWithSignal } from './process/host-connector/host-connector-abort.js';
@@ -9,24 +10,34 @@ const DEFAULT_MCP_CALL_TIMEOUT_MS = 120_000;
 const DEFAULT_APPROVAL_TIMEOUT_MS = 5 * 60_000;
 /** Host-side `context.tool`: the installed MCP and Connector tools, judged by the Host's rules. */
 export function createMiniAppToolGateway(options) {
-    // The newest open session per plugin; a page request runs on it.
+    // Keep one session per process generation; a page request chooses the supervisor's serving one.
     const live = new Map();
     return {
         open: (input) => {
+            const key = liveSessionKey(input.caller.pluginId, input.caller.processGeneration);
             const session = new ToolSession(options, input.caller, () => {
-                if (live.get(input.caller.pluginId) === session)
-                    live.delete(input.caller.pluginId);
+                if (live.get(key) === session)
+                    live.delete(key);
             });
-            live.set(input.caller.pluginId, session);
+            live.set(key, session);
             return session;
         },
         requestForPlugin: async (input) => {
-            const session = live.get(input.pluginId);
+            const grant = options.servingGrant?.(input.pluginId);
+            if (!grant)
+                throw new MiniAppToolError('TOOL_UNAVAILABLE', 'not_dispatched', true);
+            if (!grant.declared) {
+                throw new MiniAppToolError(miniAppPermissionVerdict({ declared: false, enabled: false }));
+            }
+            const session = live.get(liveSessionKey(input.pluginId, grant.processGeneration));
             if (!session)
                 throw new MiniAppToolError('TOOL_UNAVAILABLE', 'not_dispatched', true);
             return session.request({ names: input.names, signal: input.signal });
         },
     };
+}
+function liveSessionKey(pluginId, processGeneration) {
+    return `${pluginId}\u0000${processGeneration}`;
 }
 /** Raised inside the session when one of its own phase bounds fired. */
 class ToolPhaseTimeout extends Error {
@@ -52,8 +63,9 @@ class ToolSession {
         this.#hostCaller = { kind: 'host-process', ...caller };
     }
     admit(name) {
-        if (!this.#switchedOn())
-            return new MiniAppToolError('TOOL_NOT_PERMITTED');
+        const verdict = this.#switchVerdict();
+        if (verdict)
+            return new MiniAppToolError(verdict);
         return isMiniAppToolNameWithinLimit(name)
             ? undefined
             : new MiniAppToolError('INVALID_ARGUMENTS');
@@ -80,8 +92,9 @@ class ToolSession {
             if (!names)
                 throw new MiniAppToolError('INVALID_ARGUMENTS');
             // With `tool:call` off nothing could be allowed: answer deny without a prompt.
-            if (!this.#switchedOn()) {
-                this.#auditRequest(names, startedAtMs, 'completed', 'TOOL_NOT_PERMITTED');
+            const verdict = this.#switchVerdict();
+            if (verdict) {
+                this.#auditRequest(names, startedAtMs, 'completed', verdict);
                 return {
                     permissions: Object.fromEntries(names.map((name) => [name, 'deny'])),
                     approvalRequired: false,
@@ -93,6 +106,10 @@ class ToolSession {
                     resolved.push(await this.#resolve(name, signal));
                 return resolved;
             });
+            // The switch may have gone off while the last name was being listed; no prompt opens then.
+            const afterResolve = this.#switchVerdict();
+            if (afterResolve)
+                throw new MiniAppToolError(afterResolve);
             const result = await this.#phase(input.signal, this.#timeouts().approvalMs, (signal) => requestMiniAppToolPermissions(this.#ports(), {
                 targets,
                 pluginId: this.caller.pluginId,
@@ -125,8 +142,9 @@ class ToolSession {
             if (input.signal.aborted)
                 throw new MiniAppToolError('REQUEST_CANCELLED');
             // The switch may have gone off while the prompt was open.
-            if (!this.#switchedOn())
-                throw new MiniAppToolError('TOOL_NOT_PERMITTED');
+            const verdict = this.#switchVerdict();
+            if (verdict)
+                throw new MiniAppToolError(verdict);
             // Dispatch is not raced: each owner settles an abort itself and says whether it ran.
             const result = await this.#phase(input.signal, this.#callMs(input.name), (signal) => this.#dispatch(resolved, input, signal, () => {
                 input.onDispatch();
@@ -156,8 +174,9 @@ class ToolSession {
      * `tool:call` switch is read here, at every admission of a call or request.
      */
     async #resolve(name, signal) {
-        if (!this.#switchedOn())
-            throw new MiniAppToolError('TOOL_NOT_PERMITTED');
+        const verdict = this.#switchVerdict();
+        if (verdict)
+            throw new MiniAppToolError(verdict);
         const target = this.#targets.get(name) ?? (await this.#refreshFor(name, signal));
         if (!target)
             throw new MiniAppToolError('INVALID_ARGUMENTS');
@@ -390,6 +409,9 @@ class ToolSession {
     #switchedOn() {
         const switches = this.options.permissionSwitches;
         return !switches || switches.isEnabled(this.caller.pluginId, MINIAPP_TOOL_CALL_PERMISSION);
+    }
+    #switchVerdict() {
+        return miniAppPermissionVerdict({ declared: true, enabled: this.#switchedOn() });
     }
     #nowMs() {
         return (this.options.nowMs ?? Date.now)();

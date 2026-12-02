@@ -1,3 +1,13 @@
+export function toDiscoveredModel(model) {
+    return {
+        modelId: model.modelId,
+        ...(model.displayName ? { displayName: model.displayName } : {}),
+        ...(model.contextWindow !== undefined ? { contextLimit: model.contextWindow } : {}),
+        ...(model.maxOutputTokens !== undefined ? { maxOutputTokens: model.maxOutputTokens } : {}),
+        ...(model.reasoningEfforts?.length ? { effortOptions: [...model.reasoningEfforts] } : {}),
+        ...(model.input?.length ? { modalities: { input: [...model.input], output: ['text'] } } : {}),
+    };
+}
 export function toModelInfo(record) {
     return {
         providerId: record.providerId,

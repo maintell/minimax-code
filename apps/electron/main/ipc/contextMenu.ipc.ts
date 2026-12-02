@@ -105,26 +105,73 @@ function setupImageContextMenuIPC() {
         if (!filePath && !imageSrc) {
             return { success: false, error: 'No image context target' };
         }
-        const template = [
-            {
-                label: isEn ? 'Copy' : '复制',
-                click: () => {
-                    void readImageForClipboard({ filePath, imageSrc })
-                        .then((image) => {
-                        clipboard.writeImage(image);
-                    })
-                        .catch((error) => {
-                        console.error('[ContextMenu] Copy image failed:', error);
-                    });
+        const window = BrowserWindow.fromWebContents(event.sender) ?? undefined;
+        // Resolve with the item the user chose so the renderer can report the media action it
+        // could not otherwise observe. `success` is that item's own outcome; a dismissed menu
+        // reports no action.
+        return new Promise((resolve) => {
+            let settled = false;
+            // `popup`'s callback runs when the menu closes, which for an async item is long before
+            // its own outcome is known — a remote image is still downloading by then. Only a menu
+            // dismissed without a choice resolves there; a chosen item keeps the promise open and
+            // resolves with its own result, so the click and the outcome both survive.
+            let chosen;
+            const finish = (value) => {
+                if (settled)
+                    return;
+                settled = true;
+                resolve(value);
+            };
+            const template = [
+                {
+                    label: isEn ? 'Copy' : '复制',
+                    click: () => {
+                        chosen = 'copy';
+                        void readImageForClipboard({ filePath, imageSrc })
+                            .then((image) => {
+                            clipboard.writeImage(image);
+                            finish({ success: true, action: 'copy' });
+                        })
+                            .catch((error) => {
+                            console.error('[ContextMenu] Copy image failed:', error);
+                            finish({ success: false, action: 'copy' });
+                        });
+                    },
                 },
-            },
-        ];
-        if (revealableFilePath && params.showInFolder !== false) {
-            template.push({ type: 'separator' }, createShowImageInFolderMenuItem(revealableFilePath, isEn));
-        }
-        const menu = Menu.buildFromTemplate(template);
-        menu.popup({ window: BrowserWindow.fromWebContents(event.sender) ?? undefined });
-        return { success: true };
+            ];
+            if (revealableFilePath && params.showInFolder !== false) {
+                template.push({ type: 'separator' }, {
+                    label: isEn ? 'Show in Folder' : '在文件夹中显示',
+                    click: () => {
+                        chosen = 'show_in_folder';
+                        try {
+                            shell.showItemInFolder(revealableFilePath);
+                            finish({ success: true, action: 'show_in_folder' });
+                        }
+                        catch (error) {
+                            console.error('[ContextMenu] Show image in folder failed:', error);
+                            finish({ success: false, action: 'show_in_folder' });
+                        }
+                    },
+                });
+            }
+            if (params.allowShare === true) {
+                template.push({
+                    label: isEn ? 'Share…' : '分享…',
+                    click: () => {
+                        chosen = 'share';
+                        finish({ success: true, action: 'share' });
+                    },
+                });
+            }
+            Menu.buildFromTemplate(template).popup({
+                window,
+                callback: () => {
+                    if (!chosen)
+                        finish({ success: true });
+                },
+            });
+        });
     });
 }
 /**

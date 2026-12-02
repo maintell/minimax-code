@@ -1,3 +1,5 @@
+import { isAdvisorReviewUserContent } from '@mavis/shared/advisor-call';
+import { stripMiniAppSuggestionTags } from '@mavis/shared/miniapp-suggestion';
 import { RECALL_POINTERS_HEADING, WAKE_LINE_PREFIX, } from '../../execution/turn-state-layer/state-delta-message.js';
 /**
  * Recent-conversation context for the next-message suggestion.
@@ -19,10 +21,27 @@ const REPLY_HEAD_SHARE = 0.4;
 /** Hard ceiling for the rendered transcript; oldest content goes first. */
 const TRANSCRIPT_CHARS = 24_000;
 const PREAMBLE = 'The following is the recent conversation between the user and an AI assistant, in chronological order. Long content has been truncated.';
-/** Builds the single user message sent to the suggestion model. */
-export function buildRecentConversationPrompt(messages, finalAssistant, instruction) {
+/** Task suggestion cards fork independent work off the conversation; they never continue it. */
+const FORKED_TASKS_PREAMBLE = 'During its last reply the assistant also saved these as separate task suggestion cards. Each forks off independent work the user can start on its own; none is a step of the current task. Do not suggest them or reword them as the next action.';
+const MAX_FORKED_TASKS = 10;
+/**
+ * Builds the single user message sent to the suggestion model. Titles of the cards the Turn's task
+ * suggestion calls saved or found already saved follow the transcript, so the next message
+ * continues the current task instead of repeating forked work.
+ */
+export function buildRecentConversationPrompt(messages, finalAssistant, instruction, forkedTasks = []) {
     const turns = groupTurns([...messages, finalAssistant]).slice(-RECENT_TURNS);
-    return `${PREAMBLE}\n\n<conversation>\n${renderWithinBudget(turns)}\n</conversation>\n\n${instruction}`;
+    const titles = forkedTasks
+        // A title is data: it cannot end the block it is listed in.
+        .map((title) => squeeze(title)
+        .replace(/\s+/g, ' ')
+        .replace(/<\/(task-suggestions)/giu, '<\\/$1'))
+        .filter(Boolean)
+        .slice(0, MAX_FORKED_TASKS);
+    const forked = titles.length
+        ? `\n\n<task-suggestions>\n${FORKED_TASKS_PREAMBLE}\n${titles.map((title) => `- ${title}`).join('\n')}\n</task-suggestions>`
+        : '';
+    return `${PREAMBLE}\n\n<conversation>\n${renderWithinBudget(turns)}\n</conversation>${forked}\n\n${instruction}`;
 }
 /** The latest genuine user text, cleaned the same way the transcript is. */
 export function latestUserText(messages) {
@@ -39,11 +58,13 @@ export function latestUserText(messages) {
 /**
  * A turn starts at a user message that follows an answered assistant reply.
  * User messages arriving while tools are still running (steering) stay in the
- * current turn. Unknown roles and non-text parts are skipped, never fatal.
+ * current turn. An advisor review is not the user speaking: the work it
+ * continues stays in its turn. Unknown roles and non-text parts are skipped,
+ * never fatal.
  */
 function groupTurns(messages) {
     const turns = [];
-    for (const raw of messages) {
+    for (const raw of messages.filter((message) => !isAdvisorReview(message))) {
         const message = raw;
         if (message?.role === 'user') {
             const text = userWords(message.content);
@@ -60,7 +81,7 @@ function groupTurns(messages) {
                 turns.push(current);
             }
             const content = Array.isArray(message.content) ? message.content : [];
-            const text = readText(content).trim();
+            const text = stripMiniAppSuggestionTags(readText(content)).trim();
             if (text)
                 current.reply = text;
             current.answered = !content.some((part) => part?.type === 'toolCall');
@@ -97,16 +118,24 @@ function renderWithinBudget(turns) {
 }
 /**
  * What the user said in a user-role message; empty for Bunny's hidden host
- * messages (delta block, wake line, recall pointers). The request this reads
- * is already projected for the model, where those have lost their custom type
- * and are plain user text, so they are told apart by how they begin.
+ * messages (delta block, wake line, recall pointers) and for advisor reviews.
+ * The request this reads is already projected for the model, where those have
+ * lost their custom type and are plain user text, so they are told apart by
+ * how they begin.
  */
 function userWords(content) {
     const raw = readText(content);
     const head = raw.trimStart();
     if (head.startsWith(WAKE_LINE_PREFIX) || head.startsWith(RECALL_POINTERS_HEADING))
         return '';
+    if (isAdvisorReviewUserContent(content))
+        return '';
     return cleanUserText(raw);
+}
+/** A proactive advisor review: a mid-work one or the follow-up of one before delivery. */
+function isAdvisorReview(raw) {
+    const message = raw;
+    return message?.role === 'user' && isAdvisorReviewUserContent(message.content);
 }
 function readText(content) {
     if (typeof content === 'string')

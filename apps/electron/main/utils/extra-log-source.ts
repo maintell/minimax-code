@@ -21,6 +21,11 @@ export let RUNTIME_FALLBACK_RECENT_MS = 60 * 60 * 1000;
 /** Tail size used for the recent-but-clean fallback. */
 export let RUNTIME_FALLBACK_TAIL_BYTES = 1 * 1024 * 1024;
 /**
+ * 后台桌面宿主的 host.log 只追加、不轮转，上报时只带最后这么多。一次连接只写几十行，
+ * 256 KiB 足够覆盖最近多次连接。
+ */
+export let SHADOW_DESKTOP_HOST_LOG_TAIL_BYTES = 256 * 1024;
+/**
  * Default error-level detector: matches lines whose very first token is
  * `ERROR` / `WARN` / `FATAL` followed by whitespace or end-of-line. Sources
  * whose log format places the level token elsewhere must supply
@@ -98,6 +103,7 @@ function isSessionArtifactFile(name, relativeName) {
  * - Session diagnostics under `v2/sessions`, also available to ordinary log
  *   uploads without the feedback-only selected Session report.
  * - CLI incident reports under `v2/observability/cli/incidents`.
+ * - On Windows, the background desktop host and driver logs under `shadow-desktop/` (`host.log`, `driver.log`, `driver.prev.log`).
  *
  * 当前 v2 目录下的 runtime 日志整份带：打包版里 runtime 的日志只写在这些文件里，main 日志不再抄一份，
  * 只截报错附近的行会丢掉排查要用的普通日志。迁移期旧目录 `logs/` 下的 runtime 日志仍只带报错前后的行。
@@ -148,6 +154,18 @@ export function getExtraLogSources() {
             match: (name) => name.endsWith('.json'),
             prefix: 'mavis-cli-incidents/',
         },
+        ...(process.platform === 'win32'
+            ? [
+                {
+                    // 后台桌面宿主与子会话 driver 的日志。连接子会话停在哪一步记在 host.log，driver 默认只写监听/退出行
+                    // 及崩溃时的 RUST_BACKTRACE 调用栈（不开启调试日志，不含屏幕或键入内容）；含本机路径、账户名、pipe 名和进程号。
+                    dir: path.join(dataDir, 'shadow-desktop'),
+                    match: (name) => name === 'host.log' || name === 'driver.log' || name === 'driver.prev.log',
+                    prefix: 'shadow-desktop/',
+                    maxBytesPerFile: SHADOW_DESKTOP_HOST_LOG_TAIL_BYTES,
+                },
+            ]
+            : []),
         ...(process.platform === 'win32' && process.env.LOCALAPPDATA
             ? [
                 {

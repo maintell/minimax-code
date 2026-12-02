@@ -142,6 +142,7 @@ export let IPC_CHANNELS = {
     AUTH_CHECK_STATUS: 'auth:check-status',
     AUTH_LOGIN: 'auth:login',
     AUTH_CANCEL_LOGIN: 'auth:cancel-login',
+    AUTH_RESET_CREDENTIALS: 'auth:reset-credentials',
     AUTH_DEVICE_AUTHORIZATION: 'auth:device-authorization',
     AUTH_LOGOUT: 'auth:logout',
     AUTH_NAVIGATE_TO_LOGIN: 'auth:navigate-to-login',
@@ -204,6 +205,25 @@ export let IPC_CHANNELS = {
     DESKTOP_GET_FILE_OPEN_WITH_ENHANCED: 'desktop:get-file-open-with-enhanced',
     DESKTOP_START_COMPUTER_USE_RUNTIME: 'desktop:start-computer-use-runtime',
     DESKTOP_APPEARANCE_CHANGED: 'desktop:appearance-changed',
+    // 插件外观（主窗口 window.pluginAppearanceAPI）
+    PLUGIN_APPEARANCE_LIST: 'plugin-appearance:list',
+    PLUGIN_APPEARANCE_REFRESH: 'plugin-appearance:refresh',
+    PLUGIN_APPEARANCE_SELECT: 'plugin-appearance:select',
+    PLUGIN_APPEARANCE_SET_SETTINGS: 'plugin-appearance:set-settings',
+    PLUGIN_APPEARANCE_SET_WALLPAPER_ADJUSTMENTS: 'plugin-appearance:set-wallpaper-adjustments',
+    PLUGIN_APPEARANCE_WINDOW_VISIBILITY: 'plugin-appearance:window-visibility',
+    PLUGIN_APPEARANCE_RESET_PET_POSITION: 'plugin-appearance:reset-pet-position',
+    PLUGIN_APPEARANCE_LIST_SYSTEM_FONTS: 'plugin-appearance:list-system-fonts',
+    PLUGIN_APPEARANCE_LIST_FONT_PREVIEWS: 'plugin-appearance:list-font-previews',
+    PLUGIN_APPEARANCE_NOTIFY_FIRST_RENDER: 'plugin-appearance:notify-first-render',
+    PLUGIN_APPEARANCE_NOTIFY_AUTH_FAILED: 'plugin-appearance:notify-auth-failed',
+    // 主窗口渲染进程 → 主进程：桌宠用的本地顶层会话摘要
+    PLUGIN_APPEARANCE_REPORT_PET_SESSIONS: 'plugin-appearance:report-pet-sessions',
+    PLUGIN_APPEARANCE_PET_SESSIONS_WANTED: 'plugin-appearance:pet-sessions-wanted',
+    PLUGIN_APPEARANCE_PET_SESSIONS_WANTED_CHANGED: 'plugin-appearance:pet-sessions-wanted-changed',
+    // 主进程 → 主窗口渲染进程：桌宠请求打开插件设置区 / 往当前会话输入框填草稿
+    PLUGIN_APPEARANCE_OPEN_SETTINGS: 'plugin-appearance:open-settings',
+    PLUGIN_APPEARANCE_FILL_DRAFT: 'plugin-appearance:fill-draft',
     // 全局快捷键设置
     DESKTOP_SET_GLOBAL_ACCESS_SHORTCUT: 'desktop:set-global-access-shortcut',
     DESKTOP_GET_GLOBAL_ACCESS_SHORTCUT: 'desktop:get-global-access-shortcut',
@@ -213,15 +233,14 @@ export let IPC_CHANNELS = {
     DESKTOP_SET_LANGUAGE: 'desktop:set-language',
     DESKTOP_GET_LOCAL_RUNTIME_DATA_DIR_INFO: 'desktop:get-local-runtime-data-dir-info',
     DESKTOP_RELOCATE_LOCAL_RUNTIME_DATA_DIR: 'desktop:relocate-local-runtime-data-dir',
+    // 存储空间（设置 > 存储空间）
+    DESKTOP_STORAGE_USAGE_GET_DATA_DIR: 'desktop:storage-usage:get-data-dir',
+    DESKTOP_STORAGE_USAGE_SCAN: 'desktop:storage-usage:scan',
+    DESKTOP_STORAGE_USAGE_MEASURE_PATHS: 'desktop:storage-usage:measure-paths',
     // 系统通知
     NOTIFICATION_SHOW: 'notification:show',
     NOTIFICATION_CLICK: 'notification:click',
     // FilePanel embedded browser
-    BROWSER_BACKEND_BEGIN_REFRESH: 'browser-backend:begin-refresh',
-    BROWSER_BACKEND_APPLY_REFRESH: 'browser-backend:apply-refresh',
-    BROWSER_BACKEND_GET_DIAGNOSTICS: 'browser-backend:get-diagnostics',
-    BROWSER_BACKEND_GET_LAUNCH: 'browser-backend:get-launch',
-    BROWSER_BACKEND_LAUNCH_DECIDED: 'browser-backend:launch-decided',
     BROWSER_TELEMETRY_REPORT: 'browser-telemetry:report',
     BROWSER_TELEMETRY_DIAGNOSTICS_REQUEST: 'browser-telemetry:diagnostics-request',
     BROWSER_TELEMETRY_DIAGNOSTICS_RESPONSE: 'browser-telemetry:diagnostics-response',
@@ -230,7 +249,6 @@ export let IPC_CHANNELS = {
     EMBEDDED_BROWSER_SET_BOUNDS: 'embedded-browser:set-bounds',
     EMBEDDED_BROWSER_SET_DEVICE_PREVIEW_MODE: 'embedded-browser:set-device-preview-mode',
     EMBEDDED_BROWSER_UPDATE_DEVICE_PREVIEW: 'embedded-browser:update-device-preview',
-    EMBEDDED_BROWSER_SET_NATIVE_OVERLAY_OCCLUSION: 'embedded-browser:set-native-overlay-occlusion',
     EMBEDDED_BROWSER_HIDE: 'embedded-browser:hide',
     EMBEDDED_BROWSER_DESTROY: 'embedded-browser:destroy',
     EMBEDDED_BROWSER_ADOPT_SESSION: 'embedded-browser:adopt-session',
@@ -249,6 +267,8 @@ export let IPC_CHANNELS = {
     EMBEDDED_BROWSER_CLEAR_COMMENTS: 'embedded-browser:clear-comments',
     EMBEDDED_BROWSER_RESOLVE_SENT_COMMENTS: 'embedded-browser:resolve-sent-comments',
     EMBEDDED_BROWSER_REMOVE_COMMENT: 'embedded-browser:remove-comment',
+    /** main → renderer: the page exited annotation mode with Escape. */
+    EMBEDDED_BROWSER_COMMENT_MODE_EXITED: 'embedded-browser:comment-mode-exited',
     /** main → renderer: the page composer's mic was pressed. */
     EMBEDDED_BROWSER_COMMENT_VOICE_REQUEST: 'embedded-browser:comment-voice-request',
     /** renderer → main: ASR state/transcript for the page composer. */
@@ -259,12 +279,10 @@ export let IPC_CHANNELS = {
     EMBEDDED_BROWSER_AGENT_CURSOR_EVENT: 'embedded-browser:agent-cursor-event',
     EMBEDDED_BROWSER_OPEN_EXTERNAL: 'embedded-browser:open-external',
     EMBEDDED_BROWSER_LIST_LOCAL_SERVERS: 'embedded-browser:list-local-servers',
-    EMBEDDED_BROWSER_CAPTURE_FRAME: 'embedded-browser:capture-frame',
     EMBEDDED_BROWSER_AGENT_ACTION: 'embedded-browser:agent-action',
     /** Renderer -> Main: the user takes over the tab the Agent controls. */
     EMBEDDED_BROWSER_TAKE_OVER: 'embedded-browser:take-over',
     /** Renderer -> Main: theme, typography and copy of the in-page takeover pill. */
-    EMBEDDED_BROWSER_SET_TAKEOVER_PILL_APPEARANCE: 'embedded-browser:set-takeover-pill-appearance',
     EMBEDDED_BROWSER_CONSUME_PENDING_REVEAL: 'embedded-browser:consume-pending-reveal',
     EMBEDDED_BROWSER_DESCRIBE_TABS: 'embedded-browser:describe-tabs',
     /** Main -> Renderer: Agent control mode or controlled tab changed for a session. */
@@ -340,6 +358,8 @@ export let IPC_CHANNELS = {
     MINIAPP_AGENT_OPEN_SESSION_REPLY: 'miniapp:agent-open-session-reply',
     // Host renderer -> Main: the user closed a Mini App session tab.
     MINIAPP_AGENT_PANEL_CLOSED: 'miniapp:agent-panel-closed',
+    // Page -> Main, one-way: the page called a deprecated API name ({ id }); the page preload sends the literal.
+    MINIAPP_DEPRECATED_API: 'miniapp:deprecated-api',
     // Page-facing window handle; invoked only by the Mini App preload.
     MINIAPP_WINDOW_GET_STATE: 'miniapp:window-get-state',
     MINIAPP_WINDOW_UPDATE: 'miniapp:window-update',
@@ -366,6 +386,11 @@ export let IPC_CHANNELS = {
     UPDATER_OPEN_MODAL: 'updater:open-modal', // 通知渲染进程打开更新弹窗
     // Deep Link
     DEEPLINK_RECEIVED: 'deeplink:received',
+    DEEPLINK_CONSUME_PENDING_SHARE: 'deeplink:consume-pending-share',
+    // Main -> main window: share link found in the clipboard on focus
+    SHARE_LINK_DETECTED: 'share:link-detected',
+    // Renderer -> Main: take the window's latest undelivered clipboard detection
+    SHARE_LINK_CONSUME_PENDING_DETECTION: 'share:consume-pending-detection',
     DEEPLINK_TAKE_WORKSPACE_OPEN: 'deeplink:take-workspace-open',
     DEEPLINK_TAKE_PLUGIN_TRY: 'deeplink:take-plugin-try',
     // file tools
@@ -458,6 +483,7 @@ export let IPC_CHANNELS = {
     RUNTIME_CHECK_READY: 'runtime:check-ready',
     RUNTIME_SET_RUNAWAY_GUARD_CONFIG: 'runtime:set-runaway-guard-config',
     RUNTIME_SET_PROMPT_SUGGESTION_POLICY: 'runtime:set-prompt-suggestion-policy',
+    RUNTIME_SET_ADVISOR_POLICY: 'runtime:set-advisor-policy',
     RUNTIME_SET_BUNNY_POLICY: 'runtime:set-bunny-policy',
     RUNTIME_SET_TOOL_RESULT_COMPACTION_CONFIG: 'runtime:set-tool-result-compaction-config',
     RUNTIME_SET_BUNNY_CONTEXT_CONFIG: 'runtime:set-bunny-context-config',
@@ -481,12 +507,28 @@ export let IPC_CHANNELS = {
     SSH_CONNECTIONS_PROBE: 'ssh-connections:probe',
     SSH_CONNECTIONS_CONNECT: 'ssh-connections:connect',
     SSH_CONNECTIONS_SETUP_CLI: 'ssh-connections:setup-cli',
+    SSH_CONNECTIONS_RESTART_SERVICE: 'ssh-connections:restart-service',
     SSH_CONNECTIONS_LIST_DIRECTORIES: 'ssh-connections:list-directories',
     SSH_PROJECTS_LIST: 'ssh-projects:list',
     SSH_PROJECTS_CREATE: 'ssh-projects:create',
     SSH_PROJECTS_UPDATE: 'ssh-projects:update',
     SSH_PROJECTS_REMOVE: 'ssh-projects:remove',
     SSH_PROJECTS_UPLOAD_ATTACHMENT: 'ssh-projects:upload-attachment',
+    SSH_PROJECTS_HASH_LOCAL_ATTACHMENT: 'ssh-projects:hash-local-attachment',
+    SSH_PROJECTS_DOWNLOAD_FILE: 'ssh-projects:download-file',
+    SSH_PROJECTS_OPEN_FILE: 'ssh-projects:open-file',
+    SSH_PROJECTS_COPY_FILES_TO_CLIPBOARD: 'ssh-projects:copy-files-to-clipboard',
+    SSH_PROJECTS_CHECK_WORKSPACES: 'ssh-projects:check-workspaces',
+    SSH_PROJECTS_PORT_FORWARD: 'ssh-projects:port-forward',
+    SSH_PROJECTS_PREVIEW_RELAY: 'ssh-projects:preview-relay',
+    SSH_PROJECTS_RUNTIME_DATA_DIR: 'ssh-projects:runtime-data-dir',
+    SSH_PROJECTS_CANCEL_TRANSFER: 'ssh-projects:cancel-transfer',
+    SSH_PROJECTS_DATA_CHANNEL_SELF_TEST: 'ssh-projects:data-channel-self-test',
+    SSH_PROJECTS_DATA_READ: 'ssh-projects:data-read',
+    SSH_PROJECTS_DATA_READ_CHUNK: 'ssh-projects:data-read-chunk',
+    SSH_PROJECTS_DATA_READ_CANCEL: 'ssh-projects:data-read-cancel',
+    SSH_PROJECTS_TRANSFER_PROGRESS: 'ssh-projects:transfer-progress',
+    SSH_PROJECTS_CHANGED: 'ssh-projects:changed',
     PROJECT_RUNTIME_TRANSPORT_REQUEST_PORT: 'project-runtime:transport-request-port',
     PROJECT_RUNTIME_TRANSPORT_DISCONNECT: 'project-runtime:transport-disconnect',
     PROJECT_RUNTIME_GET_STATUS: 'project-runtime:get-status',
@@ -583,9 +625,6 @@ export let IPC_CHANNELS = {
     APP_QUIT_CONFIRMATION_REQUEST: 'app:quit-confirmation-request',
     APP_QUIT_CONFIRMATION_RESULT: 'app:quit-confirmation-result',
     APP_QUIT_CONFIRMATION_ABORT: 'app:quit-confirmation-abort',
-    MINIAPP_WINDOW_TRANSFER_CONFIRMATION_REQUEST: 'miniapp:window-transfer-confirmation-request',
-    MINIAPP_WINDOW_TRANSFER_CONFIRMATION_RESULT: 'miniapp:window-transfer-confirmation-result',
-    MINIAPP_WINDOW_TRANSFER_CONFIRMATION_ABORT: 'miniapp:window-transfer-confirmation-abort',
     APP_CONFIRM_QUIT: 'app:confirm-quit',
     APP_BRING_TO_FRONT: 'app:bring-to-front',
     // Dock file drop (macOS)

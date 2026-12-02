@@ -8,9 +8,13 @@ export function defaultAccessControl() {
         respondToMentionAll: false,
     };
 }
-export function evaluatePolicy(policy, ctx, ownerSenderId) {
+export function evaluatePolicy(policy, ctx, ownerSenderId, options) {
+    const senderId = ctx.senderId?.trim();
+    if (!ctx.clientName?.trim() || !senderId) {
+        return { decision: 'deny', reason: 'user_not_allowed' };
+    }
     if (!isP2pChat(ctx.chatType)) {
-        const groupDenial = evaluateGroupGates(policy, ctx);
+        const groupDenial = evaluateGroupGates(policy, ctx, options?.skipMentionPolicy === true);
         if (groupDenial)
             return groupDenial;
     }
@@ -19,22 +23,23 @@ export function evaluatePolicy(policy, ctx, ownerSenderId) {
         return ownerDecision;
     if (policy.allowedUsers === 'ALL')
         return { decision: 'allow' };
-    if (policy.allowedUsers.includes(ctx.senderId))
+    if (policy.allowedUsers.includes(senderId))
         return { decision: 'allow' };
     return { decision: 'deny', reason: 'user_not_allowed' };
 }
 /**
  * Group-chat gates in v1 evaluation order: group allowlist first, then the
- * mention policy. Returns undefined when the group gates pass.
+ * mention policy (unless explicitly skipped for button/interactive replies).
+ * Returns undefined when the group gates pass.
  */
-function evaluateGroupGates(policy, ctx) {
+function evaluateGroupGates(policy, ctx, skipMentionPolicy = false) {
     if (Array.isArray(policy.allowedGroups) && policy.allowedGroups.length === 0) {
         return { decision: 'deny', reason: 'group_chat_disabled' };
     }
     if (policy.allowedGroups !== 'ALL' && !policy.allowedGroups.includes(ctx.chatId)) {
         return { decision: 'deny', reason: 'group_not_allowed' };
     }
-    if (mentionGateDenies(policy, ctx)) {
+    if (!skipMentionPolicy && mentionGateDenies(policy, ctx)) {
         return { decision: 'deny', reason: 'mention_required' };
     }
     return undefined;
@@ -93,10 +98,11 @@ export function policySummary(policy) {
     };
 }
 function checkOwnerOnly(ctx, ownerSenderId) {
-    if (ownerSenderId === undefined)
+    const sender = ctx.senderId?.trim();
+    const owner = ownerSenderId?.trim();
+    if (!sender || !owner || owner !== sender) {
         return { decision: 'deny', reason: 'owner_only' };
-    if (ownerSenderId !== ctx.senderId)
-        return { decision: 'deny', reason: 'owner_only' };
+    }
     return { decision: 'allow' };
 }
 function isP2pChat(chatType) {

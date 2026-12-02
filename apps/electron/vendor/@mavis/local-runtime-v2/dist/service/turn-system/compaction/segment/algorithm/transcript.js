@@ -127,8 +127,7 @@ function reduceTaskReport(text, conclusions = new Map()) {
  * records; a failed call does not count and a later conclusion replaces an
  * earlier one.
  */
-export function cardConclusions(records) {
-    const failed = new Set(records.flatMap(({ message }) => message.role === 'toolResult' && message.isError ? [message.toolCallId] : []));
+export function cardConclusions(records, failed = failedToolCallIds(records.map((record) => record.message))) {
     const conclusions = new Map();
     for (const { message } of records) {
         if (message.role !== 'assistant')
@@ -157,7 +156,7 @@ function summaryItems(args) {
     });
 }
 /** Each visible piece of an assistant record: plain text and `send_to_user` content. */
-export function coordinatorVisibleTexts(message) {
+export function coordinatorVisibleTexts(message, failedCalls = new Set()) {
     if (message.role !== 'assistant')
         return [];
     const content = Reflect.get(message, 'content');
@@ -172,17 +171,29 @@ export function coordinatorVisibleTexts(message) {
             return text ? [text] : [];
         }
         if (type === 'toolCall' && Reflect.get(block, 'name') === SEND_TO_USER_TOOL_NAME) {
-            const text = readSendToUserContent(Reflect.get(block, 'arguments'));
+            if (failedCalls.has(String(Reflect.get(block, 'id'))))
+                return [];
+            const text = sentMessages(Reflect.get(block, 'arguments')).join('\n\n');
             return text ? [text] : [];
         }
         return [];
     });
 }
-function readSendToUserContent(args) {
+// Read recorded chat text independently of the current send tool schema. Failed calls are excluded by receipt.
+function sentMessages(args) {
     if (!args || typeof args !== 'object')
-        return undefined;
+        return [];
     const content = Reflect.get(args, 'content');
-    return typeof content === 'string' && content.trim() ? content.trim() : undefined;
+    if (typeof content === 'string')
+        return content.trim() ? [content.trim()] : [];
+    if (!Array.isArray(content))
+        return [];
+    return content.every((part) => typeof part === 'string' && !!part.trim())
+        ? content
+        : [];
+}
+export function failedToolCallIds(messages) {
+    return new Set(messages.flatMap((message) => message.role === 'toolResult' && message.isError ? [message.toolCallId] : []));
 }
 /** IDs of the `send_to_user` calls whose receipts are not tool results (12.7). */
 function sendToUserCallIds(records) {
@@ -204,7 +215,8 @@ function sendToUserCallIds(records) {
  */
 export function buildMessageIndex(records, facts) {
     const entries = [];
-    const conclusions = cardConclusions(records);
+    const failedCalls = failedToolCallIds(records.map((record) => record.message));
+    const conclusions = cardConclusions(records, failedCalls);
     records.forEach((record, recordIndex) => {
         const { message } = record;
         const timestamp = readTimestamp(message);
@@ -225,7 +237,7 @@ export function buildMessageIndex(records, facts) {
             return;
         }
         if (message.role === 'assistant') {
-            for (const text of coordinatorVisibleTexts(message))
+            for (const text of coordinatorVisibleTexts(message, failedCalls))
                 push('coordinator', text);
         }
     });
@@ -239,6 +251,7 @@ export function buildMessageIndex(records, facts) {
  */
 export function buildIsolatedTranscript(records, facts) {
     const receipts = sendToUserCallIds(records);
+    const failedCalls = failedToolCallIds(records.map((record) => record.message));
     return records.flatMap(({ message }) => {
         if (message.role === 'custom') {
             return facts.isDeltaBlock(message) || Reflect.get(message, 'display') === false
@@ -253,8 +266,9 @@ export function buildIsolatedTranscript(records, facts) {
             if (block.type === 'thinking')
                 return [];
             if (block.type === 'toolCall' && block.name === SEND_TO_USER_TOOL_NAME) {
-                const text = readSendToUserContent(block.arguments);
-                return text ? [{ type: 'text', text }] : [];
+                if (failedCalls.has(block.id))
+                    return [];
+                return sentMessages(block.arguments).map((text) => ({ type: 'text', text }));
             }
             return [block];
         });

@@ -48,6 +48,7 @@ export function createTurnContinuationService(options) {
             }
             return options.execution.submit({
                 sessionId: input.sessionId,
+                ...(input.requestedTurnId ? { requestedTurnId: input.requestedTurnId } : {}),
                 input: { text: '' },
                 genuineUserQueryText: '',
                 provenance: {

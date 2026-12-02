@@ -161,4 +161,28 @@ export function uniqueTaskIds(values) {
         ...new Set(values.filter((value) => typeof value === 'string' && value.trim().length > 0)),
     ];
 }
+/**
+ * Upper bound on confirming Background task reads. The confirmation runs before
+ * terminal delivery, while the Turn still shows as running; the CHS confirmation
+ * makes archon-server round trips that can each take ~15s when the sandbox fails.
+ */
+const BACKGROUND_TASK_READ_CONFIRM_TIMEOUT_MS = 5_000;
+/**
+ * Stops waiting for a read confirmation at the deadline. The confirmation itself
+ * is not cancelled; its late result is ignored, so no settlement is appended.
+ */
+export async function withinBackgroundTaskReadConfirmDeadline(work) {
+    let timer;
+    const deadline = new Promise((_resolve, reject) => {
+        timer = setTimeout(() => {
+            reject(new Error(`Background task read confirmation did not finish within ${String(BACKGROUND_TASK_READ_CONFIRM_TIMEOUT_MS)}ms.`));
+        }, BACKGROUND_TASK_READ_CONFIRM_TIMEOUT_MS);
+    });
+    try {
+        return await Promise.race([work, deadline]);
+    }
+    finally {
+        clearTimeout(timer);
+    }
+}
 //# sourceMappingURL=local-agent-host-helpers.js.map

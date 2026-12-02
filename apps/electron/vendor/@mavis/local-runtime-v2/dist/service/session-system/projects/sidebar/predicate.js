@@ -40,10 +40,10 @@ export function listedProjectPredicate(db, { internalRootIds, query, excludedSes
         .limit(1));
     return or(hasEligibleSession(false), and(eq(p.projectKind, 'workspace'), hasEligibleSession(true)), explicitWorkspaceProjectPredicate);
 }
-export function sidebarProjectPredicate(q) {
-    return and(eq(p.hidden, 0), eq(p.pinned, 0), membership(p.projectId, q.excludedProjectIds, true));
+export function sidebarProjectPredicate(q, includePinnedProject = false) {
+    return and(eq(p.hidden, 0), includePinnedProject ? undefined : eq(p.pinned, 0), membership(p.projectId, q.excludedProjectIds, true));
 }
-export function sidebarPredicate(q) {
+export function sidebarPredicate(q, includePinnedProject = false) {
     const typeConditions = {
         chat: eq(p.projectKind, 'default'),
         task: eq(p.projectKind, 'workspace'),
@@ -55,7 +55,7 @@ export function sidebarPredicate(q) {
         done: isDone,
         unread: membership(s.sessionId, q.unreadIds),
     };
-    return and(eligible(false, q.internalRootIds, false, q), ordinarySidebarSession, sidebarProjectPredicate(q), membership(s.sessionId, q.excludedIds, true), q.types.length ? or(...q.types.map((v) => typeConditions[v])) : undefined, q.statuses.length ? or(...q.statuses.map((v) => statusConditions[v])) : undefined, q.agentNames.length ? membership(canonicalOwner, q.agentNames) : undefined, q.activityDays ? sql `${s.updatedAtMs} >= ${q.nowMs - q.activityDays * 86400000}` : undefined);
+    return and(eligible(false, q.internalRootIds, false, q), ordinarySidebarSession, sidebarProjectPredicate(q, includePinnedProject), membership(s.sessionId, q.excludedIds, true), q.types.length ? or(...q.types.map((v) => typeConditions[v])) : undefined, q.statuses.length ? or(...q.statuses.map((v) => statusConditions[v])) : undefined, q.agentNames.length ? membership(canonicalOwner, q.agentNames) : undefined, q.activityDays ? sql `${s.updatedAtMs} >= ${q.nowMs - q.activityDays * 86400000}` : undefined);
 }
 export function tupleAfter(columns, values, descending) {
     if (!values)

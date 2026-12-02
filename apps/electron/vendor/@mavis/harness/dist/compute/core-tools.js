@@ -53,40 +53,49 @@ export function createComputeCoreTools(env, options = {}) {
         return [];
     const root = env.workspace.root;
     const host = createComputeToolHost(env, createReservedPathGuard(root, options.reservedPaths));
+    const { fsCache } = host;
     const fileTools = createFileTools(env, host);
     if (!env.process)
         return fileTools;
-    const grep = new CoreGrepTool(root, host, { sortMode: 'name' });
-    const glob = new CoreGlobTool(root, host);
     return [
         ...fileTools,
-        createBashTool(env, env.process, options),
-        builtin(env, LocalGrepToolDef, (ctx, input, signal) => grep.execute(ctx, input, signal)),
-        builtin(env, LocalGlobToolDef, (ctx, input, signal) => glob.execute(ctx, input, signal)),
+        createBashTool(env, invalidatingProcess(env.process, fsCache), options, fsCache),
+        scopedTool(env, host, LocalGrepToolDef, (scopedHost, ctx, input, signal) => new CoreGrepTool(root, scopedHost, { sortMode: 'name' }).execute(ctx, input, signal)),
+        scopedTool(env, host, LocalGlobToolDef, (scopedHost, ctx, input, signal) => new CoreGlobTool(root, scopedHost).execute(ctx, input, signal)),
     ];
 }
 function createFileTools(env, host) {
     const { root, home } = env.workspace;
-    const read = new CoreReadTool(root, host);
-    const write = new CoreWriteTool(root, host);
-    const edit = new CoreEditTool(root, host);
     return [
-        builtin(env, LocalReadToolDef, async (ctx, input, signal) => read.execute(ctx, { ...input, path: expandHomePath(input.path, home) }, signal)),
-        builtin(env, LocalWriteToolDef, async (ctx, input, signal) => write.execute(ctx, { ...input, path: expandHomePath(input.path, home) }, signal)),
-        builtin(env, LocalEditToolDef, async (ctx, input, signal) => edit.execute(ctx, { ...input, file_path: expandHomePath(input.file_path, home) }, signal)),
+        scopedTool(env, host, LocalReadToolDef, async (scopedHost, ctx, input, signal) => new CoreReadTool(root, scopedHost).execute(ctx, { ...input, path: expandHomePath(input.path, home) }, signal)),
+        scopedTool(env, host, LocalWriteToolDef, async (scopedHost, ctx, input, signal) => new CoreWriteTool(root, scopedHost).execute(ctx, { ...input, path: expandHomePath(input.path, home) }, signal)),
+        scopedTool(env, host, LocalEditToolDef, async (scopedHost, ctx, input, signal) => new CoreEditTool(root, scopedHost).execute(ctx, { ...input, file_path: expandHomePath(input.file_path, home) }, signal)),
     ];
+}
+/** bash 命令可能改写任意工作区文件：执行期间旁路文件缓存并在进出边界清空所有活跃作用域。 */
+function invalidatingProcess(computeProcess, fsCache) {
+    const spawnBackground = computeProcess.spawnBackground?.bind(computeProcess);
+    return {
+        exec: (command, opts) => fsCache.runProcessExecution(() => computeProcess.exec(command, opts)),
+        ...(spawnBackground
+            ? {
+                spawnBackground: (command, opts) => fsCache.runProcessExecution(() => spawnBackground(command, opts)),
+            }
+            : {}),
+    };
 }
 /** Registered counter of a run_code child's bash full output; the registry owns its labels. */
 const PTC_CHILD_BASH_FULL_OUTPUT_TOTAL = 'ptc_child_bash_full_output_total';
-function createBashTool(env, computeProcess, options) {
+function createBashTool(env, computeProcess, options, fsCache) {
     const { backgroundBash, maxForegroundTimeoutSeconds } = options;
     const background = createBackgroundAdapter(env, computeProcess, backgroundBash);
     const managedTimeoutSeconds = background?.runManagedForeground
         ? backgroundBash?.autoBackground?.timeoutSeconds
         : undefined;
+    const invalidatingEnv = { ...env, process: computeProcess };
     const tool = new CoreBashTool(env.workspace.root, {
         // 只为 PTC 子调用攒全文：顶层 bash 与桌面一样只拿到预览。
-        createOperations: (ctx) => createBashOperations(env, isPtcChildContext(ctx) ? bashFullOutputCapture(ctx) : undefined),
+        createOperations: (ctx) => createBashOperations(invalidatingEnv, isPtcChildContext(ctx) ? bashFullOutputCapture(ctx) : undefined),
         persistOutput: false,
         // compute 上没有 pi 落在本机的完整输出文件，把攒到的全文交给 bash 工具拼回。
         readFullOutput: async (ctx) => readBashFullOutput(ctx),
@@ -111,10 +120,10 @@ function createBashTool(env, computeProcess, options) {
         schema: createBashToolSchema(Boolean(background), managedTimeoutSeconds !== undefined, backgroundBash?.timeoutSeconds, managedTimeoutSeconds, maxForegroundTimeoutSeconds),
     };
     if (!background) {
-        return builtin(env, def, (ctx, input, signal) => tool.execute(ctx, input, signal));
+        return bashBuiltin(env, def, (ctx, input, signal) => tool.execute(ctx, input, signal), fsCache);
     }
     // 后台输出由 compute 的后台任务读取；host 显式声明不可消费时仍以 ctx 为准。
-    return builtin(env, def, (ctx, input, signal) => tool.execute({ ...ctx, canConsumeBackgroundBashOutput: ctx.canConsumeBackgroundBashOutput ?? true }, input, signal));
+    return bashBuiltin(env, def, (ctx, input, signal) => tool.execute({ ...ctx, canConsumeBackgroundBashOutput: ctx.canConsumeBackgroundBashOutput ?? true }, input, signal), fsCache);
 }
 /**
  * 显式后台的时长取宿主给出的后台时长（默认值兼上限），结果里写实际生效的值；宿主给出 autoBackground 时
@@ -173,14 +182,29 @@ function backgroundTimeoutSeconds(requested, limitSeconds) {
         return requested ?? BACKGROUND_DEFAULT_TIMEOUT_SECONDS;
     return Math.min(requested ?? limitSeconds, limitSeconds);
 }
-/** 桌面 def 原样作为 builtin 工具；label 沿用桌面（不设）。每次执行结束调用 `onInvocationEnd()`。 */
-function builtin(env, def, execute) {
+/** 文件/搜索工具：每次调用构造独立的 CoreToolFs 缓存作用域，结束后立即销毁并调用 `onInvocationEnd()`。 */
+function scopedTool(env, baseHost, def, execute) {
     return defineRuntimeTool({
         ...def,
         source: 'builtin',
         execute: async (...args) => {
             try {
-                return await execute(...args);
+                return await baseHost.fsCache.withScopedFs((scopedFs) => execute({ fs: scopedFs, runRg: baseHost.runRg, homedir: baseHost.homedir }, ...args));
+            }
+            finally {
+                await env.onInvocationEnd();
+            }
+        },
+    });
+}
+/** bash 工具：全运行周期（含托管前台等待）禁用并失效并发文件缓存，防止运行中写盘导致并发读拿到旧数据。 */
+function bashBuiltin(env, def, execute, fsCache) {
+    return defineRuntimeTool({
+        ...def,
+        source: 'builtin',
+        execute: async (...args) => {
+            try {
+                return await fsCache.runProcessExecution(() => execute(...args));
             }
             finally {
                 await env.onInvocationEnd();

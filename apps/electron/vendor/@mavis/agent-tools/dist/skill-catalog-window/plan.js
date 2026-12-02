@@ -31,19 +31,9 @@ export async function planSkillCatalogWindow(input) {
         noteSkillCatalogNoticeInHistory(input.sessionId, input.historyHasNotice);
     const turnChange = { previous: state.turn?.live, live };
     const current = state.window;
-    let reason;
-    if (!current)
-        reason = startReason(state, input.firstTurn);
-    // The prompt showed fresh renders, not this window's catalog.
-    else if (input.freeze && state.turn?.shadow)
-        reason = 'no-state';
-    // Only the budget the window derives from it shapes the catalog.
-    else if (resolveSkillCatalogBudgetTokens(current.contextWindowTokens) !==
-        resolveSkillCatalogBudgetTokens(input.contextWindowTokens)) {
-        reason = 'context-window';
-    }
-    else if (current.upstreamFingerprint !== input.upstreamFingerprint)
-        reason = 'upstream-changed';
+    let reason = current
+        ? restartReason(state, current, input)
+        : startReason(state, input.firstTurn);
     // Turning the freeze off (the rollback switch) shows the live catalog from now
     // on, but the newest update may still say a Skill is unavailable: one all-clear
     // update supersedes it, then shadow Turns send none.
@@ -105,11 +95,16 @@ export async function planSkillCatalogWindow(input) {
             : 'resynced', restart, NO_DEVIATION, input, undefined),
     };
 }
-/** A read-only build: the frozen catalog (fresh in shadow mode), never an update or a state change. */
+/**
+ * A read-only build: the frozen catalog (fresh in shadow mode), never an update
+ * or a state change. Predicting the next Turn, a window it would restart renders
+ * live like a new window.
+ */
 async function planReadOnly(input, live) {
     const state = peekSkillCatalogSessionState(input.sessionId);
-    if (state?.window) {
-        const current = state.window;
+    const current = state?.window;
+    const restart = current && state && input.predictNextTurn ? restartReason(state, current, input) : undefined;
+    if (current && state && !restart) {
         const render = input.freeze ? current.render : freshRender(input, current);
         const deviation = skillDeviation(current.entries, live, state.addedInWindow);
         return {
@@ -122,8 +117,20 @@ async function planReadOnly(input, live) {
     return {
         catalog: render.catalog,
         render,
-        outcome: outcomeOf('started', startReason(state, input.firstTurn), NO_DEVIATION, input, undefined),
+        outcome: outcomeOf(restart ? 'resynced' : 'started', restart ?? startReason(state, input.firstTurn), NO_DEVIATION, input, undefined),
     };
+}
+/** Why a Turn restarts the window in effect; undefined when it continues it. */
+function restartReason(state, current, input) {
+    // The prompt showed fresh renders, not this window's catalog.
+    if (input.freeze && state.turn?.shadow)
+        return 'no-state';
+    // Only the budget the window derives from it shapes the catalog.
+    if (resolveSkillCatalogBudgetTokens(current.contextWindowTokens) !==
+        resolveSkillCatalogBudgetTokens(input.contextWindowTokens)) {
+        return 'context-window';
+    }
+    return current.upstreamFingerprint !== input.upstreamFingerprint ? 'upstream-changed' : undefined;
 }
 /** Why a Session without a window in effect starts one. */
 function startReason(state, firstTurn) {

@@ -125,7 +125,7 @@ export class QuestionnaireV2Lifecycle {
      * does not publish it. A repeated skip (a manual close racing the
      * countdown, or a retry) changes nothing.
      */
-    async markSkipped(record, reason) {
+    async markSkipped(record, reason, options = {}) {
         if (record.dismissedAt !== undefined)
             return record;
         const dismissedAt = this.deps.nowMs();
@@ -141,12 +141,41 @@ export class QuestionnaireV2Lifecycle {
         }
         const skipped = { ...record, dismissedAt };
         logger.info({ ...fieldsOf(skipped), reason }, 'Questionnaire v2 skipped');
-        this.endSyncWait(record, reason);
+        this.endSyncWait(record, reason, options.syncWaitAlreadyEnded === true);
         // Only an async row inside its countdown holds queued messages
         // (findAsyncCountdownHold); skip/close releases it and wakes the queue.
         this.releaseAsyncCountdown(record);
-        publishQuestionnaireState(this.deps, skipped, reason);
+        publishQuestionnaireState(this.deps, skipped, reason, reason);
         return skipped;
+    }
+    /**
+     * A new user message ended the sync wait (`new_message` /
+     * `new_message_queued`): the user chose to go on instead of answering, so the
+     * row records the same skip a manual close does — `dismissed_at`, status
+     * still `pending` — and the committed state names
+     * `dismissReason: 'new_message'` so an IM surface can tell it from a manual
+     * skip or an async countdown collapse.
+     *
+     * Best-effort by contract. The wait already returned and its tool result is
+     * fixed, so an answer, an earlier skip or a real expiry that landed first
+     * simply wins and nothing is thrown; the sync wait registry is deliberately
+     * left alone, because there is no waiter left to settle.
+     */
+    async markInterruptedByNewMessage(requestId) {
+        const record = await this.deps.store.get(requestId);
+        if (!record || !isV2Questionnaire(record) || record.status !== 'pending') {
+            logger.info({ requestId, status: record?.status, reason: 'new_message_skip_not_applicable' }, 'Questionnaire v2 new-message skip not applied');
+            return;
+        }
+        // Already skipped: the first dismissal instant stands.
+        if (record.dismissedAt !== undefined)
+            return;
+        try {
+            await this.markSkipped(record, 'new_message', { syncWaitAlreadyEnded: true });
+        }
+        catch (error) {
+            logger.info({ ...fieldsOf(record), reason: 'new_message_skip_lost_race', err: error }, 'Questionnaire v2 new-message skip not applied');
+        }
     }
     /**
      * Queue gate for AskUser v2 async questionnaires. An async ask_user returns
@@ -330,7 +359,14 @@ export class QuestionnaireV2Lifecycle {
             state: questionnaireState(record),
         };
     }
-    endSyncWait(record, reason) {
+    endSyncWait(record, reason, alreadyEnded) {
+        if (alreadyEnded) {
+            // The wait returned before this skip was recorded (a new message ended
+            // it), so there is no waiter to settle and reporting "no ask_user call is
+            // waiting" would misdescribe what happened.
+            logger.info({ ...fieldsOf(record), reason }, 'Questionnaire v2 skip recorded after the sync wait had already ended');
+            return;
+        }
         const ended = this.deps.syncWaits?.settleDismissed(record.requestId) === true;
         logger.info({ ...fieldsOf(record), reason, syncWaitEnded: ended }, ended
             ? 'Questionnaire v2 skip ended the sync wait'

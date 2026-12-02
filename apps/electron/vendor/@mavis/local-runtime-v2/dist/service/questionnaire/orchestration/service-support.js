@@ -1,5 +1,6 @@
 import { serializeQuestionnaireResponseMessage } from '@mavis/shared/questionnaire-response';
 import { LocalQuestionnaireError } from '../../../infra/legacy-db/questionnaire-errors.js';
+import { questionnaireOwnerAgentName } from '../lifecycle/request-lifecycle.js';
 export class QuestionnaireServiceSupport {
     deps;
     localReplyInjections = new Set();
@@ -125,7 +126,7 @@ export class QuestionnaireServiceSupport {
         }
     }
     isAgentAllowed(record, agentName) {
-        const owner = record.agentName ?? record.request.requester?.agentName;
+        const owner = questionnaireOwnerAgentName(record);
         if (!owner || owner === agentName)
             return true;
         return false;
@@ -194,7 +195,7 @@ export class QuestionnaireServiceSupport {
     }
     async deliverQuestionnaireAsk(record) {
         try {
-            await this.deps.onQuestionnaireAsk?.(record);
+            await this.deps.onQuestionnaireAsk?.(record, 'created');
         }
         catch (err) {
             this.deps.emitBusEvent('questionnaire.delivery_failed', {

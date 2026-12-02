@@ -1,12 +1,16 @@
 import { setImmediate as nextTick } from 'node:timers/promises';
 import { settleInBackground } from '../../../../infra/async/settle.js';
-import { isUiRenderSite, parseOwnedSiteKey } from '@mavis/shared/plugin-extension';
+import { isAbovePromptSlot, isHostOnlySite, isUiRenderSite, parseOwnedSiteKey, } from '@mavis/shared/plugin-extension';
+import { ExtensionServiceError } from '../../errors.js';
+import { activationIdOf, HostInvocationTable } from '../../host/invocation-table.js';
+import { ExtensionCommandService } from '../../services/command.service.js';
 import { parseAgentSpawnSpec } from '../../sdk/agent-request.js';
 import { validate } from '../../sdk/model-request.js';
 import { validateSuggestionText } from '../../sdk/prompt-suggestion.js';
 import { answerFields } from '../../sdk/observe-answer.js';
 import { ExtensionHost } from '../../host/host.js';
 import { normalizeMatcher } from '../../host/realm/realm.js';
+import { planThemeSet } from '../../sdk/theme-set.js';
 import { fixFor } from '../fixes.js';
 import { inThreadWorkerFactory } from './in-thread-worker.js';
 const SESSION = 'extension-test';
@@ -32,10 +36,14 @@ const MOD_CALLS = [
     'ui.invalidate',
     'ui.open',
     'ui.close',
+    'theme.set',
+    'theme.clear',
     'prompt.fill',
     'prompt.suggest',
     'prompt.read',
     'session.usage',
+    'command.register',
+    'command.list',
 ].map((name) => {
     const [domain = '', method = ''] = name.split('.');
     return { domain, method };
@@ -64,7 +72,10 @@ export function createTestingDriver(input) {
 function resolveMount(module, sites, spec) {
     const site = sites.get(spec.slot);
     if (!site)
-        throw new Error(`${spec.slot} is not a site; use one of ${sites.slots.join(', ')}`);
+        throw new Error(`${spec.slot} is not a site; use one of ${drawnSlots(sites)}`);
+    if (isHostOnlySite(site)) {
+        throw new Error(`${spec.slot} is answered by the host; no plugin draws it`);
+    }
     if (!isUiRenderSite(site))
         return { site, spec };
     // `above-prompt`: the session's one chained instance, keyed by the site name.
@@ -77,6 +88,15 @@ function resolveMount(module, sites, spec) {
         throw new Error(`mount({ site: '${site.slot}' }) requires id, or key '<pluginId>/<id>'`);
     }
     return { site, spec: { ...spec, key: `${module.pluginId}/${id}` } };
+}
+/** The sites a plugin can mount: every site but the host-only ones the host answers itself. */
+function drawnSlots(sites) {
+    return sites.slots
+        .filter((slot) => {
+        const site = sites.get(slot);
+        return site !== undefined && !isHostOnlySite(site);
+    })
+        .join(', ');
 }
 async function mountSite(module, sites, mountSpec) {
     const { site, spec } = resolveMount(module, sites, mountSpec);
@@ -98,7 +118,7 @@ async function mountSite(module, sites, mountSpec) {
     });
     layers.push({ pluginId: module.pluginId, artifact: module.artifact });
     const clock = spec.clock === 'fake' ? new TestClock() : undefined;
-    const fakes = new FakeServices(module.pluginId, spec);
+    const fakes = new FakeServices(module.pluginId, spec, () => host);
     const activity = { inFlight: 0 };
     const host = new ExtensionHost({
         services: fakes.port,
@@ -107,13 +127,17 @@ async function mountSite(module, sites, mountSpec) {
         limits: { heartbeatIntervalMs: 2 ** 30 },
         ...(clock ? { clock } : {}),
     });
-    layers.forEach((layer) => host.activate({
-        sessionId: SESSION,
-        pluginId: layer.pluginId,
-        source: 'LOCAL_TEST',
-        tier: 'installed',
-        artifact: layer.artifact,
-    }));
+    layers.forEach(({ pluginId, artifact }) => {
+        const identity = { pluginId, source: 'LOCAL_TEST', tier: 'installed' };
+        const ready = fakes.commands.startActivation({
+            activationId: activationIdOf(SESSION, { ...identity, artifactDigest: artifact.digest }),
+            pluginId,
+            sessionId: SESSION,
+            // A mod has no scan; the validator's literal rule applies when it becomes a plugin.
+            declares: () => true,
+        });
+        host.activate({ ...identity, sessionId: SESSION, artifact }, ready);
+    });
     const viewLease = host.issueViewLease(SESSION);
     const localDiagnostics = [];
     let current;
@@ -154,7 +178,11 @@ async function mountSite(module, sites, mountSpec) {
         })();
     };
     fakes.onInvalidate = (slot, key) => {
-        if ((slot === undefined || slot === spec.slot) && (key === undefined || key === spec.key)) {
+        const bandPair = slot !== undefined &&
+            slot !== spec.slot &&
+            isAbovePromptSlot(spec.slot) &&
+            isAbovePromptSlot(slot);
+        if (bandPair || ((slot === undefined || slot === spec.slot) && (key === undefined || key === spec.key))) {
             scheduleRender();
         }
     };
@@ -220,6 +248,17 @@ async function mountSite(module, sites, mountSpec) {
             }));
             await settle();
         },
+        command: {
+            list: async () => fakes.commands.snapshot(SESSION),
+            run: async (name, args = '') => {
+                try {
+                    return await fakes.commands.run(SESSION, name, args);
+                }
+                finally {
+                    await settle();
+                }
+            },
+        },
         settle,
         advance: async (ms) => {
             if (clock)
@@ -278,15 +317,30 @@ class FakeServices {
     modulePluginId;
     spec;
     effects = [];
+    /** `ctx.command` goes to the production service; it resolves call ids through `invocations`. */
+    commands;
+    invocations = new HostInvocationTable();
     onInvalidate = () => undefined;
     defaults = new Map();
     buckets = new Map();
     stores = new Map();
     listeners = new Map();
     version = 0;
-    constructor(modulePluginId, spec) {
+    constructor(modulePluginId, spec, host) {
         this.modulePluginId = modulePluginId;
         this.spec = spec;
+        this.commands = new ExtensionCommandService({
+            // Tests keep no audit; the call still has to belong to a live Invocation.
+            boundary: {
+                run: (call, body) => body(this.invocationOf(call.callId), {}),
+                runSync: (call, body) => body(this.invocationOf(call.callId)),
+            },
+            host: { runHook: (request) => host().runHook(request) },
+            skillsOf: () => [],
+            displayNameOf: () => undefined,
+            emit: () => undefined,
+            diagnose: (entry) => host().diagnose(entry),
+        });
         for (const [key, value] of Object.entries(spec.state ?? {}))
             this.write(modulePluginId, key, value);
     }
@@ -300,6 +354,8 @@ class FakeServices {
             set: (identity, key, value) => this.write(identity.pluginId, key, value),
         },
         call: async (identity, method, args) => {
+            if (method.startsWith('command.'))
+                return this.commandCall(identity, method, args);
             return this.call(identity.pluginId, method, args);
         },
         subscribeStore: (identity, listener) => {
@@ -317,6 +373,18 @@ class FakeServices {
             }
         },
     };
+    invocationOf(callId) {
+        const found = this.invocations.lookup(callId);
+        if (found.status === 'active')
+            return found.invocation;
+        throw new ExtensionServiceError('INVOCATION_UNKNOWN', 'unknown call id');
+    }
+    async commandCall(identity, method, [spec]) {
+        const callId = this.invocations.track(identity);
+        if (method === 'command.register')
+            return this.commands.register(callId, spec ?? null);
+        return JSON.parse(JSON.stringify(await this.commands.list(callId)));
+    }
     stateOf(pluginId) {
         return this.snapshot(pluginId).values;
     }
@@ -438,18 +506,14 @@ class FakeServices {
 function effectOf(pluginId, method, arg) {
     if (method === 'ui.toast')
         return { type: 'ui.toast', plugin: pluginId, text: String(arg) };
-    if (method === 'ui.open') {
-        const focus = argField(arg, 'focus');
-        return {
-            type: 'ui.open',
-            plugin: pluginId,
-            id: String(argField(arg, 'id')),
-            title: String(argField(arg, 'title')),
-            ...(typeof focus === 'boolean' ? { focus } : {}),
-        };
-    }
+    if (method === 'ui.open')
+        return uiOpenEffect(pluginId, arg);
     if (method === 'ui.close')
         return { type: 'ui.close', plugin: pluginId, id: String(arg) };
+    if (method === 'theme.set')
+        return themeSetEffect(pluginId, arg);
+    if (method === 'theme.clear')
+        return { type: 'theme.clear', plugin: pluginId };
     if (method === 'prompt.fill') {
         return {
             type: 'prompt.fill',
@@ -459,6 +523,32 @@ function effectOf(pluginId, method, arg) {
         };
     }
     return undefined;
+}
+/** `ui.open` recorded as an effect: the id and title it named, plus an explicit `focus`. */
+function uiOpenEffect(pluginId, arg) {
+    const focus = argField(arg, 'focus');
+    return {
+        type: 'ui.open',
+        plugin: pluginId,
+        id: String(argField(arg, 'id')),
+        title: String(argField(arg, 'title')),
+        ...(typeof focus === 'boolean' ? { focus } : {}),
+    };
+}
+/**
+ * `theme.set` recorded as an effect, read the way the host reads it: the same argument check (an
+ * invalid shape or anchor throws `ARGUMENT_INVALID`), the same palette floor (a pair below 3:1
+ * throws `THEME_PALETTE_REJECTED`) and the same normalization.
+ */
+function themeSetEffect(pluginId, arg) {
+    const plan = planThemeSet(arg);
+    const anchors = plan.colors?.anchors;
+    return {
+        type: 'theme.set',
+        plugin: pluginId,
+        scene: plan.backdrop.scene,
+        ...(anchors === undefined ? {} : { colors: anchors }),
+    };
 }
 function argField(value, name) {
     return typeof value === 'object' && value !== null && !Array.isArray(value)

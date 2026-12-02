@@ -17,12 +17,17 @@ class TurnContinuationUnavailableError extends Error {
  * back to the user, and a tool that deliberately ended its Turn. Neither has
  * interrupted work behind it, and `terminate` itself is not persisted, so both
  * are read from the durable markers the producing tools publish in `details`.
+ * A compaction summary tail is a finished compaction unless the Host vouches
+ * that the interrupted Turn wrote it mid-Turn (`compactedInTurn`).
  */
 export function inspectContinuationHistory(messages, context = {}) {
     validateCanonicalHistoryMessages(messages);
     const last = decidingTail(messages);
-    if (!last || last.role === 'compactionSummary')
+    if (!last)
         return 'unavailable';
+    if (last.role === 'compactionSummary') {
+        return context.compactedInTurn === true ? 'available' : 'unavailable';
+    }
     if (last.role === 'toolResult') {
         if (!failedTurnOwnsTail(context) && isWaitingForUser(last))
             return 'waiting-for-user';
@@ -85,7 +90,41 @@ export function pendingToolCallRunnerHistory(snapshot) {
     const state = inspectContinuationHistory(snapshot.messages);
     throw new TurnContinuationUnavailableError(state === 'available' ? 'unavailable' : state);
 }
+/**
+ * Whether a `tail` continuation flagged `interruptedToolCalls` settles the
+ * tool calls history left without a result instead of dropping their
+ * assistant and sampling again. Only an assistant that finished asking for
+ * tools (`toolUse`) had its calls started; an `error` or `aborted` attempt
+ * never ran them and is retried as before. Preflight and the run mode read
+ * this same answer, so the transcript and the start mode always agree.
+ */
+export function settlesInterruptedToolCalls(request, messages) {
+    if (request.executionMode !== 'continuation')
+        return false;
+    if (request.continuation?.resumeFrom !== 'tail')
+        return false;
+    if (request.continuation.interruptedToolCalls !== true)
+        return false;
+    const waiting = waitingToolCalls(messages);
+    return (waiting !== undefined && waiting.ids.length > 0 && waiting.assistant.stopReason === 'toolUse');
+}
+/**
+ * Validates the transcript of a `tail` continuation that settles interrupted
+ * tool calls: the same continuation state rules as any `tail` re-entry, with
+ * the assistant tail kept so the runner can give its waiting calls a result.
+ */
+export function interruptedToolCallRunnerHistory(snapshot, context = {}) {
+    validateCanonicalHistorySnapshot(snapshot);
+    const state = inspectContinuationHistory(snapshot.messages, context);
+    if (state !== 'available')
+        throw new TurnContinuationUnavailableError(state);
+    return snapshot;
+}
 function pendingToolCallIds(messages) {
+    return waitingToolCalls(messages)?.ids ?? [];
+}
+/** The last assistant's tool calls without a result, when only their results follow it. */
+function waitingToolCalls(messages) {
     const settled = new Set();
     for (let index = messages.length - 1; index >= 0; index -= 1) {
         const message = messages[index];
@@ -96,13 +135,13 @@ function pendingToolCallIds(messages) {
             continue;
         }
         if (message.role !== 'assistant')
-            return [];
+            return undefined;
         const calls = toolCallIds(message);
         if ([...settled].some((id) => !calls.includes(id)))
-            return [];
-        return calls.filter((id) => !settled.has(id));
+            return undefined;
+        return { assistant: message, ids: calls.filter((id) => !settled.has(id)) };
     }
-    return [];
+    return undefined;
 }
 function toolCallIds(message) {
     return message.content.flatMap((part) => (part.type === 'toolCall' ? [part.id] : []));

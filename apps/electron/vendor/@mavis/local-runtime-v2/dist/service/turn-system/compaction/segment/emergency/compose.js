@@ -1,7 +1,7 @@
 import { EMERGENCY_SAFETY_SUMMARY_NOTE } from '../../../../coordinator-text/index.js';
 import { buildHeaderMessage, renderHandoffHeader, } from '../algorithm/handoff-header.js';
 import { isRetainedFinalReply, planRetention } from '../algorithm/retention.js';
-import { coordinatorVisibleTexts } from '../algorithm/transcript.js';
+import { coordinatorVisibleTexts, failedToolCallIds } from '../algorithm/transcript.js';
 import { levelCounter } from './content.js';
 import { fitIncidents } from './handoff.js';
 /**
@@ -102,9 +102,10 @@ export function assembleEmergencySegment(input) {
  * system messages do not count.
  */
 function unrepliedUserWords(records, tailStart, facts) {
+    const failedCalls = failedToolCallIds(records.map((record) => record.message));
     let lastReply = -1;
     for (let index = tailStart - 1; index >= 0; index -= 1) {
-        if (isBunnyReply(records[index].message)) {
+        if (isBunnyReply(records[index].message, failedCalls)) {
             lastReply = index;
             break;
         }
@@ -123,11 +124,11 @@ function isUserWords(record, facts) {
     return kind === 'typed' || kind === 'questionnaire';
 }
 /** Bunny's visible words, the retained note of them, or the header that summarizes them. */
-function isBunnyReply(message) {
+function isBunnyReply(message, failedCalls) {
     if (message.role === 'compactionSummary')
         return true;
     if (message.role === 'assistant')
-        return coordinatorVisibleTexts(message).length > 0;
+        return coordinatorVisibleTexts(message, failedCalls).length > 0;
     return isRetainedFinalReply(message);
 }
 function inTurn(record, turnId) {

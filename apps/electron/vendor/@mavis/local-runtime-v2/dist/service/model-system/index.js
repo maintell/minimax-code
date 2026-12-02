@@ -15,6 +15,7 @@ export * from './catalog/model-selection.js';
 export { isModelAccessProvider, readModelAccessMetadata, } from './model-access/projection.js';
 export * from './catalog/provider-views.js';
 export { fetchCommonConfig, } from './catalog/provider-presets/provider-presets.client.js';
+export { createCommonConfigStore, } from './common-config-store.js';
 export * from './connectivity/discover-models.js';
 export * from './connectivity/provider-request.js';
 export * from './connectivity/test-connection.js';
@@ -26,6 +27,7 @@ export { capabilitiesFromModelConfig, isGeminiRejectedEffort, isMiniMaxM3ModelId
 export { AgentModelSelectionError, canonicalSelectionModelKey, resolveBuiltinAgentModelGroup, resolveEffectiveAgentModelSelection, previewAgentModelSelection, resolveAgentModelSelection, } from './catalog/agent-model-selection.js';
 export { isAdvisorReleased, readAdvisorSelection, readStoredAdvisorSelection, validateAdvisorModel, } from './catalog/advisor-selection.js';
 export { formatModelKey, formatRuntimeModelIdentity, parseSourceQualifiedModelKey, parseProviderId, readRuntimeModelId, } from './resolution/model-key.js';
+export { resolveRuntimeModelKey } from './resolution/model-resolver-byok.js';
 export { fetchOfficialModelConfig } from './official-model-config-sync.js';
 export { OfficialModelConfigFetchError } from './official-model-config-sync.js';
 export { OfficialModelConfigSync } from './official-model-config-sync.js';

@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
+import { rejectedWith } from '../checkpoint-request.js';
 import { mapMergedCommit, mergedRebuildBase } from '../merged-rebuild.js';
-import { buildCommitCandidate, failureReason, generatedFields, generateRebuild, routeFromHook, sharedSnapshot, writeExternalState, } from '../rebuild-pipeline.js';
+import { buildCommitCandidate, failureDetail, failureReason, generatedFields, generateRebuild, routeFromHook, sharedSnapshot, writeExternalState, } from '../rebuild-pipeline.js';
 import { currentTurnStart, notReadyReason, prefixConflict } from '../segment-checks.js';
 import { traceSegmentCompaction } from '../trace.js';
 /** A Turn over the input limit waits this long for the segment rebuild, then hands over to the default ladder. */
@@ -127,9 +128,11 @@ export class SegmentRequestDecision {
             if (typeof committed === 'object')
                 return committed;
             this.dropReady(sessionId, 'over_hard_line', turnId, committed);
-            return this.handOverAfterWait(decision, trigger, startedAtMs, 'over_hard_line');
+            return this.handOverAfterWait(decision, trigger, startedAtMs, { reason: 'over_hard_line' });
         }
-        return this.handOverAfterWait(decision, trigger, startedAtMs, state.inFlight ? 'wait_timeout' : 'rebuild_failed');
+        return this.handOverAfterWait(decision, trigger, startedAtMs, {
+            reason: state.inFlight ? 'wait_timeout' : 'rebuild_failed',
+        });
     }
     /** Background route for a rebuild that may outlive the running Turn. */
     jobRoute(decision) {
@@ -150,7 +153,10 @@ export class SegmentRequestDecision {
      * The segment rebuild did not land in time: the default ladder runs on the
      * rest of the limit. A Turn the user stopped has nothing left to do.
      */
-    handOverAfterWait(decision, trigger, startedAtMs, reason) {
+    handOverAfterWait(decision, trigger, startedAtMs, 
+    /** `error` ended a rebuild this Turn ran itself; a background one traces its own failure. */
+    failure) {
+        const { reason, error } = failure;
         const { sessionId, turnId, input } = decision;
         const elapsedMs = Math.max(0, this.core.now() - startedAtMs);
         const stopped = input.signal?.aborted === true;
@@ -158,6 +164,7 @@ export class SegmentRequestDecision {
             trigger,
             outcome: 'failed',
             reason: stopped ? 'aborted' : reason,
+            ...(error === undefined ? {} : failureDetail(error)),
             background: false,
             durationMs: elapsedMs,
         });
@@ -195,7 +202,10 @@ export class SegmentRequestDecision {
             if (input.signal?.aborted && state.generation === generation && !state.inFlight) {
                 restorePending(state, pending);
             }
-            return this.handOverAfterWait(decision, trigger, startedAtMs, deadline.aborted ? 'wait_timeout' : failureReason(error));
+            return this.handOverAfterWait(decision, trigger, startedAtMs, {
+                reason: deadline.aborted ? 'wait_timeout' : failureReason(error),
+                error,
+            });
         }
     }
     async mergedRebuild(decision, pending, signal) {
@@ -238,8 +248,10 @@ export class SegmentRequestDecision {
             limit: decision.budget.hardLine,
             currentTokens: before.inputTokens,
         });
-        if (prepared.kind !== 'ready')
-            throw new Error(notReadyReason(prepared));
+        // The answer arrived and its result does not fit: the failure's trace still says what it cost.
+        if (prepared.kind !== 'ready') {
+            throw rejectedWith(new Error(notReadyReason(prepared)), generated.response);
+        }
         const commit = mapMergedCommit({
             commit: prepared.commit,
             base,

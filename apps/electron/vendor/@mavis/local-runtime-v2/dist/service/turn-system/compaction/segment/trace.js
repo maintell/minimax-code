@@ -17,6 +17,8 @@ export function traceSegmentCompaction(sink, sessionId, turnId, fields) {
         outcome: fields.outcome,
         background: fields.background,
         ...optional('reason', fields.reason),
+        ...optional('error_detail', fields.errorDetail),
+        ...optional('stop_reason', fields.stopReason),
         ...optional('request_shape', fields.requestShape),
         ...(fields.segmentId === undefined ? {} : { segment_id: fields.segmentId }),
         ...optional('covered_count', fields.coveredCount),

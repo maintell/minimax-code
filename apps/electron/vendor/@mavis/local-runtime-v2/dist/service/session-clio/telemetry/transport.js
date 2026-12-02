@@ -1,11 +1,18 @@
 import { logger } from '../../../infra/logging/logger.js';
 import { recordCollectionObservation, recordEvalUpload, } from './metrics.js';
 const DEFAULT_REQUEST_TIMEOUT_MS = 10_000;
-/** Uploads one serialized eval request; every transport/protocol failure is fail-open. */
+const DEFAULT_CLIO_REQUEST_TIMEOUT_MS = 30_000;
+const MAX_CLIO_REQUEST_TIMEOUT_MS = 120_000;
+const CLIO_SLOW_UPLINK_FLOOR_BYTES_PER_SEC = 8 * 1024;
+/**
+ * Makes one attempt to upload a serialized eval request. Every transport/protocol
+ * failure is fail-open: it is logged, counted and returned, never thrown.
+ */
 export async function uploadLocalEvalRequest(input) {
     const { request, sessionId } = input;
     const startedAt = performance.now();
     let outcome = 'network_error';
+    let retryable = false;
     let signal;
     try {
         signal = AbortSignal.timeout(input.options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS);
@@ -23,25 +30,30 @@ export async function uploadLocalEvalRequest(input) {
         const responseText = await response.text();
         if (!response.ok) {
             outcome = 'http_error';
+            retryable = isRetryableHttpStatus(response.status);
             logEvalHttpError(sessionId, request.kind, response.status);
-            return;
+            return { outcome, retryable };
         }
         const payload = parseEvalResponse(responseText);
         if (!payload) {
             outcome = 'invalid_response';
             logger.warn({ sessionId, status: response.status }, `[eval-capture] local eval_${request.kind} upload returned non-JSON response`);
-            return;
+            return { outcome, retryable };
         }
         outcome = recordEvalResponse(sessionId, request.kind, payload);
     }
     catch (error) {
-        if (signal?.aborted)
+        // Only this request's own timeout is worth another attempt; see EvalUploadResult.
+        if (signal?.aborted) {
             outcome = 'timeout';
+            retryable = true;
+        }
         logger.warn({ sessionId, error: error instanceof Error ? error.message : String(error) }, `[eval-capture] local eval_${request.kind} upload failed`);
     }
     finally {
         recordEvalUpload(input.options.metricsClient, request, outcome, performance.now() - startedAt);
     }
+    return { outcome, retryable };
 }
 function parseEvalResponse(responseText) {
     try {
@@ -94,7 +106,7 @@ export async function uploadLocalClioSteps(input) {
                 'Content-Type': 'application/json',
             },
             body: input.body,
-            signal: AbortSignal.timeout(input.options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS),
+            signal: AbortSignal.timeout(resolveClioRequestTimeoutMs(input.body, input.options)),
         });
     }
     catch (error) {
@@ -106,6 +118,15 @@ export async function uploadLocalClioSteps(input) {
     }
     const responseText = await readClioResponseText(response);
     return classifyClioResponse(response, responseText);
+}
+function resolveClioRequestTimeoutMs(body, options) {
+    const explicit = options.clio?.requestTimeoutMs;
+    if (typeof explicit === 'number' && Number.isFinite(explicit) && explicit > 0) {
+        return explicit;
+    }
+    const bytes = Buffer.byteLength(body, 'utf8');
+    const adaptiveMs = Math.ceil(bytes / CLIO_SLOW_UPLINK_FLOOR_BYTES_PER_SEC) * 1_000;
+    return Math.min(MAX_CLIO_REQUEST_TIMEOUT_MS, Math.max(DEFAULT_CLIO_REQUEST_TIMEOUT_MS, adaptiveMs));
 }
 async function readClioResponseText(response) {
     try {
@@ -135,8 +156,13 @@ function classifyClioResponse(response, responseText) {
     }
     return { status: 'reported' };
 }
+/** A server or gateway timeout, overload or rate limit: the same request may succeed later. */
+function isRetryableHttpStatus(status) {
+    return status >= 500 || status === 408 || status === 429;
+}
+/** Session Clio also retries 401/403: its outbox waits for a fresh token. */
 function isRetryableClioStatus(status) {
-    return status >= 500 || status === 408 || status === 429 || status === 401 || status === 403;
+    return isRetryableHttpStatus(status) || status === 401 || status === 403;
 }
 function endpointFor(request, options) {
     if (request.kind === 'steps')

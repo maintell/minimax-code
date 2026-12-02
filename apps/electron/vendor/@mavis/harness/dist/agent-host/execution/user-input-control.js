@@ -19,6 +19,11 @@ export function waitsForChildBash(context, messageCount, continuation) {
 export function createContinuationControl(input, prepare, onConsumed, options) {
     const { control } = input;
     const { coordinator } = options;
+    // Only Bunny's main conversation answers steering through send_to_user and
+    // needs the reminder; elsewhere a steered message stays a plain user message.
+    const replyReminder = options.replyToSteeringThroughSendToUser
+        ? 'First use send_to_user to respond naturally to what the user just said, then continue any work that still applies.'
+        : undefined;
     const hookFollowUps = [];
     const pluginStopState = { coordinator, active: false, continuationCount: 0 };
     let stopAfterSteering = false;
@@ -32,11 +37,12 @@ export function createContinuationControl(input, prepare, onConsumed, options) {
             // non-user producers keep injecting into the current turn.
             const deferUserProducers = context?.boundary === 'exit';
             const prepared = [];
+            const replyTargets = [];
+            let batched = context?.resendBatch === true;
             const batchId = snapshotBatchId(messages, input.lease.turnId);
+            const prepareAccepted = (message, additionalContext) => prepareAcceptedPluginSteeringMessage(message, prepare, additionalContext);
             const acceptedUserMessageIds = [];
             const consumed = new Set();
-            /** Indices a Plugin Hook replaced with its rejection reminder. */
-            const hookDenied = new Set();
             // Deferred entries, a stopping prompt, and every item after it remain
             // unconsumed. Restore them in one FIFO claim ahead of newer arrivals.
             const restoreUnconsumed = async () => {
@@ -57,22 +63,29 @@ export function createContinuationControl(input, prepare, onConsumed, options) {
                     isHandedBackOnClose(message.producerId, context?.workClosed === true)) {
                     return false;
                 }
-                const result = await preparePluginSteeringMessage(input, message, prepare, coordinator);
+                const result = await preparePluginSteeringMessage(input, message, prepareAccepted, coordinator);
                 if (result.kind === 'stop') {
                     stopAfterSteering = true;
                     consumed.clear();
-                    hookDenied.clear();
                     prepared.length = 0;
+                    replyTargets.length = 0;
                     acceptedUserMessageIds.length = 0;
                     // The visible runtime warning explains why this turn stopped.
                     return true;
                 }
                 consumed.add(index);
-                if (result.hookDenied === true)
-                    hookDenied.add(index);
-                prepared.push(...wakeLines.before(message, result));
-                const memberBatchId = result.userBatchMember ? batchId : undefined;
-                prepared.push(markBatchMessage(result.message, memberBatchId, message.createdAt));
+                const fromUser = !result.hookDenied && isUserSteer(message);
+                prepared.push(...wakeLines.before(message, fromUser));
+                let memberBatchId;
+                if (result.userBatchMember) {
+                    memberBatchId = batchId;
+                    batched = true;
+                }
+                const preparedMessage = markBatchMessage(result.message, memberBatchId, message.createdAt);
+                prepared.push(preparedMessage);
+                if (fromUser) {
+                    replyTargets.push(preparedMessage);
+                }
                 if (result.acceptedUserMessageId) {
                     acceptedUserMessageIds.push({
                         id: result.acceptedUserMessageId,
@@ -88,7 +101,6 @@ export function createContinuationControl(input, prepare, onConsumed, options) {
                         sessionId: input.lease.sessionId,
                         turnId: input.lease.turnId,
                         message: messages[index],
-                        ...(hookDenied.has(index) ? { hookDenied: true } : {}),
                     });
                 }
             };
@@ -101,7 +113,6 @@ export function createContinuationControl(input, prepare, onConsumed, options) {
             }
             catch (error) {
                 consumed.clear();
-                hookDenied.clear();
                 await restoreUnconsumed();
                 throw error;
             }
@@ -112,6 +123,8 @@ export function createContinuationControl(input, prepare, onConsumed, options) {
             const completeClaims = claims.filter((claim) => (claim.batchMembers ?? [claim]).every((message) => accepted.has(message)));
             if (completeClaims.length > 0)
                 await control.ackSteering(completeClaims);
+            if (replyReminder)
+                appendSteeringReplyReminder(replyTargets, batched, replyReminder);
             return [...hookFollowUps.splice(0), ...prepared];
         },
         shouldStopAfterSteering: () => stopAfterSteering,
@@ -136,15 +149,14 @@ export function createContinuationControl(input, prepare, onConsumed, options) {
         },
     };
 }
+function isUserSteer(message) {
+    return (resolveInputWakeReason({ provenance: message.provenance, origin: message.message.origin }) ===
+        'user');
+}
 function createWakeLineWriter(enabled, recallPointers) {
     let previousUserSteer = false;
     return {
-        before(message, result) {
-            const fromUser = result.hookDenied !== true &&
-                resolveInputWakeReason({
-                    provenance: message.provenance,
-                    origin: message.message.origin,
-                }) === 'user';
+        before(message, fromUser) {
             const userSteer = enabled && fromUser;
             const first = userSteer && !previousUserSteer;
             previousUserSteer = userSteer;
@@ -187,7 +199,7 @@ async function finishPluginStopAndTrack(input, hookFollowUps, closeContext, stat
     }
     return closed;
 }
-async function preparePluginSteeringMessage(input, message, prepare, coordinator) {
+async function preparePluginSteeringMessage(input, message, prepareAccepted, coordinator) {
     const hookResult = input.pluginHooks?.length
         ? await coordinator.runEvent(input.pluginHooks, {
             event: 'UserPromptSubmit',
@@ -228,7 +240,7 @@ async function preparePluginSteeringMessage(input, message, prepare, coordinator
             acceptedUserMessageId: undefined,
         };
     }
-    const piMessage = await prepareAcceptedPluginSteeringMessage(message, prepare, hookResult?.decision.additionalContext);
+    const piMessage = await prepareAccepted(message, hookResult?.decision.additionalContext);
     return {
         kind: 'continue',
         message: piMessage,
@@ -238,7 +250,18 @@ async function preparePluginSteeringMessage(input, message, prepare, coordinator
 }
 async function prepareAcceptedPluginSteeringMessage(message, prepare, additionalContext) {
     const prepared = await prepare(message);
-    return toPiUserMessage(appendPluginHookContext(withGenuineQueryProvenance(prepared.userMessage, prepared.genuineUserQueryText), additionalContext));
+    const userMessage = appendPluginHookContext(withGenuineQueryProvenance(prepared.userMessage, prepared.genuineUserQueryText), additionalContext);
+    return toPiUserMessage(userMessage);
+}
+/** Pi sends a batch together; unbatched messages may each start their own model request. */
+function appendSteeringReplyReminder(users, batched, reminder) {
+    for (const user of batched ? users.slice(-1) : users) {
+        // toPiUserMessage creates this text block before any attachments.
+        const text = user.content[0];
+        if (typeof text !== 'string' && text?.type === 'text') {
+            text.text += `\n\n<system-reminder>${reminder}</system-reminder>`;
+        }
+    }
 }
 function appendPluginHookContext(message, additionalContext) {
     if (!additionalContext)

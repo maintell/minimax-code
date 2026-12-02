@@ -1,4 +1,4 @@
-import { miniAppPermissionId } from "@mavis/shared/miniapp-surface";
+import { miniAppPermissionId, miniAppPermissionVerdict, MINIAPP_PAGE_ERROR_CODES } from "@mavis/shared/miniapp-surface";
 export class MiniAppSpeechFailure extends Error {
     constructor(code, detail) {
         super(detail ? `${code}: ${detail}` : code);
@@ -34,9 +34,16 @@ export class MiniAppSpeechTranscriber {
             throw new MiniAppSpeechFailure('busy');
         this.inFlight.add(input.pluginId);
         try {
-            if (!(await this.options.switches.isEnabled(input.pluginId, MICROPHONE))) {
-                throw new MiniAppSpeechFailure('not_permitted');
+            let state;
+            try {
+                state = await this.options.switches.readPermissionState(input.pluginId, MICROPHONE);
             }
+            catch {
+                throw new MiniAppSpeechFailure('runtime_unavailable');
+            }
+            const verdict = miniAppPermissionVerdict(state);
+            if (verdict)
+                throw new MiniAppSpeechFailure(MINIAPP_PAGE_ERROR_CODES[verdict]);
             if (input.signal.aborted)
                 throw new MiniAppSpeechFailure('transcription_failed', 'aborted');
             return await this.runSession(input);

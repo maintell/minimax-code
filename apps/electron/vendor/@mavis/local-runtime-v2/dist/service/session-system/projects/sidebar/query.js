@@ -182,7 +182,7 @@ export class SidebarQueryService {
             .select({ record: s, project: p, done: isDone })
             .from(s)
             .innerJoin(p, eq(p.projectId, s.projectId))
-            .where(and(projectId === undefined ? undefined : eq(s.projectId, projectId), sidebarPredicate(q), tupleAfter([sql `${s.updatedAtMs}`, sql `${s.createdAtMs}`, sql `${s.sessionId}`], last, [
+            .where(and(projectId === undefined ? undefined : eq(s.projectId, projectId), sidebarPredicate(q, projectId !== undefined), tupleAfter([sql `${s.updatedAtMs}`, sql `${s.createdAtMs}`, sql `${s.sessionId}`], last, [
             true,
             true,
             false,

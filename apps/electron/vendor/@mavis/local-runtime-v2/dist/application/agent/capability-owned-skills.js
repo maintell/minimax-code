@@ -1,4 +1,5 @@
 import { MODEL_ACCESS_EXTENSION_TOOL_NAME, readModelAccessAuthoringSkill, serveAuthoringSkill, } from '../../service/model-access-extension/index.js';
+import { servesDesktopClients } from '../session/runtime-client-capabilities.js';
 import { resolveAgentPromptSurface, } from '../../service/turn-system/index.js';
 function normalizedSkillName(value) {
     return value.trim().normalize('NFKC').toLocaleLowerCase('en-US');
@@ -45,11 +46,12 @@ export function withCapabilityOwnedSkills(baseSkills, ownedFor) {
 }
 /**
  * The model access extension authoring tool and Skill. The tool needs the Desktop approval
- * surface and the local Runtime (never SSH or TUI), so both are offered on Electron-owned
- * interactive turns only, and the Skill only when the same turn also gets the tool.
+ * surface, so both are offered on interactive turns of Runtimes served to Desktop (Electron and
+ * the SSH app-server, where the extension runs on the SSH host and Desktop shows the consent card
+ * in that conversation), never TUI/CLI; the Skill only when the same turn also gets the tool.
  */
 export function createModelAccessAuthoring(tool, runtimeOwnerKind) {
-    const electron = tool !== undefined && runtimeOwnerKind === 'electron';
+    const electron = tool !== undefined && servesDesktopClients(runtimeOwnerKind);
     return {
         /** The catalog sees the rendered surface rather than the Session. */
         skillFor: (surface) => electron && surface === 'interactive' && tool() !== undefined

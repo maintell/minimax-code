@@ -27,6 +27,7 @@ export function createCompactionDependencies(dependencies, scope, state) {
         ...state.compactionMetrics.wrap({ lifecycle: host.lifecycle, observer: host.observer }, observability?.metricsClient, dependencies.policy.nowMs ?? Date.now),
         barrier: host.barrier,
         checkpointSharedPrefixEnabled: compaction.checkpointSharedPrefixEnabled,
+        ...(compaction.compactionModel ? { compactionModel: compaction.compactionModel } : {}),
         metricsClient: observability?.metricsClient,
         usageAnchor: state.usageAnchor,
         segments: host.segments,

@@ -6,14 +6,22 @@
  */
 /** Spec 8.5: Messages protocol routes cache a prompt for five minutes ("short"). */
 export const MESSAGES_PROTOCOL_PROMPT_CACHE_TTL_MS = 5 * 60_000;
+/** A request that asked for `cacheRetention: long` keeps its prompt cached for an hour. */
+const LONG_PROMPT_CACHE_TTL_MS = 60 * 60_000;
 /**
  * The prompt-cache lifetime of a route, or undefined while it is not known.
  * Managed routes and the Responses protocol have no measured value yet; an
  * unknown lifetime never refreshes on time alone (8.4).
+ *
+ * `cacheRetention: 'long'` is the request's own opt-in into the one-hour cache and
+ * overrides the route's short default; it says nothing about routes with no measured
+ * lifetime, which stay unknown.
  */
 export function resolvePromptCacheTtlMs(route) {
     if (route.managedProvider === true)
         return undefined;
+    if (route.cacheRetention === 'long')
+        return LONG_PROMPT_CACHE_TTL_MS;
     return route.api.endsWith('-messages') ? MESSAGES_PROTOCOL_PROMPT_CACHE_TTL_MS : undefined;
 }
 /**

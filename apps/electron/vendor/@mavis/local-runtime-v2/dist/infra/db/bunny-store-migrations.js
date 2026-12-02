@@ -411,6 +411,45 @@ const addPendingStartAttachments = {
             database.exec('ALTER TABLE local_runtime_assignment_tasks ADD COLUMN pending_start_attachments_json TEXT');
     },
 };
+/**
+ * Bunny 独立库 v17：用户给 Bunny 主对话里 Bunny 回复加的表情，每个（会话，消息，块）一个；
+ * 目前只存储和显示，Bunny 暂不读取。新建表，可以重复执行。
+ */
+const createMessageReactions = {
+    version: 17,
+    name: 'create_bunny_message_reactions',
+    up: `
+    CREATE TABLE IF NOT EXISTS local_runtime_bunny_message_reactions (
+      session_id TEXT NOT NULL,
+      message_id TEXT NOT NULL,
+      part_id TEXT NOT NULL,
+      emoji TEXT NOT NULL,
+      updated_at_ms INTEGER NOT NULL,
+      PRIMARY KEY (session_id, message_id, part_id)
+    );
+  `,
+};
+/**
+ * Bunny 独立库 v18：Bunny 主对话的逐条已读状态，每个（账号，主对话）一行。原来存在各安装包
+ * 渲染进程的 localStorage 里，各包各一份，换包或久未打开的包会把别处读过的回复显示成未读；
+ * 移到这里后本机所有安装包、窗口共用。`revision` 每次保存加一，用于检测并发写；
+ * `observed_through_ms` 是这份状态连续看到的最新回复时间，读取时取本会话各账号的最大值。新建表，可以重复执行。
+ */
+const createReadStates = {
+    version: 18,
+    name: 'create_bunny_read_states',
+    up: `
+    CREATE TABLE IF NOT EXISTS local_runtime_bunny_read_states (
+      user_id TEXT NOT NULL,
+      session_id TEXT NOT NULL,
+      state_json TEXT NOT NULL,
+      revision INTEGER NOT NULL,
+      updated_at_ms INTEGER NOT NULL,
+      observed_through_ms INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY (user_id, session_id)
+    );
+  `,
+};
 /** Bunny 独立库的迁移链，版本从 1 开始，与大库版本号无关。 */
 export const BUNNY_STORE_MIGRATIONS = [
     createBunnyStore,
@@ -429,5 +468,7 @@ export const BUNNY_STORE_MIGRATIONS = [
     addAssignmentOriginChannel,
     createScheduleOrigins,
     addPendingStartAttachments,
+    createMessageReactions,
+    createReadStates,
 ];
 //# sourceMappingURL=bunny-store-migrations.js.map

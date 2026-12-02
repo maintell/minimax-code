@@ -3,11 +3,24 @@ import { randomUUID } from 'node:crypto';
 import { constants as fsConstants, createReadStream } from 'node:fs';
 import { chmod, copyFile, link, mkdir, open, readFile, rename, rm, stat } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
+import { HardLinkUnsupportedError } from '@mavis/shared/hard-link-support';
 import { logger } from '../logging/logger.js';
 // Windows reports a handle held by another process (scanner, indexer, backup) as one of these
 // codes; the holder usually lets go within a second, so wait about 1.5s in total before failing.
 const FILE_LOCK_RETRY_DELAYS_MS = [50, 100, 200, 400, 800];
 const TRANSIENT_FILE_LOCK_CODES = new Set(['EPERM', 'EACCES', 'EBUSY']);
+// `link` codes that mean the filesystem cannot create hard links: Windows reports FAT32 and exFAT
+// as EISDIR, macOS and FUSE mounts as ENOTSUP, EOPNOTSUPP or ENOSYS, and Linux vfat as EPERM; a
+// link inside one directory fails with EXDEV only where the mount refuses links. Windows also
+// reports a held file as EPERM, so that code counts only once the lock retries are exhausted.
+const HARD_LINK_UNSUPPORTED_CODES = new Set([
+    'EISDIR',
+    'ENOTSUP',
+    'EOPNOTSUPP',
+    'ENOSYS',
+    'EXDEV',
+    'EPERM',
+]);
 /** Read and write unit for streamed JSONL; a record longer than this spans several chunks. */
 const STREAM_CHUNK_BYTES = 256 * 1024;
 export class JsonlAppendCommitUncertainError extends Error {
@@ -345,6 +358,57 @@ async function publishFileIfAbsentWithLabel(filePath, payload, validateTemporary
     }, validateTemporary, label);
 }
 /**
+ * Fails fast when the filesystem of a directory cannot create hard links, which the first
+ * publication of every file in this module needs. A probe that cannot create its own file, or
+ * whose link fails for a reason other than missing hard-link support, is inconclusive and returns,
+ * so the real write reports that failure instead.
+ */
+export async function assertHardLinkPublicationSupported(directoryPath) {
+    const probe = await probeHardLinkPublication(directoryPath);
+    if (probe.kind === 'unsupported')
+        throw new HardLinkUnsupportedError(directoryPath, probe.error);
+}
+/**
+ * Windows reports a filesystem without hard links and a file another process briefly holds with
+ * overlapping errno codes such as EPERM, so a failed publication link is blamed on the filesystem
+ * only when a fresh probe in the same directory fails as well.
+ */
+async function explainLinkFailure(directoryPath, linkError) {
+    const probe = await probeHardLinkPublication(directoryPath);
+    return probe.kind === 'unsupported'
+        ? new HardLinkUnsupportedError(directoryPath, linkError)
+        : linkError;
+}
+/** Creates a private file, links it, and removes both; the link waits out a transient lock. */
+async function probeHardLinkPublication(directoryPath) {
+    const sourcePath = join(directoryPath, `.hard-link-probe.${process.pid}.${randomUUID()}`);
+    const linkPath = `${sourcePath}.link`;
+    try {
+        try {
+            await mkdir(directoryPath, { recursive: true });
+            const handle = await open(sourcePath, 'wx', 0o600);
+            await handle.close();
+        }
+        catch {
+            return { kind: 'inconclusive' };
+        }
+        try {
+            await withFileLockRetries('link-probe', linkPath, () => link(sourcePath, linkPath));
+            return { kind: 'supported' };
+        }
+        catch (error) {
+            // EIO, ENOENT, a full disk, or EBUSY/EACCES past the lock retries says nothing about links.
+            return linkErrorMeansNoHardLinks(error)
+                ? { kind: 'unsupported', error }
+                : { kind: 'inconclusive' };
+        }
+    }
+    finally {
+        await removeBestEffort(linkPath);
+        await removeBestEffort(sourcePath);
+    }
+}
+/**
  * The staging file is private, durable, and in the target directory. Publication uses an
  * atomic hard link so a racing target is authoritative and is never overwritten.
  */
@@ -366,7 +430,7 @@ async function publishStagedFileIfAbsent(filePath, createStaging, validateTempor
         }
         catch (error) {
             if (!hasErrorCode(error, 'EEXIST'))
-                throw error;
+                throw await explainLinkFailure(parentPath, error);
             outcome = 'already-exists';
         }
     }
@@ -498,7 +562,8 @@ async function openExistingAppendTarget(filePath) {
  * Publishes a fully durable initial payload without ever exposing an empty target.
  * Hard-link creation is atomic and fails with EEXIST instead of replacing a racing target.
  * Node has no cross-platform unlink-by-handle or rename-no-replace API, so macOS/Windows
- * filesystems that reject hard links fail conservatively before the authoritative path exists.
+ * filesystems that reject hard links fail conservatively before the authoritative path exists,
+ * with an error that names the directory once a probe confirms the limitation.
  */
 async function publishInitialJsonl(filePath, payload) {
     const parentPath = dirname(filePath);
@@ -524,7 +589,7 @@ async function publishInitialJsonl(filePath, payload) {
         catch (error) {
             if (hasErrorCode(error, 'EEXIST'))
                 return false;
-            throw error;
+            throw await explainLinkFailure(parentPath, error);
         }
         return true;
     }
@@ -650,6 +715,12 @@ async function withFileLockRetries(operation, filePath, run) {
             waitedMs += delayMs;
         }
     }
+}
+function linkErrorMeansNoHardLinks(error) {
+    if (typeof error !== 'object' || error === null)
+        return false;
+    const code = error.code;
+    return code !== undefined && HARD_LINK_UNSUPPORTED_CODES.has(code);
 }
 function transientFileLockCode(error) {
     if (typeof error !== 'object' || error === null)

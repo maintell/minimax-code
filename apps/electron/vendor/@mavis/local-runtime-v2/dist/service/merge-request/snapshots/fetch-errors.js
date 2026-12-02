@@ -15,6 +15,7 @@ const FAILURE_CODES = {
     cannot_retry: 'MERGE_REQUEST_CANNOT_RETRY',
     already_exists: 'MERGE_REQUEST_ALREADY_EXISTS',
     invalid: 'MERGE_REQUEST_REQUEST_INVALID',
+    unsupported: 'MERGE_REQUEST_UNSUPPORTED',
 };
 /** The platform's own words when it gave them, so the panel shows why; the CLI's summary otherwise. */
 function messageOf(error) {

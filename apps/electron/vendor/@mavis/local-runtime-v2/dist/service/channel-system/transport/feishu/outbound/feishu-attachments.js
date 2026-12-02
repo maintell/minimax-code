@@ -60,12 +60,39 @@ function singleResourceRef(effectiveType, content) {
     const key = content[rule.keyField];
     if (typeof key !== 'string' || !key)
         return undefined;
+    if (effectiveType === 'audio')
+        return audioRef(key, content, rule.defaultName);
     const name = typeof content.file_name === 'string' ? content.file_name : rule.defaultName;
     return {
         type: effectiveType,
         key,
         name,
     };
+}
+/**
+ * Feishu voice content is `{ file_key, duration }` with the length in ms and
+ * no file name. Keep the length so each voice is identifiable in the session.
+ */
+function audioRef(key, content, fallbackName) {
+    const durationMs = readDurationMs(content.duration);
+    if (durationMs === undefined)
+        return { type: 'audio', key, name: fallbackName };
+    const name = voiceFileName(feishuVoiceSeconds(durationMs), fallbackName);
+    return { type: 'audio', key, name, durationMs };
+}
+/** `voice-<N>s` with the extension of the default audio name, so the file type is unchanged. */
+function voiceFileName(seconds, fallbackName) {
+    const name = fallbackName ?? '';
+    const dot = name.lastIndexOf('.');
+    return `voice-${seconds}s${dot === -1 ? '' : name.slice(dot)}`;
+}
+function readDurationMs(value) {
+    const ms = typeof value === 'string' && value.trim() ? Number(value) : value;
+    return typeof ms === 'number' && Number.isFinite(ms) && ms > 0 ? ms : undefined;
+}
+/** Whole seconds shown for a voice clip; any audible clip counts as at least 1s. */
+export function feishuVoiceSeconds(durationMs) {
+    return Math.max(1, Math.round(durationMs / 1000));
 }
 function extractPostRefs(content) {
     const refs = [];

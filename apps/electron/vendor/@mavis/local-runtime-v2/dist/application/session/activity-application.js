@@ -205,7 +205,9 @@ export class SessionActivityApplication {
             ownerSessionId: sessionId,
             statuses,
             limit: TASK_PAGE_LIMIT,
-            ...(terminal ? { undeliveredOnly: true, includeNotification: true } : {}),
+            ...(terminal
+                ? { undeliveredOnly: true, excludeDeliveryDeferred: true, includeNotification: true }
+                : {}),
         });
         // A managed foreground Bash is still owned by the active Turn, which is reported separately.
         return terminal
@@ -303,6 +305,8 @@ function taskItems(sessionId, active, terminal) {
     // `undeliveredOnly` keeps settled-but-undelivered rows (bound to a Turn, or suppressed by a
     // user stop), so a full page may hide pending notifications behind settled ones. Report
     // the unread remainder as pending work rather than publish an Idle the read cannot back.
+    // Deferred rows (`deliveryDeferred`, a round the user resumed) are left out by the read
+    // itself, so however many pile up they never fill the page.
     if (terminal.length >= TASK_PAGE_LIMIT) {
         items.push({
             kind: SessionActivityKind.TaskNotification,

@@ -1,3 +1,4 @@
+import { stripBunnyLinks } from '@mavis/shared/bunny-links';
 /**
  * Migration copy (MR1) of v1 `channels/message-format.ts`.
  */
@@ -102,7 +103,7 @@ export function formatToolResultFallback(toolCalls) {
 }
 export function sanitizeChannelReplyText(text) {
     const parsed = parseMediaTags(text);
-    return stripRawStructuredTags(placeholderMediaTags(parsed.text)).trim();
+    return stripBunnyLinks(stripRawStructuredTags(placeholderMediaTags(parsed.text))).trim();
 }
 function stripRawStructuredTags(text) {
     let output = '';

@@ -68,8 +68,12 @@ export function sameProject(ref, repo) {
     return (projectKey(ref.platform, ref.host, ref.projectPath) ===
         projectKey(repo.platform, repo.host, repo.projectPath));
 }
-/** What a panel read asks for: the links, the current branch, and the details of expanded cards. */
-export function panelRequest(links, repo, detailRefs) {
+/**
+ * What a panel read asks for: the links, the current branch, and the details of
+ * expanded cards. `viewed` are merge requests the client asked for that are not
+ * linked, on hosts the caller found ready; they are read with their details.
+ */
+export function panelRequest(links, repo, detailRefs, viewed = []) {
     const detailKeys = new Set(detailRefs.map(mergeRequestKey));
     const request = new FetchRequest();
     for (const link of links)
@@ -81,15 +85,19 @@ export function panelRequest(links, repo, detailRefs) {
             if (sameProject(ref, repo))
                 request.add(ref, true);
     }
+    for (const ref of viewed)
+        request.add(ref, true);
     return request;
 }
-/** The hosts a Session's merge requests and repository live on. */
-export function hostsOf(links, repo) {
+/** The hosts a Session's merge requests and repository live on, and those of the viewed ones. */
+export function hostsOf(links, repo, viewed = []) {
     const hosts = new Map();
     if (repo)
         hosts.set(repo.host, repo.platform);
     for (const link of links)
         hosts.set(link.ref.host, link.ref.platform);
+    for (const ref of viewed)
+        hosts.set(ref.host, ref.platform);
     return hosts;
 }
 //# sourceMappingURL=fetch-request.js.map

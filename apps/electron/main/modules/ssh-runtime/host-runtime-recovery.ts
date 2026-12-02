@@ -1,5 +1,14 @@
 import { randomUUID } from "node:crypto";
 import { HostConnectionScheduler, HostConnectionController } from "./host-connection-controller.js";
+/**
+ * Heartbeats measure responsiveness, not link liveness: a pong queued behind a
+ * 16 MB response arrives ~9 s late on a 2 MiB/s link. OpenSSH ServerAlive owns
+ * link death. A failed heartbeat only tears the transport down when nothing at
+ * all has arrived for SSH_SILENCE_LOST_MS (remote daemon wedged).
+ */
+export let SSH_HEALTH_INTERVAL_MS = 15000;
+export let SSH_SILENCE_SLOW_MS = 15000;
+export let SSH_SILENCE_LOST_MS = 120000;
 /** Profile-scoped scheduling and same-channel health; no remote task is replayed. */
 export class HostRuntimeRecovery {
     constructor(options) {
@@ -21,7 +30,7 @@ export class HostRuntimeRecovery {
             scheduler: this.scheduler,
             onReady: (value, snapshot) => {
                 if (!this.healthTimers.has(host)) {
-                    const timer = setInterval(() => this.checkHealth(host, controller), 30000);
+                    const timer = setInterval(() => this.checkHealth(host, controller), SSH_HEALTH_INTERVAL_MS);
                     timer.unref?.();
                     this.healthTimers.set(host, timer);
                 }
@@ -100,22 +109,33 @@ export class HostRuntimeRecovery {
             return;
         const abort = new AbortController();
         this.healthChecks.set(host, abort);
+        let runtime;
+        const current = () => !abort.signal.aborted &&
+            this.controllers.get(host) === controller &&
+            controller.getSnapshot().generation === snapshot.generation;
         void controller
             .connect()
             .then(async (result) => {
             if (!result.connected || abort.signal.aborted)
                 return;
+            runtime = result.value;
             await result.value.healthCheck?.(abort.signal);
+            if (current())
+                controller.setSlow(false);
         })
             .catch(() => {
-            if (!abort.signal.aborted &&
-                this.controllers.get(host) === controller &&
-                controller.getSnapshot().generation === snapshot.generation) {
-                controller.markLost({
-                    code: 'runtime_connection_lost',
-                    message: 'SSH transport health check timed out or failed.',
-                });
+            if (!current())
+                return;
+            const idleMs = runtime?.inboundIdleMs?.();
+            if (idleMs !== undefined && idleMs < SSH_SILENCE_LOST_MS) {
+                // Bytes are still arriving (or only briefly paused): keep the link.
+                controller.setSlow(idleMs >= SSH_SILENCE_SLOW_MS);
+                return;
             }
+            controller.markLost({
+                code: 'runtime_connection_lost',
+                message: 'SSH transport health check failed with no inbound bytes.',
+            });
         })
             .finally(() => {
             if (this.healthChecks.get(host) === abort)

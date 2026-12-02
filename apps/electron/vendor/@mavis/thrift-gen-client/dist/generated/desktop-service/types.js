@@ -358,6 +358,12 @@ export const MergeRequestStateEvent = {
     CLOSE: 1,
     REOPEN: 2,
 };
+export const MergeRequestReviewEvent = {
+    MERGE_REQUEST_REVIEW_EVENT_UNSPECIFIED: 0,
+    APPROVE: 1,
+    COMMENT: 2,
+    REQUEST_CHANGES: 3,
+};
 export const MergeRequestFileChangeKind = {
     MERGE_REQUEST_FILE_CHANGE_KIND_UNSPECIFIED: 0,
     ADDED: 1,
@@ -384,6 +390,12 @@ export const MergeRequestCandidateReason = {
     IN_REPOSITORY: 5,
     SEARCH: 6,
 };
+export const GitHubStarState = {
+    GITHUB_STAR_STATE_UNSPECIFIED: 0,
+    STARRED: 1,
+    NOT_STARRED: 2,
+    UNKNOWN: 3,
+};
 export const FeedbackStatus = {
     FEEDBACK_STATUS_UNSPECIFIED: 0,
     PROCESSING: 1,
@@ -404,6 +416,8 @@ export const FeedbackCategory = {
     APP_ISSUE: 5,
     SUGGESTION: 6,
     MESSAGE_DISLIKE: 7,
+    MULTIMODAL_ARTIFACT: 8,
+    SAFETY_REVIEW: 9,
 };
 export const FeedbackDiagnosticLogStatus = {
     FEEDBACK_DIAGNOSTIC_LOG_STATUS_UNSPECIFIED: 0,

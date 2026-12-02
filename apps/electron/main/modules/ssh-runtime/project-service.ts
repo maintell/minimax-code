@@ -114,10 +114,19 @@ function parseCreateInput(value) {
     };
 }
 function parseUpdateInput(value) {
-    if (!isRecord(value) || typeof value.id !== 'string' || typeof value.name !== 'string') {
+    if (!isRecord(value) || typeof value.id !== 'string')
         return null;
-    }
-    return { id: value.id, name: value.name };
+    if (value.name !== undefined && typeof value.name !== 'string')
+        return null;
+    if (value.pinned !== undefined && typeof value.pinned !== 'boolean')
+        return null;
+    if (value.name === undefined && value.pinned === undefined)
+        return null;
+    return {
+        id: value.id,
+        ...(typeof value.name === 'string' ? { name: value.name } : {}),
+        ...(typeof value.pinned === 'boolean' ? { pinned: value.pinned } : {}),
+    };
 }
 function mapProbeError(status) {
     switch (status) {

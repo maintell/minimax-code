@@ -25,9 +25,7 @@ export function createTurnExecutor(dependencies, scope, state) {
         ptcSurface: policy.ptcSurface,
         // Both absent when their beta switch is off: the executor then reports no
         // store and no script support, exactly as it did before either existed.
-        ...(dependencies.ptc?.sessionStore
-            ? { ptcSessionStore: dependencies.ptc.sessionStore }
-            : {}),
+        ...(dependencies.ptc?.sessionStore ? { ptcSessionStore: dependencies.ptc.sessionStore } : {}),
         ...(dependencies.ptc?.scripts ? { ptcScriptsEnabled: true } : {}),
         contentReviewEnabled: policy.contentReviewEnabled,
         nativeDelete: policy.nativeDelete,
@@ -100,6 +98,7 @@ function createExecutionPreparation(dependencies, scope) {
     const { host } = scope;
     return new NativeLocalTurnExecutionPreparationSource(new LocalTurnInputPreparer({
         ...host.input,
+        logger: observability?.logger,
         getImageEncoding: policy.getImageEncoding,
         persistComputerUseSelection: scope.agent.turnRuntimeFacts?.persistComputerUseSelection,
         computerUsePluginId: scope.agent.turnRuntimeFacts?.computerUsePluginId,
@@ -115,7 +114,8 @@ function createExecutionPreparation(dependencies, scope) {
 /**
  * Reminder admission and post-compaction request hooks share the instance usage
  * anchor. The generic reminders are left out of a Turn whose Agent profile
- * suppresses them.
+ * suppresses them. The output-limit continuation reminder shares the instance's
+ * recovery state with the normal-turn extension.
  */
 function reminderHooks(dependencies, scope, state) {
     const anchor = state.usageAnchor;
@@ -123,7 +123,18 @@ function reminderHooks(dependencies, scope, state) {
         // Both loaders are left out when `beta.ptcScripts` is off, which installs
         // the withdrawing reminder, as when Memory V2 is off.
         ...createHostTurnReminders(anchor, scope.host.memorySummary, dependencies.ptc?.scriptCatalog, dependencies.ptc?.scriptCatalogInjected),
-        afterCompactionBeforeLlmCallHooks: [...createRunMainRequestProjection(scope).hooks],
+        // The continuation reminder reads the request after the main projection,
+        // so it sees what the model is about to be sent.
+        afterCompactionBeforeLlmCallHooks: [
+            ...createRunMainRequestProjection(scope).hooks,
+            state.outputLimitRecovery.afterCompactionHook,
+        ],
+        ...(scope.host.requestTailReminders
+            ? { requestTailReminders: scope.host.requestTailReminders }
+            : {}),
+        ...(scope.host.productRequestHooks
+            ? { productRequestHooks: scope.host.productRequestHooks }
+            : {}),
         genericExecutionReminderHooks: [
             createSessionIdentityReminderHook(anchor),
             createTodoCadenceReminderHook(anchor, hasPtcTurnChildTodoWrite),
