@@ -1,4 +1,4 @@
-import { defineRuntimeTool, } from '@mavis/agent-core/tools';
+import { defineRuntimeTool, markToolRejection, } from '@mavis/agent-core/tools';
 import { Type } from '@sinclair/typebox';
 import { Value } from '@sinclair/typebox/value';
 import { BROWSER_OBSERVABLE_ACTIONS, LOCAL_BROWSER_ACTION_INPUT_CONTRACTS, LOCAL_BROWSER_ACTION_NAMES, LocalBrowserClickToolDef, LocalBrowserGetDomToolDef, LocalBrowserHoverToolDef, LocalBrowserInspectEditableTargetsToolDef, LocalBrowserInspectToolDef, LocalBrowserObserveInput, LocalBrowserNavigateToolDef, LocalBrowserPasteToolDef, LocalBrowserPressKeyToolDef, LocalBrowserScreenshotToolDef, LocalBrowserScrollToolDef, LocalBrowserToolDef, LocalBrowserTypeToolDef, LocalBrowserVerifyTextToolDef, LocalBrowserWaitForToolDef, } from './builtin-browser-defs.js';
@@ -389,7 +389,7 @@ function isBrowserSkillLoaded(store, ctx) {
 /** Nothing ran: the Skill loads by a top-level skill call, which run_code cannot make. */
 function browserSkillRequiredError(toolName, action, store) {
     const skill = store?.requiredSkillName ?? CONTROL_IN_APP_BROWSER_SKILL_NAME;
-    return browserToolError(toolName, action, `Nothing ran on the page: the ${skill} skill is not loaded in this session. Next step: call the skill tool directly (a top-level call, never inside run_code) with { "name": "${skill}" } as the only tool call of that step, wait for its complete result, then repeat this Browser call. Re-read the skill the same way if the installed Skill has changed.`, 'SKILL_REQUIRED');
+    return markToolRejection(browserToolError(toolName, action, `Nothing ran on the page: the ${skill} skill is not loaded in this session. Next step: call the skill tool directly (a top-level call, never inside run_code) with { "name": "${skill}" } as the only tool call of that step, wait for its complete result, then repeat this Browser call. Re-read the skill the same way if the installed Skill has changed.`, 'SKILL_REQUIRED'), 'business');
 }
 async function runBrowserProgramOp(adapter, options, ctx, op, signal) {
     const name = typeof op.op === 'string' ? op.op : 'unknown';

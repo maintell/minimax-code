@@ -66,7 +66,7 @@ export async function loadBuiltinReviewPromptTemplates(promptDir) {
     return { reviewer, candidates };
 }
 function resolveConfiguredMode(config) {
-    return config.review?.mode === 'inline' ? 'inline' : 'subagent';
+    return config.review?.mode === 'subagent' ? 'subagent' : 'inline';
 }
 function buildResponseLanguageInstruction(language) {
     return language === 'zh-CN'

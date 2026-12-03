@@ -135,7 +135,7 @@ export class HostedReviewCapability {
         return this.beforeSubagentLlmCall({ turn, input, identity, prepared });
     }
     async beforeSubagentLlmCall({ turn, input, identity, prepared, }) {
-        await this.ensureActivity(turn, input, identity, prepared);
+        this.ensureActivity(turn, input, prepared);
         const parent = await this.options.conversation?.query.getSession(identity.sessionId);
         if (!parent) {
             await this.settleActivity(turn, input, identity, 'review_failed');
@@ -227,20 +227,12 @@ export class HostedReviewCapability {
         turn.state.activate(prepared, { fullReminder, compactReminder }, delivery);
         return delivery === 'git-discovery' ? compactReminder : fullReminder;
     }
-    async ensureActivity(turn, input, identity, prepared) {
+    // Only reserve the activity identity here. The review row is written when the
+    // subagent finishes, so it lands after the subagent execution fact rows.
+    ensureActivity(turn, input, prepared) {
         if (turn.activity || !input.eventWriter)
             return;
-        const activity = createReviewActivityIdentity(prepared.context.reviewRunId);
-        turn.activity = activity;
-        await emitReviewActivity({
-            eventWriter: input.eventWriter,
-            sessionId: identity.sessionId,
-            turnId: identity.turnId,
-            identity: activity,
-            kind: 'review_start',
-            timestamp: (this.options.nowMs ?? Date.now)(),
-            ...(input.runtimeSeqGenerator ? { runtimeSeq: input.runtimeSeqGenerator() } : {}),
-        });
+        turn.activity = createReviewActivityIdentity(prepared.context.reviewRunId);
     }
     async settleActivity(turn, input, identity, kind) {
         const activity = turn.activity;

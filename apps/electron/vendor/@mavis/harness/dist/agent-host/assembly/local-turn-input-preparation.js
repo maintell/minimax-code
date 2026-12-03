@@ -33,7 +33,7 @@ export class LocalTurnInputPreparer {
             messageIndexOffset: 0,
         });
         const capabilities = modelCapabilities(input.preparation.agentConfig);
-        const selectedMedia = await prepareLocalInlineMedia(inlineMediaCandidates(attachments), capabilities, this.options.getImageEncoding?.(), this.options.fs);
+        const selectedMedia = await prepareLocalInlineMedia(inlineMediaCandidates(attachments), capabilities, this.options.getImageEncoding?.(), this.options.inlineMediaFs ?? this.options.fs);
         const system = validateSystemReminder(await this.options.reminders.buildSystem(systemReminderInput(input, promptText)));
         const systemBlock = optionalReminderBlock('system', system.content);
         system.finalizeTelemetry?.({
@@ -181,7 +181,7 @@ export class LocalTurnInputPreparer {
             messageIndexOffset: input.messageIndexOffset,
         });
         const capabilities = modelCapabilities(input.preparation.agentConfig);
-        const selectedMedia = await prepareLocalInlineMedia(inlineMediaCandidates(attachments), capabilities, this.options.getImageEncoding?.(), this.options.fs);
+        const selectedMedia = await prepareLocalInlineMedia(inlineMediaCandidates(attachments), capabilities, this.options.getImageEncoding?.(), this.options.inlineMediaFs ?? this.options.fs);
         const reminderBlocks = [
             buildAttachmentReminder(attachments, selectedMedia.inlinedKeys, capabilities, selectedMedia),
             buildSlashSkillReminder(canonical, input.preparation.agentConfig),

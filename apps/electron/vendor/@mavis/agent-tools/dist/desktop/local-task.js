@@ -32,7 +32,7 @@ var __runInitializers = (this && this.__runInitializers) || function (thisArg, i
     }
     return useValue ? value : void 0;
 };
-import { bindTool } from '@mavis/agent-core/tools';
+import { bindTool, markToolRejection, } from '@mavis/agent-core/tools';
 import { LocalTaskToolDef } from './builtin-defs.js';
 import { formatLocalTaskParentReport } from './task-verification.js';
 import { withPluginHookCompatibleToolResponse } from '../plugin-hooks/vendor-tool-response.js';
@@ -79,7 +79,7 @@ let LocalTaskTool = (() => {
                 if (started.status !== 'started' || !started.taskId) {
                     const errorMessage = started.errorMessage ?? 'Local background task failed to start';
                     const text = `<task_error${taskIdAttribute(started.taskId)}${sessionIdAttribute(started.subSessionId)}${errorCodeAttribute(started.errorCode)}>${errorMessage}</task_error>`;
-                    return {
+                    const failedStart = {
                         tool_name: LocalTaskToolDef.name,
                         text,
                         content: [{ type: 'text', text }],
@@ -94,6 +94,9 @@ let LocalTaskTool = (() => {
                         },
                         isError: true,
                     };
+                    return started.errorCode === 'SUBAGENT_CONCURRENCY_LIMIT'
+                        ? markToolRejection(failedStart, 'business')
+                        : failedStart;
                 }
                 const text = `<task_background task_id="${escapeXmlAttribute(started.taskId)}"${sessionIdAttribute(started.subSessionId)}${concurrencyAttributes(started.concurrency)}>\nStarted background task ${started.taskId}. The owning conversation will automatically resume when it finishes; use task_query/task_output to inspect it early and task_stop to cancel it.\n</task_background>`;
                 const result = {
@@ -142,7 +145,7 @@ let LocalTaskTool = (() => {
                     ...run,
                     errorMessage,
                 })}\n</task_error>`;
-                return {
+                const failedRun = {
                     tool_name: LocalTaskToolDef.name,
                     text,
                     content: [{ type: 'text', text }],
@@ -164,6 +167,9 @@ let LocalTaskTool = (() => {
                     },
                     isError: true,
                 };
+                return run.errorCode === 'SUBAGENT_CONCURRENCY_LIMIT'
+                    ? markToolRejection(failedRun, 'business')
+                    : failedRun;
             }
             const text = `<task_result${taskIdAttribute(run.taskId)}${sessionIdAttribute(run.subSessionId)}>\n${formatLocalTaskParentReport(run)}\n</task_result>`;
             const result = {

@@ -1,3 +1,4 @@
+import { createSubagentModelRuleRuntime, } from '../../service/model-system/index.js';
 import { withUserQuestionTools, } from '../../service/turn-system/index.js';
 import { createDispatchModelLoginCheck } from './dispatch-model-login-check.js';
 import { createTaskAgentBindingCaptureCoordinator, } from './task-agent-binding-capture.js';
@@ -5,6 +6,11 @@ import { createTaskAgentBindingCaptureCoordinator, } from './task-agent-binding-
 export function bindTaskAgentBindingCapture(input, services, diagnostics) {
     input.sessionSystem.sessions.records.bindTaskAgentBindingCapture(createTaskAgentBindingCaptureCoordinator({
         agentService: input.agentService,
+        subagentModelRules: input.options.subagentModelRules ??
+            createSubagentModelRuleRuntime({ config: input.product.preparation.configBuilder.config }),
+        ...(input.options.telemetry
+            ? { subagentTelemetry: input.options.telemetry }
+            : lazyTaskTelemetryHost(input.options.compatibility?.extensionTaskHost)),
         config: input.product.preparation.configBuilder.config,
         inventory: createTaskAgentReadyInventory({
             product: input.product,
@@ -21,6 +27,34 @@ export function bindTaskAgentBindingCapture(input, services, diagnostics) {
             ? { capabilityProfile: input.options.capabilityProfile }
             : {}),
     }));
+}
+/**
+ * The Task tools already report `subagent.*` counters through the host they run
+ * on; subagent model rule decisions reuse that same host so production needs no
+ * second reporter. Resolved per emission because the host is bound after
+ * services compose, and a host that cannot be reached must stay silent.
+ */
+function lazyTaskTelemetryHost(resolve) {
+    if (!resolve)
+        return {};
+    const host = () => {
+        try {
+            return resolve();
+        }
+        catch {
+            return undefined;
+        }
+    };
+    return {
+        subagentTelemetry: {
+            get metrics() {
+                return host()?.metrics;
+            },
+            get emitBusEvent() {
+                return host()?.emitBusEvent;
+            },
+        },
+    };
 }
 /** Captures the ready Desktop capability generation used to freeze a new Task. */
 function createTaskAgentReadyInventory(input) {

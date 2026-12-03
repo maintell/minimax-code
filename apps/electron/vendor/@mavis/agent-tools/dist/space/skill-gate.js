@@ -80,6 +80,6 @@ export function spaceSkillRequiredResult(toolName, skillName) {
         text,
         content: [{ type: 'text', text }],
         details: { ok: false, code: 'SKILL_REQUIRED', skill: skillName },
-    }, 'validation');
+    }, 'business');
 }
 //# sourceMappingURL=skill-gate.js.map

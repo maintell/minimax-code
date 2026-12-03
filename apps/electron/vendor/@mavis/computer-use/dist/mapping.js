@@ -303,6 +303,10 @@ export async function mapRequestToCuaTool(runtime, request, signal) {
                     // present string as filtered, which bypasses default menu compaction.
                     ...(payload.query === '' ? {} : pick(payload, ['query'])),
                     include_screenshot: payload.include_screenshot ?? false,
+                    // Since 0.47 the driver returns only tree_markdown by default. The runtime
+                    // needs both: the markdown rows it shows and the structured elements whose
+                    // element_token, frame and state back the refs, menu split and annotations.
+                    tree_format: 'both',
                     pid: target.pid,
                     window_id: target.windowId,
                 },

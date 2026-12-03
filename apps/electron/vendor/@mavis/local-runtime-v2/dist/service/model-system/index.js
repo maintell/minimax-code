@@ -16,6 +16,7 @@ export { isModelAccessProvider, readModelAccessMetadata, } from './model-access/
 export * from './catalog/provider-views.js';
 export { fetchCommonConfig, } from './catalog/provider-presets/provider-presets.client.js';
 export { createCommonConfigStore, } from './common-config-store.js';
+export { SUBAGENT_MODEL_RULES_CONFIG_KEY, createSubagentModelRuleRuntime, decideSubagentModelRule, matchSubagentModelRule, parseSubagentModelRules, readSubagentModelRules, subagentModelRuleCatalog, unknownSubagentModelRules, } from './subagent-model-rules.js';
 export * from './connectivity/discover-models.js';
 export * from './connectivity/provider-request.js';
 export * from './connectivity/test-connection.js';

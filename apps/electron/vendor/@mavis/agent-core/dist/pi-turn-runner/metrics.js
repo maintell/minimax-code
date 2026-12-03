@@ -803,9 +803,10 @@ export class TurnMetricsRecorder {
                 this.batchStartedAt ??= now;
                 if (isRegistered) {
                     this.toolStartedAt.set(event.toolCallId, now);
-                    // Counters carry agentKind so the dashboard can attribute assignment_*
-                    // calls to Bunny; duration/batch histograms keep their legacy keys.
-                    client.counter('pi_tool_call_total', 1, { toolName, caller, ...this.agentLabels });
+                    // Counters carry provider/model/caller (+ optional agentKind) via turnLabels so
+                    // tool call rates and PTC capabilities can be sliced per model; duration/batch
+                    // histograms keep their legacy keys.
+                    client.counter('pi_tool_call_total', 1, { toolName, ...this.turnLabels });
                 }
                 else {
                     this.recordUnregisteredToolCall();
@@ -847,8 +848,7 @@ export class TurnMetricsRecorder {
                         else {
                             client.counter('pi_tool_call_error_total', 1, {
                                 toolName,
-                                caller,
-                                ...this.agentLabels,
+                                ...this.turnLabels,
                                 errorKind,
                             });
                         }

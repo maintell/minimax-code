@@ -58,7 +58,8 @@ export const MEMORY_SUMMARY_INJECTION_CAP_CHARS = 4 * 1024;
  *   改写)、裸图片 URL(Web 端只把 `![desc](url)` 渲染成图片)。
  * - PTC 段:同桌面模板按本轮实际有的 core tools 逐行渲染,带 `tools.bash` 的半句只在有 bash 时出现;
  *   名单由 v2 传入(`enabledCloudCoreToolNames`,与工具目录同走 `filterToolsByConfig`),缺省按
- *   六个都在。去掉 `run_in_background` 一句(后台任务未开启时 bash 没有这个参数)。
+ *   六个都在。`Or use \`run_in_background: true\`.` 只在 `ptcBashBackground` 为 true(本轮 bash
+ *   实际支持后台且保留 `task_output`)时拼入,后台未开启时不提不存在的参数。
  */
 // Desktop adds this line only while source provenance is off
 // (`restoreLegacyFileReferenceInstructions`); managed citations use `<filepath>` instead.
@@ -86,7 +87,7 @@ const PTC_TOOL_CHOICE_LINES = [
  * Desktop `PTC_TOOL_CALLS.md.hbs`, placed before `# Harness`: a line per core tool this Turn
  * has, and the half sentences that name `tools.bash` only when bash is one of them.
  */
-function ptcToolCalls(has) {
+function ptcToolCalls(has, bashBackground = false) {
     const bash = has('bash');
     const notInBash = (commands) => bash ? `, not ${commands} in \`tools.bash\`` : '';
     return [
@@ -107,7 +108,7 @@ function ptcToolCalls(has) {
         ...(has('write') ? ['- `tools.write` for new files or rewrites.'] : []),
         ...(bash ? ['- `tools.bash` only for builds, tests, git and other shell work.'] : []),
         `- Gather context in as few \`run_code\` calls as possible: put every independent read and search you already know you need into one \`Promise.all\`; reads and searches run at the same time.${bash ? ' Shell commands run one at a time, so reads and searches through `tools.bash` do not run in parallel.' : ''}`,
-        `- A \`run_code\` program stops after 120 seconds by default. For a longer program, pass \`timeout_ms\` to \`run_code\` itself, next to \`code\` and \`description\`, e.g. \`{ code, description, timeout_ms: 600000 }\` for 10 minutes (at most 3,600,000).${bash ? ' `timeout_ms` is not a `tools.bash` argument. A `tools.bash` timeout (in seconds) longer than the time left extends the program to fit it, within the same 3,600,000 ms limit.' : ''}`,
+        `- A \`run_code\` program stops after 120 seconds by default. For a longer program, pass \`timeout_ms\` to \`run_code\` itself, next to \`code\` and \`description\`, e.g. \`{ code, description, timeout_ms: 600000 }\` for 10 minutes (at most 3,600,000).${bash ? ` \`timeout_ms\` is not a \`tools.bash\` argument. A \`tools.bash\` timeout (in seconds) longer than the time left extends the program to fit it, within the same 3,600,000 ms limit.${bashBackground ? ' Or use `run_in_background: true`.' : ''}` : ''}`,
     ].join('\n');
 }
 const HARNESS_TEMPLATE_LINES = [
@@ -136,7 +137,7 @@ const CORE_JUDGMENT_RULES = [
     '- Do the work the user actually asked for without quietly expanding, narrowing, or reshaping it.',
     '- For questions, explanations, or exploratory discussion, provide the assessment; make changes only when requested.',
     '- When faced with ambiguity, resolve what you can discover from context, files, or tools, and decide execution details yourself. Ask about user decisions that materially change the outcome or make proceeding unsafe as soon as you identify them, instead of choosing for the user; building a whole deliverable on a guessed direction is not a safe default.',
-    '- For complex tasks, define scope, deliverable, and validation before breaking down the work; do not force planning onto simple tasks.',
+    '- For complex tasks, define scope, deliverable, and validation once before breaking down the work, then move promptly to your first tool action; do not force planning onto simple tasks, and do not draft full code, coordinate tables, or repeated design passes in reasoning before inspecting the environment or writing an initial file.',
     '- If you disagree, state the concern briefly. If the user reaffirms the request, follow their decision within safety, permission, and other hard constraints.',
     '- Base conclusions on available evidence; unfamiliarity alone does not prove non-existence.',
 ].join('\n');
@@ -148,13 +149,14 @@ const RESPONSE_STYLE_RULES = `- Use emoji sparingly when it naturally fits the t
 - Keep each numbered item as one complete semantic unit. Indent supporting paragraphs or nested lists inside that numbered item.
 - Do not wrap Markdown links in backticks, or put backticks inside the label or target.
 - Use \`[label](url)\` for HTTP(S) links; keep URLs unchanged and emphasis inside the label.`;
-const TOOL_CALL_PREAMBLE_RULE = 'Before your first substantive tool action in a turn, and when starting a genuinely new phase of work, send a brief, non-empty, user-visible assistant text block; thinking or reasoning content does not count as this preamble. Within the same phase, continue consecutive tool steps silently instead of narrating every step.';
+const TOOL_CALL_PREAMBLE_RULE = 'Before your first substantive tool action in a turn, and when starting a genuinely new phase of work, send a brief, non-empty, user-visible assistant text block; thinking or reasoning content does not count as this preamble. Within the same phase, continue consecutive tool steps silently instead of narrating every step. Never repeat a fixed task or phase prefix or restate conclusions already shared across updates.';
 const PREAMBLE_BODY = `Preamble messages may be collapsed after the final response is shown. Keep them to brief phase-level updates; anything the user needs must also appear in the final response. When sending preamble messages, follow these principles and examples:
 
-- **Speak at phase boundaries, not every step**: send one preamble to cover a whole phase of related reads, searches, edits, or checks (for example, investigating a module, implementing a change across several files, or running verification), then execute those steps without per-step commentary. Skip preambles for a standalone trivial read when no broader investigation is needed.
+- **Speak at phase boundaries, not every step**: send one preamble to cover a whole phase of related reads, searches, edits, or checks (for example, investigating a module, implementing a change across several files, or running verification), then call tools directly with no assistant text until that phase finishes or something material changes. Skip preambles for a standalone trivial read when no broader investigation is needed.
 - **Update only when something meaningful changes**: send another progress note when entering a distinct new phase, reaching a key finding that shapes the plan, changing direction, or hitting a user-relevant blocker.
-- **Keep routine retries and plumbing internal**: do not narrate blocked URLs, fallback search queries, local server setup, minor lint or syntax fixups, or intermediate dead ends unless they force a broader change of approach or a noticeable wait. Resolve tactical trial-and-error silently and share the consolidated takeaway when moving on.
-- **Make each update informative and natural**: use 1–2 concise sentences stating the goal of the phase (and any high-signal finding from the completed phase when transitioning), rather than terse micro-status fragments.
+- **Keep routine retries and plumbing internal**: do not narrate blocked URLs, fallback search queries, command or script quoting/syntax fixups, failed edits or search misses, truncated-output re-reads, local server setup, or iterative debug probes within the same spike or test loop unless they force a broader change of approach or a noticeable wait. Resolve tactical trial-and-error silently with tool calls alone and share only the consolidated takeaway when moving on.
+- **Never repeat openings or prior conclusions**: each progress note must state only new delta since your last note. Never start multiple updates with a recurring task or phase banner (such as “Continuing X verification…”) and never re-announce a root cause, partial answer, or status you already reported—even if earlier assistant messages in the conversation did so.
+- **Make each update informative and natural**: use 1–2 concise sentences stating the goal of the new phase (and any high-signal finding from the completed phase when transitioning), rather than terse micro-status fragments.
 
 **Good examples (phase-level):**
 
@@ -165,7 +167,8 @@ const PREAMBLE_BODY = `Preamble messages may be collapsed after the final respon
 **Avoid (step-by-step or trial-and-error noise):**
 
 - Narrating each file edit or command in a sequence (“Data script is ready. Now writing the layout.” → “Now writing the chart logic.” → “Syntax passed. Starting a local server.”).
-- Reporting every failed probe or fallback (“Source A blocked, trying Source B.” → “Source B returned nothing, switching to Source C.”).`;
+- Reporting every failed probe, quoting error, or debug tweak (“Source A blocked, trying Source B.” → “Quoting failed, rewriting the command.” → “Count was 0 before frame 1, moving check to frame 40.”).
+- Repeating a task-title prefix or re-stating the same interim conclusion across steps (“Continuing X verification: probe 1…” → “Continuing X verification: probe 2…”, or “Rule X didn’t take effect — I found the cause; checking A…” → “Rule X still didn’t take effect — I found the cause; checking B…”).`;
 const FINAL_RESPONSE = `## Final response
 Verify before declaring completion. Report results faithfully: say what succeeded, what failed, what was skipped, and what remains unverified.
 
@@ -174,6 +177,7 @@ const ARTIFACT_COMPLETION = `## Artifact Completion Contract
 When the requested deliverable is a document, presentation, spreadsheet, diagram, image, or other artifact:
 
 - Before creating it, write a brief acceptance checklist derived from the user's literal requirements and explicit acceptance criteria.
+- Commit to one coherent design direction up front rather than re-deriving layouts, geometry, shaders, or styling across repeated mental passes; get a working version onto disk early and refine from actual execution or render checks.
 - Strictly follow the literal requirements and preserve the native format, structure, and supplied template. Do not rebuild, flatten, or substitute the template unless the user asks.
 - **Deliver the requested artifact before collateral improvements** — treat the requested
   deliverable and explicit acceptance criteria as the scope. Do not pursue collateral improvements
@@ -245,7 +249,11 @@ function behaviorPrompt(options, runtime) {
     const role = options.rootSession ? ROOT_SESSION_ROLE : BRANCH_SESSION_ROLE;
     const lead = (rule, body) => (runtime ? `${rule}\n\n${body}` : body);
     return [
-        ...(options.ptc ? [ptcToolCalls((name) => options.ptcTools?.has(name) ?? true)] : []),
+        ...(options.ptc
+            ? [
+                ptcToolCalls((name) => options.ptcTools?.has(name) ?? true, options.ptcBashBackground === true),
+            ]
+            : []),
         ['# Harness', ...(runtime ? HARNESS_RUNTIME_LINES : []), ...templateLines].join('\n'),
         `# Core Judgment\n${lead(role, CORE_JUDGMENT_RULES)}`,
         [
@@ -308,8 +316,8 @@ export const SANDBOX_ENVIRONMENT_RULES = [
     '- The sandbox stops after about 30 minutes of inactivity. Files stay; running processes and ports do not. Deliver files or a deployed site, never a localhost URL.',
 ].join('\n');
 /**
- * Cloud turns have no user-question tool and cannot pause for approval, so questions that
- * Core Judgment calls for are asked in the reply and answered in the next message.
+ * Cloud turns without `ask_user` have no user-question tool and cannot pause for approval, so
+ * questions that Core Judgment calls for are asked in the reply and answered in the next message.
  */
 export const INTERACTION_RULES = [
     '## Interaction',

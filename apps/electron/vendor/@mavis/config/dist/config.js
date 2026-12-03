@@ -792,7 +792,7 @@ const DEFAULTS = {
     },
     ...parseWorktreeConfig({}),
     review: {
-        mode: 'subagent',
+        mode: 'inline',
         turnDiffCard: 'concise',
         modeSource: 'default',
     },

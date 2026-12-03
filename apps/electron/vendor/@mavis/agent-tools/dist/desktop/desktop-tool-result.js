@@ -73,7 +73,6 @@ export function desktopToolFailure(name, code, message) {
 }
 function classifyDesktopToolRejection(code) {
     switch (code) {
-        case 'SKILL_REQUIRED':
         case 'INVALID_ARGUMENT':
         case 'SESSION_CREATE_INVALID_CONTENT':
         case 'SESSION_CREATE_INVALID_LOCATION':
@@ -84,6 +83,7 @@ function classifyDesktopToolRejection(code) {
             return 'validation';
         case 'CONTENT_BLOCKED':
             return 'safety_block';
+        case 'SKILL_REQUIRED':
         case 'NOT_FOUND':
         case 'CONFLICT':
         case 'SESSION_NOT_ACTIVE':

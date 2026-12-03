@@ -32,7 +32,7 @@ var __runInitializers = (this && this.__runInitializers) || function (thisArg, i
     }
     return useValue ? value : void 0;
 };
-import { bindTool } from '@mavis/agent-core/tools';
+import { bindTool, markToolRejection, } from '@mavis/agent-core/tools';
 import { LocalTaskAppendToolDef } from './builtin-defs.js';
 let LocalTaskAppendTool = (() => {
     let _classDecorators = [bindTool(LocalTaskAppendToolDef)];
@@ -118,7 +118,7 @@ function toTaskAppendFailure(error) {
 }
 function failure(taskId, error) {
     const text = `<task_append_error task_id="${escapeXmlAttribute(taskId)}" code="${error.code}">${error.message}</task_append_error>`;
-    return {
+    const result = {
         tool_name: LocalTaskAppendToolDef.name,
         text,
         content: [{ type: 'text', text }],
@@ -131,6 +131,11 @@ function failure(taskId, error) {
         },
         isError: true,
     };
+    if (error.code === 'SUBAGENT_CONCURRENCY_LIMIT')
+        return markToolRejection(result, 'business');
+    if (error.code === 'INVALID_ARGUMENT')
+        return markToolRejection(result, 'validation');
+    return result;
 }
 function escapeXmlAttribute(value) {
     return value

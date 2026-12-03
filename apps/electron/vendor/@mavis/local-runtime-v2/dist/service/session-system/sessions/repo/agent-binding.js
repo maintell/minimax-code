@@ -146,6 +146,12 @@ function freezeDefinition(definition) {
             ...(definition.model.parameterSnapshot
                 ? { parameterSnapshot: Object.freeze({ ...definition.model.parameterSnapshot }) }
                 : {}),
+            ...(definition.model.modelSource === undefined
+                ? {}
+                : { modelSource: definition.model.modelSource }),
+            ...(definition.model.modelRuleId === undefined
+                ? {}
+                : { modelRuleId: definition.model.modelRuleId }),
             ...(definition.model.variant === undefined ? {} : { variant: definition.model.variant }),
             ...(definition.model.thinking ? { thinking: freezeThinking(definition.model.thinking) } : {}),
             ...(definition.model.contextWindow === undefined
@@ -201,6 +207,8 @@ function decodeModel(value) {
     const providerId = requiredNonEmptyString(value.providerId, 'providerId');
     const modelId = requiredNonEmptyString(value.modelId, 'modelId');
     const variant = optionalString(value.variant, 'variant');
+    const modelSource = decodeModelSource(value.modelSource);
+    const modelRuleId = optionalNonEmptyString(value.modelRuleId, 'modelRuleId');
     const thinking = decodeThinking(value.thinking);
     const contextWindow = optionalPositiveInteger(value.contextWindow, 'contextWindow');
     const maxOutputTokens = optionalPositiveInteger(value.maxOutputTokens, 'maxOutputTokens');
@@ -209,6 +217,8 @@ function decodeModel(value) {
         providerId,
         modelId,
         ...(parameterSnapshot ? { parameterSnapshot } : {}),
+        ...(modelSource === undefined ? {} : { modelSource }),
+        ...(modelRuleId === undefined ? {} : { modelRuleId }),
         ...(variant === undefined ? {} : { variant }),
         ...(thinking ? { thinking } : {}),
         ...(contextWindow === undefined ? {} : { contextWindow }),
@@ -227,6 +237,14 @@ function decodeParameterSnapshot(value) {
         effort: value.effort,
     };
 }
+function decodeModelSource(value) {
+    if (value === undefined)
+        return undefined;
+    if (value !== 'subagent_model_rule') {
+        throw new Error('Frozen model source is invalid.');
+    }
+    return value;
+}
 function decodeProject(value) {
     if (!isRecord(value))
         throw new Error('Frozen Session Agent project is invalid.');
@@ -240,6 +258,10 @@ function validateModel(model) {
     decodeParameterSnapshot(model.parameterSnapshot);
     requiredNonEmptyString(model.providerId, 'providerId');
     requiredNonEmptyString(model.modelId, 'modelId');
+    if (model.modelSource !== undefined)
+        decodeModelSource(model.modelSource);
+    if (model.modelRuleId !== undefined)
+        optionalNonEmptyString(model.modelRuleId, 'modelRuleId');
     if (model.variant !== undefined && typeof model.variant !== 'string') {
         throw new Error('Frozen Session Agent variant is invalid.');
     }

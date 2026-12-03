@@ -36,6 +36,9 @@ export async function observeLaunchedWindows(input) {
                 pid,
                 window_id: windowId,
                 include_screenshot: false,
+                // Readiness is judged from the structured elements, which the driver
+                // omits by default since 0.47 (tree_format defaults to markdown).
+                tree_format: 'elements',
                 session: input.request.sessionId,
             }, signal));
             const elements = Array.isArray(state?.elements) ? state.elements.map(record) : [];

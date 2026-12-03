@@ -17,4 +17,5 @@ export { normalizeMavisCommand } from '../shared/mavis-operation-classifier.js';
  * mavis never reaches the child catalog.
  */
 export { createPtcMavisChildTool } from '../shared/ptc-mavis-child.js';
+export { SPACE_TOOL_NAMES } from '../space/tool-names.js';
 //# sourceMappingURL=index.js.map

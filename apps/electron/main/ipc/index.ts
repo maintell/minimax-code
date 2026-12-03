@@ -1,3 +1,5 @@
+import { net } from "electron";
+import { stageCdnPreview } from "../modules/document-preview/cdn-preview-staging";
 import { setupPptPreviewQueryIPC } from "./pptPreviewQuery.ipc";
 import { setupPptxEditingIPC } from "./pptxEditing.ipc";
 /**
@@ -234,6 +236,7 @@ export async function setupAllIPC(options) {
                 void sshProjects.releasePreviewSender(senderId);
                 void spacePreviews.releaseSender(senderId);
             },
+            stageCdnPreviewSource: (input) => stageCdnPreview(input, (url, init) => net.fetch(url instanceof URL ? url.href : url, init)),
             stageRemoteWorkspaceSource: (input) => sshProjects.stageRemotePreviewSource(input),
             stageSpacePreviewSource: ({ senderId, driveNodeId, signal }) => spacePreviews.stage({ senderId, nodeId: driveNodeId, signal }),
             ...(options.documentPreviewLogger ? { logger: options.documentPreviewLogger } : {}),

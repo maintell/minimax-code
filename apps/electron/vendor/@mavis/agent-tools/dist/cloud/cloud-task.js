@@ -50,7 +50,7 @@ var __runInitializers = (this && this.__runInitializers) || function (thisArg, i
 import { cloudToolHookTargets, withCloudToolTargetHooks } from './cloud-tool-target-hooks.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { withMcodeToolsMasterReminder } from '@mavis/system-reminder';
-import { bindTool, isRuntimeToolInputValid, } from '@mavis/agent-core/tools';
+import { bindTool, isRuntimeToolInputValid, markToolRejection, } from '@mavis/agent-core/tools';
 import { CloudTaskToolDef } from './builtin-defs.js';
 import { extractFinalAssistantText, extractFinalAssistantUsageFromBuffer, } from '@mavis/agent-core/event-bridge';
 import { mergePluginHookContext } from '@mavis/plugin-hooks';
@@ -285,7 +285,7 @@ let CloudTaskTool = (() => {
                             result: 'concurrency_limited',
                         });
                     }
-                    return taskError(input, SUBAGENT_CONCURRENCY_LIMIT, `${SUBAGENT_CONCURRENCY_LIMIT}: ${subagentConcurrencyLimitMessage(concurrencyLimit)}`, { requested_sub_session_id: requestedSubSessionId });
+                    return markToolRejection(taskError(input, SUBAGENT_CONCURRENCY_LIMIT, `${SUBAGENT_CONCURRENCY_LIMIT}: ${subagentConcurrencyLimitMessage(concurrencyLimit)}`, { requested_sub_session_id: requestedSubSessionId }), 'business');
                 }
                 if (response.sub_session_id && !response.agent_config) {
                     subSessionId = response.sub_session_id;

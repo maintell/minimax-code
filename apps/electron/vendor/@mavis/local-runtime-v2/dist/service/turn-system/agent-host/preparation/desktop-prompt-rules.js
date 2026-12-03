@@ -11,7 +11,8 @@ export const SYSTEM_REMINDER_DESCRIPTION = '`<system-reminder>` tags in messages
     'Treat these reminders separately from the surrounding user input or tool output.';
 export const TOOL_CALL_PREAMBLE_REMINDER = 'Before your first substantive tool action in a turn, and when starting a genuinely new phase of work, ' +
     'send a brief, non-empty, user-visible assistant text block; thinking or reasoning content does not count as this preamble. ' +
-    'Within the same phase, continue consecutive tool steps silently instead of narrating every step.';
+    'Within the same phase, continue consecutive tool steps silently instead of narrating every step. ' +
+    'Never repeat a fixed task or phase prefix or restate conclusions already shared across updates.';
 export const LANGUAGE_RULES = 'Follow explicit user language instructions. Otherwise, match the current conversation language; ' +
     'use appLocale when no language preference is established.';
 export const ENVIRONMENT_RULES = [

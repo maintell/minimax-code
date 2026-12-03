@@ -1,34 +1,98 @@
-import { MAVIS_BACKED_TOOL_NAMES } from '@mavis/agent-tools/namespaced-tools';
-import { isPtcMavisChildToolName } from '@mavis/agent-tools/ptc';
+import { ASSIGNMENT_RULE_TOOL_NAMES, BUILTIN_NAMESPACED_TOOL_NAMES, BUNNY_SPACE_TOOL_NAMES, } from '@mavis/agent-tools/namespaced-tools';
+import { isPtcMavisChildToolName, SPACE_TOOL_NAMES, } from '@mavis/agent-tools/ptc';
 import { reportPtcStoreMetrics } from '../observability/ptc-store-metrics.js';
 import { ptcScriptInvocation } from '../../execution/ptc/contracts.js';
 /**
- * Classifies one settled child from its guest-facing result; never reads payloads.
- * `aborted` means the child settled after its Turn was cancelled or its program
- * was stopped. A child cut off mid-run then reports whatever its tool threw
- * (a killed Bash gives PTC_TOOL_EXECUTION_FAILED), so without this the user's
- * own stop would show up as a failing tool. A denial and the batch deadline
- * keep their own status. `blocked` is a child a host guard refused before it
- * ran (PTC_TOOL_BLOCKED, e.g. BROWSER_PTC_STOPPED or COMPUTER_USE_PTC_STOPPED
- * after an earlier call of the program failed); counting it as `error` would
- * report a tool failure for a call that never executed.
+ * Classifies one settled child for metrics without mutating its guest-facing result.
+ * - `aborted`: settled after the Turn was cancelled or the program was stopped.
+ * - `blocked`: refused by a host guard before execution (PTC_TOOL_BLOCKED).
+ * - `rejected`: non-platform business/gate or content-safety rejection (`SKILL_REQUIRED`,
+ *   `SUBAGENT_CONCURRENCY_LIMIT`, quota/conflict, safety block). Caller argument/schema
+ *   validation errors (`validation`) intentionally remain `error` so model argument mistakes
+ *   are counted as real PTC errors.
+ * - Built-in `bash` commands that finished normally with a non-zero exit code (no timeout,
+ *   no host/storage error code) are counted as `ok` even on hosts without desktop projection.
  */
-export function ptcChildCallStatus(result, aborted = false) {
+const PTC_CHILD_ERROR_CODE_STATUS = {
+    PTC_PERMISSION_DENIED: 'denied',
+    PTC_CANCELLED: 'cancelled',
+    PTC_ABORTED: 'cancelled',
+    PTC_BATCH_EXPIRED: 'limit_exceeded',
+    PTC_TOOL_BLOCKED: 'blocked',
+};
+export function ptcChildCallStatus(result, aborted = false, outcome, listedSource) {
     if (result.isError !== true)
         return 'ok';
-    switch (result.error?.code) {
-        case 'PTC_PERMISSION_DENIED':
-            return 'denied';
-        case 'PTC_CANCELLED':
-        case 'PTC_ABORTED':
-            return 'cancelled';
-        case 'PTC_BATCH_EXPIRED':
-            return 'limit_exceeded';
-        case 'PTC_TOOL_BLOCKED':
-            return 'blocked';
-        default:
-            return aborted ? 'cancelled' : 'error';
+    const errorCode = result.error?.code;
+    const byCode = errorCode ? PTC_CHILD_ERROR_CODE_STATUS[errorCode] : undefined;
+    if (byCode !== undefined)
+        return byCode;
+    if (errorCode !== 'PTC_OUTCOME_UNKNOWN') {
+        const override = ptcOutcomeStatusOverride(outcome, listedSource, aborted);
+        if (override !== undefined)
+            return override;
     }
+    return aborted ? 'cancelled' : 'error';
+}
+function ptcOutcomeStatusOverride(outcome, listedSource, aborted) {
+    if (!outcome || outcome.record.status === 'unknown' || outcome.record.outcome_unknown === true) {
+        return undefined;
+    }
+    const reason = outcome.rejectionReason;
+    if (reason === 'business' || reason === 'safety_block')
+        return 'rejected';
+    if (!aborted && isCompletedBuiltinBashExit(outcome, listedSource))
+        return 'ok';
+    return undefined;
+}
+function isPlainRecord(value) {
+    return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+const BASH_NON_EXECUTION_STATUSES = new Set([
+    'invalid_input',
+    'background_not_enabled',
+]);
+function isCompletedBuiltinBashExit(outcome, listedSource) {
+    const details = builtinBashDetails(outcome, listedSource);
+    if (!details || !hasNormalBashExitReason(details))
+        return false;
+    const exitCode = readBashExitCode(details);
+    return exitCode !== undefined && exitCode !== 0;
+}
+function builtinBashDetails(outcome, listedSource) {
+    if (!outcome || outcome.record.tool_name !== 'bash' || outcome.resultRewritten === true) {
+        return undefined;
+    }
+    const source = outcome.evidenceSource ?? outcome.source ?? listedSource;
+    if (source !== 'builtin' || !isPlainRecord(outcome.result))
+        return undefined;
+    return isPlainRecord(outcome.result.details) ? outcome.result.details : undefined;
+}
+function hasBashHostErrorCode(details) {
+    return (typeof details.code === 'string' ||
+        typeof details.error_code === 'string' ||
+        BASH_NON_EXECUTION_STATUSES.has(details.status));
+}
+function hasNormalBashExitReason(details) {
+    if (hasBashHostErrorCode(details))
+        return false;
+    const execution = isPlainRecord(details.execution) ? details.execution : undefined;
+    if (execution)
+        return execution.reason === 'exited';
+    const processOutput = isPlainRecord(details.processOutput) ? details.processOutput : undefined;
+    return processOutput?.timedOut !== true;
+}
+function readBashExitCode(details) {
+    if (typeof details.exitCode === 'number' && Number.isSafeInteger(details.exitCode)) {
+        return details.exitCode;
+    }
+    const processOutput = isPlainRecord(details.processOutput) ? details.processOutput : undefined;
+    const fromProcess = processOutput?.exitCode;
+    if (typeof fromProcess === 'number' && Number.isSafeInteger(fromProcess))
+        return fromProcess;
+    const execution = isPlainRecord(details.execution) ? details.execution : undefined;
+    const fromExec = execution?.exitCode;
+    return typeof fromExec === 'number' && Number.isSafeInteger(fromExec) ? fromExec : undefined;
 }
 /** A finished program as the Turn observer counts it. */
 function ptcProgramOutcome(result, durationMs, source = 'inline') {
@@ -123,6 +187,7 @@ const BUILTIN_TOOL_LABELS = new Set([
     'todowrite',
     'web_fetch',
     'web_search',
+    'website_deploy',
     'task',
     'task_append',
     'task_query',
@@ -130,9 +195,43 @@ const BUILTIN_TOOL_LABELS = new Set([
     'task_stop',
     'mcp_invoke',
     'mavis',
-    // Each command split out of the composite mavis is its own tool now, so each
-    // reports under its own name instead of collapsing into `other`.
-    ...MAVIS_BACKED_TOOL_NAMES,
+    'communicate',
+    'secret',
+    'skill',
+    'tool_search',
+    'ask_user',
+    'request_feature_enable',
+    'search_plugins',
+    'request_plugin',
+    'create_goal',
+    'get_goal',
+    'update_goal',
+    'save_run_code_script',
+    'model_access_extension',
+    'miniapp',
+    'extension',
+    'wrap_up',
+    // Namespaced built-in tools (including mavis-backed, cron_*, sidebar_*, app_*, panel_*),
+    // coordinator task-space / assignment tools, and Space (drive) built-in tools.
+    ...BUILTIN_NAMESPACED_TOOL_NAMES,
+    ...BUNNY_SPACE_TOOL_NAMES,
+    ...ASSIGNMENT_RULE_TOOL_NAMES,
+    ...SPACE_TOOL_NAMES,
+    // Cloud and Desktop built-in memory tools.
+    'memory_read',
+    'memory_search',
+    'memory_append',
+    'memory_edit',
+    'memory_summary_write',
+    'memory_topic_read',
+    'memory_topic_create',
+    'memory_topic_delete',
+    'memory_topic_append',
+    'memory_topic_edit',
+    'memory_topic_search',
+    'memories_search',
+    'memories_read',
+    'memories_add_ad_hoc_note',
     'self_reminder',
     'workspace_semantic_search',
 ]);
@@ -175,6 +274,9 @@ export function createPtcTurnObserver(options) {
     const surface = options.surface ?? 'other';
     const scriptCaller = options.scriptCaller ?? 'root';
     const labelTool = options.labelTool ?? createPtcToolLabeler();
+    const modelLabels = options.model
+        ? { provider: String(options.model.provider), model: String(options.model.id) }
+        : {};
     const summary = {
         programs: 0,
         programs_failed: 0,
@@ -210,7 +312,13 @@ export function createPtcTurnObserver(options) {
                 const status = outcome.status;
                 const error_code = programErrorLabel(outcome.errorCode);
                 const source = outcome.source;
-                metrics?.counter('ptc_run_code_total', 1, { status, error_code, surface, source });
+                metrics?.counter('ptc_run_code_total', 1, {
+                    status,
+                    error_code,
+                    surface,
+                    source,
+                    ...modelLabels,
+                });
                 metrics?.histogram('ptc_run_code_duration_ms', durationMs, { status });
                 metrics?.histogram('ptc_run_code_child_calls', outcome.childCalls, { status });
                 // Registered metrics: reported through the typed API, which lives
@@ -224,7 +332,11 @@ export function createPtcTurnObserver(options) {
             if (status === 'denied')
                 summary.child_denied += 1;
             // Which tools programs use most and which fail.
-            report(() => metrics?.counter('ptc_child_call_total', 1, { tool: labelTool(toolName), status }));
+            report(() => metrics?.counter('ptc_child_call_total', 1, {
+                tool: labelTool(toolName),
+                status,
+                ...modelLabels,
+            }));
         },
         scriptLoaded(scope, status) {
             if (status === 'ok')
@@ -254,6 +366,7 @@ export function createPtcTurnObserver(options) {
                 tool: labelTool(toolName),
                 sr: appended ? 'appended' : 'not_appended',
                 validation: valid ? 'ok' : 'failed',
+                ...modelLabels,
             }));
         },
         finishTurn() {

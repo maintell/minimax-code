@@ -60,7 +60,7 @@ export function preparePtcExecution(tools, nativeTools, options, input) {
     const ptcFactCollector = createPtcToolFactCollector();
     const ptcResultProjection = options.createPtcResultProjection?.(ptcFactCollector);
     // Only PTC Turns get an observer, so only they report program-level metrics.
-    const labelTool = createPtcToolLabeler(input.desktopCapabilities?.runtimeToolBindings);
+    const labelTool = buildPtcToolLabeler(ptcTools, input.desktopCapabilities?.runtimeToolBindings);
     const ptcObserver = ptcTools ? createTurnObserver(input, options, labelTool) : undefined;
     // Only a PTC Turn has children, so only it shortens a child display copy.
     const childDisplay = childDisplayPreview(input, options, ptcTools, labelTool);
@@ -117,6 +117,12 @@ export function observePtcTurnAdmission(input, ptc, options, prefix) {
         nativeCatalog: readPtcNativeCatalog(input.assembly.tools) ?? input.assembly.tools,
     });
 }
+function buildPtcToolLabeler(ptcTools, runtimeBindings) {
+    const configuredBindings = (ptcTools ?? [])
+        .filter((tool) => tool.source === 'configured')
+        .map((tool) => ({ kind: 'mcp', tool }));
+    return createPtcToolLabeler([...configuredBindings, ...(runtimeBindings ?? [])]);
+}
 function createTurnObserver(input, options, labelTool) {
     return createPtcTurnObserver({
         sessionId: input.lease.sessionId,
@@ -129,6 +135,7 @@ function createTurnObserver(input, options, labelTool) {
         // carry a parentSessionId too, but they are the user's own conversation, so
         // their saves belong to the root caller.
         scriptCaller: input.session.sessionKind === 'task' ? 'subagent' : 'root',
+        ...(input.preparation?.llm?.model ? { model: input.preparation.llm.model } : {}),
         labelTool,
     });
 }

@@ -290,6 +290,7 @@ export class SessionRecordService {
                 ...(hasConversationTaskModelSelection(input.taskModelSelection)
                     ? { taskModelSelection: input.taskModelSelection }
                     : {}),
+                ...(input.input.taskToolEntry ? { taskToolEntry: input.input.taskToolEntry } : {}),
                 pluginAgent: input.input.pluginAgentDefinition,
             }),
         };
@@ -397,13 +398,7 @@ export class SessionRecordService {
         return capture.capture({
             agentName: input.agentName,
             session: input.session,
-            ...(input.parent ? { parent: input.parent } : {}),
-            ...(input.appMode ? { appMode: input.appMode } : {}),
-            ...(parentModel?.parameterSnapshot ? { parentModel } : {}),
-            ...(input.requestedModel ? { requestedModel: input.requestedModel } : {}),
-            ...(hasConversationTaskModelSelection(input.taskModelSelection)
-                ? { taskModelSelection: input.taskModelSelection }
-                : {}),
+            ...optionalTaskCaptureFields(input, parentModel),
             pluginAgent: input.pluginAgent,
         });
     }
@@ -549,5 +544,18 @@ export class SessionRecordService {
             throw new SessionServiceError('run-location-invalid', errorMessage(error), code);
         }
     }
+}
+/** Only the fields this creator actually supplied; capture never invents one. */
+function optionalTaskCaptureFields(input, parentModel) {
+    return {
+        ...(input.parent ? { parent: input.parent } : {}),
+        ...(input.appMode ? { appMode: input.appMode } : {}),
+        ...(parentModel?.parameterSnapshot ? { parentModel } : {}),
+        ...(input.requestedModel ? { requestedModel: input.requestedModel } : {}),
+        ...(hasConversationTaskModelSelection(input.taskModelSelection)
+            ? { taskModelSelection: input.taskModelSelection }
+            : {}),
+        ...(input.taskToolEntry ? { taskToolEntry: input.taskToolEntry } : {}),
+    };
 }
 //# sourceMappingURL=record-service.js.map

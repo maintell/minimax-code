@@ -102,6 +102,18 @@ async function createAdmittedTaskSession(input) {
             ...(taskModelSelectionFor(taskInput)
                 ? { taskModelSelection: taskModelSelectionFor(taskInput) }
                 : {}),
+            // Only the Task tool chain sets this; a plugin `ctx.agent.spawn` is not the Task tool.
+            ...(startInput.spawnedBy
+                ? {}
+                : {
+                    taskToolEntry: {
+                        runInBackground: true,
+                        ...(startInput.toolCtx.turnId ? { parentTurnId: startInput.toolCtx.turnId } : {}),
+                        ...(startInput.toolCtx.toolCallId
+                            ? { toolCallId: startInput.toolCtx.toolCallId }
+                            : {}),
+                    },
+                }),
         });
         if (!shutdownSignal.aborted) {
             await startInput.host.backgroundTaskService.patch(taskId, {

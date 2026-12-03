@@ -6,8 +6,20 @@ import { DEFAULT_SECURE_WEB_PREFERENCES, registerTransparentWindow } from "./uti
 import { isValidModelMenuCard, withRenderableModelMenu, isModelMenuActionAllowed, positionResizingModelMenu } from "./model-menu-layout";
 import { isValidModelMenuAdvisor } from "./model-menu-advisor";
 import { scheduleArchonMiniChatBlur } from "./archonMiniChatWindow";
-import { MAX_MODEL_MENU_ROWS, MAX_MODEL_MENU_TOOLTIP_LENGTH } from "./model-menu-limits";
+import { MAX_MODEL_MENU_HEADING_TEXT_LENGTH, MAX_MODEL_MENU_TOOLTIP_LENGTH, MAX_MODEL_MENU_ROWS } from "./model-menu-limits";
 const CHANNEL = 'model-menu-popup';
+const isHeadingText = (value) => typeof value === 'string' &&
+    value.length > 0 &&
+    value.length <= MAX_MODEL_MENU_HEADING_TEXT_LENGTH;
+function isValidGroupHeading(heading) {
+    return (typeof heading === 'object' &&
+        heading !== null &&
+        isHeadingText(heading.label) &&
+        isHeadingText(heading.activity) &&
+        (heading.tooltip === undefined ||
+            (typeof heading.tooltip === 'string' &&
+                heading.tooltip.length <= MAX_MODEL_MENU_TOOLTIP_LENGTH)));
+}
 function validatePresentation(data) {
     if (!data ||
         (data.kind !== undefined && data.kind !== 'asr-device') ||
@@ -34,6 +46,8 @@ function validatePresentation(data) {
         (data.card !== undefined && (data.kind !== undefined || !isValidModelMenuCard(data.card))) ||
         (data.advisor !== undefined &&
             (data.kind !== undefined || !isValidModelMenuAdvisor(data.advisor))) ||
+        (data.managedGroupHeading !== undefined &&
+            (data.kind !== undefined || !isValidGroupHeading(data.managedGroupHeading))) ||
         data.rows.some((row) => !row ||
             typeof row.key !== 'string' ||
             typeof row.label !== 'string' ||

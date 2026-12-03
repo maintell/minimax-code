@@ -58,8 +58,15 @@ export function createCommonConfigStore(options) {
     const read = async () => {
         try {
             const fetched = await fetchValues(keys);
-            if (!closed)
+            if (!closed) {
                 values = fetched;
+                try {
+                    options.onRefresh?.(fetched);
+                }
+                catch {
+                    // A change observer must never turn a good read into a failure.
+                }
+            }
         }
         catch (error) {
             if (!values)

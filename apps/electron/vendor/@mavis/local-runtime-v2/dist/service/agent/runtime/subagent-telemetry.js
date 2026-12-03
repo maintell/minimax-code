@@ -15,6 +15,7 @@ export const SUBAGENT_TELEMETRY_EVENT = {
     primaryProfileOverlay: 'agent_name_compat.primary_profile_overlay',
     toolPolicy: 'subagent.tool_policy',
     finish: 'subagent.finish',
+    modelRule: 'subagent.model_rule',
 };
 const SUBAGENT_TELEMETRY_METRIC = {
     [SUBAGENT_TELEMETRY_EVENT.resolve]: 'subagent_resolve_total',
@@ -24,6 +25,7 @@ const SUBAGENT_TELEMETRY_METRIC = {
     [SUBAGENT_TELEMETRY_EVENT.primaryProfileOverlay]: 'agent_primary_profile_overlay_total',
     [SUBAGENT_TELEMETRY_EVENT.toolPolicy]: 'subagent_tool_policy_total',
     [SUBAGENT_TELEMETRY_EVENT.finish]: 'subagent_finish_total',
+    [SUBAGENT_TELEMETRY_EVENT.modelRule]: 'subagent_model_rule_total',
 };
 export function emitSubagentTelemetry(host, event, fields) {
     if (!host)
@@ -128,6 +130,8 @@ function metricKeysForEvent(event) {
             return ['role_class'];
         case SUBAGENT_TELEMETRY_EVENT.resolve:
             return ['source', 'success', 'error_code', 'plugin_origin'];
+        case SUBAGENT_TELEMETRY_EVENT.modelRule:
+            return ['decision', 'reason', 'rule_id', 'parent_model', 'final_model', 'config_version'];
         case SUBAGENT_TELEMETRY_EVENT.nameCompatResolve:
             return [
                 'intent',

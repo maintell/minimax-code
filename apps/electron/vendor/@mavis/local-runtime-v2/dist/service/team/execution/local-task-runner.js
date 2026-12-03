@@ -138,6 +138,12 @@ function createForegroundChildSession(input, taskInput, target) {
         appMode: input.parentSession.appMode,
         isDefaultWorkspace: input.parentSession.isDefaultWorkspace,
         ...(taskModelSelection ? { taskModelSelection } : {}),
+        // Only the Task tool chain sets this; it is what lets a subagent model rule apply.
+        taskToolEntry: {
+            runInBackground: false,
+            ...(input.toolCtx.turnId ? { parentTurnId: input.toolCtx.turnId } : {}),
+            ...(input.toolCtx.toolCallId ? { toolCallId: input.toolCtx.toolCallId } : {}),
+        },
     });
 }
 /** Trusted hosts prepare the child (for example inherited restrictions) before its first Turn. */

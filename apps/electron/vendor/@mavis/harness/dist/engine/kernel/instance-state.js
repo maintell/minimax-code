@@ -22,7 +22,7 @@ export class HarnessInstanceState {
     dependencies;
     /** Scopes of the runs in flight; extensions read run capabilities through it. */
     runs = new ActiveRunScopes();
-    usageAnchor = new ContextUsageAnchorState();
+    usageAnchor;
     compactionAttempts = new ContextCompactionAttemptFactory();
     /** Compaction metrics; attempt start times are kept across this instance's runs. */
     compactionMetrics = new CompactionMetrics();
@@ -41,6 +41,7 @@ export class HarnessInstanceState {
     runtime;
     constructor(dependencies) {
         this.dependencies = dependencies;
+        this.usageAnchor = dependencies.compaction.usageAnchor ?? new ContextUsageAnchorState();
         this.compactionTriggerAt = createCompactionTriggerAtGetter(dependencies.compaction.compactionTriggerAt, dependencies.observability?.logger);
         this.pluginHooks = new LocalPluginHooks(dependencies.pluginHooks);
         this.outputLimitRecovery = createHarnessOutputLimitRecovery(dependencies.observability?.logger);

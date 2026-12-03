@@ -3,6 +3,7 @@ import { hasConversationTaskModelSelection, } from '@mavis/conversation-contract
 import { COMPUTER_USE_TOOL_NAMES } from '../../service/computer-use/index.js';
 import { bindPluginAgentMcpSelectors, pluginAgentSource, renderPluginAgentProfile, } from './plugin-agent-capture.js';
 import { FROZEN_MCP_SERVERS_NONE, FROZEN_SELECTOR_VERSION, FROZEN_TOOLS_ALL_SCOPE_MARKER, } from '../../service/agent/index.js';
+import { recordSubagentModelRuleFallback, reportSubagentModelRuleDecision, subagentSubstitutionSource, } from './subagent-model-rule-capture.js';
 import { AgentModelSelectionError, canonicalSelectionModelKey, LocalModelProviderError, resolveEffectiveAgentModelSelection, modelConfigForRef, modelRefForModel, savedSessionModel, parseSourceQualifiedModelKey, } from '../../service/model-system/index.js';
 import { toLegacyTaskSessionBinding } from '../../service/session-system/index.js';
 import { filterLocalTurnCapabilityInventory, isAgentSelectorMcpToolName, isLocalTurnBuiltinToolAllowed, resolveToolsAllowlistScope, resolveAgentPromptSurface, } from '../../service/turn-system/index.js';
@@ -48,13 +49,19 @@ async function captureDefinition(options, input, historical) {
         ...(profile.promptSnapshot ? { promptSnapshot: profile.promptSnapshot } : {}),
         capabilities: await freezeCapturedCapabilities(options, session, profile, input.pluginAgent),
     };
+    const ruleTrace = {};
+    const decisionSink = {};
     const selection = resolveCapturedModel({
         config,
         profile,
         session,
         input,
         historical,
+        ruleTrace,
+        decisionSink,
         ...(options.diagnostics ? { diagnostics: options.diagnostics } : {}),
+        ...(options.subagentModelRules ? { subagentModelRules: options.subagentModelRules } : {}),
+        ...(options.subagentTelemetry ? { subagentTelemetry: options.subagentTelemetry } : {}),
     });
     logTaskModelDiagnostics(options.diagnostics, selection.diagnostics);
     // Checked before the Session row exists: a child that cannot sign in is never created.
@@ -62,6 +69,17 @@ async function captureDefinition(options, input, historical) {
         await options.modelLoginCheck?.({
             providerId: selection.providerId,
             modelId: selection.modelId,
+        });
+        // Reported for a child that exists, before the definition is frozen so `ruleTrace` fills.
+        reportSubagentModelRuleDecision({
+            evaluation: decisionSink.evaluation,
+            entry: input.taskToolEntry,
+            parentSessionId: input.parent?.sessionId,
+            childSessionId: session.sessionId,
+            targetAgent: profile.exactOwnerName,
+            resolved: selection,
+            ruleTrace,
+            telemetry: options.subagentTelemetry,
         });
     }
     const effectiveModel = `${selection.providerId}/${selection.modelId}`;
@@ -75,6 +93,7 @@ async function captureDefinition(options, input, historical) {
         effectiveModel,
         variant,
         thinking,
+        ruleTrace,
         ...(await captureOwnerFields(options, profile, input.pluginAgent)),
     });
 }
@@ -136,25 +155,24 @@ function resolveCapturedModel(input) {
             thinking: requested.thinking,
         });
     }
-    const resolved = historical ??
-        withTaskModelGuidance(input, () => resolveEffectiveAgentModelSelection({
-            config: input.config,
-            replaceRetired: !input.historical,
-            sources: modelSources({
-                config: input.config,
-                historical: input.historical,
-                profile: input.profile,
-                session: input.session,
-                parent: input.input.parent,
-                taskModelSelection: input.input.taskModelSelection,
-                parentModel: input.input.parentModel,
-                requestedModel: input.config.minimaxModelSource !== 'minimax_api_key'
-                    ? input.input.requestedModel
-                    : undefined,
-                legacyTaskCapture: input.input.session === undefined,
-                ignoreSessionModel: input.historical,
-            }),
-        }));
+    const sources = modelSources({
+        config: input.config,
+        historical: input.historical,
+        profile: input.profile,
+        session: input.session,
+        parent: input.input.parent,
+        taskModelSelection: input.input.taskModelSelection,
+        taskToolEntry: input.input.taskToolEntry,
+        subagentModelRules: input.subagentModelRules,
+        decisionSink: input.decisionSink,
+        parentModel: input.input.parentModel,
+        requestedModel: input.config.minimaxModelSource !== 'minimax_api_key'
+            ? input.input.requestedModel
+            : undefined,
+        legacyTaskCapture: input.input.session === undefined,
+        ignoreSessionModel: input.historical,
+    });
+    const resolved = historical ?? resolveCapturedSources(input, sources);
     if (!resolved)
         throw new Error('No runtime or Agent model is configured.');
     // `historical` marks a *describing* capture, not a running one: it completes
@@ -177,6 +195,40 @@ function resolveCapturedModel(input) {
     if (!historical)
         recordCapturedModel(input, resolved);
     return resolved;
+}
+/**
+ * A rule must never be the reason a Task child cannot be created: when the final group cannot
+ * be resolved with a `task-model-substitution` source, the rule is recorded as `kept` /
+ * `error` and the same sources are resolved again without it.
+ */
+function resolveCapturedSources(input, sources) {
+    const substituted = sources.some((source) => source.source === 'task-model-substitution');
+    if (input.historical || !substituted) {
+        return withTaskModelGuidance(input, () => resolveEffectiveAgentModelSelection({
+            config: input.config,
+            replaceRetired: !input.historical,
+            sources,
+        }));
+    }
+    try {
+        return resolveEffectiveAgentModelSelection({
+            config: input.config,
+            replaceRetired: true,
+            sources,
+        });
+    }
+    catch (error) {
+        if (!(error instanceof AgentModelSelectionError || error instanceof LocalModelProviderError)) {
+            throw error;
+        }
+        recordSubagentModelRuleFallback(input.decisionSink, error);
+        const inherited = sources.filter((source) => source.source !== 'task-model-substitution');
+        return withTaskModelGuidance(input, () => resolveEffectiveAgentModelSelection({
+            config: input.config,
+            replaceRetired: true,
+            sources: inherited,
+        }));
+    }
 }
 /**
  * 新建子对话时 task 自己给了模型或强度，却因为模型或强度不对建不起来：在报错后面
@@ -260,6 +312,7 @@ function buildAgentDefinition(input) {
                 ...(input.selection.parameterSnapshot
                     ? { parameterSnapshot: input.selection.parameterSnapshot }
                     : {}),
+                ...ruleTraceFields(input.ruleTrace),
                 ...(input.variant === undefined ? {} : { variant: input.variant }),
                 ...(input.thinking ? { thinking: input.thinking } : {}),
                 ...(input.selection.contextWindow === undefined
@@ -274,6 +327,13 @@ function buildAgentDefinition(input) {
                 isDefaultWorkspace: input.session.isDefaultWorkspace === true,
             },
         },
+    };
+}
+/** Frozen provenance for a model a rule chose; absent for every other source. */
+function ruleTraceFields(trace) {
+    return {
+        ...(trace?.modelSource ? { modelSource: trace.modelSource } : {}),
+        ...(trace?.modelRuleId ? { modelRuleId: trace.modelRuleId } : {}),
     };
 }
 async function renderSessionProfile(input) {
@@ -401,22 +461,39 @@ function taskModelSources(input, targetSource, parent) {
         ? input.taskModelSelection
         : undefined;
     const parentSource = parent ? taskParentSource(input, parent) : undefined;
+    const substitution = subagentSubstitutionSource({
+        config: input.config,
+        historical: input.historical,
+        taskToolEntry: input.taskToolEntry,
+        rules: input.subagentModelRules,
+        decisionSink: input.decisionSink,
+        targetSource,
+        task,
+        parent,
+        resolveParentRunModel: () => parentRunModel(input, parent),
+    });
     if (task && namesParentModel(input, task, parent)) {
-        return [
-            ...(task.effort === undefined
-                ? []
-                : [{ source: 'task-model-override', selection: { effort: task.effort } }]),
-            ...(parentSource ? [parentSource] : []),
-        ];
+        return parentModelTaskSources(task, parentSource);
     }
     const sources = [];
     if (task)
         sources.push(taskOverrideSource(input, task));
     if (targetSource)
         sources.push({ ...targetSource, source: 'task-target-agent' });
+    if (substitution)
+        sources.push(substitution);
     if (parentSource)
         sources.push(parentSource);
     return sources;
+}
+/** task named the parent model: keep the parent group, task effort wins when given. */
+function parentModelTaskSources(task, parentSource) {
+    return [
+        ...(task.effort === undefined
+            ? []
+            : [{ source: 'task-model-override', selection: { effort: task.effort } }]),
+        ...(parentSource ? [parentSource] : []),
+    ];
 }
 function taskParentSource(input, parent) {
     return {

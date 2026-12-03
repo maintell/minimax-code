@@ -72,6 +72,9 @@ function applyModelIdentity(model, key) {
     const modelId = key.slice(slash + 1);
     if (providerId !== model.providerId || modelId !== model.modelId) {
         delete model.parameterSnapshot;
+        // A rule trace described the previous identity; a changed model is not rule-chosen.
+        delete model.modelSource;
+        delete model.modelRuleId;
         // Limits and effort belong to their model. Only explicit replacements
         // may follow a changed identity; the catalog resolves any absent limits.
         for (const field of Object.values(MODEL_FIELDS))

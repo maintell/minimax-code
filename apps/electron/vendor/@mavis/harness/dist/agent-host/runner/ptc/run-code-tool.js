@@ -197,7 +197,7 @@ async function executeRunCode(context, input, signal, options) {
                 truncationByChild.set(hiddenOutcome.record.child_tool_call_id, classifyChildTruncation(hiddenOutcome));
                 const hiddenAdapted = adaptChildOutcome(hiddenOutcome, (event, fields) => writeRunCodeEvent(context, parentToolCallId, event, fields), 'builtin');
                 noteChildFailure(failureByChild, hiddenOutcome, hiddenAdapted);
-                context.ptcObserver?.childCallSettled(call.name, ptcChildCallStatus(hiddenAdapted, combinedSignal.aborted));
+                context.ptcObserver?.childCallSettled(call.name, ptcChildCallStatus(hiddenAdapted, combinedSignal.aborted, hiddenOutcome, 'builtin'));
                 if (mustStopProgram(hiddenAdapted))
                     stop.abort('ptc_control_fact');
                 return hiddenAdapted;
@@ -224,7 +224,7 @@ async function executeRunCode(context, input, signal, options) {
             // A cancelled Turn or a stopped program makes this a cancellation, not
             // a failing tool. Not call.signal: it also fires on wall-clock, budget
             // and guest-finished stops, which stay errors as before.
-            context.ptcObserver?.childCallSettled(call.name, ptcChildCallStatus(adapted, combinedSignal.aborted));
+            context.ptcObserver?.childCallSettled(call.name, ptcChildCallStatus(adapted, combinedSignal.aborted, outcome, evidenceSource?.source));
             // A user denial is not a stop: like a native denial it fails only this
             // child (PTC_PERMISSION_DENIED) and the program goes on to its next call.
             if (mustStopProgram(adapted))

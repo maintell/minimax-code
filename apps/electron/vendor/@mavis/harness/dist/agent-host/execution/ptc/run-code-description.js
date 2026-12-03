@@ -73,8 +73,18 @@ export function batchExampleParagraph(childTools) {
  * body. Chunking one shows progress earlier, and reading existing content from
  * a file avoids sending it again. Only shown when this Turn's children have
  * both tools it names.
+ *
+ * Joined from parts that each stop before the closing brace: the advice has to
+ * show template-expression syntax to the model, and `no-template-curly-in-string`
+ * refuses any plain string whose value carries it. The joined text is what the
+ * model reads.
  */
-const LONG_BODY_ADVICE = 'For long documents, consider writing in chunks for earlier visible progress; read existing content from files instead of embedding it again.';
+const LONG_BODY_ADVICE = [
+    'For long documents, consider writing in chunks for earlier visible progress; read existing content from files instead of embedding it again. In JavaScript string literals, single-quoted and double-quoted strings cannot span lines, Python triple quotes do not exist, and template literals (including String.raw) end at the first unescaped backtick and evaluate $',
+    '{...}; when file or command text contains backticks or $',
+    '{, escape them as \\` and \\$',
+    '{ or join an array of JSON strings with "\\n".',
+].join('');
 export function longBodyAdviceParagraph(childTools) {
     const names = new Set(childTools.map((tool) => tool.def.name));
     return names.has('read') && names.has('write') ? [LONG_BODY_ADVICE] : [];

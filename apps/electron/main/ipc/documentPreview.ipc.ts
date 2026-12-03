@@ -1,3 +1,4 @@
+import { isAllowedPreviewCdnUrl, stageCdnPreview } from "../modules/document-preview/cdn-preview-staging";
 import { savedPptFileAuthority } from "../modules/document-preview/saved-file-authority";
 import { sshProjectIdFromRuntimeId } from "@mavis/shared/desktop-runtime";
 import { shell, ipcMain, MessageChannelMain, BrowserWindow } from "electron";
@@ -136,8 +137,8 @@ function bindSenderLifecycle(sender, senderStates, onDestroyed, onMainFrameNavig
         generation: 0,
         reads: new Map(),
         selectedSources: new Set(),
-        spaceCopies: new Map(),
-        spaceOpens: new Map(),
+        remoteCopies: new Map(),
+        remoteOpens: new Map(),
     };
     senderStates.set(sender, state);
     const onNavigation = (_event, _url, isInPlace, isMainFrame) => {
@@ -160,11 +161,11 @@ function bindSenderLifecycle(sender, senderStates, onDestroyed, onMainFrameNavig
     });
     return state;
 }
-async function releaseSpaceCopy(state, sourceId) {
-    const release = state?.spaceCopies.get(sourceId);
+async function releaseRemoteCopy(state, sourceId) {
+    const release = state?.remoteCopies.get(sourceId);
     if (!release)
         return;
-    state?.spaceCopies.delete(sourceId);
+    state?.remoteCopies.delete(sourceId);
     await release();
 }
 const SPACE_NODE_ID = /^[A-Za-z0-9_-]{1,128}$/u;
@@ -179,8 +180,8 @@ const RETRYABLE_SPACE_FAILURES = new Set([
 /** Renderer-facing failure for a Space file that could not be staged. */
 function spaceStagingFailure(failureCode) {
     if (failureCode === 'TOO_LARGE')
-        return failure('source_too_large', 'Space file is too large to preview');
-    return failure('source_not_found', 'Space file could not be downloaded for preview', failureCode === undefined || RETRYABLE_SPACE_FAILURES.has(failureCode));
+        return failure('source_too_large', 'Remote file is too large to preview');
+    return failure('source_not_found', 'Remote file could not be downloaded for preview', failureCode === undefined || RETRYABLE_SPACE_FAILURES.has(failureCode));
 }
 export function setupDocumentPreviewIPC(options = {}) {
     const logger = options.logger ?? noopDocumentPreviewLogger;
@@ -244,12 +245,16 @@ export function setupDocumentPreviewIPC(options = {}) {
             // Invalidate authority synchronously; cleanup may await a backend, but
             // no new source/component capability may be issued during that wait.
             options.onSenderDestroyed?.(sender.id);
+            const state = senderStates.get(sender);
+            const copies = [...(state?.remoteCopies.keys() ?? [])];
             options.releaseTrustedAssetSender?.(sender.id);
             if (sendersById.get(sender.id) === sender)
                 sendersById.delete(sender.id);
             const cleanup = Promise.all([
                 pptxCoreSessions.releaseSender(sender.id, sender),
-                orchestrator.releaseSender(sender.id, sender),
+                orchestrator
+                    .releaseSender(sender.id, sender)
+                    .then(() => Promise.all(copies.map((id) => releaseRemoteCopy(state, id)))),
             ])
                 .then(() => undefined)
                 .catch((error) => {
@@ -266,6 +271,8 @@ export function setupDocumentPreviewIPC(options = {}) {
             senderCleanupPromises.add(cleanup);
         }, () => {
             const state = senderStates.get(sender);
+            for (const controller of state?.reads.keys() ?? [])
+                controller.abort();
             const selectedSources = [...(state?.selectedSources ?? [])];
             const cleanup = Promise.all([
                 pptxCoreSessions.releaseSender(sender.id, sender),
@@ -273,7 +280,7 @@ export function setupDocumentPreviewIPC(options = {}) {
                     const released = await orchestrator.releaseSource(sender.id, sourceId, sender);
                     if (released.ok)
                         state?.selectedSources.delete(sourceId);
-                    await releaseSpaceCopy(state, sourceId);
+                    await releaseRemoteCopy(state, sourceId);
                 }),
             ])
                 .then(() => undefined)
@@ -456,77 +463,78 @@ export function setupDocumentPreviewIPC(options = {}) {
             input: { ...record, workspaceDir: staged.workspaceDir, filePath: staged.filePath },
         };
     };
-    /**
-     * A Space file has no local copy: main downloads it into a private directory and opens that
-     * exact file read-only, like an OS-selected file. The copy lives as long as the source.
-     */
-    const openSpaceSource = async (event, claim, legacy, state, isCurrent) => {
-        const { driveNodeId, openRequestId } = claim;
+    /** Space and public CDN presentations share the exact read-only source lifetime. */
+    const openRemoteSource = async (event, claim, legacy, state, isCurrent) => {
+        const cdn = 'cdnUrl' in claim;
+        const { driveNodeId, cdnUrl, openRequestId } = claim;
         if (legacy ||
             event.senderFrame !== event.sender.mainFrame ||
-            Object.keys(claim).some((key) => key !== 'driveNodeId' && key !== 'openRequestId') ||
-            typeof driveNodeId !== 'string' ||
-            !SPACE_NODE_ID.test(driveNodeId) ||
+            Object.keys(claim).some((key) => key !== (cdn ? 'cdnUrl' : 'driveNodeId') && key !== 'openRequestId') ||
+            (cdn
+                ? !isAllowedPreviewCdnUrl(cdnUrl)
+                : typeof driveNodeId !== 'string' || !SPACE_NODE_ID.test(driveNodeId)) ||
             (openRequestId !== undefined &&
                 (typeof openRequestId !== 'string' || !SPACE_NODE_ID.test(openRequestId)))) {
-            return failure('invalid_request', 'Space file authority must be exclusive');
+            return failure('invalid_request', 'Remote file authority must be exclusive and valid');
         }
-        const stage = options.stageSpacePreviewSource;
-        if (!stage)
+        if (!cdn && !options.stageSpacePreviewSource)
             return failure('backend_unavailable', 'Space file preview is unavailable');
-        // Closing the preview cancels the download by its open request id (see the cancel channel).
         const controller = new AbortController();
         const live = () => isCurrent() && !controller.signal.aborted;
         state.reads.set(controller, '');
         if (typeof openRequestId === 'string') {
-            state.spaceOpens.get(openRequestId)?.abort();
-            state.spaceOpens.set(openRequestId, controller);
+            state.remoteOpens.get(openRequestId)?.abort();
+            state.remoteOpens.set(openRequestId, controller);
         }
-        let staged;
+        let staged = null;
+        let transferred = false;
         try {
-            staged = await stage({
-                senderId: event.sender.id,
-                driveNodeId,
-                signal: controller.signal,
-            }).catch(() => null);
+            staged = await (cdn
+                ? (options.stageCdnPreviewSource ?? stageCdnPreview)({
+                    cdnUrl: cdnUrl,
+                    signal: controller.signal,
+                })
+                : options.stageSpacePreviewSource({
+                    senderId: event.sender.id,
+                    driveNodeId: driveNodeId,
+                    signal: controller.signal,
+                })).catch(() => null);
+            if (!staged || 'failureCode' in staged)
+                return live()
+                    ? spaceStagingFailure(staged?.failureCode)
+                    : failure('cancelled', 'Remote file opening was cancelled');
+            const capability = live() ? issueSelectedFileCapability(staged.filePath) : null;
+            if (!capability?.file)
+                return live()
+                    ? failure('source_outside_workspace', 'Remote file copy is not authorized')
+                    : failure('cancelled', 'Remote file opening was cancelled');
+            const fileName = path.basename(capability.file.canonicalPath);
+            const opened = await orchestrator.openSource(event.sender.id, {
+                workspaceDir: capability.canonicalPath,
+                filePath: fileName,
+                fileName,
+                mimeType: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+                workspaceCapability: capability,
+                readOnly: true,
+                pptEditingAllowed: false,
+            }, event.sender);
+            if (!opened.ok || !live()) {
+                if (opened.ok)
+                    await orchestrator.releaseSource(event.sender.id, opened.value.sourceId, event.sender);
+                return opened.ok ? failure('cancelled', 'Remote file opening was cancelled') : opened;
+            }
+            state.selectedSources.add(opened.value.sourceId);
+            state.remoteCopies.set(opened.value.sourceId, staged.release);
+            transferred = true;
+            return opened;
         }
         finally {
+            if (staged && !('failureCode' in staged) && !transferred)
+                await staged.release();
             state.reads.delete(controller);
-            if (typeof openRequestId === 'string' && state.spaceOpens.get(openRequestId) === controller)
-                state.spaceOpens.delete(openRequestId);
+            if (typeof openRequestId === 'string' && state.remoteOpens.get(openRequestId) === controller)
+                state.remoteOpens.delete(openRequestId);
         }
-        if (!staged || 'failureCode' in staged) {
-            return live()
-                ? spaceStagingFailure(staged?.failureCode)
-                : failure('cancelled', 'Space file opening was cancelled');
-        }
-        const capability = live() ? issueSelectedFileCapability(staged.filePath) : null;
-        if (!capability?.file) {
-            await staged.release();
-            return live()
-                ? failure('source_outside_workspace', 'Space file copy is not authorized')
-                : failure('cancelled', 'Space file opening was cancelled');
-        }
-        const fileName = path.basename(capability.file.canonicalPath);
-        const opened = await orchestrator.openSource(event.sender.id, {
-            workspaceDir: capability.canonicalPath,
-            filePath: fileName,
-            fileName,
-            mimeType: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
-            workspaceCapability: capability,
-            readOnly: true,
-            pptEditingAllowed: false,
-        }, event.sender);
-        if (!opened.ok || !isCurrent()) {
-            if (opened.ok)
-                await orchestrator.releaseSource(event.sender.id, opened.value.sourceId, event.sender);
-            await staged.release();
-            return opened.ok ? failure('cancelled', 'Space file opening was cancelled') : opened;
-        }
-        // Selected sources are read-only previews: no notes save and no sidecar lookup.
-        state.selectedSources.add(opened.value.sourceId);
-        state.spaceCopies.set(opened.value.sourceId, staged.release);
-        return opened;
     };
     const handleOpenSource = async (event, input, legacy) => {
         const state = bind(event.sender);
@@ -591,8 +599,9 @@ export function setupDocumentPreviewIPC(options = {}) {
         }
         if (input &&
             typeof input === 'object' &&
-            Object.prototype.hasOwnProperty.call(input, 'driveNodeId')) {
-            return openSpaceSource(event, input, legacy, state, isCurrent);
+            (Object.prototype.hasOwnProperty.call(input, 'driveNodeId') ||
+                Object.prototype.hasOwnProperty.call(input, 'cdnUrl'))) {
+            return openRemoteSource(event, input, legacy, state, isCurrent);
         }
         const remote = await resolveRemoteWorkspace(event, input);
         if (!isCurrent())
@@ -1080,7 +1089,7 @@ export function setupDocumentPreviewIPC(options = {}) {
         const requestId = input && typeof input === 'object' ? input.requestId : undefined;
         // A Space preview closed while still downloading stops the download.
         if (typeof requestId === 'string')
-            state.spaceOpens.get(requestId)?.abort();
+            state.remoteOpens.get(requestId)?.abort();
         return orchestrator.cancel(event.sender.id, input);
     });
     ipcMain.handle(IPC_CHANNELS.DOCUMENT_PREVIEW_RELEASE, async (event, input) => {
@@ -1098,7 +1107,7 @@ export function setupDocumentPreviewIPC(options = {}) {
             const released = await orchestrator.releaseSource(event.sender.id, request.sourceId, event.sender);
             if (released.ok)
                 state.selectedSources.delete(request.sourceId);
-            await releaseSpaceCopy(state, request.sourceId);
+            await releaseRemoteCopy(state, request.sourceId);
             return released;
         }
         if (typeof request.previewId === 'string') {
@@ -1135,8 +1144,17 @@ export function setupDocumentPreviewIPC(options = {}) {
                     if (senderCleanupPromises.size > 0) {
                         await Promise.allSettled([...senderCleanupPromises]);
                     }
+                    for (const sender of sendersById.values()) {
+                        const state = senderStates.get(sender);
+                        for (const controller of state?.reads.keys() ?? [])
+                            controller.abort();
+                    }
                     await pptxCoreSessions.shutdown();
                     const result = await orchestrator.shutdown();
+                    for (const sender of sendersById.values()) {
+                        const state = senderStates.get(sender);
+                        await Promise.all([...(state?.remoteCopies.keys() ?? [])].map((id) => releaseRemoteCopy(state, id)));
+                    }
                     if (result.ok === false) {
                         throw Object.assign(new Error(result.error.message), {
                             name: 'DocumentPreviewShutdownError',

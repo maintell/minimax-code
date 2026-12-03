@@ -1,13 +1,13 @@
 import { Type } from '@sinclair/typebox';
 import { defineRuntimeTool } from '@mavis/agent-core/tools';
 /**
- * Last sentence of both tool_search descriptions on a PTC Turn. There the
- * hidden tools are run_code children: mcp_invoke does not route them, so the
- * mcp_invoke sentence would send the model into a rejected call. A name such
- * as `mcp__context7__resolve-library-id` is not a JS identifier, hence the
- * bracket form.
+ * Closing sentences of both tool_search descriptions on a PTC Turn. tool_search
+ * itself stays a top-level tool (run_code rejects tools.tool_search as
+ * direct-only), while its hits are run_code children that mcp_invoke does not
+ * route. A name such as `mcp__context7__resolve-library-id` is not a JS
+ * identifier, hence the bracket form.
  */
-export const TOOL_SEARCH_PTC_CALL_SENTENCE = 'Then call the chosen tool inside run_code like any other tool: await tools.<name>(args), or await tools["<name>"](args) when the name contains characters such as "-".';
+export const TOOL_SEARCH_PTC_CALL_SENTENCE = 'Call `tool_search` itself as a top-level tool call, never inside run_code. Then call the chosen tool inside run_code like any other tool: await tools.<name>(args), or await tools["<name>"](args) when the name contains characters such as "-".';
 const ORDINARY_CALL_SENTENCE = 'Then call `mcp_invoke` with the chosen tool_name and arguments to use one.';
 /** Non-PTC turns where a deferred tool is callable by its own name (`directCall`). */
 const DIRECT_CALL_SENTENCE = 'Then call the chosen tool directly by its exact name with arguments matching its input_schema (`mcp_invoke` also works).';

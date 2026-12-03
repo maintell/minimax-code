@@ -12,7 +12,7 @@ export { skillsExtension } from './skills.js';
 export { systemReminderExtension, } from './system-reminder.js';
 export { toolOutputBudgetExtension, WEB_SEARCH_CONTENT_INLINE_BYTES, webSearchContentBudgetExtension, } from './tool-output-budget.js';
 export { requestMediaExtension } from './request-media.js';
-export { runawayGuardExtension, runawayGuardShadowExtension, replayRunawayGuardTrajectory, } from './runaway-guard.js';
+export { runawayGuardExtension, createProductionRunawayGuardToolPolicies, runawayGuardShadowExtension, replayRunawayGuardTrajectory, } from './runaway-guard.js';
 export { terminalResponseRecoveryExtension, } from './terminal-response-recovery.js';
 export { createOutputLimitRecovery, outputLimitRecoveryExtension, } from './output-limit-recovery.js';
 export { appSourceAdapter, fileSourceAdapter, mcpSourceAdapter, SOURCE_REFERENCE_DETAILS_KEY, SOURCE_REFERENCE_MARKER_TAG, sourceReferenceExtension, } from './source-reference.js';

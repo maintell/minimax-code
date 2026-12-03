@@ -1,4 +1,5 @@
 import { executeToolCall, } from '@earendil-works/pi-agent-core';
+import { readToolRejectionReason, } from '../tools/index.js';
 import { readImageEncodedContent, readProgrammaticErrorData, readProgrammaticErrorRaw, } from '../tools/programmatic.js';
 import { isPtcToolErrorCode, PTC_DEFAULT_WALL_CLOCK_MS, PTC_MAX_WALL_CLOCK_MS, resolvePtcWallClock, } from '../tools/ptc.js';
 import { newRuntimeTool, runtimeToolResultIsError } from './tools.js';
@@ -162,9 +163,10 @@ export function createPtcToolExecutor(options) {
             }
             catch {
                 const unknown = unknownOutcome(baseRecord, 'PTC_OUTCOME_UNKNOWN', 'PTC execution did not report a terminal outcome.');
+                const { rejectionReason: _droppedRejection, ...finalizedWithoutRejection } = finalizedOutcome ?? {};
                 const outcome = finalizedOutcome
                     ? {
-                        ...finalizedOutcome,
+                        ...finalizedWithoutRejection,
                         ...unknown,
                         record: { ...finalizedOutcome.record, ...unknown.record },
                         retainedFacts: [...finalizedOutcome.retainedFacts, ...unknown.retainedFacts],
@@ -343,6 +345,13 @@ function completedOutcome(baseRecord, args, result, isError, failure, isErrorOri
     });
     const status = projected?.status ?? defaultStatus;
     const effectiveIsError = projected?.isError ?? isError;
+    const rejectionReason = effectiveIsError
+        ? (readToolRejectionReason(result) ??
+            (ownership.owned
+                ? (readToolRejectionReason(own.returned?.result) ??
+                    readToolRejectionReason(own.thrown?.error))
+                : undefined))
+        : undefined;
     const error = effectiveIsError ? outcomeError(failure, result, ownership.owned) : undefined;
     const toolErrorCode = error ? thrownToolErrorCode(own, failure) : undefined;
     const retainedFacts = [
@@ -373,6 +382,7 @@ function completedOutcome(baseRecord, args, result, isError, failure, isErrorOri
         result,
         isError: effectiveIsError,
         ...sources,
+        ...(rejectionReason ? { rejectionReason } : {}),
         ...(error ? { error } : {}),
         ...(programmatic ? { programmatic } : {}),
         ...(ownership.owned ? {} : { resultRewritten: true }),

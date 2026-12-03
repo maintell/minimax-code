@@ -21,6 +21,7 @@ export class ContextUsageAnchorState {
     anchorsByScope = new Map();
     epochsByScope = new Map();
     keysByScope = new Map();
+    invalidatedScopes = new Set();
     bind(input) {
         const key = createContextUsageAnchorKey(input);
         this.keysByScope.set(key.scope, key);
@@ -30,6 +31,27 @@ export class ContextUsageAnchorState {
             key,
             historyEpoch: this.epochsByScope.get(key.scope) ?? 0,
         };
+    }
+    boundKey(scope) {
+        return this.keysByScope.get(scope);
+    }
+    hydratePersistedMessage(scope, contextFingerprint, assistant) {
+        if (this.anchorsByScope.has(scope) || this.invalidatedScopes.has(scope))
+            return false;
+        if (!isAssistantMessage(assistant) || assistant.role !== 'assistant' || !contextFingerprint) {
+            return false;
+        }
+        return this.record({
+            key: {
+                scope,
+                provider: assistant.provider,
+                api: assistant.api,
+                model: assistant.model,
+                contextFingerprint,
+            },
+            historyEpoch: this.epochsByScope.get(scope) ?? 0,
+            assistant,
+        });
     }
     recordBound(scope, messages) {
         const key = this.keysByScope.get(scope);
@@ -44,17 +66,20 @@ export class ContextUsageAnchorState {
         return false;
     }
     advanceHistory(scope) {
+        this.invalidatedScopes.delete(scope);
         this.epochsByScope.set(scope, (this.epochsByScope.get(scope) ?? 0) + 1);
         this.touch(scope);
     }
     invalidate(scope) {
         this.anchorsByScope.delete(scope);
+        this.invalidatedScopes.add(scope);
     }
     /** Drops the scope's binding, history epoch and anchor; a deleted Session has no next Turn. */
     reset(scope) {
         this.anchorsByScope.delete(scope);
         this.epochsByScope.delete(scope);
         this.keysByScope.delete(scope);
+        this.invalidatedScopes.delete(scope);
     }
     record(input) {
         const absoluteTokens = readAbsoluteTokens(input.assistant);
@@ -67,6 +92,7 @@ export class ContextUsageAnchorState {
             assistantIdentity === undefined) {
             return false;
         }
+        this.invalidatedScopes.delete(input.key.scope);
         this.anchorsByScope.set(input.key.scope, {
             key: { ...input.key },
             historyEpoch: input.historyEpoch,
@@ -81,15 +107,7 @@ export class ContextUsageAnchorState {
         if (!anchor || anchor.historyEpoch !== input.historyEpoch || !sameKey(anchor.key, input.key)) {
             return undefined;
         }
-        let anchoredIndex = -1;
-        for (let index = 0; index < input.messages.length; index += 1) {
-            const message = input.messages[index];
-            if (!message || identifyAssistant(message) !== anchor.assistantIdentity)
-                continue;
-            if (anchoredIndex !== -1)
-                return undefined;
-            anchoredIndex = index;
-        }
+        const anchoredIndex = findUniqueAnchoredIndex(input.messages, anchor.assistantIdentity);
         if (anchoredIndex === -1)
             return undefined;
         const anchoredMessage = input.messages[anchoredIndex];
@@ -220,7 +238,7 @@ function identifyAssistant(message) {
             model: message.model,
             timestamp: message.timestamp,
             content: message.content,
-            usage: message.usage,
+            usage: comparableUsage(message.usage),
             stopReason: message.stopReason,
         });
         return `message:${createHash('sha256').update(serialized).digest('hex')}`;
@@ -228,6 +246,38 @@ function identifyAssistant(message) {
     catch {
         return undefined;
     }
+}
+function findUniqueAnchoredIndex(messages, assistantIdentity) {
+    let anchoredIndex = -1;
+    for (let index = 0; index < messages.length; index += 1) {
+        const message = messages[index];
+        if (!message || identifyAssistant(message) !== assistantIdentity)
+            continue;
+        if (anchoredIndex !== -1)
+            return -1;
+        anchoredIndex = index;
+    }
+    return anchoredIndex;
+}
+const COMPARABLE_USAGE_KEYS = [
+    'input',
+    'output',
+    'cacheRead',
+    'cacheWrite',
+    'totalTokens',
+    'contextTokens',
+    'cost',
+];
+function comparableUsage(usage) {
+    if (!usage || typeof usage !== 'object' || Array.isArray(usage))
+        return usage;
+    const record = usage;
+    const picked = {};
+    for (const key of COMPARABLE_USAGE_KEYS) {
+        if (Object.hasOwn(record, key))
+            picked[key] = record[key];
+    }
+    return picked;
 }
 function sortKeys(_key, value) {
     if (!value || typeof value !== 'object' || Array.isArray(value))
