@@ -1006,6 +1006,8 @@ test('Windows contract profile selects focused gates', () => {
       'check:standalone',
       'test:artifact',
       'test:windows',
+      // This distribution's PRC gateway suite; upstream has no equivalent.
+      'test:prc',
     ]);
   } finally {
     rmSync(root, { recursive: true, force: true });
@@ -1078,7 +1080,16 @@ test('suite runner pins its locale, preserves gate arguments and canonicalizes W
         lcMessages: child.lcMessages,
         locale: child.locale,
       },
-      { lang: 'C', language: 'C', lcAll: 'C', lcMessages: 'C', locale: 'en-US' },
+      // Windows takes the ICU default locale from the OS user locale, not from
+      // LC_ALL. The loop simulates each platform, but the child process still
+      // runs on the real host, so the expectation follows `process.platform`.
+      {
+        lang: 'C',
+        language: 'C',
+        lcAll: 'C',
+        lcMessages: 'C',
+        locale: process.platform === 'win32' ? Intl.DateTimeFormat().resolvedOptions().locale : 'en-US',
+      },
     );
   }
 });
