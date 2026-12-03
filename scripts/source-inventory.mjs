@@ -23,6 +23,12 @@ const skipped = new Set([
   ".pnpm-store",
   ".turbo",
   ".DS_Store",
+  // Local Python SDK environment and tool caches (packages/code-sdk-python).
+  ".venv",
+  "__pycache__",
+  ".pytest_cache",
+  ".mypy_cache",
+  ".ruff_cache",
   // Local agent-harness tooling: never tracked, so it cannot be published.
   ".opencode",
 ]);
