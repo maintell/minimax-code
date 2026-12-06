@@ -1,7 +1,7 @@
 import { formatSavedPtcScripts } from '@mavis/agent-tools/desktop';
 import { logger } from '../../../infra/logging/logger.js';
 import { readPluginSpawnOrigin } from '@mavis/background-task/local';
-import { DELIVERY_DEFERRED_MARK } from '../../background-task/index.js';
+import { DELIVERY_DEFERRED_MARK, DELIVERY_REQUESTED_MARK } from '../../background-task/index.js';
 import { scheduleLocalBackgroundTaskDelivery } from './delivery.js';
 import { isTerminalTaskStatus, normalizeTaskError, } from '../../../infra/legacy-db/background-task-contracts.js';
 const THROWN_OUTPUT_PREFIX = 'Background task failed: ';
@@ -27,7 +27,7 @@ export async function persistLocalSubagentTaskTerminal(input) {
         outputRef,
         ...(terminal.lastError ? { lastError: terminal.lastError } : {}),
         ...(input.delivery === 'already-delivered' ? { deliveredAt: now } : {}),
-        ...(input.delivery === 'undelivered' ? { metadata: { [DELIVERY_DEFERRED_MARK]: true } } : {}),
+        metadata: terminalDeliveryMetadata(input),
     });
     // task_stop (or any earlier terminal writer) wins the status race; the late
     // result may only backfill the output pointer.
@@ -68,6 +68,13 @@ export async function persistLocalSubagentTaskTerminal(input) {
         logger.warn({ taskId, error: failureMessage(error) }, 'Local subagent task terminal delivery could not be scheduled');
     }
     return task;
+}
+function terminalDeliveryMetadata({ host, taskId, delivery, }) {
+    if (delivery === 'undelivered')
+        return { [DELIVERY_DEFERRED_MARK]: true };
+    if (delivery === 'schedule' && !host.backgroundTasks.isDeliverySuppressed?.(taskId))
+        return { [DELIVERY_REQUESTED_MARK]: true };
+    return undefined;
 }
 async function deliverTerminal(host, task, delivery) {
     if (readPluginSpawnOrigin(task)) {

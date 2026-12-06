@@ -86,12 +86,14 @@ export class AssignmentSnapshotService {
         if (!sources.view.ok)
             return undefined;
         const view = sources.view.value;
+        const explained = explainedTasks(context.origin);
         return renderTaskDelta({
             tasks: view.tasks,
             // Tasks a full block could not list are listed as a full block would (spec 7.2).
             baseline: owed.has('tasks') ? undefined : baseline,
             sessionId: context.sessionId,
-            explained: explainedTasks(context.origin),
+            explained: explained.ids,
+            ...(explained.states.size > 0 ? { explainedStates: explained.states } : {}),
             ...(view.partial ? { partial: true } : {}),
             ...(sources.previousStart === undefined
                 ? {}
@@ -278,16 +280,21 @@ function ledgerDelivered(baseline) {
             delivered.set(key.slice(LEDGER_KEY.length), value);
     return delivered;
 }
-/** Tasks the Turn's own event message describes: a report's items. */
+/** Tasks the Turn's own event message describes: a report's items and their reported states. */
 function explainedTasks(origin) {
     const ids = new Set();
+    const states = new Map();
     const items = field(field(origin, 'assignmentReport'), 'items');
     for (const item of Array.isArray(items) ? items : []) {
         const id = field(item, 'sessionId');
-        if (typeof id === 'string' && id)
-            ids.add(id);
+        if (typeof id !== 'string' || !id)
+            continue;
+        ids.add(id);
+        const state = field(item, 'state');
+        if (state === 'completed' || state === 'failed' || state === 'stopped')
+            states.set(id, state);
     }
-    return ids;
+    return { ids, states };
 }
 function field(value, key) {
     return value && typeof value === 'object' ? Reflect.get(value, key) : undefined;

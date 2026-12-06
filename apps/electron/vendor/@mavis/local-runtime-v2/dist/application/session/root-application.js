@@ -106,7 +106,7 @@ export class SessionRootApplication {
         await Promise.all(plan.previousRoots.map((root) => this.abortOldRoot(agentName, root.sessionId)));
         const committed = await this.options.invariant.commitReplacement(plan, options);
         await Promise.all(committed.previousRoots.map((root) => this.runPostCommitParticipants(agentName, root, plan.fallbackName)));
-        await this.runRootParticipant(agentName, committed.nextRoot, 'adopted');
+        await this.runRootParticipant(agentName, committed.nextRoot, 'adopted', options.inheritModelPlan === false ? undefined : plan.previousRoots[0]);
         await this.observeFact(committed);
         return { ...committed, fallbackName: plan.fallbackName };
     }
@@ -130,12 +130,17 @@ export class SessionRootApplication {
      * The one place a Root is materialized on, whichever timing produced it. A read hands back the
      * record the participant returns; a replacement already committed and keeps its own.
      */
-    async runRootParticipant(agentName, root, reason) {
+    async runRootParticipant(agentName, root, reason, previousRoot) {
         const participant = this.rootParticipant;
         if (!participant)
             return root;
         try {
-            return (await participant.apply({ agentName, root, reason })) ?? root;
+            return ((await participant.apply({
+                agentName,
+                root,
+                reason,
+                ...(previousRoot ? { previousRoot } : {}),
+            })) ?? root);
         }
         catch (error) {
             this.reportBestEffortFailure('root-materialized', agentName, root.sessionId, error);

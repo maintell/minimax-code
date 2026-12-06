@@ -31,6 +31,7 @@ export { createPtcStoreDecision } from './lifecycle/ptc-session-store-compositio
 export { combineAgentEventObservers } from '@mavis/harness';
 export { createLocalAgentHost, createProductionAgentPreparation, createGlobalMemoryModelCompletion, createMemoryContextCompactor, createProductionRootArchiveTitleModel, createSessionLLMRetryEventObserver, createContentReviewSlowEventObserver, } from './production-composition.js';
 export { createLocalNetworkRecovery, NETWORK_OFFLINE_WAIT_LIMIT_MS, } from './network-recovery/local-network-recovery.js';
+export { LEDGER_REVIEW_REFUSED } from './compaction/segment/ports.js';
 export { emergencyPayload, emergencyRebuildInEffect, traceEmergency, } from './compaction/segment/trace.js';
 export { createEmergencyArtifacts } from './runtime/emergency/emergency-state.repository.js';
 export { defaultSegmentRecordFacts } from './compaction/segment/algorithm/transcript.js';

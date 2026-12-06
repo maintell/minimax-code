@@ -3,7 +3,7 @@ import { isUserSourcedWakeReason, resolveInputWakeReason, resolveTurnWakeReasons
 import { bunnyReplyCompanionId } from '@mavis/shared/agent-coordination';
 import { isOutputLimitCutOffResponse } from '../../execution/model-hooks/output-limit-cut-off.js';
 import { MsgType, Role, RespDataType, ToolCallStatus, } from '@mavis/agent-core/protocol/agent-message';
-import { PLAIN_TEXT_ENDING_FOLLOW_UP, emptyEndingFollowUp, plainTextEndingFollowUpAfterDelivery, readSendToUserDelivery, SEND_TO_USER_TOOL_NAME, } from '@mavis/agent-tools/send-to-user';
+import { PLAIN_TEXT_ENDING_FOLLOW_UP, emptyEndingFollowUp, plainTextEndingFollowUpAfterDelivery, readSendToUserDelivery, SEND_TO_USER_TOOL_NAME, TEXT_BEFORE_SEND_TO_USER_RETRY, } from '@mavis/agent-tools/send-to-user';
 import { RuntimeEventType } from '@mavis/protocol';
 const DELIVERY_SEPARATOR = '\n\n';
 const deliveryBoundaries = new WeakSet();
@@ -332,38 +332,79 @@ export function createBunnyReplyOriginTracker(request, enabled) {
     };
 }
 const PLAIN_TEXT_ENDING_FOLLOW_UP_REASON = 'plain_text_ending';
+const TEXT_BEFORE_SEND_TO_USER_REASON = 'text_before_send_to_user';
+const SILENT_ENDING_RETRY = {
+    type: 'retry',
+    reason: 'silent_ending_before_reply',
+    prompt: '<system-reminder>Your latest user input has not received a reply. The attempted ending did not run. Send a visible reply with send_to_user and non-empty content before ending. Finish any pending work after sending the reply.</system-reminder>',
+};
+const MISSING_USER_REPLY = { type: 'fail', reason: 'Bunny did not send a reply.' };
 /**
  * Bunny's main conversation shows only what `send_to_user` delivered (ADR
- * bunny-reply-delivery). When a Turn that took in user input ends with a reply
- * of plain text and no tool call, the user sees nothing of it: the reply is
- * kept and the model is asked once more to deliver what the user needs and to
- * finish what the Turn left undone. Once the Turn has delivered something, the
- * question says how many messages the user already saw, so a closing remark on
- * them is answered with “无” instead of being sent again. Asked at most once
- * per Turn; a Turn woken by system events alone is never asked, its plain text
- * simply stays unseen.
+ * bunny-reply-delivery). In a Turn that took in user input, the guard catches
+ * replies whose text the user never sees:
+ *
+ * - Text together with other tool calls before the Turn delivered anything: the
+ *   response is discarded before its tools run and the model is told to open
+ *   with send_to_user, so the user hears from Bunny before the work starts.
+ * - A final reply of plain text and no tool call: the reply is kept and the
+ *   model is asked once more to deliver what the user needs and to finish what
+ *   the Turn left undone. Once the Turn has delivered something, the question
+ *   says how many messages the user already saw, so a closing remark on them can
+ *   end silently via send_to_user({ end_turn: true }) without content instead of
+ *   being sent again.
+ *
+ * Before the latest user input receives a reply, an explicit silent ending is
+ * discarded before its tools run. An ending without a delivery after the
+ * reminder is a failure. Purely system-woken Turns can end silently.
  */
-export function createPlainTextEndingFollowUp(input, repliesThroughSendToUser, bunnyMainConversation) {
+export function createSendToUserReplyGuard(input, repliesThroughSendToUser, bunnyMainConversation) {
     if (!repliesThroughSendToUser || !bunnyMainConversation)
         return undefined;
     let tookUserInput = resolveTurnWakeReasons(input.request).some(isUserSourcedWakeReason);
     let asked = false;
+    let retriedTextBeforeSend = false;
     // This Turn's send_to_user calls with content to show. A later hook may still reject
     // the response that carries one, so a call counts only once its tool result is in
     // the transcript.
     const sendCalls = new Map();
+    function checkToolCalls(content, delivered, sendsReply) {
+        if (delivered === 0 && !sendsReply && requestsSilentEnd(content)) {
+            if (asked)
+                return MISSING_USER_REPLY;
+            asked = true;
+            return SILENT_ENDING_RETRY;
+        }
+        if (retriedTextBeforeSend ||
+            delivered > 0 ||
+            !joinedText(content) ||
+            hasSendToUserCall(content)) {
+            return undefined;
+        }
+        retriedTextBeforeSend = true;
+        return {
+            type: 'retry',
+            reason: TEXT_BEFORE_SEND_TO_USER_REASON,
+            prompt: TEXT_BEFORE_SEND_TO_USER_RETRY,
+        };
+    }
     return {
         afterLlmCall: ({ message, messages }) => {
             if (message.stopReason === 'error' || message.stopReason === 'aborted')
                 return undefined;
-            recordSendCalls(sendCalls, message.content);
+            const sendsReply = recordSendCalls(sendCalls, message.content);
             // Reasoning the output limit cut off is not an ending: output-limit recovery continues it.
             if (isOutputLimitCutOffResponse(message))
                 return undefined;
-            if (asked || !tookUserInput || hasToolCallBlock(message.content))
+            if (!tookUserInput)
                 return undefined;
-            asked = true;
             const delivered = countDeliveredSendCalls(messages, sendCalls);
+            if (hasToolCallBlock(message.content)) {
+                return checkToolCalls(message.content, delivered, sendsReply);
+            }
+            if (asked)
+                return delivered === 0 ? MISSING_USER_REPLY : undefined;
+            asked = true;
             return {
                 type: 'followUp',
                 reason: PLAIN_TEXT_ENDING_FOLLOW_UP_REASON,
@@ -375,22 +416,46 @@ export function createPlainTextEndingFollowUp(input, repliesThroughSendToUser, b
                 provenance: item.provenance,
                 origin: item.message.origin,
             });
-            if (isUserSourcedWakeReason(reason))
-                tookUserInput = true;
+            if (!isUserSourcedWakeReason(reason))
+                return;
+            tookUserInput = true;
+            asked = false;
+            retriedTextBeforeSend = false;
+            sendCalls.clear();
         },
     };
 }
+function requestsSilentEnd(content) {
+    return content.some((block) => {
+        if (block.type !== 'toolCall')
+            return false;
+        const rawEndTurn = block.arguments?.end_turn;
+        const endTurn = typeof rawEndTurn === 'string' ? rawEndTurn.toLowerCase() : rawEndTurn;
+        // Pi's TypeBox conversion accepts boolean true, any case of "true", and 1 or "1".
+        if (endTurn !== true && endTurn !== 'true' && endTurn !== '1' && endTurn !== 1)
+            return false;
+        return (block.name === 'bunny_task_space_context_write' ||
+            (block.name === SEND_TO_USER_TOOL_NAME && block.arguments.content === undefined));
+    });
+}
 function recordSendCalls(sendCalls, content) {
+    let sendsReply = false;
     for (const block of content) {
         if (block.type !== 'toolCall' || !block.id || block.name !== SEND_TO_USER_TOOL_NAME)
             continue;
         const delivery = readSendToUserDelivery(block.arguments);
-        if (delivery)
-            sendCalls.set(block.id, delivery.messages?.length ?? 1);
+        if (!delivery)
+            continue;
+        sendCalls.set(block.id, delivery.messages?.length ?? 1);
+        sendsReply = true;
     }
+    return sendsReply;
 }
 function hasToolCallBlock(content) {
     return content.some((block) => block.type === 'toolCall');
+}
+function hasSendToUserCall(content) {
+    return content.some((block) => block.type === 'toolCall' && block.name === SEND_TO_USER_TOOL_NAME);
 }
 function joinedText(content) {
     return content
@@ -409,8 +474,8 @@ function endingFollowUpPrompt(text, delivered) {
         return emptyEndingFollowUp(delivered);
     return delivered ? plainTextEndingFollowUpAfterDelivery(delivered) : PLAIN_TEXT_ENDING_FOLLOW_UP;
 }
-/** The Turn's after_llm_call hooks, with the follow-up last when the Turn has one. */
-export function withPlainTextEndingHook(hooks, followUp) {
-    return followUp ? [...hooks, followUp.afterLlmCall] : hooks;
+/** The Turn's after_llm_call hooks, with the reply guard last when the Turn has one. */
+export function withSendToUserReplyGuard(hooks, guard) {
+    return guard ? [...hooks, guard.afterLlmCall] : hooks;
 }
 //# sourceMappingURL=send-to-user-display-projection.js.map

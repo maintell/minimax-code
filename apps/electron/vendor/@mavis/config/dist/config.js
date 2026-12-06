@@ -227,10 +227,10 @@ export const BETA_FEATURE_DEFS = {
     modelAccess: { defaultVisibility: 'internal', configurableVisibility: 'internal' },
     advisor: { defaultVisibility: 'online', configurableVisibility: 'online' },
     reviewStatus: { defaultVisibility: 'internal', configurableVisibility: 'internal' },
-    // On outside the public production build: it decides the default `compaction.modelMode`
-    // (`cache_expired` when on, `off` when off) and gates the settings row. An explicit
-    // `compaction.modelMode` in config.yaml always wins over the default this resolves.
-    compactionModel: { defaultVisibility: 'test', configurableVisibility: 'online' },
+    // Released to every channel (explicit `beta.compactionModel: false` remains a kill switch):
+    // it decides the default `compaction.modelMode` (`cache_expired` when on, `off` when off)
+    // and gates the settings row. An explicit `compaction.modelMode` in config.yaml always wins.
+    compactionModel: { defaultVisibility: 'online', configurableVisibility: 'online' },
 };
 assertBetaFeatureDefinitions(BETA_FEATURE_DEFS);
 function getBetaFeatureChannel(context) {

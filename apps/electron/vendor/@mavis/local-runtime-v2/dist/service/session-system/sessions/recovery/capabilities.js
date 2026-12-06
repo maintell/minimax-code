@@ -12,8 +12,9 @@ export const SESSION_SHUTDOWN_SOURCE = 'runtime-shutdown';
 const SESSION_USER_STOP_SOURCE = 'user-stop';
 /**
  * The one initiator of a `user_stop` abort that still is the user's own: they cancelled the task.
- * Every other initiator marks a stop Bunny itself made (`assignment_stop`, a takeover, a stalled
- * round, a cancel by the assigner), which shares the `user_stop` reason but is not the user's.
+ * Every other initiator marks a non-abandoning stop (`assignment_stop`, a takeover, a stalled
+ * round, a cancel by the assigner, `model_switch`, or `turn_continuation`), which shares the
+ * `user_stop` reason for Goal/Queue/background handling without marking the task abandoned by the user.
  */
 const USER_STOP_INITIATORS = new Set(['assignment_cancel_by_user']);
 /** Who asked for the abort of this signal, when the abort recorded it (`noteAbortInitiator`). */

@@ -51,10 +51,16 @@ class DrizzleProjectRepository {
             .where(eq(sessions.sessionId, sessionId))
             .get()?.projectId ?? undefined);
     }
+    /**
+     * Reads the Project a directory keys, including one under a private workspace root.
+     *
+     * The private rule governs creation (`ensureByWorkspaceDir`) and the lists
+     * (`userProjectPredicate`), not this read. A row that exists is the Project the sidebar
+     * shows and offers 「移除项目」/「置顶」/改名 on, and those writes are keyed by directory:
+     * pretending the row is absent sends them to the default Project instead of the named one.
+     */
     async getByWorkspaceDir(workspaceDir) {
         const canonical = canonicalProjectWorkspaceDir(workspaceDir);
-        if (canonical && (await this.isPrivateDirectory(canonical)))
-            return undefined;
         return canonical
             ? decode(this.options.db
                 .select(projectSelection)

@@ -193,6 +193,7 @@ function buildFeishuArm(input) {
             // The pending map and the answer-entry registry are owned here, so the
             // rebuild lives on the adapter this arm also builds.
             restoreQuestionnaireAnswerEntry: (restore) => getOrCreateFeishuAdapter(agentName).restoreQuestionnaireAnswerEntry(restore),
+            resolvePatchReminderEnabled: () => input.taskExtraReminderFor?.(feishuClientId(agentName)),
             clientName: feishuClientId(agentName),
         });
         if (!record || !record.enabled || record.mode === 'mock')
@@ -223,6 +224,7 @@ function buildFeishuArm(input) {
             pendingThinkingStore: feishuPendingThinkingCards,
             pendingReactionStore: feishuPendingReactions,
             senderOptions: feishuSenderOptions,
+            resolvePatchReminderEnabled: () => input.taskExtraReminderFor?.(clientName),
             onBindingChanged: (record) => {
                 registerFeishuClient(record);
                 if (record.mode === 'websocket') {
@@ -300,6 +302,7 @@ function buildFeishuArm(input) {
         runner: input.runner,
         defaultAgentName: input.agentName,
         ownerStore: input.ownerStore,
+        taskExtraReminderFor: input.taskExtraReminderFor,
         attachmentDownloader: feishuWebhookDownloader,
         onBindingChanged: (record) => {
             // The legacy API owns the bind ingress, while this host owns the

@@ -1045,6 +1045,13 @@ export const METRIC_DEFINITIONS = {
             source: ['force_disabled', 'local', 'rollout', 'default', 'build'],
         },
     },
+    background_task_delivery_foreign_chat_wait_attempts_total: {
+        type: 'counter',
+        unit: 'count',
+        help: 'Background completion delivery attempts held because the running Bunny Turn replies to a different chat.',
+        consumer: BUNNY_CONSUMER,
+        labels: {},
+    },
     bunny_store_open_total: {
         type: 'counter',
         unit: 'count',

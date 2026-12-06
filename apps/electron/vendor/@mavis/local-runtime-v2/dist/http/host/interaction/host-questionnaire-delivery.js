@@ -20,6 +20,19 @@ import { questionnaireReplyTargetKey, questionnaireReplyTargetOf, } from '../../
  */
 const deliveryQueue = new KeyedOperationQueue();
 /**
+ * Request ids of asks without persisted `originChannelContext` (e.g. Bunny task asks or
+ * system-woken/continuation-turn asks) that were delivered to an IM chat. Retained across
+ * turn completion so terminal state notifications still project to IM cards even after
+ * the asking turn's active source is cleared (async `ask_user` answered later on desktop).
+ */
+const deliveredTaskChannelRequestIds = new Set();
+export function hasDeliveredTaskChannelQuestionnaire(requestId) {
+    return deliveredTaskChannelRequestIds.has(requestId);
+}
+export function forgetDeliveredTaskChannelQuestionnaire(requestId) {
+    deliveredTaskChannelRequestIds.delete(requestId);
+}
+/**
  * Reply targets with an ask delivery in flight or queued.
  *
  * @internal Exported only for focused tests.
@@ -159,7 +172,7 @@ export function deliverQuestionnaireAskToChannel(host, record, deliveryReason = 
 async function sendTaskQuestionnaireAsk(host, record) {
     let ctx;
     try {
-        ctx = await host.resolveTaskChannel?.(record.sessionId);
+        ctx = await host.resolveTaskChannel?.(record.sessionId, record.request.requester?.runId);
     }
     catch (err) {
         host.emitBusEvent('questionnaire.delivery_failed', {
@@ -171,6 +184,7 @@ async function sendTaskQuestionnaireAsk(host, record) {
     }
     if (!ctx)
         return;
+    deliveredTaskChannelRequestIds.add(record.requestId);
     const taskChat = ctx;
     await deliveryQueue.run(replyTargetKey(taskChat), () => sendQuestionnaireAsk(host, record, taskChat));
 }

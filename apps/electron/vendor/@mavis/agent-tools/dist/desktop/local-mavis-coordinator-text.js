@@ -103,19 +103,31 @@ const TURN_ONLY_REMINDER = 'This reminder applies only to the current Turn. Do n
  */
 export const PLAIN_TEXT_ENDING_FOLLOW_UP = [
     '<system-reminder>',
-    'Your last reply used plain text without send_to_user. The user cannot see it and the turn is still open. Call send_to_user now. Use the reply guidance in <voice>. Keep a list or ready-to-copy passage in one message. Preserve clickable links. Set end_turn=true on the final delivery. Finish any outstanding work, including a promised dispatch. If there is nothing to say or do, reply only with “无” to end the turn silently.',
+    'Your last reply used plain text without send_to_user. The user cannot see it and the turn is still open. Call send_to_user with non-empty content now. Use the reply guidance in <replies>. Keep a list or ready-to-copy passage in one message. Preserve clickable links. Set end_turn=true on the final delivery. Finish any outstanding work, including a promised dispatch.',
+    TURN_ONLY_REMINDER,
+    '</system-reminder>',
+].join('\n');
+/**
+ * Sent once, as a retry, when a Turn that took in user input answers with text and
+ * other tool calls before anything reached the user through send_to_user. The
+ * response is discarded and its tool calls never run, so the model writes it again.
+ */
+export const TEXT_BEFORE_SEND_TO_USER_RETRY = [
+    '<system-reminder>',
+    'Your last reply wrote text outside send_to_user and called other tools before this turn sent anything through send_to_user. The user sees only what send_to_user delivers, so that text never reached them. The reply was discarded and its tool calls did not run. Follow <first_reply>: send the opening message with send_to_user as its own step, then continue the work.',
     TURN_ONLY_REMINDER,
     '</system-reminder>',
 ].join('\n');
 /**
  * The same follow-up once the Turn has delivered `delivered` send_to_user messages: the
  * user saw those, so the model sends the remaining information or, when the text only restates
- * them, answers “无”. Telling it the user sees nothing made it send its reply again.
+ * them, calls send_to_user({ end_turn: true }) without content. Telling it the user sees nothing
+ * made it send its reply again.
  */
 export function plainTextEndingFollowUpAfterDelivery(delivered) {
     return [
         '<system-reminder>',
-        `Your last reply was plain text. You can see it; the user cannot. The user has received ${delivered} message${delivered === 1 ? '' : 's'} through send_to_user this turn. Compare the plain-text reply with that delivered message. If it contains anything new for the user, pass the entire reply to send_to_user as written, including the task link, status, location and any question. There is no need to look up the same result again. Set end_turn=true on the last delivery. If you have already told the user everything and no work remains, reply only with “无”; they will not see it. Carry out any work you still owe.`,
+        `Your last reply was plain text. You can see it; the user cannot. The user has received ${delivered} message${delivered === 1 ? '' : 's'} through send_to_user this turn. Compare the plain-text reply with that delivered message. If it contains anything new for the user, pass the entire reply to send_to_user as written, including the task link, status, location and any question. There is no need to look up the same result again. Set end_turn=true on the last delivery. If you have already told the user everything and no work remains, call send_to_user with end_turn=true and omit content to end the turn silently (do not send “无”). Carry out any work you still owe.`,
         TURN_ONLY_REMINDER,
         '</system-reminder>',
     ].join('\n');
@@ -126,8 +138,8 @@ export function plainTextEndingFollowUpAfterDelivery(delivered) {
  */
 export function emptyEndingFollowUp(delivered) {
     const body = delivered
-        ? `Your last reply was empty and used no tools. The turn is still open. You already delivered ${delivered} messages. If the work and all deliveries are complete, reply only with “无” to end silently. If anything remains, such as dispatching after an opening message or delivering a conclusion, finish it and use send_to_user for the result. Set end_turn=true on the final delivery.`
-        : 'Your last reply was empty and used no tools. The user has seen nothing and the turn is still open. Finish the work and reply with send_to_user, setting end_turn=true on the final delivery. If there is nothing to say or do, reply only with “无” to end silently.';
+        ? `Your last reply was empty and used no tools. The turn is still open. You already delivered ${delivered} messages. If the work and all deliveries are complete, call send_to_user with end_turn=true and omit content to end silently (do not send “无”). If anything remains, such as dispatching after an opening message or delivering a conclusion, finish it and use send_to_user for the result. Set end_turn=true on the final delivery.`
+        : 'Your last reply was empty and used no tools. The latest user input still needs a reply. Finish the work and call send_to_user with non-empty content, setting end_turn=true on the final delivery.';
     return ['<system-reminder>', body, TURN_ONLY_REMINDER, '</system-reminder>'].join('\n');
 }
 //# sourceMappingURL=local-mavis-coordinator-text.js.map

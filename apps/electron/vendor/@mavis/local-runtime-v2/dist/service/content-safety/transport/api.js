@@ -1,5 +1,4 @@
 import { reviewConfigV2 } from './config-api.js';
-import { SAFETY_SCENE } from '../contracts.js';
 import { classifySafetyTransportError, isSafetyCheckV2Record } from '@mavis/shared/safety-check-v2';
 import { createSafetyFailureReporter } from './diagnostics.js';
 import { getRuntimeBuildEnv, getRuntimeRegion, } from '@mavis/config';
@@ -12,12 +11,11 @@ const UPSTREAM_CODE = {
     SERVICE_UNAVAILABLE: 50200,
 };
 export async function callSafetyApi(input) {
-    if (input.scene === SAFETY_SCENE.AgentConfigName ||
-        input.scene === SAFETY_SCENE.AgentConfigAvatar ||
-        input.scene === SAFETY_SCENE.CronTitle ||
-        input.scene === SAFETY_SCENE.ProjectName) {
+    // Every semantic (string) scene is a V2 scene. Routing all of them here, instead of listing
+    // them, means a scene the V2 mapping does not know fails as a visible local_error rather than
+    // falling through to V1.
+    if (typeof input.scene === 'string')
         return reviewConfigV2(input);
-    }
     const { region, url, accessToken, resolvedBuildEnv } = prepareRequest(input);
     const reportFailure = createSafetyFailureReporter(url, 'v1', input.scene);
     let response;

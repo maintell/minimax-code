@@ -1,6 +1,9 @@
 import { BROWSER_JS_DIALOG_NOT_ACTIVE, isRecord, normalizeBrowserJsDialogType, boundBrowserJsDialogMessage } from "@mavis/browser-core";
 import { getCategoryLogger } from "../../utils/logger";
 import { browserJsDialogGates } from "./browser-js-dialog-registry";
+import { ELECTRON_RUN_DIALOG_EVENT, ELECTRON_WILL_PREVENT_UNLOAD_EVENT } from "./electron-dialog-events";
+export { ELECTRON_RUN_DIALOG_EVENT };
+export { ELECTRON_WILL_PREVENT_UNLOAD_EVENT };
 export { getBrowserJsDialogGate } from "./browser-js-dialog-registry";
 
 const browserInputDiagnosticLogger = getCategoryLogger('archon', 'browser-input');
@@ -9,11 +12,7 @@ const browserInputDiagnosticLogger = getCategoryLogger('archon', 'browser-input'
  * gate, and a stale dialog ref from the old page must not match its dialogs.
  */
 let dialogSequence = 0;
-/** Electron-private event that owns renderer JavaScript dialogs (alert/confirm/prompt). */
-export let ELECTRON_RUN_DIALOG_EVENT = '-run-dialog';
 const ELECTRON_CANCEL_DIALOGS_EVENT = '-cancel-dialogs';
-/** Electron reports beforeunload here, not through `-run-dialog`; preventDefault leaves the page. */
-const ELECTRON_WILL_PREVENT_UNLOAD_EVENT = 'will-prevent-unload';
 const USER_INPUT_TYPES = new Set(['mouseDown', 'keyDown', 'rawKeyDown', 'char']);
 /**
  * Takes over Electron's JavaScript dialog UI for one Agent-controlled page.

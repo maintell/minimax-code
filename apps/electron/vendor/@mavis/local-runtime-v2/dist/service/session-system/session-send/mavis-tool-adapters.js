@@ -1,8 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import { basename } from 'node:path';
 import { isBunnyAgentName } from '@mavis/shared/agent-avatar';
+import { isCoordinatorAgent } from '@mavis/shared/agent-coordination';
 import { logger } from '../../../infra/logging/logger.js';
 import { NESTED_TASK_REFUSAL, SESSION_FOREIGN_TARGET, SHADOW_PRE_FORK_TASK, TASK_TO_COORDINATOR_REFUSAL, } from '../../coordinator-text/index.js';
+import { findSessionAncestor } from '../assignment-tasks/index.js';
 import { createSessionWithFirstMessage } from './mavis-session-create.js';
 import { interruptLocalSession } from './mavis-session-interrupt.js';
 import { unreadableDispatchAttachments } from '../../../infra/conversation/dispatch-attachments.js';
@@ -140,8 +142,61 @@ function shadowPreForkTasks(deps, ownTools) {
         standIn: (sessionId) => preForkSessionStandIn(sessionId, deps.isOpenPreForkTask?.(sessionId) !== false && !concluded.has(sessionId)),
     };
 }
+/**
+ * The coordinator's task a Session is, or sits under (a sub-Agent of a task, at any depth), or
+ * undefined. A sub-Agent's result usually repeats what the task replies, so its Session is
+ * screened as the task's own.
+ */
+async function owningTask(deps, isTask, sessionId) {
+    if (isTask(sessionId))
+        return sessionId;
+    const get = (id) => deps.getSessionById(id);
+    return (await findSessionAncestor(get, sessionId, (session) => isTask(session.sessionId)))
+        ?.sessionId;
+}
+/**
+ * Whether a read's page goes to the coordinator: the nearest Session on the reader's parent chain
+ * that is a task or runs a coordinator Agent is a coordinator's (the coordinator itself or its own
+ * sub-Agent), as the coordinator's Turn scope reads its standing. A task reading itself, its
+ * sub-Agents and the user's other Sessions read as stored. A read with no Session behind it, or
+ * whose chain cannot be followed to its root (a Session missing, a cycle, too deep), is screened.
+ */
+async function readsForCoordinator(deps, isTask, callerSessionId) {
+    if (!callerSessionId)
+        return true;
+    const seen = {};
+    const get = async (id) => {
+        seen.last = await deps.getSessionById(id);
+        return seen.last;
+    };
+    const anchor = await findSessionAncestor(get, callerSessionId, (session) => isTask(session.sessionId) || isCoordinatorAgent(deps.coordinationOf?.(session.agentName)));
+    if (anchor)
+        return !isTask(anchor.sessionId);
+    // No anchor: the walk reached a root, or stopped short of one and cannot vouch for the reader.
+    return !seen.last || Boolean(seen.last.parentSessionId);
+}
+/** The task a read's page is screened as, and the screen, when the page goes to the coordinator. */
+async function readScreening(deps, task, req) {
+    const { isTask, screen } = task;
+    if (!screen || !isTask)
+        return undefined;
+    const owner = await owningTask(deps, isTask, req.sessionId);
+    if (!owner || !(await readsForCoordinator(deps, isTask, req.callerSessionId)))
+        return undefined;
+    return { task: owner, screen };
+}
+/**
+ * A task page through the write review. The review takes no signal, so the read checks its own:
+ * a read stopped before the review sends nothing to it, and one stopped during it returns nothing.
+ */
+async function screenedPage(screen, taskId, read, signal) {
+    signal?.throwIfAborted();
+    const screened = [...(await screen(taskId, read.messages, read.view))];
+    signal?.throwIfAborted();
+    return screened;
+}
 export function buildMavisSessionAdapter(deps) {
-    const { isBunnyTask, confirmBunnyTask, refuseTaskSend, ...ownTools } = deps.assignmentTools ?? {};
+    const { isBunnyTask, confirmBunnyTask, refuseTaskSend, screenTaskMessages, ...ownTools } = deps.assignmentTools ?? {};
     const preFork = shadowPreForkTasks(deps, ownTools);
     const { requireNotPreFork, assignmentTools } = preFork;
     /**
@@ -256,8 +311,11 @@ export function buildMavisSessionAdapter(deps) {
                 ...(req.limit !== undefined ? { limit: req.limit } : {}),
                 ...(req.before ? { before: req.before } : {}),
             });
+            const screen = await readScreening(deps, { isTask: confirmBunnyTask ?? isBunnyTask, screen: screenTaskMessages }, req);
             return {
-                messages: page.messages,
+                messages: screen
+                    ? await screenedPage(screen.screen, screen.task, { messages: page.messages, view: req.view }, signal)
+                    : page.messages,
                 hasMore: page.hasMore,
                 ...(page.nextCursor ? { nextCursor: page.nextCursor } : {}),
             };
@@ -343,7 +401,10 @@ export function buildMavisSessionAdapter(deps) {
 async function requireReadableAttachments(attachments) {
     const unreadable = await unreadableDispatchAttachments(attachments);
     if (unreadable.length)
-        throw Object.assign(new Error(`attachments must be readable files: ${unreadable.join(', ')}`), { status: 400, code: 'SESSION_SEND_ATTACHMENT_UNREADABLE' });
+        throw Object.assign(new Error(`attachments must be readable files: ${unreadable.join(', ')}`), {
+            status: 400,
+            code: 'SESSION_SEND_ATTACHMENT_UNREADABLE',
+        });
 }
 /**
  * A pre-fork task with no Session row, read as a serialized Session: a ticket case carries the

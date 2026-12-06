@@ -1,12 +1,13 @@
 import { logger } from '@mavis/shared/local-runtime-logging';
 import { isAssignmentOrigin } from '../../service/assignment/index.js';
 import { projectBunnyGreetingOrigin } from '../../service/bunny/index.js';
+import { WriteReviewBlockedError } from '../../service/write-review/index.js';
 import { isCloudSessionRead, readCloudSession } from './session-read-source.js';
 import { toDriveNode } from './session-file-drive-projection.js';
 import { isOrdinaryQuestionnaireResponseOrigin } from '@mavis/shared/questionnaire';
 import { isSideChatSendOrigin } from '@mavis/shared/sidechat-send-origin';
 import { InstalledPluginSource, PluginCapabilityType, } from '@mavis/thrift-gen/generated/desktop-service/types';
-import { ArtifactCatalogError, SpaceContextConflictError, MessageQueryServiceError, PeekContextServiceError, SessionFileSyncServiceError, SessionInputSummaryServiceError, SessionUsageServiceError, SessionSourceQueryServiceError, isInlineDisplayDataUrl, } from '../../service/session-system/index.js';
+import { ArtifactCatalogError, SpaceContextConflictError, MessageQueryServiceError, PeekContextServiceError, SessionFileSyncServiceError, SessionInputSummaryServiceError, SessionUsageServiceError, SessionSourceQueryServiceError, isInlineDisplayDataUrl, withoutConversationActions, } from '../../service/session-system/index.js';
 import { AppError } from '../errors.js';
 import { messageApplicationError, fileSyncApplicationError, inputSummaryApplicationError, sourceHistoryApplicationError, } from './content-errors.js';
 import { queryCollapseSteeringProjection } from '../conversation/query-collapse-identity.js';
@@ -149,6 +150,9 @@ export class SessionContentApplication {
         catch (error) {
             if (error instanceof SpaceContextConflictError)
                 throw new AppError(409, error.code, error.message);
+            // The message names position and length only, never the refused text.
+            if (error instanceof WriteReviewBlockedError)
+                throw new AppError(422, error.code, error.message);
             if (error instanceof ArtifactCatalogError)
                 throw new AppError(error.status, 'INVALID_ARTIFACT_OPERATION', error.message);
             throw error;
@@ -170,8 +174,10 @@ export class SessionContentApplication {
             ...(request.limit !== undefined ? { limit: request.limit } : {}),
             ...(request.cursor ? { cursor: request.cursor } : {}),
         });
+        const files = (await this.options.mediaIdentity?.enrich(request.id, page.files)) ?? page.files;
+        const role = this.options.artifactCatalog.roles?.resolver();
         return {
-            nodes: ((await this.options.mediaIdentity?.enrich(request.id, page.files)) ?? page.files).map((file) => toDriveNode(request.id, file)),
+            nodes: await Promise.all(files.map(async (file) => toDriveNode(request.id, file, await role?.(request.id, file)))),
             hasMore: page.hasMore,
             ...(page.nextCursor ? { nextCursor: page.nextCursor } : {}),
         };
@@ -319,6 +325,11 @@ export class SessionContentApplication {
             });
             if (repaired.acquired)
                 page = repaired.value;
+        }
+        // System-event reads serve Todo recovery and Bunny progress, which read event content only;
+        // projecting Fork/Rewind there would read the Session's history for nothing.
+        if (input.systemEventsOnly) {
+            return { ...page, messages: page.messages.map(withoutConversationActions) };
         }
         return {
             ...page,

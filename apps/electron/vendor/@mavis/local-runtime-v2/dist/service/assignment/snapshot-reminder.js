@@ -1,4 +1,4 @@
-import { BUNNY_AGENT_NAME } from '../bunny/index.js';
+import { BUNNY_AGENT_NAME, FIRST_REPORT_SECTIONS } from '../bunny/index.js';
 import { appendMcodeStateLines, wrapSystemReminder } from '../coordinator-text/index.js';
 import { isUserMessageId } from '../session-system/shared/user-message-id.js';
 import { isStateDeltaMessage, } from '../turn-system/index.js';
@@ -52,7 +52,6 @@ export function createAssignmentStateDelivery(options) {
                 updates: new Map([...rendered.updates, ...reminders.updates]),
                 full: rendered.mode === 'full',
                 preparedAtMs,
-                report: input.wakeReasons.includes('task_report'),
                 deltaWritten: false,
             });
             traces.set(input.sessionId, { input, rendered, firstMeeting: isFirstUserTurn(input) });
@@ -126,8 +125,6 @@ export function createAssignmentStateDelivery(options) {
                         nowMs: options.nowMs(),
                     });
                     options.trace?.delivered(sessionId, turnId, deliveredTasks(delivery.updates));
-                    if (delivery.report)
-                        options.firstUse?.reported();
                 }
                 catch (error) {
                     options.onError?.(error);
@@ -156,40 +153,67 @@ function isFirstUserTurn(input) {
     return !input.frontContextMessageIds.some((id) => !current.has(id) && isUserMessageId(id));
 }
 /**
- * The reminders that follow the delta block: the first-meeting reminder on the
- * user's first Turn, the first-use reminders after a full block. Either one
- * that a Turn could not read while unreadable parts are skipped is owed, and
- * comes on the next Turn it is due again (emergency rebuild spec 7.2).
+ * The onboarding reminder that follows the delta block. It holds the sections
+ * for the user's first message on that Turn, and the sections for the first
+ * uses that have not happened yet after a full block. Either part that a Turn
+ * could not read while unreadable parts are skipped is owed, and comes on the
+ * next Turn it is due again (emergency rebuild spec 7.2).
  */
+function resolveOnboardingDue(input, rendered, owed) {
+    const meetingDue = isFirstUserTurn(input) || (owed.has('first_meeting') && input.wakeReasons.includes('user'));
+    // Full blocks carry all pending first uses (conversation open and post-compaction).
+    // Delta task_report turns carry pending first-report sections so the first report
+    // receives <first_report> and <closing_offer> without waiting for a full snapshot.
+    const firstUseDue = rendered.mode === 'full' || owed.has('first_use');
+    const reportDue = !firstUseDue && input.wakeReasons.includes('task_report');
+    return {
+        meetingDue,
+        firstUseDue,
+        reportDue,
+        anyDue: meetingDue || firstUseDue || reportDue,
+        anyFirstUseDue: firstUseDue || reportDue,
+    };
+}
 async function readReminders(options, input, rendered, reads) {
     const owed = rendered.owed ?? new Set();
-    const language = firstMeetingLanguage(input.userText);
-    const meetingDue = isFirstUserTurn(input) || (owed.has('first_meeting') && input.wakeReasons.includes('user'));
-    // Only a full block: it opens the conversation and follows every compaction.
-    const firstUseDue = rendered.mode === 'full' || owed.has('first_use');
-    const meeting = meetingDue
-        ? await readReminder(options, reads, () => options.firstMeeting?.(language))
+    const due = resolveOnboardingDue(input, rendered, owed);
+    const reminder = due.anyDue
+        ? await readReminder(options, reads, async () => renderDueOnboarding(options.onboarding, due))
         : undefined;
-    const firstUse = firstUseDue
-        ? await readReminder(options, reads, () => options.firstUse?.pending(language))
-        : undefined;
+    const delivered = reminder?.ok === true;
     const updates = new Map();
     settleOwed(updates, 'first_meeting', {
-        due: meetingDue,
-        delivered: meeting?.ok === true,
+        due: due.meetingDue,
+        delivered,
         owed: owed.has('first_meeting'),
         skip: reads.skip,
     });
     settleOwed(updates, 'first_use', {
-        due: firstUseDue,
-        delivered: firstUse?.ok === true,
+        due: due.anyFirstUseDue,
+        delivered,
         owed: owed.has('first_use'),
         skip: reads.skip,
     });
-    return {
-        texts: [meeting, firstUse].flatMap((read) => (read?.ok && read.value ? [read.value] : [])),
-        updates,
-    };
+    const text = delivered ? reminder.value : undefined;
+    return { texts: text ? [text] : [], updates };
+}
+async function renderDueOnboarding(onboarding, due) {
+    if (!onboarding)
+        return undefined;
+    let firstUses = [];
+    if (due.firstUseDue)
+        firstUses = onboarding.pendingFirstUses();
+    else if (due.reportDue)
+        firstUses = pendingReportSections(onboarding.pendingFirstUses());
+    const sections = [...(due.meetingDue ? onboarding.firstMessage : []), ...firstUses];
+    return sections.length > 0 ? await onboarding.render(sections) : undefined;
+}
+const FIRST_REPORT_SECTION_SET = new Set(FIRST_REPORT_SECTIONS);
+/** Keeps only the report sections when the first report is still pending. */
+function pendingReportSections(pending) {
+    if (!pending.includes('first_report'))
+        return [];
+    return pending.filter((section) => FIRST_REPORT_SECTION_SET.has(section));
 }
 /** A reminder is guidance, not state: a failed read leaves the Turn without it. */
 async function readReminder(options, reads, read) {
@@ -201,15 +225,6 @@ async function readReminder(options, reads, read) {
         reads.leave('reminders');
         return { ok: false };
     }
-}
-/**
- * English when the message has Latin letters and no CJK characters; Chinese otherwise.
- * @internal Exported only for focused tests.
- */
-export function firstMeetingLanguage(text) {
-    if (/[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/u.test(text))
-        return 'zh';
-    return /[A-Za-z]/.test(text) ? 'en' : 'zh';
 }
 /** Every committed compaction replaces the history, so it starts a segment (spec 2.2). */
 function isSegmentRebuild(change) {

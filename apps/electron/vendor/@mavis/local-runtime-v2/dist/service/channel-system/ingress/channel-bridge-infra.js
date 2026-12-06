@@ -63,7 +63,9 @@ export class LocalChannelBridgeInfra {
     accessControlDenyReply;
     constructor(options) {
         this.options = options;
-        this.bindingStore = new LocalChannelBindingStore(options.dataDir, options.nowMs);
+        this.bindingStore = new LocalChannelBindingStore(options.dataDir, options.nowMs, {
+            isCoordinatorAgent: isCoordinatorAgentName,
+        });
         this.imConnectionStore =
             options.rootlessV2 && options.imConversationModel
                 ? new LocalImConnectionStore({

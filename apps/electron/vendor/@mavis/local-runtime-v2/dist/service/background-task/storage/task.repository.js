@@ -1,8 +1,9 @@
-import { and, asc, eq, gt, inArray, gte, lt, lte, isNull, isNotNull, notExists, notInArray, or, } from 'drizzle-orm';
+import { and, asc, eq, gt, inArray, gte, lt, lte, isNull, isNotNull, notExists, notInArray, or, sql, } from 'drizzle-orm';
 import { sessions } from '../../../infra/db/schema/sessions.js';
 import { backgroundTasks as table } from '../../../infra/db/schema/background-tasks.js';
-import { TaskAlreadyExistsError, TaskNotFoundError, InvalidTaskStatusTransitionError, canTransitionTaskStatus, isTerminalTaskStatus, TERMINAL_TASK_STATUSES, } from '@mavis/background-task/local';
+import { TaskAlreadyExistsError, TaskNotFoundError, InvalidTaskStatusTransitionError, canTransitionTaskStatus, readPluginSpawnOrigin, isTerminalTaskStatus, TERMINAL_TASK_STATUSES, } from '@mavis/background-task/local';
 import { matchesQuery, getOrderValue } from './task-query.js';
+import { DELIVERY_REQUESTED_MARK, isDeliveryDeferred } from '../state/delivery-deferral.js';
 /** State transitions and visibility are committed against the same row. */
 export class BackgroundTaskRepository {
     db;
@@ -53,6 +54,21 @@ export class BackgroundTaskRepository {
                 : {}),
         };
     }
+    listRequestedDeliveries(afterTaskId, limit) {
+        const rows = this.db
+            .select()
+            .from(table)
+            .where(and(gt(table.taskId, afterTaskId), inArray(table.status, ['succeeded', 'failed']), isNull(table.deliveredAtMs), eq(table.isDeleted, false), sql `json_extract(${table.recordJson}, ${`$.metadata.${DELIVERY_REQUESTED_MARK}`}) = 1`))
+            .orderBy(asc(table.taskId))
+            .limit(limit)
+            .all();
+        return {
+            tasks: rows
+                .map(decode)
+                .filter((task) => !isDeliveryDeferred(task) && !readPluginSpawnOrigin(task)),
+            nextTaskId: rows.length === limit ? rows.at(-1)?.taskId : undefined,
+        };
+    }
     async listForApp(ownerSessionId) {
         return this.db
             .select()
@@ -87,11 +103,14 @@ export class BackgroundTaskRepository {
                 throw new TaskNotFoundError(taskId);
             if (patch.status && !canTransitionTaskStatus(current.status, patch.status))
                 throw new InvalidTaskStatusTransitionError(taskId, current.status, patch.status);
+            const metadata = { ...current.metadata, ...patch.metadata };
+            if (current.status === 'stopping' || patch.status === 'stopping')
+                delete metadata[DELIVERY_REQUESTED_MARK];
             const updated = {
                 ...current,
                 ...patch,
                 isDeleted: current.isDeleted,
-                metadata: { ...current.metadata, ...patch.metadata },
+                metadata,
                 updatedAt: patch.updatedAt ?? this.nowMs(),
             };
             this.db.update(table).set(values(updated)).where(eq(table.taskId, taskId)).run();

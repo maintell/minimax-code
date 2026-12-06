@@ -605,6 +605,15 @@ function preHostOutcome(submission, failure) {
         ...(stop.initiator ? { abortInitiator: stop.initiator } : {}),
     };
 }
+/** The provenance fields the active-Turn entry keeps, narrowed to what readers need. */
+function activeProvenance(input) {
+    const provenance = submissionProvenance(input);
+    return {
+        source: provenance.source,
+        ...(provenance.routingFingerprint ? { routingFingerprint: provenance.routingFingerprint } : {}),
+        ...(provenance.sourceContext ? { sourceContext: provenance.sourceContext } : {}),
+    };
+}
 async function rollbackAcceptedSubmission(options, accepted, error) {
     const { input, turnId, admitted, preparation, submission } = accepted;
     const failure = await compensateStartedPreparation(preparation, error);
@@ -673,7 +682,11 @@ async function startAcceptedTurn(options, accepted) {
     }
     let turn;
     try {
-        turn = options.controller.register(admission);
+        // The provenance rides on the registration, not on `admission`: a failure path
+        // projects `admission` on its own and must not see this. A continuation Turn has
+        // no durable user row, so this in-process copy is the only readable record of the
+        // `continuedFromTurnId` it resumed.
+        turn = options.controller.register({ ...admission, provenance: activeProvenance(input) });
     }
     catch (error) {
         const failure = await compensateStartedPreparation(preparation, error);

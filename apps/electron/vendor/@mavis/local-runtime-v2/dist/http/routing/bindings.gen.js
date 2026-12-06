@@ -158,6 +158,7 @@ export function makeBindings(c) {
         defineRoute(contracts.LIST_AGENT_ASSIGNMENTS, (ctx, req) => c.bunny.listAgentAssignments(ctx, req)),
         defineRoute(contracts.SET_ASSIGNMENT_COMPLETION, (ctx, req) => c.bunny.setAssignmentCompletion(ctx, req)),
         defineRoute(contracts.SET_BUNNY_PERMISSION_MODE, (ctx, req) => c.bunny.setBunnyPermissionMode(ctx, req)),
+        defineRoute(contracts.SET_BUNNY_MODEL_PRESET, (ctx, req) => c.bunny.setBunnyModelPreset(ctx, req)),
         defineRoute(contracts.SET_BUNNY_TASK_MODEL, (ctx, req) => c.bunny.setBunnyTaskModel(ctx, req)),
         defineRoute(contracts.LIST_BUNNY_BACKUPS, (ctx, req) => c.bunny.listBunnyBackups(ctx, req)),
         defineRoute(contracts.RESTORE_BUNNY_BACKUP, (ctx, req) => c.bunny.restoreBunnyBackup(ctx, req)),

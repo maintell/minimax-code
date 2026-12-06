@@ -22,6 +22,7 @@ import { extractToolDetail, formatToolResultFallback, formatToolSummary, sanitiz
 const DEFAULT_MESSAGE_FILTER = {
     mode: 'result',
     includeToolSummary: false,
+    taskExtraReminder: true,
 };
 /** Builds the same Channel reply projection from committed display-message DTOs. */
 export function collectChannelResponseFromMessages(messages, filter, error, 
@@ -47,8 +48,6 @@ class CommittedMessageCollector {
     /** Whether each completed body is a send_to_user delivery (parallel to completedBodies). */
     completedDelivered = [];
     previousWasDelivery = false;
-    /** Files a delivery row sent that a later reply replaced; they still go out. */
-    carriedMedia = [];
     seenToolCall = false;
     finalMessages = 0;
     toolCalls = new Map();
@@ -70,26 +69,13 @@ class CommittedMessageCollector {
         }
         this.takeText(message);
         if (message.thinking && this.filter.mode === 'full')
-            this.body += message.thinking;
+            this.appendBody(message.thinking);
     }
     takeText(message) {
         if (!message.text)
             return;
         if (this.filter.mode === 'result' && this.seenToolCall) {
-            // Result mode: text after a tool call replaces the pre-tool text. A
-            // send_to_user delivery (Bunny) already reached the user on the desktop,
-            // so its files must reach the chat too; ordinary narration keeps the v1
-            // behaviour and its files are replaced with it.
-            this.completedBodies.forEach((body, index) => {
-                if (this.completedDelivered[index])
-                    this.carriedMedia.push(...parseMediaTags(body).media);
-            });
-            if (this.previousWasDelivery)
-                this.carriedMedia.push(...parseMediaTags(this.body).media);
-            this.completedBodies.length = 0;
-            this.completedDelivered.length = 0;
-            this.body = '';
-            this.seenToolCall = false;
+            this.resetAfterToolCall();
         }
         const id = message.msgId;
         const delivery = message.raw?.msg_content_source === 'send_to_user' ||
@@ -100,7 +86,32 @@ class CommittedMessageCollector {
             this.body = '';
         }
         this.previousWasDelivery = delivery;
-        this.body += message.text;
+        this.appendBody(message.text);
+    }
+    resetAfterToolCall() {
+        // Result mode: text after a tool call replaces ordinary pre-tool narration
+        // (and its draft files), while every send_to_user delivery already reached
+        // the user as a formal bubble and keeps its words and attachments in order.
+        if (this.body && this.previousWasDelivery) {
+            this.completedBodies.push(this.body);
+            this.completedDelivered.push(true);
+        }
+        const keptBodies = this.completedBodies.filter((_, index) => this.completedDelivered[index]);
+        this.completedBodies.splice(0, this.completedBodies.length, ...keptBodies);
+        this.completedDelivered.splice(0, this.completedDelivered.length, ...keptBodies.map(() => true));
+        this.body = '';
+        this.previousWasDelivery = false;
+        this.seenToolCall = false;
+    }
+    appendBody(segment) {
+        if (this.filter.mode === 'full' &&
+            this.body.trim().length > 0 &&
+            segment.trim().length > 0 &&
+            !/(?:\n[ \t]*){2}$/u.test(this.body) &&
+            !/^(?:[ \t]*\n){2}/u.test(segment)) {
+            this.body += '\n\n';
+        }
+        this.body += segment;
     }
     takeToolCall(toolCall) {
         const previous = this.toolCalls.get(toolCall.tool_call_id);
@@ -117,16 +128,18 @@ class CommittedMessageCollector {
     finish(error) {
         let lastBody = this.body;
         let includeToolSummary = this.filter.includeToolSummary;
-        if (!this.completedBodies.length && this.filter.mode === 'result' && !lastBody.trim() && this.toolCalls.size) {
+        if (!this.completedBodies.length &&
+            this.filter.mode === 'result' &&
+            !lastBody.trim() &&
+            this.toolCalls.size) {
             const fallback = toolOnlyChannelReply(this.toolCalls, includeToolSummary, formatToolResultFallback, this.quietWrapUpClose);
             lastBody = fallback.text;
             includeToolSummary = fallback.includeToolSummary;
         }
         const seen = new Set();
-        const bubbles = [...this.completedBodies, lastBody].map((body, index) => {
+        const bubbles = [...this.completedBodies, lastBody].map((body) => {
             const parsed = parseMediaTags(body.replace(/\n{3,}/g, '\n\n'));
-            const files = index === 0 ? [...this.carriedMedia, ...parsed.media] : parsed.media;
-            const media = uniqueByPath(files, seen);
+            const media = uniqueByPath(parsed.media, seen);
             return { text: sanitizeChannelReplyText(parsed.text), ...(media.length ? { media } : {}) };
         });
         const last = bubbles[bubbles.length - 1];
@@ -135,7 +148,10 @@ class CommittedMessageCollector {
         }
         const media = bubbles.flatMap((bubble) => bubble.media ?? []);
         return {
-            text: bubbles.map((bubble) => bubble.text).filter(Boolean).join('\n\n'),
+            text: bubbles
+                .map((bubble) => bubble.text)
+                .filter(Boolean)
+                .join('\n\n'),
             ...(bubbles.length > 1 ? { bubbles } : {}),
             chunks: [],
             finalMessages: this.finalMessages,
@@ -143,6 +159,46 @@ class CommittedMessageCollector {
             ...(error ? { error } : {}),
         };
     }
+}
+/**
+ * A collected reply with the runtime's files and note added to its last bubble. Added after
+ * collection, so result mode never mistakes them for a later reply that replaces the words. A
+ * failed reply is left as it is. The observer already dropped the files the reply carries, after
+ * resolving the reply's paths against its own workspace; a path here is still unresolved, so only
+ * the very same path is skipped, and a relative one never hides a task's file of the same name.
+ */
+export function withReplyAttachments(collected, attachments) {
+    if (!attachments || collected.error)
+        return collected;
+    const carried = new Set((collected.media ?? []).map((ref) => ref.path));
+    const extra = [...new Set(attachments.files)]
+        .filter((path) => !carried.has(path))
+        .flatMap((path) => parseMediaTags(`<media src="${escapeAttribute(path)}" />`).media);
+    const note = attachments.note?.trim() ?? '';
+    if (!extra.length && !note)
+        return collected;
+    const append = (text) => [text, note].filter(Boolean).join('\n\n');
+    const bubbles = collected.bubbles?.map((bubble, index, all) => {
+        if (index !== all.length - 1)
+            return bubble;
+        const media = [...(bubble.media ?? []), ...extra];
+        return { text: append(bubble.text), ...(media.length ? { media } : {}) };
+    });
+    const media = [...(collected.media ?? []), ...extra];
+    return {
+        ...collected,
+        text: append(collected.text),
+        ...(bubbles ? { bubbles } : {}),
+        ...(media.length ? { media } : {}),
+    };
+}
+/** A path as a `<media src>` attribute value, so it parses back unchanged. */
+function escapeAttribute(value) {
+    return value
+        .replace(/&/gu, '&amp;')
+        .replace(/"/gu, '&quot;')
+        .replace(/</gu, '&lt;')
+        .replace(/>/gu, '&gt;');
 }
 /** The first delivery of each file, in order; a file delivered twice goes out once. */
 function uniqueByPath(media, seen) {

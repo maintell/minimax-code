@@ -284,7 +284,7 @@ export class HostedReviewCapability {
             visibility: 'hidden',
             purpose: `code-review:${preparedRead.prepared.context.reviewRunId}`,
             runLocation: parent.runLocation,
-            appMode: parent.appMode,
+            appMode: 'coding',
             ...(parent.effectiveModel !== undefined ? { effectiveModel: parent.effectiveModel } : {}),
             ...(parent.effectiveModelVariant !== undefined
                 ? { effectiveModelVariant: parent.effectiveModelVariant }

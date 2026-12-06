@@ -1,3 +1,4 @@
+import { LEDGER_REVIEW_REFUSED } from '../ports.js';
 import { buildCommitCandidate, failureReason, generatedFields, segmentCommitResult, writeExternalState, } from '../rebuild-pipeline.js';
 import { externalGrowth, overSoftLineOnlyByTail, prefixConflict, rebuiltPrefixLength, sizeVerdict, } from '../segment-checks.js';
 import { traceSegmentCompaction, traceSegmentChange, } from '../trace.js';
@@ -209,6 +210,8 @@ export class SegmentCommits {
         if (state.replacePending?.generated === generated)
             state.replacePending = undefined;
         const ledgerSkips = external.ledger.skipped.length;
+        // A review refusal is about the text, not about the ledger moving under the compaction.
+        const reviewRefused = external.ledger.skipped.filter((skip) => skip.reason === LEDGER_REVIEW_REFUSED).length;
         traceSegmentCompaction(this.core.ports.trace, sessionId, undefined, {
             ...generatedFields(generated),
             outcome: 'committed',
@@ -217,7 +220,10 @@ export class SegmentCommits {
             failureCount: state.failures,
             ledgerDeltaCount: generated.references.ledger.length,
             ledgerDroppedCount: generated.references.droppedLedger + ledgerSkips,
-            ...(external.ledger.revisionChanged ? { ledgerRevalidatedSkipCount: ledgerSkips } : {}),
+            ...(external.ledger.revisionChanged
+                ? { ledgerRevalidatedSkipCount: ledgerSkips - reviewRefused }
+                : {}),
+            ...(reviewRefused ? { ledgerReviewRefusedCount: reviewRefused } : {}),
             mediaCount: generated.references.media.length,
             ...(overLine ? { tailOverSoftLine: true, sizeTokens: overLine } : {}),
         });
@@ -239,9 +245,8 @@ export class SegmentCommits {
         state.segmentId = undefined;
         await Promise.all([
             generated ? this.storeMedia(sessionId, generated) : undefined,
-            headerLedgerIds.length > 0
-                ? settle(() => this.core.ports.ledger.markInHeader(sessionId, headerLedgerIds))
-                : undefined,
+            // Even with no entries: the new header replaces the one that carried entries before.
+            settle(() => this.core.ports.ledger.markInHeader(sessionId, headerLedgerIds)),
         ]);
         const segment = await settle(() => this.core.ports.history.readSegment(sessionId));
         const segmentId = segment?.segmentId ?? null;

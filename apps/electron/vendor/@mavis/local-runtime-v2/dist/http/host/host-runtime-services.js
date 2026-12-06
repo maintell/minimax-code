@@ -40,11 +40,46 @@ export function createHostPermissionApprovalService(host) {
         permissionRules: host.permissionRules,
         publishGlobalEvent: (event) => host.publishGlobalEvent(event),
         channelPermissionOutbound: {
-            onPermissionAsk: (event) => host.requireChannelPort('permission ask fan-out').permissionOutbound.onPermissionAsk(event),
+            onPermissionAsk: async (event) => host
+                .requireChannelPort('permission ask fan-out')
+                .permissionOutbound.onPermissionAsk(await withBunnyOrigin(host, event)),
+            onPermissionResolved: (requestId) => host.requireChannelPort('permission cleanup').permissionOutbound.onPermissionResolved?.(requestId),
         },
         metricsClient: host.metricsClient,
         permissionModeGetter: () => readLocalPermissionMode(host.configGetter().permissionMode),
     });
+}
+/**
+ * Fills in the trusted IM address for an ask that carries no inbound origin.
+ *
+ * A task Bunny dispatched from an IM chat, and Bunny's own main conversation in a
+ * system-woken Turn, both run desktop Turns: their permission asks have no origin, so
+ * the bridge would drop them as `no_origin` and the work would wait for an approval
+ * the user never sees. The resolver only ever names the chat the work came from; the
+ * outbound gate still verifies a coordinator chat's creator before anything renders,
+ * and the reply still settles the asking Session's own request — Bunny never approves
+ * on the user's behalf. A lookup failure leaves the ask exactly as it was.
+ */
+async function withBunnyOrigin(host, event) {
+    const resolve = host.bunnyPermissionAskOrigin;
+    if (event.origin || !resolve)
+        return event;
+    let route;
+    try {
+        route = await resolve({ sessionId: event.sessionId, turnId: event.turnId });
+    }
+    catch {
+        // An unreadable address proves nothing: the ask keeps its desktop-only path.
+        return event;
+    }
+    if (!route)
+        return event;
+    return {
+        ...event,
+        origin: route.origin,
+        ...(route.routeOwnerSessionId ? { routeOwnerSessionId: route.routeOwnerSessionId } : {}),
+        ...(route.taskTitle ? { taskTitle: route.taskTitle } : {}),
+    };
 }
 /** Immediate task admission follows the owner kind and the host capability profile. */
 export function resolveHostImmediateTaskAdmission(lockOwner, capabilities) {
@@ -63,7 +98,7 @@ export function deliverHostQuestionnaireAskToChannel(host, record, deliveryReaso
         emitBusEvent: (type, payload) => host.emitBusEvent(type, payload),
         ...(host.metrics ? { metrics: host.metrics } : {}),
         // Read at delivery time: the Bunny composition binds it after the host exists.
-        resolveTaskChannel: async (sessionId) => host.questionnaireTaskChannel?.(sessionId),
+        resolveTaskChannel: async (sessionId, runId) => host.questionnaireTaskChannel?.(sessionId, runId),
     }, record, deliveryReason);
 }
 //# sourceMappingURL=host-runtime-services.js.map

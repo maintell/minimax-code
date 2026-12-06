@@ -314,6 +314,44 @@ function createToolContext(execution, eventWriter, browserAssets, channelContext
         ...(execution.session.miniAppOrigin !== undefined ? { askUserMiniAppSession: true } : {}),
         ...computerUseGrantContext(execution, isTrustedCoordinator(identity)),
         ...(channelContext ? { channelContext } : {}),
+        ...reportReplyChannel(execution.request),
     };
+}
+/**
+ * The chat of a task report (`assignmentReport.channel`) or verdict wake (`verdictWake.channel`).
+ * Read only from a `communication` Turn, the source the assignment runtime writes them with,
+ * and only as a complete address; the observer that answers the chat reads the same origin.
+ */
+function reportReplyChannel(request) {
+    if (request?.provenance?.source !== 'communication')
+        return {};
+    const origin = request.provenance.sourceContext?.['origin'] ?? readKey(request.input, 'origin');
+    const channel = readKey(readKey(origin, 'assignmentReport'), 'channel') ??
+        readKey(readKey(origin, 'verdictWake'), 'channel');
+    const text = (key) => {
+        const value = readKey(channel, key);
+        return typeof value === 'string' && value.trim() ? value : undefined;
+    };
+    const platform = text('platform');
+    const chatType = text('chatType');
+    const chatId = text('chatId');
+    const senderId = text('senderId');
+    const clientName = text('clientName');
+    if (!platform || !chatType || !chatId || !senderId || !clientName)
+        return {};
+    const threadId = text('threadId');
+    return {
+        reportReplyChannel: {
+            platform,
+            chatType,
+            chatId,
+            senderId,
+            clientName,
+            ...(threadId ? { threadId } : {}),
+        },
+    };
+}
+function readKey(value, key) {
+    return typeof value === 'object' && value !== null ? Reflect.get(value, key) : undefined;
 }
 //# sourceMappingURL=local-turn-execution-preparation.js.map

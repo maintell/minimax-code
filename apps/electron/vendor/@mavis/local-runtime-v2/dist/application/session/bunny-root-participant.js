@@ -1,7 +1,18 @@
 import { isBunnyAgentName } from '@mavis/shared/agent-avatar';
-import { withBunnyMainEffort } from './bunny-model-defaults.js';
+import { publishModelUpdated } from './lifecycle-application.js';
+import { modelSnapshot, withBunnyMainEffort, } from './bunny-model-defaults.js';
 export function bunnyRootOwnsModelDefaults(session) {
-    return session.sessionKind === 'conversation' && session.sessionType === 'root' && isBunnyAgentName(session.agentName);
+    return (session.sessionKind === 'conversation' &&
+        session.sessionType === 'root' &&
+        isBunnyAgentName(session.agentName));
+}
+/** Refuses a caller that is not one of Bunny's live sessions. */
+export function bunnyCallerCheck(sessionSystem) {
+    return async (id) => {
+        const caller = await sessionSystem.repositories.sessions.get(id);
+        if (!caller || !isBunnyAgentName(caller.agentName) || caller.archived)
+            throw new Error('Only bunny sessions can manage worklines');
+    };
 }
 /**
  * Applies Bunny's main-conversation model default to every Root the Root application hands out,
@@ -16,19 +27,28 @@ export function bunnyRootOwnsModelDefaults(session) {
  * never applies to it. The Root application is where both timings meet, so the default is
  * materialized once, here, and Bunny's own `roots` port reads through it rather than repeating it.
  *
- * A Root that already carries a model keeps it: `withBunnyMainEffort` writes only while the record
- * still has none, so a model the user chose is never replaced.
+ * Existing roots follow changes only while their saved plan is marked automatic.
  */
 export function bunnyRootParticipant(input) {
     return {
-        apply: async ({ agentName, root }) => {
+        apply: async ({ agentName, root, previousRoot }) => {
             // Another Agent's Root is not this participant's to touch; `undefined` keeps the record read.
             if (!isBunnyAgentName(agentName))
                 return undefined;
-            return withBunnyMainEffort(input.records, input.modelConfig(), root, {
+            // A new chat inherits the user's choice. Reset and restore have their own model state.
+            if (previousRoot?.bunnyModelPlan && !root.bunnyModelPlan) {
+                const fields = root.effectiveModel
+                    ? { bunnyModelPlan: { task: previousRoot.bunnyModelPlan.task } }
+                    : { ...modelSnapshot(previousRoot), bunnyModelPlan: previousRoot.bunnyModelPlan };
+                return input.records.mutateSession(root.sessionId, fields, modelSnapshot(root));
+            }
+            const updated = await withBunnyMainEffort(input.records, input.modelConfig(), root, {
                 logger: input.logger,
                 remote: input.remote(),
             });
+            if (updated !== root)
+                publishModelUpdated(input.publish, updated);
+            return updated;
         },
     };
 }

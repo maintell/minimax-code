@@ -167,6 +167,11 @@ export const bunnyWorkingStateEntries = sqliteTable('local_runtime_working_state
     createdAtMs: integer('created_at_ms').notNull(),
     updatedAtMs: integer('updated_at_ms').notNull(),
     closedAtMs: integer('closed_at_ms'),
+    /**
+     * Set when a content review that missed the write's deadline came back refusing. The row is
+     * kept for the local backup but never injected, listed or read again; null is visible.
+     */
+    reviewHiddenAtMs: integer('review_hidden_at_ms'),
 }, (table) => [
     index('idx_working_state_entries_status_updated').on(table.status, table.updatedAtMs),
     index('idx_working_state_entries_source').on(table.sourceMessageId, table.kind),

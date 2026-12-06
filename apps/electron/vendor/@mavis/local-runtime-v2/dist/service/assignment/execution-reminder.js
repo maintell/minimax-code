@@ -1,5 +1,6 @@
 import { isAssignedByBunny, readSpaceContext, spaceContextExcerpt, spaceContextSection, } from '../session-system/index.js';
 import { escapeAssignmentData, renderExecutionReminder, } from '../coordinator-text/index.js';
+import { criterionText } from './review-checks/done-checks.js';
 /**
  * The space part of the reminder: name, goal, conventions, the context.md excerpt without the
  * suggestions for the user and,
@@ -41,7 +42,7 @@ function workingDirectory(session) {
 }
 function taskCriteria(assignment) {
     const criteria = (assignment?.doneWhen ?? [])
-        .map((item) => escapeAssignmentData(item.trim()))
+        .map((item) => escapeAssignmentData(criterionText(item)))
         .filter(Boolean);
     return criteria.length ? { criteria } : {};
 }

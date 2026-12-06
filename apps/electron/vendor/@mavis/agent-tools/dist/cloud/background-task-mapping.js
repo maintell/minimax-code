@@ -6,6 +6,7 @@
  * `archon-shell-job-client.ts` 原样搬来，cloud-runtime 原路径改为 re-export；
  * cloud-harness-server 的 run 级 client 复用同一套映射。
  */
+import { isAbandonedStreamClosingMessage } from '@mavis/agent-core/protocol';
 import { BackgroundTaskKind, BackgroundTaskStatus, } from './runtime-types.js';
 export class ArchonBackgroundTaskError extends Error {
     operation;
@@ -78,6 +79,7 @@ export function finalAssistantText(messages) {
         const m = messages[i];
         if (m &&
             m.role === 'assistant' &&
+            !isAbandonedStreamClosingMessage(m) &&
             typeof m.msg_content === 'string' &&
             m.msg_content.length > 0) {
             return m.msg_content;

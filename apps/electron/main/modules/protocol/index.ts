@@ -25,6 +25,7 @@ import { routeProjectRuntimeMediaRequest } from "./project-runtime-media";
 import { isDeveloperBuildEligible } from "../../config/developer-build-policy";
 import { isDev, isTest, isStaging, isInternalBuild, isInsideBuild } from "../../config/env";
 import { PLUGIN_APPEARANCE_PROTOCOL } from "../plugin-appearance/protocol";
+import { HTML_THUMBNAIL_PROTOCOL } from "../html-thumbnail/protocol";
 /**
  * 注册自定义协议 scheme
  * 必须在 app ready 之前调用
@@ -64,6 +65,17 @@ export function registerProtocolScheme() {
         {
             // Read-only plugin appearance cache (fonts for product windows, page slots).
             scheme: PLUGIN_APPEARANCE_PROTOCOL,
+            privileges: {
+                standard: true,
+                secure: true,
+                supportFetchAPI: true,
+                corsEnabled: true,
+                stream: true,
+            },
+        },
+        {
+            // Isolated offscreen HTML thumbnail rendering partition only.
+            scheme: HTML_THUMBNAIL_PROTOCOL,
             privileges: {
                 standard: true,
                 secure: true,

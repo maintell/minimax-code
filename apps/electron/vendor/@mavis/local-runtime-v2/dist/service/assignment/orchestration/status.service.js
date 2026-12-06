@@ -4,10 +4,14 @@ import { stoppedByRestart, } from '../../session-system/index.js';
 import { findSessionAncestor } from './session-ancestry.js';
 export function createAssignmentFacts(options) {
     const latest = (id) => options.inspection?.latestTurnActivity?.(id);
+    const latestExecution = (id) => options.inspection?.latestExecutionTurn
+        ? options.inspection.latestExecutionTurn(id)
+        : options.inspection?.latestTurnActivity?.(id);
     const background = options.backgroundTasks;
+    const runningBackground = async (sessionId) => background !== undefined && (await hasBackgroundWork(background, sessionId));
     return {
         async status(session) {
-            const [pending, question, queued, turn] = await Promise.all([
+            const [pending, question, queued, turn, backgroundRunning] = await Promise.all([
                 options.permissions.listPending(),
                 options.questionnaires.getPending({
                     agentName: session.agentName,
@@ -17,6 +21,8 @@ export function createAssignmentFacts(options) {
                 }),
                 options.sessions.queue.repository.listPendingSessionIds(),
                 latest(session.sessionId),
+                // Only a round that stopped producing output asks: a running Turn reads as running anyway.
+                roundOver(session) ? runningBackground(session.sessionId) : false,
             ]);
             const permissions = await requestsOfTask(options, session.sessionId, pending);
             const active = applicableQuestion(session, question);
@@ -29,6 +35,7 @@ export function createAssignmentFacts(options) {
                 permissions: permissions.length,
                 question: active !== undefined && !askedWhileRunning,
                 finishedTurn: turn?.completedAtMs !== undefined,
+                backgroundRunning,
             });
             return {
                 state,
@@ -47,18 +54,14 @@ export function createAssignmentFacts(options) {
         async lastTurn(id) {
             const [session, turn] = await Promise.all([
                 options.sessions.repositories.sessions.get(id),
-                latest(id),
+                latestExecution(id),
             ]);
             if (!session || !turn || turn.completedAtMs === undefined)
                 return undefined;
             return { turnId: turn.turnId, state: terminalState(session) };
         },
-        ...(background
-            ? {
-                hasRunningBackgroundTask: async (sessionId) => (await background.list({ ownerSessionId: sessionId, statuses: ['running'], limit: 1 }))
-                    .items.length > 0,
-            }
-            : {}),
+        latestTurn: async (id) => await latestExecution(id),
+        ...(background ? { hasRunningBackgroundTask: runningBackground } : {}),
         messages: (sessionId, turnId) => options.sessions.repositories.messages.listTurn(sessionId, turnId),
         async startedByUser(sessionId, turnId) {
             const source = await options.sessions.repositories.messages.resolveTurnSource(sessionId, turnId);
@@ -103,6 +106,30 @@ function errorOf(session) {
         return { errorMessage: ROUND_INTERRUPTED_BY_RESTART };
     return session.errorMessage ? { errorMessage: session.errorMessage } : {};
 }
+/** How many running tasks one read looks at; a task rarely has more than a few. */
+const BACKGROUND_SCAN_LIMIT = 20;
+/**
+ * Whether the task still has background work of its own running: a background bash, a
+ * subagent and the like. A bash run as a Turn's own foreground call is that Turn's work,
+ * not background work, so it never keeps a finished round open.
+ */
+async function hasBackgroundWork(background, sessionId) {
+    const { items } = await background.list({
+        ownerSessionId: sessionId,
+        statuses: ['running'],
+        limit: BACKGROUND_SCAN_LIMIT,
+    });
+    return items.some((task) => !(task.kind === 'bash' && task.metadata?.executionMode === 'managed_foreground'));
+}
+/** The round stopped producing output by itself; a stop or a running Turn is not that. */
+function roundOver(session) {
+    return (session.status !== 'started' && session.status !== 'aborted' && session.status !== 'interrupted');
+}
+/**
+ * A stop always wins: the user or Bunny ended the task. A wait for the user comes next, then a
+ * running Turn. A round whose output stopped while background work it started still runs is in
+ * progress too, not done: the work's result wakes the task, and it reports once that round ends.
+ */
 function stateFor(session, pending) {
     if (session.status === 'aborted' || session.status === 'interrupted')
         return terminalState(session);
@@ -111,7 +138,7 @@ function stateFor(session, pending) {
         return 'waiting_approval';
     if (pending.question)
         return 'waiting_answer';
-    if (session.status === 'started')
+    if (session.status === 'started' || pending.backgroundRunning)
         return 'running';
     if (pending.queued || (session.status === 'idle' && !pending.finishedTurn))
         return 'queued';
@@ -140,5 +167,30 @@ function waitingFor(permissions, question) {
             .map((item) => [item.toolName, item.reason].filter(Boolean).join(': '))
             .join('; ');
     return question ? questionTitle(question) : undefined;
+}
+/**
+ * Whether only background work it started keeps this task running: its round
+ * stopped producing output, yet the task reads as running (see `createAssignmentFacts`).
+ * Read before the stop, since the stop's cascade may end that work at once.
+ */
+export async function heldByBackground(facts, session) {
+    if (session.status === 'started')
+        return false;
+    return (await facts.status(session)).state === 'running';
+}
+/**
+ * Stops a task held running by its background work. There is no Turn to abort:
+ * the `user_stop` interrupt that found nothing running still cascades into the
+ * Session's background work (by the user-stop switches in config.yaml). The round
+ * is recorded as stopped, so the task reads as stopped and reports once as a
+ * stop, never later as a finished round that would be reviewed or closed.
+ */
+export async function stopHeldRound(options, sessionId, reports) {
+    const last = await options.facts.lastTurn(sessionId);
+    await options.sessions.update(sessionId, { status: 'aborted' });
+    if (!last)
+        return;
+    const key = `${sessionId}:${last.turnId}:stopped`;
+    reports?.ended({ sessionId, turnId: last.turnId, key, detail: '' }, 'stopped');
 }
 //# sourceMappingURL=status.service.js.map

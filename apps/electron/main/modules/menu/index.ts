@@ -1,7 +1,8 @@
 /**
  * 应用菜单模块
  */
-import { BaseWindow, BrowserWindow, shell, dialog, Menu } from "electron";
+import { BrowserWindow, shell, dialog, Menu } from "electron";
+import { getFocusedMenuWindow } from "../../windows/menu-target";
 import { hideWindowsMenuBar } from "../../windows/windows-titlebar";
 import { isDev, isTest, isStaging, isInternalBuild } from "../../config";
 import { IPC_CHANNELS, DOMAIN_URL, DISPLAY_NAME } from "../../config/constants";
@@ -48,7 +49,7 @@ function notifyArchonRendererToOpenFeedback() {
  * under the user.
  */
 function closeArchonWindow() {
-    const win = BaseWindow.getFocusedWindow() ?? getMainWindow();
+    const win = getFocusedMenuWindow() ?? getMainWindow();
     if (win && !win.isDestroyed())
         win.close();
 }
@@ -59,7 +60,7 @@ function closeArchonWindow() {
  * Reload the focused window's own document instead, never a guest page.
  */
 function reloadFocusedWindow() {
-    const focused = BaseWindow.getFocusedWindow();
+    const focused = getFocusedMenuWindow();
     const win = focused instanceof BrowserWindow && !focused.isDestroyed() ? focused : getMainWindow();
     if (win && !win.isDestroyed() && !win.webContents.isDestroyed())
         win.webContents.reload();

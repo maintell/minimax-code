@@ -74,6 +74,8 @@ const KNOWN_ABORT_INITIATORS = new Set([
     'assignment_cancel_by_user',
     'assignment_takeover',
     'assignment_stalled',
+    'model_switch',
+    'turn_continuation',
 ]);
 /**
  * The `result_json` of a tool result row the Runtime writes when a Turn ends for a call

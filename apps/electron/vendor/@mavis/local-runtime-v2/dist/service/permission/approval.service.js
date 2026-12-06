@@ -223,9 +223,11 @@ export class LocalPermissionApprovalService {
     async dispatchPermissionAsk(record, origin, outbound) {
         try {
             await outbound.onPermissionAsk({
+                isPending: () => this.pendingPermissionRequests.has(record.requestId),
                 requestId: record.requestId,
                 sessionId: record.sessionId,
                 agentName: record.agentName,
+                turnId: record.turnId,
                 ...(origin ? { origin } : {}),
                 request: {
                     requestId: record.requestId,
@@ -269,6 +271,12 @@ export class LocalPermissionApprovalService {
             type: 'permission.resolved',
             payload: { requestId: record.requestId, sessionId: record.sessionId, decision },
         });
+        try {
+            this.deps.channelPermissionOutbound?.onPermissionResolved?.(record.requestId);
+        }
+        catch (error) {
+            logger.warn({ requestId: record.requestId, error }, 'Channel permission cleanup failed');
+        }
     }
     attachWaiter(record, signal) {
         return new Promise((resolve) => {

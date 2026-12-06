@@ -1,5 +1,6 @@
 import { SessionKind as DesktopSessionKind, SessionInteractionModeView, SessionStatusView, SessionTypeView, } from '@mavis/thrift-gen/generated/desktop-service/types';
 import { logger } from '@mavis/shared/local-runtime-logging';
+import { wireReviewing } from '../../service/assignment/index.js';
 import { CURRENT_SESSION_DATA_VERSION, effectiveSessionMemoryPolicy, isConversationMutationEligibleSession, worktreeCleanupView, } from '../../service/session-system/index.js';
 import { advisorSelectionToView } from './model-provider-advisor.js';
 const SESSION_KIND_TO_DESKTOP = {
@@ -40,11 +41,15 @@ export async function readSessionAssignments(lookup, sessions) {
     }
     return read;
 }
-export function toAssignmentStateView({ session, assignment, ...status }) {
+export function toAssignmentStateView(input) {
+    const { session, assignment, ...status } = input;
     const view = toSessionInfoView(session, undefined, assignment);
     if (view.assignment)
         view.assignment = { ...view.assignment, worklineId: status.worklineId };
-    return { ...status, session: view };
+    const reviewing = wireReviewing(input);
+    return reviewing === undefined
+        ? { ...status, session: view }
+        : { ...status, reviewing, session: view };
 }
 export function toSessionInfoView(session, relation, assignment) {
     const model = toSessionModelInfoView(session);

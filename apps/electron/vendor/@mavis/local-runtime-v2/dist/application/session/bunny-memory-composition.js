@@ -1,12 +1,14 @@
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { isBunnyEnabledInConfig, isBunnyMemoryEnabledInConfig, } from '@mavis/config';
+import { isBunnyEnabledInConfig, isBunnyHelperAgentsEnabledInConfig, isBunnyMemoryEnabledInConfig, } from '@mavis/config';
 import { readPromptWithBuiltinFallback, renderBunnyHelperAgentSections, renderBunnyMemorySections, } from '../../service/agent/index.js';
 import { resolveBuiltinPromptAssetsDir } from '../../service/prompt-config/index.js';
 import { createGlobalMemoryModelCompletion, } from '../../service/turn-system/index.js';
 import { MemoryExecutionLedger, MemorySubscriptionQuota, MemoryV2ModelGateway, resolveMemoryV2Config, } from '../../service/memory-system/index.js';
 import { BUNNY_AGENT_NAME, bunnyMemoryRoot, memoryRelativePath, BunnyMemoryFileStore, BunnyMemorySessionSource, BunnyMemoryService, BunnyConversationSearch, createBunnyRememberTool, createConversationSearchTools, bindBunnyMemoryTriggers, BunnySpaceTidyService, recordingBunnyTraceSink, BunnyDebugResetService, createBunnyTaskTelemetry, createBunnyStoreSearchSpaceLinks, storedMediaDescriptions, memoryFailure, memoryModelFailure, createBunnyMessageReactions, createBunnyReadStates, } from '../../service/bunny/index.js';
 import { clearWorkingStateLedger, initializeWorkingState, } from '../../service/working-state/index.js';
+import { SAFETY_SCENE } from '../../service/content-safety/index.js';
+import { initializeBunnyWriteReview } from '../../service/write-review/index.js';
 import { clearDeliveryBaselines } from '../../service/assignment/index.js';
 import { createComputerUseTaskGrantStore, } from '../../service/computer-use/index.js';
 import { composeBunnyOwners } from './bunny-composition.js';
@@ -21,17 +23,56 @@ function computerUseGrants(facts) {
     const store = createComputerUseTaskGrantStore(facts);
     return store ? { computerUseGrants: store } : {};
 }
+/**
+ * A Bunny write review under one scene. Its errors are counted under the ledger's failure scope,
+ * as every Bunny write review's are.
+ */
+function bunnyWriteReview(input, telemetry, scene) {
+    return initializeBunnyWriteReview({
+        ...(input.safety ? { review: input.safety } : {}),
+        scene,
+        // Without telemetry the gate's default warn logs the error name, so a review error is never silent.
+        ...(telemetry
+            ? { warn: (error) => telemetry.failure({ scope: 'ledger', error }) }
+            : {}),
+        // onDegraded is left to the gate's default: a `bunny.write_review.degraded` warn line
+        // with reason, scene and length (never the text), so a fail-open write is never silent.
+    });
+}
+/**
+ * Each task field reviewed under its own scene whichever entry writes it, so the review judges it
+ * as what it is. The four dispatch fields share the dispatch scene, as the safety scenes list
+ * them, so they share one gate and a dispatch goes for review as one request. A field that gets a
+ * scene of its own gets a gate of its own, and is then reviewed apart.
+ */
+function taskWriteReviews(input, telemetry) {
+    const dispatch = bunnyWriteReview(input, telemetry, SAFETY_SCENE.BunnyTaskDispatch);
+    return {
+        taskTitle: dispatch,
+        taskGoal: dispatch,
+        doneWhen: dispatch,
+        userWords: dispatch,
+        summary: bunnyWriteReview(input, telemetry, SAFETY_SCENE.BunnyTaskSummary),
+        cancelReason: bunnyWriteReview(input, telemetry, SAFETY_SCENE.BunnyTaskCancelReason),
+        report: bunnyWriteReview(input, telemetry, SAFETY_SCENE.BunnyTaskReport),
+        verdict: bunnyWriteReview(input, telemetry, SAFETY_SCENE.BunnyReviewConclusion),
+    };
+}
 export function composeBunnyWithMemory(input, files, close, 
 /** Binds the owners that ports created before Bunny read late. */
 bindLate) {
     const state = input.bunnyState;
     const telemetry = state?.telemetry;
+    const writeReview = bunnyWriteReview(input, telemetry, SAFETY_SCENE.BunnyLedgerText);
     const workingState = initializeWorkingState({
         db: input.options.bunnyDb,
         messages: input.options.db,
         nowMs: input.nowMs,
         agentName: BUNNY_AGENT_NAME,
         warn: (error) => telemetry?.failure({ scope: 'ledger', error }),
+        // Reviewed before the row is written: a stored entry is replayed into every later turn's
+        // prompt, and a verdict that only arrived then would leave nobody able to reword it.
+        writeReview,
     });
     let spaceTidy;
     const memory = initializeRuntimeBunnyMemory(input, files, {
@@ -62,6 +103,8 @@ bindLate) {
         // Reset and restore replace the memory directory; a restored memory over the limit is evicted.
         withMemoryLock: (run) => memory.service.store.withReplacement(run),
         workingState: workingState.service,
+        // Task records and reports are reviewed too, whatever model the Session runs.
+        writeReview: taskWriteReviews(input, telemetry),
         ...(state
             ? {
                 bunnyState: {
@@ -104,6 +147,7 @@ bindLate) {
             messages: input.sessionSystem.repositories.messages,
             conversationSearch: memory.conversationSearch,
             nowMs: input.nowMs,
+            isMainConversation: (sessionId) => isBunnyMainConversation(input.sessionSystem, sessionId),
         }),
         ...lateTurnStateParts(state, input.product.runner),
     });
@@ -363,7 +407,7 @@ function initializeBunnyMemory(options) {
         warn: options.warn,
         readPrompt,
         // The lint model reads the methods Bunny follows now, helper paragraphs included or not.
-        readMethods: async () => renderBunnyMemorySections(renderBunnyHelperAgentSections(await readPrompt('system-prompt.md'), options.config().bunny?.helperAgents === true), isBunnyMemoryEnabledInConfig(options.config())),
+        readMethods: async () => renderBunnyMemorySections(renderBunnyHelperAgentSections(await readPrompt('system-prompt.md'), isBunnyHelperAgentsEnabledInConfig(options.config())), isBunnyMemoryEnabledInConfig(options.config())),
         // Off, no capture or lint runs, whoever asks: the idle timer, startup or developer replay.
         enabled: () => isBunnyMemoryEnabledInConfig(options.config()),
         model: {

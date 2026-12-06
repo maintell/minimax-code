@@ -450,6 +450,50 @@ const createReadStates = {
     );
   `,
 };
+/**
+ * Bunny 独立库 v19：写入前审核命中过的本机黑名单。
+ *
+ * 账本条目和空间 context.md 一旦落库就会被之后每一轮重新注入，所以审核必须发生在写入前。
+ * 审核服务返回的只有放行/拦截，没有命中子串；命中片段由本地收窄得到，记在这里，下次写入
+ * 先扫本表（零延迟、不走网络）。与账本同库，随账本一起备份、一起重置。纯建表。
+ */
+const createWriteReviewBlocklist = {
+    version: 19,
+    name: 'create_write_review_blocklist',
+    up: `
+    CREATE TABLE IF NOT EXISTS local_runtime_working_state_blocklist (
+      fragment TEXT PRIMARY KEY NOT NULL,
+      scene TEXT NOT NULL,
+      first_seen_at_ms INTEGER NOT NULL,
+      last_seen_at_ms INTEGER NOT NULL,
+      hits INTEGER NOT NULL DEFAULT 1,
+      CONSTRAINT working_state_blocklist_fragment CHECK (length(trim(fragment)) > 0),
+      CONSTRAINT working_state_blocklist_hits CHECK (hits >= 1),
+      CONSTRAINT working_state_blocklist_timestamps
+        CHECK (first_seen_at_ms >= 0 AND last_seen_at_ms >= first_seen_at_ms)
+    );
+  `,
+};
+/**
+ * Bunny 独立库 v20：去掉 v19 的本机黑名单，改为给账本条目打不可见标记。
+ *
+ * 写入前审核不再记命中片段，也不再拿片段在本地比对之后的写入，每次写入都以审核结论为准，
+ * 所以删掉 v19 的表（表里只有被拒片段，没有别处引用）。v19 保留在链上：已经跑过它的库
+ * 由这一步收掉，新库建了再删，结果相同。
+ *
+ * 新增 `review_hidden_at_ms`：压缩写入在截止时间后才收到的拒绝结论，把已写入的那条记录标成
+ * 不可见（记标记时间，空为可见）。被标记的行留在表里供本机备份，注入和读取都跳过它。
+ * 只删表、补列，可以重复执行。
+ */
+const hideRefusedWorkingStateEntries = {
+    version: 20,
+    name: 'hide_refused_working_state_entries',
+    up: (database) => {
+        database.exec('DROP TABLE IF EXISTS local_runtime_working_state_blocklist');
+        if (!hasColumn(database, 'local_runtime_working_state_entries', 'review_hidden_at_ms'))
+            database.exec('ALTER TABLE local_runtime_working_state_entries ADD COLUMN review_hidden_at_ms INTEGER');
+    },
+};
 /** Bunny 独立库的迁移链，版本从 1 开始，与大库版本号无关。 */
 export const BUNNY_STORE_MIGRATIONS = [
     createBunnyStore,
@@ -470,5 +514,7 @@ export const BUNNY_STORE_MIGRATIONS = [
     addPendingStartAttachments,
     createMessageReactions,
     createReadStates,
+    createWriteReviewBlocklist,
+    hideRefusedWorkingStateEntries,
 ];
 //# sourceMappingURL=bunny-store-migrations.js.map

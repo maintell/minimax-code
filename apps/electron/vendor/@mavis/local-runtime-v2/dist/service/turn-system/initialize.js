@@ -23,6 +23,7 @@ function createTurnInspection(repository, execution, controller, sessions) {
     return {
         backgroundTaskWait: (sessionId) => controller.backgroundTaskWait(sessionId),
         activeTurnId: (sessionId) => execution.activeTurnId(sessionId),
+        activeTurnProvenance: (sessionId) => controller.activeTurnProvenance(sessionId),
         hasPendingUserSteering: (sessionId) => controller.hasPendingUserSteering(sessionId),
         hasQueuedUserInputSince: async (sessionId, sinceMs) => hasUserQueueInputSince(await sessions.queue.submission.list(sessionId), sinceMs),
         activeTurn: async (sessionId) => {
@@ -32,6 +33,7 @@ function createTurnInspection(repository, execution, controller, sessions) {
                 : undefined;
         },
         latestTurnActivity: (sessionId) => repository.findLatestTurnActivity(sessionId),
+        latestExecutionTurn: (sessionId) => repository.findLatestExecutionTurn(sessionId),
         previousTurnStartedAt: (sessionId, turnId) => repository.findPreviousTurnStartedAt(sessionId, turnId),
     };
 }

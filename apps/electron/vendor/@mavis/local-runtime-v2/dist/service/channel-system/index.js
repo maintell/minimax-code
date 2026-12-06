@@ -8,7 +8,7 @@ export { buildAgentDefaultChannelContext } from './binding/default-channel-bindi
 export { buildLocalChannelBindingKey } from './ingress/channel-inbound-utils.js';
 export { normalizePrimaryAgentResolutionConflict } from './binding/family-gate.js';
 export { channelModelInvalidReceiptText } from './delivery/channel-im-receipts.js';
-export { missingReplyAddressFields, readReplyAddress } from './delivery/routing.js';
+export { incompleteReplyAddress, missingReplyAddressFields, readReplyAddress, resolveAssignmentReplyRoute, resolveTurnReplyChannel, resolveWakeReplyRoute, sameReplyChannel, } from './delivery/routing.js';
 export { CHANNEL_CLIENT_UNAVAILABLE } from './host-port.js';
 export { LocalChannelClientUnavailableError } from './host-port.js';
 export { buildNoChannelCapabilityPort } from './unsupported-port.js';

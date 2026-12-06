@@ -2,6 +2,7 @@ import { setImmediate } from 'node:timers/promises';
 import { pendingArtifactSessions, queryArtifactCatalog } from './repo/artifact-catalog.js';
 import { ArtifactCatalogError } from './library/errors.js';
 import { artifactView } from './library/paths.js';
+import { ArtifactRoles } from './artifact-roles.js';
 export { ArtifactCatalogError } from './library/errors.js';
 function parseLimit(value) {
     if (value === undefined)
@@ -28,6 +29,8 @@ export class SessionArtifactsService {
     indexing;
     failedSessions = new Set();
     closed = false;
+    /** Roles of Bunny's deliveries; the Bunny composition binds their reader. */
+    roles = new ArtifactRoles();
     constructor(db, files, library) {
         this.db = db;
         this.files = files;
@@ -45,7 +48,8 @@ export class SessionArtifactsService {
         const result = queryArtifactCatalog(this.db, this.library.catalogFacts(), query);
         const hasMore = result.length > limit;
         const rows = result.slice(0, limit);
-        const artifacts = await Promise.all(rows.map(artifactView));
+        const role = this.roles.resolver();
+        const artifacts = await Promise.all(rows.map(async (row) => artifactView(row, row.sessionId ? await role(row.sessionId, row) : undefined)));
         const last = rows.at(-1);
         return {
             artifacts,
@@ -58,6 +62,7 @@ export class SessionArtifactsService {
                         time: last.deliveredAtMs,
                         session: last.sessionId,
                         key: last.assetKey,
+                        index: last.assetIndex,
                     })).toString('base64url'),
                 }
                 : {}),
@@ -107,7 +112,13 @@ function decodeCursor(cursor, scope) {
     try {
         const value = JSON.parse(Buffer.from(cursor, 'base64url').toString());
         if (isArtifactCursor(value, scope))
-            return { time: value.time, session: value.session, key: value.key };
+            return {
+                time: value.time,
+                session: value.session,
+                key: value.key,
+                // Cursors issued before declaration order carry no index.
+                ...(value.index === undefined ? {} : { index: value.index }),
+            };
     }
     catch {
         /* Invalid cursors never restart pagination silently. */
@@ -119,6 +130,7 @@ function isArtifactCursor(value, scope) {
         return false;
     const row = value;
     return (row.scope === scope &&
+        (row.index === undefined || Number.isSafeInteger(row.index)) &&
         Number.isSafeInteger(row.time) &&
         typeof row.session === 'string' &&
         typeof row.key === 'string' &&

@@ -1,6 +1,7 @@
 import { and, asc, desc, eq, gte, inArray } from 'drizzle-orm';
 import { messageRows, sessionAssetIndexState, sessionAssets, } from '../../../../infra/db/schema/messages.js';
 import { tokenUsage } from '../../../../infra/db/schema/usage.js';
+import { SESSION_ASSET_INDEX_VERSION } from '../../files/index-policy.js';
 import { MessageWriteObservers } from '../repo/write-observers.js';
 const NO_OBSERVERS = new MessageWriteObservers();
 export function commitSessionRewind(db, nowMs, input, writes = NO_OBSERVERS) {
@@ -81,7 +82,7 @@ function latestDisplayRevision(db, sessionId) {
 function markAssetIndexCurrent(db, sessionId, displayRevision, indexedAtMs) {
     const state = {
         sessionId,
-        indexVersion: 1,
+        indexVersion: SESSION_ASSET_INDEX_VERSION,
         indexedThroughMessageRowId: displayRevision,
         indexedAtMs,
         status: 'ready',

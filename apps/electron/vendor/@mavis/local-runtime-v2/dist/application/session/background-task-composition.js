@@ -1,5 +1,5 @@
 import { initializeBackgroundTaskService, buildLocalBashAdapter, stopBackgroundLocalBashTask, createChildBashLifecycle, admitBackgroundTask, abortAdmittedBackgroundTask, beginBackgroundTaskShutdown, drainBackgroundTasks, openUserStopWindow, isTaskDeliverySuppressed, attributeTaskRowRound, } from '../../service/background-task/index.js';
-import { bindClosedTaskBackgroundRoute, closeLocalBackgroundTaskDelivery, scheduleLocalBackgroundTaskDelivery, } from './background-task-delivery.js';
+import { bindClosedTaskBackgroundRoute, closeLocalBackgroundTaskDelivery, recoverClosedTaskBackgroundDelivery, scheduleLocalBackgroundTaskDelivery, } from './background-task-delivery.js';
 import { createUserStopCascade } from './background-task-user-stop-cascade.js';
 export function prepareBackgroundTasks(input) {
     let host;
@@ -18,7 +18,16 @@ export function prepareBackgroundTasks(input) {
         // Subagent task rows are created before their child round is submitted or
         // delivered, so the Goal owner learns the pairing before its first request.
         // The owner binds late, so it is read on every creation.
-        onCreated: (task) => attributeTaskRowRound(host?.subSessionRoundAttribution, task),
+        onCreated: async (task) => {
+            await attributeTaskRowRound(host?.subSessionRoundAttribution, task);
+            const parentTurnId = task.metadata?.['parentTurnId'];
+            if (typeof parentTurnId !== 'string')
+                return;
+            const continuedFromTurnId = closedTaskRoute?.continuedFromTurnId?.(task.ownerSessionId, parentTurnId);
+            if (continuedFromTurnId) {
+                await owner.service.patch(task.taskId, { metadata: { continuedFromTurnId } });
+            }
+        },
         stopRuntime: async (task, reason) => {
             const setupAborted = abortAdmittedBackgroundTask(requireHost(), task.taskId, reason ?? (task.kind === 'bash' ? 'Background bash stopped' : 'Background task stopped'));
             if (task.kind === 'bash') {
@@ -54,6 +63,10 @@ export function prepareBackgroundTasks(input) {
             closedTaskRoute = route;
             if (host)
                 bindClosedTaskBackgroundRoute(host, route);
+        },
+        async recoverClosedTaskDelivery(signal) {
+            if (host)
+                await recoverClosedTaskBackgroundDelivery(host, signal, owner.listRequestedDeliveries);
         },
         createRuntime(boundHost) {
             if (host)

@@ -7,6 +7,7 @@ export { AssignmentSnapshotService, renderTaskSnapshot } from './orchestration/s
 export { createAssignmentStateDelivery } from './snapshot-reminder.js';
 export { AssignmentStateView } from './state/assignment-state-view.js';
 export { refuseSend } from './state/assignment-refusals.js';
+export { wireReviewing } from './state/assignment-status-facts.js';
 export { clearDeliveryBaselines, DeliveryBaselineRepository, exportDeliveryBaselines, } from './state/delivery-baseline.repository.js';
 export { ownContextState, ownGoalState, spaceContextKey } from './state/context-delta.js';
 export { createAssignmentExecutionReminderExtension } from './execution-reminder.js';

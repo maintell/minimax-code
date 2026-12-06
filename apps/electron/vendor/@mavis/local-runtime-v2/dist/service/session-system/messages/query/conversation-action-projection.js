@@ -9,12 +9,19 @@ export class ConversationActionProjectionService {
         this.options = options;
     }
     async project(input) {
-        const page = input.messages.map(withoutActions);
+        const page = input.messages.map(withoutConversationActions);
+        if (page.length === 0)
+            return page;
         const context = await this.projectableSession(input.sessionId, input.mutationActive);
         if (!context)
             return page;
-        const fullHistory = (await this.options.messages.list(input.sessionId)).messages;
-        const actionsByMessageId = projectActions(fullHistory, context.session.status === 'idle', context.planActive);
+        // A row's actions depend only on the rows after it and, for a user row, on whether an
+        // Assistant row of its own Turn came earlier. The repository reads from the start of the
+        // page's Turns through the newest row, plus the earlier Assistant rows of later Turns, which
+        // projects each page row exactly as the full history does.
+        const messageIdOf = (message) => typeof message?.msg_id === 'string' ? message.msg_id : undefined;
+        const history = await this.options.messages.listFromTurnStart(input.sessionId, messageIdOf(page[0]), messageIdOf(page.at(-1)));
+        const actionsByMessageId = projectActions(history, context.session.status === 'idle', context.planActive);
         return page.map((message) => {
             const messageId = typeof message.msg_id === 'string' ? message.msg_id : undefined;
             const actions = messageId ? actionsByMessageId.get(messageId) : undefined;
@@ -165,7 +172,8 @@ function isMachineInsertion(message) {
 function isInvalidForkAssistant(message) {
     return message.source === 'optimistic' || message.source === 'error';
 }
-function withoutActions(message) {
+/** Actions are projected per read and never persisted; an unprojected read returns none. */
+export function withoutConversationActions(message) {
     const copy = { ...message };
     delete copy.actions;
     return copy;

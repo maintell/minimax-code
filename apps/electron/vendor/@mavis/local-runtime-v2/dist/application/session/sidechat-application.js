@@ -183,7 +183,7 @@ export class SideChatApplication {
             });
         if (req.turnId && isServerOwnedTurnId(req.turnId))
             throw new AppError(400, 'local_turn_id_reserved', 'The requested Turn identity is reserved for an internal workflow.');
-        const reviewError = await reviewAdmissionError(req, (id) => this.options.sessions.get(id));
+        const reviewError = reviewAdmissionError(req);
         if (reviewError)
             throw reviewError;
         const prepared = await toDirectSendInput({ ...req, id: pending.sessionId, turnId: pending.firstTurnId }, this.options.registration);

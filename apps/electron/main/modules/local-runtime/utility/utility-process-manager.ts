@@ -65,6 +65,7 @@ const BOOTSTRAP_STALL_TIMEOUT_MS = 600000;
 const DEFAULT_MAX_BACKOFF_MS = 10000;
 const DEFAULT_STABLE_UPTIME_MS = 30000;
 const DEFAULT_AUTH_ROTATION_TIMEOUT_MS = 30000;
+const BUNNY_POLICY_TIMEOUT_MS = 10000;
 const DEFAULT_FLUSH_LOGS_TIMEOUT_MS = 3000;
 const DEFAULT_RUNTIME_HEALTH_TIMEOUT_MS = 45000;
 const DEFAULT_MEMORY_PRESSURE_THRESHOLD = 0.8;
@@ -781,13 +782,42 @@ export class LocalRuntimeUtilityProcessManager {
     setBunnyPolicy(policy) {
         const state = this.state;
         if (state.phase !== 'starting' && state.phase !== 'ready')
+            return Promise.resolve(false);
+        this.settleBunnyPolicy(false);
+        const requestId = randomUUID();
+        const message = { type: 'runtime-bunny-policy', requestId, policy };
+        if (state.phase === 'starting') {
+            // The child can queue this update while it starts. The window retries when it is ready.
+            try {
+                state.child.postMessage(message);
+            }
+            catch {
+                (this.options.logger ?? noopLogger).warn('[UtilityRuntime] Bunny policy post failed');
+            }
+            return Promise.resolve(false);
+        }
+        return new Promise((resolve) => {
+            this.pendingBunnyPolicy = {
+                requestId,
+                child: state.child,
+                resolve,
+                timeout: setTimeout(() => this.settleBunnyPolicy(false), BUNNY_POLICY_TIMEOUT_MS),
+            };
+            try {
+                state.child.postMessage(message);
+            }
+            catch {
+                this.settleBunnyPolicy(false);
+            }
+        });
+    }
+    settleBunnyPolicy(applied) {
+        const pending = this.pendingBunnyPolicy;
+        if (!pending)
             return;
-        try {
-            state.child.postMessage({ type: 'runtime-bunny-policy', policy });
-        }
-        catch {
-            (this.options.logger ?? noopLogger).warn('[UtilityRuntime] Bunny policy post failed');
-        }
+        clearTimeout(pending.timeout);
+        this.pendingBunnyPolicy = undefined;
+        pending.resolve(applied);
     }
     setPromptSuggestionPolicy(policy) {
         const state = this.state;
@@ -1182,6 +1212,8 @@ export class LocalRuntimeUtilityProcessManager {
             return { status: 'exited' };
         const child = state.child;
         this.state = { phase: 'stopping', child, startupToken: state.startupToken };
+        if (this.pendingBunnyPolicy?.child === child)
+            this.settleBunnyPolicy(false);
         this.releaseChildCapabilities(child);
         const graceMs = this.options.drainGraceMs ?? DEFAULT_DRAIN_GRACE_MS;
         const logger = this.options.logger ?? noopLogger;
@@ -1259,6 +1291,8 @@ export class LocalRuntimeUtilityProcessManager {
     quarantineChild(child, startupToken, options) {
         const logger = this.options.logger ?? noopLogger;
         this.rejectAuthRotationsForChild(child, 'utility stopped before auth rotation completed');
+        if (this.pendingBunnyPolicy?.child === child)
+            this.settleBunnyPolicy(false);
         this.settleLogFlushesForChild(child);
         this.releaseChildCapabilities(child);
         // A killed child whose exit is never confirmed must not keep the computer
@@ -1712,6 +1746,12 @@ export class LocalRuntimeUtilityProcessManager {
                 this.completeAuthRotation(raw.requestId, child);
                 return;
             }
+            if (raw.type === 'runtime-bunny-policy-applied') {
+                const pending = this.pendingBunnyPolicy;
+                if (pending?.child === child && pending.requestId === raw.requestId)
+                    this.settleBunnyPolicy(true);
+                return;
+            }
             if (raw.type === 'runtime-logs-flushed') {
                 this.settleLogFlush(raw.requestId, true, child);
                 return;
@@ -1846,6 +1886,8 @@ export class LocalRuntimeUtilityProcessManager {
             this.clearRuntimeHealthWatchdog(child);
             this.releaseChildCapabilities(child);
             this.rejectAuthRotationsForChild(child, 'utility exited before auth rotation completed');
+            if (this.pendingBunnyPolicy?.child === child)
+                this.settleBunnyPolicy(false);
             this.settleLogFlushesForChild(child);
             // Snapshot BEFORE any mutation: the prior phase decides the branch and
             // (for 'ready') carries the per-child readyAt the stability check needs.

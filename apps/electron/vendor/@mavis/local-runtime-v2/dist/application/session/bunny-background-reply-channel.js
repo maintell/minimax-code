@@ -1,4 +1,5 @@
 import { isBunnyAgentName } from '@mavis/shared/agent-avatar';
+import { resolveAssignmentReplyRoute, resolveWakeReplyRoute, } from '../../service/channel-system/index.js';
 import { readOriginChannel, } from '../../service/session-system/index.js';
 /**
  * The IM chat the background tasks Bunny's main conversation started were started from:
@@ -49,13 +50,21 @@ async function taskAddress(ports, ownerSessionId, task) {
     const parentTurnId = task.metadata?.['parentTurnId'];
     if (typeof parentTurnId !== 'string' || !parentTurnId)
         return undefined;
-    return channelAddress(await ports.messages.resolveTurnSource(ownerSessionId, parentTurnId));
+    const continuedFromTurnId = task.metadata?.['continuedFromTurnId'];
+    const sourceTurnId = typeof continuedFromTurnId === 'string' && continuedFromTurnId
+        ? continuedFromTurnId
+        : parentTurnId;
+    return channelAddress(await ports.messages.resolveTurnSource(ownerSessionId, sourceTurnId));
 }
 function channelAddress(source) {
-    if (!source?.source?.startsWith('channel:') || !source.sourceContext)
+    if (!source?.source || !source.sourceContext)
         return undefined;
-    const nested = source.sourceContext['channelContext'];
-    return readOriginChannel(typeof nested === 'object' && nested !== null ? nested : source.sourceContext);
+    if (source.source.startsWith('channel:')) {
+        const nested = source.sourceContext['channelContext'];
+        return readOriginChannel(typeof nested === 'object' && nested !== null ? nested : source.sourceContext);
+    }
+    const stored = { source: source.source, sourceContext: source.sourceContext };
+    return readOriginChannel(resolveAssignmentReplyRoute(stored) ?? resolveWakeReplyRoute(stored));
 }
 /**
  * Same CHAT, ignoring which message started the task. `sourceMessageId` is

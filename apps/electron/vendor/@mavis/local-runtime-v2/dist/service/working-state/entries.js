@@ -1,7 +1,12 @@
-import { and, asc, eq, max } from 'drizzle-orm';
+import { and, asc, eq, isNotNull, isNull, max } from 'drizzle-orm';
 import { bunnySpaces, bunnyWorkingStateEntries as workingStateEntries, bunnyWorkingStateEvents as workingStateEvents, } from '../../infra/db/schema/bunny-store.js';
 import { WORKING_STATE_KINDS, WorkingStateError, } from './contracts.js';
 import { renderGlobalConstraintExcerpt } from './render.js';
+/**
+ * Rows a late review refusal has not hidden. A hidden row stays in the table (the local backup
+ * keeps it) but is never injected, listed, read or acted on again.
+ */
+export const visibleWorkingStateEntry = isNull(workingStateEntries.reviewHiddenAtMs);
 const MAX_TEXT = 4000;
 export function invalid(message) {
     throw new WorkingStateError(400, 'INVALID_ARGUMENTS', message);
@@ -145,16 +150,27 @@ export function readWorkingStateEntries(db, nowMs) {
     return db
         .select()
         .from(workingStateEntries)
+        .where(visibleWorkingStateEntry)
         .orderBy(asc(workingStateEntries.createdAtMs), asc(workingStateEntries.id))
         .all()
         .map((row) => toWorkingStateEntry(row, nowMs));
+}
+/** Entries a late review refusal hid: the delta block tells the model the ones it may have read. */
+export function readWithdrawnWorkingStateEntries(db) {
+    return db
+        .select({ id: workingStateEntries.id, handoffAtMs: workingStateEntries.handoffAtMs })
+        .from(workingStateEntries)
+        .where(isNotNull(workingStateEntries.reviewHiddenAtMs))
+        .orderBy(asc(workingStateEntries.createdAtMs), asc(workingStateEntries.id))
+        .all()
+        .map((row) => ({ id: row.id, carried: row.handoffAtMs !== null }));
 }
 /** The global-constraint lines a Bunny task's execution reminder carries (13.8). */
 export function readGlobalConstraintExcerpt(db, nowMs) {
     return renderGlobalConstraintExcerpt(db
         .select()
         .from(workingStateEntries)
-        .where(and(eq(workingStateEntries.status, 'active'), eq(workingStateEntries.scope, 'global'), eq(workingStateEntries.kind, 'constraint')))
+        .where(and(eq(workingStateEntries.status, 'active'), eq(workingStateEntries.scope, 'global'), eq(workingStateEntries.kind, 'constraint'), visibleWorkingStateEntry))
         .all()
         .map((row) => toWorkingStateEntry(row, nowMs)));
 }
@@ -163,12 +179,23 @@ export function clearWorkingStateLedger(tx) {
     tx.delete(workingStateEvents).run();
     tx.delete(workingStateEntries).run();
 }
-/** Every ledger row and event, for a backup or a diagnostic bundle. */
+/** Every ledger row and event, hidden rows included, for the local backup a reset keeps. */
 export function exportWorkingStateLedger(db) {
     return {
         revision: readWorkingStateRevision(db),
         entries: db.select().from(workingStateEntries).all(),
         events: db.select().from(workingStateEvents).all(),
+    };
+}
+/**
+ * The ledger as a diagnostic bundle carries it off this machine: as in the backup, except that
+ * a hidden row keeps its fields but not its text. Its text is what a review refused.
+ */
+export function reportWorkingStateLedger(db) {
+    const ledger = exportWorkingStateLedger(db);
+    return {
+        ...ledger,
+        entries: ledger.entries.map((row) => row.reviewHiddenAtMs === null ? row : { ...row, text: '', replaces: null, closeNote: null }),
     };
 }
 //# sourceMappingURL=entries.js.map

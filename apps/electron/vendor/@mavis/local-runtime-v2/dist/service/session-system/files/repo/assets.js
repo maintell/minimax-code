@@ -1,9 +1,10 @@
 import { collectMessageAssetItems, getCloudDriveNodeId } from '@mavis/shared/asset-markup';
 import { mkdir, copyFile, lstat, rm, rmdir } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { and, asc, desc, eq, gt, inArray, lt, notExists, or } from 'drizzle-orm';
+import { and, asc, desc, eq, gt, inArray, lt, min, notExists, or } from 'drizzle-orm';
 import { messageRows, newerSessionAssets, sessionAssetIndexState, sessionAssets, } from '../../../../infra/db/schema/messages.js';
 import { decodeDisplayMessage } from '../../messages/repo/codec.js';
+import { SESSION_ASSET_INDEX_VERSION } from '../index-policy.js';
 import { decodeAssetCursor, encodeAssetCursor } from './cursor.js';
 import { markAssetIndexCurrent, reconcileForkDisplayAssets, removeForkDisplayAssets, } from './fork-copy-projection.js';
 export function replaceMessageAssets(db, sessionId, message, nowMs) {
@@ -13,8 +14,11 @@ export function replaceMessageAssets(db, sessionId, message, nowMs) {
     if (message.role !== 'assistant')
         return;
     const content = messageContent(message.dataJson);
-    const wrapperKeys = new Set(collectMessageAssetItems(content, { includeStandaloneMedia: false }).map(assetKey));
-    collectMessageAssetItems(content).forEach((asset, assetIndex) => {
+    const wrapperKeys = new Set(collectMessageAssetItems(content, {
+        includeStandaloneMedia: false,
+        includeDeclaredLinks: true,
+    }).map(assetKey));
+    collectMessageAssetItems(content, { includeDeclaredLinks: true }).forEach((asset, assetIndex) => {
         const key = assetKey(asset);
         if (!key)
             return;
@@ -70,7 +74,7 @@ class DrizzleSessionAssetRepository {
             }
             const state = {
                 sessionId,
-                indexVersion: 1,
+                indexVersion: SESSION_ASSET_INDEX_VERSION,
                 indexedThroughMessageRowId: rows.at(-1)?.id ?? 0,
                 indexedAtMs: nowMs,
                 status: 'ready',
@@ -101,7 +105,20 @@ class DrizzleSessionAssetRepository {
             .all();
         const hasMore = all.length > limit;
         const rows = all.slice(0, limit);
-        const assets = rows.map(assetRecord);
+        const keys = rows.map((row) => row.assetKey);
+        const firstDeliveries = keys.length
+            ? this.options.db
+                .select({ key: sessionAssets.assetKey, at: min(sessionAssets.messageCreatedAtMs) })
+                .from(sessionAssets)
+                .where(and(eq(sessionAssets.sessionId, options.sessionId), inArray(sessionAssets.assetKey, keys)))
+                .groupBy(sessionAssets.assetKey)
+                .all()
+            : [];
+        const firstByKey = new Map(firstDeliveries.map(({ key, at }) => [key, at]));
+        const assets = rows.map((row) => ({
+            ...assetRecord(row),
+            firstDeliveredAtMs: firstByKey.get(row.assetKey) ?? row.messageCreatedAtMs,
+        }));
         return {
             assets,
             hasMore,

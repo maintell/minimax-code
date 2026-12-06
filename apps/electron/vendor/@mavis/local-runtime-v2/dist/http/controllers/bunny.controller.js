@@ -79,8 +79,8 @@ export class BunnyController extends BunnyControllerBase {
         }), { entries: [], revision: 0 });
     }
     addWorkingStateEntry(_context, request) {
-        return this.withWorkingState((ledger) => ({
-            entry: toWorkingStateEntryView(ledger.add({
+        return this.withWorkingState(async (ledger) => ({
+            entry: toWorkingStateEntryView(await ledger.add({
                 kind: request.kind,
                 text: request.text,
                 scope: request.scope,
@@ -90,8 +90,8 @@ export class BunnyController extends BunnyControllerBase {
         }));
     }
     updateWorkingStateEntry(_context, request) {
-        return this.withWorkingState((ledger) => ({
-            entry: toWorkingStateEntryView(ledger.update({
+        return this.withWorkingState(async (ledger) => ({
+            entry: toWorkingStateEntryView(await ledger.update({
                 id: request.id,
                 text: request.text,
                 ...(request.replaces === undefined ? {} : { replaces: request.replaces || null }),
@@ -102,8 +102,8 @@ export class BunnyController extends BunnyControllerBase {
         }));
     }
     closeWorkingStateEntry(_context, request) {
-        return this.withWorkingState((ledger) => ({
-            entry: toWorkingStateEntryView(ledger.close(request.id, request.reason, 'user')),
+        return this.withWorkingState(async (ledger) => ({
+            entry: toWorkingStateEntryView(await ledger.close(request.id, request.reason, 'user')),
         }));
     }
     confirmWorkingStateEntry(_context, request) {
@@ -203,6 +203,18 @@ export class BunnyController extends BunnyControllerBase {
         return this.persisted('BUNNY_UNAVAILABLE', BUNNY_UNAVAILABLE, async () => ({
             mode: await bunny.setPermissionMode(mode),
         }));
+    }
+    async setBunnyModelPreset(_context, request) {
+        if (!request.sessionId?.trim() || typeof request.presetId !== 'string')
+            throw new AppError(400, 'INVALID_ARGUMENTS', 'session_id and preset_id are required');
+        try {
+            return await this.requireBunny().setModelPreset(request.sessionId, request.presetId);
+        }
+        catch (error) {
+            if (error instanceof BunnyTaskModelInvalidError)
+                throw new AppError(400, 'INVALID_ARGUMENTS', error.message);
+            throw error;
+        }
     }
     async setBunnyTaskModel(_context, request) {
         const bunny = this.requireBunny();

@@ -1,5 +1,5 @@
 import { createAssistantMessageEventStream, isContextOverflow, } from '@earendil-works/pi-ai';
-import { isLLMDeterministicRequestRejection, isLLMDeterministicStreamRefusal, isLLMRecoverableStreamInterruption, normalizeLLMError, toLLMMetricErrorKind, toLLMRetryDecision, } from '@mavis/shared/llm-error-classifier';
+import { isLLMDeterministicRequestRejection, isLLMDeterministicStreamRefusal, isLLMRecoverableStreamInterruption, isLLMTransientGatewayError, normalizeLLMError, toLLMMetricErrorKind, toLLMRetryDecision, } from '@mavis/shared/llm-error-classifier';
 import { parseContentReviewError } from './content-review.js';
 import { LLM_PARTIAL_STREAM_RESET } from '../protocol/stream-reset.js';
 import { runWithLLMCallLifecycle, } from './llm-call-lifecycle.js';
@@ -210,7 +210,10 @@ admissionDeadlineAt) {
                     emptyRetry: emptyRetries < replyGuard.emptyRetries && retriesUsed < policy.maxRetries,
                     loopRetry: loopRetries < replyGuard.loopRetries && retriesUsed < policy.maxRetries,
                     ...(attemptDeadlineAt !== undefined ? { deadlineAt: attemptDeadlineAt } : {}),
-                }, { recoverStreamInterruptions: input.recoverPartialStream === true });
+                }, {
+                    recoverStreamInterruptions: input.recoverPartialStream === true,
+                    retryGateway5xx: input.retryGateway5xx === true,
+                });
                 if (options?.signal?.aborted) {
                     if (preflight.kind !== 'committed') {
                         if (requestAttempt > 1)
@@ -1352,7 +1355,11 @@ function recoveringStream(first, firstFacts, recovery) {
                     emptyRetry: false,
                     loopRetry: false,
                     ...(deadlineAt !== undefined ? { deadlineAt } : {}),
-                }, { recoverStreamInterruptions: true, vetoDeterministicRejections: true });
+                }, {
+                    recoverStreamInterruptions: true,
+                    retryGateway5xx: input.retryGateway5xx === true,
+                    vetoDeterministicRejections: true,
+                });
                 if (next.kind === 'committed') {
                     input.networkRecovery?.markReachable(model.baseUrl);
                     await notify(input.observer, event('recovered'));
@@ -1522,12 +1529,20 @@ function failureResult(input) {
             ? { retryable: true, reason: classifiedDecision.reason }
             : // Opt-in hosts also resend a recognised transient stream interruption
                 // that happened before any output reached the consumer. Nothing was
-                // rendered, so this needs no reset frame.
-                input.recoverStreamInterruptions && isLLMRecoverableStreamInterruption(normalized)
+                // rendered, so this needs no reset frame. Guarded by !classifiedDecision.retryable
+                // so errors already retryable under default rules (e.g. 504 timeout, 429/529)
+                // keep their original metric/log reason instead of collapsing to 'network'.
+                !classifiedDecision.retryable &&
+                    input.recoverStreamInterruptions &&
+                    isLLMRecoverableStreamInterruption(normalized)
                     ? { retryable: true, reason: 'network' }
-                    : input.vetoDeterministicRejections && isLLMDeterministicStreamRefusal(normalized)
-                        ? { retryable: false, reason: toLLMMetricErrorKind(normalized.facts) }
-                        : classifiedDecision;
+                    : !classifiedDecision.retryable &&
+                        input.retryGateway5xx &&
+                        isLLMTransientGatewayError(normalized)
+                        ? { retryable: true, reason: 'server_error' }
+                        : input.vetoDeterministicRejections && isLLMDeterministicStreamRefusal(normalized)
+                            ? { retryable: false, reason: toLLMMetricErrorKind(normalized.facts) }
+                            : classifiedDecision;
     if (!decision.retryable) {
         return {
             kind: 'terminal',

@@ -25,6 +25,7 @@ export { messagesCarrySessionId, SESSION_IDENTITY_REMINDER_CUSTOM_TYPE, } from '
 export { BACKGROUND_CADENCE_REMINDER_CUSTOM_TYPE, isBackgroundTaskReadSettlement, parseBackgroundTaskDeliveryOrigin, parseBackgroundTaskOriginMetadata, readBackgroundTaskOriginMetadata, } from './agent-host/contracts.js';
 export {} from './agent-host/execution/contracts.js';
 export { escapeQuotedTags } from './agent-host/execution/model-hooks/system-reminder-tags.js';
+export { isAbandonedStreamClosingMessage } from '@mavis/agent-core/protocol';
 export { isFinalResponse } from './agent-host/execution/model-hooks/product-request-hooks.js';
 export { McpToolResultHistoryExternalizer, } from './agent-host/execution/mcp-tool-result-history-externalizer.js';
 export { isModelOutputReviewed, } from './agent-host/execution/turn-execution-policy.js';

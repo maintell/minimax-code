@@ -53,6 +53,39 @@ export function resolveWakeReplyRoute(input) {
     });
 }
 /**
+ * The IM chat a Turn answers in, whichever way that Turn was started.
+ *
+ * One resolver for the three shapes a reply address arrives in, so a caller never
+ * has to know whether the Turn was an inbound IM message (`channel:*`), a Bunny
+ * report-back / verdict wake (`communication`), or a schedule / background-task wake
+ * (`cron`, `background-task`). Each of those is already parsed by the rules above;
+ * this only picks the first that yields an address, in the order the final-reply
+ * observer uses.
+ */
+export function resolveTurnReplyChannel(input) {
+    return resolveChannelRoute(input) ?? resolveAssignmentReplyRoute(input) ?? resolveWakeReplyRoute(input);
+}
+/**
+ * Whether a notification and a running Turn belong to the SAME chat, so the
+ * notification may join that Turn.
+ *
+ * Two desktop Turns (neither carries an address) are the same chat: there is no IM
+ * reply to misroute. Every other pair must agree on platform, client, chat and
+ * thread — a blank thread id and an absent one are the same thread, as everywhere
+ * else here. One side addressed and the other not is NEVER the same chat: that is
+ * exactly the case where one chat's completion would otherwise be answered inside
+ * another chat's running Turn, and that whole Turn's reply would go to the wrong
+ * chat.
+ */
+export function sameReplyChannel(left, right) {
+    if (!left || !right)
+        return left === undefined && right === undefined;
+    return (left.platform === right.platform &&
+        left.clientName === right.clientName &&
+        left.chatId === right.chatId &&
+        (left.threadId ?? '') === (right.threadId ?? ''));
+}
+/**
  * The fields a reply address a Bunny Turn carries is missing, when it carries
  * one that cannot be sent to; undefined when it carries none or a complete one.
  * A stored address may lack the sender (the store keeps it optional), but the

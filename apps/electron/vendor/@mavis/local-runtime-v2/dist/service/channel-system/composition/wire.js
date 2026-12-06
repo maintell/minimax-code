@@ -381,6 +381,7 @@ function buildChannelApisInput(scope) {
             : {}),
         ownerStore: scope.channelOwnerStore,
         accessControlStore: scope.channelAccessControlStore,
+        taskExtraReminderFor: (clientId) => scope.channelBridgeInfra.bindingStore.getExplicitTaskExtraReminder(clientId),
         makeId: input.makeId,
         adapterRegistry: scope.channelBridgeInfra.adapterRegistry,
         preflightInbound: (preflightInput) => channelRunner.preflightInbound(preflightInput),

@@ -1,6 +1,7 @@
 import { logger } from '@mavis/shared/local-runtime-logging/logger';
 import { isTerminalTaskStatus, } from '@mavis/background-task/local';
 import { isBackgroundTaskAdmittedHere } from './lifecycle.js';
+import { persistStoppedTaskDelivery } from '../state/delivery-deferral.js';
 import { collectCascadeTargets, collectReadSubagents, readChildSessionId, readSubTurnId, scopeToOwnerTurn, } from './session-cascade-targets.js';
 import { applyRootStopPolicy } from './user-stop-policy.js';
 /** Deeper nesting than this is pathological; stop descending and say so. */
@@ -158,7 +159,7 @@ async function stopOneTarget(input) {
     // awaits `stopRuntime`, which aborts the child Turn; once that returns the child
     // can spawn nothing more, so the sweep that follows sees its complete output.
     // Sweeping first would race a still-running child that keeps spawning work.
-    const settledStatus = await stopWithTimeout(host, task, reason);
+    const settledStatus = await stopWithTimeout(host, task, reason, Boolean(ctx.onTargets));
     recordCascadeMetric(host, 'cascade_stopped');
     await sweepChildSession({ host, parent: task, childSessionId, reason, ctx });
     return describe(task, settledStatus);
@@ -172,6 +173,8 @@ async function stopOneTarget(input) {
  */
 async function handleTerminalTarget(input) {
     const { host, task, childSessionId, reason, ctx } = input;
+    if (ctx.onTargets)
+        await persistStoppedTaskDelivery(task, host.backgroundTaskService);
     logCascade(input.event, {
         sessionId: task.ownerSessionId,
         taskId: task.taskId,
@@ -255,7 +258,7 @@ async function sweepChildSession(input) {
         });
     }
 }
-async function stopWithTimeout(host, task, reason) {
+async function stopWithTimeout(host, task, reason, suppressDelivery) {
     let timer;
     const timedOut = Symbol('cascade-stop-timeout');
     try {
@@ -279,6 +282,9 @@ async function stopWithTimeout(host, task, reason) {
         // `succeeded`, and reporting it as canceled would be wrong.
         const settled = (await host.backgroundTaskService.get(task.taskId)) ?? outcome;
         const status = settled?.status;
+        if (suppressDelivery && settled && (isTerminalTaskStatus(settled.status) || settled.status === 'stopping')) {
+            await persistStoppedTaskDelivery(settled, host.backgroundTaskService);
+        }
         if (status && isTerminalTaskStatus(status)) {
             logCascade('cascade_stopped', {
                 sessionId: task.ownerSessionId,

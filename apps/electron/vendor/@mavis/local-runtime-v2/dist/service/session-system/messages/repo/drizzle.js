@@ -2,8 +2,10 @@ import { and, asc, desc, eq, gt, gte, inArray, lt, lte, or, placeholder, sql } f
 import { MsgType } from '@mavis/agent-core/protocol/agent-message';
 import { runWithWriteLock, WriteLockWaitAbortedError, } from '../../../../infra/db/write-transaction.js';
 import { legacyMessages, messageRowMigrations, messageRows, sessionAssetIndexState, sessionAssets, } from '../../../../infra/db/schema/messages.js';
+import { SESSION_ASSET_INDEX_VERSION } from '../../files/index-policy.js';
 import { replaceMessageAssets } from '../asset-index.js';
 import { decodeDisplayMessage, decodeMessageSource, normalizeDisplayMessage } from './codec.js';
+import { readFromTurnStart } from './turn-start.js';
 import { MessageDataCorruptionError, MessageWriteWaitAbortedError, UNDELIVERED_USER_MESSAGE_KIND, UserMessageCommitAdmissionError, UserMessageCommitConflictError, } from './contract.js';
 import { ensureMessageRowsReadyInTransaction } from './readiness.js';
 import { syncMessageSourceProjection } from './source-projection.js';
@@ -113,6 +115,11 @@ class DrizzleMessageRepository {
             turnReads.set(db, query);
         }
         return query.all({ sessionId, turnId }).map(decodeDisplayMessage);
+    }
+    async listFromTurnStart(sessionId, fromMessageId, throughMessageId) {
+        this.ensureReady(sessionId);
+        const rowId = (messageId) => messageId ? this.messageRowId(sessionId, messageId) : undefined;
+        return readFromTurnStart(this.options.db, sessionId, rowId(fromMessageId), rowId(throughMessageId));
     }
     async listRecent(sessionId, options) {
         if (!Number.isFinite(options.limit) || options.limit <= 0)
@@ -682,7 +689,7 @@ class DrizzleMessageRepository {
             .get()?.id ?? 0;
         const state = {
             sessionId,
-            indexVersion: 1,
+            indexVersion: SESSION_ASSET_INDEX_VERSION,
             indexedThroughMessageRowId: latestRowId,
             indexedAtMs: this.nowMs(),
             status: 'ready',

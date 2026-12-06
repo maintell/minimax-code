@@ -134,7 +134,7 @@ function ledgerLines(entries) {
         return [SEGMENT_NONE];
     return entries.map((entry) => `- id=${entry.id} kind=${entry.kind} scope=${entry.scope}: ${oneLine(entry.text, 400)}`);
 }
-function oneLine(text, maxChars) {
+function oneLine(text, maxChars = text.length) {
     const flat = text.replace(/\s+/gu, ' ').trim();
     return flat.length <= maxChars ? flat : `${flat.slice(0, maxChars - 1)}…`;
 }
@@ -143,10 +143,11 @@ function oneLine(text, maxChars) {
 export const REPORT_DIGEST_UNKNOWN_TASK = '未知任务';
 /** A delivered task report reduced to one line: the task, then its card conclusion or status. */
 export function reportDigestLine(report) {
-    return [
+    const line = [
         `回传：任务 ${report.task}${report.title ? `（${report.title}）` : ''}`,
         report.conclusion ? `卡片结论：${report.conclusion}` : `状态：${report.status}`,
     ].join('，');
+    return oneLine(line);
 }
 // The handoff header (turn-system/compaction/segment/algorithm/handoff-header.ts).
 export const HANDOFF_SUMMARY_CUT_NOTE = '（交接摘要超出份额，这里的内容已截断；细节用 conversation_search 查找。）';

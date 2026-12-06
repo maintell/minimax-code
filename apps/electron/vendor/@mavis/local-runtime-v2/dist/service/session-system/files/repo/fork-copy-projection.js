@@ -1,5 +1,6 @@
 import { collectMessageAssetItems } from '@mavis/shared/asset-markup';
 import { and, desc, eq } from 'drizzle-orm';
+import { SESSION_ASSET_INDEX_VERSION } from '../index-policy.js';
 import { messageRows, sessionAssetIndexState } from '../../../../infra/db/schema/messages.js';
 export function reconcileForkDisplayAssets(db, targetSessionId, outcomes) {
     const byMessage = new Map();
@@ -52,7 +53,7 @@ export function markAssetIndexCurrent(db, sessionId, indexedAtMs) {
         .get()?.id ?? 0;
     const state = {
         sessionId,
-        indexVersion: 1,
+        indexVersion: SESSION_ASSET_INDEX_VERSION,
         indexedThroughMessageRowId: latestRowId,
         indexedAtMs,
         status: 'ready',

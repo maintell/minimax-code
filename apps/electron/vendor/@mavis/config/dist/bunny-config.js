@@ -59,6 +59,8 @@ export function parseBunnyRemotePolicy(raw, warn = defaultWarn) {
     }
     const record = raw;
     const policy = {};
+    if (record.defaultModelPresetPending === true)
+        policy.defaultModelPresetPending = true;
     const forceDisabled = record.force_disabled ?? record.forceDisabled;
     if (typeof forceDisabled === 'boolean')
         policy.forceDisabled = forceDisabled;
@@ -94,7 +96,51 @@ export function parseBunnyRemotePolicy(raw, warn = defaultWarn) {
     const defaultTaskModel = parseModelDefault(record.default_task_model ?? record.defaultTaskModel, 'default_task_model', warn);
     if (defaultTaskModel)
         policy.defaultTaskModel = defaultTaskModel;
+    const presets = record.model_presets ?? record.modelPresets;
+    if (Array.isArray(presets)) {
+        policy.modelPresets = [];
+        for (const entry of presets) {
+            if (!entry ||
+                typeof entry.id !== 'string' ||
+                !entry.id.trim() ||
+                policy.modelPresets.some((p) => p.id === entry.id) ||
+                typeof entry.labels?.en !== 'string' ||
+                !entry.labels.en.trim() ||
+                typeof entry.labels?.['zh-Hans'] !== 'string' ||
+                !entry.labels['zh-Hans'].trim()) {
+                warn('Invalid or duplicate Bunny model preset; ignoring it');
+                continue;
+            }
+            let valid = true;
+            const onWarning = (message) => {
+                valid = false;
+                warn(message);
+            };
+            const coordinator = parseModelDefault(entry.coordinator, 'model_presets.coordinator', onWarning);
+            const task = parseModelDefault(entry.task, 'model_presets.task', onWarning);
+            if (valid && coordinator && task) {
+                policy.modelPresets.push({
+                    id: entry.id,
+                    labels: { en: entry.labels.en, 'zh-Hans': entry.labels['zh-Hans'] },
+                    coordinator: resolvePresetModelId(coordinator, record.model_id_overrides, warn),
+                    task: resolvePresetModelId(task, record.model_id_overrides, warn),
+                });
+            }
+        }
+        const id = record.default_model_preset_id ?? record.defaultModelPresetId;
+        if (typeof id === 'string' && policy.modelPresets.some((p) => p.id === id))
+            policy.defaultModelPresetId = id;
+    }
     return policy;
+}
+function resolvePresetModelId(choice, overrides, warn) {
+    if (!overrides || typeof overrides !== 'object' || !Object.hasOwn(overrides, choice.model))
+        return choice;
+    const target = overrides[choice.model];
+    if (typeof target === 'string' && /^[^/\s]+\/[^\s]+$/u.test(target))
+        return { ...choice, model: target };
+    warn('Invalid Bunny model ID override; keeping the configured model');
+    return choice;
 }
 /**
  * The largest context window Apollo may name, the same bound the managed model application puts on
@@ -254,33 +300,41 @@ export function isBunnyMemoryEnabledInConfig(config) {
     return isBunnyEnabledInConfig(config) && config?.bunny?.memory?.enabled === true;
 }
 /**
- * Whether Bunny's async review gate is on for this config.
+ * Whether Bunny's main conversation gets the read-only helper sub-agents (`explore` / `verifier`
+ * via foreground `task`).
+ *
+ * On unless config.yaml sets `bunny.helperAgents: false`, so Bunny verifies through a sub-agent by
+ * default instead of dispatching a separate review assignment.
+ */
+export function isBunnyHelperAgentsEnabledInConfig(config) {
+    return config?.bunny?.helperAgents !== false;
+}
+/**
+ * Whether Bunny's async review-assignment gate is on for this config.
  *
  * The one reader of `bunny.verdictGate`, for the same reason
  * {@link isBunnyMemoryEnabledInConfig} is the one reader of `bunny.memory`: the switch is read
  * from three places that hold three different views of the config (the model-system view does
  * not declare `bunny` at all), and a gate that reads as off in one of them while the prompt and
- * the tool annotations still read as on is worse than no gate.
+ * the tool surface still read as on is worse than no gate.
  *
- * On unless config.yaml says otherwise, so a colleague who installs the build gets the review
- * path without editing anything — which is what shipping it is for. Only an explicit `false`
- * turns it off, so `bunny.verdictGate: false` is the single way to opt out and every other value
- * reads as on: absent, a config written before the switch existed, and a malformed one the parser
- * drops rather than keeping.
+ * Off unless config.yaml explicitly sets `bunny.verdictGate: true`, so dispatching a separate
+ * `review_of` assignment for verification stays disabled by default while the underlying verdict
+ * implementation remains available behind the switch.
  */
 export function isBunnyVerdictGateEnabledInConfig(config) {
-    return config?.bunny?.verdictGate !== false;
+    return config?.bunny?.verdictGate === true;
 }
 /**
  * The switches config.yaml sets for Bunny's prompt: the read-only helper paragraphs
- * (`bunny.helperAgents`, off unless turned on), the memory paragraphs
+ * ({@link isBunnyHelperAgentsEnabledInConfig}), the memory paragraphs
  * ({@link isBunnyMemoryEnabledInConfig}) and the review-dispatch paragraphs
  * ({@link isBunnyVerdictGateEnabledInConfig}). The one rule both Bunny's profile and the fork
  * page's prompt swap read, so a rendering the fork page makes is what Bunny would send now.
  */
 export function bunnyPromptSwitchesInConfig(config) {
     return {
-        bunnyHelperAgents: config?.bunny?.helperAgents === true,
+        bunnyHelperAgents: isBunnyHelperAgentsEnabledInConfig(config),
         bunnyMemory: isBunnyMemoryEnabledInConfig(config),
         bunnyVerdictGate: isBunnyVerdictGateEnabledInConfig(config),
     };

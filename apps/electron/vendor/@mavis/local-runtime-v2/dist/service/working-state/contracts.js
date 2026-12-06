@@ -17,6 +17,8 @@ export const GLOBAL_CONSTRAINT_EXCERPT_TOKENS = 500;
  * to this many tokens (dogfood fixes spec 8.4).
  */
 export const FULL_BLOCK_LEDGER_TOKENS = 2_500;
+/** The drop reason of an operation whose stored text a pre-write content review refused. */
+export const WORKING_STATE_REVIEW_DROP = 'content-review';
 export class WorkingStateError extends Error {
     status;
     code;

@@ -48,6 +48,7 @@ export async function prepareConclusion(ports, item) {
             summary,
             // Carried through rather than re-derived: only the caller knows whether the user asked.
             ...(item.userAskedRecheck === true ? { userAskedRecheck: true } : {}),
+            ...(item.deliverables ? { deliverables: [...item.deliverables] } : {}),
         },
         summaryItem: {
             sessionId: task.sessionId,

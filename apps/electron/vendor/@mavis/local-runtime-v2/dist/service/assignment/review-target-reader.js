@@ -1,20 +1,5 @@
-/**
- * Reads a `<review-target>` off the task a dispatch asks to review.
- *
- * Nothing here is written by a model: every field comes from the checked task's own stored
- * state, so the reviewer reads what the task really recorded instead of a hand-copied version.
- *
- * `user_selection_refs` is read back out of the dispatching turn's stored user input. The
- * structured anchors behind a chat-stream reference live only in the UI's localStorage
- * (`packages/ui/src/store/chat-stream-selection-context.ts`), and the UI→runtime send path
- * carries one plain string (`packages/ui/src/components/layout/ChatPanel/composer/
- * useChatSendFlow.ts` sends `transportContent` as `content`; the runtime commits it verbatim as
- * the user row's `msg_content`). The reference block that string carries does spell out the
- * referenced message ID, so the refs are parsed from the stored text rather than from a new
- * column: that needs no change to the send contract, the commit contract, the message row or
- * any of its producers, and it reads references a message was already sent with.
- */
-import { finalReply, lastReply } from './orchestration/report.service.js';
+import { finalReply } from './text-review/report-reply.js';
+import { lastReply, replyRefused } from './text-review/task-text.js';
 /** How far back this turn's user input is looked for when the dispatch names no Turn. */
 const INPUT_LOOKBACK_MESSAGES = 20;
 /**
@@ -34,13 +19,36 @@ export async function readReviewTarget(sources, input) {
         ...(reportKey ? { reportKey } : {}),
         ...(assignment?.goal ? { goal: assignment.goal } : {}),
         ...(assignment?.doneWhen?.length ? { doneWhen: assignment.doneWhen } : {}),
-        ...(materials.reply.length ? { finalReply: materials.reply } : {}),
-        ...(materials.files?.length
-            ? { files: [...new Set(materials.files.map((file) => file.path))] }
-            : {}),
-        ...(materials.turnId ? { roundTurnId: materials.turnId } : {}),
-        ...(materials.unavailable ? { materialsUnavailable: true } : {}),
+        ...roundFields(materials),
         ...(refs.length ? { userSelectionRefs: refs } : {}),
+    };
+}
+/** The part of the block one round's materials fill; a field with nothing recorded is left out. */
+function roundFields(materials) {
+    return {
+        ...(materials.reply.length ? { finalReply: materials.reply } : {}),
+        ...(materials.withheld ? { replyWithheld: true } : {}),
+        ...roundFiles(materials.files ?? []),
+        ...(materials.turnId ? { roundTurnId: materials.turnId } : {}),
+        // A withheld reply is material the reviewer does not get, so the block says so as well.
+        ...(materials.unavailable || materials.withheld ? { materialsUnavailable: true } : {}),
+    };
+}
+/**
+ * The round's files, grouped by declared role once any of them carries one; a round that
+ * declared no role keeps the single list. Each path once.
+ */
+function roundFiles(files) {
+    const paths = (role) => [
+        ...new Set(files.filter((file) => file.role === role).map((file) => file.path)),
+    ];
+    if (!files.some((file) => file.role))
+        return files.length ? { files: paths() } : {};
+    const unlabeled = paths();
+    return {
+        deliverables: paths('deliverable'),
+        evidence: paths('evidence'),
+        ...(unlabeled.length ? { files: unlabeled } : {}),
     };
 }
 /**
@@ -59,7 +67,7 @@ async function readNamedReport(sources, sessionId, reportKey) {
     if (!turnId || !messages?.length)
         return { reply: [], files: undefined, unavailable: true };
     return {
-        reply: boundReply(messages, sessionId),
+        ...(await boundReply(sources, messages, sessionId)),
         files: await read(() => sources.assets(sessionId, turnId)),
     };
 }
@@ -84,7 +92,7 @@ async function readLatestRound(sources, sessionId) {
         return { reply: [], files: undefined, unavailable: true };
     const messages = await read(() => sources.facts.messages(sessionId, last.turnId));
     return {
-        reply: boundReply(messages ?? [], sessionId),
+        ...(await boundReply(sources, messages ?? [], sessionId)),
         // Delivered files are read with the same round as the reply, never across the Session.
         files: await read(() => sources.assets(sessionId, last.turnId)),
         turnId: last.turnId,
@@ -99,10 +107,17 @@ function reportKeyTurn(sessionId, reportKey) {
     const state = parts[2];
     return turnId && state ? turnId : undefined;
 }
-/** One round's reply, bounded exactly as the task report bounds it. */
-function boundReply(messages, sessionId) {
-    const text = lastReply(messages);
-    return text.trim() ? finalReply(text, sessionId) : [];
+/**
+ * One round's reply, reviewed and bounded exactly as the task report does it. A reply the review
+ * refused is never handed over: the block says so in words for the reviewer, not the notice
+ * Bunny got, which points at a task the reviewer cannot open. The report already reviewed this
+ * text, and the shared gate remembers that verdict.
+ */
+async function boundReply(sources, messages, sessionId) {
+    const raw = lastReply(messages);
+    if (await replyRefused(sources.writeReview?.report, raw))
+        return { reply: [], withheld: true };
+    return { reply: raw.trim() ? finalReply(raw, sessionId) : [] };
 }
 /** The references in the dispatching turn's own input, newest input first. */
 async function readSelectionRefs(sources, input) {

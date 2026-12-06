@@ -286,18 +286,14 @@ function admitCountedCall(state, call, parent, blockAt) {
 function recordAdmittedOutput(state, call) {
     if (call.name === SEND_TO_USER_TOOL) {
         state.sendToUserCalls += 1;
-        if (!call.parentId && hasDeliveryContent(call.args))
+        if (!call.parentId && readSendToUserDelivery(call.args)) {
             state.pendingDeliveries.add(call.id);
+        }
     }
     if (call.name === TASK_CARD_TOOL) {
         state.taskCardCalls += 1;
         state.pendingSummaries.add(call.id);
     }
-}
-function hasDeliveryContent(args) {
-    if (typeof args !== 'object' || args === null || !('content' in args))
-        return true;
-    return readSendToUserDelivery(args) !== undefined;
 }
 function settleCallOutcome(state, toolCallId, isError) {
     if (state.pendingDeliveries.delete(toolCallId) && !isError)
@@ -378,14 +374,13 @@ async function maybeAskConcludedDelivery(state, event, reviewRound, ctx) {
     // Marked only once the ask is queued: a throw leaves the next exiting step free to ask again.
     state.deliveryFollowUpAsked = true;
 }
-/** What the Turn put in front of the user, counting admitted calls. */
 function visibleOutputOf(state) {
     const sendToUserCalls = state?.sendToUserCalls ?? 0;
     const taskCardCalls = state?.taskCardCalls ?? 0;
     return {
         sendToUserCalls,
         taskCardCalls,
-        hasUserVisibleOutput: sendToUserCalls + taskCardCalls > 0,
+        hasUserVisibleOutput: (state?.deliveredSendToUser ?? 0) > 0 || taskCardCalls > 0,
     };
 }
 /** What the Turn actually delivered and concluded, as its tool results settled. */

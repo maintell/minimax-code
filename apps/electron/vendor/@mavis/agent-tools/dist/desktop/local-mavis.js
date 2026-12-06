@@ -1201,16 +1201,19 @@ async function handleSessionInterrupt(ctx, args, signal) {
 }
 async function handleSessionMessages(ctx, args, signal) {
     const sessionId = resolveSessionId(ctx, args.session_id);
+    const view = sessionMessagesView(args);
     const page = await requireSessionAdapter(ctx).listMessages({
         sessionId,
         ...(args.source ? { source: args.source } : {}),
         ...(args.device_id ? { deviceId: args.device_id } : {}),
         ...(args.limit !== undefined ? { limit: args.limit } : {}),
         ...(args.before ? { before: args.before } : {}),
+        view,
+        ...(ctx.currentSessionId ? { callerSessionId: ctx.currentSessionId } : {}),
     }, signal);
     // Projected here, before the caller serializes and token-counts the response,
     // so a stored multi-megabyte tool result is never copied whole.
-    return success(ctx.command, projectSessionMessagesPage(page, sessionMessagesView(args)));
+    return success(ctx.command, projectSessionMessagesPage(page, view));
 }
 const SESSION_HELP = {
     group: 'session',

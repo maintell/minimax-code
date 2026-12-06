@@ -10,10 +10,11 @@ import { readBunnyAssignedSessionIds } from '../../assignment-tasks/repo/assigne
 import { artifactId, artifactView } from './paths.js';
 import { createImportedArtifacts } from './imports.js';
 import { ArtifactCatalogError } from './errors.js';
-import { readSpaceContext, syncSpaceContextGoal, writeSpaceContext, writeTidiedSpaceContext, } from './space-context.js';
+import { checkTidiedSpaceContext, currentSpaceContext, nextSpaceContextSummary, readSpaceContext, syncSpaceContextGoal, writeSpaceContext, writeTidiedSpaceContext, } from './space-context.js';
 import { LEGACY_DEFAULT_SPACE_ID, SPACE_ARTIFACTS_DIR, SPACE_IMPORTS_DIR, SPACE_STAGING_PREFIX, resolveSpaceDirectory, spaceDirectoryName, spaceStagingDirectory, spacesRoot, trashRoot, } from './space-directory.js';
 import { readSpaceMeta, spaceMetaMatches, spaceMetaOf, unclaimedSpaceDirectories, writeSpaceMeta, writeSpaceMetaIn, } from './space-meta.js';
 import { KeyedOperationQueue } from '../../../../infra/util/keyed-operation-queue.js';
+import { WriteReviewBlockedError, } from '../../../write-review/index.js';
 import { logger } from '../../../../infra/logging/logger.js';
 import { createMainSessionIndex, sweepSessionOrphans, } from '../../sessions/lifecycle/orphan-sweep.js';
 import { spaceChanges, importContents } from './validation.js';
@@ -70,17 +71,23 @@ export class ArtifactLibraryService {
     db;
     bunny;
     dataDir;
-    rootAgents;
+    options;
     /**
      * Every change to a space's directory runs in this queue, one space at a time, so two writes
      * to the same space never interleave their database row and files.
      */
     spaceWrites = new KeyedOperationQueue();
-    constructor(db, bunny, dataDir, rootAgents) {
+    constructor(db, bunny, dataDir, options) {
         this.db = db;
         this.bunny = bunny;
         this.dataDir = dataDir;
-        this.rootAgents = rootAgents;
+        this.options = options;
+    }
+    get rootAgents() {
+        return this.options.rootAgents;
+    }
+    get writeReview() {
+        return this.options.writeReview;
     }
     directory(id) {
         return resolveSpaceDirectory(this.dataDir, id);
@@ -140,11 +147,16 @@ export class ArtifactLibraryService {
         }));
         return { spaces };
     }
-    saveSpace(input) {
+    async saveSpace(input) {
         const id = input.id ?? randomUUID();
+        // A missing item, an invalid field or a taken name gets its own error before any review:
+        // the write could not land anyway, so its text does not leave the process. The review runs
+        // outside the per-space queue, as context.md's does; the queue checks everything again.
+        await this.reviewSpaceText(this.spaceValues(input));
         return this.spaceWrites.run(id, async () => this.saveSpaceNow(id, input));
     }
-    async saveSpaceNow(id, input) {
+    /** The row a save would write, after every local check; throws what the save would throw. */
+    spaceValues(input) {
         const current = input.id ? this.requireSpace(input.id) : undefined;
         const values = spaceChanges(input, current);
         const existing = this.bunny
@@ -154,6 +166,29 @@ export class ArtifactLibraryService {
             .find((space) => space.id !== current?.id && space.name === values.name);
         if (existing)
             throw Object.assign(new ArtifactCatalogError(`Workline already exists: ${existing.id}`, 409), { code: 'WORKLINE_ALREADY_EXISTS', worklineId: existing.id });
+        return { current, values };
+    }
+    /**
+     * Reviews the name and goal a save would store, both at once so the wait is one review; a
+     * refusal names the name first. Text the row already holds is not sent again: an edit of the
+     * colour, the projects or only the other field does not re-review it. An empty goal is not
+     * sent (the gate allows it outright).
+     */
+    async reviewSpaceText({ current, values }) {
+        const review = this.options.itemReview;
+        if (!review)
+            return;
+        const checks = [];
+        if (values.name !== current?.name)
+            checks.push(review.name.assertWritable(values.name, '事项名称'));
+        if (values.objective !== (current?.objective ?? ''))
+            checks.push(review.goal.assertWritable(values.objective, '事项目标'));
+        const refused = (await Promise.allSettled(checks)).find((result) => result.status === 'rejected');
+        if (refused)
+            throw refused.reason;
+    }
+    async saveSpaceNow(id, input) {
+        const { current, values } = this.spaceValues(input);
         const now = Date.now();
         const upsert = () => this.bunny
             .insert(bunnySpaces)
@@ -224,9 +259,20 @@ export class ArtifactLibraryService {
     }
     /**
      * Rewrites `<summary>` (whole, or only the named sections) when `revision` is still current.
-     * `<goal>` is rewritten from the database at the same time and cannot be changed here.
+     * `<goal>` is rewritten from the database at the same time and cannot be changed here. A Turn
+     * stopped while the write is under review (`signal`) writes nothing, as the ledger does.
      */
-    writeContext(input) {
+    async writeContext(input) {
+        this.requireSpace(input.id);
+        // A stale revision gets its 409, and a summary the write would refuse (too long, a stray
+        // tag) its own error, before any review: the write could not land anyway, so its text does
+        // not leave the process. The review then runs outside the per-space queue, so other writes
+        // to this space do not wait on it; the queue below checks again, so nothing written
+        // meanwhile is lost.
+        const current = currentSpaceContext(this.directory(input.id), input);
+        nextSpaceContextSummary(current.summary, input);
+        await this.reviewContext(input);
+        input.signal?.throwIfAborted();
         return this.spaceWrites.run(input.id, async () => {
             const space = this.requireSpace(input.id);
             const directory = this.directory(input.id);
@@ -238,8 +284,37 @@ export class ArtifactLibraryService {
             return { ...written, goal: space.objective, directory };
         });
     }
-    /** Replaces a summary the background tidy rewrote; the replaced one goes to the archive. */
-    tidyContext(input) {
+    /**
+     * Reviews a context.md write before the file is touched, so a refusal leaves it as it was. A
+     * section write reviews each heading and each body on its own, together and with the gate's
+     * cap on reviews in flight, so the wait is about one review rather than one per field; a
+     * refusal names the first refused field in section order and an offset inside it. The sections the write leaves alone were reviewed when written.
+     */
+    async reviewContext(input) {
+        const gate = this.writeReview;
+        if (!gate)
+            return;
+        const fields = input.sections
+            ? input.sections.flatMap((section, k) => [
+                [section.heading, `context.md 第 ${k + 1} 段（标题）`],
+                [section.content, `context.md 第 ${k + 1} 段（正文）`],
+            ])
+            : [[input.summary, '空间 context.md 简报']];
+        await gate.assertAllWritable(fields.map(([text, label]) => ({ text, label })));
+    }
+    /**
+     * Replaces a summary the background tidy rewrote; the replaced one goes to the archive. The
+     * rewrite is model text like any other write, so it passes the same review first, outside the
+     * per-space queue as `writeContext` does: a refusal leaves context.md and the archive as they
+     * were, and the tidy leaves this space for its next window.
+     */
+    async tidyContext(input) {
+        this.requireSpace(input.id);
+        // The same local checks the write runs (revision, length, locked sections, shrink) first:
+        // a candidate they refuse is never sent to the review.
+        const current = currentSpaceContext(this.directory(input.id), input);
+        checkTidiedSpaceContext(current.summary, input.summary);
+        await this.reviewTidied(input);
         return this.spaceWrites.run(input.id, async () => {
             const space = this.requireSpace(input.id);
             const directory = this.directory(input.id);
@@ -251,6 +326,20 @@ export class ArtifactLibraryService {
             });
             return { ...written, goal: space.objective, directory };
         });
+    }
+    /**
+     * The tidy runs outside any Turn and its own warn reaches telemetry only when that is wired,
+     * so a refusal is also logged here: the space and the length, never the text.
+     */
+    async reviewTidied(input) {
+        try {
+            await this.writeReview?.assertWritable(input.summary, '空间 context.md 整理稿');
+        }
+        catch (error) {
+            if (error instanceof WriteReviewBlockedError)
+                logger.warn({ spaceId: input.id, length: input.summary.length }, 'bunny.space_tidy.review_blocked');
+            throw error;
+        }
     }
     /** A failed `<goal>` sync is logged: the database already holds the goal. */
     async syncContextGoal(id, goal, options) {

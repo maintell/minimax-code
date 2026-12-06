@@ -4,6 +4,29 @@ const DEFAULT_ABORT_TIMEOUT_MS = 5_000;
 const DEFAULT_RENEWAL_INTERVAL_MS = 10_000;
 /** Turns ended by force whose late writes are still dropped; older ones have long stopped. */
 const MAX_FORCE_RELEASED_TURNS = 256;
+/** The Desktop Turn control surface one accepted lease gets, over the live entries. */
+function scopedTurnControl(entries, lease, publishWait, discardSteering) {
+    return {
+        setBackgroundTaskWaiting: (waiting) => setBackgroundTaskWaiting(matchingEntry(entries, lease), waiting, publishWait),
+        setComputerUseAvailable: (available) => {
+            const entry = matchingEntry(entries, lease);
+            if (entry?.phase === 'running')
+                entry.computerUseAvailable ??= available;
+        },
+        drainSteering: () => drainSteering(entries, lease),
+        steeringSignal: () => matchingEntry(entries, lease)?.steeringWake.signal,
+        hasPendingUserSteering: () => holdsUserSteering(matchingEntry(entries, lease)),
+        hasPreemptingUserSteering: () => holdsPreemptingUserSteering(matchingEntry(entries, lease)),
+        ackSteering: (messages) => ackSteering(entries, lease, messages),
+        restoreSteering: (messages) => restoreSteering(entries, lease, messages, discardSteering),
+        tryBeginClose: (closeOptions) => tryBeginClose(entries, lease, discardSteering, closeOptions),
+        cancelClose: () => cancelClose(entries, lease),
+        sealAbnormalTerminal: () => sealAbnormalTerminal(entries, lease, discardSteering),
+        openToolResultTail: () => openToolResultTail(entries, lease),
+        closeAndClaimToolResultTail: (toolCallId) => closeAndClaimToolResultTail(entries, lease, toolCallId),
+        ackToolResultTail: (toolCallId) => ackToolResultTail(entries, lease, toolCallId),
+    };
+}
 function publishActiveTurnCount(options, count) {
     try {
         options.onActiveTurnCountChanged?.(count);
@@ -66,6 +89,7 @@ export function createTurnController(options) {
         const released = deferred();
         const entry = {
             turn,
+            ...(input.provenance ? { provenance: input.provenance } : {}),
             abortController,
             released: released.promise,
             resolveReleased: released.resolve,
@@ -115,26 +139,7 @@ export function createTurnController(options) {
         entry.renewalTask = renew(entry);
     }
     function scope(lease) {
-        return {
-            setBackgroundTaskWaiting: (waiting) => setBackgroundTaskWaiting(matchingEntry(entries, lease), waiting, publishWait),
-            setComputerUseAvailable: (available) => {
-                const entry = matchingEntry(entries, lease);
-                if (entry?.phase === 'running')
-                    entry.computerUseAvailable ??= available;
-            },
-            drainSteering: () => drainSteering(entries, lease),
-            steeringSignal: () => matchingEntry(entries, lease)?.steeringWake.signal,
-            hasPendingUserSteering: () => holdsUserSteering(matchingEntry(entries, lease)),
-            hasPreemptingUserSteering: () => holdsPreemptingUserSteering(matchingEntry(entries, lease)),
-            ackSteering: (messages) => ackSteering(entries, lease, messages),
-            restoreSteering: (messages) => restoreSteering(entries, lease, messages, discardSteering),
-            tryBeginClose: (closeOptions) => tryBeginClose(entries, lease, discardSteering, closeOptions),
-            cancelClose: () => cancelClose(entries, lease),
-            sealAbnormalTerminal: () => sealAbnormalTerminal(entries, lease, discardSteering),
-            openToolResultTail: () => openToolResultTail(entries, lease),
-            closeAndClaimToolResultTail: (toolCallId) => closeAndClaimToolResultTail(entries, lease, toolCallId),
-            ackToolResultTail: (toolCallId) => ackToolResultTail(entries, lease, toolCallId),
-        };
+        return scopedTurnControl(entries, lease, publishWait, discardSteering);
     }
     return {
         tryEnterAdmission: () => {
@@ -206,6 +211,7 @@ export function createTurnController(options) {
         },
         isForceReleased: (sessionId, turnId) => forceReleased.has(sessionId, turnId),
         activeTurnId: (sessionId) => entries.get(sessionId)?.turn.turnId,
+        activeTurnProvenance: (sessionId) => entries.get(sessionId)?.provenance,
         close: () => {
             if (closePromise)
                 return closePromise;

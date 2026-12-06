@@ -32,6 +32,12 @@ export function forwardWindowVisibility(window, channel, isMainRenderer) {
     const events = ['minimize', 'restore', 'hide', 'show'];
     for (const event of events)
         window.on(event, send);
+    // A new preload has no previous state, including when reloaded while minimized.
+    const onDocumentReady = () => {
+        lastSent = null;
+        send();
+    };
+    window.webContents.on('dom-ready', onDocumentReady);
     const originals = new Map();
     for (const name of WRAPPED_METHODS) {
         const original = window[name];
@@ -46,6 +52,9 @@ export function forwardWindowVisibility(window, channel, isMainRenderer) {
     return () => {
         if (window.isDestroyed())
             return;
+        if (!window.webContents.isDestroyed()) {
+            window.webContents.removeListener('dom-ready', onDocumentReady);
+        }
         for (const event of events)
             window.removeListener(event, send);
         for (const [name, { original, own }] of originals) {

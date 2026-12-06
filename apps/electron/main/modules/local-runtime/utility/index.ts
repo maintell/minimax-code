@@ -136,7 +136,7 @@ function loadRuntimeTransportModule() {
 }
 /**
  * Serializes renderer lifecycle pushes in manager callback order. Manager
- * callbacks are synchronous, but both delivery paths cross lazy async module
+ * callbacks are synchronous, but delivery paths cross lazy async module
  * boundaries; without one queue a terminal failure can overtake runtime-lost.
  */
 function enqueueRuntimeNotification(label, send) {
@@ -344,6 +344,10 @@ function getManager() {
         probeNetworkReachable: probeNetworkReachableViaMainNet,
         onRuntimeReady: () => {
             runtimeFailReason = null;
+            const registeredHooks = hooks;
+            if (registeredHooks?.broadcastRuntimeReady) {
+                enqueueRuntimeNotification('runtime-ready', () => registeredHooks.broadcastRuntimeReady?.());
+            }
             notifyDataDirRuntimeReady();
             // CUA may finish first while local-runtime is still starting. Reconcile
             // the pending transferred port as soon as the runtime publishes ready;
@@ -605,7 +609,7 @@ export function setUtilityRuntimeAdvisorPolicy(policy) {
     manager?.setAdvisorPolicy(policy);
 }
 export function setUtilityRuntimeBunnyPolicy(policy) {
-    manager?.setBunnyPolicy(policy);
+    return manager?.setBunnyPolicy(policy) ?? Promise.resolve(false);
 }
 export function setUtilityRuntimeToolResultCompactionConfig(config) {
     manager?.setToolResultCompactionConfig(config);

@@ -14,7 +14,7 @@ export function isTrustedWorkspaceCapability(value) {
         typeof value.identity?.dev === 'string' &&
         typeof value.identity?.ino === 'string');
 }
-function validSessionId(value) {
+export function validSessionId(value) {
     return (typeof value === 'string' &&
         value.length > 0 &&
         value.length <= 256 &&
@@ -23,7 +23,7 @@ function validSessionId(value) {
 function validSenderId(value) {
     return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
 }
-async function canonicalDirectory(value) {
+export async function canonicalDirectory(value) {
     if (!value || value.length > 4096 || /[\u0000-\u001f\u007f-\u009f]/u.test(value))
         return null;
     try {

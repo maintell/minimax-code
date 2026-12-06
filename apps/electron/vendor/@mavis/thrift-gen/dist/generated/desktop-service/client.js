@@ -461,6 +461,9 @@ export function createDesktopServiceClient(options) {
         setBunnyPermissionMode(req, callOptions) {
             return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.setBunnyPermissionMode, req, callOptions);
         },
+        setBunnyModelPreset(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.setBunnyModelPreset, req, callOptions);
+        },
         setBunnyTaskModel(req, callOptions) {
             return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.setBunnyTaskModel, req, callOptions);
         },

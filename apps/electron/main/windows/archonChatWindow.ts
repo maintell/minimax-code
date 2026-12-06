@@ -4,7 +4,9 @@
  * Loads the /archon-chat Next.js page (single-tab architecture).
  * Managed by WindowManager as type 'archon', same level as 'main'.
  */
+import { supportsBunnyIsland, BUNNY_ISLAND_FRAME, attachBunnyIsland, bunnyIslandOptions } from "./bunny-island";
 import * as path from "path";
+import { randomUUID } from "node:crypto";
 import { shell } from "electron";
 import { MAIN_WINDOW_WIDTH, MAIN_WINDOW_HEIGHT, MAIN_WINDOW_MIN_WIDTH, MAIN_WINDOW_MIN_HEIGHT, PAGE_URLS, isDev, IPC_CHANNELS } from "../config";
 import { waitForServer } from "../utils";
@@ -32,6 +34,7 @@ export function setPrimaryRendererIncidentHandler(handler) {
  */
 export async function createArchonChatWindow(context) {
     const isMac = process.platform === 'darwin';
+    const islandFrame = supportsBunnyIsland ? `${BUNNY_ISLAND_FRAME}-${randomUUID()}` : undefined;
     // 恢复上次退出时的窗口几何；存档缺失或已越界时回落到默认尺寸并由系统居中。
     const startupState = readMainWindowStartupState();
     const window = createDesktopRendererWindow('main', {
@@ -54,6 +57,7 @@ export async function createArchonChatWindow(context) {
         webPreferences: {
             ...DEFAULT_SECURE_WEB_PREFERENCES,
             webviewTag: true,
+            additionalArguments: islandFrame ? [`--mavis-bunny-island=${islandFrame}`] : [],
             scrollBounce: isMac,
             preload: path.join(__dirname, '..', 'preload.js'),
         },
@@ -190,7 +194,18 @@ export async function createArchonChatWindow(context) {
         }
     });
     // Open external links in default browser
-    window.webContents.setWindowOpenHandler(({ url }) => {
+    window.webContents.on('did-create-window', (child, details) => {
+        if (islandFrame &&
+            details.frameName === islandFrame &&
+            details.url === 'about:blank')
+            attachBunnyIsland(window, child);
+    });
+    window.webContents.setWindowOpenHandler(({ url, frameName }) => {
+        if (frameName.startsWith(BUNNY_ISLAND_FRAME)) {
+            if (frameName !== islandFrame || url !== 'about:blank')
+                return { action: 'deny' };
+            return { action: 'allow', overrideBrowserWindowOptions: bunnyIslandOptions(window) };
+        }
         if (shouldDenyWindowOpen(url)) {
             shell.openExternal(url);
             return { action: 'deny' };

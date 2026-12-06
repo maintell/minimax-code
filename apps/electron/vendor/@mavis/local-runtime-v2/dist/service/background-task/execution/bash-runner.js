@@ -2,6 +2,7 @@ import { settleInBackground } from '../../../infra/async/settle.js';
 import { localBashResultFromError, readBashExecutionOutcome, resolveLocalBashTiming, validateBashCommand, resolveBashDescription, readPermissionExecutionPlan, } from '@mavis/agent-tools/desktop';
 import { createBackgroundTaskId } from '@mavis/background-task/local';
 import { admitBackgroundTask, shutdownBackgroundTasks } from '../control/lifecycle.js';
+import { DELIVERY_REQUESTED_MARK } from '../state/delivery-deferral.js';
 import { logRunnerFailure, managedBashAbortError, raceCompletionWithSoftYield, recordBashMetrics, recordSoftYieldMetric, } from './bash-runner-lifecycle.js';
 import { BackgroundBashOutputWriter } from './bash-output-writer.js';
 import { settleBackgroundBashTask, settleFailedBackgroundBash, withTaskOutputReceipt, } from './bash-task-settlement.js';
@@ -66,6 +67,7 @@ export async function runManagedForegroundLocalBash(input) {
             await input.host.backgroundTaskService.patch(started.taskId, {
                 metadata: {
                     executionMode: 'auto_promoted',
+                    [DELIVERY_REQUESTED_MARK]: true,
                     foregroundSoftYieldMs: input.softYieldMs,
                 },
             });
@@ -160,6 +162,7 @@ async function startAdmittedBackgroundLocalBash(input, controller, admission, ex
                 maxRunMs,
                 timing,
                 executionMode,
+                ...(executionMode === 'explicit_background' ? { [DELIVERY_REQUESTED_MARK]: true } : {}),
             },
         });
         releaseCreation();

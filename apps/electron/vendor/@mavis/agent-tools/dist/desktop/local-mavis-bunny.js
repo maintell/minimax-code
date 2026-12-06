@@ -157,7 +157,7 @@ async function handleContextRead(ctx, args) {
         spaceId: args.space_id,
     }));
 }
-async function handleContextWrite(ctx, args) {
+async function handleContextWrite(ctx, args, signal) {
     const handler = requireHandler(ctx, 'writeSpaceContext', 'Space context is unavailable');
     return success(ctx.command, await handler({
         callerSessionId: requireBunnyCaller(ctx, WORKLINE_CALLER_ERROR),
@@ -165,6 +165,7 @@ async function handleContextWrite(ctx, args) {
         ...(args.summary !== undefined ? { summary: args.summary } : {}),
         ...(args.sections ? { sections: args.sections } : {}),
         revision: args.revision,
+        ...(signal ? { signal } : {}),
     }));
 }
 const TASK_MODEL_CALLER_ERROR = 'Only bunny sessions can manage the task model';

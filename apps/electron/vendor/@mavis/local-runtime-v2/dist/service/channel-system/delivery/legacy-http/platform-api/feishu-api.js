@@ -38,6 +38,7 @@ export class LocalFeishuChannelApi {
     wsStatusProvider;
     wsTransportGate;
     pendingReactionStore;
+    taskExtraReminderFor;
     /** Webhook file + caption pairing; one per Api, like the WS dispatcher's. */
     captions;
     constructor(input) {
@@ -55,6 +56,7 @@ export class LocalFeishuChannelApi {
         this.wsStatusProvider = input.wsStatusProvider;
         this.wsTransportGate = input.wsTransportGate;
         this.pendingReactionStore = input.pendingReactionStore;
+        this.taskExtraReminderFor = input.taskExtraReminderFor;
         this.captions = createFeishuMediaCaptionPairing(input.mediaCaptionWindowMs);
     }
     registerClient(record, senderOptions = {}) {
@@ -71,6 +73,7 @@ export class LocalFeishuChannelApi {
             ...(this.onQuestionnaireRendered
                 ? { onQuestionnaireRendered: this.onQuestionnaireRendered }
                 : {}),
+            resolvePatchReminderEnabled: () => this.taskExtraReminderFor?.(feishuClientId(agentName)),
             clientName: feishuClientId(agentName),
         });
         this.runner.clients.registerExact(client);

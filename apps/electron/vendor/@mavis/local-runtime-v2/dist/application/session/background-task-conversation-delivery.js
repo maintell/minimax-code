@@ -20,8 +20,8 @@ export async function startConversationBackgroundTaskDeliveryTurn(input) {
             ...(holdAtAdmission
                 ? {
                     preDelivery: {
-                        accept: (admission) => {
-                            held = holdAtAdmission(admission);
+                        accept: async (admission) => {
+                            held = await holdAtAdmission(admission);
                             if (held)
                                 throw new BackgroundDeliveryWithheldError(held);
                         },

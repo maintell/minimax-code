@@ -12,7 +12,7 @@
  * occurrences resurface.
  */
 import { collectMessageAssetItems } from '@mavis/shared/asset-markup';
-export const SESSION_ASSET_INDEX_VERSION = 1;
+export const SESSION_ASSET_INDEX_VERSION = 2;
 /**
  * Dedupe key for one asset. Local deliverables always carry a path (the
  * parser fills it even for drive-backed items), so the normalized path is the
@@ -30,10 +30,13 @@ export function computeSessionAssetKey(item) {
  * sources as cloud drive paths (local runtime is not the cloud web path).
  */
 function parseMessageAssetOccurrences(msgContent) {
-    const items = collectMessageAssetItems(msgContent);
+    const items = collectMessageAssetItems(msgContent, { includeDeclaredLinks: true });
     if (items.length === 0)
         return [];
-    const wrapperKeys = new Set(collectMessageAssetItems(msgContent, { includeStandaloneMedia: false }).map((item) => computeSessionAssetKey(item)));
+    const wrapperKeys = new Set(collectMessageAssetItems(msgContent, {
+        includeStandaloneMedia: false,
+        includeDeclaredLinks: true,
+    }).map((item) => computeSessionAssetKey(item)));
     return items.map((item) => ({
         item,
         sourceTag: wrapperKeys.has(computeSessionAssetKey(item)) ? 'deliver-assets' : 'media',

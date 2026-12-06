@@ -1,6 +1,9 @@
 import { isBunnyEnabledInConfig } from '@mavis/config';
 import { composeBunnyWithMemory } from './bunny-memory-composition.js';
 import { startupRecoveryControls } from './runtime-services-lifecycle.js';
+import { composeBunnyVariant } from '../../service/bunny-variant/index.js';
+import { composeBunnyShadow, createBunnyShadowGate } from '../../service/bunny-shadow/index.js';
+import { composeBunnyFirstStep } from '../../service/bunny-first-step/index.js';
 /**
  * Bunny for this run, or Bunny turned off when its store could not be opened.
  *
@@ -39,6 +42,17 @@ export function bunnyCompositionOptions(options, lateBunny) {
         mayCoordinate: lateBunny.mayCoordinate,
         backgroundTasks: backgroundTasks.service,
         bindClosedTaskBackgroundRoute: (route) => backgroundTasks.bindClosedTaskRoute(route),
+    };
+}
+/**
+ * The replay engine, 「先看第一步」 and 影子 Bunny with the gate of their routes. The runtime config
+ * is read for production parity, which closes 影子 Bunny like a production build.
+ */
+export function composeBunnyReplayServices(input) {
+    return {
+        ...composeBunnyFirstStep({ ...input, bunnyVariant: composeBunnyVariant(input).bunnyVariant }),
+        ...composeBunnyShadow(input),
+        bunnyShadowGate: createBunnyShadowGate(input.config),
     };
 }
 //# sourceMappingURL=bunny-availability.js.map

@@ -98,7 +98,8 @@ export const TASK_CLOSURE_LABEL = {
     user_round: '已关闭（用户完成）',
     cancelled: '已取消',
     taken_over: '已关闭（被接手）',
-    stalled: '已关闭（工具调用挂住，保留已产出）',
+    /** The runtime closed a round that made no progress; the user decides how it ends. */
+    stalled: '执行中断（长时间无进展，等用户重试、标记完成或取消）',
 };
 export const TASK_CLOSED_LABEL = '已关闭';
 export const TASK_CATEGORY_LABEL = {
@@ -119,6 +120,11 @@ export const TASK_STATE_LABEL = {
     running: '进行中',
     stalled: '进行中 · 停滞',
     reviewing: '核对中',
+    /**
+     * A round that was stopped and is still open; the row's detail says who stopped it. Not 已结束,
+     * which a task report uses for a round that ran to its end (TASK_REPORT_DONE_STATUS).
+     */
+    stopped: '已中止',
 };
 export function taskRemovedRow(sessionId) {
     return `- [${TASK_CLOSED_LABEL}] ${sessionId}（任务已归档或删除）`;
@@ -233,6 +239,13 @@ export function ledgerHeaderText(entries, truncated) {
 /** The line that stands for ledger entries cut for length, in a header or a full block. */
 export function ledgerOmittedLine(count) {
     return `另有 ${count} 条因篇幅没有列出，用 working_state list 读全。`;
+}
+/**
+ * A compactor entry withdrawn after a late review refusal. Its text is what the review refused,
+ * so the line names only its ID.
+ */
+export function ledgerWithdrawnLine(id) {
+    return `- [${id}] 整理对话时写入的这条约定已撤下（写入后内容审核未通过），不要再按它行事。`;
 }
 /** An entry's line in a state block; a full block lists it as it stands. */
 export function ledgerDeltaLine(entry, full) {

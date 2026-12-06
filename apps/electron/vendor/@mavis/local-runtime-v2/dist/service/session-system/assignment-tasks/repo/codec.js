@@ -83,7 +83,18 @@ function decodeCompletion(row, where, details) {
         ...(details?.completionReReviewed ? { reReviewed: true } : {}),
         ...(row.completionSummary === null ? {} : { summary: row.completionSummary }),
         ...(details?.completionArtifacts ? { artifacts: [...details.completionArtifacts] } : {}),
+        ...(details ? completionRoles(details) : {}),
         ...(details?.successorSessionId ? { successorSessionId: details.successorSessionId } : {}),
+    };
+}
+/** The artifact roles a closure recorded; absent lists mean it recorded none (older data). */
+function completionRoles(details) {
+    return {
+        ...(details.completionDeliverables
+            ? { deliverables: [...details.completionDeliverables] }
+            : {}),
+        ...(details.completionEvidence ? { evidence: [...details.completionEvidence] } : {}),
+        ...(details.completionDeliverablesNamed ? { deliverablesNamed: true } : {}),
     };
 }
 function decodePendingStart(row, where) {
@@ -188,6 +199,7 @@ export function taskDetails(assignment) {
         ...(automatic ? { completionAutomatic: true } : {}),
         ...(reReviewed ? { completionReReviewed: true } : {}),
         ...(artifacts?.length ? { completionArtifacts: [...artifacts] } : {}),
+        ...roleDetails(assignment?.completion),
         ...(successor ? { successorSessionId: successor } : {}),
         ...(reviewError
             ? {
@@ -200,6 +212,13 @@ export function taskDetails(assignment) {
             }
             : {}),
         ...verdictFactsOf(assignment),
+    };
+}
+function roleDetails(completion) {
+    return {
+        ...(completion?.deliverables ? { completionDeliverables: [...completion.deliverables] } : {}),
+        ...(completion?.evidence ? { completionEvidence: [...completion.evidence] } : {}),
+        ...(completion?.deliverablesNamed ? { completionDeliverablesNamed: true } : {}),
     };
 }
 /** Details are always built by {@link taskDetails}, so equal facts serialize the same. */
@@ -224,10 +243,30 @@ function readDetails(value) {
         ...(automatic === true ? { completionAutomatic: true } : {}),
         ...(reReviewed === true ? { completionReReviewed: true } : {}),
         ...(artifacts?.length ? { completionArtifacts: artifacts } : {}),
+        ...readRoleDetails(value),
         ...(typeof successor === 'string' && successor ? { successorSessionId: successor } : {}),
         ...(reviewError === undefined ? {} : { reviewError: readReviewError(reviewError) }),
         ...readVerdictFacts(value),
     };
+}
+function readRoleDetails(value) {
+    const deliverables = readRolePaths(value, 'completionDeliverables');
+    const evidence = readRolePaths(value, 'completionEvidence');
+    const named = Reflect.get(value, 'completionDeliverablesNamed');
+    return {
+        ...(deliverables ? { completionDeliverables: deliverables } : {}),
+        ...(evidence ? { completionEvidence: evidence } : {}),
+        ...(named === true ? { completionDeliverablesNamed: true } : {}),
+    };
+}
+/** A role list may be empty (the closure named none), unlike the artifacts list. */
+function readRolePaths(value, key) {
+    const list = Reflect.get(value, key);
+    if (list === undefined)
+        return undefined;
+    if (!Array.isArray(list) || list.some((item) => typeof item !== 'string' || !item))
+        throw new Error(`task.details_set.${key} is malformed`);
+    return list;
 }
 function readArtifacts(value) {
     if (value === undefined)
@@ -339,14 +378,17 @@ function validateAssignment(assignment) {
     validateOriginChannel(assignment.originChannel);
     if (assignment.pendingStart?.attachments?.some((item) => typeof item !== 'string' || !item.trim()))
         throw new Error('pendingStart.attachments must contain non-empty paths');
-    if (assignment.completion) {
-        requireMember(assignment.completion.state, COMPLETION_STATES, 'completion.state');
-        requireMember(assignment.completion.by, COMPLETION_ACTORS, 'completion.by');
-        if (assignment.completion.reason !== undefined)
-            requireMember(assignment.completion.reason, COMPLETION_REASONS, 'completion.reason');
-        if (assignment.completion.artifacts?.some((item) => typeof item !== 'string' || !item.trim()))
-            throw new Error('completion.artifacts must contain non-empty paths');
-    }
+    if (assignment.completion)
+        validateCompletion(assignment.completion);
+}
+function validateCompletion(completion) {
+    requireMember(completion.state, COMPLETION_STATES, 'completion.state');
+    requireMember(completion.by, COMPLETION_ACTORS, 'completion.by');
+    if (completion.reason !== undefined)
+        requireMember(completion.reason, COMPLETION_REASONS, 'completion.reason');
+    for (const key of ['artifacts', 'deliverables', 'evidence'])
+        if (completion[key]?.some((item) => typeof item !== 'string' || !item.trim()))
+            throw new Error(`completion.${key} must contain non-empty paths`);
 }
 function requireMember(value, allowed, field) {
     if (!allowed.includes(value))

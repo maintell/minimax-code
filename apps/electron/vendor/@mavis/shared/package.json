@@ -65,6 +65,9 @@
     "./bunny-links": {
       "import": "./dist/bunny-links.js"
     },
+    "./bunny-task-report": {
+      "import": "./dist/bunny-task-report.js"
+    },
     "./navigation-text": {
       "import": "./dist/navigation-text.js"
     },
@@ -456,6 +459,9 @@
       ],
       "bunny-links": [
         "src/bunny-links.ts"
+      ],
+      "bunny-task-report": [
+        "src/bunny-task-report.ts"
       ],
       "navigation-text": [
         "src/navigation-text.ts"

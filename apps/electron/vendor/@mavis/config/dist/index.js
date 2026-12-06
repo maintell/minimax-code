@@ -5,7 +5,7 @@ export { parseRunawayGuardOverride, resolveRunawayGuardConfig } from './runaway-
 export { parsePromptSuggestionRemotePolicy, resolveNextStepBoxEnabled, resolvePromptSuggestionEnabled, resolveTaskSuggestionEnabled, withEffectivePromptSuggestion, } from './prompt-suggestion-config.js';
 export { withEffectiveMiniAppSuggestion } from './miniapp-suggestion-config.js';
 export { resolveEffectivePtc } from './effective-ptc.js';
-export { BUNNY_FORCE_DISABLED_EXEMPT_FIELD, getBunnyBuildDefault, getBunnyMissingPolicy, bunnyPromptSwitchesInConfig, getBunnyReleaseBuildDefault, isBunnyEnabledInConfig, isBunnyForceDisabledExempt, isBunnyMemoryEnabledInConfig, isBunnyRolloutTarget, isBunnyVerdictGateEnabledInConfig, parseBunnyRemotePolicy, resolveBunnyEnabled, resolveBunnyEnabledState, withEffectiveBunny, } from './bunny-config.js';
+export { BUNNY_FORCE_DISABLED_EXEMPT_FIELD, getBunnyBuildDefault, getBunnyMissingPolicy, bunnyPromptSwitchesInConfig, getBunnyReleaseBuildDefault, isBunnyEnabledInConfig, isBunnyForceDisabledExempt, isBunnyHelperAgentsEnabledInConfig, isBunnyMemoryEnabledInConfig, isBunnyRolloutTarget, isBunnyVerdictGateEnabledInConfig, parseBunnyRemotePolicy, resolveBunnyEnabled, resolveBunnyEnabledState, withEffectiveBunny, } from './bunny-config.js';
 export { BRAND, DEFAULT_PORT, getConfig, resolvePromptConfig, resetConfig, setLegacyByokProviderMigrationEnabled, setManagedPresetBaseUrlSyncEnabled, getProfile, getDataDir, getConfigPath, detectGitPortInfo, resetGitDetect, resolvePort, getOpenCodePort, OPENCODE_PORT_OFFSET, RUNTIME_ENV_PREFIX, getRuntimeRegion, getRuntimeBuildEnv, allowsManagedMinimaxProviderOverride, isBetaFeatureProdReady, resolveBetaFeature, betaResolutionContextFor, currentBetaResolutionContext, productionBetaResolutionContext, isInternalBuild, isManagedRuntime, getRuntimePresetKey, DEFAULT_MODEL_PRESETS, isProposalEligibleAgent, } from './config.js';
 export { MERGE_REQUESTS_DEFAULTS } from './merge-requests-config.js';
 export { resolveBrowserPtcAutoScreenshot, resolveBrowserReadV2 } from './browser-beta-flags.js';
@@ -37,7 +37,7 @@ export { DEFAULT_SKILLS_CONFIG, parseSkillsConfig, EXTERNAL_SOURCE_KIND_LIST, } 
 export { AGENT_RUNTIME_FRAMEWORKS, DEFAULT_AGENT_RUNTIME_FRAMEWORK, parseAgentRuntimeConfig, parseAgentRuntimeFramework, } from './agent-runtime-config.js';
 export { BROWSER_CONFIG_DEFAULTS, parseBrowserConfig, resolveBrowserCompactInspect, } from './browser-config.js';
 export { TOOL_RESULT_COMPACTION_DEFAULTS, parseToolResultCompactionConfig, } from './tool-result-compaction-config.js';
-export { COMPACTION_CONFIG_DEFAULTS, parseCompactionConfig, } from './compaction-config.js';
+export { COMPACTION_CONFIG_DEFAULTS, parseCompactionConfig } from './compaction-config.js';
 export { LocalModelProviderConfigValidationError, updateLocalCompactionModel, } from './local-model-provider-write.js';
 export { REQUEST_MEDIA_DEFAULTS, parseRequestMediaConfig } from './request-media-config.js';
 export { parseSandboxConfig, getSandboxConfigDefaults, SANDBOX_CONFIG_DEFAULTS, } from './sandbox-config.js';

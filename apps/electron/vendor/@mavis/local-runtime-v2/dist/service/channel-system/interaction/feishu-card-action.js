@@ -3,6 +3,7 @@ import { feishuClientId } from '../transport/feishu/feishu-store.js';
 import { buildQuestionnaireAnsweredCard, buildQuestionnaireExpiredCard, buildQuestionnaireRejectionCard, buildQuestionnaireSubmittedCard, decodeCardAction, extractFormValue, extractQuestionnaireSubmitValue, mapFormValueToAnswers, } from '../transport/feishu/cards/feishu-card.js';
 import { acceptedReplyKeepsAnswerEntry, } from './questionnaire-contracts.js';
 import { answeredElsewhereText, checkOnDesktopText, classifyQuestionnaireAnswerability, questionnaireAnswerRejectionReason, questionnaireRejectionText, resolveQuestionnaireDisplayLanguage, skippedStillAnswerableText, submittedQuestionnaireLabel, unauthorizedInteractiveActionText, } from './questionnaire-display.js';
+import { resolveFeishuCardBotName } from '../transport/feishu/cards/feishu-card-header.js';
 import { buildPermissionResolvedCard, extractPermissionActionValue, } from '../transport/feishu/cards/feishu-permission-card.js';
 import { imLogger as logger } from '@mavis/shared/local-runtime-logging/im-logger';
 export function createFeishuCardActionHandler(input) {
@@ -82,10 +83,12 @@ async function refuseUnauthorizedCardAction(scope) {
         const staleGate = await authorizeStaleQuestionnaireCard(scope, submitValue.requestId);
         if (staleGate)
             return staleGate;
+        const staleClient = scope.source?.clientName ?? scope.input.feishuPlatformAdapter.clientName;
         return staleQuestionnaireSubmitResponse({
             questionnaireStatePort: scope.input.questionnaireStatePort,
             requestId: submitValue.requestId,
             clientName: scope.source?.clientName,
+            botName: resolveActionCardBotName(scope.input.getAdapter(staleClient), staleClient, scope.source ? undefined : scope.input.agentName),
         });
     }
     return unauthorizedCardAction();
@@ -239,7 +242,7 @@ async function evaluatePendingCardAuthorizer(scope) {
  */
 async function staleQuestionnaireSubmitResponse(scope) {
     const { requestId } = scope;
-    const answer = await staleQuestionnaireAnswer(scope.questionnaireStatePort, requestId);
+    const answer = await staleQuestionnaireAnswer(scope.questionnaireStatePort, requestId, scope.botName);
     logger.info({
         requestId,
         // The WS connection's client only: no operator id, no answers and no
@@ -271,16 +274,16 @@ async function staleQuestionnaireSubmitResponse(scope) {
  * are the ones the committed-state projection renders, so a card that outlived
  * its pending morphs exactly like a live one.
  */
-async function staleQuestionnaireAnswer(port, requestId) {
+async function staleQuestionnaireAnswer(port, requestId, botName) {
     const verdict = await classifyQuestionnaireAnswerability({
         requestId,
         ...(port ? { port } : {}),
         canAnswerHere: false,
     });
     if (verdict.kind === 'rejected') {
-        return { text: verdict.text, card: staleCardFor(verdict.reason) };
+        return { text: verdict.text, card: staleCardFor(verdict.reason, botName) };
     }
-    return genericStaleAnswer();
+    return genericStaleAnswer(botName);
 }
 /**
  * The read-only card each refusal reason morphs the clicked card into.
@@ -289,14 +292,14 @@ async function staleQuestionnaireAnswer(port, requestId) {
  * read a title from, which is exactly what the shared mapper's optional
  * `request` is for.
  */
-function staleCardFor(reason) {
-    return buildQuestionnaireRejectionCard(reason);
+function staleCardFor(reason, botName) {
+    return buildQuestionnaireRejectionCard(reason, undefined, botName);
 }
 /** The line and the card that name no state at all. */
-function genericStaleAnswer() {
+function genericStaleAnswer(botName) {
     return {
         text: checkOnDesktopText(),
-        card: buildQuestionnaireRejectionCard('unknown'),
+        card: buildQuestionnaireRejectionCard('unknown', undefined, botName),
     };
 }
 /** SDK v2 wraps operator/context; keep legacy typed open_id callbacks readable too. */
@@ -425,7 +428,7 @@ async function handlePermissionAction(input) {
             logger.warn({ err, requestId, behavior }, 'Feishu permission applyPermissionReply failed');
         }
     }
-    const resolvedCard = buildPermissionResolvedCard(pending.renderable, behavior, input.payload.open_id ?? input.payload.user_id);
+    const resolvedCard = buildPermissionResolvedCard(pending.renderable, behavior, input.payload.open_id ?? input.payload.user_id, resolveActionCardBotName(adapter, pending.clientName));
     await patchResolvedCard(adapter, pending.messageId || input.payload.open_message_id, resolvedCard, requestId);
     return json({
         ok: true,
@@ -518,7 +521,8 @@ async function handleFormSubmit(input) {
  */
 async function rejectUnanswerableSubmit(scope) {
     const { adapter, pending, requestId, verdict } = scope;
-    const card = buildQuestionnaireRejectionCard(verdict.reason, pending.request);
+    const botName = resolveActionCardBotName(adapter, pending.clientName, pending.request.requester?.agentName);
+    const card = buildQuestionnaireRejectionCard(verdict.reason, pending.request, botName);
     await patchSubmittedCard(adapter, pending.messageId, card, requestId);
     logger.info({ requestId, pendingClientName: pending.clientName, reason: verdict.reason }, 'Feishu questionnaire submit rejected by persisted questionnaire state');
     return json({
@@ -616,6 +620,7 @@ async function finishAcceptedOrTerminalSubmit(scope) {
         outcome,
         deferred: scope.deferred,
         request: pending.request,
+        botName: resolveActionCardBotName(adapter, pending.clientName, pending.request.requester?.agentName),
     });
     await patchSubmittedCard(adapter, pending.messageId, presentation.card, requestId);
     return json({
@@ -643,7 +648,7 @@ async function finishAcceptedOrTerminalSubmit(scope) {
 function settledSubmitPresentation(scope) {
     if (scope.outcome.status === 'accepted') {
         return {
-            card: buildQuestionnaireSubmittedCard(scope.request),
+            card: buildQuestionnaireSubmittedCard(scope.request, scope.botName),
             // Same copy as the card's tag and body, so an English runtime can never
             // answer "Submitted" on the card and "已提交" in the toast.
             toast: submittedQuestionnaireLabel(),
@@ -651,19 +656,19 @@ function settledSubmitPresentation(scope) {
     }
     if (scope.deferred) {
         return {
-            card: deferredTerminalCard(scope.deferred, scope.request),
+            card: deferredTerminalCard(scope.deferred, scope.request, scope.botName),
             toast: deferredTerminalText(scope.deferred),
         };
     }
     if (scope.outcome.status === 'terminal' &&
         scope.outcome.code === 'QUESTIONNAIRE_ALREADY_ANSWERED') {
         return {
-            card: buildQuestionnaireAnsweredCard(scope.request),
+            card: buildQuestionnaireAnsweredCard(scope.request, scope.botName),
             toast: answeredElsewhereText(),
         };
     }
     return {
-        card: buildQuestionnaireExpiredCard(scope.request),
+        card: buildQuestionnaireExpiredCard(scope.request, scope.botName),
         toast: '该问卷已处理或已过期',
     };
 }
@@ -674,8 +679,15 @@ function settledSubmitPresentation(scope) {
  * a deferred settle and a click refusal can never disagree about which card a
  * reason earns. Only a real TTL expiry may render the expired card.
  */
-function deferredTerminalCard(deferred, request) {
-    return buildQuestionnaireRejectionCard(deferredRejectionReason(deferred), request);
+function deferredTerminalCard(deferred, request, botName) {
+    return buildQuestionnaireRejectionCard(deferredRejectionReason(deferred), request, botName);
+}
+function resolveActionCardBotName(adapter, clientName, agentName) {
+    return resolveFeishuCardBotName({
+        botName: adapter?.cardBotName,
+        clientName: clientName ?? adapter?.clientName,
+        agentName,
+    });
 }
 /** The ONE classifier, so the deferred card and toast cannot disagree. */
 function deferredRejectionReason(deferred) {

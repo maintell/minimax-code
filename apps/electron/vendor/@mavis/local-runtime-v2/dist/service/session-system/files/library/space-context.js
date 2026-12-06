@@ -179,13 +179,8 @@ export function validateSpaceContextSummary(summary) {
 export function spaceContextNeedsTidy(summary) {
     return summary.length > SPACE_CONTEXT_SUMMARY_SOFT_LIMIT;
 }
-/**
- * Rewrites `<summary>` when `revision` is still current, keeping `<goal>` in step with the
- * database: the whole summary, or only the named sections merged into the current one. The
- * merged result passes the same checks as a whole summary. The caller serializes writes to
- * one space.
- */
-export async function writeSpaceContext(directory, input) {
+/** What is on disk now; throws the conflict a stale `revision` gets. */
+export function currentSpaceContext(directory, input) {
     const current = readSpaceContext(directory);
     if (current.revision !== input.revision)
         throw new SpaceContextConflictError({
@@ -193,10 +188,38 @@ export async function writeSpaceContext(directory, input) {
             current,
             ...(input.sections ? { sections: input.sections.map((section) => section.heading) } : {}),
         });
-    const next = input.sections
-        ? mergeSpaceContextSections(current.summary, input.sections)
-        : input.summary;
-    const summary = validateSpaceContextSummary(next);
+    return current;
+}
+/**
+ * The summary a write would leave, checked: the whole new one, or the named sections merged
+ * into `current`. Throws what the write itself would throw, so a caller can refuse a write
+ * before anything leaves the process.
+ */
+export function nextSpaceContextSummary(current, input) {
+    return validateSpaceContextSummary(input.sections ? mergeSpaceContextSections(current, input.sections) : input.summary);
+}
+/**
+ * The checks a tidied summary must pass against the one it replaces: valid, every locked
+ * section unchanged, and shorter. Returns the summary to write; throws what the write would.
+ */
+export function checkTidiedSpaceContext(current, candidate) {
+    const summary = validateSpaceContextSummary(candidate);
+    for (const heading of SPACE_CONTEXT_LOCKED_SECTIONS)
+        if (spaceContextLockedSection(summary, heading) !== spaceContextLockedSection(current, heading))
+            throw new ArtifactCatalogError(spaceContextLockedSectionChanged(heading));
+    if (summary.length >= current.length)
+        throw new ArtifactCatalogError(spaceContextTidyDidNotShrink(current.length, summary.length));
+    return summary;
+}
+/**
+ * Rewrites `<summary>` when `revision` is still current, keeping `<goal>` in step with the
+ * database: the whole summary, or only the named sections merged into the current one. The
+ * merged result passes the same checks as a whole summary. The caller serializes writes to
+ * one space.
+ */
+export async function writeSpaceContext(directory, input) {
+    const current = currentSpaceContext(directory, input);
+    const summary = nextSpaceContextSummary(current.summary, input);
     await replaceFileAtomically(path.join(directory, SPACE_CONTEXT_FILE), renderSpaceContext(input.goal, summary));
     return {
         revision: spaceContextRevision(summary),
@@ -214,13 +237,7 @@ export async function writeTidiedSpaceContext(directory, input) {
     const current = readSpaceContext(directory);
     if (current.revision !== input.revision)
         throw new SpaceContextConflictError({ providedRevision: input.revision, current });
-    const summary = validateSpaceContextSummary(input.summary);
-    for (const heading of SPACE_CONTEXT_LOCKED_SECTIONS)
-        if (spaceContextLockedSection(summary, heading) !==
-            spaceContextLockedSection(current.summary, heading))
-            throw new ArtifactCatalogError(spaceContextLockedSectionChanged(heading));
-    if (summary.length >= current.summary.length)
-        throw new ArtifactCatalogError(spaceContextTidyDidNotShrink(current.summary.length, summary.length));
+    const summary = checkTidiedSpaceContext(current.summary, input.summary);
     await appendSpaceContextArchive(directory, current.summary, input.nowMs);
     // The user may have edited the file by hand while the archive was written: their text wins.
     const latest = readSpaceContext(directory);

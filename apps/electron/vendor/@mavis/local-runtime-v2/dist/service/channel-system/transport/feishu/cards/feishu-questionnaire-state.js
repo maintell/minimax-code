@@ -1,6 +1,7 @@
 import { isQuestionnaireInterruptedByNewMessage, } from '../../../interaction/questionnaire-contracts.js';
 import { questionnaireAnswerRejectionReason } from '../../../interaction/questionnaire-display.js';
 import { buildQuestionnaireInterruptedSkippedCard, buildQuestionnaireRejectionCard, } from './feishu-card.js';
+import { resolveFeishuCardBotName } from './feishu-card-header.js';
 import { imLogger as logger } from '@mavis/shared/local-runtime-logging/im-logger';
 /**
  * Project a committed `questionnaire.state` onto a rendered card.
@@ -96,7 +97,7 @@ async function projectTerminalState(input, interaction, pending) {
     const morphed = await patchStateCard({
         patchCard: input.patchCard,
         messageId: pending.messageId,
-        card: terminalStateCard(input.state, pending.request, input.answeredAutomatically),
+        card: terminalStateCard(input.state, pending.request, input.answeredAutomatically, pendingCardBotName(pending, input.botName)),
         requestId: input.requestId,
         status: input.state.status,
     });
@@ -126,7 +127,7 @@ async function makeInterruptedCardReadOnly(input, pending) {
     const morphed = await patchStateCard({
         patchCard: input.patchCard,
         messageId: pending.messageId,
-        card: buildQuestionnaireInterruptedSkippedCard(pending.request),
+        card: buildQuestionnaireInterruptedSkippedCard(pending.request, pendingCardBotName(pending, input.botName)),
         requestId: input.requestId,
         status: input.state.status,
     });
@@ -144,9 +145,16 @@ async function makeInterruptedCardReadOnly(input, pending) {
  * the expired card; a superseded / dismissed row gets the card that promises
  * nothing about the state, because nothing here proves a TTL.
  */
-function terminalStateCard(state, request, answeredAutomatically) {
+function terminalStateCard(state, request, answeredAutomatically, botName) {
     const reason = questionnaireAnswerRejectionReason({ state, answeredAutomatically }) ?? 'stale';
-    return buildQuestionnaireRejectionCard(reason, request);
+    return buildQuestionnaireRejectionCard(reason, request, botName);
+}
+function pendingCardBotName(pending, botName) {
+    return resolveFeishuCardBotName({
+        botName,
+        clientName: pending.clientName,
+        agentName: pending.request.requester?.agentName,
+    });
 }
 /**
  * Does `clientName` own the card this pending entry describes?

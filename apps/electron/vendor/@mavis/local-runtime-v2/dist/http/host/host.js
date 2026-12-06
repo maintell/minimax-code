@@ -6,6 +6,7 @@ import { buildOwnerDesktopToolAdapters, buildOwnerSidebarToolsAdapter, ownerName
 import { initializeHostEnvironment, resolveHostIdentityOptions, resolveHostConfigOptions, readTuiWindowsHardSafetyOptOut, resolveHostCapabilityOptions, resolveHostModelResolver, resolveHostShellFamily, } from './host-environment.js';
 import { HostChannelRuntime } from './host-channel-runtime.js';
 import { createChannelQuestionnaireStatePort } from './questionnaire-state-port.js';
+import { forgetDeliveredTaskChannelQuestionnaire, hasDeliveredTaskChannelQuestionnaire, } from './interaction/host-questionnaire-delivery.js';
 import { createHostSessionPersistence, createHostSessionHistory, initializeHostSessionProjections, } from './session/host-session-persistence.js';
 import { LocalPermissionRuleStore, LocalPermissionApprovalService, resolveLocalPermissionService, abortLocalPermissionRequests, } from '../../service/permission/index.js';
 import { createLocalFileApiGitChangesCoordinator } from '../../service/workspace/index.js';
@@ -65,6 +66,11 @@ export class LocalRuntimeApiHost {
      * no Bunny, so a task's ask_user stays on the desktop). Read by questionnaire ask delivery.
      */
     questionnaireTaskChannel;
+    /**
+     * The trusted IM chat a Bunny permission ask with no inbound origin may be answered
+     * in, late-bound by the Bunny composition (unset: such an ask stays on the desktop).
+     */
+    bunnyPermissionAskOrigin;
     /** IM follow-up active-Turn probe, late-bound by the V2 runtime (unset: IM follow-ups queue). */
     activeTurnChannelProbe;
     /** Read-only "was this IM event merged" lookup, bound with the probe (unset: check skipped). */
@@ -724,6 +730,12 @@ export class LocalRuntimeApiHost {
         // questionnaire.state event: the skip reason is not a product-event field
         // and has to arrive together with the state it explains.
         subscribeQuestionnaireStates: (handler) => subscribeHostQuestionnaireStates(this.routeContextHost, handler),
+        // A Bunny task ask — and a system-woken Bunny main conversation ask — keeps no
+        // chat on its row, yet a card was rendered for it, so its committed state still
+        // has to reach that surface. Read late: Bunny binds this after the host exists.
+        resolveTaskChannel: async (sessionId, runId) => this.questionnaireTaskChannel?.(sessionId, runId),
+        wasDeliveredToTaskChannel: hasDeliveredTaskChannelQuestionnaire,
+        forgetDeliveredTaskChannel: forgetDeliveredTaskChannelQuestionnaire,
     });
     bindQuestionnaireOwnedActionHandler = createQuestionnaireOwnedActionBinder(this.routeContextHost);
     bindQuestionnaireRequestAdmission = createQuestionnaireRequestAdmissionBinder(this.routeContextHost);

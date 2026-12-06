@@ -208,6 +208,7 @@ function toSessionFileAsset(asset) {
     return {
         messageId: asset.messageId,
         messageCreatedAtMs: asset.messageCreatedAtMs,
+        firstDeliveredAtMs: asset.firstDeliveredAtMs ?? asset.messageCreatedAtMs,
         assetKey: asset.assetKey,
         sourceTag: asset.sourceTag,
         path: asset.path,

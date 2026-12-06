@@ -170,6 +170,9 @@ export function createV1RuntimeCompatibility(bridges, factories = { createQuesti
                 bindQuestionnaireTaskChannel: (resolve) => {
                     host.apiHost.questionnaireTaskChannel = resolve;
                 },
+                bindPermissionAskOrigin: (resolve) => {
+                    host.apiHost.bunnyPermissionAskOrigin = resolve;
+                },
                 goalHost: createV1GoalHostCapabilities(host),
                 sandbox: {
                     eval: host.evalReporterFactory,

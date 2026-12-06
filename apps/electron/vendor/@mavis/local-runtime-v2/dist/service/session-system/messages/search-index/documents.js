@@ -78,7 +78,12 @@ function assistantDocuments(message) {
 function textDocument(role, body) {
     return body.trim() ? [{ part: 'text', role, body }] : [];
 }
-/** A report keeps its title and goal only; the task's final reply is not indexed. */
+/**
+ * A report keeps its title and goal only; the task's final reply is not indexed. A report
+ * delivered since the report was thinned carries the goal in its origin item and no goal line
+ * in its text, so its text is not scanned: a line of the final reply that starts with a goal
+ * label would be read as the goal. Older reports still carry the goal line.
+ */
 function reportDocuments(message, report) {
     const items = Array.isArray(report?.items) ? report.items.map(record) : [];
     const blocks = taskReportBodies(messageContent(message));
@@ -87,7 +92,7 @@ function reportDocuments(message, report) {
         if (!taskId)
             return [];
         const title = stringField(item, 'title') ?? '';
-        const goal = readTaskReport(blocks[index] ?? '').goal;
+        const goal = typeof item?.goal === 'string' ? item.goal.trim() : readTaskReport(blocks[index] ?? '').goal;
         const body = [title && `任务：${title}`, goal && `目标：${goal}`].filter(Boolean).join('\n');
         if (!body)
             return [];

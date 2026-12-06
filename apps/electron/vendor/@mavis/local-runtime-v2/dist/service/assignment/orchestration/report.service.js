@@ -1,15 +1,16 @@
 import { executionLocationLabel } from './execution-location.js';
 import { BUNNY_AGENT_NAME } from '../../bunny/index.js';
-import { escapeAssignmentData, FULL_REPLY_TOKENS, PREVIEW_EDGE_TOKENS, renderTaskReport as renderTaskReportText, replyOmissionLine, replyPreviewNote, ROUND_INTERRUPTED_BY_RESTART, } from '../../coordinator-text/index.js';
+import { ROUND_INTERRUPTED_BY_RESTART } from '../../coordinator-text/index.js';
 import { stoppedByRestart, stoppedByUser, } from '../../session-system/index.js';
 import { refusalCooldownMs } from '@mavis/agent-core/pi-turn-runner';
 import { ConversationTurnRejectedError } from '@mavis/conversation-contract';
-import { createDefaultTokenEstimator } from '@mavis/context-manager';
 import { classifyFinishStepError } from '@mavis/shared/llm-error-classifier';
 import { deliveredArtifacts, } from '../contracts.js';
 import { reviewConclusionHeld } from '../state/conclusion-facts.js';
-import { assignmentReportOrigin, checkedByBunny, sameOrigin } from '../state/origin-routing.js';
-import { taskErrorReason } from '../state/task-error-reason.js';
+import { reportDeliveries } from '../review-checks/review-block.js';
+import { OffChainReviews, renderTaskReport, reviewedReport, } from '../text-review/report-reply.js';
+import { lastReply } from '../text-review/task-text.js';
+import { assignmentReportOrigin, canReport, checkedByBunny, isTerminalEvent, recordReports, reportKey, reportRound, reportSignal, roundEnded, sameAssignment, sameOrigin, } from '../state/origin-routing.js';
 import { isVerdictGated } from '../verdict/verdict-gate.js';
 import { VerdictWakeDelivery } from '../verdict/verdict-wake.js';
 import { ReportVerdictWiring } from '../verdict/verdict-wiring.js';
@@ -61,10 +62,12 @@ export class AssignmentReportService {
     backstopTimer;
     unsubscribe;
     work = Promise.resolve();
+    offChain;
     closed = false;
     constructor(options, onDelivered) {
         this.options = options;
         this.onDelivered = onDelivered;
+        this.offChain = new OffChainReviews(options.logger);
         this.verdicts = new VerdictWakeDelivery({
             options,
             reportTarget: (assignment) => this.reportTarget(assignment),
@@ -80,14 +83,17 @@ export class AssignmentReportService {
             reviewTimeoutMs: MAX_BACKSTOP_RETRIES * BACKSTOP_INTERVAL_MS,
             userTurn: (signal) => this.userTurn(signal),
             lastReply: (messages) => lastReply(messages),
+            track: (run) => this.track(run),
+            offChainInOrder: (task, review, apply) => this.offChain.inOrder(task, review, apply),
         });
     }
     /** @see ReportVerdictWiring.bind */
     bindVerdictPort(port) {
         this.verdictWiring.bind(port);
     }
-    failed(signal) {
-        this.track(() => this.capture({ ...signal, state: 'failed' }));
+    /** A round that ended outside a terminal event: a failed queued start, or a background stop. */
+    ended(signal, state) {
+        this.captureOffChain({ ...signal, state });
     }
     /**
      * Whether this task's finished round has a report the coordinator has not
@@ -152,7 +158,7 @@ export class AssignmentReportService {
                 assignment.review &&
                 !(await this.recoverReview({ session, assignment })))
                 continue;
-            await this.recoverRound(session);
+            await this.recoverRound(session, undefined, { settled: true });
         }
         // A verdict stored before the last shutdown is woken again; the batches that held it
         // died with the previous process, and nothing else would pick it up.
@@ -164,21 +170,24 @@ export class AssignmentReportService {
      * app's restart cut off goes back to Bunny as a failed round, once for its
      * Turn; it is never run again by itself.
      */
-    async recoverRound(session, detail) {
+    async recoverRound(session, detail, { settled = false } = {}) {
         const last = await this.options.facts.lastTurn(session.sessionId);
         if (!last)
             return;
         const interrupted = stoppedByRestart(session);
         if (interrupted)
             await this.appendRound(session.sessionId, last.turnId, 'interrupted');
-        await this.capture({
+        const signal = {
             sessionId: session.sessionId,
             turnId: last.turnId,
             state: last.state,
             key: `${session.sessionId}:${last.turnId}:${last.state}`,
             ...(interrupted ? { detail: ROUND_INTERRUPTED_BY_RESTART, interrupted } : {}),
             ...(!interrupted && detail ? { detail } : {}),
-        });
+        };
+        // At startup the session's state is settled: most last rounds reported long ago, and only one
+        // that still reports is reviewed. The review runs beside the chain, so verdicts recover at once.
+        this.captureOffChain(signal, undefined, settled);
     }
     startBackstop() {
         if (this.closed || this.backstopTimer)
@@ -350,6 +359,7 @@ export class AssignmentReportService {
             if (batch.timer)
                 clearTimeout(batch.timer);
         this.verdicts.close();
+        await this.offChain.settled();
         await this.work;
     }
     track(run) {
@@ -366,6 +376,28 @@ export class AssignmentReportService {
             }
         })();
     }
+    /**
+     * Reviews a round's reply beside the chain, then captures its report on it, a task's rounds in
+     * the order they ended. Capture checks there whether the round still reports.
+     */
+    captureOffChain(signal, notBeforeMs, settled = false) {
+        this.offChain.inOrder(signal.sessionId, () => this.reviewRound(signal, settled), (reviewed) => this.track(() => this.capture(signal, notBeforeMs, reviewed)));
+    }
+    /**
+     * The round's reply as its report would carry it; nothing for a round that never reports, so no
+     * reply of a concluded or reported round is sent for review. Unless the session's state is
+     * `settled`, only the task record is asked: an event can arrive before its session reads ended.
+     */
+    async reviewRound(signal, settled) {
+        const gate = settled ? await this.reportGate(signal) : await this.recordGate(signal);
+        if (!gate)
+            return undefined;
+        const messages = signal.turnId
+            ? await this.options.facts.messages(signal.sessionId, signal.turnId)
+            : [];
+        const completed = signal.state === 'completed';
+        return reviewedReport(this.options.writeReview, lastReply(messages), gate.task.session.sessionId, completed);
+    }
     async observe(event) {
         // A new round of a task leaves the error Bunny was handling behind.
         if (event.type === 'session.start')
@@ -379,7 +411,7 @@ export class AssignmentReportService {
         await this.reviewEvent(event);
         const signal = reportSignal(event);
         if (signal)
-            await this.capture(signal);
+            this.captureOffChain(signal);
         if (isTerminalEvent(event)) {
             // A terminal may free a target whose reports were held while it ran.
             for (const [target, batch] of this.batches)
@@ -507,14 +539,23 @@ export class AssignmentReportService {
             this.onDelivered?.(sessionId);
             return;
         }
+        await this.completeReview(task, event, { retry, reviewRetries, gaveUp });
+    }
+    async completeReview(task, event, { retry, reviewRetries, gaveUp }) {
+        const sessionId = task.session.sessionId;
+        const review = task.assignment.review;
+        const success = event.type === 'session.finish';
         const reviewError = givenUpError(review, event, gaveUp === true, this.options.nowMs());
-        await this.options.tasks.finishReview(sessionId, {
+        const closed = await this.options.tasks.finishReview(sessionId, {
             ...(reviewRetries ? { reviewRetries } : {}),
             ...(success ? { completion: await this.reviewedCompletion(task) } : {}),
             ...(reviewError ? { reviewError } : {}),
             clearReportedKey: retry,
             result: REVIEW_RESULT[event.type],
         });
+        if (success && closed) {
+            this.options.onReviewConcluded?.({ sessionId, coordinatorSessionId: review.sessionId });
+        }
         this.onDelivered?.(sessionId);
         if (retry)
             await this.redeliver(sessionId, review.reportKey, reviewCooldownMs(event));
@@ -547,7 +588,7 @@ export class AssignmentReportService {
         this.reported.delete(deliveredKey);
         const last = await this.options.facts.lastTurn(sessionId);
         if (last)
-            await this.capture({
+            this.captureOffChain({
                 sessionId,
                 turnId: last.turnId,
                 state: last.state,
@@ -555,34 +596,48 @@ export class AssignmentReportService {
             }, cooldownMs === undefined ? undefined : this.options.nowMs() + cooldownMs);
     }
     /**
-     * Every finished, failed or stopped round reports back, marked with who started it. A
-     * round the user started in the task is never reviewed: when it ends
-     * normally the task closes here as completed by the user (R5.3).
+     * Every finished, failed or stopped round reports back, marked with who started it. A round the
+     * user started in the task is never reviewed: it closes here as completed by the user (R5.3). A
+     * reviewed round is already on its way, so the user marking the task done keeps its report.
      */
-    async capture(signal, notBeforeMs) {
-        if (!REPORTED_ROUND_STATES.has(signal.state))
+    async capture(signal, notBeforeMs, reviewed) {
+        const gate = reviewed && (await this.reportGate(signal, true));
+        if (!gate)
             return;
-        const task = await this.reportable(signal.sessionId);
-        if (task && (await this.options.facts.status(task.session)).pendingQuestionCount)
-            return;
-        const key = reportKey(task?.assignment, signal);
-        const initiator = (await this.userTurn(signal)) ? 'user' : 'assigner';
-        if (!canReport(task, { key, reported: this.reported, initiator, state: signal.state }))
-            return;
-        const { session } = task;
-        const target = await this.reportTarget(task.assignment);
-        if (!target)
-            return;
-        const made = await this.makePending(session, task.assignment, { ...signal, key }, initiator);
+        const { task, key, initiator, target } = gate;
+        const made = await this.makePending(task, { ...signal, key }, initiator, reviewed);
         const pending = await this.closeUserRound(made);
         const batch = this.batches.get(target) ?? newBatch();
-        batch.pending.set(session.sessionId, pending);
+        batch.pending.set(task.session.sessionId, pending);
         this.batches.set(target, batch);
         if (notBeforeMs !== undefined)
             holdBatch(batch, notBeforeMs);
         // The task now waits for its report to reach the assigner; its status shows that.
-        this.onDelivered?.(session.sessionId);
+        this.onDelivered?.(task.session.sessionId);
         this.schedule(target, batch);
+    }
+    /** What the task record alone says of whether a round reports. */
+    async recordGate(signal, alreadyPending = false) {
+        if (!REPORTED_ROUND_STATES.has(signal.state))
+            return undefined;
+        const task = await this.reportable(signal.sessionId);
+        if (!task)
+            return undefined;
+        const key = reportKey(task.assignment, signal);
+        const initiator = (await this.userTurn(signal)) ? 'user' : 'assigner';
+        const gate = { key, reported: this.reported, initiator, state: signal.state, alreadyPending };
+        return recordReports(task, gate) ? { task, key, initiator } : undefined;
+    }
+    /** Whether a round reports now and to whom; background work still running holds it back. */
+    async reportGate(signal, alreadyPending = false) {
+        const gate = await this.recordGate(signal, alreadyPending);
+        if (!gate || !roundEnded(gate.task.session, signal.state))
+            return undefined;
+        const { state, pendingQuestionCount } = await this.options.facts.status(gate.task.session);
+        if (pendingQuestionCount || (state === 'running' && signal.state !== 'stopped'))
+            return;
+        const target = await this.reportTarget(gate.task.assignment);
+        return target ? { ...gate, target } : undefined;
     }
     /** Where a report goes: the assigner, or the current root when it was the root. */
     async reportTarget(assignment) {
@@ -615,7 +670,7 @@ export class AssignmentReportService {
             by: 'user',
             at: this.options.nowMs(),
             reason: 'user_round',
-            summary: firstSentence(pending.text),
+            summary: pending.summary,
             ...(await deliveredArtifacts(this.options.assets, item.sessionId)),
         });
         return closed ? { ...pending, assignment: closed } : pending;
@@ -625,10 +680,7 @@ export class AssignmentReportService {
         const assignment = session && (await this.options.tasks.get(sessionId));
         return session && assignment ? { session, assignment } : undefined;
     }
-    async makePending(session, assignment, signal, initiator) {
-        const messages = signal.turnId
-            ? await this.options.facts.messages(session.sessionId, signal.turnId)
-            : [];
+    async makePending({ session, assignment }, signal, initiator, reply) {
         const item = {
             worklineId: this.options.worklines.sessionSpace(session.sessionId),
             sessionId: session.sessionId,
@@ -645,15 +697,16 @@ export class AssignmentReportService {
             ? ((await this.options.worklines.list()).find((space) => space.id === item.worklineId)
                 ?.name ?? item.worklineId)
             : undefined;
-        const assets = await this.options.assets(session.sessionId, signal.turnId);
         return {
+            ...(await reportDeliveries(this.options, session, assignment, { ...signal, initiator })),
             item,
             turnId: signal.turnId,
             assignment,
             key: signal.key,
-            text: lastReply(messages),
+            // The reply re-enters the coordinator's history and the task row: reviewed as input.
+            text: reply.text,
+            summary: reply.summary,
             spaceName,
-            assets,
         };
     }
     schedule(target, batch) {
@@ -719,8 +772,7 @@ export class AssignmentReportService {
                 return;
             const { turnId } = delivery;
             batch.deliveries.push(this.options.nowMs());
-            for (const pending of items)
-                await this.acknowledge(batch, pending, target, turnId);
+            await this.acknowledgeAll(batch, items, target, turnId);
         }
         finally {
             this.finishDelivery(target, batch, held);
@@ -732,8 +784,10 @@ export class AssignmentReportService {
             this.schedule(target, batch);
     }
     reportMessage(items) {
+        const reports = items.map(renderTaskReport);
         return {
-            content: items.map(renderTaskReport).join('\n\n'),
+            content: reports.map((report) => report.content).join('\n\n'),
+            displayContent: reports.map((report) => report.displayContent).join('\n\n'),
             attachments: [],
             origin: assignmentReportOrigin(items, MAX_REVIEW_RETRIES),
         };
@@ -759,6 +813,10 @@ export class AssignmentReportService {
     async currentReports(batch) {
         const current = [];
         for (const pending of batch.pending.values()) {
+            if (await this.supersededByNewerTurn(pending)) {
+                batch.pending.delete(pending.item.sessionId);
+                continue;
+            }
             const task = await this.reportable(pending.item.sessionId);
             if (canReport(task, {
                 key: pending.key,
@@ -773,6 +831,39 @@ export class AssignmentReportService {
                 batch.pending.delete(pending.item.sessionId);
         }
         return current;
+    }
+    async supersededByNewerTurn(pending) {
+        if (!pending.turnId)
+            return false;
+        const latest = await this.options.facts.latestTurn?.(pending.item.sessionId);
+        if (!latest || latest.turnId === pending.turnId)
+            return false;
+        try {
+            await this.options.tasks.appendEvent(pending.item.sessionId, {
+                type: 'task.report_dropped',
+                payload: {
+                    turnId: pending.turnId,
+                    latestTurnId: latest.turnId,
+                    state: pending.item.state,
+                },
+                dedupeKey: `report_dropped:${pending.key}:${latest.turnId}`,
+            });
+        }
+        catch {
+            // Best-effort history audit; never block report delivery on event write.
+        }
+        return true;
+    }
+    /** The batch is already delivered: one failed acknowledgement must not hold the rest. */
+    async acknowledgeAll(batch, items, target, turnId) {
+        for (const pending of items) {
+            try {
+                await this.acknowledge(batch, pending, target, turnId);
+            }
+            catch (error) {
+                this.options.logger.warn({ error: error instanceof Error ? error.message : String(error), target }, 'Assignment report acknowledgement failed');
+            }
+        }
     }
     async acknowledge(batch, pending, target, turnId) {
         this.reported.add(pending.key);
@@ -796,7 +887,7 @@ export class AssignmentReportService {
                         sessionId: target,
                         turnId,
                         reportKey: pending.key,
-                        summary: firstSentence(pending.text),
+                        summary: pending.summary,
                     },
                 }
                 : {}),
@@ -848,16 +939,6 @@ function roundErrorKind(event) {
     });
     return reason === 'network' ? 'network' : undefined;
 }
-/**
- * The round a report carries in the task's own history. A stopped round has none: `recordRound`
- * already wrote it as `aborted`, so recording it again here would double the entry.
- */
-function reportRound(pending) {
-    const state = pending.item.state;
-    if (!pending.turnId || (state !== 'completed' && state !== 'failed'))
-        return {};
-    return { round: { turnId: pending.turnId, state } };
-}
 /** Holds a batch until `notBeforeMs`; a delivery already scheduled sooner is moved back. */
 function holdBatch(batch, notBeforeMs) {
     if ((batch.notBeforeMs ?? 0) >= notBeforeMs)
@@ -873,157 +954,5 @@ function reviewCooldownMs(event) {
 }
 function newBatch(deliveries = []) {
     return { pending: new Map(), deliveries, delivering: false };
-}
-function sameAssignment(current, expected) {
-    return (current?.assignedAt === expected.assignedAt &&
-        current.assignerSessionId === expected.assignerSessionId);
-}
-/**
- * A completion is news on every turn. A failure is news once: the same error repeated by later
- * turns of the same assignment would only make the assigner say "nothing new". A new follow-up
- * (new assignedAt) makes the same error news again. A round the restart cut off is news once for
- * its Turn: another restart does not report it again, a later interrupted round does.
- */
-function reportKey(assignment, signal) {
-    const assignedAt = assignment?.assignedAt;
-    if (signal.state !== 'failed' || signal.interrupted || assignedAt === undefined)
-        return signal.key;
-    const error = (signal.detail ?? '').split(/\r?\n/)[0].trim().slice(0, 200);
-    return `${signal.sessionId}:${assignedAt}:failed:${error}`;
-}
-function allowsReportAfterCompletion(completion, gate) {
-    if (!completion)
-        return true;
-    if (gate.initiator === 'user' && completion.reason === 'user_round')
-        return true;
-    return (gate.alreadyPending === true &&
-        gate.state === 'completed' &&
-        completion.state === 'completed' &&
-        completion.reason === 'user_marked');
-}
-/** An open task reports; so does the user's round that just closed it. */
-function canReport(task, gate) {
-    if (!task || task.session.archived || !roundEnded(task.session, gate.state))
-        return false;
-    const assignment = task.assignment;
-    return (assignment.reportBack === true &&
-        allowsReportAfterCompletion(assignment.completion, gate) &&
-        assignment.lastReportedKey !== gate.key &&
-        !gate.reported.has(gate.key));
-}
-/**
- * Whether the task's last round ended and reports. A completed or failed round ended by itself,
- * or by the app's restart when nobody stopped it. A stopped round ended the moment its abort
- * event arrived, so a state read that still sees the admitted Turn does not hold its report
- * back; the app's own restart is the one stop that stays out, since `recoverRound` reports that
- * round as a failed one at startup.
- */
-function roundEnded(session, state) {
-    if (state === 'stopped')
-        return !stoppedByRestart(session);
-    if (session.status === 'started')
-        return false;
-    if (session.status === 'aborted' || session.status === 'interrupted')
-        return stoppedByRestart(session);
-    return true;
-}
-/** @internal Exported only for focused tests. */
-export function lastReply(messages) {
-    for (const message of [...messages].reverse()) {
-        const body = message.msg_content ?? message.msgContent ?? message.content;
-        if (message.role !== 'assistant' || typeof body !== 'string' || !body.trim())
-            continue;
-        return body;
-    }
-    return '';
-}
-function isTerminalEvent(event) {
-    return (event.type === 'session.finish' ||
-        event.type === 'session.error' ||
-        event.type === 'session.abort');
-}
-function reportSignal(event) {
-    switch (event.type) {
-        case 'session.finish':
-            return terminalSignal(event.payload, 'completed');
-        case 'session.error':
-            return terminalSignal(event.payload, 'failed');
-        // A stopped round reports too: without this the assigner never learns the task
-        // stopped and its card waits for a conclusion that never comes.
-        case 'session.abort':
-            return terminalSignal(event.payload, 'stopped');
-        default:
-            return undefined;
-    }
-}
-function firstSentence(text) {
-    return text.trim().match(/^[^。！？.!?\n]+[。！？.!?]?/u)?.[0] ?? '';
-}
-function renderTaskReport({ item, assignment, text, spaceName, assets }) {
-    const safe = escapeAssignmentData;
-    return renderTaskReportText({
-        title: safe(item.title),
-        ...(spaceName ? { spaceName: safe(spaceName) } : {}),
-        projectName: safe(item.projectName),
-        sessionId: safe(item.sessionId),
-        initiator: item.initiator,
-        markedCompleteByUser: assignment.completion?.reason === 'user_marked',
-        ...(item.state === 'failed' ? { error: safe(taskErrorReason(item.detail ?? '')) } : {}),
-        ...(item.state === 'stopped'
-            ? { stopped: item.stoppedByUser ? 'user' : 'other' }
-            : {}),
-        goal: safe(assignment.goal ?? ''),
-        criteria: (assignment.doneWhen ?? []).map(safe),
-        finalReply: finalReply(text, item.sessionId).map(safe),
-        files: assets.map((asset) => safe(asset.path)),
-    });
-}
-/**
- * The final reply as the review turn sees it: whole up to 4k tokens, else a
- * head and tail preview that says where the full text is and how to read it.
- *
- * @internal Exported only for focused tests.
- */
-export function finalReply(text, sessionId) {
-    const estimator = createDefaultTokenEstimator();
-    const tokens = estimator.estimateTextTokens(text);
-    if (tokens <= FULL_REPLY_TOKENS)
-        return [text];
-    const head = fitTokens(text, PREVIEW_EDGE_TOKENS, 'head');
-    const tail = fitTokens(text.slice(head.length), PREVIEW_EDGE_TOKENS, 'tail');
-    return [
-        head,
-        replyOmissionLine(tokens - estimator.estimateTextTokens(head + tail)),
-        tail,
-        replyPreviewNote(tokens, sessionId),
-    ];
-}
-/** The longest head or tail of `text` within `limit` estimated tokens. */
-function fitTokens(text, limit, end) {
-    const estimator = createDefaultTokenEstimator();
-    const piece = (length) => end === 'head' ? text.slice(0, length) : text.slice(text.length - length);
-    let low = 0;
-    let high = text.length;
-    while (low < high) {
-        const middle = Math.ceil((low + high) / 2);
-        if (estimator.estimateTextTokens(piece(middle)) <= limit)
-            low = middle;
-        else
-            high = middle - 1;
-    }
-    // Never split a surrogate pair at the cut.
-    const cut = end === 'head' ? low : text.length - low;
-    if (cut > 0 && cut < text.length && /[\uDC00-\uDFFF]/.test(text.charAt(cut)))
-        low -= 1;
-    return piece(low);
-}
-function terminalSignal(payload, state) {
-    return {
-        sessionId: payload.sessionId,
-        turnId: payload.turnId,
-        state,
-        key: `${payload.sessionId}:${payload.turnId}:${state}`,
-        ...(payload.error ? { detail: payload.error } : {}),
-    };
 }
 //# sourceMappingURL=report.service.js.map

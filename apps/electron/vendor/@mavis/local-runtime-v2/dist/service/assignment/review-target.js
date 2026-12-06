@@ -12,10 +12,19 @@
  * dispatch without one renders exactly the first message it renders today.
  */
 import { escapeAssignmentData } from '../coordinator-text/index.js';
+import { criterionText } from './review-checks/done-checks.js';
 /** The tag the block is written in; kept beside the readers that parse it back. */
 export const REVIEW_TARGET_OPEN = '<review-target>';
 export const REVIEW_TARGET_CLOSE = '</review-target>';
 const safe = escapeAssignmentData;
+/** The materials line when the named round could not be located. */
+const UNLOCATED_MATERIALS_LINE = '回传内容：不可用（未能定位该 report_key 对应的轮次；未注入任何其他轮次的回复或文件）';
+/** The materials line when the round was found but its reply was refused by the write review. */
+const WITHHELD_MATERIALS_LINE = '回传内容：部分不可用（最终回复没有通过写入前内容审核，未转交给你；目标、完成标准和交付的文件照常给出）';
+/** What the reviewer reads in place of a reply the write review refused. */
+const WITHHELD_REPLY_LINE = '最终回复：没有转交给你，写入前内容审核未通过。原文只在被核对任务的会话里，你打不开。' +
+    '请只依据目标、完成标准和交付的文件核对；凭这些判断不了的部分，结论给 partial 并写明原因，' +
+    '不要猜测回复内容。';
 /**
  * The block as the review task's first message carries it, or `''` for a target with nothing
  * recorded — a dispatch that names `reviewOf` always names a Session, so the ID is always there.
@@ -25,11 +34,20 @@ export function renderReviewTarget(target) {
     appendScalar(lines, '回传 report_key', target.reportKey);
     appendScalar(lines, '核对轮次 turn_id', target.roundTurnId);
     if (target.materialsUnavailable)
-        lines.push('回传内容：不可用（未能定位该 report_key 对应的轮次；未注入任何其他轮次的回复或文件）');
+        lines.push(target.replyWithheld ? WITHHELD_MATERIALS_LINE : UNLOCATED_MATERIALS_LINE);
     appendScalar(lines, '目标', target.goal);
     appendBlock(lines, '完成标准', criteriaLines(target.doneWhen));
     appendBlock(lines, '最终回复', replyLines(target.finalReply));
-    appendBlock(lines, '交付的文件', fileLines(target.files));
+    if (target.replyWithheld)
+        lines.push(WITHHELD_REPLY_LINE);
+    if (target.deliverables === undefined && target.evidence === undefined) {
+        appendBlock(lines, '交付的文件', fileLines(target.files));
+    }
+    else {
+        appendBlock(lines, '交付物', fileLines(target.deliverables));
+        appendBlock(lines, '证据', fileLines(target.evidence));
+        appendBlock(lines, '未标角色', fileLines(target.files));
+    }
     appendBlock(lines, '用户引用与选区（user_selection_refs）', selectionRefLines(target.userSelectionRefs));
     lines.push(REVIEW_TARGET_CLOSE);
     return lines.join('\n');
@@ -50,7 +68,7 @@ function appendBlock(lines, label, rendered) {
 /** Done-when criteria, each trimmed; a criterion that trims away is not recorded at all. */
 function criteriaLines(doneWhen) {
     return (doneWhen ?? [])
-        .map((item) => item.trim())
+        .map((item) => criterionText(item))
         .filter(Boolean)
         .map((item) => `- ${safe(item)}`);
 }

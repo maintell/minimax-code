@@ -37,6 +37,7 @@ import { setupCuPreviewIPC } from "./cuPreview.ipc";
 import { setupCuPermissionIPC } from "./cuPermission.ipc";
 import { setupPPTPreviewIPC } from "./pptPreview.ipc";
 import { setupDocumentPreviewIPC } from "./documentPreview.ipc";
+import { setupHtmlThumbnailIPC } from "./htmlThumbnail.ipc";
 import { setupPreviewClipboardIPC } from "./previewClipboard.ipc";
 import { setupShareLinkIPC } from "./shareLink.ipc";
 import { setupMcodeToolsAssetsIPC, createSpacePreviewStaging } from "./mcodeToolsAssets.ipc";
@@ -210,6 +211,7 @@ export async function setupAllIPC(options) {
         onAccessTokenInvalidated: resyncSharedRuntimeProjection,
     });
     let documentPreview;
+    let htmlThumbnail;
     let disposePptQueries;
     let disposePptEditing;
     let disposeMiniAppComposer;
@@ -241,6 +243,7 @@ export async function setupAllIPC(options) {
             stageSpacePreviewSource: ({ senderId, driveNodeId, signal }) => spacePreviews.stage({ senderId, nodeId: driveNodeId, signal }),
             ...(options.documentPreviewLogger ? { logger: options.documentPreviewLogger } : {}),
         });
+        htmlThumbnail = setupHtmlThumbnailIPC();
         setupPPTPreviewIPC();
         setupEmbeddedBrowserIPC();
         disposeBrowserWebview = setupBrowserWebviewIPC();
@@ -280,6 +283,7 @@ export async function setupAllIPC(options) {
         try {
             await Promise.all([
                 ...(documentPreview ? [documentPreview.shutdown()] : []),
+                ...(htmlThumbnail ? [htmlThumbnail.shutdown()] : []),
                 sshProjects.shutdown(),
                 spacePreviews.dispose(),
             ]);
@@ -309,6 +313,7 @@ export async function setupAllIPC(options) {
         disposeModelMenuPopup();
         disposeFeedbackLogQueue();
         disposeOSSSharedAuth();
+        await htmlThumbnail?.shutdown();
     }, shutdownCuPermission, () => spacePreviews.dispose());
 }
 function createLifecycleIPCHandle(documentPreview, sshProjects, disposeIPCResources, shutdownCuPermission, disposeSpacePreviews) {
@@ -362,6 +367,8 @@ export { setupCuPermissionIPC, CU_PERMISSION_CHANNELS } from "./cuPermission.ipc
 export { setupPPTPreviewIPC } from "./pptPreview.ipc";
 
 export { setupDocumentPreviewIPC } from "./documentPreview.ipc";
+
+export { setupHtmlThumbnailIPC } from "./htmlThumbnail.ipc";
 
 export { setupPreviewClipboardIPC } from "./previewClipboard.ipc";
 

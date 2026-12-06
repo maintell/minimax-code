@@ -13,7 +13,20 @@ import { buildCreateAssignmentRequest } from './local-mavis-bunny.js';
  * answered, and is not kept.
  */
 export function assignmentOriginChannel(ctx) {
-    const channel = ctx.channelContext;
+    return originAddress(ctx.channelContext);
+}
+/**
+ * Where a task created in this Turn answers: the Turn's own IM chat, or else the chat a task
+ * report or verdict Turn answers in. Without the second, a fix task Bunny created while
+ * reporting to a Feishu chat reported only to the desktop (MCT-202611-KTD5Z1PY).
+ * `assignment_send` keeps reading only the Turn's own chat: a send from a report Turn must not
+ * move another task's replies. Nor does a takeover read the report's chat: the runtime keeps the
+ * chat of the task it takes over (`followUpOrigin`), which a report Turn must not override.
+ */
+export function createdTaskOriginChannel(ctx) {
+    return assignmentOriginChannel(ctx) ?? originAddress(ctx.reportReplyChannel);
+}
+function originAddress(channel) {
     if (!channel)
         return undefined;
     const text = (key) => {
@@ -39,31 +52,68 @@ export function assignmentOriginChannel(ctx) {
 }
 const requiredText = (description) => Type.String({ minLength: 1, description });
 /**
+ * One completion criterion: plain text, or text with a check the runtime runs on the delivered
+ * files by itself. Stored as the text followed by a `⟦check:{json}⟧` mark, which the runtime's
+ * review checks (local-runtime-v2 review-checks/done-checks.ts) read back.
+ */
+const doneWhenItem = Type.Union([
+    requiredText('One completion criterion'),
+    Type.Object({
+        text: requiredText('The criterion, as the user would read it'),
+        check: Type.Object({
+            kind: Type.Union([
+                Type.Literal('file_exists'),
+                Type.Literal('contains'),
+                Type.Literal('not_contains'),
+                Type.Literal('heading'),
+            ]),
+            file: requiredText('Delivered file name or path the check reads'),
+            all: Type.Optional(Type.Array(requiredText('Text that must appear'), { minItems: 1 })),
+            any: Type.Optional(Type.Array(requiredText('Text that must not appear'), { minItems: 1 })),
+        }, {
+            description: 'Only for a criterion a machine can decide from file text alone: the file exists, contains (all), does not contain (any) or has headings containing (all). The runtime runs it on the delivered files.',
+        }),
+    }),
+]);
+/**
+ * Why a check cannot be stored as written, or undefined when it can. `contains` and `heading`
+ * need `all`, `not_contains` needs `any`; a check without them is refused here rather than
+ * stored as a mark the runtime would read back as plain text.
+ */
+function checkProblem(item) {
+    if (typeof item === 'string')
+        return undefined;
+    const { kind, file, all, any } = item.check;
+    const texts = (list) => !!list?.length && list.every((text) => text.trim().length > 0);
+    if (!file.trim())
+        return `done_when check "${kind}" needs a file`;
+    if ((kind === 'contains' || kind === 'heading') && !texts(all))
+        return `done_when check "${kind}" needs a non-empty "all" list`;
+    if (kind === 'not_contains' && !texts(any))
+        return 'done_when check "not_contains" needs a non-empty "any" list';
+    return undefined;
+}
+/** A criterion in its stored form: plain text, or text followed by its check mark. */
+function storedCriterion(item) {
+    if (typeof item === 'string')
+        return item.trim();
+    return `${item.text.trim()} ⟦check:${JSON.stringify(item.check)}⟧`;
+}
+/**
  * What `bunny.verdictGate` switches.
  *
- * **Off**, the verdict feature is absent from the tool surface: `assignment_claim_verdict` is not
- * registered at all, and `review_of` carries `REVIEW_OF_DESCRIPTION_OFF`, which describes only
- * attaching the checked task's materials and promises no gate. Nothing the model can read says a
- * verdict exists.
+ * **Off** (the default), dispatching a separate review assignment is disabled: neither
+ * `assignment_claim_verdict` nor `assignment_create.review_of` is on the tool surface, and a raw
+ * call that still passes `review_of` is rejected with guidance to verify via a `verifier` or
+ * `explore` sub-agent instead.
  *
- * **On**, `assignment_claim_verdict` appears with the claim moment in front of its description,
- * and `review_of` gains the trigger rule that says filling it gates the checked task. Each on
- * text is the off string behind a leading rule rather than a rewrite, so turning the switch on can
- * never drop a fact the off text carried.
+ * **On** (`bunny.verdictGate: true`), `assignment_claim_verdict` appears with the claim moment in
+ * front of its description, and `assignment_create` gains `review_of` with the trigger rule and
+ * attachment contract.
  *
- * This replaced an earlier rule here — "`..._OFF` is byte for byte what each said before the
- * switch existed, so an off render is identical to the surface without this feature" — which
- * assumed the gate was always on before the switch. While the switch defaulted to off that
- * assumption no longer held: an off render still showed `assignment_claim_verdict` describing
- * "不领就不能结案", while the runtime built no gate and `assignment_summary` closed the task
- * happily. A premise that no longer holds should not keep binding the implementation; leaving the
- * tool out when off states the same thing without saying anything untrue.
- *
- * Which state a build starts in is not decided here. `bunny.verdictGate` now defaults to on, and
- * `isBunnyVerdictGateEnabledInConfig` in `@mavis/config` is the one reader that decides it; this
- * module only renders the state its caller resolved. `deps.verdictGate` absent therefore still
- * means off, because an absent dep is a caller that never read the config rather than a config
- * that said no.
+ * Which state a build starts in is decided by `isBunnyVerdictGateEnabledInConfig` in
+ * `@mavis/config`; this module only renders the state its caller resolved. `deps.verdictGate`
+ * absent therefore still means off.
  */
 const REVIEW_OF_DESCRIPTION_OFF = 'Only for independent reviews. The runtime attaches the original goal, completion criteria, final reply and deliverables to the first message. ' +
     'Supply the user request and review priorities. Omit for an ordinary task.';
@@ -118,9 +168,9 @@ const computerUseProperty = Type.Optional(Type.Boolean({
         'If denied, dispatch without Computer Use or ask the user to grant it in a message. Do not bypass the refusal.',
 }));
 const createSchema = Type.Object({
-    title: requiredText('Official title shown in lists, cards and task links. Use a short, stable label, usually 6–16 Chinese characters or 2–6 English words. Preserve relevant product names and IDs. Put instructions, steps, status and progress in content. Use a title the user specified verbatim. See <naming>.'),
-    content: requiredText('Self-contained goal, reason and location of relevant materials'),
-    done_when: Type.Array(requiredText('One completion criterion'), { minItems: 1 }),
+    title: requiredText("Official title shown in lists, cards and task links. Use a short, stable label, usually two to six words, written in the user's language: the language of the user's own messages, not the language of the state block, existing names or this description. Preserve relevant product names and IDs as the user writes them. Put instructions, steps, status and progress in content. Use a title the user specified verbatim. See <naming>."),
+    content: requiredText("Self-contained goal, reason and location of relevant materials, written in the user's language"),
+    done_when: Type.Array(doneWhenItem, { minItems: 1 }),
     attachments: createAttachmentPaths,
     user_words: requiredText('Quote the user’s words verbatim. On scheduled or report-triggered turns, use the triggering scheduled instruction or the most recent relevant user message. The runtime includes it in the task record, instructions and execution reminder.'),
     project: Type.Optional(requiredText('Use the workspace_dir from project_list. A display name can change or match the wrong directory. Ask the user to add a directory to a default project that has none. An absolute path to a registered project or an existing subdirectory runs there without falling back to its parent. To build on an earlier worktree, use its absolute path. Omit to use the runtime launch directory, falling back to the space directory only if no launch directory exists. The literal default selects the space directory. An unmatched value returns candidate projects.')),
@@ -135,26 +185,27 @@ const createSchema = Type.Object({
     })),
     agent_name: Type.Optional(requiredText('Execution agent. Defaults to the user’s primary agent. Specify only when the user names an agent.')),
     request_id: Type.Optional(requiredText('Idempotency key for retries')),
-    review_of: reviewOfProperty(REVIEW_OF_DESCRIPTION_OFF),
     takes_over: Type.Optional(requiredText('Session ID of your own open task to take over, including running, stopped, failed or waiting for user input. Closed, canceled or superseded tasks cannot be taken over. Use assignment_send to continue a completed task. ' +
         'Use takeover for an unrecoverable execution error or a conversation too long to resume. Do not cancel first. For rework, send the request to the original task with assignment_send. ' +
         'The original stops and closes as superseded before its replacement starts. Omit space to inherit its space. Describe previous progress and file locations for the replacement.')),
     computer_use: computerUseProperty,
 });
+const { takes_over: takesOverSchemaProperty, computer_use: computerUseSchemaProperty, ...createSchemaLeadProperties } = createSchema.properties;
 /**
- * `createSchema` with the trigger rule in front of `review_of` (`bunny.verdictGate: true`).
+ * `createSchema` with `review_of` enabled (`bunny.verdictGate: true`).
  *
- * Built by overriding one property of the off schema rather than by a second literal, so the two
- * cannot drift: every other property, and the property order, is the off schema's own.
+ * Built from `createSchema.properties` so every shared property stays identical and cannot drift.
  */
 const createSchemaWithReviewTrigger = Type.Object({
-    ...createSchema.properties,
+    ...createSchemaLeadProperties,
     review_of: reviewOfProperty(REVIEW_OF_TRIGGER + REVIEW_OF_DESCRIPTION_OFF),
+    takes_over: takesOverSchemaProperty,
+    computer_use: computerUseSchemaProperty,
 });
 const SEND_REASONS = ['rework', 'supplement', 'decision'];
 const sendSchema = Type.Object({
     session_id: requiredText('Task session ID'),
-    content: requiredText('Additional instructions or rework request'),
+    content: requiredText("Additional instructions or rework request, written in the user's language"),
     attachments: attachmentPaths,
     reason: Type.Union([Type.Literal('rework'), Type.Literal('supplement'), Type.Literal('decision')], {
         description: 'Required. Use rework for a failed review, supplement for additional or changed requirements or progress questions, and decision for a change to a user decision.',
@@ -168,6 +219,11 @@ const summarySchema = Type.Object({
     items: Type.Array(Type.Object({
         session_id: requiredText('Actual task session ID for this conclusion'),
         summary: requiredText('Verified conclusion for the task record. It does not appear in this turn’s reply.'),
+        deliverables: Type.Optional(Type.Array(Type.String({ minLength: 1 }), {
+            description: 'Paths or links you checked and confirmed as what the user should receive from this task. ' +
+                'Fill it only when the task marked roles wrongly or not at all; it replaces the task’s own deliverables. ' +
+                'Omit it when the task’s deliverables are right.',
+        })),
         user_asked_recheck: Type.Optional(Type.Boolean({
             description: 'Set true only when the user explicitly asks you to review a task again after stopping its review. ' +
                 'Otherwise leave the review stopped; you may not independently restart the review or close the task. ' +
@@ -177,6 +233,14 @@ const summarySchema = Type.Object({
         })),
     }), { minItems: 1 }),
 });
+/** The deliverables one conclusion names, trimmed and deduplicated in order; absent stays absent. */
+function summaryDeliverables(item) {
+    if (!item.deliverables)
+        return {};
+    return {
+        deliverables: [...new Set(item.deliverables.map((entry) => entry.trim()).filter(Boolean))],
+    };
+}
 const cancelSchema = Type.Object({
     session_id: requiredText('Task session ID'),
     reason: Type.Optional(requiredText('Reason for cancellation')),
@@ -213,16 +277,18 @@ const CLAIM_VERDICT_TRIGGER = 'When <verdict-notice> wakes you, read the verdict
  * alone is enough to turn this into a retryable error.
  */
 const sendToUserSchema = Type.Object({
-    content: Type.Union([Type.String({ minLength: 1 }), Type.Array(Type.String({ minLength: 1 }), { minItems: 1 })], {
-        description: 'Each entry is one bubble. Usually send one or two. Keep related reasons and a complete list in the same entry.',
-    }),
+    content: Type.Optional(Type.Union([Type.String({ minLength: 1 }), Type.Array(Type.String({ minLength: 1 }), { minItems: 1 })], {
+        description: 'Each entry is one bubble. Usually send one or two. Keep related reasons and a complete list in the same entry. Omit with end_turn=true only for a system-only turn or after replying to the latest user input.',
+    })),
     quote_question: Type.Optional(Type.Boolean({
         description: 'Quote the current question once when returning to it after a dispatch, takeover or task summary card has separated it from the answer. Omit when replying directly.',
     })),
-    end_turn: Type.Optional(Type.Boolean({ description: 'End this turn after delivery. Defaults to false.' })),
+    end_turn: Type.Optional(Type.Boolean({
+        description: 'End this turn after delivery (or end silently when content is omitted). Defaults to false.',
+    })),
 }, { additionalProperties: false });
 export const SEND_TO_USER_TOOL_NAME = 'send_to_user';
-const SEND_TO_USER_DESCRIPTION = 'Your only channel for speaking to the user. Send chat replies and task reports as an array of Markdown strings in content. Use one entry for a single message. You may send the first point as soon as it is ready and follow up later. See <turn> for timing and end_turn, and <voice> for writing. When referring to a known task, link its title to #bunny/task/<actual-session-id>. A short answer can simply include the link.';
+const SEND_TO_USER_DESCRIPTION = 'Your only channel for speaking to the user. Send chat replies and task reports as an array of Markdown strings in content. Use one entry for a single message. You may send the first point as soon as it is ready and follow up later. See <turn> for timing and end_turn, and <replies> for writing. When referring to a known task, link its title to #bunny/task/<actual-session-id>. A short answer can simply include the link.';
 /**
  * The delivery a send_to_user call would make, or undefined when the call cannot reach
  * the user. Arguments go through the same conversion and the same schema Pi validates
@@ -330,7 +396,9 @@ export function buildLocalAssignmentTools(deps) {
     return [
         defineRuntimeTool({
             name: 'assignment_create',
-            schema: verdictGate ? createSchemaWithReviewTrigger : createSchema,
+            schema: (verdictGate
+                ? createSchemaWithReviewTrigger
+                : createSchema),
             description: 'Dispatch a task in a space at the selected location and send its first instructions. The runtime supplies the space context and execution agreements and reports completion or failure. The response includes the session ID, space, execution directory and queue status. Report a successful dispatch only after receiving a session ID. Up to 20 tasks per user can run across all spaces; additional tasks queue. Tasks awaiting approval, input or review, failed tasks and stopped tasks do not occupy slots. Bunny only.',
             execute: (ctx, input, signal) => run('assignment_create', async () => {
                 const callerSessionId = await requireBunny(ctx);
@@ -338,11 +406,17 @@ export function buildLocalAssignmentTools(deps) {
                     !input.content.trim() ||
                     !input.user_words?.trim() ||
                     !input.done_when.length ||
-                    input.done_when.some((item) => !item.trim()))
+                    input.done_when.some((item) => !storedCriterion(item)))
                     throw new Error('title, content, user_words and done_when must not be empty');
+                const invalidCheck = input.done_when.map(checkProblem).find(Boolean);
+                if (invalidCheck)
+                    throw new Error(invalidCheck);
                 if (!adapter.createAssignment)
                     throw new Error('Assignment creation is unavailable');
                 const computerUse = requireComputerUseGrant(ctx, input.computer_use);
+                if (!verdictGate && input.review_of !== undefined) {
+                    throw new Error('Dispatching a separate review assignment with review_of is disabled. Verify the result with a verifier or explore sub-agent via task, or send rework to the original task with assignment_send.');
+                }
                 const takesOver = input.takes_over?.trim();
                 const reviewSessionId = input.review_of?.session_id.trim();
                 const reviewReportKey = input.review_of?.report_key?.trim();
@@ -352,7 +426,9 @@ export function buildLocalAssignmentTools(deps) {
                         ...(reviewReportKey ? { reportKey: reviewReportKey } : {}),
                     }
                     : undefined;
-                const originChannel = assignmentOriginChannel(ctx);
+                const originChannel = takesOver
+                    ? assignmentOriginChannel(ctx)
+                    : createdTaskOriginChannel(ctx);
                 return adapter.createAssignment({
                     ...buildCreateAssignmentRequest({
                         callerSessionId,
@@ -360,7 +436,7 @@ export function buildLocalAssignmentTools(deps) {
                         title: input.title.trim(),
                         content: input.content.trim(),
                         userWords: input.user_words.trim(),
-                        doneWhen: input.done_when.map((item) => item.trim()),
+                        doneWhen: input.done_when.map(storedCriterion),
                         // An empty list is passed on: it is how Bunny asks for no attachments at all.
                         ...(input.attachments !== undefined ? { attachments: input.attachments } : {}),
                         project: input.project,
@@ -421,7 +497,7 @@ export function buildLocalAssignmentTools(deps) {
         defineRuntimeTool({
             name: 'assignment_summary',
             schema: summarySchema,
-            description: 'Record a verified conclusion for each session_id after checking the task against its completion criteria. This write sends no chat message. For tasks under review it immediately and irreversibly marks them complete. The task panel, later status and conversation search use the conclusion. Premature closure hides unfinished work. Without a conclusion the task remains waiting for review, including after an interruption. If the user stopped the review, reopen it only at their explicit request; verify again and set user_asked_recheck=true on that item. Bunny only.',
+            description: 'Record a verified conclusion for each session_id after checking the task against its completion criteria. This write sends no chat message. For tasks under review it immediately and irreversibly marks them complete. The task panel, later status and conversation search use the conclusion. Premature closure hides unfinished work. Without a conclusion the task remains waiting for review, including after an interruption. If the task marked deliverable roles wrongly or not at all, list the checked deliverables on that item. If the user stopped the review, reopen it only at their explicit request; verify again and set user_asked_recheck=true on that item. Bunny only.',
             execute: (ctx, input) => run('assignment_summary', async () => {
                 const callerSessionId = await requireBunny(ctx);
                 if (!adapter.summarizeAssignments)
@@ -432,6 +508,7 @@ export function buildLocalAssignmentTools(deps) {
                         sessionId: item.session_id,
                         summary: item.summary,
                         ...(item.user_asked_recheck === true ? { userAskedRecheck: true } : {}),
+                        ...summaryDeliverables(item),
                     })),
                 });
             }),
@@ -497,11 +574,21 @@ export function buildLocalAssignmentTools(deps) {
     ];
 }
 function sendToUser(input) {
+    if (input.content === undefined && input.end_turn === true) {
+        const text = JSON.stringify({ delivered: false, ended: true });
+        return {
+            tool_name: SEND_TO_USER_TOOL_NAME,
+            text,
+            content: [{ type: 'text', text }],
+            details: { [TURN_TERMINATING_TOOL_RESULT_DETAIL]: true },
+            terminate: true,
+        };
+    }
     const content = readSendToUserDelivery(input)?.content ?? '';
     if (!content.trim()) {
         const text = JSON.stringify({
             delivered: false,
-            error: 'Provide content with non-empty text',
+            error: 'Provide content with non-empty text, or set end_turn=true without content to end silently',
         });
         return {
             tool_name: SEND_TO_USER_TOOL_NAME,

@@ -1,10 +1,24 @@
 import { isTaskSession } from '../repo/drizzle/normalization.js';
 import { SessionServiceError } from '../errors.js';
 import { applySessionMemoryPolicyPatch, effectiveSessionMemoryPolicy } from '../memory-policy.js';
+function bunnyPlanAfterModelChange(current, fields) {
+    if (!current.bunnyModelPlan || fields.bunnyModelPlan)
+        return {};
+    const modelFields = [
+        'effectiveModel',
+        'effectiveModelVariant',
+        'effectiveModelThinking',
+        'effectiveModelContextWindow',
+    ];
+    const modelChanged = modelFields.some((key) => fields[key] !== undefined &&
+        JSON.stringify(fields[key] ?? null) !== JSON.stringify(current[key] ?? null));
+    return modelChanged ? { bunnyModelPlan: { task: current.bunnyModelPlan.task } } : {};
+}
 export function normalizeSessionMutation(current, fields) {
-    const { memoryPolicy, ...rest } = fields;
+    const { memoryPolicy, preserveBunnyModelPlan, ...rest } = fields;
     const normalized = {
         ...rest,
+        ...(preserveBunnyModelPlan ? {} : bunnyPlanAfterModelChange(current, fields)),
         ...(fields.title !== undefined ? { titleSource: fields.titleSource ?? 'manual' } : {}),
     };
     if (memoryPolicy === undefined)

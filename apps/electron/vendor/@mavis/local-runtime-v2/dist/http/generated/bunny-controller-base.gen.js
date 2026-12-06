@@ -30,6 +30,11 @@ export class BunnyControllerBase {
         void req;
         throw new NotImplementedError('setBunnyPermissionMode');
     }
+    async setBunnyModelPreset(ctx, req) {
+        void ctx;
+        void req;
+        throw new NotImplementedError('setBunnyModelPreset');
+    }
     async setBunnyTaskModel(ctx, req) {
         void ctx;
         void req;

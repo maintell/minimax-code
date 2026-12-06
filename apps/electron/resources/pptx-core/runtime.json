@@ -1,5 +1,5 @@
 {
   "schema": "mavis.pptx_wasm_runtime_selector.v1",
-  "runtimeHash": "sha256:539b8a86e9981749e5577765e29a1c8aebbe28da20fe3bbd8c26f4886abc1448",
-  "workerPath": "/_mavis/pptx-core/539b8a86e9981749e5577765e29a1c8aebbe28da20fe3bbd8c26f4886abc1448/worker.js"
+  "runtimeHash": "sha256:ff6df353919705aff44b0fd9cacf1ff963f3e43c32e465c7710e3075884c0cc9",
+  "workerPath": "/_mavis/pptx-core/ff6df353919705aff44b0fd9cacf1ff963f3e43c32e465c7710e3075884c0cc9/worker.js"
 }

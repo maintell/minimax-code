@@ -1,5 +1,6 @@
 import { LocalChannelClientUnavailableError, } from '../../../ingress/runner.js';
 import { prepareChannelOutboundMessage } from '../../../delivery/outbound-message.js';
+import { resolveFeishuCardBotName } from '../cards/feishu-card-header.js';
 import { isUsableFeishuBinding } from '../feishu-adapter-utils.js';
 import { FeishuSender } from './feishu-sender.js';
 import { buildFeishuReplyDeliveryDeps, buildFeishuReplyDeliveryInput, deliverFeishuReply, } from './feishu-reply-delivery.js';
@@ -25,6 +26,7 @@ export class LocalFeishuChannelClient {
     pendingReactionStore;
     onQuestionnaireRendered;
     restoreAnswerEntry;
+    resolvePatchReminderEnabled;
     constructor(options) {
         this.outboundStore = options.outboundStore;
         this.store = options.store;
@@ -34,6 +36,7 @@ export class LocalFeishuChannelClient {
         this.pendingReactionStore = options.pendingReactionStore;
         this.onQuestionnaireRendered = options.onQuestionnaireRendered;
         this.restoreAnswerEntry = options.restoreQuestionnaireAnswerEntry;
+        this.resolvePatchReminderEnabled = options.resolvePatchReminderEnabled;
         this.id = options.clientName?.trim() || options.defaultAgentName.trim() || 'feishu-local';
     }
     /**
@@ -94,8 +97,13 @@ export class LocalFeishuChannelClient {
         const result = await deliverFeishuReply(buildFeishuReplyDeliveryDeps({
             sender: this.ensureSender(record),
             clientName: this.id,
+            botName: resolveFeishuCardBotName({
+                agentName: record.agentName,
+                clientName: this.id,
+            }),
             ...(this.pendingThinkingStore ? { pendingThinkingStore: this.pendingThinkingStore } : {}),
             ...(this.pendingReactionStore ? { pendingReactionStore: this.pendingReactionStore } : {}),
+            resolvePatchReminderEnabled: this.resolvePatchReminderEnabled,
             ...(this.onQuestionnaireRendered
                 ? {
                     onQuestionnaireRendered: (event) => this.onQuestionnaireRendered?.({

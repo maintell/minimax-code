@@ -73,6 +73,14 @@ export class BunnyService {
     withMainSession(run) {
         return this.serialize(async () => run((await this.ensureBunny()).bunny.mainSessionId));
     }
+    setModelPreset(sessionId, presetId) {
+        return this.withMainSession(async (current) => {
+            if (current !== sessionId || !this.options.modelPlans)
+                throw new BunnyTaskModelInvalidError('Bunny model settings changed');
+            await this.options.modelPlans.apply(sessionId, presetId);
+            return { bunny: await this.state(sessionId) };
+        });
+    }
     /** Read on every permission check, so a change applies to the next tool call. */
     async permissionMode() {
         const stored = await this.options.preferences.get(PERMISSION_MODE_KEY);
@@ -83,8 +91,7 @@ export class BunnyService {
         return mode;
     }
     async taskModel() {
-        const stored = await this.options.preferences.get('bunny.taskModel');
-        return stored == null ? undefined : stored;
+        return (await this.taskModelState()).model;
     }
     /**
      * The raw task-model setting, which `taskModel()` cannot express: `stored` is false only while
@@ -92,10 +99,16 @@ export class BunnyService {
      * `model` is the saved model, absent when the user cleared it on purpose.
      */
     async taskModelState() {
+        const plan = await this.options.modelPlans?.activeTask();
+        if (plan)
+            return { stored: true, model: plan.task ?? undefined };
         const raw = await this.options.preferences.get('bunny.taskModel');
         return { stored: raw !== undefined, ...(raw == null ? {} : { model: raw }) };
     }
-    async setTaskModel(model) {
+    setTaskModel(model) {
+        return this.serialize(() => this.saveTaskModel(model));
+    }
+    async saveTaskModel(model) {
         // Clearing always succeeds; a model is saved only when the Runtime could resolve it.
         if (model && this.options.validateTaskModel) {
             try {
@@ -105,7 +118,8 @@ export class BunnyService {
                 throw new BunnyTaskModelInvalidError(`任务模型 ${model.providerId}/${model.modelId} 不可用，没有保存：${error instanceof Error ? error.message : String(error)}`);
             }
         }
-        await this.options.preferences.set('bunny.taskModel', model ?? null);
+        if (!(await this.options.modelPlans?.changeTask(model)))
+            await this.options.preferences.set('bunny.taskModel', model ?? null);
         return model;
     }
     /**
@@ -187,6 +201,7 @@ export class BunnyService {
             templateVersion: BUNNY_TEMPLATE_VERSION,
             permissionMode: await this.permissionMode(),
             taskModel: await this.taskModel(),
+            ...(await this.options.modelPlans?.view(mainSessionId)),
             initializedAtMs: await this.initializedAtMs(),
         };
     }

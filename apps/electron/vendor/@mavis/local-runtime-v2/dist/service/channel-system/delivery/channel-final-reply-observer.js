@@ -1,8 +1,13 @@
+import { stat } from 'node:fs/promises';
 import { RuntimeEventStatus, RuntimeEventType, } from '@mavis/agent-core/protocol';
+import { sameArtifactPath } from '@mavis/shared/asset-markup';
 import { isSelfReminderId } from '@mavis/shared/cron-purpose';
 import { imLogger } from '@mavis/shared/local-runtime-logging/im-logger';
 import { isTurnLifecycleMessageKind } from '@mavis/shared/turn-message-kind';
 import { toConversationCommittedMessage } from '../../session-system/index.js';
+import { coordinatorRequiresCreatorProof } from '../ingress/coordinator-inbound.js';
+import { rebaseMediaPath } from '../ingress/media/media-path-resolve.js';
+import { isChineseLocale, resolveLocalRuntimeLocale } from './receipt-locale.js';
 import { collectChannelResponseFromMessages } from './response-collector.js';
 import { incompleteReplyAddress, isBackgroundTaskWake, resolveAssignmentReplyRoute, resolveChannelRoute, resolveWakeReplyRoute, } from './routing.js';
 /**
@@ -12,8 +17,17 @@ import { incompleteReplyAddress, isBackgroundTaskWake, resolveAssignmentReplyRou
  * A Turn that only sent rework, or read a failed review, stays on the desktop.
  */
 const ASSIGNMENT_REPLY_TOOLS = new Set(['assignment_summary', 'ask_user']);
-/** Hands the task its work back: the task's next report answers the chat instead. */
+/**
+ * Hands a reported task its work back: that task's next report answers the chat instead. A
+ * send to any other task, such as a fix task this Turn created, is not one.
+ */
 const SEND_BACK_TOOL = 'assignment_send';
+/**
+ * A conservative bound on the files one reply carries, below the chats' own limits (Feishu
+ * takes files up to 30 MB). Closed-task files over it are not sent; the reply says so instead.
+ */
+const MAX_REPLY_FILES = 9;
+const MAX_REPLY_FILE_MB = 20;
 /** Bunny's way of saying the Turn has nothing for the user. */
 const NOTHING_TO_SAY = new Set(['无', '无。']);
 function outboundReply(source) {
@@ -24,6 +38,7 @@ function outboundReply(source) {
             requiresConclusion: true,
             reportsTask: true,
             retriedOnFailure: reportRetriedOnFailure(source),
+            ...reportedTasks(source),
             replyScope: 'turn',
         };
     const wake = resolveWakeReplyRoute(source);
@@ -57,6 +72,19 @@ function reportRetriedOnFailure(source) {
     return (typeof report === 'object' &&
         report !== null &&
         Reflect.get(report, 'retriedOnFailure') === true);
+}
+/** The sessions of the tasks a report Turn reports on; absent when its origin lists none. */
+function reportedTasks(source) {
+    const items = readField(readField(source?.sourceContext?.origin, 'assignmentReport'), 'items');
+    if (!Array.isArray(items))
+        return {};
+    const ids = items
+        .map((item) => readField(item, 'sessionId'))
+        .filter((id) => typeof id === 'string' && id.trim() !== '');
+    return ids.length ? { reportedTaskIds: new Set(ids) } : {};
+}
+function readField(value, key) {
+    return typeof value === 'object' && value !== null ? Reflect.get(value, key) : undefined;
 }
 /**
  * Best-effort terminal observer for Channel-sourced Turns.
@@ -140,6 +168,16 @@ export class ChannelFinalReplyObserver {
         const committed = messages.map(toConversationCommittedMessage);
         if (status === 'completed' && !repliesToUser(outbound, committed))
             return;
+        // The desktop hangs a closed task's deliverables under the reply that closed it; the chat
+        // gets them with the same reply, never as a message of their own. Only chats whose owner is
+        // proven (Feishu, WeChat) get files Bunny did not attach itself.
+        const attachments = status === 'completed' &&
+            coordinatorRequiresCreatorProof(outbound.route.platform)
+            ? await this.closedTaskAttachments(context, outbound, committed, {
+                since: turnStartedAt(messages),
+                workspaceDir: session?.workspaceDir,
+            })
+            : undefined;
         const error = status === 'failed' ? terminalError(event) : undefined;
         await this.options.delivery.deliver({
             channelContext: outbound.route,
@@ -148,7 +186,44 @@ export class ChannelFinalReplyObserver {
             ...(session ? { workspaceDir: session.workspaceDir } : {}),
             ...(error ? { error } : {}),
             replyScope: outbound.replyScope,
+            ...(attachments ? { attachments } : {}),
         });
+    }
+    /**
+     * The deliverables of the tasks this report Turn closed that its words did not attach
+     * already: the desktop shows them under the reply, so the chat receives them too. A task the
+     * Turn sent back is not closed; an unreadable send target counts as a send back to all. Over
+     * the reply's file bound, none go out and the reply says so.
+     */
+    async closedTaskAttachments(context, outbound, messages, turn) {
+        const attached = [
+            ...new Set((collectChannelResponseFromMessages(messages).media ?? []).map((ref) => rebaseMediaPath(ref, turn.workspaceDir).path)),
+        ];
+        // The same file written another way (`file://`, the other slash) is still the same file.
+        const files = (await this.closedTaskFiles(context, outbound, messages, turn.since)).filter((path) => !attached.some((ref) => sameArtifactPath(ref, path)));
+        return replyAttachments(files, attached.length);
+    }
+    async closedTaskFiles(context, outbound, messages, since) {
+        const read = this.options.closedTaskFiles;
+        if (!read || !outbound.reportedTaskIds)
+            return [];
+        const sentBack = sentBackTasks(messages);
+        if (sentBack === 'all')
+            return [];
+        const taskIds = [...outbound.reportedTaskIds].filter((id) => !sentBack.has(id));
+        if (!taskIds.length)
+            return [];
+        try {
+            return [...new Set(await read({ taskIds, ...(since !== undefined ? { since } : {}) }))];
+        }
+        catch (error) {
+            (this.options.logger ?? imLogger).warn({
+                sessionId: context.sessionId,
+                turnId: context.turnId,
+                error: error instanceof Error ? error.message : String(error),
+            }, 'Closed task files could not be read; the reply goes without them');
+            return [];
+        }
     }
     /**
      * The reply of the first source that carries a usable address: the in-process
@@ -236,7 +311,7 @@ function repliesToUser(outbound, messages) {
         return hasWordsForUser(messages);
     if (concludesForUser(messages))
         return true;
-    return outbound.reportsTask && toldUserTaskOutcome(messages);
+    return outbound.reportsTask && toldUserTaskOutcome(messages, outbound.reportedTaskIds);
 }
 /**
  * A task report or verdict Turn that told the user where the task stands without
@@ -244,13 +319,86 @@ function repliesToUser(outbound, messages) {
  * task only through send_to_user (its prompt's <results>), with no assignment_summary
  * and no ask_user; those words are the task's outcome for the chat that asked for it,
  * which otherwise heard nothing until the user wrote there again. A Turn that sent the
- * work back to the task stays on the desktop: the task's next report answers the chat.
+ * work back to a reported task stays on the desktop: that task's next report answers the
+ * chat. A send to another task does not: a fix task created in this Turn, or one created
+ * earlier, never reports on the reported task, which closes when this Turn ends
+ * (MCT-202611-KTD5Z1PY).
  */
-function toldUserTaskOutcome(messages) {
-    const sentBack = messages.some((message) => message.toolCalls?.some((call) => call.tool_name === SEND_BACK_TOOL));
+function toldUserTaskOutcome(messages, reportedTaskIds) {
+    const sentBack = messages.some((message) => message.toolCalls?.some((call) => call.tool_name === SEND_BACK_TOOL && sendsBackTo(call.tool_call_args, reportedTaskIds)));
     if (sentBack || !messages.some(isSendToUserDelivery))
         return false;
     return hasWordsForUser(messages);
+}
+/**
+ * Whether an `assignment_send` went to a reported task. Without the reported tasks (a verdict
+ * wake) or a readable target, it counts as a send back, the rule before targets were read.
+ */
+function sendsBackTo(args, reportedTaskIds) {
+    if (!reportedTaskIds)
+        return true;
+    const target = sendTarget(args);
+    return target === undefined || reportedTaskIds.has(target);
+}
+/** The tasks this Turn sent work back to; `all` when a send names no readable task. */
+function sentBackTasks(messages) {
+    const targets = new Set();
+    for (const message of messages)
+        for (const call of message.toolCalls ?? []) {
+            if (call.tool_name !== SEND_BACK_TOOL)
+                continue;
+            const target = sendTarget(call.tool_call_args);
+            if (target === undefined)
+                return 'all';
+            targets.add(target);
+        }
+    return targets;
+}
+/** When the Turn's first recorded message was written. */
+function turnStartedAt(messages) {
+    const times = messages
+        .map((message) => message.created_at ?? message.timestamp)
+        .filter((time) => typeof time === 'number' && Number.isFinite(time));
+    return times.length ? Math.min(...times) : undefined;
+}
+/**
+ * The closed tasks' files the reply carries: the ones that still exist, when they and the
+ * files the reply attached itself fit the reply's bound; otherwise none, and a note saying so.
+ */
+async function replyAttachments(files, attachedCount) {
+    const sizes = await Promise.all(files.map(fileBytes));
+    const present = files.filter((_, index) => sizes[index] !== undefined);
+    if (!present.length)
+        return undefined;
+    const tooLarge = sizes.some((bytes) => (bytes ?? 0) > MAX_REPLY_FILE_MB * 1024 * 1024);
+    if (!tooLarge && attachedCount + present.length <= MAX_REPLY_FILES)
+        return { files: present };
+    return { files: [], note: withheldFilesNote(present.length) };
+}
+async function fileBytes(path) {
+    try {
+        const stats = await stat(path);
+        return stats.isFile() ? stats.size : undefined;
+    }
+    catch {
+        return undefined;
+    }
+}
+function withheldFilesNote(count) {
+    return isChineseLocale(resolveLocalRuntimeLocale())
+        ? `本次结案的 ${count} 个交付文件超出聊天附件上限（每条最多 ${MAX_REPLY_FILES} 个、单个不超过 ${MAX_REPLY_FILE_MB} MB），没有随消息发送，请在桌面端查看。`
+        : `The ${count} deliverable files of the closed tasks exceed the chat attachment limit (at most ${MAX_REPLY_FILES} files, ${MAX_REPLY_FILE_MB} MB each) and were not sent; open them on the desktop.`;
+}
+function sendTarget(args) {
+    if (!args)
+        return undefined;
+    try {
+        const target = readField(JSON.parse(args), 'session_id');
+        return typeof target === 'string' && target.trim() ? target.trim() : undefined;
+    }
+    catch {
+        return undefined;
+    }
 }
 /** A display row the send_to_user projection wrote from words Bunny delivered. */
 function isSendToUserDelivery(message) {

@@ -90,13 +90,14 @@ export function buildHostChannelFacadePort(input) {
         permissionOutbound: subsystem.channelPermissionBridge,
         forgetPermissionSession: (sessionId) => subsystem.channelPermissionBridge.forgetSession(sessionId),
         // v2 adaptation: the runner's delivery API takes an input object.
-        deliverReplyFromMessages: ({ ctx, messages, sessionId, workspaceDir, error, replyScope }) => runner.deliverReplyFromMessages({
+        deliverReplyFromMessages: ({ ctx, messages, sessionId, workspaceDir, error, ...scope }) => runner.deliverReplyFromMessages({
             ctx: channelContextFromMessageContext(ctx),
             messages,
             sessionId,
             ...(workspaceDir !== undefined ? { workspaceDir } : {}),
             ...(error !== undefined ? { error } : {}),
-            ...(replyScope !== undefined ? { replyScope } : {}),
+            ...(scope.replyScope !== undefined ? { replyScope: scope.replyScope } : {}),
+            ...(scope.attachments !== undefined ? { attachments: scope.attachments } : {}),
         }),
         notifyTurnStart: (ctx) => runner.notifyTurnStart(channelContextFromMessageContext(ctx)),
         notifyTurnEnd: (ctx) => runner.notifyTurnEnd(channelContextFromMessageContext(ctx)),

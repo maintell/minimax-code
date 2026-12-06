@@ -8,6 +8,7 @@ export const WORKING_STATE_TOOL_DESCRIPTION = [
     'update 改写一条现行条目，必填 entry_id、text：text 写完整的现行规则，例外也写进去（如“周报一律不抄送客户，只有季度总结可以抄送”）；旧条目变为已替代，返回新条目。close 关闭一条现行条目，必填 entry_id、reason（answered 已回答、done 已完成、withdrawn 撤回）；answered、withdrawn 还必填 note：answered 写用户的回答，withdrawn 写这条为什么不再适用。关闭的条目连同 note 在账本里再列 7 天。update 和 close 的 text、note 保留原条目里的名字和编号，之后按名字问起才对得上。',
     'context_gap 用 bunny_task_space_context_write 写进事项 context.md 的“已定事项”后，当轮用 close（done）关闭这条条目。',
     'list 只读，可按 kind、scope、status（active、superseded、done）过滤，返回条目和账本版本；注入因篇幅截掉的条目用它读全。',
+    'add、update、close 写入的 text、replaces、note 在写库前过一遍内容审核：账本每轮都会重新注入，被拦下的说法会在之后每一轮把整轮卡死，而那时已经没人能改写它。审核命中时这条不写入（也不会写入一半），只返回被拒内容的位置和长度，不回显原文；把那一处换成中性、概括的说法后重试。',
 ].join('\n');
 function entryView(entry) {
     return {
@@ -48,15 +49,15 @@ const ACTIONS = {
             .list({ kind: args.kind, scope: args.scope, status: args.status })
             .map(entryView),
     }),
-    add: (service, args, source) => entryView(service.add({
+    add: async (service, args, source, signal) => entryView(await service.add({
         kind: required(args.kind, 'add requires kind and text'),
         text: required(args.text, 'add requires kind and text'),
         scope: args.scope,
         replaces: args.replaces,
         expiresAtMs: expiresAt(args.expires_at),
         source,
-    }, 'front')),
-    update: (service, args, source) => entryView(service.update({
+    }, 'front', signal)),
+    update: async (service, args, source, signal) => entryView(await service.update({
         id: required(args.entry_id, 'update requires entry_id and text'),
         text: required(args.text, 'update requires entry_id and text'),
         ...(args.replaces === undefined ? {} : { replaces: args.replaces }),
@@ -64,14 +65,14 @@ const ACTIONS = {
             ? {}
             : { expiresAtMs: expiresAt(args.expires_at) ?? null }),
         source,
-    }, 'front')),
-    close: (service, args) => {
+    }, 'front', signal)),
+    close: async (service, args, _source, signal) => {
         const reason = required(args.reason, 'close requires entry_id and reason');
         // The answer, or why a rule no longer applies, is lost unless it is written down here.
         const note = reason === 'done'
             ? args.note
             : required(args.note?.trim(), 'close with answered or withdrawn requires note: the answer, or why it no longer applies');
-        return entryView(service.close(required(args.entry_id, 'close requires entry_id and reason'), reason, 'front', note));
+        return entryView(await service.close(required(args.entry_id, 'close requires entry_id and reason'), reason, 'front', { note, signal }));
     },
 };
 /** Bunny's front tool over the ledger; bound only to Bunny's main conversation. */
@@ -107,7 +108,9 @@ export function createWorkingStateTool(service, source, identity) {
                 ? { sessionId: context.sessionId, messageId: message.messageId, atMs: message.atMs }
                 : undefined;
             const args = rawArgs;
-            const result = ACTIONS[args.action](service, args, origin);
+            // The service reviews every text before it writes; a refusal throws here and Bunny reads
+            // where the refused span sits (never its characters), so it can reword and retry.
+            const result = await ACTIONS[args.action](service, args, origin, signal);
             const text = JSON.stringify(result);
             return { tool_name: WORKING_STATE_TOOL_NAME, text, content: [{ type: 'text', text }] };
         },

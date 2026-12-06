@@ -1,9 +1,10 @@
-import { assignmentEntryName, validateCreateInput, taskInstruction, assignmentLink, closureReason, } from '../task-input.js';
+import { assignmentEntryName, taskInstruction, assignmentLink, closureReason, validateCreateInput, } from '../task-input.js';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { checkedAssignmentModel, checkComputerUseGrant, saveComputerUseGrant, } from '../permission/task-preparation.js';
 import { createBunnyAssignmentPurpose } from '@mavis/shared/bunny-assignment-purpose';
 import { AssignmentQueue } from './assignment-queue.js';
+import { heldByBackground, stopHeldRound } from './status.service.js';
 import { taskAttachmentPaths } from '../../../infra/conversation/dispatch-attachments.js';
 import { assertAcceptableConclusion, assertBunnyAssigner, coded, refuseSend, requireReadableAttachments, } from '../state/assignment-refusals.js';
 import { claimDirectory, claimFile, containingProject, defaultProjectOf, executionLocationLabel, isDirectory, mergeClaims, normalizeProjectDir, projectByName, projectDirectoryOf, projectStart, releaseExecutionLocation, } from './execution-location.js';
@@ -12,12 +13,13 @@ import { readReviewTarget } from '../review-target-reader.js';
 import { BUNNY_AGENT_NAME } from '../../bunny/index.js';
 import { ASSIGNMENT_ERROR, assignmentSpaceNotFound, assignmentSpaceRequired, takeoverClosed, worktreeSubPathMissing, } from '../../coordinator-text/index.js';
 import { ASSIGNMENT_SEND_REASONS, isAssignedByBunny, SPACE_ARTIFACTS_DIR, } from '../../session-system/index.js';
-import { acceptedWith, deliveredArtifacts, spaceLinkOf, } from '../contracts.js';
+import { acceptedWith, deliverableCount, deliveredArtifacts, spaceLinkOf, } from '../contracts.js';
 import { endedOpenRound, reviewFailed, stalled } from '../state/assignment-status-facts.js';
 import { followUpOrigin } from '../state/origin-routing.js';
 import { verdictStatus } from '../verdict/verdict-gate.js';
 import { prepareConclusion, } from '../state/conclusion-facts.js';
 import { AssignmentVerdictWiring } from '../verdict/verdict-wiring.js';
+import * as textReview from '../text-review/task-text.js';
 export class AssignmentService {
     options;
     mark;
@@ -36,7 +38,7 @@ export class AssignmentService {
             require: (id) => this.require(id),
             origin: (caller) => this.origin(caller, 'create'),
             mark: (id) => this.mark(id),
-            reportFailed: (signal) => this.reports?.failed(signal),
+            reportFailed: (signal) => this.reports?.ended(signal, 'failed'),
         });
         this.verdictWiring = new AssignmentVerdictWiring({
             options: this.options,
@@ -111,6 +113,7 @@ export class AssignmentService {
         if (running.length > 0)
             throw coded(`These tasks still have background work running: ${running.join(', ')}. ` +
                 'Wait for it to finish, then conclude them.', 'ASSIGNMENT_BACKGROUND_RUNNING');
+        await textReview.withholdRefusedConclusions(this.options.writeReview?.summary, prepared);
         await this.verdictWiring.recordConclusions(prepared.map((entry) => entry.result), new Set(prepared.filter((entry) => entry.gated).map((entry) => entry.result.sessionId)), caller.sessionId);
         // No session messages or delivery receipts are mutated here.
         return { items: prepared.map((entry) => entry.summaryItem) };
@@ -124,7 +127,8 @@ export class AssignmentService {
             throw new Error('Only the assigner or its current root can summarize this task');
         return assignment;
     }
-    async setCompletion(input) {
+    async setCompletion(request) {
+        const input = await textReview.withWritableReason(this.options.writeReview, request);
         return this.serialize(async () => {
             const target = await this.require(input.sessionId);
             const assignment = await this.closable(target.sessionId, input);
@@ -264,7 +268,7 @@ export class AssignmentService {
             throw new Error(`Assignment target was deleted: ${original.sessionId}`);
         this.mark(original.sessionId);
     }
-    /** Stops the running round of a Bunny task (R5.6); the task stays open and keeps its queue. */
+    /** Stops a task's running round, or the background work alone keeping it running (R5.6). */
     stop(input) {
         return this.serialize(async () => {
             await this.requireAssigner(input.callerSessionId);
@@ -276,9 +280,13 @@ export class AssignmentService {
                 throw coded(ASSIGNMENT_ERROR.stopClosed, 'ASSIGNMENT_CLOSED');
             if (assignment.pendingStart)
                 throw coded(ASSIGNMENT_ERROR.stopQueued, 'ASSIGNMENT_QUEUED');
-            const stopped = await this.stopRound(target.sessionId, 'assignment_stop');
-            if (stopped.status === 'not-running' || stopped.status === 'turn-mismatch')
+            const held = await heldByBackground(this.options.facts, target);
+            const { status } = await this.stopRound(target.sessionId, 'assignment_stop');
+            const ran = status !== 'not-running' && status !== 'turn-mismatch';
+            if (!ran && !held)
                 throw coded(ASSIGNMENT_ERROR.stopNotRunning, 'ASSIGNMENT_NOT_RUNNING');
+            if (!ran)
+                await stopHeldRound(this.options, target.sessionId, this.reports);
             this.mark(target.sessionId);
             return this.status((await this.options.sessions.get(target.sessionId)) ?? target);
         });
@@ -422,14 +430,16 @@ export class AssignmentService {
         });
     }
     async create(input) {
-        validateCreateInput(input);
-        const key = input.requestId
-            ? JSON.stringify([input.callerSessionId, input.requestId])
-            : undefined;
+        await this.requireAssigner(input.callerSessionId); // before any review or read of a reply
+        const replayed = await this.replay(input); // a retried dispatch gets its task back unreviewed
+        if (replayed)
+            return replayed;
+        await textReview.assertCreateInputWritable(this.options.writeReview, input);
+        const key = input.requestId && JSON.stringify([input.callerSessionId, input.requestId]);
         const current = key ? this.creates.get(key) : undefined;
         if (current)
             return { ...(await current), reused: true };
-        const operation = this.serialize(() => this.createSession(input));
+        const operation = this.queuedCreate(input);
         if (key)
             this.creates.set(key, operation);
         try {
@@ -439,6 +449,12 @@ export class AssignmentService {
             if (key)
                 this.creates.delete(key);
         }
+    }
+    /** The checked task's reply is reviewed outside the write queue, as the create's fields are. */
+    async queuedCreate(input) {
+        const { reviewOf } = input;
+        const target = reviewOf && (await readReviewTarget(this.options, { ...input, reviewOf }));
+        return this.serialize(() => this.createSession(input, target));
     }
     async projects() {
         const projects = [];
@@ -587,7 +603,7 @@ export class AssignmentService {
             session,
             ...(assignment ? { assignment } : {}),
             worklineId: this.options.worklines.sessionSpace(session.sessionId),
-            artifactCount: (await this.options.assets(session.sessionId)).length,
+            artifactCount: await deliverableCount(this.options.assets, session.sessionId, assignment),
             projectName: executionLocationLabel(session),
             ...(assignment?.pendingStart ? { state: 'queued' } : {}),
             ...reviewFailed(status.state, assignment),
@@ -607,7 +623,8 @@ export class AssignmentService {
     }
     /** The round is over but its report has not reached the assigner yet. */
     reportPending(sessionId, state, assignment) {
-        if (assignment?.completion || state !== 'completed')
+        const failedBunnyRound = state === 'failed' && isAssignedByBunny(assignment) && !assignment.pendingStart;
+        if (assignment?.completion || (state !== 'completed' && !failedBunnyRound))
             return {};
         return this.reports?.awaiting(sessionId) ? { reportPending: true } : {};
     }
@@ -640,7 +657,7 @@ export class AssignmentService {
             reportKey: await this.verdictWiring.checkVerdictReview(caller, input.reviewOf),
         };
     }
-    async createSession(input) {
+    async createSession(input, target) {
         // Checked before any session or workspace side effect.
         const caller = await this.requireAssigner(input.callerSessionId);
         if (input.computerUse)
@@ -648,7 +665,7 @@ export class AssignmentService {
         await requireReadableAttachments(input.attachments, input.callerTurnId, (turnId) => this.options.facts.messages(input.callerSessionId, turnId));
         const existing = await this.replay(input);
         if (existing)
-            return this.accepted(existing.session, existing.assignment, true);
+            return existing;
         const original = await this.takeoverOriginal(input.takesOver);
         const sessionId = `mvs_${randomUUID().replaceAll('-', '')}`;
         const spaceId = await this.routeSpace(this.successorSpace(input.space, original));
@@ -665,16 +682,7 @@ export class AssignmentService {
         const location = await this.executionLocation(input, spaceId, sessionId);
         await this.stopTakenOver(original, location.claim);
         const queued = await this.queue.isFull();
-        // Read before the task record exists: a review dispatch carries what the checked task
-        // recorded about itself into this task's first message.
-        const reviewTarget = input.reviewOf
-            ? await readReviewTarget(this.options, {
-                reviewOf: input.reviewOf,
-                callerSessionId: input.callerSessionId,
-                ...(input.callerTurnId ? { callerTurnId: input.callerTurnId } : {}),
-            })
-            : undefined;
-        const instruction = taskInstruction(input, reviewTarget, verdictGate);
+        const instruction = taskInstruction(input, target, verdictGate);
         const assignment = this.createdAssignment(caller, input, queued, {
             attachments,
             instruction,
@@ -844,23 +852,21 @@ export class AssignmentService {
             return { session };
         const dir = path.join(session.workspaceDir, subPath);
         if (!(await isDirectory(dir)))
-            return {
-                session,
-                hint: worktreeSubPathMissing(subPath),
-            };
+            return { session, hint: worktreeSubPathMissing(subPath) };
         const updated = await this.options.sessions.update(session.sessionId, { workspaceDir: dir });
         if (!updated)
             throw new Error('Assignment target was deleted');
         return { session: updated };
     }
     async replay(input) {
+        validateCreateInput(input); // a malformed retry is refused, not replayed
         if (!input.requestId)
             return undefined;
         const [task] = await this.options.tasks.list({
             request: { assignerSessionId: input.callerSessionId, requestId: input.requestId },
         });
         const session = task && (await this.options.sessions.get(task.sessionId));
-        return session ? { session, assignment: task.assignment } : undefined;
+        return session ? this.accepted(session, task.assignment, true) : undefined;
     }
     async accepted(session, assignment, reused) {
         const id = this.options.worklines.sessionSpace(session.sessionId);

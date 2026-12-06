@@ -1,6 +1,6 @@
 export { initializeBackgroundTaskService } from './initialize.js';
 export { attributeTaskRowRound } from './state/round-attribution.js';
-export { DELIVERY_DEFERRED_MARK, isDeliveryDeferred } from './state/delivery-deferral.js';
+export { DELIVERY_DEFERRED_MARK, DELIVERY_REQUESTED_MARK, isDeliveryDeferred, persistStoppedTaskDelivery } from './state/delivery-deferral.js';
 export { buildLocalBashAdapter, stopBackgroundLocalBashTask } from './execution/bash-runner.js';
 export { createChildBashLifecycle } from './execution/child-bash-lifecycle.js';
 export { createTaskSubagentWait } from './execution/task-subagent-wait.js';

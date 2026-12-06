@@ -4,6 +4,7 @@ import { deliveredArtifacts, } from '../contracts.js';
 import { underReviewBy } from '../state/assignment-status-facts.js';
 import { claimStoredVerdict, conclusionNotRecorded, recordVerdict, startVerdictReview, verdictGateBlock, } from './verdict-gate.js';
 import { giveUpReason } from './review-give-up.js';
+import { reviewedReply } from '../text-review/task-text.js';
 /** An error carrying the code the assignment tools report it under. */
 function coded(message, code) {
     return Object.assign(new Error(message), { code });
@@ -256,7 +257,7 @@ export class AssignmentVerdictWiring {
                     reason: 'review_passed',
                     ...(underReview ? {} : { reReviewed: true }),
                     summary: result.summary,
-                    ...(await deliveredArtifacts(this.host.options.assets, sessionId)),
+                    ...(await deliveredArtifacts(this.host.options.assets, sessionId, result.deliverables)),
                 },
                 clearReportedKey: false,
                 result: 'passed',
@@ -324,7 +325,7 @@ export class AssignmentVerdictWiring {
                     at: this.host.options.nowMs(),
                     reason: 'review_passed',
                     summary: result.summary,
-                    ...(await deliveredArtifacts(this.host.options.assets, sessionId)),
+                    ...(await deliveredArtifacts(this.host.options.assets, sessionId, result.deliverables)),
                 },
                 clearReportedKey: false,
                 result: 'passed',
@@ -433,7 +434,7 @@ export class ReportVerdictWiring {
             return;
         const assignment = await this.host.options.tasks.get(sessionId);
         const reviewOf = assignment?.reviewOf;
-        if (!reviewOf || assignment?.completion)
+        if (!reviewOf || assignment?.completion?.state === 'cancelled')
             return;
         if (await this.host.userTurn({ sessionId, turnId }))
             return;
@@ -441,12 +442,29 @@ export class ReportVerdictWiring {
             await this.releaseVerdictGate(reviewOf.sessionId, sessionId, event.type);
             return;
         }
-        const messages = await this.host.options.facts.messages(sessionId, turnId);
-        await this.port?.record({
-            reviewTaskId: sessionId,
-            text: this.host.lastReply(messages),
-            at: this.host.options.nowMs(),
+        // The reply is reviewed beside the serial chain, so a slow review holds no other report;
+        // results for the same review task hand over in round-end order so an earlier round's slow
+        // review cannot overwrite a later round's verdict.
+        this.host.offChainInOrder(`verdict:${sessionId}`, async () => {
+            const messages = await this.host.options.facts.messages(sessionId, turnId);
+            // A refused reply becomes a notice that parses as no verdict, so the gate still settles.
+            return reviewedReply(this.host.options.writeReview?.verdict, this.host.lastReply(messages), sessionId);
+        }, (text) => {
+            this.host.track(() => this.guard('recording a review verdict', () => this.recordVerdict(sessionId, reviewOf.sessionId, turnId, text)));
         });
+    }
+    /** Records a reviewed verdict, unless the review task moved on while its reply was reviewed. */
+    async recordVerdict(sessionId, checked, turnId, text) {
+        if (!this.gateOn())
+            return;
+        const assignment = await this.host.options.tasks.get(sessionId);
+        if (assignment?.reviewOf?.sessionId !== checked ||
+            assignment.completion?.state === 'cancelled')
+            return;
+        const latest = await this.host.options.facts.latestTurn?.(sessionId);
+        if (latest && latest.turnId !== turnId)
+            return;
+        await this.port?.record({ reviewTaskId: sessionId, text, at: this.host.options.nowMs() });
     }
     /**
      * Every dispatched review that will not hold a task's conclusion any longer has its gate
@@ -524,9 +542,13 @@ export class ReportVerdictWiring {
         const review = await this.host.options.sessions.get(reviewTaskId);
         if (!review || review.archived)
             return 'missing';
-        if ((await this.host.options.tasks.get(reviewTaskId))?.completion)
+        const completion = (await this.host.options.tasks.get(reviewTaskId))?.completion;
+        if (completion?.state === 'cancelled')
             return 'closed';
         const last = await this.host.options.facts.lastTurn(reviewTaskId);
+        // The normal report can close the review task while its verdict is still being checked.
+        if (completion && !last)
+            return 'closed';
         if (!last || last.state === 'completed')
             return undefined;
         // A round the user started is not the review reporting. The event path already refuses to

@@ -1,6 +1,6 @@
 import { isAdvisorReviewUserContent } from '@mavis/shared/advisor-call';
 import { stripMiniAppSuggestionTags } from '@mavis/shared/miniapp-suggestion';
-import { RECALL_POINTERS_HEADING, WAKE_LINE_PREFIX, } from '../../execution/turn-state-layer/state-delta-message.js';
+import { isRecallPointersText, WAKE_LINE_PREFIX, } from '../../execution/turn-state-layer/state-delta-message.js';
 /**
  * Recent-conversation context for the next-message suggestion.
  *
@@ -125,8 +125,7 @@ function renderWithinBudget(turns) {
  */
 function userWords(content) {
     const raw = readText(content);
-    const head = raw.trimStart();
-    if (head.startsWith(WAKE_LINE_PREFIX) || head.startsWith(RECALL_POINTERS_HEADING))
+    if (raw.trimStart().startsWith(WAKE_LINE_PREFIX) || isRecallPointersText(raw))
         return '';
     if (isAdvisorReviewUserContent(content))
         return '';

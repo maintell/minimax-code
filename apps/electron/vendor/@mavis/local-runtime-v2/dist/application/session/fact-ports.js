@@ -1,6 +1,11 @@
 import { QueueCommittedEventProjector } from '../queue/queue-application.js';
 import { SessionLifecycleEventProjector } from './lifecycle-application.js';
 import { RootArchiveTitleEventProjector } from './root-application.js';
+export function modelRepairRecords(records) {
+    return {
+        mutateSession: (sessionId, fields, expected) => records.mutateSession(sessionId, { ...fields, preserveBunnyModelPlan: true }, expected),
+    };
+}
 /** Preserves write-before-event ordering for model selection composed before SessionLifecycleService. */
 export function createCommittedModelProviderSessionPort(input) {
     return {

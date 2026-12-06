@@ -1,3 +1,4 @@
+import { settleInBackground } from '../../infra/async/settle.js';
 import { logger } from '../../infra/logging/logger.js';
 import { LocalQuestionnaireService, questionnaireState, } from '../../service/questionnaire/index.js';
 import { questionnaireReplyTargetOf } from '../../service/channel-system/index.js';
@@ -23,24 +24,55 @@ export function createChannelQuestionnaireStatePort(host) {
             if (!subscribe)
                 return () => undefined;
             return subscribe((notification) => {
-                try {
-                    projectStateNotification(notification, handler);
-                }
-                catch (err) {
-                    logger.warn({ err, requestId: notification.record.requestId }, 'Questionnaire state projection failed');
-                }
+                // Fire-and-forget: the committed state must never wait on a chat lookup,
+                // and a projection failure must not surface as a state error.
+                const project = async () => {
+                    try {
+                        await projectStateNotification(host, notification, handler);
+                    }
+                    catch (err) {
+                        logger.warn({ err, requestId: notification.record.requestId }, 'Questionnaire state projection failed');
+                    }
+                };
+                settleInBackground(project());
             });
         },
     };
 }
-function projectStateNotification(notification, handler) {
+async function projectStateNotification(host, notification, handler) {
     const { record, state, dismissReason } = notification;
-    if (!record.originChannelContext) {
+    const wasDelivered = !record.originChannelContext && host.wasDeliveredToTaskChannel?.(record.requestId) === true;
+    if (!record.originChannelContext && !wasDelivered && !(await renderedToTaskChannel(host, record))) {
         // A desktop ask: no IM surface rendered it, so nothing may be projected.
         logger.info({ requestId: record.requestId, reason: 'no_origin_channel_context' }, 'Questionnaire state notification skipped: row has no IM reply target');
         return;
     }
+    if (wasDelivered && state.status !== 'pending') {
+        host.forgetDeliveredTaskChannel?.(record.requestId);
+    }
     handler(factsOf(record, state, dismissReason));
+}
+/**
+ * Whether this row was delivered to an IM chat that its own columns do not name.
+ *
+ * A Bunny task ask, and a system-woken Bunny main conversation ask, carry no
+ * `originChannelContext`: their chat is resolved at delivery time from the task or
+ * the asking Turn's source. The adapter that rendered the card tracks it by request
+ * id, so the projection itself needs no address — only the fact that a surface
+ * exists. Without this check such a card keeps its pending appearance after the
+ * user answered it on the desktop or it timed out.
+ */
+async function renderedToTaskChannel(host, record) {
+    const resolve = host.resolveTaskChannel;
+    if (!resolve)
+        return false;
+    try {
+        return Boolean(await resolve(record.sessionId, record.request.requester?.runId));
+    }
+    catch (err) {
+        logger.warn({ err, requestId: record.requestId, reason: 'task_channel_lookup_failed' }, 'Questionnaire state notification could not resolve the ask chat; not projected');
+        return false;
+    }
 }
 function factsOf(record, state, dismissReason) {
     // Provenance of the persisted reply, read off the row this port already

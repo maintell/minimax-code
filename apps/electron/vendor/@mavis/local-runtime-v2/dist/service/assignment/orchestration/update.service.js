@@ -114,6 +114,8 @@ const ASSIGNMENT_EVENTS = new Set([
     'questionnaire.superseded',
     // A v2 skip only publishes this; the task stops reading as waiting for an answer.
     'questionnaire.state',
+    // Background work keeps a quiet round in progress; its start and end change the state.
+    'background_task.updated',
 ]);
 function affectedSession(event) {
     if (!ASSIGNMENT_EVENTS.has(event.type))

@@ -8,7 +8,7 @@ import { publishBestEffort } from '../events.js';
 import { countApplicationMetric } from './metrics.js';
 import { readSessionAssignments, toSessionInfoView } from './wire.js';
 const ARCHIVE_PLUGIN_HOOK_FOREGROUND_BUDGET_MS = 5_000;
-function publishModelUpdated(publish, session, replacedFrom) {
+export function publishModelUpdated(publish, session, replacedFrom) {
     const model = toSessionInfoView(session).model;
     if (!model?.providerId || !model.modelId)
         return;

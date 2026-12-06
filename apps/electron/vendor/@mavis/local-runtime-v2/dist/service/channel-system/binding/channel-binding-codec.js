@@ -80,17 +80,64 @@ function readPersistedBindingGovernance(raw, agentName, strategy) {
         generation: Math.max(0, Math.trunc(readNumber(raw.generation) ?? 0)),
     };
 }
-export function normalizeChannelMessageFilter(value) {
+/** Optional channel prefixes a persisted message-filter key may carry. */
+const CHANNEL_CLIENT_ID_PREFIXES = ['feishu:', 'telegram:', 'wechat:'];
+function stripChannelClientIdPrefix(clientId) {
+    const trimmed = clientId.trim();
+    for (const prefix of CHANNEL_CLIENT_ID_PREFIXES) {
+        if (trimmed.startsWith(prefix))
+            return trimmed.slice(prefix.length).trim();
+    }
+    return trimmed;
+}
+const neverCoordinator = () => false;
+/**
+ * Whether `clientId` belongs to the coordinator agent under `document`:
+ * either the bare client id names it, or a physical Binding with that
+ * clientName points at a Connection owned by it.
+ */
+function isCoordinatorClientId(clientId, document, isCoordinatorAgent) {
+    if (isCoordinatorAgent(stripChannelClientIdPrefix(clientId)))
+        return true;
+    if (!document)
+        return false;
+    const connections = asRecord(document.connections);
+    for (const value of Object.values(asRecord(document.physicalBindings))) {
+        const binding = asRecord(value);
+        if (readFirstString(binding, ['clientName']) !== clientId)
+            continue;
+        const connectionId = readFirstString(binding, ['connectionId']);
+        if (!connectionId)
+            continue;
+        if (isCoordinatorAgent(readFirstString(asRecord(connections[connectionId]), ['agentName'])))
+            return true;
+    }
+    return false;
+}
+/** Per-client default of the extra long-turn reminder: off for a coordinator, on otherwise. */
+function defaultTaskExtraReminderForClient(clientId, document, isCoordinatorAgent) {
+    return !isCoordinatorClientId(clientId, document, isCoordinatorAgent);
+}
+export function normalizeChannelMessageFilter(value, clientId = '', document, isCoordinatorAgent = neverCoordinator) {
     if (!value || typeof value !== 'object')
         return undefined;
     const raw = value;
     return {
         mode: raw.mode === 'full' ? 'full' : 'result',
         includeToolSummary: raw.includeToolSummary === true,
+        // An explicit boolean on disk wins; a legacy row without the field falls
+        // back to this client's default so no migration script is needed.
+        taskExtraReminder: typeof raw.taskExtraReminder === 'boolean'
+            ? raw.taskExtraReminder
+            : defaultTaskExtraReminderForClient(clientId, document, isCoordinatorAgent),
     };
 }
-export function defaultChannelMessageFilter() {
-    return { mode: 'result', includeToolSummary: false };
+export function defaultChannelMessageFilter(clientId = '', document, isCoordinatorAgent = neverCoordinator) {
+    return {
+        mode: 'result',
+        includeToolSummary: false,
+        taskExtraReminder: defaultTaskExtraReminderForClient(clientId, document, isCoordinatorAgent),
+    };
 }
 export function validChannelBindingRawKeys(document, nowMs) {
     const bindings = new Map();
@@ -126,7 +173,17 @@ export function mergeChannelBindingsIntoDocument(document, bindings, filters, pr
         delete rawFilters[clientId];
     }
     for (const [clientId, filter] of [...filters].sort(([left], [right]) => left.localeCompare(right))) {
-        rawFilters[clientId] = { ...previousFilters.get(clientId), ...filter };
+        const previous = previousFilters.get(clientId);
+        const merged = { ...previous, ...filter };
+        const explicitTaskExtraReminder = prior.explicitTaskExtraReminder;
+        if (explicitTaskExtraReminder) {
+            const explicit = explicitTaskExtraReminder.get(clientId);
+            if (explicit !== undefined)
+                merged.taskExtraReminder = explicit;
+            else
+                delete merged.taskExtraReminder;
+        }
+        rawFilters[clientId] = merged;
     }
     // `bindings` remains an opaque legacy per-route map while the IM
     // Connection model stores its own sibling sections in this same document.

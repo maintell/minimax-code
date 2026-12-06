@@ -1,5 +1,6 @@
 import { json, readJsonBody } from '../../../infra/transport/host-http.js';
 import { SAFETY_SCENE, } from '@mavis/shared/local-runtime-safety';
+import { bunnyWritePasses, isBunnyWireScene } from '../transport/config-api.js';
 const CONTENT_POLICY_VIOLATION = 42201;
 const CONTENT_SERVICE_UNAVAILABLE = 50402;
 export async function routeLocalContentSafetyApi(input) {
@@ -153,8 +154,11 @@ async function routeLocalTextSafetyCheck(input) {
             content_text: contentText,
         });
         // Name writes need an explicit allow; a replace/guide action still means the
-        // text must not be persisted, so anything but allow is a policy block.
-        if (result.action === 'allow')
+        // text must not be persisted, so anything but allow is a policy block. Bunny
+        // fields (the item dialog's name and goal) are the exception: like Bunny's own
+        // writes, only a block refuses and the original text is saved.
+        const lenient = isBunnyWireScene(scene) && bunnyWritePasses(result.action);
+        if (result.action === 'allow' || lenient)
             return json({ pass: true });
         return json({
             pass: false,

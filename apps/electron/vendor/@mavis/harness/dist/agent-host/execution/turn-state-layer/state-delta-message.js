@@ -24,6 +24,32 @@ export const RECALL_POINTERS_HEADING = '可能相关的早前对话';
  */
 export const RECALL_POINTERS_HEADER = `${RECALL_POINTERS_HEADING}（每条只是截断的摘录，通常不含结论；要回答、引用或复述，必须先用 conversation_read 读原文）：`;
 /**
+ * The tag around the hidden recall-pointer message before a steered user message.
+ * The model gateway's input review cuts whole injected blocks off the start of a user
+ * message by tag and reviews only what is left as the user's words; an untagged
+ * excerpt of earlier conversation would be reviewed as if the user had just typed it.
+ * Only Bunny writes this tag, so adding it to the gateway's list leaves other agents'
+ * review as it is. The recall section inside a delta block is already inside that
+ * block's own tag and is not wrapped again.
+ */
+const RECALL_POINTERS_TAG = 'bunny-recall';
+const RECALL_POINTERS_OPEN = `<${RECALL_POINTERS_TAG}>`;
+const RECALL_POINTERS_CLOSE = `</${RECALL_POINTERS_TAG}>`;
+/**
+ * Wraps recall pointers in their tag. A snippet quoting the closing tag would end the
+ * block early and leave the rest to be read as user words, so that sequence inside is
+ * broken with a backslash; nothing else in the text changes.
+ */
+function wrapRecallPointers(content) {
+    const inner = content.split(RECALL_POINTERS_CLOSE).join(`<\\/${RECALL_POINTERS_TAG}>`);
+    return `${RECALL_POINTERS_OPEN}\n${inner}\n${RECALL_POINTERS_CLOSE}`;
+}
+/** Whether a user-role text, as the model reads it, is a recall-pointer block, old or new. */
+export function isRecallPointersText(text) {
+    const head = text.trimStart();
+    return head.startsWith(RECALL_POINTERS_OPEN) || head.startsWith(RECALL_POINTERS_HEADING);
+}
+/**
  * The delta block (spec 9.1): one hidden message written into canonical
  * history right before the Turn's user or event message. The model sees it as
  * user-role text whose first line is the wake line; the main conversation view
@@ -38,11 +64,12 @@ export function createStateDeltaMessage(content, timestamp) {
         timestamp,
     };
 }
+/** The hidden recall-pointer message before a steered user message, wrapped in its tag. */
 export function createRecallPointersMessage(content, timestamp) {
     return {
         role: 'custom',
         customType: RECALL_POINTERS_CUSTOM_TYPE,
-        content,
+        content: wrapRecallPointers(content),
         display: false,
         timestamp,
     };

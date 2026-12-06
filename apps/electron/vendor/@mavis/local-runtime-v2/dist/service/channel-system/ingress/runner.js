@@ -16,7 +16,7 @@ import { createHash } from 'node:crypto';
 import {} from '@mavis/conversation-contract';
 import { isRejectedChatText, } from '../interaction/questionnaire-contracts.js';
 import { buildCollectedOutbound } from '../delivery/outbound-message.js';
-import { collectChannelResponseFromMessages, } from '../delivery/response-collector.js';
+import { collectChannelResponseFromMessages, withReplyAttachments, } from '../delivery/response-collector.js';
 import { deliverOutbound, LostEntryNoticeOutboundClient, } from '../interaction/outbound-client.js';
 import { LocalChannelOutboundStore, } from '../delivery/outbound-store.js';
 import { imLogger as logger } from '@mavis/shared/local-runtime-logging/im-logger';
@@ -573,11 +573,14 @@ export class LocalChannelRunner {
         if ((await this.options.infra.canDeliverToChannel?.(deliver.ctx, deliver.sessionId)) === false) {
             return undefined;
         }
-        const filter = await this.resolveMessageFilter(deliver.ctx);
-        const quietWrapUpClose = await this.repliesThroughSendToUser(deliver.sessionId);
-        const collected = collectChannelResponseFromMessages(deliver.messages, filter, deliver.error, {
-            quietWrapUpClose,
-        });
+        const resolvedFilter = await this.resolveMessageFilter(deliver.ctx);
+        const sendToUserOnly = await this.repliesThroughSendToUser(deliver.sessionId);
+        const filter = sendToUserOnly
+            ? { ...resolvedFilter, mode: 'result' }
+            : resolvedFilter;
+        const collected = withReplyAttachments(collectChannelResponseFromMessages(deliver.messages, filter, deliver.error, {
+            quietWrapUpClose: sendToUserOnly,
+        }), deliver.attachments);
         const split = deliver.ctx.platform === 'feishu' || deliver.ctx.platform === 'wechat';
         const { ctx, sessionId, messages, workspaceDir } = deliver;
         const send = (collectedReply, queueItemId) => this.sendCollected({
@@ -709,7 +712,7 @@ export class LocalChannelRunner {
             return primary;
         }
         catch {
-            return { mode: 'result', includeToolSummary: false };
+            return this.options.infra.bindingStore.defaultMessageFilter(ctx.clientName);
         }
     }
 }

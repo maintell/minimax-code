@@ -45,7 +45,7 @@ export class LocalChannelPermissionBridge {
                 phase: 'raised',
             });
             const targets = await this.resolveTargets(event, origin);
-            const renderable = toRenderablePermission(event.request);
+            const renderable = withTaskPrefix(toRenderablePermission(event.request), event.taskTitle);
             for (const target of targets) {
                 if ((await this.options.canDeliverToChannel?.(target.ctx, event.sessionId)) === false)
                     continue;
@@ -135,7 +135,12 @@ export class LocalChannelPermissionBridge {
         // binds the chat to no session yet.
         if (!routeSessionId)
             return { kind: 'not_bound', routeSessionId: null };
-        if (routeSessionId !== event.sessionId)
+        // A task Bunny dispatched runs in its own Session while the Bot's Binding points at
+        // Bunny's main conversation, so the trusted binding owner is compared instead of the
+        // asking Session. `event.sessionId` is deliberately left alone everywhere else: the
+        // pending entry belongs to it, so its reply settles it and forgetSession clears it.
+        const expectedSessionId = event.routeOwnerSessionId ?? event.sessionId;
+        if (routeSessionId !== expectedSessionId)
             return { kind: 'not_bound', routeSessionId };
         return { kind: 'bound', target: { ctx, source: 'v2_physical_binding' } };
     }
@@ -163,14 +168,26 @@ export class LocalChannelPermissionBridge {
             return;
         }
         try {
+            const isResolved = () => event.isPending?.() === false;
+            if (isResolved())
+                return;
             const { outboundMessageId } = await adapter.renderPermission({ ctx, renderable });
-            this.pending.set(this.keyFor(ctx.platform, ctx.clientName, ctx.chatId), {
+            if (isResolved())
+                return;
+            const chatKey = this.keyFor(ctx.platform, ctx.clientName, ctx.chatId);
+            let byRequest = this.pending.get(chatKey);
+            if (!byRequest) {
+                byRequest = new Map();
+                this.pending.set(chatKey, byRequest);
+            }
+            byRequest.set(event.requestId, {
                 requestId: event.requestId,
                 platform: ctx.platform,
                 clientName: ctx.clientName,
                 chatId: ctx.chatId,
                 ...(outboundMessageId ? { outboundMessageId } : {}),
                 request: event.request,
+                renderable,
                 createdAt: this.options.nowMs(),
             });
             this.options.metrics?.incr('channel_permission_ask_total', {
@@ -195,15 +212,16 @@ export class LocalChannelPermissionBridge {
      */
     async tryPermissionReply(ctx, raw) {
         const key = this.keyFor(ctx.platform, ctx.clientName, ctx.chatId);
-        const pending = this.pending.get(key);
-        if (!pending)
+        const byRequest = this.pending.get(key);
+        if (!byRequest || byRequest.size === 0)
             return null;
         const adapter = this.options.adapterRegistry.getForContext(ctx);
         if (!adapter?.parsePermissionReply)
             return null;
-        const reply = await this.decodePendingReply(adapter, raw, pending);
-        if (!reply)
+        const matched = await this.matchPendingReply(adapter, raw, byRequest);
+        if (!matched)
             return null;
+        const { pending, reply } = matched;
         const denial = await this.authorizeMatchedReply(ctx, pending);
         if (denial) {
             const handledCallback = await adapter.rejectPermissionCallback?.({
@@ -217,8 +235,20 @@ export class LocalChannelPermissionBridge {
                 : null;
         }
         await adapter.acknowledgePermissionReply?.({ raw, pending, behavior: reply.behavior });
-        this.pending.delete(key);
+        byRequest.delete(pending.requestId);
+        if (byRequest.size === 0)
+            this.pending.delete(key);
         return { requestId: pending.requestId, behavior: reply.behavior };
+    }
+    async matchPendingReply(adapter, raw, byRequest) {
+        // Match newest-first so transports without an embedded requestId still resolve the latest card,
+        // while transports with requestId (e.g. Telegram callback_data) match their exact card.
+        for (const candidate of [...byRequest.values()].reverse()) {
+            const reply = await this.decodePendingReply(adapter, raw, candidate);
+            if (reply)
+                return { pending: candidate, reply };
+        }
+        return undefined;
     }
     async decodePendingReply(adapter, raw, pending) {
         try {
@@ -244,18 +274,39 @@ export class LocalChannelPermissionBridge {
         });
         return verdict.allowed ? undefined : verdict;
     }
-    /** Drop a pending entry once its reply has been resolved/dismissed elsewhere. */
-    forget(platform, clientName, chatId) {
-        this.pending.delete(this.keyFor(platform, clientName, chatId));
+    /** Drop a pending entry (or all entries for a chat when requestId is omitted). */
+    forget(platform, clientName, chatId, requestId) {
+        const key = this.keyFor(platform, clientName, chatId);
+        if (!requestId) {
+            this.pending.delete(key);
+            return;
+        }
+        const byRequest = this.pending.get(key);
+        if (!byRequest)
+            return;
+        byRequest.delete(requestId);
+        if (byRequest.size === 0)
+            this.pending.delete(key);
+    }
+    onPermissionResolved(requestId) {
+        for (const [key, byRequest] of this.pending) {
+            byRequest.delete(requestId);
+            if (byRequest.size === 0)
+                this.pending.delete(key);
+        }
     }
     /** Drop every rendered ask owned by a Session that is being deleted. */
     forgetSession(sessionId) {
         let deleted = 0;
-        for (const [key, pending] of this.pending) {
-            if (pending.request.sessionId !== sessionId)
-                continue;
-            this.pending.delete(key);
-            deleted += 1;
+        for (const [key, byRequest] of this.pending) {
+            for (const [requestId, pending] of byRequest) {
+                if (pending.request.sessionId !== sessionId)
+                    continue;
+                byRequest.delete(requestId);
+                deleted += 1;
+            }
+            if (byRequest.size === 0)
+                this.pending.delete(key);
         }
         return deleted;
     }
@@ -313,12 +364,29 @@ function legacyBindingTarget(binding, origin) {
 function originToContext(origin, platform) {
     return {
         platform,
+        // The origin's own chat type when it names one; 'p2p' is the historical default for
+        // an origin that predates the field.
         chatType: origin.chatType || 'p2p',
         chatId: origin.chatId,
-        senderId: '',
+        // Carried through, unlike before: the delivery gate checks a coordinator chat's
+        // verified creator by the sender, so an empty one can never deliver a Bunny card.
+        // An origin that names none keeps the empty string rather than guessing — the chat
+        // id is not the sender id on Feishu.
+        senderId: origin.senderId ?? '',
         clientName: origin.clientName,
         ...(origin.threadId ? { threadId: origin.threadId } : {}),
     };
+}
+/**
+ * Names the task on the OUTGOING copy of an ask, so a user holding several cards in
+ * one chat can tell which task wants the tool. The persisted permission record and
+ * the request snapshot are untouched: only what the transport renders changes.
+ */
+function withTaskPrefix(renderable, taskTitle) {
+    const title = taskTitle?.trim();
+    if (!title)
+        return renderable;
+    return { ...renderable, reason: `[任务：${title}] ${renderable.reason}` };
 }
 /**
  * Exhaustive over `ChannelPlatform`, so a new platform fails to compile until

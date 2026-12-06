@@ -153,6 +153,7 @@ export const REPORT_BUNNY_VIEW_STATE = { name: 'reportBunnyViewState', meta: DES
 export const LIST_AGENT_ASSIGNMENTS = { name: 'listAgentAssignments', meta: DESKTOP_SERVICE_ROUTES.listAgentAssignments };
 export const SET_ASSIGNMENT_COMPLETION = { name: 'setAssignmentCompletion', meta: DESKTOP_SERVICE_ROUTES.setAssignmentCompletion };
 export const SET_BUNNY_PERMISSION_MODE = { name: 'setBunnyPermissionMode', meta: DESKTOP_SERVICE_ROUTES.setBunnyPermissionMode };
+export const SET_BUNNY_MODEL_PRESET = { name: 'setBunnyModelPreset', meta: DESKTOP_SERVICE_ROUTES.setBunnyModelPreset };
 export const SET_BUNNY_TASK_MODEL = { name: 'setBunnyTaskModel', meta: DESKTOP_SERVICE_ROUTES.setBunnyTaskModel };
 export const LIST_BUNNY_BACKUPS = { name: 'listBunnyBackups', meta: DESKTOP_SERVICE_ROUTES.listBunnyBackups };
 export const RESTORE_BUNNY_BACKUP = { name: 'restoreBunnyBackup', meta: DESKTOP_SERVICE_ROUTES.restoreBunnyBackup };

@@ -38,6 +38,7 @@ export { isChannelQueueSource, } from '../../infra/conversation/queue-source.js'
 export { normalizeAbsolutePath } from './shared/path-normalization.js';
 export * from './sessions/sidechat-data-capability.js';
 export { SessionArtifactsService, ArtifactCatalogError } from './files/artifacts-service.js';
+export { artifactRoleContextFor, artifactRoleOf, } from './files/artifact-roles.js';
 export { ArtifactLibraryService } from './files/library/service.js';
 export { createLibraryReset } from './files/library/reset.js';
 export { LocalProjectContractError } from './project-compatibility/index.js';

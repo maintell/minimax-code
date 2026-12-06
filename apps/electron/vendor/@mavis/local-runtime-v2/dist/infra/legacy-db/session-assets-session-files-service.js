@@ -134,7 +134,9 @@ export class LocalSessionFilesService {
             if (message.role !== 'assistant' || typeof message.msg_content !== 'string')
                 continue;
             const createdAtMs = typeof message.timestamp === 'number' ? message.timestamp : Date.now();
-            for (const item of collectMessageAssetItems(message.msg_content)) {
+            for (const item of collectMessageAssetItems(message.msg_content, {
+                includeDeclaredLinks: true,
+            })) {
                 const key = computeSessionAssetKey(item);
                 if (!key)
                     continue;

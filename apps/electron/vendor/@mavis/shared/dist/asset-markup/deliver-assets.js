@@ -9,9 +9,35 @@
  *
  * MUST NOT import from `@mavis/ui` — dependency direction is ui → shared.
  */
-import { isImageAsset } from '../media-asset-meta.js';
+import { deriveMediaKind, isImageAsset } from '../media-asset-meta.js';
 import { isDataUrl, parseDataUrlSource } from './data-url.js';
 import { findMarkdownProtectedRanges, replaceMarkdownOutsideProtected, } from './markdown-protected.js';
+function parseDeliverAssetRole(value) {
+    const role = value?.trim().toLowerCase();
+    return role === 'deliverable' || role === 'evidence' ? role : undefined;
+}
+/**
+ * An external link declared as an artifact: `<media type="link" src="https://...">`, a deployed or
+ * online web page (`type="website"`), or an `http(s)://` entry carrying `role="deliverable"` or
+ * `role="evidence"` that is not an image, audio or video media asset.
+ */
+export function isDeclaredLinkAsset(item) {
+    if (!isHttpUrl(item.path))
+        return false;
+    const type = item.type?.trim().toLowerCase();
+    if (type === 'link' || type === 'website')
+        return true;
+    if (item.role === 'deliverable' || item.role === 'evidence') {
+        return (!isImageAsset(item) &&
+            deriveMediaKind({
+                type: item.type,
+                mimeType: item.mimeType,
+                name: item.name,
+                path: item.path,
+            }) === 'file');
+    }
+    return false;
+}
 export const COMMIT_ID_PREFIX = 'commit-id-';
 export const SHARE_ASSET_PREFIX = 'share-asset-';
 const SESSION_DELIVERABLE_CANVAS_REFERENCE_PREFIX = 'mavis-session-deliverable:';
@@ -326,6 +352,7 @@ function parseMediaItem(attrString, cloudDrivePathDetection) {
     const shareAssetId = isShareAssetTransportId(src) ? stripShareAssetPrefix(src) : undefined;
     const status = attrs['status']?.trim().toLowerCase();
     const deleted = status === 'deleted' || attrs['deleted']?.trim().toLowerCase() === 'true';
+    const role = parseDeliverAssetRole(attrs['role']);
     return normalizeInlineDataImageItem({
         path: src,
         ...(shareAssetId ? { shareAssetId } : {}),
@@ -338,6 +365,7 @@ function parseMediaItem(attrString, cloudDrivePathDetection) {
         nodeId: attrs['node_id']?.trim() || undefined,
         coverPath: attrs['cover']?.trim() || undefined,
         ...(deleted ? { deleted: true } : {}),
+        ...(role ? { role } : {}),
     });
 }
 function normalizeInlineDataImageItem(item) {

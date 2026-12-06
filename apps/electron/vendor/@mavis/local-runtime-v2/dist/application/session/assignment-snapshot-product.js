@@ -4,7 +4,7 @@ import { resolveBunnyHomeDir } from '@mavis/shared/local-runtime-paths';
 import { settleInBackground } from '../../service/plugin-system/index.js';
 import { preForkConclusions, shadowShownTime } from '../../service/bunny-shadow/index.js';
 import { resolveBuiltinPromptAssetsDir } from '../../service/prompt-config/index.js';
-import { BUNNY_AGENT_NAME, BunnyTraceStore, markBunnyFirstUse, readPendingBunnyFirstUses, readBunnyWorklines, renderPrecheckPointers, } from '../../service/bunny/index.js';
+import { BUNNY_AGENT_NAME, BunnyTraceStore, FIRST_MESSAGE_SECTIONS, firstUseSections, readPendingBunnyFirstUses, renderOnboarding, readBunnyWorklines, renderPrecheckPointers, } from '../../service/bunny/index.js';
 import { readGlobalConstraintExcerpt, } from '../../service/working-state/index.js';
 import { emergencyPayload, createEmergencyArtifacts, emergencyRebuildInEffect, FrozenTurnPrefixes, traceEmergency, } from '../../service/turn-system/index.js';
 import { AssignmentSnapshotService, createAssignmentExecutionReminderExtension, createAssignmentStateDelivery, DeliveryBaselineRepository, } from '../../service/assignment/index.js';
@@ -32,10 +32,9 @@ export function createRuntimeAssignmentExecutionExtension(input) {
         globalConstraints: () => readGlobalConstraintExcerpt(input.options.bunnyDb, input.nowMs()),
     });
 }
-/** A Bunny reminder shipped with the application, in the language of the user's message. */
-async function readBunnyReminder(name, language) {
-    const file = language === 'en' ? `${name}.en.md` : `${name}.md`;
-    return readFile(join(await resolveBuiltinPromptAssetsDir(), 'bunny', file), 'utf8');
+/** Bunny's onboarding reminders, shipped with the application. */
+async function readOnboardingSource() {
+    return readFile(join(await resolveBuiltinPromptAssetsDir(), 'bunny', 'onboarding.md'), 'utf8');
 }
 /**
  * Bunny's state ports the Turn System is composed with before Bunny exists:
@@ -143,14 +142,10 @@ export function composeBunnyStateDelivery(input) {
             store: createEmergencyArtifacts(input.sessionSystem.artifacts).store,
             nowMs: input.nowMs,
         }),
-        firstMeeting: (language) => readBunnyReminder('first-meeting', language),
-        firstUse: {
-            pending: async (language) => {
-                const pending = readPendingBunnyFirstUses(input.bunnyDb);
-                const reminders = await Promise.all(pending.map((item) => readBunnyReminder(`first-use-${item}`, language)));
-                return reminders.join('\n');
-            },
-            reported: () => markBunnyFirstUse(input.bunnyDb, 'report', input.nowMs()),
+        onboarding: {
+            firstMessage: FIRST_MESSAGE_SECTIONS,
+            pendingFirstUses: () => firstUseSections(readPendingBunnyFirstUses(input.bunnyDb)),
+            render: async (sections) => renderOnboarding(await readOnboardingSource(), sections),
         },
     });
     /** A write Bunny or the system made itself: the current main conversation already knows. */

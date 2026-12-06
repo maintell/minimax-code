@@ -18,6 +18,7 @@ export function parseBunnyConfig(raw) {
             : {}),
         ...(typeof record.helperAgents === 'boolean' ? { helperAgents: record.helperAgents } : {}),
         ...(typeof record.verdictGate === 'boolean' ? { verdictGate: record.verdictGate } : {}),
+        ...(typeof record.reviewChecks === 'boolean' ? { reviewChecks: record.reviewChecks } : {}),
     };
 }
 //# sourceMappingURL=bunny-local-config.js.map

@@ -1013,7 +1013,7 @@ export function setLocalRuntimeAdvisorPolicy(value) {
 /** Stores the validated Apollo Bunny rollout for live updates and Utility restarts. */
 export function setLocalRuntimeBunnyPolicy(value) {
     bunnyPolicy = parseBunnyRemotePolicy(value, (message) => logger_1.default.warn(`[LocalRuntime] Bunny policy: ${message}`));
-    setUtilityRuntimeBunnyPolicy(bunnyPolicy);
+    return setUtilityRuntimeBunnyPolicy(bunnyPolicy);
 }
 /** Applies a validated, non-persistent Apollo threshold snapshot to the live Desktop runtime. */
 export function setLocalRuntimeToolResultCompactionConfig(value) {
@@ -1282,6 +1282,16 @@ function broadcastMiniAppSlept(event) {
         }
     }
 }
+function broadcastRuntimeWindowState(channel, ...args) {
+    for (const window of BrowserWindow.getAllWindows()) {
+        try {
+            window.webContents.send(channel, ...args);
+        }
+        catch {
+            logger_1.default.warn(`[LocalRuntime] ${channel} push to window failed`);
+        }
+    }
+}
 registerUtilityRuntimeMainHooks({
     getAuthContext: () => authContext,
     recoverAuthContext: (rejectedAccessToken, loginEpoch) => {
@@ -1321,19 +1331,10 @@ registerUtilityRuntimeMainHooks({
         }
     },
     getEvalCaptureConfig: resolveDesktopEvalCaptureConfig,
-    broadcastRuntimeFailed: (failReason) => {
-        // Mid-session terminal verdict: windows created before the latch already
-        // resolved their one-shot startup RUNTIME_FAILED, so they only learn the
-        // runtime is gone for good from this push.
-        for (const window of BrowserWindow.getAllWindows()) {
-            try {
-                window.webContents.send(IPC_CHANNELS.RUNTIME_FAILED, failReason);
-            }
-            catch {
-                logger_1.default.warn('[LocalRuntime] runtime-failed push to window failed');
-            }
-        }
-    },
+    // The initial window bootstrap only pushes once. Relay later Runtime
+    // generations and terminal verdicts through the same respective channels.
+    broadcastRuntimeReady: () => broadcastRuntimeWindowState(IPC_CHANNELS.RUNTIME_READY),
+    broadcastRuntimeFailed: (failReason) => broadcastRuntimeWindowState(IPC_CHANNELS.RUNTIME_FAILED, failReason),
     getBrowserAdapter: () => buildEmbeddedBrowserToolAdapter({
         isEnabled: () => getConfig().beta.filePanelBrowser === true,
         onAgentAction: (event) => broadcastEmbeddedBrowserAgentAction(event),

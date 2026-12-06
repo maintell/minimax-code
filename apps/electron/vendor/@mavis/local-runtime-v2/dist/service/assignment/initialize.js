@@ -7,11 +7,24 @@ import { AssignmentActivityService } from './orchestration/activity.service.js';
 import { AssignmentStateView } from './state/assignment-state-view.js';
 import { findOwningTaskSessionId } from './orchestration/session-ancestry.js';
 import { ClosedTaskBackgroundService } from './closed-task-background.service.js';
+import { rememberingAssignmentReviews } from './text-review/memo-gate.js';
+import { passedReads, withheldTaskMessages } from './text-review/task-read.js';
+import { reviewTaskWrites } from './text-review/guarded-tasks.js';
 export function initializeAssignments(input, publishUpdate) {
-    // Every assignment service sees only coordinator-owned work.
-    const options = { ...input, events: coordinatorEvents(input) };
+    // Every assignment service sees only coordinator-owned work, and writes its tasks through the
+    // write review: one gate per kind of write, each shared so a text reviewed by a service is not
+    // reviewed again.
+    const reviews = input.writeReview && rememberingAssignmentReviews(input.writeReview);
+    const writeReview = reviews?.writes;
+    const readReview = reviews && { ...reviews.taskRead, passed: passedReads() };
+    const options = {
+        ...input,
+        events: coordinatorEvents(input),
+        ...(writeReview ? { writeReview, tasks: reviewTaskWrites(input.tasks, writeReview) } : {}),
+    };
     let updates;
     let service;
+    const closedTaskBackground = new ClosedTaskBackgroundService(options);
     // Every task change refreshes its live status.
     const changed = (id) => {
         updates.mark(id);
@@ -84,7 +97,13 @@ export function initializeAssignments(input, publishUpdate) {
         service,
         stateView,
         /** Where background results of a closed Bunny task go instead of its Session (6.1). */
-        closedTaskBackground: new ClosedTaskBackgroundService(options),
+        closedTaskBackground,
+        /**
+         * A page of a task Session, or of a Session under it, as the coordinator reads it: every
+         * message whose returned fields the write review refuses is withheld, and one an earlier read
+         * let through unchanged is not reviewed again.
+         */
+        screenTaskMessages: (taskId, messages, view) => withheldTaskMessages(readReview, taskId, messages, view),
         /**
          * Startup recovery, never readiness: submits work queued before the last
          * shutdown and redelivers reports the previous process left undelivered.
@@ -105,6 +124,7 @@ export function initializeAssignments(input, publishUpdate) {
                 reports.close(),
                 updates.close(),
                 service.close(),
+                closedTaskBackground.close(),
                 releasing,
             ]);
         },

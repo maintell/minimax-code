@@ -1,4 +1,4 @@
-import { and, desc, eq, inArray } from 'drizzle-orm';
+import { and, desc, eq, gte, inArray, lt, or } from 'drizzle-orm';
 import { turnIngress, turnIngressClientRequests } from '../../../infra/db/schema/turn.js';
 export function publishQueueFacts(options, facts) {
     try {
@@ -48,15 +48,66 @@ export function insertReceiptAliases(tx, input) {
     });
 }
 export function findClientRequestBindings(db, input) {
-    if (input.clientRequestIds.length === 0)
+    const prefix = input.clientRequestIdPrefix;
+    if (input.clientRequestIds.length === 0 && !prefix)
         return [];
+    const requestId = turnIngressClientRequests.clientRequestId;
+    const exact = input.clientRequestIds.length > 0
+        ? inArray(requestId, [...new Set(input.clientRequestIds)])
+        : undefined;
+    // Request IDs have ASCII suffixes. Restrict the range to the prefix inside this Session.
+    const prefixed = prefix ? and(gte(requestId, prefix), lt(requestId, `${prefix}\uffff`)) : undefined;
     return db
         .select({
         clientRequestId: turnIngressClientRequests.clientRequestId,
         turnId: turnIngressClientRequests.turnId,
     })
         .from(turnIngressClientRequests)
-        .where(and(eq(turnIngressClientRequests.sessionId, input.sessionId), inArray(turnIngressClientRequests.clientRequestId, [...new Set(input.clientRequestIds)])))
+        .where(and(eq(turnIngressClientRequests.sessionId, input.sessionId), or(exact, prefixed)))
         .all();
+}
+export function findLatestTurnActivity(db, sessionId) {
+    const latest = db
+        .select({
+        turnId: turnIngress.turnId,
+        acceptedAtMs: turnIngress.acceptedAtMs,
+        completedAtMs: turnIngress.completedAtMs,
+    })
+        .from(turnIngress)
+        .where(eq(turnIngress.sessionId, sessionId))
+        .orderBy(desc(turnIngress.acceptedSequence))
+        .limit(1)
+        .get();
+    if (!latest)
+        return undefined;
+    const completedAtMs = latest.completedAtMs ?? undefined;
+    return {
+        turnId: latest.turnId,
+        acceptedAtMs: latest.acceptedAtMs,
+        ...(completedAtMs !== undefined ? { completedAtMs } : {}),
+        activityAtMs: Math.max(latest.acceptedAtMs, completedAtMs ?? latest.acceptedAtMs),
+    };
+}
+const EXECUTION_TURN_BUSY_REASONS = ['turn', 'send', 'dispatcher'];
+export function findLatestExecutionTurn(db, sessionId) {
+    const latest = db
+        .select({
+        turnId: turnIngress.turnId,
+        acceptedAtMs: turnIngress.acceptedAtMs,
+        completedAtMs: turnIngress.completedAtMs,
+    })
+        .from(turnIngress)
+        .where(and(eq(turnIngress.sessionId, sessionId), inArray(turnIngress.busyReason, EXECUTION_TURN_BUSY_REASONS)))
+        .orderBy(desc(turnIngress.acceptedSequence))
+        .limit(1)
+        .get();
+    if (!latest)
+        return undefined;
+    const completedAtMs = latest.completedAtMs ?? undefined;
+    return {
+        turnId: latest.turnId,
+        acceptedAtMs: latest.acceptedAtMs,
+        ...(completedAtMs !== undefined ? { completedAtMs } : {}),
+    };
 }
 //# sourceMappingURL=turn-ingress-persistence.js.map

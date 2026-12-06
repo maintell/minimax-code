@@ -45,6 +45,7 @@ export class HostChannelRuntime {
                     ...(input.workspaceDir !== undefined ? { workspaceDir: input.workspaceDir } : {}),
                     ...(input.error !== undefined ? { error: input.error } : {}),
                     ...(input.replyScope !== undefined ? { replyScope: input.replyScope } : {}),
+                    ...(input.attachments !== undefined ? { attachments: input.attachments } : {}),
                 }),
             },
             typing: {

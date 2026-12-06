@@ -486,6 +486,7 @@ export function isLLMDeterministicRequestRejection(normalized) {
  * abort 与确定性拒绝（鉴权、额度、请求/上下文超限、参数、安全拒绝）优先级更高，
  * 一律不恢复；普通 unknown 50113 不带任何证据时保持 fail closed。
  */
+const TRANSIENT_GATEWAY_HTTP_STATUSES = new Set([502, 503, 504]);
 export function isLLMRecoverableStreamInterruption(normalized) {
     const { facts } = normalized;
     const transient = facts.timeout ||
@@ -494,6 +495,24 @@ export function isLLMRecoverableStreamInterruption(normalized) {
         return false;
     // abort 与用户取消优先级最高。
     if (facts.explicitAbort)
+        return false;
+    return !isLLMDeterministicStreamRefusal(normalized);
+}
+/**
+ * 首包输出前的网关瞬时错误（HTTP 502 / 503 / 504，例如 ALB 切流或网关重启）：
+ * 请求尚未产生任何输出，opt-in 宿主可按 `server_error` 共享重试预算退避重发。
+ *
+ * HTTP 500 不在此列（可能是请求触发的确定性服务端异常）；abort、本地资源耗尽、命名参数拒绝
+ * 与确定性拒绝（鉴权、额度/余额、超窗、请求过大、安全拒绝）一律优先否决。
+ */
+export function isLLMTransientGatewayError(normalized) {
+    const { facts } = normalized;
+    if (facts.explicitAbort || facts.localResource !== undefined)
+        return false;
+    const status = effectiveHttpStatus(facts);
+    if (status === undefined || !TRANSIENT_GATEWAY_HTTP_STATUSES.has(status))
+        return false;
+    if (isLLMDeterministicRequestRejection(normalized))
         return false;
     return !isLLMDeterministicStreamRefusal(normalized);
 }

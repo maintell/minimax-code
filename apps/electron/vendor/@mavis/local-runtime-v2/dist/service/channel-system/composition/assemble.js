@@ -42,6 +42,7 @@ export function assembleChannelSystemOwner(options) {
     const owner = initializeOptionalChannelSystem(true, {
         messages: options.messages,
         sessions: options.sessions,
+        ...(options.closedTaskFiles ? { closedTaskFiles: options.closedTaskFiles } : {}),
         product: {
             typing: {
                 start: async (input) => {
@@ -60,6 +61,7 @@ export function assembleChannelSystemOwner(options) {
                         ...(input.workspaceDir !== undefined ? { workspaceDir: input.workspaceDir } : {}),
                         ...(input.error !== undefined ? { error: input.error } : {}),
                         ...(input.replyScope !== undefined ? { replyScope: input.replyScope } : {}),
+                        ...(input.attachments !== undefined ? { attachments: input.attachments } : {}),
                     });
                 },
             },

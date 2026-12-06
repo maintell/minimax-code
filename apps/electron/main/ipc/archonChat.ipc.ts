@@ -65,9 +65,9 @@ export function setupArchonChatIPC(runtimeTransportMode) {
         setLocalRuntimeAdvisorPolicy(config);
         return { success: true };
     });
-    ipcMain.handle(IPC_CHANNELS.RUNTIME_SET_BUNNY_POLICY, (_event, config) => {
-        setLocalRuntimeBunnyPolicy(config);
-        return { success: true };
+    ipcMain.handle(IPC_CHANNELS.RUNTIME_SET_BUNNY_POLICY, async (_event, config) => {
+        // Main keeps the policy for the next Runtime even when no live process confirms it.
+        return { success: true, applied: await setLocalRuntimeBunnyPolicy(config) };
     });
     ipcMain.handle(IPC_CHANNELS.RUNTIME_SET_TOOL_RESULT_COMPACTION_CONFIG, (_event, config) => {
         setLocalRuntimeToolResultCompactionConfig(config);

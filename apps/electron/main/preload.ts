@@ -341,6 +341,8 @@ const IPC_CHANNELS = {
     DOCUMENT_PREVIEW_PPTX_CORE_PORT: 'document-preview:pptx-core-port',
     PREVIEW_CLIPBOARD_WRITE: 'preview-clipboard:write',
     PREVIEW_CLIPBOARD_WRITE_FILES: 'preview-clipboard:write-files',
+    HTML_THUMBNAIL_CAPTURE: 'html-thumbnail:capture',
+    HTML_THUMBNAIL_CANCEL: 'html-thumbnail:cancel',
     // Manual Space upload (the Space core runs in main; channel names are historical)
     MCODE_TOOLS_ASSETS_STATUS: 'mcode-tools-assets:status',
     MCODE_TOOLS_ASSETS_UPLOAD: 'mcode-tools-assets:upload',
@@ -519,6 +521,7 @@ const DESKTOP_WINDOW_KIND_ARGUMENT_PREFIX = '--mavis-desktop-window-kind=';
 const DESKTOP_APPEARANCE_CAPABILITY_ARGUMENT_PREFIX = '--mavis-desktop-appearance=';
 const desktopWindowKind = (getProcessArgument(DESKTOP_WINDOW_KIND_ARGUMENT_PREFIX) ??
     'unknown');
+const bunnyIslandFrameName = getProcessArgument('--mavis-bunny-island=');
 const desktopWindowCapabilities = {
     appearance: getProcessArgument(DESKTOP_APPEARANCE_CAPABILITY_ARGUMENT_PREFIX) === '1',
 };
@@ -724,6 +727,10 @@ function createLocalAsrSessionId() {
 }
 // 暴露安全的 API 到渲染进程
 const electronAPI = {
+    ...(process.isMainFrame && desktopWindowKind === 'main' && bunnyIslandFrameName && {
+        bunnyIslandFrameName,
+        setBunnyIslandDisplay: (mode) => ipcRenderer.send('bunny-island:display', mode),
+    }),
     // 系统相关
     getSystemTheme: () => ipcRenderer.invoke(IPC_CHANNELS.SYSTEM_GET_THEME),
     setNativeThemeSource: (themeSource) => ipcRenderer.invoke(IPC_CHANNELS.SYSTEM_SET_THEME_SOURCE, themeSource),
@@ -1220,6 +1227,11 @@ contextBridge.exposeInMainWorld('electronObservability', electronObservability);
 // Plugin appearance (plugin settings area, appearance settings). Main window only; Main also
 // rejects calls from any other sender.
 if (desktopWindowKind === 'main') {
+    // A view can subscribe after the window was minimized or sent to the tray.
+    let windowHidden;
+    ipcRenderer.on(IPC_CHANNELS.PLUGIN_APPEARANCE_WINDOW_VISIBILITY, (_event, hidden) => {
+        windowHidden = hidden === true;
+    });
     const pluginAppearanceAPI = {
         list: () => ipcRenderer.invoke(IPC_CHANNELS.PLUGIN_APPEARANCE_LIST),
         select: (kind, ref) => ipcRenderer.invoke(IPC_CHANNELS.PLUGIN_APPEARANCE_SELECT, kind, ref),
@@ -1263,6 +1275,8 @@ if (desktopWindowKind === 'main') {
         onWindowVisibility: (callback) => {
             const handler = (_, hidden) => callback(hidden === true);
             ipcRenderer.on(IPC_CHANNELS.PLUGIN_APPEARANCE_WINDOW_VISIBILITY, handler);
+            if (windowHidden !== undefined)
+                callback(windowHidden);
             return () => ipcRenderer.removeListener(IPC_CHANNELS.PLUGIN_APPEARANCE_WINDOW_VISIBILITY, handler);
         },
     };
@@ -2532,6 +2546,11 @@ const previewClipboardAPI = {
     write: (payload) => ipcRenderer.invoke(IPC_CHANNELS.PREVIEW_CLIPBOARD_WRITE, payload),
 };
 contextBridge.exposeInMainWorld('previewClipboardAPI', previewClipboardAPI);
+const htmlThumbnailAPI = {
+    capture: (input) => ipcRenderer.invoke(IPC_CHANNELS.HTML_THUMBNAIL_CAPTURE, input),
+    cancel: (requestId) => ipcRenderer.send(IPC_CHANNELS.HTML_THUMBNAIL_CANCEL, requestId),
+};
+contextBridge.exposeInMainWorld('htmlThumbnailAPI', htmlThumbnailAPI);
 const mcodeToolsAssetsAPI = {
     getStatus: () => ipcRenderer.invoke(IPC_CHANNELS.MCODE_TOOLS_ASSETS_STATUS),
     upload: (input) => ipcRenderer.invoke(IPC_CHANNELS.MCODE_TOOLS_ASSETS_UPLOAD, input),

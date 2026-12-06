@@ -47,12 +47,16 @@ const CONTENT_TYPES = {
 const HOST = /^[0-9a-f]{16}$/;
 const DIGEST = /^[0-9a-f]{24}$/;
 const UNIT = /^(?:font|page|wallpaper)-[a-z0-9-]{1,64}$/;
+export function isSafeProtocolPathSegment(segment, options = {}) {
+    if (segment.length === 0 || segment.length > 255 || segment === '.' || segment === '..') {
+        return false;
+    }
+    return options.rejectControlChars
+        ? !/[\\/:\u0000-\u001f\u007f]/.test(segment)
+        : !/[\\/:\u0000]/.test(segment);
+}
 function isSafeSegment(segment) {
-    return (segment.length > 0 &&
-        segment.length <= 255 &&
-        segment !== '.' &&
-        segment !== '..' &&
-        !/[\\/:\u0000]/.test(segment));
+    return isSafeProtocolPathSegment(segment);
 }
 export function parsePluginAppearanceUrl(rawUrl) {
     let url;

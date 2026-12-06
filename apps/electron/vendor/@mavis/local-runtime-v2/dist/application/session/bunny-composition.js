@@ -1,25 +1,76 @@
-import { BUNNY_AGENT_NAME, isBunnyAgentName } from '@mavis/shared/agent-avatar';
+import { BUNNY_AGENT_NAME } from '@mavis/shared/agent-avatar';
 import { isBunnyVerdictGateEnabledInConfig } from '@mavis/config';
 import { assignmentTaskId, createMainSessionIndex, sweepSessionOrphans, } from '../../service/session-system/index.js';
 import { assistantReplyProgress, isUserSourcedWakeReason, } from '../../service/turn-system/index.js';
-import { initializeBunny, createBunnyResetData, bunnyMessageReactionResetOwner, bunnyReadStateResetOwner, createBunnyFeedbackReport, createBunnyRoundBudgetObserver, recordingBunnyTraceSink, BunnyTelemetry, BunnyTraceStore, bunnyTraceJournalFromEnv, BunnyWorklineService, markBunnyFirstUse, } from '../../service/bunny/index.js';
+import { initializeBunny, hasSavedBunnyTaskModel, createBunnyResetData, bunnyMessageReactionResetOwner, bunnyReadStateResetOwner, createBunnyFeedbackReport, createBunnyRoundBudgetObserver, recordingBunnyTraceSink, BunnyTelemetry, BunnyTraceStore, bunnyTraceJournalFromEnv, BunnyWorklineService, markBunnyFirstUse, } from '../../service/bunny/index.js';
 import { createRuntimeGlobalEventWriter } from '../events.js';
 import { initializeAssignments, clearDeliveryBaselines, createAssignmentFacts, exportDeliveryBaselines, ownContextState, ownGoalState, readAssignmentAssets, refuseSend, resolveApprovalProject, sessionCreateProject, spaceContextKey, } from '../../service/assignment/index.js';
 import { SPACE_CONTEXT_NOTICE_HINT } from '../../service/coordinator-text/index.js';
 import { toAssignmentStateView } from './wire.js';
 import { BunnyTurnSilenceObserver } from './bunny-turn-silence.js';
 import { createBunnyBackgroundReplyChannel } from './bunny-background-reply-channel.js';
-import { createBunnyTaskAskChannel } from './bunny-task-ask-channel.js';
+import { continuedFromTurnIdOf, createEffectiveTurnSource } from './effective-turn-source.js';
+import { bindBunnyArtifactRoles } from './bunny-artifact-roles.js';
+import { createBunnyLifecycle } from './bunny-composition-lifecycle.js';
+import { createBunnyTaskAskChannel, } from './bunny-task-ask-channel.js';
+import { createBunnyPermissionAskOrigin, } from './bunny-permission-ask-origin.js';
 import { scopeCoordinatorTurnObservers, scopeCoordinatorTurnTiming, } from './coordinator-turn-scope.js';
-import { bindLateBunnyState, composeBunnyStateDelivery, } from './assignment-snapshot-product.js';
+import { bindLateBunnyState, composeBunnyStateDelivery, isBunnyMainConversation, } from './assignment-snapshot-product.js';
 import { clearWorkingStateLedger, exportWorkingStateLedger, } from '../../service/working-state/index.js';
 import { resolvePluginServiceLogger } from './plugin-service-logger.js';
-import { resolveSavedAgentModelReplacement, } from '../../service/model-system/index.js';
-import { withBunnyTaskEffort } from './bunny-model-defaults.js';
-import { bunnyRootParticipant } from './bunny-root-participant.js';
+import { createBunnyModelPlans } from './bunny-model-plans.js';
+import { bunnyCallerCheck, bunnyRootParticipant } from './bunny-root-participant.js';
 import { createBunnySteerTiming } from './bunny-steer-timing.js';
-import { TaskModelLoginRequiredError } from './bunny-task-model-check.js';
+import { bunnyTaskModel, withTaskModelCheck, } from './bunny-task-model-selection.js';
 import { taskModelTools } from './bunny-task-model-tools.js';
+/**
+ * Binds where a closed task's late background results go, plus the two reads that keep
+ * a completion notice inside its own chat: the chat the work was started from, and the
+ * source of the Turn Bunny's main conversation is currently running.
+ */
+function bindClosedTaskBackground(options, assignments, sessionSystem, turns) {
+    const { resolveTurnSource, inspection } = turns;
+    options.bindClosedTaskBackgroundRoute?.({
+        deliver: (ownerSessionId, tasks, onDelivered, readEligible) => assignments.closedTaskBackground.deliver(ownerSessionId, tasks, onDelivered, readEligible),
+        continuedFromTurnId: (sessionId, turnId) => inspection?.activeTurnId(sessionId) === turnId
+            ? continuedFromTurnIdOf(inspection.activeTurnProvenance?.(sessionId))
+            : undefined,
+        ownsUnreportedDelivery: (sessionId) => assignments.closedTaskBackground.ownsUnreportedDelivery(sessionId),
+        recordedWakePage: (afterSeq, limit) => assignments.closedTaskBackground.recordedWakePage(afterSeq, limit),
+        // A wake for background tasks Bunny started from an IM chat also replies there.
+        replyChannel: createBunnyBackgroundReplyChannel({
+            sessions: sessionSystem.repositories.sessions,
+            root: sessionSystem.sessions.root,
+            messages: { resolveTurnSource },
+        }),
+        // The same read answers 'which chat is Bunny's running Turn in', so a completion
+        // notice for one chat is never merged into another chat's Turn.
+        turnSource: async (sessionId, turnId) => (await isBunnyMainConversation(sessionSystem, sessionId))
+            ? resolveTurnSource(sessionId, turnId)
+            : undefined,
+    });
+}
+/**
+ * Binds the two IM surfaces a Bunny Turn reaches without an inbound message of its
+ * own: where an ask_user goes, and where a tool-permission ask goes.
+ *
+ * Both answer from the same trusted addresses — the chat a task was dispatched from,
+ * or the chat a system-woken Turn of Bunny's own main conversation answers in, found
+ * through that Turn's persisted source. Neither ever approves anything: the user still
+ * decides, and the outbound gate still verifies a coordinator chat's creator.
+ */
+function bindBunnyReplyChannels(options, sessionSystem, turnSource, logger) {
+    const ports = {
+        tasks: sessionSystem.repositories.assignmentTasks,
+        sessions: sessionSystem.repositories.sessions,
+        root: sessionSystem.sessions.root,
+        // The effective source, so a resumed Turn still names the chat it answers in.
+        messages: { resolveTurnSource: turnSource },
+        logger,
+    };
+    options.compatibility.bindQuestionnaireTaskChannel?.(createBunnyTaskAskChannel(ports));
+    options.compatibility.bindPermissionAskOrigin?.(createBunnyPermissionAskOrigin(ports));
+}
 function spaceTools(system, worklines, assignments, requireCaller) {
     return {
         listWorklines: async ({ callerSessionId }) => {
@@ -46,9 +97,14 @@ function spaceTools(system, worklines, assignments, requireCaller) {
  * message was admitted (a rejected one is rolled back) and a stop that took effect.
  * @internal Exported only for focused tests.
  */
-export function assignmentTools(service, dispatched, called = () => undefined, triggerOf = () => 'unknown') {
+export function assignmentTools(service, callbacks = {}) {
+    const { dispatched = () => undefined, called = () => undefined, triggerOf = () => 'unknown', summarized = () => undefined, } = callbacks;
     return {
-        summarizeAssignments: (input) => service.summarize(input),
+        summarizeAssignments: async (input) => {
+            const result = await service.summarize(input);
+            summarized(input);
+            return result;
+        },
         claimAssignmentVerdict: (input) => service.claimVerdict(input),
         cancelAssignment: async ({ reason, ...input }) => ({
             assignment: toAssignmentStateView(await service.setCompletion({
@@ -126,9 +182,13 @@ function spaceContextTools(options) {
             const { goal, summary, revision, directory } = worklines.readContext(await space(callerSessionId, spaceId));
             return { goal, summary, revision, directory };
         },
-        writeSpaceContext: async ({ callerSessionId, spaceId, summary, sections, revision }) => {
+        writeSpaceContext: async ({ callerSessionId, spaceId, signal, ...input }) => {
             const id = await space(callerSessionId, spaceId);
-            const written = await worklines.writeContext(id, sections ? { sections, revision } : { summary: summary ?? '', revision });
+            const { summary, sections, revision } = input;
+            const written = await worklines.writeContext(id, {
+                ...(sections ? { sections, revision } : { summary: summary ?? '', revision }),
+                ...(signal ? { signal } : {}),
+            });
             options.written(id, { summary: written.summary, revision: written.revision });
             if (!written.changed)
                 return { revision: written.revision, changed: false };
@@ -360,13 +420,9 @@ export function bindLateBunnyOwners(ownership, timing = {}) {
             /** The round budget's per-Turn summary: log and trace. */
             bunnyRoundBudgetSummary: createBunnyRoundBudgetObserver(telemetry),
             /**
-             * Whether a Turn is the one checking a task report, read from the task graph. Before the
-             * owners are bound there is no graph to read, so such a Turn records no review rather
-             * than one it cannot see.
-             *
-             * `bunnyReferencedSessionRead` is deliberately not supplied here: the consumption probe
-             * that answers it is delivered separately, and until it is wired every Turn records
-             * `unavailable` — never `not_read`.
+             * Whether a Turn checks a task report, from the task graph; unbound owners record no review.
+             * `bunnyReferencedSessionRead` is not supplied: until its probe is wired every Turn records
+             * `unavailable`, never `not_read`.
              */
             bunnyReviewRound: async (turn) => owners?.assignments.reviewRoundCounts(turn.sessionId, turn.turnId),
         },
@@ -417,29 +473,14 @@ function composeBunnyFeedback(options, sessionSystem, owners, nowMs) {
  * Runtime default.
  */
 /**
- * Whether config.yaml leaves the async review gate on, read from the model-system view of the
- * runtime config.
- *
+ * Whether config.yaml turns the async review gate on, read from the runtime config.
  * The `bunny` section is not part of that view, so the value is widened in here; the rule itself
  * lives in `@mavis/config` with the two other readers, so the three cannot drift. A host that
- * injects no runtime config still gets the gate on, because the reader's default is on and only
- * an explicit `bunny.verdictGate: false` turns it off.
+ * injects no runtime config keeps the gate off, because only an explicit
+ * `bunny.verdictGate: true` turns it on.
  */
 function readBunnyVerdictGate(config) {
     return isBunnyVerdictGateEnabledInConfig(config);
-}
-function bunnyTaskSelection(model, config, logger) {
-    const replacement = config ? resolveSavedAgentModelReplacement(config, model) : undefined;
-    if (replacement) {
-        logger.warn({
-            event: 'bunny_task_model_replaced',
-            from: `${model.providerId}/${model.modelId}`,
-            to: `${replacement.providerId}/${replacement.modelId}`,
-        }, 'Bunny task model is no longer available; using the provider default');
-        return { ...replacement };
-    }
-    const { effort, ...selection } = model;
-    return { ...selection, ...(effort ? { thinking: { effort } } : {}) };
 }
 /** What Bunny initialization stops, backs up and clears (spec 2.3). */
 function composeBunnyResetData(options, sessionSystem, owners) {
@@ -477,47 +518,6 @@ function composeBunnyResetData(options, sessionSystem, owners) {
         ],
     });
 }
-/** Saving a task model checks what a task would run: a retired official model as its replacement. */
-function withTaskModelCheck(owners, logger) {
-    const check = owners.taskModelCheck;
-    if (!check)
-        return {};
-    return {
-        validateTaskModel: async (model) => {
-            try {
-                await check(bunnyTaskSelection(model, owners.modelConfig?.(), logger));
-            }
-            catch (error) {
-                // Signing in is the user's state, not the model's: the dispatch on it says so then.
-                if (error instanceof TaskModelLoginRequiredError)
-                    return;
-                throw error;
-            }
-        },
-    };
-}
-/**
- * The model a task Bunny dispatches runs on: the task model the user saved, else Apollo's
- * `agent_config.bunny.default_task_model` while the setting was never written at all, else the
- * Runtime default; with the task default effort when none was chosen (requirement 5.1). Only the
- * user picks it: a model named on Bunny's behalf is ignored (MCT-202611-KWIJTTR0). A task model the
- * user saved, or cleared on purpose, is never replaced by the remote default.
- * Other assigners keep the model they named.
- */
-function bunnyTaskModel(bunny, owners, logger, remote) {
-    return async (agentName, named) => {
-        if (!isBunnyAgentName(agentName))
-            return named;
-        const config = owners.modelConfig?.();
-        const { stored, model } = await bunny.taskModelState();
-        const selection = model ? bunnyTaskSelection(model, config, logger) : undefined;
-        if (!config)
-            return selection;
-        // A task model the user saved — or cleared on purpose — is never replaced by a remote default;
-        // only a setting that was never written at all may take Apollo's.
-        return withBunnyTaskEffort(config, selection, stored ? undefined : remote(), logger);
-    };
-}
 /**
  * Bunny's main conversation. One without a model of its own, fresh or created by initialization,
  * gets Apollo's `agent_config.bunny.default_model` when it sent a usable one, else the Runtime
@@ -528,7 +528,7 @@ function bunnyTaskModel(bunny, owners, logger, remote) {
  * whose single participant carries the default for every Root it hands out — the ones `replaceRoot`
  * and `adoptRoot` adopt, and the ones a read has the invariant service repair or create, including
  * a Root a product reads through the shared application without ever passing through this port.
- * See {@link bindBunnyRootParticipant}.
+ * See {@link bunnyRootParticipant}.
  */
 function bunnyRoots(sessionSystem, owners) {
     return {
@@ -543,47 +543,28 @@ function bunnyRoots(sessionSystem, owners) {
         getRootSessionByAgent: (name) => owners.applications.session.root.getRootSessionByAgent(name),
         replaceRoot: async (name) => {
             const next = await sessionSystem.sessions.records.createRootSession({ agentName: name });
-            return owners.applications.session.root.replaceRootSessionByAgent(name, next.sessionId);
+            return owners.applications.session.root.replaceRootSessionByAgent(name, next.sessionId, {
+                inheritModelPlan: false,
+            });
         },
-        adoptRoot: (name, sessionId) => owners.applications.session.root.replaceRootSessionByAgent(name, sessionId),
+        adoptRoot: (name, sessionId) => owners.applications.session.root.replaceRootSessionByAgent(name, sessionId, {
+            inheritModelPlan: false,
+        }),
     };
-}
-/**
- * Registers the main-conversation model default on the Root application, the one path every Bunny
- * Root takes on both of its timings. Bound once the Bunny owners exist, before any Root is handed
- * out.
- */
-function bindBunnyRootParticipant(sessionSystem, owners, logger, remote) {
-    owners.applications.session.root.bindRootParticipant(bunnyRootParticipant({
-        records: sessionSystem.sessions.records,
-        modelConfig: () => owners.modelConfig?.(),
-        logger,
-        remote,
-    }));
 }
 /** Task grant ports: the selection store, with the channel creator check for IM grants. */
 function assignmentComputerUseGrants(options) {
     if (!options.computerUseGrants)
         return {};
     const verify = options.verifyCoordinatorChannelCreator;
-    return {
-        computerUseGrants: {
-            ...options.computerUseGrants,
-            ...(verify ? { verifyChannelSender: verify } : {}),
-        },
-    };
+    const sender = verify ? { verifyChannelSender: verify } : {};
+    return { computerUseGrants: { ...options.computerUseGrants, ...sender } };
 }
-export function composeBunnyOwners(options, sessionSystem, owners, nowMs) {
+function composeBunnyService(options, sessionSystem, owners, publish) {
     const logger = resolvePluginServiceLogger(options.logger);
-    const remoteModelDefaults = () => options.getBunnyModelDefaults?.();
-    bindBunnyRootParticipant(sessionSystem, owners, logger, remoteModelDefaults);
-    let closed = false;
-    const publish = createRuntimeGlobalEventWriter({
-        isClosed: () => closed,
-        nowMs,
-        write: (event) => options.eventBus.write(event),
-    });
-    const bunny = initializeBunny({
+    const taskModelCheck = withTaskModelCheck(owners, logger);
+    const roots = bunnyRoots(sessionSystem, owners);
+    return initializeBunny({
         bunnyDb: options.bunnyDb,
         dataDir: options.dataDir,
         agents: {
@@ -593,18 +574,62 @@ export function composeBunnyOwners(options, sessionSystem, owners, nowMs) {
                     throw new Error('Bunny requires its built-in Agent; remove the conflicting custom Agent first.');
             },
         },
-        roots: bunnyRoots(sessionSystem, owners),
+        roots,
+        modelPlans: createBunnyModelPlans({
+            config: () => owners.modelConfig?.(),
+            policy: () => options.getBunnyModelDefaults?.(),
+            activeRoot: async () => {
+                if (!(await roots.hasRoot(BUNNY_AGENT_NAME)))
+                    return undefined;
+                const root = await roots.getRootSessionByAgent(BUNNY_AGENT_NAME);
+                return sessionSystem.sessions.records.requireSession(root.sessionId);
+            },
+            records: sessionSystem.sessions.records,
+            validate: taskModelCheck.validateTaskModel,
+            publish,
+        }),
         withMemoryLock: options.withMemoryLock,
         resetData: composeBunnyResetData(options, sessionSystem, owners),
         logger,
-        ...withTaskModelCheck(owners, logger),
+        ...taskModelCheck,
     });
+}
+export function composeBunnyOwners(options, sessionSystem, owners, nowMs) {
+    const logger = resolvePluginServiceLogger(options.logger);
+    const remoteModelDefaults = () => options.getBunnyModelDefaults?.();
+    let closed = false;
+    const publish = createRuntimeGlobalEventWriter({
+        isClosed: () => closed,
+        nowMs,
+        write: (event) => options.eventBus.write(event),
+    });
+    owners.applications.session.root.bindRootParticipant(bunnyRootParticipant({
+        records: sessionSystem.sessions.records,
+        modelConfig: () => owners.modelConfig?.(),
+        logger,
+        publish,
+        remote: () => {
+            const remote = remoteModelDefaults();
+            if ((remote?.defaultModelPresetId || remote?.defaultModelPresetPending) &&
+                hasSavedBunnyTaskModel(options.bunnyDb))
+                return {
+                    ...remote,
+                    defaultModelPresetId: undefined,
+                    defaultModelPresetPending: undefined,
+                };
+            return remote;
+        },
+    }));
+    const bunny = composeBunnyService(options, sessionSystem, owners, publish);
     const worklines = new BunnyWorklineService(sessionSystem.artifactCatalog.library, (workline) => publish({
         type: 'workline.updated',
         payload: { workline: sessionSystem.artifactCatalog.library.getSpace(workline.id).space },
     }));
     // Writes Bunny makes itself never come back as news (spec 9.2).
     const absorbed = lateAbsorb();
+    // One resolver for every Bunny surface that has to know which chat a Turn answers
+    // in: a resumed Turn writes no user row, so the durable source alone cannot say.
+    const turnSource = createEffectiveTurnSource(owners.turnSystem.inspection, sessionSystem.repositories.messages);
     const assignments = initializeAssignments({
         sessions: sessionSystem.repositories.sessions,
         tasks: sessionSystem.repositories.assignmentTasks,
@@ -640,27 +665,40 @@ export function composeBunnyOwners(options, sessionSystem, owners, nowMs) {
             ...(options.backgroundTasks ? { backgroundTasks: options.backgroundTasks } : {}),
         }),
         events: options.eventBus,
+        turnSources: { resolveTurnSource: turnSource },
+        closedTaskWakeReceipts: owners.turnSystem.receipts,
         logger,
         nowMs,
-        // On unless config.yaml sets bunny.verdictGate: false: a task Bunny dispatched a review for
+        // Off unless config.yaml sets bunny.verdictGate: true: a task Bunny dispatched a review for
         // may only be concluded once that review reported a verdict and Bunny read it.
         verdictGate: () => readBunnyVerdictGate(owners.modelConfig?.()),
+        // On unless bunny.reviewChecks: false; a hint block only (see assignment/review-checks/).
+        reviewChecks: () => owners.modelConfig?.()?.bunny
+            ?.reviewChecks !== false,
         ...assignmentComputerUseGrants(options),
+        ...(options.writeReview ? { writeReview: options.writeReview } : {}),
+        onReviewConcluded: ({ coordinatorSessionId }) => {
+            try {
+                markBunnyFirstUse(options.bunnyDb, 'report', nowMs());
+            }
+            catch (error) {
+                options.telemetry?.failure({
+                    scope: 'first_use',
+                    error,
+                    sessionId: coordinatorSessionId,
+                });
+            }
+        },
     }, (status) => publish({
         type: 'assignment.updated',
         payload: { assignment: toAssignmentStateView(status) },
     }));
-    options.bindClosedTaskBackgroundRoute?.({
-        deliver: (ownerSessionId, tasks) => assignments.closedTaskBackground.deliver(ownerSessionId, tasks),
-        // A wake for background tasks Bunny started from an IM chat also replies there.
-        replyChannel: createBunnyBackgroundReplyChannel({
-            sessions: sessionSystem.repositories.sessions,
-            root: sessionSystem.sessions.root,
-            messages: sessionSystem.repositories.messages,
-        }),
+    bindClosedTaskBackground(options, assignments, sessionSystem, {
+        resolveTurnSource: turnSource,
+        inspection: owners.turnSystem.inspection,
     });
-    // A task Bunny dispatched from an IM chat asks the user in that chat too, not only on the desktop.
-    options.compatibility.bindQuestionnaireTaskChannel?.(createBunnyTaskAskChannel({ tasks: sessionSystem.repositories.assignmentTasks, logger }));
+    bindBunnyReplyChannels(options, sessionSystem, turnSource, logger);
+    bindBunnyArtifactRoles((sessionId) => readAssignmentAssets(options.db, sessionId), sessionSystem);
     const bunnyState = composeBunnyState(options, sessionSystem, owners, {
         stateView: assignments.stateView,
         viewState: () => bunny.viewState(),
@@ -668,11 +706,7 @@ export function composeBunnyOwners(options, sessionSystem, owners, nowMs) {
     });
     if (bunnyState)
         absorbed.bind(bunnyState.absorb);
-    const requireBunnyCaller = async (id) => {
-        const caller = await sessionSystem.repositories.sessions.get(id);
-        if (!caller || !isBunnyAgentName(caller.agentName) || caller.archived)
-            throw new Error('Only bunny sessions can manage worklines');
-    };
+    const requireBunnyCaller = bunnyCallerCheck(sessionSystem);
     options.compatibility.bindAssignmentTools?.({
         ...worklineTools(worklines, requireBunnyCaller, absorbed.goal),
         ...spaceTools(sessionSystem, worklines, assignments.service, requireBunnyCaller),
@@ -688,17 +722,30 @@ export function composeBunnyOwners(options, sessionSystem, owners, nowMs) {
             assignments: assignments.service,
             requireCaller: requireBunnyCaller,
         }),
-        ...assignmentTools(assignments.service, ({ callerSessionId }) => {
-            try {
-                markBunnyFirstUse(options.bunnyDb, 'dispatch', nowMs());
-            }
-            catch (error) {
-                options.telemetry?.failure({ scope: 'first_use', error, sessionId: callerSessionId });
-            }
-        }, (action, reason) => options.telemetry?.assignmentCalled(action, reason), (turnId) => options.userInputTurns?.trigger?.(turnId) ?? 'unknown'),
+        ...assignmentTools(assignments.service, {
+            dispatched: ({ callerSessionId }) => {
+                try {
+                    markBunnyFirstUse(options.bunnyDb, 'dispatch', nowMs());
+                }
+                catch (error) {
+                    options.telemetry?.failure({ scope: 'first_use', error, sessionId: callerSessionId });
+                }
+            },
+            called: (action, reason) => options.telemetry?.assignmentCalled(action, reason),
+            triggerOf: (turnId) => options.userInputTurns?.trigger?.(turnId) ?? 'unknown',
+            summarized: ({ callerSessionId }) => {
+                try {
+                    markBunnyFirstUse(options.bunnyDb, 'report', nowMs());
+                }
+                catch (error) {
+                    options.telemetry?.failure({ scope: 'first_use', error, sessionId: callerSessionId });
+                }
+            },
+        }),
         isBunnyTask: (sessionId) => sessionSystem.repositories.assignmentTasks.assignerOf(sessionId) === BUNNY_AGENT_NAME,
         confirmBunnyTask: (sessionId) => sessionSystem.repositories.assignmentTasks.storedAssignerOf(sessionId) === BUNNY_AGENT_NAME,
         refuseTaskSend: async (sessionId) => refuseSend(await sessionSystem.repositories.assignmentTasks.get(sessionId)),
+        screenTaskMessages: assignments.screenTaskMessages,
     });
     return {
         services: {
@@ -719,52 +766,19 @@ export function composeBunnyOwners(options, sessionSystem, owners, nowMs) {
             await sweepAssignmentOrphans(options, sessionSystem, logger, signal);
             await assignments.recover(signal);
         },
-        lifecycle(ready, close) {
-            let readiness;
-            let closing;
-            return {
-                ready: () => {
-                    if (closing)
-                        return Promise.resolve();
-                    // A failed attempt is not cached, so a later ready() retries the owners.
-                    readiness ??= (async () => {
-                        // Bunny's own startup steps never fail the runtime; Bunny reports its error and the
-                        // rest of the runtime gets ready, as memory's ready already does.
-                        try {
-                            // A store that holds nothing has no space to list or mirror yet.
-                            if (options.bunnyStore.hasData()) {
-                                await worklines.list();
-                                await reconcileSpaceMirrors(sessionSystem, logger, sessionOrphanGuard(options));
-                            }
-                        }
-                        catch (error) {
-                            logger.error({ error: error instanceof Error ? error.message : String(error) }, 'Bunny spaces could not get ready; the rest of the runtime keeps starting');
-                        }
-                        try {
-                            await ready();
-                        }
-                        catch (error) {
-                            readiness = undefined;
-                            throw error;
-                        }
-                    })();
-                    return readiness;
-                },
-                close: () => {
-                    closed = true;
-                    closing ??= (async () => {
-                        try {
-                            bunnyState?.unsubscribe();
-                            await assignments.close();
-                        }
-                        finally {
-                            await close();
-                        }
-                    })();
-                    return closing;
-                },
-            };
-        },
+        lifecycle: (ready, close) => createBunnyLifecycle({
+            hasData: () => options.bunnyStore.hasData(),
+            worklines,
+            reconcileMirrors: () => reconcileSpaceMirrors(sessionSystem, logger, sessionOrphanGuard(options)),
+            closeAssignments: () => assignments.close(),
+            unsubscribeState: () => bunnyState?.unsubscribe(),
+            logger,
+            markClosed: () => {
+                closed = true;
+            },
+            ready,
+            close,
+        }),
     };
 }
 //# sourceMappingURL=bunny-composition.js.map

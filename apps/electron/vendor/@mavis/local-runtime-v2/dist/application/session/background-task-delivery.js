@@ -1,10 +1,12 @@
 import { settleInBackground } from '../../service/plugin-system/index.js';
 import { requireBackgroundTaskConversation, isBackgroundTaskChildSession, } from '@mavis/agent-tools/desktop';
 import { logger } from '@mavis/shared/local-runtime-logging/logger';
+import { incrementMetric } from '@mavis/shared/local-runtime-logging/metric-registry';
 import { isTerminalTaskStatus } from '@mavis/background-task/local';
 import { startConversationBackgroundTaskDeliveryTurn } from './background-task-conversation-delivery.js';
+import { resolveTurnReplyChannel, sameReplyChannel, } from '../../service/channel-system/index.js';
 import { createDeliveryTaskPreview, selectDeliveryBatch, } from './background-task-delivery-batch.js';
-import { isTaskDeliverySuppressed, isUserStopWindowOpen, userStopAdmissionHold, } from '../../service/background-task/index.js';
+import { isDeliveryDeferred, isTaskDeliverySuppressed, isUserStopWindowOpen, userStopAdmissionHold, } from '../../service/background-task/index.js';
 const DELIVERY_RETRY_DELAYS_MS = [1_000, 2_000, 5_000];
 const DELIVERY_BURST_WINDOW_MS = 60_000;
 const DELIVERY_RECOVERY_INITIAL_MS = 60_000;
@@ -12,6 +14,7 @@ const DELIVERY_RECOVERY_MAX_MS = 300_000;
 const MAX_DELIVERY_TURNS_PER_WINDOW = 3;
 const MAX_DELIVERY_BURST_SESSIONS = 2_048;
 const MAX_ACKNOWLEDGED_TASKS = 2_048;
+const CLOSED_WAKE_RECOVERY_PAGE_SIZE = 100;
 const deliverySchedulers = new WeakMap();
 const deliveryBursts = new WeakMap();
 const closedHosts = new WeakSet();
@@ -19,6 +22,83 @@ const closedTaskRoutes = new WeakMap();
 /** Bound once the task owner exists; until then every result takes the ordinary delivery. */
 export function bindClosedTaskBackgroundRoute(host, route) {
     closedTaskRoutes.set(host, route);
+}
+/** Restores held wakes from task history without replaying ordinary undelivered results. */
+export async function recoverClosedTaskBackgroundDelivery(host, signal, readRequestedDeliveries) {
+    const route = closedTaskRoutes.get(host);
+    const recordedWakePage = route?.recordedWakePage;
+    if (!recordedWakePage)
+        return;
+    let afterSeq = 0;
+    const pending = new Set();
+    try {
+        while (!signal.aborted) {
+            const { taskOwners, nextSeq } = await retryRecoveryRead(() => recordedWakePage(afterSeq, CLOSED_WAKE_RECOVERY_PAGE_SIZE), afterSeq);
+            await collectRecoveryTasks(host, pending, taskOwners, afterSeq);
+            if (nextSeq === undefined)
+                break;
+            afterSeq = nextSeq;
+        }
+        if (route?.ownsUnreportedDelivery) {
+            await collectRequestedDeliveries(pending, readRequestedDeliveries, route.ownsUnreportedDelivery, signal);
+        }
+    }
+    finally {
+        if (!signal.aborted)
+            for (const taskId of pending)
+                scheduleLocalBackgroundTaskDelivery(host, taskId);
+    }
+}
+async function collectRequestedDeliveries(pending, read, ownsUnreportedDelivery, signal) {
+    const byOwner = new Map();
+    let afterTaskId = '';
+    while (!signal.aborted) {
+        const { tasks, nextTaskId } = read(afterTaskId, CLOSED_WAKE_RECOVERY_PAGE_SIZE);
+        for (const task of tasks) {
+            if (signal.aborted)
+                return;
+            if (pending.has(task.taskId))
+                continue;
+            let eligible = byOwner.get(task.ownerSessionId);
+            if (!eligible) {
+                eligible = ownsUnreportedDelivery(task.ownerSessionId);
+                byOwner.set(task.ownerSessionId, eligible);
+            }
+            if (await eligible)
+                pending.add(task.taskId);
+        }
+        if (nextTaskId === undefined)
+            return;
+        afterTaskId = nextTaskId;
+    }
+}
+async function collectRecoveryTasks(host, pending, taskOwners, afterSeq) {
+    if (taskOwners.size === 0)
+        return;
+    try {
+        const { items } = await retryRecoveryRead(() => host.backgroundTaskService.list({
+            taskIds: [...taskOwners.keys()],
+            undeliveredOnly: true,
+            excludeDeliveryDeferred: true,
+            limit: taskOwners.size,
+        }), afterSeq);
+        for (const task of items) {
+            if (!task.isDeleted && taskOwners.get(task.taskId) === task.ownerSessionId)
+                pending.add(task.taskId);
+        }
+    }
+    catch (error) {
+        logger.warn({ afterSeq, error }, 'Skipping an unreadable closed-task background result page');
+    }
+}
+async function retryRecoveryRead(read, afterSeq) {
+    try {
+        return await read();
+    }
+    catch (error) {
+        logger.warn({ afterSeq, error }, 'Retrying a closed-task background recovery read');
+        return read();
+    }
 }
 export function closeLocalBackgroundTaskDelivery(host) {
     closedHosts.add(host);
@@ -77,9 +157,7 @@ async function deliverBatch(host, ownerSessionId, previews, taskIds) {
             logDeliverySuppressed(ownerSessionId, suppressedIds, 'user_stop_target');
         }
         const unreadIds = new Set(candidates
-            .filter((task) => shouldDeliverTask(task) &&
-            task.ownerSessionId === ownerSessionId &&
-            !isTaskDeliverySuppressed(host, task.taskId))
+            .filter((task) => isEligibleDeliveryTask(host, ownerSessionId, task))
             .map((task) => task.taskId));
         const tasks = previews.filter((task) => unreadIds.has(task.taskId));
         // Every candidate was suppressed or already consumed: nothing to say, and a
@@ -88,8 +166,9 @@ async function deliverBatch(host, ownerSessionId, previews, taskIds) {
             return 'skipped';
         // A closed task's late results are recorded and handed to its assigner, never
         // delivered as a new round in the task (Bunny spec 6.1). A failure retries the batch.
-        if (await routeToClosedTask(host, ownerSessionId, tasks, candidates))
-            return 'skipped';
+        const closedTask = await routeToClosedTask(host, ownerSessionId, tasks, candidates);
+        if (closedTask)
+            return closedTask;
         // Gate 1 again, after every await above. This catches a stop early and avoids
         // an unnecessary ingress call. The pre-delivery hook below is the final
         // guarantee: a window there stays `busy`; known targets become `skipped` only
@@ -111,14 +190,21 @@ async function deliverBatch(host, ownerSessionId, previews, taskIds) {
             // named to the model even though they still key this batch.
             batchTaskIds: taskIds,
             observedTerminalCount: snapshot.terminalTotal,
-            holdAtAdmission: (admission) => {
+            holdAtAdmission: async (admission) => {
                 const hold = userStopAdmissionHold(host, ownerSessionId, tasks.map((task) => task.taskId));
-                if (!hold)
-                    return undefined;
-                const count = 'suppressedIds' in hold ? hold.suppressedIds.length : 1;
-                recordDeliverySuppressed(host, hold.reason, count);
-                logDeliverySuppressed(ownerSessionId, 'suppressedIds' in hold ? hold.suppressedIds : taskIds, hold.reason, { ...admission, result: hold.result });
-                return hold.result;
+                if (hold) {
+                    const count = 'suppressedIds' in hold ? hold.suppressedIds.length : 1;
+                    recordDeliverySuppressed(host, hold.reason, count);
+                    logDeliverySuppressed(ownerSessionId, 'suppressedIds' in hold ? hold.suppressedIds : taskIds, hold.reason, { ...admission, result: hold.result });
+                    return hold.result;
+                }
+                return foreignTurnChannelHold({
+                    host,
+                    ownerSessionId,
+                    taskIds,
+                    admission,
+                    replyChannel: reply.replyChannel,
+                });
             },
         });
         delivered = result === 'delivered';
@@ -133,18 +219,36 @@ async function deliverBatch(host, ownerSessionId, previews, taskIds) {
 async function routeToClosedTask(host, ownerSessionId, previews, candidates) {
     const route = closedTaskRoutes.get(host);
     if (!route)
-        return false;
+        return undefined;
     const full = new Map(candidates.flatMap((task) => (task ? [[task.taskId, task]] : [])));
     // The full task carries its output and child Session; the preview's description is bounded.
     const tasks = previews.map((preview) => ({
         ...(full.get(preview.taskId) ?? preview),
         ...(preview.description === undefined ? {} : { description: preview.description }),
     }));
-    if (!(await route.deliver(ownerSessionId, tasks)))
-        return false;
+    const outcome = await route.deliver(ownerSessionId, tasks, async (deliveredTaskIds) => {
+        await host.backgroundTaskService.markDelivered(ownerSessionId, [...deliveredTaskIds]);
+    }, async (taskIds) => {
+        if (!mayDeliverToSession(host, await host.getSessionById(ownerSessionId)))
+            return new Set();
+        const current = await Promise.all(taskIds.map((taskId) => host.backgroundTaskService.get(taskId)));
+        if (isUserStopWindowOpen(host, ownerSessionId))
+            return undefined;
+        return new Set(current
+            .filter((task) => isEligibleDeliveryTask(host, ownerSessionId, task))
+            .map((task) => task.taskId));
+    });
+    if (outcome === false || outcome === 'unhandled')
+        return undefined;
+    if (outcome === 'busy')
+        return 'busy';
+    // Closed-task delivery owns the pending wake. Its history lets startup recover it,
+    // and onDelivered marks the background task only after the wake is accepted.
+    if (outcome === 'deferred')
+        return 'skipped';
     // Consumed: the task Session's next round does not report them again.
     await host.backgroundTaskService.markDelivered(ownerSessionId, tasks.map((task) => task.taskId));
-    return true;
+    return 'skipped';
 }
 /** Best-effort: a lookup failure only keeps the wake's reply on the desktop. */
 async function resolveReplyChannel(host, ownerSessionId, candidates, unreadIds) {
@@ -160,6 +264,51 @@ async function resolveReplyChannel(host, ownerSessionId, candidates, unreadIds) 
         logger.warn({ sessionId: ownerSessionId, error: error instanceof Error ? error.message : String(error) }, 'Background task reply channel lookup failed; the reply stays on the desktop');
         return {};
     }
+}
+/**
+ * Holds a completion notice that would join a Turn belonging to ANOTHER chat.
+ *
+ * A notice answers in the chat its work was started from. Joining a running
+ * Turn of a different chat makes that Turn's final reply — the whole Turn's,
+ * not just this notice — go to the wrong chat, and the chat the work came from
+ * never hears about it. So a foreign Turn is treated exactly like a busy
+ * Session: `busy`, which the scheduler retries and which eventually activates
+ * a Turn of its own whose reply goes back to `replyChannel`.
+ *
+ * Only a `steered` admission can be foreign: an `activated` one started a Turn
+ * of its own and carries its own reply address. An unreadable source proves
+ * nothing about the chat, so it keeps today's behaviour rather than withholding
+ * a notice forever.
+ */
+async function foreignTurnChannelHold(input) {
+    const { host, ownerSessionId, taskIds, admission, replyChannel } = input;
+    if (admission.mode !== 'steered')
+        return undefined;
+    const turnSource = closedTaskRoutes.get(host)?.turnSource;
+    if (!turnSource)
+        return undefined;
+    let active;
+    try {
+        active = resolveTurnReplyChannel(await turnSource(ownerSessionId, admission.turnId));
+    }
+    catch (error) {
+        logger.warn({
+            sessionId: ownerSessionId,
+            turnId: admission.turnId,
+            error: error instanceof Error ? error.message : String(error),
+        }, 'Background task delivery could not read the running Turn source; joining it as before');
+        return undefined;
+    }
+    if (sameReplyChannel(active, replyChannel))
+        return undefined;
+    incrementMetric(host.metricsClient, 'background_task_delivery_foreign_chat_wait_attempts_total', 1, {});
+    logDeliverySuppressed(ownerSessionId, taskIds, 'foreign_turn_channel', {
+        ...admission,
+        result: 'busy',
+        activePlatform: active?.platform,
+        replyPlatform: replyChannel?.platform,
+    });
+    return 'busy';
 }
 function recordDeliverySuppressed(host, reason, count = 1) {
     try {
@@ -177,7 +326,7 @@ function logDeliverySuppressed(ownerSessionId, taskIds, reason, admission) {
             taskIds: [...taskIds],
             reason,
             ...(admission ?? {}),
-        }, 'Suppressed local background task delivery after a user stop');
+        }, 'Held local background task delivery');
     }
     catch {
         // Diagnostics must not change the delivery result or abandon retries.
@@ -389,7 +538,11 @@ function remainingDeliveryWindowMs(host, ownerSessionId) {
     return remainingMs + 1 + Math.floor(Math.random() * 100);
 }
 function shouldDeliverTask(task) {
-    return !!task && isTerminalTaskStatus(task.status) && task.deliveredAt === undefined;
+    return !!task && !task.isDeleted && isTerminalTaskStatus(task.status) && task.deliveredAt === undefined;
+}
+function isEligibleDeliveryTask(host, ownerSessionId, task) {
+    return shouldDeliverTask(task) && task.ownerSessionId === ownerSessionId &&
+        !isDeliveryDeferred(task) && !isTaskDeliverySuppressed(host, task.taskId);
 }
 function reserveDeliveryTurn(host, ownerSessionId) {
     const burst = getDeliveryBurst(host, ownerSessionId);

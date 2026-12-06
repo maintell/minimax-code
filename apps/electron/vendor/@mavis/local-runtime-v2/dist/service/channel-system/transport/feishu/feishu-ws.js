@@ -4,6 +4,7 @@
 import { writeFile } from 'node:fs/promises';
 import { basename, extname, join } from 'node:path';
 import { buildReplyCard, buildThinkingCard } from './cards/feishu-card.js';
+import { resolveFeishuCardBotName } from './cards/feishu-card-header.js';
 import { createFeishuMediaCaptionPairing, isElectronNetFetchByteStringError, resolveInboundAttachments, } from './feishu-inbound-attachments.js';
 import { feishuVoiceSeconds, } from './outbound/feishu-attachments.js';
 import { resolveReplyAnchor } from './outbound/feishu-reply-delivery.js';
@@ -96,6 +97,7 @@ async function resolveAttachmentsOrReportError(input, envelope, ack) {
         await handleFeishuResourceError({
             sender: input.sender,
             clientName: resolveStoreClientName(envelope.ctx.clientName, input.clientName),
+            ...(input.botName ? { botName: input.botName } : {}),
             chatId: envelope.ctx.chatId,
             ...(anchor ? { anchor } : {}),
             pendingThinkingStore: input.pendingThinkingStore,
@@ -226,7 +228,7 @@ async function postThinkingCard(input, envelope) {
     if (!anchor)
         return;
     try {
-        const card = buildThinkingCard(input.botName);
+        const card = buildThinkingCard(resolveFeishuCardBotName({ botName: input.botName, clientName }));
         const result = await sender.sendCard(chatId, card, 'chat_id', anchor);
         if (!result?.messageId)
             return;
@@ -290,8 +292,12 @@ async function deliverResourceErrorReply(sender, input) {
         : undefined;
     if (pending && inboundMessageId) {
         input.pendingThinkingStore?.deleteCard(input.clientName, inboundMessageId);
+        const botName = resolveFeishuCardBotName({
+            botName: input.botName,
+            clientName: input.clientName,
+        });
         try {
-            await sender.patchCard(pending.messageId, buildReplyCard(FEISHU_RESOURCE_ERROR_REPLY));
+            await sender.patchCard(pending.messageId, buildReplyCard(FEISHU_RESOURCE_ERROR_REPLY, { botName }));
             return;
         }
         catch {

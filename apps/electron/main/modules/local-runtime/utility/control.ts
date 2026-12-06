@@ -414,7 +414,9 @@ export function isUtilityControlMessage(value) {
         case 'runtime-advisor-policy':
             return hasMessageKeys(value, ['type', 'policy']) && isUtilityAdvisorPolicy(value.policy);
         case 'runtime-bunny-policy':
-            return hasMessageKeys(value, ['type', 'policy']) && isUtilityBunnyPolicy(value.policy);
+            return (hasMessageKeys(value, ['type', 'requestId', 'policy']) &&
+                isSafeBrokerRequestId(value.requestId) &&
+                isUtilityBunnyPolicy(value.policy));
         case 'runtime-tool-result-compaction-config':
             return (hasMessageKeys(value, ['type', 'config']) &&
                 isUtilityToolResultCompactionConfig(value.config));
@@ -519,7 +521,7 @@ export function isUtilityStatusMessage(value) {
                 (value.detail === undefined || isSafeRuntimeInitFailureDetail(value.detail)) &&
                 (value.ownerConflict === undefined || isRuntimeInitOwnerConflictMarker(value.ownerConflict)));
         case 'runtime-auth-context-applied':
-            return hasMessageKeys(value, ['type', 'requestId']) && isSafeBrokerRequestId(value.requestId);
+        case 'runtime-bunny-policy-applied':
         case 'runtime-logs-flushed':
             return hasMessageKeys(value, ['type', 'requestId']) && isSafeBrokerRequestId(value.requestId);
         case 'runtime-session-report-result':

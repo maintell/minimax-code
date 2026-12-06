@@ -139,6 +139,19 @@ function runtimeDefaultModel(config) {
             : {}),
     };
 }
+function catalogModel(config, providerId, modelId) {
+    const availability = resolveModelAvailability({
+        config,
+        providerId,
+        modelId,
+        preset: getRuntimePresetKey(),
+        source: 'explicit_request',
+    });
+    const entry = modelConfigForRef(config, providerId, modelId);
+    if (!availability.available)
+        return { entry, reason: availability.code };
+    return { entry, reason: entry ? undefined : 'missing_model' };
+}
 /**
  * The Apollo-named default for this target, or `undefined` when Apollo sent nothing usable: absent,
  * not a `provider/model` reference, or naming a model this Runtime cannot run right now. Every
@@ -171,22 +184,16 @@ function remoteBaseModel(config, remote, target, logger) {
         return undefined;
     }
     const { providerId, modelId } = parsed;
-    const availability = resolveModelAvailability({
-        config,
-        providerId,
-        modelId,
-        preset: getRuntimePresetKey(),
-        source: 'explicit_request',
-    });
+    const { reason } = catalogModel(config, providerId, modelId);
     // The catalog entry is still required: the effort levels and context windows read below come
     // from it, and a model without one cannot be described even where the route would accept it.
-    if (!availability.available || !modelConfigForRef(config, providerId, modelId)) {
+    if (reason) {
         logger.warn({
             event: 'bunny_remote_default_model_unavailable',
             target,
             providerId,
             modelId,
-            ...(availability.available ? {} : { reason: availability.code }),
+            reason,
         }, "Apollo's Bunny default model is not available on this Runtime; the built-in default applies");
         return undefined;
     }
@@ -221,9 +228,77 @@ export function withBunnyTaskEffort(config, selection, remote, logger) {
     const context = { config, target: 'task', logger };
     return withRemoteContextWindow(context, withRemoteEffort(context, fallback, remoteChoice.effort, 'highest'), remoteChoice.contextWindow);
 }
-/** The model fields a session holds; written only while they are still what was read. */
-function modelSnapshot(session) {
+function unavailableReason(config, model) {
+    const { entry, reason } = catalogModel(config, model.providerId, model.modelId);
+    if (reason || !entry)
+        return reason ?? 'missing_model';
+    if (model.effort && !effortLevels(config, model)?.includes(model.effort))
+        return 'unsupported_effort';
+    if (model.contextLimit && !declaredContextWindows(entry)?.includes(model.contextLimit))
+        return 'unsupported_context_window';
+    return undefined;
+}
+export function bunnyPresetViews(config, remote, logger) {
+    return (remote?.modelPresets ?? []).map((preset) => {
+        function resolve(raw, target) {
+            const parsed = parseSourceQualifiedModelKey(raw.model);
+            const model = {
+                providerId: parsed?.providerId ?? '',
+                modelId: parsed?.modelId ?? raw.model,
+                effort: raw.effort,
+                contextLimit: raw.contextWindow,
+            };
+            const reason = config && parsed ? unavailableReason(config, model) : 'missing_model';
+            if (reason && preset.id === remote?.defaultModelPresetId)
+                logger?.warn({
+                    event: 'bunny_remote_model_preset_unavailable',
+                    presetId: preset.id,
+                    target,
+                    model: raw.model,
+                    reason,
+                }, 'Bunny default model preset is unavailable');
+            return { model, available: !reason };
+        }
+        const coordinator = resolve(preset.coordinator, 'coordinator');
+        const task = resolve(preset.task, 'task');
+        return {
+            id: preset.id,
+            labels: preset.labels,
+            coordinator: coordinator.model,
+            task: task.model,
+            available: coordinator.available && task.available,
+        };
+    });
+}
+export function bunnyPresetFields(config, preset) {
+    const { effort, ...model } = preset.coordinator;
+    const selected = resolveRequestedSessionModel(config, withDefaultEffort(config, { ...model, thinking: effort ? { effort } : undefined }, 'lowest'));
     return {
+        effectiveModel: formatModelKey(model.providerId, model.modelId),
+        effectiveModelVariant: selected.variant ?? null,
+        effectiveModelThinking: selected.thinking ?? null,
+        effectiveModelContextWindow: selected.contextLimit ?? null,
+        effectiveModelMaxOutputTokens: null,
+        bunnyModelPlan: { id: preset.id, task: preset.task },
+    };
+}
+export function sessionMatchesBunnyPreset(root, fields) {
+    return (root.effectiveModel === fields.effectiveModel &&
+        root.effectiveModelThinking?.effort === fields.effectiveModelThinking?.effort &&
+        (root.effectiveModelContextWindow ?? null) === fields.effectiveModelContextWindow &&
+        root.bunnyModelPlan?.id === fields.bunnyModelPlan.id &&
+        sameTaskModel(fields.bunnyModelPlan.task, root.bunnyModelPlan.task));
+}
+function sameTaskModel(left, right) {
+    if (!right)
+        return false;
+    const keys = Object.keys({ ...left, ...right });
+    return keys.every((key) => left[key] === right[key]);
+}
+/** Model fields checked before updating a previously read session. */
+export function modelSnapshot(session) {
+    return {
+        bunnyModelPlan: session.bunnyModelPlan ?? null,
         effectiveModel: session.effectiveModel ?? null,
         effectiveModelVariant: session.effectiveModelVariant ?? null,
         effectiveModelThinking: session.effectiveModelThinking ?? null,
@@ -253,29 +328,49 @@ function mainConversationDefault(config, remote, logger) {
         return undefined;
     return { ...resolved, providerId: resolved.providerId, modelId: resolved.modelId };
 }
-/**
- * Gives Bunny's main conversation the lowest effort of the model it runs on while it has no model
- * of its own (requirement 5.1), or the effort and context window Apollo pinned for that model. The
- * session record is the only place a session's model and effort live: queue admission, Turn
- * preparation and `models/list` all read it, so the default is written there, pinning Apollo's
- * default model when it sent a usable one and the Runtime default model otherwise. A model the user
- * saved for the conversation is never touched, including one saved while this runs:
- * `session.effectiveModel` is the record of that choice, and a session that already carries one —
- * an existing user's, or one this already pinned — is returned unchanged.
- */
+function defaultPreset(config, remote, logger) {
+    if (!remote?.defaultModelPresetId)
+        return undefined;
+    return bunnyPresetViews(config, remote, logger).find((p) => p.id === remote.defaultModelPresetId && p.available);
+}
+function applyRecommendedPreset(records, session, fields) {
+    if (sessionMatchesBunnyPreset(session, fields))
+        return session;
+    return records.mutateSession(session.sessionId, {
+        ...fields,
+        bunnyModelPlan: { ...fields.bunnyModelPlan, automatic: true },
+    }, modelSnapshot(session));
+}
+/** Only new roots and roots explicitly marked as following the recommendation take a new default. */
+function followsRecommendation(session) {
+    if (session.bunnyModelPlan)
+        return session.bunnyModelPlan.automatic === true;
+    return !session.effectiveModel;
+}
+function mainModelFields(selection) {
+    return {
+        effectiveModel: formatModelKey(selection.providerId, selection.modelId),
+        effectiveModelVariant: selection.variant ?? null,
+        effectiveModelThinking: selection.thinking ?? null,
+        effectiveModelContextWindow: selection.contextLimit ?? null,
+    };
+}
 export async function withBunnyMainEffort(records, config, session, context) {
-    if (!config || session.effectiveModel)
+    if (!config || !followsRecommendation(session))
         return session;
     const { logger, remote } = context;
     try {
-        const selection = mainConversationDefault(config, remote, logger);
+        const preset = remote?.defaultModelPresetPending ? undefined : defaultPreset(config, remote, logger);
+        if (preset)
+            return await applyRecommendedPreset(records, session, bunnyPresetFields(config, preset));
+        const selection = session.effectiveModel
+            ? undefined
+            : mainConversationDefault(config, remote, logger);
         if (!selection)
             return session;
         return await records.mutateSession(session.sessionId, {
-            effectiveModel: formatModelKey(selection.providerId, selection.modelId),
-            effectiveModelVariant: selection.variant ?? null,
-            effectiveModelThinking: selection.thinking ?? null,
-            effectiveModelContextWindow: selection.contextLimit ?? null,
+            ...mainModelFields(selection),
+            ...(remote?.defaultModelPresetPending ? { bunnyModelPlan: { automatic: true } } : {}),
         }, modelSnapshot(session));
     }
     catch (error) {

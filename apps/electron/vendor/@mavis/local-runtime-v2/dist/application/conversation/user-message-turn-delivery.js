@@ -2,7 +2,7 @@ import { parsePluginMentions } from '@mavis/shared/plugin-mention';
 import { randomUUID } from 'node:crypto';
 import { UserMessageCommitAdmissionError, UserMessageCommitConflictError, isDeterministicUserMessageCommitRejection, retryUserMessageCommit, writeQueryCollapseView, } from '../../service/session-system/index.js';
 import { CHANNEL_STEER_PRODUCER_ID } from '../../service/channel-system/index.js';
-import { isUserSteeringProducer, resolveGenuineUserQueryText, } from '../../service/turn-system/index.js';
+import { isUserSteeringProducer, resolveGenuineUserQueryText, resolveInputWakeReason, } from '../../service/turn-system/index.js';
 import { sessionClioDirectQueryId, sessionClioSteeringQueryId, } from '../../service/session-clio/index.js';
 import { queryCollapseQueryKey } from './query-collapse-identity.js';
 const STEERED_USER_MESSAGE_KIND = 'steered_user';
@@ -260,7 +260,10 @@ async function commitTurnMessage(options, input, turnId, queryKey) {
 }
 function commitMessage(options, input) {
     const context = sourceContext(input.provenance);
-    const editContent = input.inputContent !== input.content && parsePluginMentions(input.inputContent).length > 0
+    // History repair reads the original input from editContent when the display row differs.
+    const editContent = input.inputContent !== input.content &&
+        (resolveInputWakeReason(input) === 'task_report' ||
+            parsePluginMentions(input.inputContent).length > 0)
         ? { editContent: input.inputContent }
         : {};
     return retryUserMessageCommit(() => options.messages.commit({

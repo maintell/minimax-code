@@ -30,6 +30,7 @@ export function traceSegmentCompaction(sink, sessionId, turnId, fields) {
         ...optional('ledger_delta_count', fields.ledgerDeltaCount),
         ...optional('ledger_dropped_count', fields.ledgerDroppedCount),
         ...optional('ledger_revalidated_skip_count', fields.ledgerRevalidatedSkipCount),
+        ...optional('ledger_review_refused_count', fields.ledgerReviewRefusedCount),
         ...optional('media_count', fields.mediaCount),
         ...optional('failure_count', fields.failureCount),
         ...optional('tokens_before', fields.tokensBefore),

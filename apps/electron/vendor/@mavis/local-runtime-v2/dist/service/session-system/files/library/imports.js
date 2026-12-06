@@ -18,6 +18,8 @@ function catalogRow(row) {
         origin: 'import',
         sourceAvailable: 0,
         externalDelivery: 0,
+        assetIndex: 0,
+        dataJson: null,
     };
 }
 /**

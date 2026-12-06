@@ -288,6 +288,13 @@ export function startLocalRuntimeUtilityServer(options) {
             parentPort.postMessage({ type: 'runtime-auth-context-applied', requestId });
         }
     }
+    function applyBunnyPolicy(message, runtime) {
+        runtime.setBunnyPolicy(message.policy);
+        parentPort.postMessage({
+            type: 'runtime-bunny-policy-applied',
+            requestId: message.requestId,
+        });
+    }
     async function applyPendingAuthContext() {
         while (pendingAuthContext && surface) {
             const next = pendingAuthContext;
@@ -344,7 +351,7 @@ export function startLocalRuntimeUtilityServer(options) {
                 pendingAdvisorPolicy = null;
             }
             if (pendingBunnyPolicy !== null) {
-                surface.setBunnyPolicy(pendingBunnyPolicy);
+                applyBunnyPolicy(pendingBunnyPolicy, surface);
                 pendingBunnyPolicy = null;
             }
             if (pendingToolResultCompactionConfig !== null) {
@@ -543,10 +550,10 @@ export function startLocalRuntimeUtilityServer(options) {
             case 'runtime-bunny-policy':
                 // Same startup window as the prompt-suggestion policy above.
                 if (surface && (phase === 'starting' || phase === 'ready')) {
-                    surface.setBunnyPolicy(message.policy);
+                    applyBunnyPolicy(message, surface);
                 }
                 else if (phase === 'idle' || phase === 'starting') {
-                    pendingBunnyPolicy = message.policy;
+                    pendingBunnyPolicy = message;
                 }
                 return;
             case 'runtime-tool-result-compaction-config':

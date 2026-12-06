@@ -1,6 +1,7 @@
 import { DesktopBackgroundTaskStatus, } from '@mavis/thrift-gen/generated/desktop-service/types';
 import { BackgroundTaskError, isTerminalTaskStatus, } from '@mavis/background-task/local';
 import { AppError } from '../errors.js';
+import { persistStoppedTaskDelivery } from '../../service/background-task/index.js';
 const statuses = {
     queued: DesktopBackgroundTaskStatus.Queued,
     running: DesktopBackgroundTaskStatus.Running,
@@ -53,7 +54,8 @@ export class BackgroundTaskApplication {
     }
     async stopBackgroundTask(_ctx, req) {
         const task = await this.get(req);
-        if (!isTerminalTaskStatus(task.status)) {
+        const needsStop = !isTerminalTaskStatus(task.status);
+        if (needsStop) {
             try {
                 this.owner.service.assertStopOwnership(task);
             }
@@ -67,6 +69,9 @@ export class BackgroundTaskApplication {
         const stopped = await this.owner.service.stop(task.taskId, 'Canceled by user');
         if (!stopped)
             throw new AppError(404, 'TASK_NOT_FOUND', 'Background task not found');
+        if (needsStop && (isTerminalTaskStatus(stopped.status) || stopped.status === 'stopping')) {
+            await persistStoppedTaskDelivery(stopped, this.owner.service);
+        }
         return stoppedResponse(stopped);
     }
     async deleteBackgroundTask(ctx, req) {

@@ -1,6 +1,7 @@
 import { questionnaireReplyTargetOf } from '../../../interaction/questionnaire-answer-entry.js';
 import { resolveQuestionnaireDisplayLanguage, } from '../../../interaction/questionnaire-display.js';
 import { buildQuestionnaireCard, buildReplyCard } from '../cards/feishu-card.js';
+import { isCoordinatorFeishuChannel, resolveFeishuCardBotName, } from '../cards/feishu-card-header.js';
 import { errorMessage } from '../feishu-adapter-utils.js';
 import { markFeishuReactionQueued, removeAckReaction, } from './feishu-reactions.js';
 import { imLogger as logger } from '@mavis/shared/local-runtime-logging/im-logger';
@@ -19,10 +20,11 @@ const ANSWER_RECEIVED_CARD_TEXT = '✅ 已收到你的回答';
 /** Reply card body for a turn that answered with media and no text. */
 const MEDIA_ONLY_REPLY_TEXT = '[已发送媒体]';
 /**
- * Elapsed threshold after which an in-place placeholder PATCH sends a follow-up text reminder.
+ * Elapsed threshold (3 min) after which an in-place placeholder PATCH sends a
+ * follow-up text reminder.
  * @public Exercised directly by focused unit tests.
  */
-export const FEISHU_PATCH_REMINDER_THRESHOLD_MS = 30_000;
+export const FEISHU_PATCH_REMINDER_THRESHOLD_MS = 3 * 60_000;
 const FEISHU_OPEN_ID_PATTERN = /^ou_[A-Za-z0-9_-]+$/u;
 /**
  * Thread-reply option for a card that must land inside a Feishu thread/topic
@@ -65,9 +67,13 @@ export function buildFeishuReplyDeliveryDeps(input) {
     return {
         sender: input.sender,
         clientName: input.clientName,
+        ...(input.botName ? { botName: input.botName } : {}),
         ...(input.nowMs ? { nowMs: input.nowMs } : {}),
         ...(input.pendingThinkingStore ? { pendingThinkingStore: input.pendingThinkingStore } : {}),
         ...(input.pendingReactionStore ? { pendingReactionStore: input.pendingReactionStore } : {}),
+        ...(input.resolvePatchReminderEnabled
+            ? { resolvePatchReminderEnabled: input.resolvePatchReminderEnabled }
+            : {}),
         ...(onQuestionnaireRendered
             ? {
                 onQuestionnaireRendered: (event) => {
@@ -130,7 +136,7 @@ export async function deliverFeishuReply(deps, input) {
             input,
             anchor,
             plan,
-            card: buildQuestionnaireCard(input.questionnaire),
+            card: buildQuestionnaireCard(input.questionnaire, deliveryCardBotName(deps, input.questionnaire.requester?.agentName)),
             request: input.questionnaire,
             result,
             kind: 'questionnaire',
@@ -147,7 +153,7 @@ export async function deliverFeishuReply(deps, input) {
             input,
             anchor,
             plan,
-            card: buildReplyCard(cardText),
+            card: buildReplyCard(cardText, { botName: deliveryCardBotName(deps) }),
             result,
             kind: 'reply',
         });
@@ -300,7 +306,7 @@ async function settleSupersededCard(deps, plan) {
     if (!settleMessageId)
         return;
     try {
-        await deps.sender.patchCard(settleMessageId, buildReplyCard(SUPERSEDED_CARD_TEXT));
+        await deps.sender.patchCard(settleMessageId, buildReplyCard(SUPERSEDED_CARD_TEXT, { botName: deliveryCardBotName(deps) }));
         logger.info({
             decision: 'settled_superseded_card',
             clientName: deps.clientName,
@@ -334,6 +340,13 @@ async function settleSupersededCard(deps, plan) {
  * be sent for that message. Best-effort — the entry is dropped either way,
  * because nothing will retry a card that is already stale.
  */
+function deliveryCardBotName(deps, agentName) {
+    return resolveFeishuCardBotName({
+        botName: deps.botName,
+        clientName: deps.clientName,
+        agentName,
+    });
+}
 export async function settleUnansweredFeishuCard(deps, ctx, kind = 'unanswered') {
     const inboundMessageId = ctx.sourceMessageId?.trim();
     const store = deps.pendingThinkingStore;
@@ -345,7 +358,7 @@ export async function settleUnansweredFeishuCard(deps, ctx, kind = 'unanswered')
     store.deleteCard(deps.clientName, inboundMessageId);
     const cardText = kind === 'answered' ? ANSWER_RECEIVED_CARD_TEXT : UNANSWERED_CARD_TEXT;
     try {
-        await deps.sender.patchCard(card.messageId, buildReplyCard(cardText));
+        await deps.sender.patchCard(card.messageId, buildReplyCard(cardText, { botName: deliveryCardBotName(deps) }));
         logger.info({
             decision: 'settled_unanswered_card',
             settleKind: kind,
@@ -449,9 +462,13 @@ function resolveDeliveryNowMs(deps) {
 }
 /**
  * Feishu card PATCHes trigger no OS notification. When an original thinking
- * placeholder card is patched in place after >= 30 s for a real reply or
+ * placeholder card is patched in place after >= 3 min for a real reply or
  * questionnaire (never notices or empty/superseded settles), send one best-effort
  * text ping in-thread under the patched card so main chat streams stay uncluttered.
+ *
+ * The switch itself is resolved by {@link resolvePatchReminderEnabled}: an
+ * explicit user choice wins, and only an unset one falls back to the per-agent
+ * default (coordinator off, everyone else on).
  */
 async function maybeSendLongTurnPatchReminder(scope) {
     const { deps, input, plan, kind } = scope;
@@ -460,6 +477,30 @@ async function maybeSendLongTurnPatchReminder(scope) {
     const elapsedMs = resolveDeliveryNowMs(deps) - plan.cardCreatedAtMs;
     if (elapsedMs < FEISHU_PATCH_REMINDER_THRESHOLD_MS)
         return;
+    let explicit;
+    try {
+        explicit = await deps.resolvePatchReminderEnabled?.();
+    }
+    catch {
+        explicit = undefined;
+    }
+    const enabled = typeof explicit === 'boolean'
+        ? explicit
+        : !(isCoordinatorFeishuChannel({
+            botName: deps.botName,
+            clientName: deps.clientName,
+            agentName: input.questionnaire?.requester?.agentName,
+        }));
+    if (!enabled) {
+        logger.info({
+            clientName: deps.clientName,
+            chatId: input.ctx.chatId,
+            cardMessageId: plan.messageId,
+            kind,
+            elapsedMs,
+        }, 'Feishu long-turn patch reminder skipped (disabled)');
+        return;
+    }
     const reminderText = buildPatchReminderText(input.ctx, kind);
     const thread = { replyToMessageId: plan.messageId, inThread: true };
     try {

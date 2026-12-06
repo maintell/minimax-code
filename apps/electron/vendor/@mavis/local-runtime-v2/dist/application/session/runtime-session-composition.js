@@ -5,6 +5,7 @@ import { createTaskSuggestionService } from './task-suggestion-application.js';
 import { isLocalSourceProvenanceEnabled, resolveEffectivePtc } from '@mavis/config';
 import { incrementMetric } from '@mavis/shared/local-runtime-logging/metrics';
 import { BUNNY_LIBRARY_ROOT_AGENTS, projectBunnyGreetingOrigin, bunnyTaskHistoryObserver, } from '../../service/bunny/index.js';
+import { initializeBunnySpaceReview } from '../../service/write-review/index.js';
 import { CUSTOM_PROVIDER_ID_PREFIX, ModelAccessRelist, initializeModelSystem, freezeManagedQueueModel, resolveRequestedSessionModel, LocalModelProviderError, resolveBuiltinAgentModelGroup, previewAgentModelSelection, resolveEffectiveAgentModelSelection, AgentModelSelectionError, } from '../../service/model-system/index.js';
 import { createSessionSystemPinBridge, initializePinService, } from '../../service/pin/index.js';
 import { ArtifactLibraryService, createAssignmentTaskRepository, createCanonicalRecoveryLoggerAdapter, initializeSessionSystem, QueueServiceError, } from '../../service/session-system/index.js';
@@ -19,7 +20,7 @@ import { withQuotaAutoResumeProduct } from './quota-auto-resume-product.js';
 import { createRuntimeGoalPort } from './runtime-goal-port.js';
 import { createSkillUsageExtension, SkillUsageStore } from '../../service/skill/index.js';
 import { initializeGoalService, isGoalVerifierChildSession, } from '../../service/goal/index.js';
-import { createApplicationFactPorts, createCommittedModelProviderSessionPort, } from './fact-ports.js';
+import { createApplicationFactPorts, createCommittedModelProviderSessionPort, modelRepairRecords, } from './fact-ports.js';
 import { createSessionToolCallModePolicy } from './session-tool-call-mode-policy.js';
 import { createPinnedAgentLookup } from './pin-agent-lookup.js';
 import { ModelProviderApplication } from './model-provider-application.js';
@@ -155,7 +156,7 @@ export function createProductionSessionComposition(input) {
     input.compatibility.bindSessionPinReader((sessionId) => pinService.isSessionPinned(sessionId));
     preparation.bindSessionModelRepair({
         ownsModelDefaults: bunnyRootOwnsModelDefaults,
-        ...createSessionModelRepair(sessionSystem.sessions.records, input.logger, modelUpdatedFactSink(facts)),
+        ...createSessionModelRepair(modelRepairRecords(sessionSystem.sessions.records), input.logger, modelUpdatedFactSink(facts)),
     });
     preparation.bindTaskSessionBindings(sessionSystem.sessions.records);
     preparation.bindCoordinatorScope(coordinatorSessionScope(sessionSystem.coordinatorOwnership));
@@ -292,7 +293,12 @@ function bunnyStoreRepositories(input) {
             // Bunny's task events are counted in its assignment metrics as they are written.
             historyWritten: bunnyTaskHistoryObserver(input.runtimeOwnerKind, input.metrics, input.db),
         }),
-        artifactLibrary: new ArtifactLibraryService(input.db, input.bunnyDb, input.dataDir, BUNNY_LIBRARY_ROOT_AGENTS),
+        // context.md and an item's name and goal are replayed into later turns, so each is reviewed
+        // before the write, under its own scene; the gates log a degraded (fail-open) review.
+        artifactLibrary: new ArtifactLibraryService(input.db, input.bunnyDb, input.dataDir, {
+            rootAgents: BUNNY_LIBRARY_ROOT_AGENTS,
+            ...initializeBunnySpaceReview({ review: input.safety }),
+        }),
     };
 }
 /** The skill catalog window logs its starts and resyncs through the builder's logger. */
@@ -313,7 +319,6 @@ function composeAdvisorProduct(product, input, owners) {
                 throw new Error('Session system is unavailable for the advisor tool.');
             return {
                 getExecutionSnapshot: (sessionId) => owner.sessions.execution.getExecutionSnapshot(sessionId),
-                recordUsage: (record) => owner.usage.projector.record(record),
             };
         },
         // The same Files API wiring as the Turn executor's requests.

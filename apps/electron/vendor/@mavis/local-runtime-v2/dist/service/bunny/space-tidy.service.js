@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { Type } from '@sinclair/typebox';
 import { createConsolidationWorkdirTools, } from '../memory-system/index.js';
 import { SPACE_CONTEXT_LOCKED_SECTIONS, SPACE_CONTEXT_SUMMARY_SOFT_LIMIT, parseSpaceContext, spaceContextLockedSection, spaceContextNeedsTidy, spaceContextSections, validateSpaceContextSummary, } from '../session-system/index.js';
+import { WriteReviewBlockedError } from '../write-review/index.js';
 /** The first retry waits a minute, doubling per failure up to an hour (in memory, per process). */
 const BACKOFF_BASE_MS = 60_000;
 const BACKOFF_MAX_MS = 3600_000;
@@ -31,6 +32,12 @@ export class BunnySpaceTidyService {
     failures = 0;
     lastPassMs = 0;
     running = false;
+    /**
+     * Spaces whose tidied summary the write review refused, by the revision it was refused at
+     * (in memory, per process). The same summary would give the model the same input, so the
+     * space is not tidied again until Bunny or the user changes it.
+     */
+    reviewRefused = new Map();
     constructor(options) {
         this.options = options;
         this.nowMs = options.nowMs ?? Date.now;
@@ -85,12 +92,14 @@ export class BunnySpaceTidyService {
     }
     /**
      * The spaces past the soft limit, longest first. A space whose locked sections alone reach
-     * the soft limit cannot be tidied under it and is skipped.
+     * the soft limit cannot be tidied under it and is skipped, and so is one the write review
+     * refused at its current revision.
      */
     targets() {
         return this.options.spaces
             .list()
             .filter((space) => spaceContextNeedsTidy(space.summary))
+            .filter((space) => this.reviewRefused.get(space.id) !== space.revision)
             .filter((space) => lockedLength(space.summary) < SPACE_CONTEXT_SUMMARY_SOFT_LIMIT)
             .sort((a, b) => b.summary.length - a.summary.length)
             .slice(0, SPACES_PER_RUN);
@@ -129,7 +138,10 @@ export class BunnySpaceTidyService {
                 });
             }
             catch (error) {
-                // A stale revision or a failed check: this space waits for the next window.
+                // A stale revision or a failed check: this space waits for the next window. A review
+                // refusal waits for the summary to change, since rerunning the model would only repeat it.
+                if (error instanceof WriteReviewBlockedError)
+                    this.reviewRefused.set(target.id, target.revision);
                 this.options.warn(error);
                 return 'left';
             }

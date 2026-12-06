@@ -60,19 +60,37 @@ function reminderSpans(text, range) {
         ...inner.filter((span) => span !== undefined),
     ];
 }
+/** The file headings of a review target: the single list, or the lists grouped by role. */
+const REVIEW_FILE_HEADINGS = ['交付的文件：', '交付物：', '证据：', '未标角色：'];
+/** The first file heading inside the block, whichever form the block was written in. */
+function firstFileHeading(text, range) {
+    return REVIEW_FILE_HEADINGS.map((heading) => ({
+        heading,
+        at: text.indexOf(`\n${heading}`, range[0]),
+    }))
+        .filter(({ at }) => at >= 0 && at < range[1])
+        .sort((a, b) => a.at - b.at)[0]?.heading;
+}
 function reviewSpans(text, range) {
     const labels = [
         '\n完成标准：',
         '\n最终回复：',
-        '\n交付的文件：',
+        ...REVIEW_FILE_HEADINGS.map((heading) => `\n${heading}`),
         '\n用户引用与选区',
         `\n${REVIEW_CLOSE}`,
     ];
+    const files = firstFileHeading(text, range);
     const inner = [
         section(text, 'review-goal', '目标：', { range, stops: ['\n'] }),
         section(text, 'review-criteria', '完成标准：', { range, stops: labels }),
         section(text, 'review-final-reply', '最终回复：', { range, stops: labels }),
-        section(text, 'review-files', '交付的文件：', { range, stops: labels }),
+        // The grouped lists form one span: they are one piece of the block, as the single list was.
+        files
+            ? section(text, 'review-files', files, {
+                range,
+                stops: ['\n用户引用与选区', `\n${REVIEW_CLOSE}`],
+            })
+            : undefined,
     ];
     return [
         { kind: 'review-target', start: range[0], end: range[1] },

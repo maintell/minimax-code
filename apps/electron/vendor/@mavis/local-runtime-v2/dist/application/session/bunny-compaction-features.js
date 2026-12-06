@@ -3,8 +3,8 @@ import { renderTaskSnapshot, } from '../../service/assignment/index.js';
 import {} from '../../service/bunny/index.js';
 import { shadowShownTime } from '../../service/bunny-shadow/index.js';
 import { indexedAttachmentAssetId, spaceContextExcerpt, } from '../../service/session-system/index.js';
-import { defaultSegmentRecordFacts, isStateDeltaMessage, resolveMessageAuthorship, } from '../../service/turn-system/index.js';
-import { isInjectedWorkingStateEntry, } from '../../service/working-state/index.js';
+import { defaultSegmentRecordFacts, isStateDeltaMessage, LEDGER_REVIEW_REFUSED, resolveMessageAuthorship, } from '../../service/turn-system/index.js';
+import { isInjectedWorkingStateEntry, WORKING_STATE_REVIEW_DROP, } from '../../service/working-state/index.js';
 /**
  * The Bunny features segment compaction reads and writes (spec 9, 11.7, 12.9,
  * 15.2): the working-state ledger, the delta-block test, the
@@ -13,7 +13,7 @@ import { isInjectedWorkingStateEntry, } from '../../service/working-state/index.
  */
 export function createBunnyCompactionFeatures(input) {
     return {
-        ledger: workingStateLedger(input.workingState, input.nowMs),
+        ledger: workingStateLedger(input.workingState, input.nowMs, input.isMainConversation),
         deltaBlocks: { isDeltaBlock: isStateDeltaMessage },
         status: taskStateSnapshot({ ...input, shownTime: shadowShownTime(input.nowMs) }),
         spaces: spaceHighlights(input),
@@ -107,14 +107,16 @@ function classifyByProducer(row, content) {
  * The working-state ledger; its own header rendering and handoff marks (13.4, 11.7).
  * @internal Exported only for focused tests.
  */
-export function workingStateLedger(service, nowMs) {
+export function workingStateLedger(service, nowMs, isMainConversation) {
     const injected = (entries) => entries.filter((entry) => isInjectedWorkingStateEntry(entry, nowMs())).map(ledgerView);
     return {
         readRevision: async () => String(service.revision()),
         listEntries: async () => injected(service.list()),
         listWrittenNotInHeader: async () => injected(service.pendingHandoffEntries()),
         applyCompactorDelta: async (input) => applyLedgerDelta(service, input),
-        markInHeader: async (_sessionId, entryIds) => service.markInHandoff(entryIds),
+        // The ledger is shared by every Bunny root conversation; only a header of the main one
+        // replaces what that conversation's history carries.
+        markInHeader: async (sessionId, entryIds) => service.markInHandoff(entryIds, { clearWithdrawn: await isMainConversation(sessionId) }),
         renderHeader: async (_sessionId, budgetTokens) => {
             const section = service.renderHeader(budgetTokens);
             return { text: section.text, entryIds: section.entryIds, truncated: section.truncated };
@@ -136,16 +138,23 @@ function ledgerView(entry) {
  * One ledger transaction per compaction. The ledger forms operation IDs from the
  * batch ID and the operation's position, so every operation keeps its position:
  * one that cannot apply is passed on in a form the ledger drops with a reason.
+ *
+ * The ledger service reviews the stored text before its transaction, as it does for every
+ * other writer, and drops a refused operation in place with `content-review`.
  */
-function applyLedgerDelta(service, input) {
-    const result = service.applyCompactorDelta({
+async function applyLedgerDelta(service, input) {
+    const result = await service.applyCompactorDelta({
         batchId: input.batchId,
         sessionId: input.sessionId,
         coveredMessageIds: input.coveredMessageIds,
         baseRevision: Number(input.expectedRevision),
         operations: input.operations.map((operation) => toWorkingStateOperation(service, operation)),
     });
-    const dropped = new Map(result.drops.map((drop) => [drop.index, drop.reason]));
+    // The two layers name a review refusal separately; this is where one becomes the other.
+    const dropped = new Map(result.drops.map((drop) => [
+        drop.index,
+        drop.reason === WORKING_STATE_REVIEW_DROP ? LEDGER_REVIEW_REFUSED : drop.reason,
+    ]));
     return {
         applied: input.operations
             .filter((_operation, index) => !dropped.has(index))

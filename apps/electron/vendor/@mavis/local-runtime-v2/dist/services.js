@@ -32,17 +32,15 @@ import { initializeManagedContentSafetyService, } from './service/content-safety
 import { composeMergeRequestServices } from './application/session/merge-request-composition.js';
 import { bindSessionMediaNodeBinding } from './application/session/media-node-binding-composition.js';
 import { hasActiveCronSessionOwner } from './service/cron/index.js';
-import { bunnyCompositionOptions, composeBunnyUnlessUnavailable, } from './application/session/bunny-availability.js';
+import { bunnyCompositionOptions, composeBunnyReplayServices, composeBunnyUnlessUnavailable, } from './application/session/bunny-availability.js';
 import { bindLateBunnyOwners } from './application/session/bunny-composition.js';
+import { bunnyClosedTaskFilesFor } from './application/session/bunny-closed-task-files.js';
 import { withToolSettingsSignal } from './application/session/assignment-snapshot-product.js';
 import { composeDesktopToolOwners } from './service/desktop-agent-tools/index.js';
 import { bindRuntimeServicePromptLifecycle, withRuntimePromptSupportRollback, } from './service/prompt-config/index.js';
 import { createRuntimePromptSessionSupport } from './application/session/runtime-prompt-support.js';
 import { createRuntimeInspector } from './service/llm-context-inspector/index.js';
 import { createBuiltinCoordinatorAgents } from './application/agent/agent-surface-policy.js';
-import { composeBunnyVariant } from './service/bunny-variant/index.js';
-import { composeBunnyShadow, createBunnyShadowGate } from './service/bunny-shadow/index.js';
-import { composeBunnyFirstStep } from './service/bunny-first-step/index.js';
 import { bindBunnyStateHistory } from './service/bunny-state-history/index.js';
 import { bindBunnyStepSnapshots } from './service/bunny-step-snapshot/index.js';
 import { initializeRuntimeMemoryV2System } from './service/memory-system/index.js';
@@ -99,17 +97,6 @@ export async function createRuntimeServices(creation) {
         throw error;
     }
 }
-/**
- * The replay engine, 「先看第一步」 and 影子 Bunny with the gate of their routes. The runtime config
- * is read for production parity, which closes 影子 Bunny like a production build.
- */
-function composeBunnyReplayServices(input) {
-    return {
-        ...composeBunnyFirstStep({ ...input, bunnyVariant: composeBunnyVariant(input).bunnyVariant }),
-        ...composeBunnyShadow(input),
-        bunnyShadowGate: createBunnyShadowGate(input.config),
-    };
-}
 /** Bunny's state history and step snapshots; each only records in the builds its gate opens. */
 function bindBunnyCaptures(options, config, nowMs) {
     const input = {
@@ -158,6 +145,7 @@ async function composeRuntimeServices(creation, safety, hookPermissions, modelAc
         preparation,
         nowMs,
         bunnyState: lateBunny.state,
+        safety,
         listModels: () => modelProviderApplication.list(),
     }, workspace.file, () => closeRuntimeOwners(sessionClio, owners.miniAppComposition, goal, quotaAutoResume), lateBunny.bind);
     const { services: userApplications, launchpad, refreshMiniAppSuggestionAccount, } = createRuntimeUserApplications({
@@ -393,7 +381,11 @@ function bindRuntimeServiceLifecycles({ prepared, owners, workspace, bunny, acce
         reportFailure: options.compatibility.agentHost.executor.reportFailure,
         bindConversation: bindGoalConversation(goal, options, owners.runtimeConversation),
         ...withQuotaAutoResumeStartupRecovery(quotaAutoResume, startupRecoveryInputs(goal, options, owners.runtimeConversation)),
-        recoverAssignments: bunny.recoverAssignments,
+        recoverAssignments: async (signal) => {
+            await bunny.recoverAssignments(signal);
+            if (!signal.aborted)
+                await options.prepared.backgroundTasks.recoverClosedTaskDelivery(signal);
+        },
         shutdownConversation: () => options.compatibility.conversation.shutdown(),
         closeHarness: async () => owners.turnSystem.closeHarness?.(),
         closeTitles: () => closeRuntimeTitles(sessionSystem.titles, owners.sessionApplications.root.archiveTitle),
@@ -651,6 +643,7 @@ async function initializePromptBoundRuntimeServiceOwners(input) {
             channelWire: input.options.compatibility.channelWire,
             messages: input.sessionSystem.messages.repository,
             sessions: input.sessionSystem.sessions.repository,
+            closedTaskFiles: bunnyClosedTaskFilesFor(input.sessionSystem, input.options.db),
         });
         const queryCollapseKeys = createQueryCollapseKeyResolver({
             state: input.sessionSystem.queryCollapse.state,

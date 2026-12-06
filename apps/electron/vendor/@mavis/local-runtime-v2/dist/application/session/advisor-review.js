@@ -146,8 +146,8 @@ function createAdvisorReviewHook(dependencies, turn, review, seen) {
             signal: input.signal,
             material: requestMaterial(input, input.messages, binding),
             systemPrompt: midWorkReviewPrompt,
+            review: { kind: 'proactive', steps },
         });
-        logSettled(dependencies, turn, { steps, outcome: settlement.outcome, durationMs }, 'proactive');
         const settled = settleReview(turn, input, settlement, { steps, timestamp: nowMs() });
         await row.settle({ view: settled.view, settlement, durationMs });
         if (!settled.message)
@@ -182,8 +182,8 @@ function createFinalReviewHook(dependencies, turn, binding, seen) {
             signal: input.signal,
             material: requestMaterial(request, messages, binding),
             systemPrompt: finalReviewPrompt,
+            review: { kind: 'final', steps },
         });
-        logSettled(dependencies, turn, { steps, outcome: settlement.outcome, durationMs }, 'final');
         const view = isStopped(settlement) ? stoppedView(settlement.outcome) : reviewView(settlement);
         await row.settle({ view, settlement, durationMs });
         if (view.failed || view.outcome === 'no_concerns')
@@ -208,15 +208,6 @@ function finalReviewSteps(input) {
     if (goalCompleted)
         return undefined;
     return steps >= 1 || compacted ? steps + 1 : undefined;
-}
-function logSettled(dependencies, turn, facts, kind) {
-    dependencies.logger?.info?.({
-        session_id: turn.sessionId,
-        turn_id: turn.turnId,
-        steps: facts.steps,
-        outcome: facts.outcome,
-        duration_ms: facts.durationMs,
-    }, `[advisor] ${kind} review settled`);
 }
 /**
  * Whether a review of the largest size real advice can take fits the request, asked before the
@@ -333,6 +324,7 @@ async function consult(dependencies, turn, request) {
             material: request.material,
             signal,
             systemPrompt: request.systemPrompt,
+            review: request.review,
         });
     }
     finally {

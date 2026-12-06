@@ -1,29 +1,41 @@
 import { deriveMediaKind, inferAssetMimeType } from '@mavis/shared';
-import { getCloudDriveNodeId, isCommitIdTransportId } from '@mavis/shared/asset-markup';
+import { getCloudDriveNodeId, isCommitIdTransportId, isHttpUrl, } from '@mavis/shared/asset-markup';
 import { DriveNodeSource, DriveNodeType } from '@mavis/thrift-gen/generated/desktop-service/types';
-export function toDriveNode(sessionId, file) {
+/**
+ * One session file as a drive node. `role` is set for Bunny's work only. A delivered link is a
+ * `link` node whose CDN URL is the link itself.
+ */
+export function toDriveNode(sessionId, file, role) {
     const metadata = parseAssetMetadata(file.dataJson);
-    const driveNodeId = getCloudDriveNodeId({
-        path: file.path,
-        ...(metadata.driveNodeId ? { driveNodeId: metadata.driveNodeId } : {}),
-        ...(metadata.artifactId ? { artifactId: metadata.artifactId } : {}),
-    });
+    const driveNodeId = getCloudDriveNodeId({ path: file.path, ...metadata });
     const name = file.name?.trim() || fileBasename(file.path);
-    const assetType = file.assetType ?? undefined;
     return {
         nodeId: driveNodeId ?? (isCommitIdTransportId(file.path) ? file.path.slice(10) : ''),
         nodeType: DriveNodeType.File,
         parentId: '',
         name,
-        fileExt: fileExtension(file.name || '') || fileExtension(file.path),
-        category: deriveCategory({ path: file.path, name, type: assetType }),
-        mimeType: inferAssetMimeType({ path: file.path, name, type: assetType }) ?? '',
-        cdnUrl: '',
+        ...kindFields(file, name),
         source: DriveNodeSource.AgentDeliverable,
         sessionId,
         createdAt: file.messageCreatedAtMs,
+        ...(file.firstDeliveredAtMs !== undefined
+            ? { firstDeliveredAtMs: file.firstDeliveredAtMs }
+            : {}),
         updatedAt: file.messageCreatedAtMs,
         path: file.path,
+        ...(role ? { artifactRole: role.role, artifactRoleSource: role.source } : {}),
+    };
+}
+/** A link is its own URL; a file is typed by its name and declared type. */
+function kindFields(file, name) {
+    if (isHttpUrl(file.path))
+        return { fileExt: '', category: 'link', mimeType: '', cdnUrl: file.path };
+    const type = file.assetType ?? undefined;
+    return {
+        fileExt: fileExtension(file.name || '') || fileExtension(file.path),
+        category: deriveCategory({ path: file.path, name, type }),
+        mimeType: inferAssetMimeType({ path: file.path, name, type }) ?? '',
+        cdnUrl: '',
     };
 }
 function deriveCategory(input) {

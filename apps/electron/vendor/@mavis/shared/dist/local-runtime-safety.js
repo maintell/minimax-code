@@ -8,6 +8,30 @@ export const SAFETY_SCENE = {
     AgentConfigAvatar: 'agent-config-avatar',
     CronTitle: 'cron-title',
     ProjectName: 'project-name',
+    /**
+     * Text Bunny writes into its own durable state. It is reviewed before the write, never after:
+     * once stored it is replayed into every later turn's prompt, so a verdict that only arrives at
+     * injection time leaves nobody able to rewrite it. Each write source has its own scene, and the
+     * transport maps each to a V2 code per field: 223/224 for an item's name and goal, 227 onwards
+     * for the rest.
+     */
+    /** The working-state ledger: Bunny's working_state writes and compactor writes. */
+    BunnyLedgerText: 'bunny-ledger-text',
+    /** A space's context.md, written by Bunny or by space tidying. */
+    BunnySpaceContext: 'bunny-space-context',
+    /** An item's name and goal when Bunny creates or edits the item; same codes as the dialog. */
+    BunnyItemName: 'bunny-item-name',
+    BunnyItemGoal: 'bunny-item-goal',
+    /** A dispatched task's title, content, done_when and user_words. */
+    BunnyTaskDispatch: 'bunny-task-dispatch',
+    /** The closing summary Bunny writes for a task. */
+    BunnyTaskSummary: 'bunny-task-summary',
+    /** The reason Bunny gives when cancelling a task. */
+    BunnyTaskCancelReason: 'bunny-task-cancel-reason',
+    /** The report summary stored from a task's report. */
+    BunnyTaskReport: 'bunny-task-report',
+    /** A review verdict's summary, raw text and evidence. */
+    BunnyReviewConclusion: 'bunny-review-conclusion',
     UserInput: 300,
 };
 export function reviewBlocks(result) {

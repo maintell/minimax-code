@@ -10,6 +10,7 @@ export class DesktopBunnyServiceBase extends DesktopMergeRequestServiceBase {
     listAgentAssignments = () => this.unimplementedGeneratedMethod('listAgentAssignments');
     setAssignmentCompletion = () => this.unimplementedGeneratedMethod('setAssignmentCompletion');
     setBunnyPermissionMode = () => this.unimplementedGeneratedMethod('setBunnyPermissionMode');
+    setBunnyModelPreset = () => this.unimplementedGeneratedMethod('setBunnyModelPreset');
     setBunnyTaskModel = () => this.unimplementedGeneratedMethod('setBunnyTaskModel');
     listBunnyBackups = () => this.unimplementedGeneratedMethod('listBunnyBackups');
     restoreBunnyBackup = () => this.unimplementedGeneratedMethod('restoreBunnyBackup');

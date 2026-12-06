@@ -2,12 +2,10 @@ import { logger } from '@mavis/shared/local-runtime-logging/logger';
 /**
  * Process-local delivery suppression for the user-stop cascade.
  *
- * Deliberately in-memory only (zero schema change): a stop is a live user
- * action, and everything it suppresses is either already terminal-but-undelivered
- * (the next turn's background reminder reports it) or still running in THIS
- * process. After a crash both are gone, and delivery is only ever scheduled at
- * the moment a task turns terminal, so nothing is re-delivered on startup —
- * restart behaviour is exactly today's.
+ * The window and target set close the race with live delivery. The stop paths
+ * also persist `deliveryDeferred` after accepting a stop or when handling an already
+ * terminal target, so startup recovery does not wake it after a restart. Its
+ * output remains unread for the next user-driven Turn.
  *
  * Two independent gates, because they answer different questions:
  *  - session window: "a stop for this Session is mid-flight, we do not yet know

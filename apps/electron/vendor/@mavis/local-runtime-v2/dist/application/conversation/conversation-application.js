@@ -1,10 +1,10 @@
 import { toUserModelSelection } from './model-selection.js';
 import { TurnContinuationState as TurnContinuationStateView } from '@mavis/thrift-gen/generated/desktop-service/types';
-import { normalizeAbortSource } from '@mavis/agent-core/pi-turn-runner';
 import { isServerOwnedTurnId } from '@mavis/shared/turn-identity';
 import { isSameSessionAgentName, QueueServiceError, } from '../../service/session-system/index.js';
 import { BunnyContextResetError, DEFAULT_RETRY_CONTINUATION_PROMPT, } from '../../service/turn-system/index.js';
 import { AttachmentRegistrationError, attachmentRegistrationResponse, materializeLocalAttachmentInputs, } from './attachment-registration.js';
+import { buildSessionAbortInput, prepareAbortSession, } from './turn-continuation-delivery.js';
 import { ApplicationError, turnAdmissionError } from './errors.js';
 import { outputContractField } from './output-contract.js';
 import { queueServiceApplicationError } from './queue-service-error.js';
@@ -97,16 +97,13 @@ export class ConversationApplication {
         return this.reviewGateError(req);
     }
     /**
-     * Slash Review admission checks. v1 enforced both in `routes/sessions.ts`
-     * before the turn was admitted; the Agent owner cutover retired that route,
-     * so they live here now.
+     * Slash Review admission check. v1 enforced it in `routes/sessions.ts` before
+     * the turn was admitted; the Agent owner cutover retired that route, so it
+     * lives here now.
      */
-    async reviewGateError(req) {
-        const error = await this.reviewAdmissionError(req);
+    reviewGateError(req) {
+        const error = reviewAdmissionError(req);
         return error ? streamOpenError(error.status, error.key, error.message) : undefined;
-    }
-    async reviewAdmissionError(req) {
-        return reviewAdmissionError(req, (id) => this.options.sessionReader.find(id));
     }
     async resumeSession(_ctx, req) {
         return this.withSessionLifecycle('resume', async () => {
@@ -212,7 +209,7 @@ export class ConversationApplication {
         };
     }
     async abortSession(_ctx, req) {
-        const abortSource = normalizeAbortSource(req.reason);
+        const prepared = prepareAbortSession(req);
         // A user stop lands when its Goal pause has run: the Goal is paused and the
         // stop cascade owns the background work, even while the Turn still closes.
         let stopLanded = false;
@@ -225,25 +222,18 @@ export class ConversationApplication {
                 // pause a Goal that the other Runtime is still driving. Archiving differs
                 // on purpose (SessionLifecycleApplication.pauseActiveGoalForArchive): it
                 // ends the Session for the user, so it pauses the Goal whoever runs it.
-                if (abortSource === 'session_leave')
+                if (prepared.abortSource === 'session_leave')
                     return { status: 'not-running' };
                 throw turnOwnedByOtherRuntimeError();
             }
-            return this.options.turn.abort({
-                sessionId: req.id,
-                ...(req.turnId ? { turnId: req.turnId } : {}),
-                reason: req.reason ?? 'user',
-                ...(abortSource === 'user_stop' || abortSource === 'session_leave'
-                    ? {
-                        // Leaving a conversation pauses its Goal exactly like an explicit
-                        // stop; only `user_stop` additionally cascades into background work.
-                        onAccepted: async () => {
-                            await this.pauseActiveGoalForAbort(req.id);
-                            stopLanded = true;
-                        },
-                    }
-                    : {}),
-            });
+            return this.options.turn.abort(buildSessionAbortInput({
+                req,
+                prepared,
+                onAcceptedGoalPause: async () => {
+                    await this.pauseActiveGoalForAbort(req.id);
+                    stopLanded = true;
+                },
+            }));
         });
         if (result.status === 'aborted' ||
             result.status === 'released' ||
@@ -289,7 +279,7 @@ export class ConversationApplication {
         }
     }
     async enqueueMessage(ctx, req) {
-        const reviewError = await this.reviewAdmissionError(req);
+        const reviewError = reviewAdmissionError(req);
         if (reviewError)
             throw reviewError;
         let result;
@@ -730,15 +720,15 @@ function streamWireOptions(req) {
         ? {}
         : { toolResultInlineBytes: req.toolResultInlineBytes };
 }
-export async function reviewAdmissionError(req, findSession) {
+/**
+ * The conversation's create-time app mode does not gate Review: the client offers `/review`
+ * by the current global mode, and the Review child Session always runs in coding mode.
+ */
+export function reviewAdmissionError(req) {
     if (!req.reviewRequest)
         return undefined;
     if (req.reviewRequest.scope !== 'local_changes') {
         return new ApplicationError(400, 'local_review_scope_unsupported', 'Only reviewRequest.scope="local_changes" is supported.');
-    }
-    const session = await findSession(req.id);
-    if (session && (session.appMode ?? 'coding') !== 'coding') {
-        return new ApplicationError(400, 'local_review_coding_mode_required', 'Built-in code review is only available in coding mode.');
     }
     return undefined;
 }

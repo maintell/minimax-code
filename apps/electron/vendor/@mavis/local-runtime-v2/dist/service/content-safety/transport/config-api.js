@@ -1,18 +1,23 @@
-import { SAFETY_CHECK_V2_SCENE, SafetyCheckV2Error } from '@mavis/shared/safety-check-v2';
+import { SAFETY_CHECK_V2_SCENE, SafetyCheckV2Error, } from '@mavis/shared/safety-check-v2';
 import { SAFETY_SCENE } from '../contracts.js';
 import { callLocalSafetyCheckV2 } from './api-v2.js';
 import { uploadAvatarForSafety } from './avatar-upload.js';
-/** Agent 配置和定时任务标题只接受明确 Allow，Guide/Replace 不得改写后放行。 */
+/**
+ * Agent 配置、定时任务标题和项目名只接受明确 Allow，Guide/Replace 不得改写后放行。
+ * Bunny 写入场景按用户决定（2026-11-30 16:32）只有 Reject 拒绝：Allow、Guide、Replace 都照原文写入。
+ */
 export async function reviewConfigV2(input) {
     if (!input.content.trim())
         return { pass: true };
     try {
         const request = await configRequest(input);
         const result = await callLocalSafetyCheckV2({ ...input, request });
+        const pass = result.action === 'allow' ||
+            (isBunnyWriteScene(input.scene) && bunnyWritePasses(result.action));
         return {
-            pass: result.action === 'allow',
+            pass,
             action: result.action,
-            ...(result.action !== 'allow' ? { errorKind: 'rejected' } : {}),
+            ...(pass ? {} : { errorKind: 'rejected' }),
         };
     }
     catch (error) {
@@ -41,7 +46,42 @@ async function configRequest(input) {
         case SAFETY_SCENE.AgentConfigAvatar:
             return { scene: SAFETY_CHECK_V2_SCENE.AgentConfigAvatar, ...(await avatarReference(input)) };
         default:
-            throw new Error('Unsupported config safety scene');
+            return bunnyRequest(input);
     }
+}
+// One wire code per field, whoever writes it: an item's name and goal share the dialog's codes.
+// A Guide or Replace verdict still writes the text as is; only Reject refuses it.
+const BUNNY_WIRE_SCENE = {
+    [SAFETY_SCENE.BunnyLedgerText]: SAFETY_CHECK_V2_SCENE.BunnyLedger,
+    [SAFETY_SCENE.BunnySpaceContext]: SAFETY_CHECK_V2_SCENE.BunnySpaceContext,
+    [SAFETY_SCENE.BunnyItemName]: SAFETY_CHECK_V2_SCENE.BunnyItemName,
+    [SAFETY_SCENE.BunnyItemGoal]: SAFETY_CHECK_V2_SCENE.BunnyItemGoal,
+    [SAFETY_SCENE.BunnyTaskDispatch]: SAFETY_CHECK_V2_SCENE.BunnyTaskDispatch,
+    [SAFETY_SCENE.BunnyTaskSummary]: SAFETY_CHECK_V2_SCENE.BunnyTaskSummary,
+    [SAFETY_SCENE.BunnyTaskCancelReason]: SAFETY_CHECK_V2_SCENE.BunnyTaskCancelReason,
+    [SAFETY_SCENE.BunnyTaskReport]: SAFETY_CHECK_V2_SCENE.BunnyTaskReport,
+    [SAFETY_SCENE.BunnyReviewConclusion]: SAFETY_CHECK_V2_SCENE.BunnyReviewConclusion,
+};
+function isBunnyWriteScene(scene) {
+    return typeof scene === 'string' && Object.hasOwn(BUNNY_WIRE_SCENE, scene);
+}
+const BUNNY_WIRE_CODES = new Set(Object.values(BUNNY_WIRE_SCENE));
+/**
+ * Whether a V2 wire code belongs to a Bunny write, such as the item dialog's 223/224 that the UI
+ * sends straight to `POST /content/text`. Those take the same lenient verdict as the runtime's
+ * Bunny writes, so a dialog save and a tool write of the same field never disagree.
+ */
+export function isBunnyWireScene(scene) {
+    return BUNNY_WIRE_CODES.has(scene);
+}
+/** A Bunny write keeps its original text unless the verdict is Reject (user decision 11-30 16:32). */
+export function bunnyWritePasses(action) {
+    return action !== 'reject';
+}
+function bunnyRequest(input) {
+    const scene = typeof input.scene === 'string' ? BUNNY_WIRE_SCENE[input.scene] : undefined;
+    if (scene === undefined)
+        throw new Error('Unsupported config safety scene');
+    return { scene: scene, content_text: input.content };
 }
 //# sourceMappingURL=config-api.js.map

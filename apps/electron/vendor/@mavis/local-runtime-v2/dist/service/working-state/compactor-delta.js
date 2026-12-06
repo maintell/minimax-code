@@ -1,7 +1,7 @@
 import { and, eq, inArray } from 'drizzle-orm';
 import { messageRows } from '../../infra/db/schema/messages.js';
 import { bunnyWorkingStateEntries as workingStateEntries, bunnyWorkingStateEvents as workingStateEvents, } from '../../infra/db/schema/bunny-store.js';
-import { WorkingStateError, } from './contracts.js';
+import { WORKING_STATE_REVIEW_DROP, WorkingStateError, } from './contracts.js';
 import { closeNoteText, requireKnownSpace, toWorkingStateEntry, workingStateCloseReason, workingStateKind, workingStateScope, workingStateText, } from './entries.js';
 class Drop extends Error {
     reason;
@@ -19,6 +19,68 @@ function validated(read) {
             throw new Drop('invalid');
         throw error;
     }
+}
+/** An add's kind and the texts it stores, normalized exactly as they are written. */
+function storedAddFields(operation) {
+    const kind = workingStateKind(operation.kind);
+    return {
+        kind,
+        text: workingStateText(operation.text),
+        // Only a correction keeps its rejected wording; any other kind stores none.
+        replaces: operation.replaces && kind === 'correction'
+            ? workingStateText(operation.replaces, 'replaces')
+            : null,
+    };
+}
+/**
+ * The texts an operation would store, from the same normalization the write uses, so the
+ * pre-write review sees exactly what lands. An operation that would be invalid stores nothing
+ * and is left for the write to drop as `invalid`.
+ */
+export function compactorStoredTexts(operation) {
+    try {
+        if (operation.op === 'close') {
+            const note = closeNoteText(operation.note);
+            return note === null ? [] : [note];
+        }
+        const { text, replaces } = storedAddFields(operation);
+        return replaces === null ? [text] : [text, replaces];
+    }
+    catch (error) {
+        if (error instanceof WorkingStateError)
+            return [];
+        throw error;
+    }
+}
+/** One compactor operation's replay identity: its batch ID and its position in the batch. */
+function compactorOperationId(batchId, index) {
+    return `${batchId}:${index}`;
+}
+/** The entry one written operation added or closed; undefined when it wrote nothing. */
+export function compactorOperationEntry(db, batchId, index) {
+    return db
+        .select({ entryId: workingStateEvents.entryId })
+        .from(workingStateEvents)
+        .where(eq(workingStateEvents.operationId, compactorOperationId(batchId, index)))
+        .get()?.entryId;
+}
+/**
+ * Positions of the batch that already have an event: an earlier call applied them, so a replay
+ * leaves them as written. The one definition of "already written", shared by the service (which
+ * skips their review) and the applier (which counts them as replayed inside the transaction).
+ */
+export function appliedCompactorOperations(db, input) {
+    const { batchId } = input;
+    if (typeof batchId !== 'string' || !input.operations.length)
+        return new Set();
+    const ids = input.operations.map((_operation, index) => compactorOperationId(batchId, index));
+    const seen = new Set(db
+        .select({ operationId: workingStateEvents.operationId })
+        .from(workingStateEvents)
+        .where(inArray(workingStateEvents.operationId, ids))
+        .all()
+        .map((row) => row.operationId));
+    return new Set(ids.flatMap((id, index) => (seen.has(id) ? [index] : [])));
 }
 /** Checks and writes the operations of one delta inside one transaction. */
 class DeltaApplier {
@@ -42,13 +104,6 @@ class DeltaApplier {
                 .map((row) => [row.messageId, row.atMs])
             : []);
     }
-    replayed(operationId) {
-        return Boolean(this.tx
-            .select({ seq: workingStateEvents.seq })
-            .from(workingStateEvents)
-            .where(eq(workingStateEvents.operationId, operationId))
-            .get());
-    }
     apply(operation, operationId) {
         if (operation.op === 'close')
             return this.close(operation, operationId);
@@ -64,7 +119,10 @@ class DeltaApplier {
         const row = id
             ? this.tx.select().from(workingStateEntries).where(eq(workingStateEntries.id, id)).get()
             : undefined;
-        if (!row || toWorkingStateEntry(row, this.writers.nowMs).status !== 'active')
+        // A hidden entry is no target: the compactor cannot close or replace what it cannot see.
+        if (!row ||
+            row.reviewHiddenAtMs !== null ||
+            toWorkingStateEntry(row, this.writers.nowMs).status !== 'active')
             throw new Drop('target-not-active');
         return row;
     }
@@ -78,15 +136,11 @@ class DeltaApplier {
     fields(operation) {
         const { nowMs } = this.writers;
         return validated(() => {
-            const kind = workingStateKind(operation.kind);
+            const stored = storedAddFields(operation);
             const expiresAtMs = operation.expiresAtMs;
             return {
-                kind,
-                scope: workingStateScope(kind, operation.scope),
-                text: workingStateText(operation.text),
-                replaces: operation.replaces && kind === 'correction'
-                    ? workingStateText(operation.replaces, 'replaces')
-                    : null,
+                ...stored,
+                scope: workingStateScope(stored.kind, operation.scope),
                 // A past or malformed expiry is dropped; the entry itself still stands.
                 expiresAtMs: expiresAtMs !== undefined && Number.isSafeInteger(expiresAtMs) && expiresAtMs > nowMs
                     ? expiresAtMs
@@ -129,20 +183,34 @@ class DeltaApplier {
  *   skipped and never reopens it;
  * - a close or a replacement must target an active entry.
  * An operation whose ID (batch ID + index) already has an event was applied by an earlier
- * call: it is counted as replayed and not written again.
+ * call: it is counted as replayed and not written again, before any review verdict is read.
  */
-export function applyWorkingStateDelta(tx, input, writers) {
-    if (typeof input.batchId !== 'string' || !input.batchId.trim())
+export function applyWorkingStateDelta(tx, input, writers, 
+/**
+ * Positions a pre-write content review refused. They are dropped in place rather than
+ * removed from `operations`, because each operation ID is formed from its position:
+ * filtering the array would renumber the rest and break replay identity.
+ */
+blocked = new Set()) {
+    const { batchId } = input;
+    if (typeof batchId !== 'string' || !batchId.trim())
         throw new WorkingStateError(400, 'INVALID_ARGUMENTS', 'batchId is required');
     const revisionChanged = writers.revision() !== input.baseRevision;
     const applier = new DeltaApplier(tx, input, writers);
+    const applied = appliedCompactorOperations(tx, input);
     let replayed = 0;
     const drops = [];
     const entryIds = [];
     input.operations.forEach((operation, index) => {
-        const operationId = `${input.batchId}:${index}`;
-        if (applier.replayed(operationId)) {
+        const operationId = compactorOperationId(batchId, index);
+        // Replay first: an operation an earlier call wrote stays written, whatever a review says now.
+        if (applied.has(index)) {
             replayed += 1;
+            return;
+        }
+        // Refused text keeps its position, so every other operation keeps the ID a replay expects.
+        if (blocked.has(index)) {
+            drops.push({ index, reason: WORKING_STATE_REVIEW_DROP });
             return;
         }
         try {
@@ -160,7 +228,6 @@ export function applyWorkingStateDelta(tx, input, writers) {
         written: entryIds.length,
         replayed,
         dropped: drops.length,
-        droppedAfterRevisionChange: revisionChanged ? drops.length : 0,
         drops,
         entryIds,
     };

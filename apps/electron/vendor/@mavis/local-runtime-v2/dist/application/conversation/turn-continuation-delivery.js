@@ -1,3 +1,4 @@
+import { normalizeAbortSource } from '@mavis/agent-core/pi-turn-runner';
 import { writeQueryCollapseView, } from '../../service/session-system/index.js';
 import {} from '../../service/turn-system/index.js';
 import { taskChildConcurrencyRejectionFor, taskChildResumeRejection, taskChildResumeRequestedTurnId, } from './task-child-resume-port.js';
@@ -77,5 +78,28 @@ async function completeAfterSettlement(completion, complete) {
     finally {
         complete();
     }
+}
+export function prepareAbortSession(req) {
+    const preflightInitiator = req.reason === 'model_switch' || req.reason === 'turn_continuation' ? req.reason : undefined;
+    const effectiveReason = req.reason ?? 'user';
+    return {
+        preflightInitiator,
+        effectiveReason,
+        abortSource: normalizeAbortSource(effectiveReason),
+    };
+}
+export function buildSessionAbortInput(input) {
+    const { req, prepared, onAcceptedGoalPause } = input;
+    const initiator = prepared.preflightInitiator;
+    const pausesGoal = prepared.abortSource === 'user_stop' || prepared.abortSource === 'session_leave';
+    return {
+        sessionId: req.id,
+        ...(req.turnId ? { turnId: req.turnId } : {}),
+        reason: prepared.effectiveReason,
+        ...(initiator ? { initiator } : {}),
+        // Leaving a conversation pauses its Goal exactly like an explicit
+        // stop; only `user_stop` additionally cascades into background work.
+        ...(pausesGoal ? { onAccepted: onAcceptedGoalPause } : {}),
+    };
 }
 //# sourceMappingURL=turn-continuation-delivery.js.map

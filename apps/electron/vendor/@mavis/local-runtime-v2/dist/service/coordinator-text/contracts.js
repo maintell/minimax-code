@@ -4,12 +4,10 @@
  *
  * Readers: Bunny's main conversation (state block, task reports, memory, handoff header), its
  * task sessions (execution reminder), its compaction model (five section headings) and the
- * conversation search index (task reports). Each tag and each pattern that parses one is
- * defined here once; the blocks themselves are put together in `initialize.ts`.
+ * conversation search index (task reports). The report envelope is shared with the chat UI.
+ * The blocks themselves are put together in `initialize.ts`.
  */
-/** A runtime reminder inside a user message. */
-export const SYSTEM_REMINDER_OPEN = '<system-reminder>';
-export const SYSTEM_REMINDER_CLOSE = '</system-reminder>';
+import { TASK_REPORT_FIELDS, readTaskReportHeader, taskReportSessionId, unescapeAssignmentData, } from '@mavis/shared/bunny-task-report';
 /** The coordinator's state block, `full` or `delta`, opening every Turn. */
 export const MCODE_STATE_TAG = 'mcode-state';
 /** The handoff header at the start of a compacted main conversation. */
@@ -17,19 +15,7 @@ export const BUNNY_HANDOFF_OPEN = '<bunny-handoff>';
 export const BUNNY_HANDOFF_CLOSE = '</bunny-handoff>';
 /** Bunny's long-term memory at the end of its system prompt. */
 export const BUNNY_MEMORY_TAG = 'bunny-memory';
-/** One finished task round reported to the coordinator; a delivery may carry several. */
-export const TASK_REPORT_OPEN = '<task-report>';
-export const TASK_REPORT_CLOSE = '</task-report>';
-/** Line labels of a `<task-report>`, written by the report and read back by its parsers. */
-export const TASK_REPORT_FIELDS = {
-    task: '任务：',
-    sessionId: '会话 ID：',
-    status: '状态：',
-    goal: '目标：',
-    criteria: '完成标准：',
-    finalReply: '最终回复：',
-    files: '交付的文件：',
-};
+export { SYSTEM_REMINDER_OPEN, SYSTEM_REMINDER_CLOSE, TASK_REPORT_FIELDS, TASK_REPORT_OPEN, TASK_REPORT_CLOSE, escapeAssignmentData, hasTaskReport, taskReportBodies, taskReportHeader, } from '@mavis/shared/bunny-task-report';
 /** The status of a round that ended normally. */
 export const TASK_REPORT_DONE_STATUS = '已结束';
 /**
@@ -45,50 +31,42 @@ export const TASK_REPORT_STOPPED_STATUS = '已中断（这一轮没跑完就被�
  * again on its own.
  */
 export const TASK_REPORT_USER_STOPPED_STATUS = '已中断（用户手动停止了这一轮，不是超时、出错或应用重启）。这是用户的决定：不要自行续派或重派这项任务，等用户说继续再派';
-const TASK_REPORT_PATTERN = /<task-report>([\s\S]*?)<\/task-report>/gu;
-const REPORT_SESSION_ID = /会话 ID：([^）)\s]+)/u;
-const REPORT_TITLE = /^任务：(.+?)（/mu;
-const REPORT_STATUS = /^状态：(.+)$/mu;
-/** True when the text carries at least one task report. */
-export function hasTaskReport(text) {
-    return text.includes(TASK_REPORT_OPEN);
-}
-/** The body of every `<task-report>` in the text, in order. */
-export function taskReportBodies(text) {
-    return [...text.matchAll(TASK_REPORT_PATTERN)].map(([, body = '']) => body);
-}
+const REPORT_TITLE = new RegExp(`^${TASK_REPORT_FIELDS.task}(.+?)（`, 'mu');
+const REPORT_STATUS = new RegExp(`^${TASK_REPORT_FIELDS.status}(.+)$`, 'mu');
 export function readTaskReport(body) {
-    const sessionId = REPORT_SESSION_ID.exec(body)?.[1];
-    const title = REPORT_TITLE.exec(body)?.[1]?.trim();
-    const status = REPORT_STATUS.exec(body)?.[1]?.trim();
+    const header = readTaskReportHeader(body);
+    const fields = header?.fields ?? body;
+    const sessionId = header?.sessionId ?? taskReportSessionId(body);
+    const title = (header?.title ?? REPORT_TITLE.exec(body)?.[1])?.trim();
+    const status = REPORT_STATUS.exec(fields)?.[1]?.trim();
     return {
         ...(sessionId === undefined ? {} : { sessionId }),
         ...(title === undefined ? {} : { title }),
         ...(status === undefined ? {} : { status }),
-        goal: reportGoal(body),
+        goal: reportGoal(fields),
     };
 }
+/**
+ * The goal field's label before it was renamed to `TASK_REPORT_FIELDS.goal`. Reports are stored
+ * as written, and the search index re-reads them on every rebuild, so reports written before the
+ * rename still carry this label.
+ */
+const LEGACY_TASK_REPORT_GOAL_FIELD = '目标：';
+const GOAL_FIELDS = [TASK_REPORT_FIELDS.goal, LEGACY_TASK_REPORT_GOAL_FIELD];
 function reportGoal(body) {
     const lines = body.split('\n');
-    const start = lines.findIndex((line) => line.startsWith(TASK_REPORT_FIELDS.goal));
+    // The first line carrying either label is the goal field: it comes before the final reply,
+    // whose text can itself start a line with either label.
+    const start = lines.findIndex((line) => GOAL_FIELDS.some((field) => line.startsWith(field)));
     if (start < 0)
         return '';
+    const label = GOAL_FIELDS.find((field) => lines[start].startsWith(field));
     const end = lines.findIndex((line, index) => index > start && line.startsWith(TASK_REPORT_FIELDS.criteria));
     const goal = lines
         .slice(start, end < 0 ? start + 1 : end)
         .join('\n')
-        .slice(TASK_REPORT_FIELDS.goal.length);
+        .slice(label.length);
     return unescapeAssignmentData(goal).trim();
-}
-/**
- * Escapes user and model data written inside a coordinator tag, so the data cannot open or
- * close a tag of its own.
- */
-export function escapeAssignmentData(value) {
-    return value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-}
-function unescapeAssignmentData(value) {
-    return value.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
 }
 /** Section headings of the compaction model's handoff summary, in protocol order. */
 export const SEGMENT_SUMMARY_HEADINGS = [

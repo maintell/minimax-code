@@ -457,6 +457,8 @@ export let IPC_CHANNELS = {
     DOCUMENT_PREVIEW_PPTX_CORE_PORT: 'document-preview:pptx-core-port',
     PREVIEW_CLIPBOARD_WRITE: 'preview-clipboard:write',
     PREVIEW_CLIPBOARD_WRITE_FILES: 'preview-clipboard:write-files',
+    HTML_THUMBNAIL_CAPTURE: 'html-thumbnail:capture',
+    HTML_THUMBNAIL_CANCEL: 'html-thumbnail:cancel',
     // Manual Space upload (channel names are historical)
     MCODE_TOOLS_ASSETS_STATUS: 'mcode-tools-assets:status',
     MCODE_TOOLS_ASSETS_UPLOAD: 'mcode-tools-assets:upload',

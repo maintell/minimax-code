@@ -30,6 +30,7 @@ const BUNNY_METHODS = new Set([
     'listAgentAssignments',
     'setAssignmentCompletion',
     'setBunnyPermissionMode',
+    'setBunnyModelPreset',
     'setBunnyTaskModel',
     'listWorkingStateEntries',
     'addWorkingStateEntry',

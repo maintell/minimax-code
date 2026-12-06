@@ -2,6 +2,7 @@ import { prepareChannelOutboundMessage } from '../../delivery/outbound-message.j
 import { feishuClientId, } from './feishu-store.js';
 import { feishuMessageSnapshotToQuotedMessage, parseLocalFeishuEvent } from './feishu-events.js';
 import { unwrapMaybeEncryptedFeishuEvent } from './cards/feishu-card.js';
+import { resolveFeishuCardBotName } from './cards/feishu-card-header.js';
 import { ImQuestionnaireAnswerEntryRegistry } from '../../interaction/questionnaire-answer-entry.js';
 import { restoreFeishuQuestionnaireAnswerEntry } from './cards/feishu-questionnaire-recovery.js';
 import { buildPermissionCard, extractPermissionActionValue, } from './cards/feishu-permission-card.js';
@@ -29,6 +30,7 @@ const FEISHU_SDK_LOGGER_LEVEL_DEBUG = 4;
 export class FeishuPlatformAdapter {
     platform = 'feishu';
     clientName;
+    cardBotName;
     store;
     agentName;
     defaultAgentName;
@@ -40,7 +42,7 @@ export class FeishuPlatformAdapter {
     onBindingChanged;
     pendingThinkingStore;
     pendingReactionStore;
-    botName;
+    resolvePatchReminderEnabled;
     wsAttachmentDownloader;
     attachmentDownloader;
     sender;
@@ -80,7 +82,12 @@ export class FeishuPlatformAdapter {
         this.onBindingChanged = options.onBindingChanged;
         this.pendingThinkingStore = options.pendingThinkingStore;
         this.pendingReactionStore = options.pendingReactionStore;
-        this.botName = options.botName;
+        this.resolvePatchReminderEnabled = options.resolvePatchReminderEnabled;
+        this.cardBotName = resolveFeishuCardBotName({
+            botName: options.botName,
+            agentName: this.agentName,
+            clientName: this.clientName,
+        });
         this.wsAttachmentDownloader = options.wsAttachmentDownloader;
     }
     /**
@@ -298,8 +305,10 @@ export class FeishuPlatformAdapter {
         const result = await deliverFeishuReply(buildFeishuReplyDeliveryDeps({
             sender: this.ensureSender(record),
             clientName: this.clientName,
+            botName: this.cardBotName,
             ...(this.pendingThinkingStore ? { pendingThinkingStore: this.pendingThinkingStore } : {}),
             ...(this.pendingReactionStore ? { pendingReactionStore: this.pendingReactionStore } : {}),
+            resolvePatchReminderEnabled: this.resolvePatchReminderEnabled,
             ...(this.onQuestionnaireRendered
                 ? { onQuestionnaireRendered: this.onQuestionnaireRendered }
                 : {}),
@@ -361,6 +370,7 @@ export class FeishuPlatformAdapter {
             await settleUnansweredFeishuCard({
                 sender: this.ensureSender(record),
                 clientName: this.clientName,
+                botName: this.cardBotName,
                 pendingThinkingStore: store,
             }, ctx, kind);
         }
@@ -488,6 +498,7 @@ export class FeishuPlatformAdapter {
             // another client must be left completely alone instead of burning a
             // PATCH that can only fail and then deleting its pending entry.
             clientName: this.clientName,
+            botName: this.cardBotName,
             patchCard: (messageId, card) => this.patchCard(messageId, card),
         });
     }
@@ -539,7 +550,7 @@ export class FeishuPlatformAdapter {
         if (!chatId)
             return {};
         try {
-            const card = buildPermissionCard(input.renderable, this.botName);
+            const card = buildPermissionCard(input.renderable, this.cardBotName);
             // Thread-aware delivery: same anchor resolution as `sendMessage`, so a
             // thread-originated ask renders its card inside the thread instead of
             // the top-level conversation. Non-thread ctx → undefined → unchanged.
@@ -625,7 +636,7 @@ export class FeishuPlatformAdapter {
                 sender,
                 ...(this.pendingThinkingStore ? { pendingThinkingStore: this.pendingThinkingStore } : {}),
                 ...(this.pendingReactionStore ? { pendingReactionStore: this.pendingReactionStore } : {}),
-                ...(this.botName ? { botName: this.botName } : {}),
+                botName: this.cardBotName,
                 ...(this.wsAttachmentDownloader
                     ? { attachmentDownloader: this.wsAttachmentDownloader }
                     : {}),

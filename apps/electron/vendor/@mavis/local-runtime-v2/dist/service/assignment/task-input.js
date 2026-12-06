@@ -1,4 +1,5 @@
 import { renderTaskFirstMessage } from '../coordinator-text/index.js';
+import { criterionText } from './review-checks/done-checks.js';
 import { reviewTargetSection } from './review-target.js';
 /** `<sid8>-<slug>`: a task's entry under its space's `artifacts/`. */
 export function assignmentEntryName(sessionId, title) {
@@ -33,7 +34,8 @@ export function validateCreateInput(input) {
 export function taskInstruction(input, reviewTarget, verdictGate) {
     return (renderTaskFirstMessage({
         content: input.content,
-        criteria: (input.doneWhen ?? []).map((item) => item.trim()).filter(Boolean),
+        // The executor reads each criterion as written; a machine check's stored mark is the runtime's.
+        criteria: (input.doneWhen ?? []).map(criterionText).filter(Boolean),
         userWords: input.userWords,
     }) + reviewTargetSection(reviewTarget, verdictGate));
 }

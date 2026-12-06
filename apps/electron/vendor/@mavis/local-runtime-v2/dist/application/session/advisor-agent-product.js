@@ -7,9 +7,14 @@ import { createAdvisorTool, shortReason, } from './advisor-tool.js';
  * Connects the advisor to Turn execution. Tool mode: the tool in every Turn's raw inventory (the
  * catalog offers it only when the Turn bound an advisor in tool mode), plus the one extension that
  * tells the main model when to call it and captures what the main model sees. Proactive mode: the
- * review hooks consult the advisor every N steps with the same model resolution, payload transform
- * and usage accounting as a tool call. Apply it where the product is composed, not only at the
- * AgentHost: Task capture reads the same inventory to freeze an explicit `advisor` selection.
+ * review hooks consult the advisor every N steps with the same model resolution and payload
+ * transform as a tool call. Apply it where the product is composed, not only at the AgentHost:
+ * Task capture reads the same inventory to freeze an explicit `advisor` selection.
+ *
+ * An advisor request never writes a row into the Session's `local_runtime_token_usage` table, so
+ * the Session's cumulative token count and cache hit rate show the main conversation's requests
+ * alone. Its cost is charged to a Goal's token budget where there is one and logged per
+ * consultation; its own tokens and duration stay on the `advisor` / `advisor_review` row.
  */
 export function withAdvisorAgentProduct(product, dependencies) {
     const captures = new AdvisorCaptureStore();
@@ -21,15 +26,9 @@ export function withAdvisorAgentProduct(product, dependencies) {
     const consultation = {
         resolveModel: (input) => resolveAdvisorRequestModel(product, dependencies, input),
         buildPayloadTransform: (input) => buildLocalRequestPayloadTransform(input, payloadRuntime),
-        // The advisor's cost is the Turn's: its row shares the Turn id, so rewinding the Turn removes it.
-        recordUsage: (input) => dependencies.sessions().recordUsage({
-            sessionId: input.sessionId,
-            turnId: input.turnId,
-            model: input.model,
-            messages: input.messages,
-        }),
         // A Goal charges the advisor's tokens like its compaction: counted, never admitted.
         usageRecorder: (turn) => product.turnUsageRecorder?.(turn),
+        logger: dependencies.logger,
         ...(dependencies.nowMs ? { nowMs: dependencies.nowMs } : {}),
     };
     const tool = createAdvisorTool({ ...consultation, captures });

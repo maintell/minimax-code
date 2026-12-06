@@ -1,5 +1,5 @@
 import { CommittedReplyRelay } from './turn-state-layer/committed-reply.js';
-import { hasSendToUserTool, createBunnyReplyOriginTracker, createPlainTextEndingFollowUp, withPlainTextEndingHook, } from '../runner/output/send-to-user-display-projection.js';
+import { hasSendToUserTool, createBunnyReplyOriginTracker, createSendToUserReplyGuard, withSendToUserReplyGuard, } from '../runner/output/send-to-user-display-projection.js';
 import { createContinuationControl, resolveChildBashSteeringContext, waitsForChildBash, prepareInitialImmediateSendBatch, preparePlainSteering, userSteeringToolContext, withGenuineQueryProvenance, } from './user-input-control.js';
 import { createTurnSideEventRouter } from '../events/turn-side-event-router.js';
 import { writeTurnFaultLateOutput } from '../events/turn-fault-late-output.js';
@@ -232,14 +232,14 @@ export class LocalRuntimeTurnExecutor {
         const terminalTaskOutputReadIds = new Set();
         const repliesThroughSendToUser = hasSendToUserTool(prepared.tools);
         const replies = createBunnyReplyOriginTracker(input.request, repliesThroughSendToUser);
-        const plainTextEnding = createPlainTextEndingFollowUp(input, repliesThroughSendToUser, isBunnyMainConversationTurn(input));
+        const replyGuard = createSendToUserReplyGuard(input, repliesThroughSendToUser, isBunnyMainConversationTurn(input));
         const continuation = createContinuationControl(input, prepared.prepareSteering, (consumed) => {
             preemption?.recordConsumedSteering(consumed.message);
-            plainTextEnding?.recordConsumedSteering(consumed.message);
+            replyGuard?.recordConsumedSteering(consumed.message);
             return this.options.onSteeringConsumed?.(consumed);
         }, {
             coordinator: this.pluginHooks.coordinator,
-            replyToSteeringThroughSendToUser: plainTextEnding !== undefined,
+            replyToSteeringThroughSendToUser: replyGuard !== undefined,
             ...coordinatorSteeringOptions(input, prepared, this.options.turnStateLayer?.()),
             onAcceptedInput: replies?.accept,
         });
@@ -306,7 +306,7 @@ export class LocalRuntimeTurnExecutor {
                     toolResolution: prepared.toolResolution,
                     pendingToolResultTailClaims,
                     hostBeforeLlmCallHooks: prepared.beforeLlmCallHooks,
-                    hostAfterLlmCallHooks: withPlainTextEndingHook(prepared.afterLlmCallHooks, plainTextEnding),
+                    hostAfterLlmCallHooks: withSendToUserReplyGuard(prepared.afterLlmCallHooks, replyGuard),
                     productAfterLlmCallHooks: prepared.productResponseHooks,
                     readTaskOutputTaskIds,
                     savedPtcScripts,

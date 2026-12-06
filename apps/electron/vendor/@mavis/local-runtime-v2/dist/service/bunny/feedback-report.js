@@ -11,7 +11,7 @@ import { SPACE_CONTEXT_FILE, } from '../session-system/index.js';
 import { readBunnyInitializedAt } from './initialize.js';
 import { listBunnyOwnedSessions } from './reset/reset-data.adapter.js';
 import { readBunnyWorklines } from './orchestration/workline.service.js';
-import { exportWorkingStateLedger } from '../working-state/index.js';
+import { reportWorkingStateLedger } from '../working-state/index.js';
 import { bunnyTraceFile } from './telemetry/trace-store.js';
 /** Bunny feedback covers the seven days before the main conversation last replied. */
 const BUNNY_FEEDBACK_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
@@ -362,8 +362,8 @@ async function collectState(input) {
             .filter((row) => row.key.startsWith(BUNNY_SETTING_PREFIX)),
         tasks,
         taskEvents,
-        // The ledger and the current segment's handoff header (13.9).
-        workingState: exportWorkingStateLedger(bunnyDb),
+        // The ledger and the current segment's handoff header (13.9); blocked fragments as counts.
+        workingState: reportWorkingStateLedger(bunnyDb),
         ...(input.handoffHeader === undefined ? {} : { handoffHeader: input.handoffHeader }),
     };
     const content = `${JSON.stringify(snapshot, null, 2)}\n`;

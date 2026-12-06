@@ -4,7 +4,7 @@
 import { createDecipheriv, createHash } from 'node:crypto';
 import { toRenderableQuestionnaire, decodeQuestionnaireOptionToken, } from '../../../interaction/questionnaire-bridge.js';
 import { answeredElsewhereCardLabel, answeredElsewhereText, answerOnDesktopCardLabel, answerOnDesktopText, autoSelectedCardLabel, autoSelectedText, checkOnDesktopCardLabel, checkOnDesktopText, expiredQuestionnaireCardLabel, expiredQuestionnaireText, formatQuestionnaireBehaviorLines, interruptedSkippedCardLabel, questionnaireCardTagText, questionnaireImageLinkText, questionnaireSelectPlaceholder, questionnaireSubmitButtonText, recommendedOptionMarker, resolveQuestionnaireDisplayLanguage, submittedQuestionnaireLabel, } from '../../../interaction/questionnaire-display.js';
-import { DEFAULT_BOT_NAME, makeHeader } from './feishu-card-header.js';
+import { makeHeader, resolveFeishuCardBotName } from './feishu-card-header.js';
 import { QUESTIONNAIRE_OTHER_SUFFIX, } from './feishu-card-form.js';
 // Re-exports so call sites can keep importing from `./feishu-card.js` —
 // the reply / thinking card builders live in `./feishu-reply-card.ts` and
@@ -80,7 +80,11 @@ function clampRecommendedOptionLabel(label, recommended, language) {
  * Mirrors `feat/im-genui-full-mr` (`im-slice-all`) shape so the rendered
  * card looks identical to what users saw before the onboard rewrite.
  */
-export function buildQuestionnaireCard(questionnaire, botName = DEFAULT_BOT_NAME) {
+export function buildQuestionnaireCard(questionnaire, botName) {
+    const resolvedBotName = resolveFeishuCardBotName({
+        botName,
+        agentName: questionnaire.requester?.agentName,
+    });
     const sessionId = questionnaire.requester?.sessionId ?? '';
     const language = resolveQuestionnaireDisplayLanguage();
     const formElements = [];
@@ -158,7 +162,7 @@ export function buildQuestionnaireCard(questionnaire, botName = DEFAULT_BOT_NAME
         schema: '2.0',
         config: { wide_screen_mode: true, update_multi: true },
         header: makeHeader({
-            title: botName,
+            title: resolvedBotName,
             subtitle: 'ask',
             template: 'turquoise',
             icon: 'chat_outlined',
@@ -181,9 +185,9 @@ export function buildQuestionnaireCard(questionnaire, botName = DEFAULT_BOT_NAME
  * answers. Deliberately contains NO form container and NO buttons, so it can
  * never be re-submitted.
  */
-export function buildQuestionnaireSubmittedCard(_questionnaire, botName = DEFAULT_BOT_NAME) {
+export function buildQuestionnaireSubmittedCard(questionnaire, botName) {
     return buildReadOnlyQuestionnaireCard({
-        botName,
+        botName: resolveFeishuCardBotName({ botName, agentName: questionnaire.requester?.agentName }),
         tagText: submittedQuestionnaireLabel(),
         tagColor: 'green',
         template: 'green',
@@ -205,9 +209,9 @@ export function buildQuestionnaireSubmittedCard(_questionnaire, botName = DEFAUL
  * outlived the process that rendered it has only a requestId, and must still
  * morph into exactly this card.
  */
-export function buildQuestionnaireAnsweredCard(_questionnaire, botName = DEFAULT_BOT_NAME) {
+export function buildQuestionnaireAnsweredCard(questionnaire, botName) {
     return buildReadOnlyQuestionnaireCard({
-        botName,
+        botName: resolveFeishuCardBotName({ botName, agentName: questionnaire?.requester?.agentName }),
         tagText: answeredElsewhereCardLabel(),
         tagColor: 'green',
         template: 'green',
@@ -223,9 +227,9 @@ export function buildQuestionnaireAnsweredCard(_questionnaire, botName = DEFAULT
  * another surface, or an approval, would claim a human decision that never
  * happened. Grey rather than green for the same reason.
  */
-function buildQuestionnaireAutoSelectedCard(_questionnaire, botName = DEFAULT_BOT_NAME) {
+function buildQuestionnaireAutoSelectedCard(questionnaire, botName) {
     return buildReadOnlyQuestionnaireCard({
-        botName,
+        botName: resolveFeishuCardBotName({ botName, agentName: questionnaire?.requester?.agentName }),
         tagText: autoSelectedCardLabel(),
         tagColor: 'grey',
         template: 'grey',
@@ -243,9 +247,9 @@ function buildQuestionnaireAutoSelectedCard(_questionnaire, botName = DEFAULT_BO
  * ({@link buildQuestionnaireAnswerOnDesktopCard}). Never says "expired", and no
  * form container or button survives, so it can never be re-submitted.
  */
-export function buildQuestionnaireInterruptedSkippedCard(_questionnaire, botName = DEFAULT_BOT_NAME) {
+export function buildQuestionnaireInterruptedSkippedCard(questionnaire, botName) {
     return buildReadOnlyQuestionnaireCard({
-        botName,
+        botName: resolveFeishuCardBotName({ botName, agentName: questionnaire?.requester?.agentName }),
         tagText: interruptedSkippedCardLabel(),
         tagColor: 'grey',
         template: 'grey',
@@ -260,9 +264,9 @@ export function buildQuestionnaireInterruptedSkippedCard(_questionnaire, botName
  * answerable, so the copy names desktop as where to ANSWER it. It still never
  * says "expired" — nothing here proves a TTL.
  */
-function buildQuestionnaireAnswerOnDesktopCard(_questionnaire, botName = DEFAULT_BOT_NAME) {
+function buildQuestionnaireAnswerOnDesktopCard(questionnaire, botName) {
     return buildReadOnlyQuestionnaireCard({
-        botName,
+        botName: resolveFeishuCardBotName({ botName, agentName: questionnaire?.requester?.agentName }),
         tagText: answerOnDesktopCardLabel(),
         tagColor: 'grey',
         template: 'grey',
@@ -310,9 +314,9 @@ function buildReadOnlyQuestionnaireCard(input) {
  * The request is optional: it only contributes the title suffix, and a card that
  * outlived the process that rendered it has no request to read one from.
  */
-export function buildQuestionnaireExpiredCard(questionnaire, botName = DEFAULT_BOT_NAME) {
+export function buildQuestionnaireExpiredCard(questionnaire, botName) {
     return buildReadOnlyQuestionnaireCard({
-        botName,
+        botName: resolveFeishuCardBotName({ botName, agentName: questionnaire?.requester?.agentName }),
         tagText: expiredQuestionnaireCardLabel(),
         tagColor: 'grey',
         template: 'grey',
@@ -332,9 +336,9 @@ export function buildQuestionnaireExpiredCard(questionnaire, botName = DEFAULT_B
  * proves a TTL. A row that is provably still pending renders
  * {@link buildQuestionnaireAnswerOnDesktopCard} instead.
  */
-function buildQuestionnaireStaleCard(botName = DEFAULT_BOT_NAME) {
+function buildQuestionnaireStaleCard(botName) {
     return buildReadOnlyQuestionnaireCard({
-        botName,
+        botName: resolveFeishuCardBotName({ botName }),
         tagText: checkOnDesktopCardLabel(),
         tagColor: 'grey',
         template: 'grey',
@@ -357,16 +361,20 @@ function buildQuestionnaireStaleCard(botName = DEFAULT_BOT_NAME) {
  * `request` is optional and only contributes the expired card's title suffix;
  * a card that outlived the process that rendered it has none to read.
  */
-export function buildQuestionnaireRejectionCard(reason, request) {
+export function buildQuestionnaireRejectionCard(reason, request, botName) {
+    const resolvedBotName = resolveFeishuCardBotName({
+        botName,
+        agentName: request?.requester?.agentName,
+    });
     if (reason === 'answered')
-        return buildQuestionnaireAnsweredCard(request);
+        return buildQuestionnaireAnsweredCard(request, resolvedBotName);
     if (reason === 'answered-automatically')
-        return buildQuestionnaireAutoSelectedCard(request);
+        return buildQuestionnaireAutoSelectedCard(request, resolvedBotName);
     if (reason === 'expired')
-        return buildQuestionnaireExpiredCard(request);
+        return buildQuestionnaireExpiredCard(request, resolvedBotName);
     if (reason === 'answer-on-desktop')
-        return buildQuestionnaireAnswerOnDesktopCard(request);
-    return buildQuestionnaireStaleCard();
+        return buildQuestionnaireAnswerOnDesktopCard(request, resolvedBotName);
+    return buildQuestionnaireStaleCard(resolvedBotName);
 }
 /**
  * Extract a {@link ChannelQuestionnaireOptionToken} from a Feishu card

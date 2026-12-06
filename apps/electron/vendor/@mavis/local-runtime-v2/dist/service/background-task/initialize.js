@@ -17,6 +17,7 @@ export function initializeBackgroundTaskService(input) {
     const settled = { tasks: store, outputs: outputStore };
     return {
         service,
+        listRequestedDeliveries: store.listRequestedDeliveries.bind(store),
         outputStore,
         retention: {
             /** Age policy for the storage retention runner (`storageRetention.backgroundTasksDays`). */

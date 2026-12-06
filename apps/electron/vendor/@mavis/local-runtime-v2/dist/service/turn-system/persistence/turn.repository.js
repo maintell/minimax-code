@@ -4,7 +4,7 @@ import { sessionLocks, isDeletionOwnerKind, turnIngress, turnIngressClientReques
 import { COMPACTION_DELETING_OWNER_KIND, DELETION_FENCE_EXPIRES_AT_MS, MAINTENANCE_DELETING_OWNER_KIND, MAINTENANCE_OWNER_KIND, recoverDeadLegacyOwnerInTransaction, recoverExpiredInTransaction, recoverProcessRestartInTransaction, shouldRecoverStalledLegacyTurnLease, SESSION_DELETION_OWNER_KIND, TURN_DELETING_OWNER_KIND, } from './turn-lease-recovery.js';
 import { pendingSettlementOf, recoverAdmissionPendingSettlementInTransaction, recoverPendingSettlementInTransaction, releaseOrPromoteDeletionFence, samePendingSettlement, } from './pending-settlement-recovery.js';
 import { createPluginHookSessionPersistence } from './plugin-hook-session.repository.js';
-import { findClientRequestBindings, insertReceiptAliases, persistedTurnConsumesQueuePause, publishQueueFacts, } from './turn-ingress-persistence.js';
+import { findClientRequestBindings, findLatestExecutionTurn, findLatestTurnActivity, insertReceiptAliases, persistedTurnConsumesQueuePause, publishQueueFacts, } from './turn-ingress-persistence.js';
 const DEFAULT_LEASE_MS = 30 * 60 * 1_000;
 export function createTurnRepository(options) {
     const nowMs = options.nowMs ?? Date.now;
@@ -135,6 +135,7 @@ export function createTurnRepository(options) {
         findReceipt: (turnId) => findTurnReceipt(options, turnId),
         findActiveTurn: async (sessionId) => findActiveTurn(options.db, sessionId, nowMs(), (ownerId) => isOwnedByOtherLiveRuntime(ownerId, { isLeaseOwnerAlive, isLeaseOwnerCurrent })),
         findLatestTurnActivity: async (sessionId) => findLatestTurnActivity(options.db, sessionId),
+        findLatestExecutionTurn: async (sessionId) => findLatestExecutionTurn(options.db, sessionId),
         findPreviousTurnStartedAt: async (sessionId, turnId) => findPreviousTurnStartedAt(options.db, sessionId, turnId),
         ...pluginHookSessionPersistence,
         findSteeringReceipt: (input) => findSteeringReceipt(options, input),
@@ -205,28 +206,6 @@ function findPreviousTurnStartedAt(db, sessionId, turnId) {
         .orderBy(desc(turnIngress.acceptedSequence))
         .limit(1)
         .get()?.startedAt;
-}
-function findLatestTurnActivity(db, sessionId) {
-    const latest = db
-        .select({
-        turnId: turnIngress.turnId,
-        acceptedAtMs: turnIngress.acceptedAtMs,
-        completedAtMs: turnIngress.completedAtMs,
-    })
-        .from(turnIngress)
-        .where(eq(turnIngress.sessionId, sessionId))
-        .orderBy(desc(turnIngress.acceptedSequence))
-        .limit(1)
-        .get();
-    if (!latest)
-        return undefined;
-    const completedAtMs = latest.completedAtMs ?? undefined;
-    return {
-        turnId: latest.turnId,
-        acceptedAtMs: latest.acceptedAtMs,
-        ...(completedAtMs !== undefined ? { completedAtMs } : {}),
-        activityAtMs: Math.max(latest.acceptedAtMs, completedAtMs ?? latest.acceptedAtMs),
-    };
 }
 async function recoverRepositoryProcessRestart(options, input, legacyTurnLeaseObservations) {
     if (!Number.isFinite(input.processStartedAtMs)) {

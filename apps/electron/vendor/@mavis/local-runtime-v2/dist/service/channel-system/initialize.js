@@ -8,6 +8,7 @@ function initializeChannelSystem(options) {
         sessions: options.sessions,
         delivery: options.product.finalReplies,
         turnLifecycle,
+        ...(options.closedTaskFiles ? { closedTaskFiles: options.closedTaskFiles } : {}),
     });
     return {
         turnLifecycle,

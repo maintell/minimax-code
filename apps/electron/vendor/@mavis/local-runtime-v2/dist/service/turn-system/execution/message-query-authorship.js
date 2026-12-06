@@ -6,8 +6,10 @@ export function resolveGenuineUserQueryText(input) {
     if (input.provenance.source === 'background-task')
         return '';
     const displayContent = input.delivery?.displayContent;
-    if (typeof displayContent === 'string' && displayContent.length > 0)
-        return displayContent;
+    if (typeof displayContent === 'string' && displayContent.length > 0) {
+        // A task reports its result to the assigner even when it has a visible chat bubble.
+        return resolveInputWakeReason(input) === 'task_report' ? '' : displayContent;
+    }
     if (input.delivery?.hideUserMessage === true)
         return '';
     return isUserAuthoredSource(input.provenance.source) ? input.input.text : '';

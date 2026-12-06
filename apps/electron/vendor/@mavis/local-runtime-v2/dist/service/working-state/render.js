@@ -1,6 +1,8 @@
 import { estimateCharsToTokensCjkAware } from '@mavis/context-manager';
-import { GLOBAL_CONSTRAINTS_TITLE, globalConstraintLine, ledgerDeltaLine, ledgerHeaderText, ledgerOmittedLine, } from '../coordinator-text/index.js';
+import { GLOBAL_CONSTRAINTS_TITLE, globalConstraintLine, ledgerDeltaLine, ledgerHeaderText, ledgerOmittedLine, ledgerWithdrawnLine, } from '../coordinator-text/index.js';
 import { CLOSED_ENTRY_INJECTION_MS, FULL_BLOCK_LEDGER_TOKENS, GLOBAL_CONSTRAINT_EXCERPT_TOKENS, } from './contracts.js';
+/** The delivery key of a withdrawn entry: the model has been told it is gone. */
+const WITHDRAWN_DELIVERY_KEY = 'withdrawn';
 /**
  * Truncation tiers, cut first to last (13.4): closed entries, open questions, context gaps,
  * then corrections and constraints. Within a tier the oldest go first.
@@ -82,13 +84,22 @@ export function workingStateDeliveryKey(entry) {
  * listed as the current state (9.4), cut like the handoff header to
  * {@link FULL_BLOCK_LEDGER_TOKENS} with a count of the rest (dogfood fixes spec 8.4). Cut
  * entries still enter the baseline, so a later change to one is reported as a change.
+ *
+ * An entry a late review refusal hid (`withdrawn`) is said to be withdrawn once, when the model
+ * may have read it: delivered before, or carried by the handoff header still in its history. A
+ * full block follows a compaction, which clears the baseline, so there only the header counts.
  */
 export function renderWorkingStateDelta(entries, input) {
     const baseline = input.delivered;
-    if (baseline === undefined)
-        return renderFullLedger(entries, input.nowMs, input.fullBudgetTokens);
-    const lines = [];
+    const withdrawn = input.withdrawn ?? [];
+    if (baseline === undefined) {
+        const full = renderFullLedger(entries, input.nowMs, input.fullBudgetTokens);
+        const told = new Map(full.delivered);
+        const lines = withdrawnLines(withdrawn, new Map(), told);
+        return { lines: [...lines, ...full.lines], delivered: told };
+    }
     const delivered = new Map();
+    const lines = withdrawnLines(withdrawn, baseline, delivered);
     for (const entry of [...entries].sort(byAge)) {
         const key = workingStateDeliveryKey(entry);
         if (baseline.get(entry.id) === key)
@@ -103,6 +114,18 @@ export function renderWorkingStateDelta(entries, input) {
             lines.push(line);
     }
     return { lines, delivered };
+}
+/** One line for each withdrawn entry the model may have read and was not yet told about. */
+function withdrawnLines(withdrawn, baseline, delivered) {
+    const lines = [];
+    for (const entry of withdrawn) {
+        if (baseline.get(entry.id) === WITHDRAWN_DELIVERY_KEY)
+            continue;
+        delivered.set(entry.id, WITHDRAWN_DELIVERY_KEY);
+        if (entry.carried || baseline.has(entry.id))
+            lines.push(ledgerWithdrawnLine(entry.id));
+    }
+    return lines;
 }
 function renderFullLedger(entries, nowMs, budgetTokens = FULL_BLOCK_LEDGER_TOKENS) {
     const delivered = new Map();

@@ -606,7 +606,11 @@ export class TelegramPlatformAdapter {
             const messageId = pending.outboundMessageId ? Number(pending.outboundMessageId) : NaN;
             if (!Number.isFinite(messageId))
                 return;
-            const text = `${formatPermissionText(toRenderablePermission(pending.request))}\n\n${permissionDecisionLine(decision)}`;
+            // Rebuild from what was actually rendered, not from the bare request: the bridge
+            // decorates the outgoing copy (the `[任务：…]` task prefix), and editing the card
+            // back to the undecorated text would drop it the moment the user clicks.
+            const renderable = pending.renderable ?? toRenderablePermission(pending.request);
+            const text = `${formatPermissionText(renderable)}\n\n${permissionDecisionLine(decision)}`;
             try {
                 await sender.editMessageText(pending.chatId, messageId, text);
             }

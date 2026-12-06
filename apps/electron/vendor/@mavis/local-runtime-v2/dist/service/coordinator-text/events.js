@@ -7,36 +7,76 @@ import { formatBunnyLink } from '@mavis/shared/bunny-links';
  * Cache: the event message and a steered reminder are written into canonical history, so later
  * requests read them from the cached prefix; a refusal is the result of the refused call.
  */
-import { TASK_REPORT_DONE_STATUS, TASK_REPORT_FIELDS, TASK_REPORT_STOPPED_STATUS, TASK_REPORT_USER_STOPPED_STATUS, } from './contracts.js';
+import { TASK_REPORT_DONE_STATUS, TASK_REPORT_FIELDS, TASK_REPORT_STOPPED_STATUS, TASK_REPORT_USER_STOPPED_STATUS, taskReportHeader, } from './contracts.js';
 import { taskReportBlock, wrapSystemReminder } from './initialize.js';
 // Task reports (assignment/orchestration/report.service.ts).
-/** A final reply up to this size enters the review turn whole. */
+/** A final reply up to this size enters a review task's turn whole. */
 export const FULL_REPLY_TOKENS = 4_000;
 /** Each end of a longer reply's preview. */
 export const PREVIEW_EDGE_TOKENS = 800;
+/**
+ * A final reply up to this size enters the task report whole; a longer one keeps only its
+ * opening paragraph, cut to this size, and the full text stays in the task session.
+ *
+ * Sized on 64 real reports (Oct–Dec 2026): the opening paragraph of a final reply ran 93
+ * characters at the median, 219 at p90 and 303 at most, and half the replies were short
+ * enough to fit whole. So one opening paragraph is never cut in practice, and what is cut is
+ * the long body that cost most of a report — the review reads that from the task session.
+ */
+export const REPORT_REPLY_TOKENS = 300;
+/**
+ * When a task delivers no local files, the reply text itself is the result (such as a briefing
+ * or lookup answer). Keep up to this size whole in the task report so Bunny does not spend extra
+ * `session_messages` turns just to read a text-only result.
+ */
+export const REPORT_TEXT_ONLY_REPLY_TOKENS = 2_000;
 const ROUND_INITIATOR = {
-    assigner: '发起：你派的一轮',
-    user: '发起：用户在任务会话里发起的一轮。不算批准，不用核对；正常结束的，任务已按“用户完成”关闭',
+    assigner: '你派的一轮',
+    user: '用户在任务会话里发起的一轮。不算批准，不用核对；正常结束的，任务已按“用户完成”关闭',
 };
 export function renderTaskReport(report) {
     const field = TASK_REPORT_FIELDS;
     const taskUrl = formatBunnyLink({ kind: 'task', id: report.sessionId });
+    const location = report.spaceName ? `${report.spaceName} · ${report.projectName}` : report.projectName;
     const body = taskReportBlock([
-        `${field.task}${report.title}（${report.spaceName ? `${report.spaceName} · ` : ''}${report.projectName}，${field.sessionId}${report.sessionId}）`,
-        `任务链接：${taskUrl}`,
-        ROUND_INITIATOR[report.initiator],
-        ...(report.markedCompleteByUser ? ['用户已标记完成。这是结案前产生的回报，只同步交付结果，无需复核或重新派工。'] : []),
+        taskReportHeader(report.title, location, report.sessionId),
+        `${field.link}${taskUrl}`,
+        `${field.initiator}${ROUND_INITIATOR[report.initiator]}`,
+        ...(report.markedCompleteByUser
+            ? ['用户已标记完成。这是结案前产生的回报，只同步交付结果，无需复核或重新派工。']
+            : []),
         report.error === undefined
             ? `${field.status}${roundStatus(report.stopped)}`
             : `${field.status}出错：${report.error}`,
-        `${field.goal}${report.goal}`,
-        field.criteria,
-        ...report.criteria.map((criterion) => `- ${criterion}`),
+        // Quoted line by line, like the task's first message, so no line of the user's words can
+        // start a field of its own.
+        ...(report.userWords
+            ? [field.userWords, ...report.userWords.split('\n').map((line) => `> ${line}`.trimEnd())]
+            : []),
+        // The task description is not repeated: Bunny wrote it when it dispatched, and it opens the
+        // task session for a later read.
+        ...(report.criteria.length
+            ? [field.criteria, ...report.criteria.map((criterion) => `- ${criterion}`)]
+            : []),
         field.finalReply,
         ...report.finalReply,
-        ...(report.files.length ? [field.files, ...report.files.map((path) => `- ${path}`)] : []),
+        ...reportFiles(report),
     ]);
-    return `${body}\n${wrapSystemReminder(`若需要向用户汇报，按用户对这项任务最后说明的范围写。第一条消息就给核实的结果，把 [任务正式名称](${taskUrl}) 放在同一条消息里，用上方的任务标题。短答时直接在答案末尾附链接，到这里就结束。长度和格式也沿用这项任务的要求。核查证据记在任务里，只有用户需要时才附在消息里。`)}`;
+    const reminder = wrapSystemReminder('若要向用户汇报这项任务，按系统提示词里的 <task_report> 一节写，并落实用户对汇报提过的要求。');
+    return { content: `${body}\n${reminder}`, displayContent: body };
+}
+/** Grouped by role once the round carries roles; a round without them keeps the single list. */
+function reportFiles(report) {
+    const field = TASK_REPORT_FIELDS;
+    const list = (label, paths) => paths?.length ? [label, ...paths.map((path) => `- ${path}`)] : [];
+    if (report.deliverables === undefined && report.evidence === undefined) {
+        return list(field.files, report.files);
+    }
+    return [
+        ...list(field.deliverables, report.deliverables),
+        ...list(field.evidence, report.evidence),
+        ...list(field.unlabeled, report.files),
+    ];
 }
 function roundStatus(stopped) {
     if (stopped === 'user')
@@ -48,11 +88,13 @@ export function replyOmissionLine(omittedTokens) {
     return `……（中间省略约 ${String(omittedTokens)} token）……`;
 }
 /**
- * The note after a preview: where the full reply is and how to read it, on a Turn with
- * run_code (its `tools.session_messages` child) and on one without (`mcp_invoke`).
+ * The note after a cut reply: where the full reply is and how to read it, on a Turn with
+ * run_code (its `tools.session_messages` child) and on one without (`mcp_invoke`). A review
+ * task sees the reply's head and tail (`edges`); a task report keeps its opening paragraph.
  */
-export function replyPreviewNote(totalTokens, sessionId) {
-    return `（最终回复约 ${String(totalTokens)} token，这里只有首尾预览。读全文用 session_id：${sessionId}：有 run_code 的回合在 run_code 里 await tools.session_messages(...)，其他回合用 mcp_invoke 调 session_messages（tool_name 写 session_messages）；回复太长时按返回的 offset 分段读到结尾。读完全文再核对。）`;
+export function replyPreviewNote(totalTokens, sessionId, shown = 'edges') {
+    const kept = shown === 'edges' ? '这里只有首尾预览' : '这里只有开头一段，全文在任务会话里';
+    return `（最终回复约 ${String(totalTokens)} token，${kept}。读全文用 session_id：${sessionId}：有 run_code 的回合在 run_code 里 await tools.session_messages(...)，其他回合用 mcp_invoke 调 session_messages（tool_name 写 session_messages）；回复太长时按返回的 offset 分段读到结尾。读完全文再核对。）`;
 }
 /**
  * Why a task's round failed when the app's restart cut it off: its status shows it, and Bunny
@@ -166,7 +208,7 @@ export function roundBudgetRefusal(rounds, blockAt) {
  * without delivering anything through `send_to_user`.
  */
 export const REVIEW_CONCLUDED_WITHOUT_DELIVERY_FOLLOW_UP = wrapSystemReminder([
-    '这一轮你已经核对结案了任务（或本轮结束时未发回的任务将自动标为已完成），但还没有调用 send_to_user，用户看不到任何结论或交付文件。请用 send_to_user 把结果（需要交付文件时附上 <deliver-assets>）发给用户，最后一条可带 end_turn=true（context.md 已写过则不必重写）；如果任务还没通过核对，请改用 assignment_send 发回原任务。确实不需要通知用户时，只回复“无”结束本轮。',
+    '这一轮你已经核对结案了任务（或本轮结束时未发回的任务将自动标为已完成），但还没有调用 send_to_user，用户看不到任何结论。请用 send_to_user 把结论发给用户：本轮结案任务的交付物会随这条回复自动显示，不必再附；只有不在其中、又需要交给用户的文件才附 <deliver-assets>。最后一条可带 end_turn=true（context.md 已写过则不必重写）；如果任务还没通过核对，请改用 assignment_send 发回原任务。只有纯后台事件且确实无需通知用户时，才调用 send_to_user({ end_turn: true })（省略 content）静默结束。用户发来的新消息、插话和问卷回答都需要可见回复。',
     TURN_ONLY_REMINDER,
 ]);
 // A Bunny schedule (bunny/orchestration/schedule-space-label.ts).

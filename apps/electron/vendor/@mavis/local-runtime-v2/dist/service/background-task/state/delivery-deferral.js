@@ -1,3 +1,4 @@
+import { logger } from '@mavis/shared/local-runtime-logging/logger';
 /**
  * Durable mark on a terminal row whose writer deliberately scheduled no delivery.
  *
@@ -25,5 +26,18 @@ export const DELIVERY_DEFERRED_MARK = 'deliveryDeferred';
 /** True for a terminal row whose terminal write deliberately scheduled no delivery. */
 export function isDeliveryDeferred(task) {
     return task.metadata?.[DELIVERY_DEFERRED_MARK] === true;
+}
+/** Durable intent to send a completion notification after the worker finishes. */
+export const DELIVERY_REQUESTED_MARK = 'deliveryRequested';
+/** Keep the stop effective even when persisting its notification decision fails. */
+export async function persistStoppedTaskDelivery(task, tasks) {
+    if (task.deliveredAt !== undefined || isDeliveryDeferred(task))
+        return;
+    try {
+        await tasks.patch(task.taskId, { metadata: { [DELIVERY_DEFERRED_MARK]: true } });
+    }
+    catch (error) {
+        logger.warn({ taskId: task.taskId, sessionId: task.ownerSessionId, error }, 'Could not persist background delivery suppression after a user stop');
+    }
 }
 //# sourceMappingURL=delivery-deferral.js.map

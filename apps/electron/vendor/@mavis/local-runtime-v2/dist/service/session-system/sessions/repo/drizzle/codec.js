@@ -126,6 +126,7 @@ export function sessionExtraDataFromRecord(record) {
         sessionDataVersion: record.sessionDataVersion,
         sessionOrigin: record.sessionOrigin,
         miniAppOrigin: record.miniAppOrigin,
+        bunnyModelPlan: record.bunnyModelPlan,
         bunnyGreeting: record.bunnyGreeting,
         createdBySessionId: record.createdBySessionId,
     });
@@ -172,11 +173,37 @@ export function parseSessionExtraData(raw) {
         sessionDataVersion: readOptionalSafeInteger(record, 'sessionDataVersion', 'extra_data_json'),
         sessionOrigin: readOptionalEnum(record, 'sessionOrigin', ['local-runtime', 'legacy-opencode', 'unknown'], 'extra_data_json'),
         miniAppOrigin: readMiniAppOrigin(record.miniAppOrigin),
+        bunnyModelPlan: readBunnyModelPlan(record.bunnyModelPlan),
         bunnyGreeting: readBunnyGreeting(record.bunnyGreeting),
         toolCallMode: readToolCallMode(record.toolCallMode),
         advisor: readAdvisorSelection(record.advisor),
         createdBySessionId: readOptionalString(record, 'createdBySessionId', 'extra_data_json'),
     });
+}
+function readBunnyModelPlan(value) {
+    if (!isPlainObject(value))
+        return undefined;
+    const { id, task } = value;
+    if (id !== undefined && typeof id !== 'string')
+        return undefined;
+    const origin = value.automatic === true ? { automatic: true } : {};
+    if (task == null)
+        return { ...origin, id, task };
+    if (!isPlainObject(task) ||
+        typeof task.modelId !== 'string' ||
+        typeof task.providerId !== 'string')
+        return undefined;
+    return {
+        ...origin,
+        id,
+        task: {
+            providerId: task.providerId,
+            modelId: task.modelId,
+            variant: readOptionalString(task, 'variant', 'bunnyModelPlan'),
+            effort: readOptionalString(task, 'effort', 'bunnyModelPlan'),
+            contextLimit: readOptionalPositiveSafeInteger(task, 'contextLimit', 'bunnyModelPlan') ?? undefined,
+        },
+    };
 }
 function readBunnyGreeting(value) {
     if (value === undefined)

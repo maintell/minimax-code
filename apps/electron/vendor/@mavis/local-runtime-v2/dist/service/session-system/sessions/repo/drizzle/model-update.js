@@ -99,6 +99,8 @@ export function assertSessionModelSnapshot(current, expected) {
     if (!expected)
         return;
     const fields = ['effectiveModel', ...Object.keys(MODEL_FIELDS)];
+    if (Object.hasOwn(expected, 'bunnyModelPlan'))
+        fields.push('bunnyModelPlan');
     for (const field of fields) {
         const key = field;
         if (!isDeepStrictEqual(current[key] ?? null, expected[key] ?? null)) {

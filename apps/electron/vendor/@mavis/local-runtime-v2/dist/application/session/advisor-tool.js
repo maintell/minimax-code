@@ -3,7 +3,7 @@ import { defineRuntimeTool, isToolSteerInterruption, } from '@mavis/agent-core/t
 import { createDefaultTokenEstimator } from '@mavis/context-manager';
 import { ADVISOR_CALL_TIMEOUT_MS, isAdvisorAnsweredOutcome } from '@mavis/shared/advisor-call';
 import { Type } from '@sinclair/typebox';
-import { resolveProviderInputLimit, } from '../../service/model-system/index.js';
+import { formatModelKey, resolveProviderInputLimit, } from '../../service/model-system/index.js';
 import { ADVISOR_TOOL_NAME } from '../../service/turn-system/index.js';
 import { isExplicitInputTooLargeError, isFinalContextOverflow, } from '../agent/goal-evaluator-verifier.js';
 import { markTranscriptCachePrefix, serializeAdvisorTranscript, } from './advisor-transcript.js';
@@ -116,9 +116,15 @@ async function runAdvisor(dependencies, ctx, signal) {
     return toolResult(settlement, { binding: material.binding, durationMs });
 }
 /**
- * One whole consultation under the call limit, with its usage recorded: the `advisor` tool runs it
- * when the main model calls, and the proactive review runs it on the runtime's own schedule.
- * Every way it can end becomes one settlement; it never throws.
+ * One whole consultation under the call limit: the `advisor` tool runs it when the main model
+ * calls, and the proactive review runs it on the runtime's own schedule. Every way it can end
+ * becomes one settlement; it never throws.
+ *
+ * The advisor's request writes no usage row into the Session's `local_runtime_token_usage`
+ * table, like a compaction request or a subagent: what the Session's cumulative token count and
+ * cache hit rate show is the main conversation's own requests, never the advisor's. Its cost is
+ * still counted where it belongs (a Goal's token budget through `usageRecorder`) and is logged
+ * here, and the `advisor` / `advisor_review` rows keep showing its own tokens and duration.
  */
 export async function runAdvisorConsultation(dependencies, request) {
     const { scope, material, signal } = request;
@@ -130,10 +136,36 @@ export async function runAdvisorConsultation(dependencies, request) {
         systemPrompt: request.systemPrompt ?? toolSystemPrompt,
     };
     const settlement = await withCallLimit(signal, dependencies.timeoutMs ?? ADVISOR_CALL_TIMEOUT_MS, (callSignal) => settleConsultation(dependencies, consultation, callSignal));
-    if (settlement.final) {
-        await recordUsageBestEffort(dependencies, scope, material.binding, settlement.final);
-    }
-    return { settlement, durationMs: Math.max(0, nowMs() - startedAtMs) };
+    const durationMs = Math.max(0, nowMs() - startedAtMs);
+    logSettled(dependencies, {
+        scope,
+        binding: material.binding,
+        settlement,
+        durationMs,
+        ...(request.review ? { review: request.review } : {}),
+    });
+    return { settlement, durationMs };
+}
+/** The one log line of a settled consultation: who answered, how it ended and what it cost. */
+function logSettled(dependencies, facts) {
+    const { scope, binding, settlement, durationMs, review } = facts;
+    const usage = settlement.final?.usage;
+    dependencies.logger?.info?.({
+        session_id: scope.sessionId,
+        turn_id: scope.turnId,
+        advisor_model: formatModelKey(binding.providerId, binding.modelId),
+        ...(review ? { steps: review.steps } : {}),
+        outcome: settlement.outcome,
+        duration_ms: durationMs,
+        ...(usage
+            ? {
+                input_tokens: count(usage.input),
+                cache_read_tokens: count(usage.cacheRead),
+                cache_write_tokens: count(usage.cacheWrite),
+                output_tokens: count(usage.output),
+            }
+            : {}),
+    }, review ? `[advisor] ${review.kind} review settled` : '[advisor] tool consultation settled');
 }
 /**
  * Runs one call under the call limit. Stopping by the limit aborts the request through the same
@@ -363,19 +395,6 @@ function errorText(error) {
     if (error instanceof Error)
         return error.message;
     return typeof error === 'string' ? error : '';
-}
-async function recordUsageBestEffort(dependencies, ctx, binding, final) {
-    try {
-        await dependencies.recordUsage({
-            sessionId: ctx.sessionId,
-            turnId: ctx.turnId,
-            model: { provider: binding.providerId, id: binding.modelId },
-            messages: [final],
-        });
-    }
-    catch {
-        // Usage analytics never change the advice the main model receives.
-    }
 }
 function count(value) {
     return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : 0;
