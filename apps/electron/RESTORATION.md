@@ -227,6 +227,22 @@ back to the `offline-local` sentinel when the profile never held an account.
 Verified against a profile that had been signed in before going offline: the main
 surface renders, while the same profile hit the account card before the fix.
 
+## Renderer incident logging
+
+`lifecycle/renderer-incident-controller.ts` reports a renderer death to telemetry
+only: `report()` calls `observe()` / `observeHandling()` and never writes a log
+line, so `main-*.log` stays silent when a renderer crashes or is killed. This
+distribution adds `logIncident()`, called from the `render-process-gone` and
+`unresponsive` listeners, which writes one `warn` line with the window id,
+`reason` and `exitCode` before recovery runs. Without it the only trace of an
+OOM is a crashpad dump, and a `reason=oom` on a machine with free memory cannot
+be told apart from a crash after the fact.
+
+This is a local addition to recovered source: a re-restore overwrites the file,
+so the line has to be re-applied. It changes no behaviour — the recovery flow is
+untouched and the write is wrapped in `try/catch` so diagnostics can never block
+recovery.
+
 ## Dependency closure
 
 Third-party dependencies are installed from npm at the exact versions the

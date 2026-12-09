@@ -58,9 +58,18 @@ export class RendererIncidentController {
             activeFlowHard: false,
             dialogInFlight: false,
             onUnresponsive: () => {
+                // The incident report below only reaches telemetry. Record it
+                // locally too, so a hang can be told apart from a crash later.
+                this.logIncident(window, 'unresponsive');
                 void this.report(window, 'unresponsive', 'unresponsive');
             },
             onRenderProcessGone: (_event, details) => {
+                // Same reason, and it matters most here: without this line the
+                // only trace of a renderer death is a crashpad dump. A `reason`
+                // of `oom` on a machine with plenty of free memory cannot be
+                // distinguished from a crash after the fact unless the reason
+                // and exit code are on disk.
+                this.logIncident(window, 'render-process-gone', details?.reason, details?.exitCode);
                 this.dependencies.releaseRendererResources?.(window);
                 void this.report(window, 'render-process-gone', details.reason, details.exitCode);
             },
@@ -78,14 +87,38 @@ export class RendererIncidentController {
     reportResumeFailure(window) {
         return this.report(window, 'resume-health-failure', 'resume-health-failure');
     }
+    /**
+     * Local trace of a renderer incident. `observeIncident` also logs, but only
+     * once `report()` gets past its attachment check; an incident that arrives
+     * after the window was torn down otherwise leaves no trace at all.
+     *
+     * `dependencies.logger` exposes `error` only, so this must not use `warn`.
+     */
+    logIncident(window, kind, reason, exitCode) {
+        try {
+            const parts = [`[RendererIncident] ${kind} window=${window.id}`];
+            if (reason !== undefined)
+                parts.push(`reason=${String(reason)}`);
+            if (exitCode !== undefined)
+                parts.push(`exitCode=${String(exitCode)}`);
+            this.dependencies.logger.error(parts.join(' '));
+        }
+        catch {
+            // Diagnostics must never block recovery.
+        }
+    }
     disposeForTests() {
         for (const attachment of [...this.attachments.values()])
             this.detach(attachment);
     }
     report(window, kind, reason, exitCode) {
         const attachment = this.attachments.get(window.id);
-        if (!attachment || attachment.window !== window)
+        if (!attachment || attachment.window !== window) {
+            // The window was detached before this arrived. Recovery does
+            // nothing here, so record why instead of dropping the incident.
+            this.logIncident(window, `${kind}-unattached`, reason, exitCode);
             return Promise.resolve();
+        }
         const incident = {
             kind,
             occurredAtMs: this.dependencies.now(),
