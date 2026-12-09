@@ -30,6 +30,18 @@ Name new branches by the purpose of the change: `feat/<short-description>` for f
 
 Never merge internal Git history or cherry-pick internal commits into this repository. Follow `docs/source-sync.md`, keep unreviewed candidates outside the repository, and apply reviewed files individually. Advance `release/extraction.json`'s `sourceRevision` only after reviewing all differences for the selected source revision.
 
+## Update check and release flow
+
+The periodic update check covers both tracks, and neither is released until the packaged client has run a real task on the remote Windows 10 host.
+
+1. **Check both tracks.** Read `apps/electron/package.json` for the desktop version, compare it with the public download page (`https://code.minimax.io/about`, strict `MiniMax%20Code-(\d+\.\d+\.\d+)` — a loose pattern swallows the `20` in `%20`), then `git fetch upstream` and compare `main` with `upstream/main`. A new client build and new upstream commits are independent: either one is work.
+2. **Port upstream by file, not by history.** This projection and `upstream/main` share no commit ancestry (`git merge-base` is empty and `git merge` refuses), so apply the trees path by path and regenerate the generated files. Before replacing a whole directory, compare our copy against the upstream release tag the baseline came from, and keep this distribution's own material (`test:prc`, the `publishedClientExceptions` mechanism, the desktop client tree). Never move `release/extraction.json`'s `sourceRevision`: it pins the internal baseline, not the public upstream.
+3. **Verify locally.** `pnpm verify --profile windows` on a clean tracked tree, plus the packaging check below for a client restore.
+4. **Run it on the remote host before releasing.** Deploy the packaged build to the Windows 10 host over `winrdp` and drive one simple end-to-end task through the UI. Compile success and byte-identical output do not accept a build on their own; the run has to produce a real answer.
+5. **Release through Actions.** Only after step 4 passes, push the version tag (`desktop-v<version>` for the client) and let the workflow package and publish. A local artifact is not a release.
+
+For a client restore, the packaging layout must match the shipped overlay file by file (`resources/app.asar.unpacked`), because a module the build unpacks differently fails at runtime with `Cannot find module` while every compile-time check stays green.
+
 ## Single sources of truth
 
 | Concern | Declared in | Consumed by |
