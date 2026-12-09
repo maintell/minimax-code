@@ -6,6 +6,22 @@ section for the released version, so a version without a section cannot be
 released. Keep entries user-facing; internal refactors, test-only changes and
 packaging changes that do not alter behavior do not need an entry.
 
+## 3.1.24 · 2026-12-07
+
+### Changed
+
+- Client 3.1.24: refreshed renderer bundle and model menu, a new `pptx-core`
+  wasm module set, an updated session-transfer client and rebuilt vendored
+  native binaries.
+- Embedded views now open in a window that the main surface owns: the frame is
+  bound to the window that created it, and a child frame that does not match is
+  refused instead of loading.
+- Document preview can stage a preview served from the CDN, window visibility
+  and workspace authority handling were tightened, and the model menu gained
+  its limit logic.
+- The Windows installer stays per architecture; this release ships the x64
+  package (`MiniMax Code Setup 3.1.24-x64.exe`).
+
 ## 3.1.20 · 2026-11-27
 
 ### Fixed
