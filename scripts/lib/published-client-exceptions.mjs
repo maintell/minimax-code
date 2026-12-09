@@ -38,6 +38,10 @@ export const publishedClientExceptions = {
     ["matrix-overseas-test.xaminim.com", "matrix-test.xaminim.com"],
   "apps/electron/out/_next/static/chunks/16323.3b1512c16e394cb3.js":
     ["matrix-overseas-test.xaminim.com", "matrix-test.xaminim.com"],
+  "apps/electron/out/_next/static/chunks/16323.9ab5679d6aeeca39.js":
+    ["matrix-overseas-test.xaminim.com", "matrix-test.xaminim.com"],
+  "apps/electron/out/_next/static/chunks/16323.bcd687221e222e2b.js":
+    ["matrix-overseas-test.xaminim.com", "matrix-test.xaminim.com"],
   "apps/electron/out/_next/static/chunks/16323.e75ea5a1ebcf1c6e.js":
     ["matrix-overseas-test.xaminim.com", "matrix-test.xaminim.com"],
   "apps/electron/out/_next/static/chunks/16323.f3753b1a94509daf.js":
@@ -45,6 +49,7 @@ export const publishedClientExceptions = {
   "apps/electron/out/_next/static/chunks/17454.5efa1a444d1b72b5.js": ["/Users/minimax/"],
   "apps/electron/out/_next/static/chunks/17454.6adf547ea8aedb9b.js": ["/Users/minimax/"],
   "apps/electron/out/_next/static/chunks/17454.895a69cc8c6c1ac5.js": ["/Users/minimax/"],
+  "apps/electron/out/_next/static/chunks/17454.d6c7984717b14409.js": ["/Users/minimax/"],
   "apps/electron/out/_next/static/chunks/17454.e5041f4b5a2b817e.js": ["/Users/minimax/"],
   "apps/electron/out/_next/static/chunks/21518.addda8ce739a63bc.js":
     ["account-pre.xaminim.com", "account-test.xaminim.com"],
@@ -66,13 +71,25 @@ export const publishedClientExceptions = {
     ["matrix-overseas-pre.xaminim.com", "matrix-overseas-test.xaminim.com", "matrix-pre.xaminim.com", "matrix-test.xaminim.com", "platform-us-pre.xaminim.com", "platform-us-test.xaminim.com", "platform-pre.xaminim.com", "platform-test.xaminim.com", "mmx-pre.xaminim.com", "mmx-test.xaminim.com", "open-platform-for-online-test.xaminim.com", "openplatform-test.xaminim.com", "account-overseas-pre.xaminim.com", "account-overseas-test.xaminim.com", "account-pre.xaminim.com", "account-test.xaminim.com"],
   "apps/electron/out/_next/static/chunks/53243.8e95c8a4d5963dbe.js":
     ["matrix-overseas-pre.xaminim.com", "matrix-overseas-test.xaminim.com", "matrix-pre.xaminim.com", "matrix-test.xaminim.com", "platform-us-pre.xaminim.com", "platform-us-test.xaminim.com", "platform-pre.xaminim.com", "platform-test.xaminim.com", "mmx-pre.xaminim.com", "mmx-test.xaminim.com", "open-platform-for-online-test.xaminim.com", "openplatform-test.xaminim.com", "account-overseas-pre.xaminim.com", "account-overseas-test.xaminim.com", "account-pre.xaminim.com", "account-test.xaminim.com"],
+  "apps/electron/out/_next/static/chunks/53243.a0509cb91a49c9eb.js":
+    ["matrix-overseas-pre.xaminim.com", "matrix-overseas-test.xaminim.com", "matrix-pre.xaminim.com", "matrix-test.xaminim.com", "platform-us-pre.xaminim.com", "platform-us-test.xaminim.com", "platform-pre.xaminim.com", "platform-test.xaminim.com", "mmx-pre.xaminim.com", "mmx-test.xaminim.com", "open-platform-for-online-test.xaminim.com", "openplatform-test.xaminim.com", "account-overseas-pre.xaminim.com", "account-overseas-test.xaminim.com", "account-pre.xaminim.com", "account-test.xaminim.com"],
   "apps/electron/out/_next/static/chunks/53243.a8bd0a081bddd34c.js":
     ["matrix-overseas-pre.xaminim.com", "matrix-overseas-test.xaminim.com", "matrix-pre.xaminim.com", "matrix-test.xaminim.com", "platform-us-pre.xaminim.com", "platform-us-test.xaminim.com", "platform-pre.xaminim.com", "platform-test.xaminim.com", "mmx-pre.xaminim.com", "mmx-test.xaminim.com", "open-platform-for-online-test.xaminim.com", "openplatform-test.xaminim.com", "account-overseas-pre.xaminim.com", "account-overseas-test.xaminim.com", "account-pre.xaminim.com", "account-test.xaminim.com"],
   "apps/electron/out/_next/static/chunks/53243.b639dbc7dd250d8d.js":
     ["account-overseas-pre.xaminim.com", "account-overseas-test.xaminim.com", "account-pre.xaminim.com", "account-test.xaminim.com", "matrix-overseas-pre.xaminim.com", "matrix-overseas-test.xaminim.com", "matrix-pre.xaminim.com", "matrix-test.xaminim.com", "mmx-pre.xaminim.com", "mmx-test.xaminim.com", "open-platform-for-online-test.xaminim.com", "openplatform-test.xaminim.com", "platform-pre.xaminim.com", "platform-test.xaminim.com", "platform-us-pre.xaminim.com", "platform-us-test.xaminim.com"],
+  "apps/electron/out/_next/static/chunks/53243.fb0de21bf19ca8a6.js":
+    ["matrix-overseas-pre.xaminim.com", "matrix-overseas-test.xaminim.com", "matrix-pre.xaminim.com", "matrix-test.xaminim.com", "platform-us-pre.xaminim.com", "platform-us-test.xaminim.com", "platform-pre.xaminim.com", "platform-test.xaminim.com", "mmx-pre.xaminim.com", "mmx-test.xaminim.com", "open-platform-for-online-test.xaminim.com", "openplatform-test.xaminim.com", "account-overseas-pre.xaminim.com", "account-overseas-test.xaminim.com", "account-pre.xaminim.com", "account-test.xaminim.com"],
+  "apps/electron/out/_next/static/chunks/55974.0a58f438076e39c2.js":
+    ["account-pre.xaminim.com", "account-test.xaminim.com"],
   "apps/electron/out/_next/static/chunks/55974.41dd822bd3342f72.js":
     ["account-pre.xaminim.com", "account-test.xaminim.com"],
+  "apps/electron/out/_next/static/chunks/5854.ce53be7c1d6ea71a.js":
+    ["account-pre.xaminim.com", "account-test.xaminim.com"],
   "apps/electron/out/_next/static/chunks/63493-07fe1e3822c44580.js":
+    ["matrix-overseas-pre.xaminim.com", "matrix-overseas-test.xaminim.com", "matrix-pre.xaminim.com", "matrix-test.xaminim.com", "platform-us-pre.xaminim.com", "platform-us-test.xaminim.com", "platform-pre.xaminim.com", "platform-test.xaminim.com", "mmx-pre.xaminim.com", "mmx-test.xaminim.com", "open-platform-for-online-test.xaminim.com", "openplatform-test.xaminim.com", "account-overseas-pre.xaminim.com", "account-overseas-test.xaminim.com", "account-pre.xaminim.com", "account-test.xaminim.com"],
+  "apps/electron/out/_next/static/chunks/63493-1e9a453fd07c230f.js":
+    ["matrix-overseas-pre.xaminim.com", "matrix-overseas-test.xaminim.com", "matrix-pre.xaminim.com", "matrix-test.xaminim.com", "platform-us-pre.xaminim.com", "platform-us-test.xaminim.com", "platform-pre.xaminim.com", "platform-test.xaminim.com", "mmx-pre.xaminim.com", "mmx-test.xaminim.com", "open-platform-for-online-test.xaminim.com", "openplatform-test.xaminim.com", "account-overseas-pre.xaminim.com", "account-overseas-test.xaminim.com", "account-pre.xaminim.com", "account-test.xaminim.com"],
+  "apps/electron/out/_next/static/chunks/63493-38650d2f9bc72874.js":
     ["matrix-overseas-pre.xaminim.com", "matrix-overseas-test.xaminim.com", "matrix-pre.xaminim.com", "matrix-test.xaminim.com", "platform-us-pre.xaminim.com", "platform-us-test.xaminim.com", "platform-pre.xaminim.com", "platform-test.xaminim.com", "mmx-pre.xaminim.com", "mmx-test.xaminim.com", "open-platform-for-online-test.xaminim.com", "openplatform-test.xaminim.com", "account-overseas-pre.xaminim.com", "account-overseas-test.xaminim.com", "account-pre.xaminim.com", "account-test.xaminim.com"],
   "apps/electron/out/_next/static/chunks/63493-82c994d91496a501.js":
     ["matrix-overseas-pre.xaminim.com", "matrix-overseas-test.xaminim.com", "matrix-pre.xaminim.com", "matrix-test.xaminim.com", "platform-us-pre.xaminim.com", "platform-us-test.xaminim.com", "platform-pre.xaminim.com", "platform-test.xaminim.com", "mmx-pre.xaminim.com", "mmx-test.xaminim.com", "open-platform-for-online-test.xaminim.com", "openplatform-test.xaminim.com", "account-overseas-pre.xaminim.com", "account-overseas-test.xaminim.com", "account-pre.xaminim.com", "account-test.xaminim.com"],
@@ -95,7 +112,13 @@ export const publishedClientExceptions = {
     ["platform-pay-test.xaminim.com", "matrix-pre.xaminim.com", "matrix-overseas-pre.xaminim.com", "matrix-test.xaminim.com", "matrix-overseas-test.xaminim.com"],
   "apps/electron/out/_next/static/chunks/70323.31a229fea0819394.js": ["/Users/minimax/"],
   "apps/electron/out/_next/static/chunks/70323.ac6517e92179a16f.js": ["/Users/minimax/"],
+  "apps/electron/out/_next/static/chunks/8101-f1c106904d029454.js":
+    ["matrix-pre.xaminim.com", "matrix-overseas-pre.xaminim.com", "matrix-test.xaminim.com", "matrix-overseas-test.xaminim.com"],
+  "apps/electron/out/_next/static/chunks/82739-11758db1ea90f6ef.js":
+    ["matrix-pre.xaminim.com", "matrix-overseas-pre.xaminim.com", "matrix-test.xaminim.com", "matrix-overseas-test.xaminim.com"],
+  "apps/electron/out/_next/static/chunks/87373-0b4bc572f26b9788.js": ["platform-pay-test.xaminim.com"],
   "apps/electron/out/_next/static/chunks/87373-8b6a367b0320cfe8.js": ["platform-pay-test.xaminim.com"],
+  "apps/electron/out/_next/static/chunks/87373-bbccaf6f8109bbce.js": ["platform-pay-test.xaminim.com"],
   "apps/electron/out/_next/static/chunks/92842.22f07a80b42291fb.js": ["gitlab.xaminim.com", "weaver/idl"],
   "apps/electron/out/_next/static/chunks/92842.24a4c0c04f79425b.js": ["gitlab.xaminim.com", "weaver/idl"],
   "apps/electron/out/_next/static/chunks/97793.c98b1351e067709b.js":
@@ -104,6 +127,10 @@ export const publishedClientExceptions = {
     ["account-pre.xaminim.com", "account-test.xaminim.com"],
   "apps/electron/out/_next/static/chunks/aad4249a.51c068675f46421b.js": ["/Users/minimax/"],
   "apps/electron/out/_next/static/chunks/aad4249a.f146f73aa8db05d0.js": ["/Users/minimax/"],
+  "apps/electron/out/_next/static/chunks/app/(pages)/(mavis)/archon/page-05ec59f75f1eb4e3.js":
+    ["matrix-test.xaminim.com", "matrix-pre.xaminim.com", "matrix-overseas-test.xaminim.com", "matrix-overseas-pre.xaminim.com"],
+  "apps/electron/out/_next/static/chunks/app/(pages)/(mavis)/archon/page-12af9aa35182233f.js":
+    ["matrix-test.xaminim.com", "matrix-pre.xaminim.com", "matrix-overseas-test.xaminim.com", "matrix-overseas-pre.xaminim.com"],
   "apps/electron/out/_next/static/chunks/app/(pages)/(mavis)/archon/page-22c49e3da68ccf18.js":
     ["matrix-test.xaminim.com", "matrix-pre.xaminim.com", "matrix-overseas-test.xaminim.com", "matrix-overseas-pre.xaminim.com"],
   "apps/electron/out/_next/static/chunks/app/(pages)/(mavis)/archon/page-6986a0315fadcda6.js":
@@ -112,18 +139,26 @@ export const publishedClientExceptions = {
     ["matrix-test.xaminim.com", "matrix-pre.xaminim.com", "matrix-overseas-test.xaminim.com", "matrix-overseas-pre.xaminim.com"],
   "apps/electron/out/_next/static/chunks/app/(pages)/(mavis)/archon/page-d3dc639b6e398e8a.js":
     ["matrix-test.xaminim.com", "matrix-pre.xaminim.com", "matrix-overseas-test.xaminim.com", "matrix-overseas-pre.xaminim.com"],
+  "apps/electron/out/_next/static/chunks/app/(pages)/(mavis)/layout-f22f451fda70ee79.js":
+    ["matrix-pre.xaminim.com", "matrix-overseas-pre.xaminim.com", "matrix-test.xaminim.com", "matrix-overseas-test.xaminim.com"],
   "apps/electron/out/_next/static/chunks/app/(pages)/login/page-04376d418f9b218d.js":
     ["account-pre.xaminim.com", "account-test.xaminim.com"],
   "apps/electron/out/_next/static/chunks/app/(pages)/login/page-0975de6f377979f9.js":
     ["account-pre.xaminim.com", "account-test.xaminim.com"],
   "apps/electron/out/_next/static/chunks/app/(pages)/login/page-1d7f441be15ca65f.js":
     ["account-pre.xaminim.com", "account-test.xaminim.com"],
+  "apps/electron/out/_next/static/chunks/app/(pages)/login/page-1e8811abe79f82d0.js":
+    ["account-pre.xaminim.com", "account-test.xaminim.com"],
   "apps/electron/out/_next/static/chunks/app/(pages)/login/page-20ea955f70f8968b.js":
+    ["account-pre.xaminim.com", "account-test.xaminim.com"],
+  "apps/electron/out/_next/static/chunks/app/(pages)/login/page-54cb21c3ae077783.js":
     ["account-pre.xaminim.com", "account-test.xaminim.com"],
   "apps/electron/out/_next/static/chunks/app/(pages)/login/page-aa82178986db1bfb.js":
     ["account-pre.xaminim.com", "account-test.xaminim.com"],
   "apps/electron/out/_next/static/chunks/app/(pages)/login/page-de58ec07bc3219b3.js":
     ["account-pre.xaminim.com", "account-test.xaminim.com"],
+  "apps/electron/out/_next/static/chunks/app/error-077e712585256840.js":
+    ["matrix-overseas-pre.xaminim.com", "matrix-overseas-test.xaminim.com", "matrix-pre.xaminim.com", "matrix-test.xaminim.com", "platform-us-pre.xaminim.com", "platform-us-test.xaminim.com", "platform-pre.xaminim.com", "platform-test.xaminim.com", "mmx-pre.xaminim.com", "mmx-test.xaminim.com", "open-platform-for-online-test.xaminim.com", "openplatform-test.xaminim.com", "account-overseas-pre.xaminim.com", "account-overseas-test.xaminim.com", "account-pre.xaminim.com", "account-test.xaminim.com"],
   "apps/electron/out/_next/static/chunks/app/error-0b74e55e149e6d55.js":
     ["matrix-overseas-pre.xaminim.com", "matrix-overseas-test.xaminim.com", "matrix-pre.xaminim.com", "matrix-test.xaminim.com", "platform-us-pre.xaminim.com", "platform-us-test.xaminim.com", "platform-pre.xaminim.com", "platform-test.xaminim.com", "mmx-pre.xaminim.com", "mmx-test.xaminim.com", "open-platform-for-online-test.xaminim.com", "openplatform-test.xaminim.com", "account-overseas-pre.xaminim.com", "account-overseas-test.xaminim.com", "account-pre.xaminim.com", "account-test.xaminim.com"],
   "apps/electron/out/_next/static/chunks/app/error-22252d52b44850d4.js":
@@ -133,6 +168,8 @@ export const publishedClientExceptions = {
   "apps/electron/out/_next/static/chunks/app/error-63308c1e63bbac15.js":
     ["matrix-overseas-pre.xaminim.com", "matrix-overseas-test.xaminim.com", "matrix-pre.xaminim.com", "matrix-test.xaminim.com", "platform-us-pre.xaminim.com", "platform-us-test.xaminim.com", "platform-pre.xaminim.com", "platform-test.xaminim.com", "mmx-pre.xaminim.com", "mmx-test.xaminim.com", "open-platform-for-online-test.xaminim.com", "openplatform-test.xaminim.com", "account-overseas-pre.xaminim.com", "account-overseas-test.xaminim.com", "account-pre.xaminim.com", "account-test.xaminim.com"],
   "apps/electron/out/_next/static/chunks/app/error-b4b58eb8708d7237.js":
+    ["matrix-overseas-pre.xaminim.com", "matrix-overseas-test.xaminim.com", "matrix-pre.xaminim.com", "matrix-test.xaminim.com", "platform-us-pre.xaminim.com", "platform-us-test.xaminim.com", "platform-pre.xaminim.com", "platform-test.xaminim.com", "mmx-pre.xaminim.com", "mmx-test.xaminim.com", "open-platform-for-online-test.xaminim.com", "openplatform-test.xaminim.com", "account-overseas-pre.xaminim.com", "account-overseas-test.xaminim.com", "account-pre.xaminim.com", "account-test.xaminim.com"],
+  "apps/electron/out/_next/static/chunks/app/error-d052c3fa8ccd1d4d.js":
     ["matrix-overseas-pre.xaminim.com", "matrix-overseas-test.xaminim.com", "matrix-pre.xaminim.com", "matrix-test.xaminim.com", "platform-us-pre.xaminim.com", "platform-us-test.xaminim.com", "platform-pre.xaminim.com", "platform-test.xaminim.com", "mmx-pre.xaminim.com", "mmx-test.xaminim.com", "open-platform-for-online-test.xaminim.com", "openplatform-test.xaminim.com", "account-overseas-pre.xaminim.com", "account-overseas-test.xaminim.com", "account-pre.xaminim.com", "account-test.xaminim.com"],
   "apps/electron/out/_next/static/chunks/app/error-e1794c84164025d3.js":
     ["account-overseas-pre.xaminim.com", "account-overseas-test.xaminim.com", "account-pre.xaminim.com", "account-test.xaminim.com", "matrix-overseas-pre.xaminim.com", "matrix-overseas-test.xaminim.com", "matrix-pre.xaminim.com", "matrix-test.xaminim.com", "mmx-pre.xaminim.com", "mmx-test.xaminim.com", "open-platform-for-online-test.xaminim.com", "openplatform-test.xaminim.com", "platform-pre.xaminim.com", "platform-test.xaminim.com", "platform-us-pre.xaminim.com", "platform-us-test.xaminim.com"],
@@ -146,16 +183,22 @@ export const publishedClientExceptions = {
     ["account-overseas-pre.xaminim.com", "account-overseas-test.xaminim.com", "account-pre.xaminim.com", "account-test.xaminim.com", "matrix-overseas-pre.xaminim.com", "matrix-overseas-test.xaminim.com", "matrix-pre.xaminim.com", "matrix-test.xaminim.com"],
   "apps/electron/resources/pptx-core/r/_framework/dotnet.native.afikkofx3k.wasm": ["/Users/minimax/"],
   "apps/electron/resources/pptx-core/r/_framework/dotnet.native.q1bp8lh4u4.js": ["/Users/minimax/"],
+  "apps/electron/resources/pptx-core/r/_framework/Mavis.Pptx.Importer.5nxxdr4wyi.wasm": ["/Users/minimax/"],
   "apps/electron/resources/pptx-core/r/_framework/Mavis.Pptx.Importer.6wn83uqyzc.wasm": ["/Users/minimax/"],
+  "apps/electron/resources/pptx-core/r/_framework/Mavis.Pptx.Importer.9ul7jt5r9t.wasm": ["/Users/minimax/"],
   "apps/electron/resources/pptx-core/r/_framework/Mavis.Pptx.Importer.dnv1tl56tv.wasm": ["/Users/minimax/"],
   "apps/electron/resources/pptx-core/r/_framework/Mavis.Pptx.Importer.gxtuzq08i4.wasm": ["/Users/minimax/"],
   "apps/electron/resources/pptx-core/r/_framework/Mavis.Pptx.Importer.gy1nfryl4l.wasm": ["/Users/minimax/"],
   "apps/electron/resources/pptx-core/r/_framework/Mavis.Pptx.Importer.hqtbpm89y3.wasm": ["/Users/minimax/"],
   "apps/electron/resources/pptx-core/r/_framework/Mavis.Pptx.Importer.nkp39sof0u.wasm": ["/Users/minimax/"],
   "apps/electron/resources/pptx-core/r/_framework/Mavis.Pptx.Importer.tedze088wg.wasm": ["/Users/minimax/"],
+  "apps/electron/resources/pptx-core/r/_framework/Mavis.Pptx.Importer.Wasm.2tg92986f1.wasm":
+    ["/Users/minimax/"],
   "apps/electron/resources/pptx-core/r/_framework/Mavis.Pptx.Importer.Wasm.3lzmgpdifh.wasm":
     ["/Users/minimax/"],
   "apps/electron/resources/pptx-core/r/_framework/Mavis.Pptx.Importer.Wasm.73xzi6k66x.wasm":
+    ["/Users/minimax/"],
+  "apps/electron/resources/pptx-core/r/_framework/Mavis.Pptx.Importer.Wasm.eoaoq7qnoj.wasm":
     ["/Users/minimax/"],
   "apps/electron/resources/pptx-core/r/_framework/Mavis.Pptx.Importer.Wasm.m7r8hpvrpn.wasm":
     ["/Users/minimax/"],
@@ -171,8 +214,10 @@ export const publishedClientExceptions = {
   "apps/electron/resources/pptx-core/r/_framework/Mavis.Pptx.SafeOpc.3wkxx8bd38.wasm": ["/Users/minimax/"],
   "apps/electron/resources/pptx-core/r/_framework/Mavis.Pptx.SafeOpc.d0uyzqg6c1.wasm": ["/Users/minimax/"],
   "apps/electron/resources/pptx-core/r/_framework/Mavis.Pptx.SafeOpc.kzxihiji8t.wasm": ["/Users/minimax/"],
+  "apps/electron/resources/pptx-core/r/_framework/Mavis.Pptx.SafeOpc.rjfe75ub90.wasm": ["/Users/minimax/"],
   "apps/electron/resources/pptx-core/r/_framework/Mavis.Pptx.SafeOpc.szxihpxf0g.wasm": ["/Users/minimax/"],
   "apps/electron/resources/pptx-core/r/_framework/Mavis.Pptx.SafeOpc.vpwzczwafy.wasm": ["/Users/minimax/"],
+  "apps/electron/resources/pptx-core/r/_framework/Mavis.Pptx.SafeOpc.xnx12h0re9.wasm": ["/Users/minimax/"],
   "apps/electron/resources/pptx-core/r/_framework/Mavis.Pptx.SafeOpc.zqtyoqiohq.wasm": ["/Users/minimax/"],
   "apps/electron/resources/session-transfer/win32-x64/mavis-session-transfer-client.exe":
     ["gitlab.xaminim.com"],

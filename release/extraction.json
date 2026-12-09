@@ -23,6 +23,7 @@
     "packages/config",
     "packages/local-runtime",
     "packages/local-runtime-v2",
+    "packages/harness",
     "packages/mcode-tools-host",
     "packages/oauth-core",
     "packages/oauth-lease-protocol",
