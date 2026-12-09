@@ -6,6 +6,16 @@ section for the released version, so a version without a section cannot be
 released. Keep entries user-facing; internal refactors, test-only changes and
 packaging changes that do not alter behavior do not need an entry.
 
+## 3.1.25 · 2026-12-09
+
+### Fixed
+
+- When the page process stops (crash, kill or out of memory), the client now
+  records the reason and exit code in its local log — including when the window
+  is already being torn down, which previously left nothing on disk. A report of
+  "页面运行异常" used to arrive with no evidence to diagnose it. Recovery
+  behaviour is unchanged.
+
 ## 3.1.24 · 2026-12-07
 
 ### Changed
