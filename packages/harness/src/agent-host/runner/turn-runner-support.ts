@@ -46,13 +46,73 @@ interface TurnEventIdentity {
   readonly runtimeSeqGenerator: NonNullable<LocalRuntimeTurnRunnerInput['runtimeSeqGenerator']>;
 }
 
+/** 允许给出近似提示的最大编辑距离；再远就是猜，不如让宿主报原始文案。 */
+const MAX_SUGGESTION_DISTANCE = 1;
+
 export function missingTurnToolMessage(
   toolName: string,
   childTools: readonly RuntimeTool[] | undefined,
+  declaredToolNames?: readonly string[],
 ): string | undefined {
   if (!childTools && toolName === 'run_code')
     return 'run_code is disabled for this turn. Use the current native tool catalog.';
-  return undefined;
+  const suggestion = suggestDeclaredToolName(toolName, declaredToolNames);
+  if (!suggestion) return undefined;
+  return `Tool ${toolName} not found. Did you mean ${suggestion}?`;
+}
+
+/**
+ * MCP 工具名写成 `mcp__<server>__<tool>`（双下划线分段），分发器却是 `mcp_invoke`，两套分隔符
+ * 在同一轮里混用，模型会写出 `mcp__invoke`。名字只差下划线数量或一个字符时把正确名字说出来，
+ * 否则返回 undefined，由宿主沿用原始文案。
+ */
+function suggestDeclaredToolName(
+  toolName: string,
+  declaredToolNames: readonly string[] | undefined,
+): string | undefined {
+  if (!declaredToolNames?.length) return undefined;
+  const shape = canonicalToolName(toolName);
+  const sameShape = declaredToolNames.filter((name) => canonicalToolName(name) === shape);
+  // 多个声明共用同一形状时不猜，猜错比不猜更糟。
+  if (sameShape.length === 1) return sameShape[0];
+  if (sameShape.length > 1) return undefined;
+  let best: string | undefined;
+  let bestDistance = MAX_SUGGESTION_DISTANCE + 1;
+  let ties = 0;
+  for (const name of declaredToolNames) {
+    const distance = editDistance(shape, canonicalToolName(name), MAX_SUGGESTION_DISTANCE);
+    if (distance > MAX_SUGGESTION_DISTANCE) continue;
+    if (distance < bestDistance) {
+      bestDistance = distance;
+      best = name;
+      ties = 1;
+    } else if (distance === bestDistance) {
+      ties += 1;
+    }
+  }
+  return best !== undefined && ties === 1 ? best : undefined;
+}
+
+function canonicalToolName(name: string): string {
+  return name.replace(/_+/gu, '_').toLowerCase();
+}
+
+/** 带上限的编辑距离：一旦超过 `limit` 就返回 `limit + 1`，调用方据此丢弃。 */
+function editDistance(a: string, b: string, limit: number): number {
+  if (Math.abs(a.length - b.length) > limit) return limit + 1;
+  let previous = Array.from({ length: b.length + 1 }, (_, index) => index);
+  for (let row = 1; row <= a.length; row += 1) {
+    const current = [row];
+    for (let column = 1; column <= b.length; column += 1) {
+      current[column] = Math.min(
+        previous[column] + 1,
+        current[column - 1] + 1,
+        previous[column - 1] + (a[row - 1] === b[column - 1] ? 0 : 1),
+      );
+    }
+    previous = current;
+  }
+  return Math.min(previous[b.length], limit + 1);
 }
 
 export function isTerminalStatus(event: Parameters<PiEventWriter['pushRuntime']>[0]): boolean {

@@ -4627,6 +4627,7 @@
     "packages/harness/src/agent-host/runner/reminder/window-frozen-reminder.ts",
     "packages/harness/src/agent-host/runner/turn-close-error.ts",
     "packages/harness/src/agent-host/runner/turn-outcome.ts",
+    "packages/harness/src/agent-host/runner/turn-runner-support.test.ts",
     "packages/harness/src/agent-host/runner/turn-runner-support.ts",
     "packages/harness/src/agent-host/safety/contracts.ts",
     "packages/harness/src/agent-host/safety/observability.ts",
