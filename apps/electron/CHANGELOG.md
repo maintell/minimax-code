@@ -6,6 +6,18 @@ section for the released version, so a version without a section cannot be
 released. Keep entries user-facing; internal refactors, test-only changes and
 packaging changes that do not alter behavior do not need an entry.
 
+## 3.1.26 · 2026-12-11
+
+### Fixed
+
+- A mistyped tool name no longer comes back as a bare "not found". When the
+  requested name is one character or one extra underscore away from a tool the
+  turn actually has, the tool result now names the tool that was meant — for
+  example `Tool mcp__invoke not found. Did you mean mcp_invoke?`. Before this,
+  a single misplaced underscore could be retried for a whole turn while the
+  assistant concluded the tool itself was broken, so the work it was doing
+  stalled even though nothing was wrong with the tool.
+
 ## 3.1.25 · 2026-12-09
 
 ### Fixed
