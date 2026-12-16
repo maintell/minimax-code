@@ -21,7 +21,7 @@ import {
   type TaskStore,
 } from './domain.js';
 
-import { buildListSelection, getOrderValue, matchesQuery } from './task-query.js';
+import { buildListSelection, getOrderValue, isPageableQuery, matchesQuery } from './task-query.js';
 import {
   type DataDirInput,
   type DatabaseLike,
@@ -84,16 +84,37 @@ export class SqliteLocalBackgroundTaskStore implements TaskStore {
       const orderBy = query.orderBy ?? 'created_at';
       const offset = parseCursor(query.cursor);
       const limit = clampLimit(query.limit);
-      const tasks = this.readMatchingInDb(db, query).sort((left, right) => {
-        const leftValue = getOrderValue(left, orderBy);
-        const rightValue = getOrderValue(right, orderBy);
-        return order === 'asc' ? leftValue - rightValue : rightValue - leftValue;
+      // Every filter but `parentTaskId` is a column, and that one lives only inside
+      // `record_json`. Without it SQLite orders and pages the result itself; with it the store
+      // still reads every match so the filter runs before the page is cut.
+      if (!isPageableQuery(query)) {
+        const tasks = this.readMatchingInDb(db, query).sort((left, right) => {
+          const leftValue = getOrderValue(left, orderBy);
+          const rightValue = getOrderValue(right, orderBy);
+          return order === 'asc' ? leftValue - rightValue : rightValue - leftValue;
+        });
+        const items = tasks.slice(offset, offset + limit).map(cloneTask);
+        const nextOffset = offset + items.length;
+        return {
+          items,
+          ...(nextOffset < tasks.length ? { nextCursor: String(nextOffset) } : {}),
+        };
+      }
+      // One row past the page tells the caller whether another page exists.
+      const selection = buildListSelection(query, {
+        offset,
+        limit: limit + 1,
+        orderBy,
+        order,
       });
-      const items = tasks.slice(offset, offset + limit).map(cloneTask);
-      const nextOffset = offset + items.length;
+      const rows = db.prepare(selection.sql).all(...selection.params);
+      const items = rows.slice(0, limit).flatMap((row) => {
+        const task = parseJson<BackgroundTask>((row as TaskRow).record_json);
+        return task && matchesQuery(task, query) ? [cloneTask(task)] : [];
+      });
       return {
         items,
-        ...(nextOffset < tasks.length ? { nextCursor: String(nextOffset) } : {}),
+        ...(rows.length > limit ? { nextCursor: String(offset + items.length) } : {}),
       };
     });
   }

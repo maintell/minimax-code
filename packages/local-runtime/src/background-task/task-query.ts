@@ -21,7 +21,42 @@ export function matchesQuery(task: BackgroundTask, query: TaskQuery): boolean {
   return true;
 }
 
-export function buildListSelection(query: TaskQuery): { sql: string; params: unknown[] } {
+/**
+ * Whether every filter of `query` is a column, so SQLite can order and page the result itself.
+ * A `parentTaskId` lives only inside `record_json`: that query has to decode each matching row
+ * before it can tell whether the row belongs to the page.
+ */
+export function isPageableQuery(query: TaskQuery): boolean {
+  return query.parentTaskId === undefined;
+}
+
+/** One page drawn inside SQLite rather than in JavaScript after reading every match. */
+export interface TaskListPage {
+  readonly offset: number;
+  readonly limit: number;
+  readonly orderBy: NonNullable<TaskQuery['orderBy']>;
+  readonly order: 'asc' | 'desc';
+}
+
+/** Sort keys are stored columns; a task without an end time sorts as 0, as `getOrderValue` does. */
+const ORDER_COLUMNS: Record<NonNullable<TaskQuery['orderBy']>, string> = {
+  created_at: 'created_at_ms',
+  updated_at: 'updated_at_ms',
+  completed_at: 'coalesce(ended_at_ms, 0)',
+};
+
+/** Terminal statuses, as `isTerminalTaskStatus` reads them. */
+const TERMINAL_STATUS_SQL = `('succeeded', 'failed', 'canceled', 'lost')`;
+
+/**
+ * The rows a `TaskQuery` selects, as far as its filters can be expressed in SQL. Without a page
+ * the caller reads and filters the result itself; with one, SQLite orders and limits it, so a
+ * Session with thousands of finished Tasks stops costing a full `record_json` read per list.
+ */
+export function buildListSelection(
+  query: TaskQuery,
+  page?: TaskListPage,
+): { sql: string; params: unknown[] } {
   const clauses: string[] = [];
   const params: unknown[] = [];
 
@@ -34,6 +69,12 @@ export function buildListSelection(query: TaskQuery): { sql: string; params: unk
   if (query.ownerSessionId) {
     clauses.push('owner_session_id = ?');
     params.push(query.ownerSessionId);
+  }
+  if (query.kinds) {
+    if (query.kinds.length === 0)
+      return { sql: 'SELECT record_json FROM local_runtime_background_tasks WHERE 0', params: [] };
+    clauses.push(`kind IN (${query.kinds.map(() => '?').join(', ')})`);
+    params.push(...query.kinds);
   }
   if (query.statuses) {
     if (query.statuses.length === 0)
@@ -58,12 +99,19 @@ export function buildListSelection(query: TaskQuery): { sql: string; params: unk
     params.push(query.updatedBefore);
   }
   if (query.undeliveredOnly) {
+    // Only a finished Task can be undelivered; a running one is not a candidate yet.
     clauses.push('delivered_at_ms IS NULL');
+    clauses.push(`status IN ${TERMINAL_STATUS_SQL}`);
   }
 
+  const selection = `SELECT record_json FROM local_runtime_background_tasks${clauses.length ? ` WHERE ${clauses.join(' AND ')}` : ''}`;
+  if (!page) return { sql: selection, params };
+
+  const direction = page.order === 'asc' ? 'ASC' : 'DESC';
+  // `task_id` breaks ties so two pages never overlap or skip rows that share a millisecond.
   return {
-    sql: `SELECT record_json FROM local_runtime_background_tasks${clauses.length ? ` WHERE ${clauses.join(' AND ')}` : ''}`,
-    params,
+    sql: `${selection} ORDER BY ${ORDER_COLUMNS[page.orderBy]} ${direction}, task_id ASC LIMIT ? OFFSET ?`,
+    params: [...params, page.limit, page.offset],
   };
 }
 

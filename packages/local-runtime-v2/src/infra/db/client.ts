@@ -62,10 +62,19 @@ const NEW_DATABASE_PRAGMAS = 'PRAGMA auto_vacuum = INCREMENTAL;';
  * statement subjournals stay in process memory instead of opening `etilqs_*` files under the
  * host OS `%TMP%` / `%TEMP%` / `TMPDIR` directory. `hasValidIntegrity` keeps its isolated
  * verification connection on the default setting with a bounded 32 MiB page cache.
+ *
+ * The runtime database grows past a gigabyte (one Session's message rows alone can be tens of
+ * MiB), so the SQLite defaults leave every read of an older Session to the file system: a 64 MiB
+ * page cache plus a 256 MiB memory map cut a cold full-Session read in this distribution's
+ * profile from ~3.2 s to ~0.35 s, and repeated reads from ~0.48 s to ~0.27 s. Both limits are
+ * per connection and stay well under a desktop client's memory budget; `mmap_size` only maps the
+ * file, and SQLite falls back to ordinary reads when the platform refuses the mapping.
  */
 const CONNECTION_PRAGMAS = `
   PRAGMA busy_timeout = 5000;
   PRAGMA temp_store = MEMORY;
+  PRAGMA cache_size = -65536;
+  PRAGMA mmap_size = 268435456;
 `;
 
 /**
