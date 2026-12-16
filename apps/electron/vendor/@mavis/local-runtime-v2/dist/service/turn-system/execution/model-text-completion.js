@@ -51,6 +51,7 @@ export function createProductionSessionTitleModel(product, nowMs) {
                 // A title is a 1,000-token auxiliary request under a 10s budget: inheriting the
                 // conversation's thinking tier spends that budget on reasoning instead of the summary.
                 minimumThinking: true,
+                useOfficialTitleModel: true,
             });
         },
         resolveModel: async (input) => {

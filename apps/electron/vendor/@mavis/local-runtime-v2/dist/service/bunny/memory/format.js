@@ -1,7 +1,7 @@
 import { countTokens } from 'gpt-tokenizer/encoding/o200k_base';
 import { MEMORY_TYPES, } from './contracts.js';
 import { memoryDiskName } from './disk-layout.js';
-import { bunnyMemoryBlock, DAILY_MEMORY_ERROR, FORGOTTEN_MEMORY_ERROR, MAIN_MEMORY_ERROR, MEMORY_FILE_ERROR, MEMORY_INJECTION_TAIL, memoryFormatError, memoryInjectionGroup, memoryInjectionLine, } from '../../coordinator-text/index.js';
+import { bunnyMemoryBlock, DAILY_MEMORY_ERROR, FORGOTTEN_MEMORY_ERROR, MAIN_MEMORY_ERROR, MEMORY_FILE_ERROR, memoryFormatError, resolveMemoryInjectionTail, memoryInjectionGroup, memoryInjectionLine, } from '../../coordinator-text/index.js';
 /** Upper bound of the main memory: the whole `memory.md`, and the injected block. */
 export const MAX_MEMORY_TOKENS = 5000;
 export const EMPTY_MEMORY = '# Bunny 记得的事\n';
@@ -353,6 +353,6 @@ function renderInjection(entries) {
         .sort()
         .at(-1)
         ?.replace(/[^\d-]/gu, '') ?? '';
-    return bunnyMemoryBlock(updated, [content, MEMORY_INJECTION_TAIL]);
+    return bunnyMemoryBlock(updated, [content, resolveMemoryInjectionTail()]);
 }
 //# sourceMappingURL=format.js.map

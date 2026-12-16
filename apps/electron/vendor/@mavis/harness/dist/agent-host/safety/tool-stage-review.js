@@ -1,9 +1,19 @@
 import { createSafetyMetrics } from './observability.js';
 import { boundedSafetyCheck, resolveSafetyPolicy, safetyRetryDelay } from './policy.js';
-/** v1 text (cloud-runtime `run-pi-turn`) for a call whose arguments failed review. */
-export const TOOL_CALL_NOT_EXECUTED = 'Tool call was not executed.';
-/** v1 text that replaces a tool result that failed review. */
-export const TOOL_RESULT_UNAVAILABLE = 'Tool result unavailable.';
+/**
+ * 参数审核没放行时给模型的说明。
+ *
+ * 不能只说「未执行」：模型会去排查为什么，常把触发拦截的那串原文（参数里的变量名、注释、字符串）
+ * 复述进下一段思考，思考随后同样被拦，一次参数拦截变成整轮被撤。所以这里说明是内容策略拦截，
+ * 并要求不要复述参数。文案面向模型，不要写命中词。
+ */
+export const TOOL_CALL_NOT_EXECUTED = 'This tool call was blocked by the content safety policy and did not run. ' +
+    'Do not repeat or quote its arguments in your reply or reasoning. ' +
+    'Rewrite the call another way, for example with different identifiers or wording.';
+/** 结果被拦时给模型的说明，理由同上：说明是内容策略拦截，不复述内容。 */
+export const TOOL_RESULT_UNAVAILABLE = 'This tool result was blocked by the content safety policy. ' +
+    'The call ran, but its output cannot be shown. Do not try to reconstruct it; ' +
+    'take a different approach.';
 /** `undefined` when the policy enables no tool stage, so no hook is installed. */
 export function createToolContentReview(options) {
     const policy = resolveSafetyPolicy(options.safety?.policy);

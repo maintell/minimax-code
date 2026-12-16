@@ -1,16 +1,15 @@
-/**
- * OSS 模块
- * 上传/下载文件到 OSS
- */
 import * as fs from "fs/promises";
 import { createReadStream } from "fs";
+import * as http from "node:http";
+import * as https from "node:https";
 import path_ from "path";
-import { net, app } from "electron";
+import * as electron from "electron";
 import { getUserInfo } from "../../ipc/storage.ipc";
 import logger from "../../utils/logger";
 import { isDev, isEn, DOMAIN_URL } from "../../config";
 import { getStandardUserAgent } from "../../utils/tool";
 import { assertSameLoginEpoch } from "@mavis/oauth-core";
+import { resolveOutboundProxyUrl, createOutboundProxyAgent } from "../remote-control-bridge/ws-proxy";
 const FILE_META_SUCCESS = 1;
 const FILE_META_FAILED = 0;
 const PATH = '/matrix/api/v1/log/upload';
@@ -80,7 +79,7 @@ export async function fetchWithSharedAuth(url, request) {
     if (request.expectedUserId !== undefined) {
         await assertLeaseAccount(configuration.session, lease, request.expectedUserId);
     }
-    const send = () => net.fetch(url, {
+    const send = () => electron.net.fetch(url, {
         method: 'POST',
         ...(signal ? { signal } : {}),
         headers: {
@@ -112,10 +111,6 @@ export async function fetchWithSharedAuth(url, request) {
     }
     return resp;
 }
-/**
- * 获取预签名 URL
- * @returns 预签名 URL 响应
- */
 export const getPresignedUrl = async (isLog = false, baseFileName,
 /** 可选取消信号（上传总超时用）；不传与原来一致。 */
 signal,
@@ -126,7 +121,7 @@ expectedUserId) => {
     if (isLog) {
         // 与渲染进程公共参数同名：安装包版本带通道后缀（内测包是 -preview），服务端据此区分内测上报。
         url.searchParams.set('is_desktop', '1');
-        url.searchParams.set('desktop_version', app.getVersion());
+        url.searchParams.set('desktop_version', electron.app.getVersion());
     }
     const path = url.toString();
     try {
@@ -142,8 +137,12 @@ expectedUserId) => {
         if (!resp.ok) {
             throw new Error(`OSS presigned URL request failed with HTTP ${resp.status}.`);
         }
-        const data = (await resp.json());
-        return data;
+        const raw = (await resp.json());
+        const uploadId = raw.upload_id !== undefined && raw.upload_id !== null ? String(raw.upload_id).trim() : '';
+        return {
+            ...raw,
+            upload_id: uploadId,
+        };
     }
     catch (error) {
         logger.error(`[OSS] Failed to get presigned URL: ${path}, error: ${error instanceof Error ? error.message : String(error)}`);
@@ -151,11 +150,6 @@ expectedUserId) => {
     }
 };
 
-/**
- * 上传单个文件到 OSS
- * @param fileInfo 文件元信息
- * @returns 上传结果
- */
 export const uploadToOSS = async (fileInfo, isLog = false,
 /**
  * timeoutMs：取预签名地址加上传的总超时，超时按上传失败返回；不传不限，其他调用方行为不变。
@@ -175,7 +169,6 @@ options = {}) => {
     }
     let fileName = '';
     try {
-        // 如果是 /user/download/xxx.mp4 -> xxx.mp4
         fileName = path_.basename(file_path);
     }
     catch (error) {
@@ -191,7 +184,6 @@ options = {}) => {
                 err_msg: 'No presigned url provided',
             };
         }
-        // 检查文件是否存在并获取大小
         let fileSize;
         try {
             const fileStat = await fs.stat(file_path);
@@ -204,63 +196,14 @@ options = {}) => {
                 err_msg: `File not found: ${file_path}`,
             };
         }
-        // 使用 PUT 方法上传到预签名 URL
-        // ⚠️ 注意：不要设置 Content-Type 和 Content-Length
-        // 预签名 URL 的签名已包含这些信息，手动设置会导致签名不匹配
-        const STREAM_THRESHOLD = 50 * 1024 * 1024; // 50MB
-        let uploadResponse;
-        // 诊断日志包不管多大都一次读进内存再 PUT。流式请求体并不能真正边读边传：Electron net.fetch 不支持
-        // chunked 上传，会先把请求体全部读完才发请求，而且每读一块都要把已读内容整体复制一遍。按默认 64KB
-        // 一块读 300MB 的包，内存会涨到约 5GB，读的时间也随大小成平方增长。一次读入时，内存约为文件大小
-        // 加上 Electron 网络层的拷贝；诊断包有 512MB 上限，可以接受。其他文件可能超过 readFile 能读的
-        // 2GiB，仍走原来的分支。
-        if (!isLog && fileSize >= STREAM_THRESHOLD) {
-            // 大文件使用流式上传，避免 V8 OOM
-            const fileStream = createReadStream(file_path);
-            const body = new ReadableStream({
-                start(controller) {
-                    fileStream.on('data', (chunk) => {
-                        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-                        controller.enqueue(new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength));
-                        if (controller.desiredSize !== null && controller.desiredSize <= 0) {
-                            fileStream.pause();
-                        }
-                    });
-                    fileStream.on('end', () => controller.close());
-                    fileStream.on('error', (err) => controller.error(err));
-                },
-                pull() {
-                    fileStream.resume();
-                },
-                cancel() {
-                    fileStream.destroy();
-                },
-            });
-            uploadResponse = await net.fetch(presignedUrl, {
-                method: 'PUT',
-                body,
-                duplex: 'half',
-                ...(signal ? { signal } : {}),
-            });
-        }
-        else {
-            const fileBuffer = await fs.readFile(file_path);
-            uploadResponse = await net.fetch(presignedUrl, {
-                method: 'PUT',
-                body: fileBuffer,
-                ...(signal ? { signal } : {}),
-            });
-        }
-        logger.info(`[OSS] Upload response: ${JSON.stringify(uploadResponse)}`);
+        // 使用 Node http/https 流式 PUT 到预签名 URL：
+        // 1. 规避 fs.readFile 对 >2GiB 文件的 ERR_FS_FILE_TOO_LARGE 以及 Electron net.fetch 在非 chunked
+        //    模式下的整包内存拼接与平方级拷贝，使最大 4GiB 诊断包保持恒定内存占用；
+        // 2. 显式携带精确 Content-Length（非 chunked），且不附带未参与 OSS 预签名的 Content-Type。
+        const uploadResponse = await putFileToPresignedUrl(presignedUrl, file_path, fileSize, signal);
+        logger.info(`[OSS] Upload response status: ${uploadResponse.status}`);
         if (!uploadResponse.ok) {
-            // 获取错误响应体以便调试
-            let errorBody = '';
-            try {
-                errorBody = await uploadResponse.text();
-            }
-            catch (e) {
-                errorBody = '(unable to read error body)';
-            }
+            const errorBody = uploadResponse.bodyText || '(empty error body)';
             logger.error(`[OSS] Upload failed: ${uploadResponse.status} ${uploadResponse.statusText}`);
             logger.error(`[OSS] Error body: ${errorBody}`);
             return {
@@ -269,12 +212,11 @@ options = {}) => {
                 err_msg: `Upload failed with status: ${uploadResponse.status} ${uploadResponse.statusText}`,
             };
         }
-        // 从预签名 URL 中提取 CDN URL（去掉查询参数）
         const cdnUrl = presignedUrl.split('?')[0];
         logger.info(`[OSS] Upload successful: from ${file_path} to ${cdnUrl}`);
         return {
             ...fileInfo,
-            upload_id: uploadId,
+            upload_id: uploadId || undefined,
             cdn_url: cdnUrl,
             success: FILE_META_SUCCESS,
         };
@@ -291,11 +233,117 @@ options = {}) => {
     }
 };
 
-/**
- * 批量上传文件到 OSS
- * @param files 文件元信息数组
- * @returns 上传结果数组
- */
+const UPLOAD_STREAM_CHUNK_BYTES = 256 * 1024;
+const MAX_ERROR_RESPONSE_BYTES = 64 * 1024;
+async function putFileToPresignedUrl(presignedUrl, filePath, fileSize, signal) {
+    if (signal?.aborted) {
+        throw signal.reason instanceof Error
+            ? signal.reason
+            : new DOMException('The operation was aborted.', 'AbortError');
+    }
+    const target = new URL(presignedUrl);
+    const isHttps = target.protocol === 'https:';
+    const defaultSession = 'session' in electron
+        ? electron.session?.defaultSession
+        : undefined;
+    const proxyResolver = defaultSession?.resolveProxy;
+    const resolveProxy = proxyResolver
+        ? (probeUrl) => proxyResolver.call(defaultSession, probeUrl)
+        : undefined;
+    const proxyUrl = await resolveOutboundProxyUrl(presignedUrl, {
+        ...(resolveProxy ? { resolveProxy } : {}),
+    });
+    if (signal?.aborted) {
+        throw signal.reason instanceof Error
+            ? signal.reason
+            : new DOMException('The operation was aborted.', 'AbortError');
+    }
+    const agent = proxyUrl ? createOutboundProxyAgent(proxyUrl, isHttps) : undefined;
+    const fileStream = createReadStream(filePath, { highWaterMark: UPLOAD_STREAM_CHUNK_BYTES });
+    return new Promise((resolve, reject) => {
+        let settled = false;
+        let earlyHttpError = false;
+        const requestFn = isHttps ? https.request : http.request;
+        const req = requestFn(target, {
+            method: 'PUT',
+            headers: {
+                'Content-Length': String(fileSize),
+            },
+            ...(agent ? { agent } : {}),
+        });
+        const cleanup = () => {
+            signal?.removeEventListener('abort', onAbort);
+            fileStream.destroy();
+            agent?.destroy();
+        };
+        const resolveOnce = (value) => {
+            if (settled)
+                return;
+            settled = true;
+            cleanup();
+            resolve(value);
+        };
+        const rejectOnce = (error) => {
+            if (settled)
+                return;
+            settled = true;
+            cleanup();
+            reject(error instanceof Error ? error : new Error(String(error)));
+        };
+        const onAbort = () => {
+            const reason = signal?.reason instanceof Error
+                ? signal.reason
+                : new DOMException('The operation was aborted.', 'AbortError');
+            fileStream.unpipe(req);
+            fileStream.destroy();
+            req.destroy(reason);
+            rejectOnce(reason);
+        };
+        signal?.addEventListener('abort', onAbort, { once: true });
+        req.on('response', (res) => {
+            const status = res.statusCode ?? 0;
+            const statusText = res.statusMessage ?? '';
+            if (status >= 400) {
+                earlyHttpError = true;
+                fileStream.unpipe(req);
+                fileStream.destroy();
+            }
+            const chunks = [];
+            let captured = 0;
+            res.on('data', (chunk) => {
+                if (captured >= MAX_ERROR_RESPONSE_BYTES)
+                    return;
+                const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+                const slice = buf.subarray(0, MAX_ERROR_RESPONSE_BYTES - captured);
+                chunks.push(slice);
+                captured += slice.byteLength;
+            });
+            res.on('end', () => {
+                if (earlyHttpError)
+                    req.destroy();
+                resolveOnce({
+                    ok: status >= 200 && status < 300,
+                    status,
+                    statusText,
+                    bodyText: Buffer.concat(chunks).toString('utf8'),
+                });
+            });
+            res.on('error', (error) => {
+                rejectOnce(error);
+            });
+        });
+        req.on('error', (error) => {
+            if (earlyHttpError)
+                return;
+            rejectOnce(error);
+        });
+        fileStream.on('error', (error) => {
+            req.destroy(error);
+            rejectOnce(error);
+        });
+        fileStream.pipe(req);
+    });
+}
 export const uploadMultipleToOSS = async (files, isLog = false) => {
     const results = [];
     for (const file of files) {
@@ -312,11 +360,10 @@ export const uploadMultipleToOSS = async (files, isLog = false) => {
  */
 export const downloadFromOSS = async (cdnUrl, filePath) => {
     try {
-        const response = await net.fetch(cdnUrl);
+        const response = await electron.net.fetch(cdnUrl);
         if (!response.ok) {
             throw new Error(`HTTP error: ${response.status} ${response.statusText}`);
         }
-        // 确保目标目录存在
         const dir = path_.dirname(filePath);
         await fs.mkdir(dir, { recursive: true });
         const buffer = await response.arrayBuffer();

@@ -1,6 +1,5 @@
 import { initializeMiniAppSuggestion } from '../../service/miniapp-suggestion/index.js';
 import { miniAppAccountId } from './miniapp-launchpad-application.js';
-import { homedir } from 'node:os';
 import path from 'node:path';
 import { withPptPreviewTaskStop } from './ppt-task-stop-cascade.js';
 import { bunnyMemoryRoot, createBunnyFirstLookupDispatchCheck, createBunnyMediaDescriptionRepository, createBunnyRoundBudgetExtension, } from '../../service/bunny/index.js';
@@ -9,15 +8,13 @@ import { createProtectedRootDecisions, readLocalPermissionMode, runtimeStateProt
 import { createRuntimeAssignmentExecutionExtension } from './assignment-snapshot-product.js';
 import { withAssignmentTurnSettlement } from './assignment-turn-settlement.js';
 import { createTurnAgentKindResolver } from './turn-agent-kind.js';
-import { ptcScriptRefusedImport } from './ptc-script-import-check.js';
-import { ptcScriptSkillRoots } from './ptc-script-skill-roots.js';
+import { ptcScriptHostOptions, ptcScriptsSwitch } from './ptc-script-host-options.js';
 import { agentHomeDirectories } from './agent-homes.js';
-import { currentBetaResolutionContext, getRuntimeBuildEnv, getRuntimeRegion, isLocalSourceProvenanceEnabled, resolveBetaFeature, } from '@mavis/config';
+import { getRuntimeBuildEnv, getRuntimeRegion, isLocalSourceProvenanceEnabled, } from '@mavis/config';
 import { resolveBunnyHomeDir } from '@mavis/shared/local-runtime-paths';
 import { createRuntimeAuthSubmissionPreparation } from './runtime-execution-auth.js';
 import { resolveSafetyApiBase, SAFETY_SCENE } from '../../service/content-safety/index.js';
 import { settleInBackground } from '../../service/plugin-system/index.js';
-import { createPtcScriptHost, readPtcScriptCatalog, renderPtcScriptCatalog, } from '@mavis/agent-tools';
 import { BUNNY_DATABASE_DIR, BUNNY_TRASH_DIR, sessionIsCoordinator, } from '../../service/session-system/index.js';
 import { isCommandLineRuntimeOwner } from '../agent/profile-source.js';
 import { combineLocalTurnToolPolicyGuards, createGoalBudgetToolPolicyGuard, } from '../agent/goal-budget-tool-policy.js';
@@ -26,7 +23,7 @@ import { createRuntimeSourceReferenceExtension } from '../agent/source-reference
 import { createBuiltinCoordinatorAgents } from '../agent/agent-surface-policy.js';
 import { createPlanEntrySubmissionPreparation, } from '../../service/plan/index.js';
 import { withSessionClioTurnSettlement } from '../../service/session-clio/index.js';
-import { combineAgentEventObservers, contextResetSessions, composeTurnSubmissionPreparations, createGoalTurnSubmissionPreparation, createSubmissionMemoryMetricsPreparation, createLocalAgentHost, createLocalNetworkRecovery, createContentReviewSlowEventObserver, createSessionLLMRetryEventObserver, createPromptSuggestionService, createMiniAppQualityReviewer, createSideMessageFallbackLog, createSteerFaultFilePort, createTurnFaultFilePort, hasPriorityUserQueueItem, initializeTurnSystem, requireAgentRuntime, requireHarnessHistory, report, } from '../../service/turn-system/index.js';
+import { combineAgentEventObservers, contextResetSessions, composeTurnSubmissionPreparations, createGoalTurnSubmissionPreparation, createSubmissionMemoryMetricsPreparation, createLocalAgentHost, createLocalNetworkRecovery, createContentReviewSlowEventObserver, createSessionLLMRetryEventObserver, createPromptSuggestionService, createMiniAppQualityReviewer, createSideMessageFallbackLog, createSteerFaultFilePort, createTurnFaultFilePort, hasPriorityUserQueueItem, initializeTurnSystem, requireAgentRuntime, requireHarnessHistory, } from '../../service/turn-system/index.js';
 import { closeRuntimeTurnSystem } from './runtime-services-lifecycle.js';
 import { createRuntimeUndeliveredSideMessages } from './runtime-user-applications.js';
 import { createQuestionnaireAnswerAdmissionPreparation, createQuestionnaireAnswerSteeringMarker, observeQuestionnaireAnswerSteering, } from './questionnaire-answer-admission.js';
@@ -257,6 +254,7 @@ function createRuntimeLlmRetry(input) {
             request_attempt: event.requestAttempt,
             ...(event.delayMs === undefined ? {} : { delay_ms: event.delayMs }),
             ...(event.waitingFor ? { waiting_for: event.waitingFor } : {}),
+            ...(event.exhaustedReason ? { exhausted_reason: event.exhaustedReason } : {}),
             ...(event.error ? { reason: event.error.reason } : {}),
         }, '[llm-retry]');
         return publish(event);
@@ -362,7 +360,10 @@ export async function initializeRuntimeTurnSystem(input, dependencies) {
         // accepted stop pauses the active Goal through the v2 Goal owner first.
         userStop: createRuntimeUserStop(input),
         // `/new-bunny` resets Bunny's main conversation instead of compacting it.
-        contextReset: contextResetSessions(input.sessionSystem),
+        contextReset: {
+            ...contextResetSessions(input.sessionSystem),
+            ended: (reset) => input.bunnyContextResetEnded?.(reset),
+        },
         // A redelivered queue item runs under a fresh Turn id; its Goal token
         // attribution follows it.
         onQueuedTurnIdentity: ({ turnId, previousTurnIds }) => input.goalPort.followQueuedTurn({ turnId, previousTurnIds }),
@@ -430,6 +431,10 @@ export async function initializeRuntimeTurnSystem(input, dependencies) {
                 outputTokenCap: dependencies.goalVerifierOutputTokenCap,
                 askUserPolicy: createAskUserPolicySource(input),
                 resolveLlmRetry: () => llmRetry,
+                compactionLlmRetry: {
+                    observer: llmRetry.observer,
+                    networkRecovery: llmRetry.networkRecovery,
+                },
                 reviewOfflineWait,
                 // 送审等了 15 秒以上时发 `content.review.slow`，界面在输入框上方提示检查电脑负荷。
                 onSlowReview: createContentReviewSlowEventObserver(input.writeGlobalEvent),
@@ -455,14 +460,7 @@ export async function initializeRuntimeTurnSystem(input, dependencies) {
                 input.bunnyTurnSilence, input.backgroundProgressTurns, input.turnLifecycleEvents, dependencies.extensionObserver, input.bunnyStateObserver, input.bunnyTurnTiming),
                 turnTiming: input.bunnyTurnTiming,
                 turnFaults: createRuntimeTurnFaults(input),
-                segmentMediaDescriptions: createBunnyMediaDescriptionRepository({
-                    db: input.options.bunnyDb,
-                    // Read when a description is stored, not while the coordinator is composed.
-                    messages: {
-                        get: (sessionId, id) => input.sessionSystem.repositories.messages.get(sessionId, id),
-                    },
-                    nowMs: input.nowMs,
-                }),
+                segmentMediaDescriptions: createRuntimeSegmentMediaDescriptions(input),
                 nowMs: input.nowMs,
                 miniAppApprovals: dependencies.miniAppApprovals,
                 ...(isCommandLineRuntimeOwner(input.options.runtimeOwnerKind)
@@ -504,8 +502,8 @@ export async function initializeRuntimeTurnSystem(input, dependencies) {
             isCoordinatorAgent: createBuiltinCoordinatorAgents({ agents: input.agentService }),
         }),
         createMessageDelivery: createTurnSystemMessageDelivery(input.messageDelivery, queueResume.port),
-        beforeStart: prepareMentionedMiniApps(input, dependencies.prepareMiniAppTurn),
-        onTurnSettling: dependencies.miniAppMemory && releaseMiniAppTurn(dependencies.miniAppMemory),
+        beforeStart: prepareTurnBeforeStart(input, dependencies.prepareMiniAppTurn),
+        onTurnSettling: settleTurnHolds(dependencies.miniAppMemory, input.workspaceIndexing),
         ...(input.sessionClio ? { sessionClio: input.sessionClio.capture } : {}),
         turnSettlement: createRuntimeTurnSettlement(input),
         onQueueWakeFailure: createQueueWakeFailureReporter(input.product.executor.reportFailure, 'turn_submit_queue_wake_failed'),
@@ -584,6 +582,23 @@ function createTurnQueueSelection(input, plan, planEntryEnabled) {
         },
     };
 }
+function prepareTurnBeforeStart(input, prepareMiniAppTurn) {
+    const prepareMiniApps = prepareMentionedMiniApps(input, prepareMiniAppTurn);
+    return async (turnInput) => {
+        const captureBeforeStart = input.workspaceIndexing?.captureEvalTurnBeforeStart?.(turnInput.sessionId, {
+            turnId: turnInput.turnId,
+            turnSequence: turnInput.turnSequence ?? 0,
+            signal: turnInput.signal,
+        });
+        const holdWorkspacePrewarm = input.workspaceIndexing?.beginTurn?.(turnInput.sessionId, turnInput.turnId, turnInput.signal);
+        const [guard] = await Promise.all([
+            prepareMiniApps(turnInput),
+            captureBeforeStart,
+            holdWorkspacePrewarm,
+        ]);
+        return guard;
+    };
+}
 /** A session a Mini App started must not cold-start other Mini Apps by mentioning them. */
 function prepareMentionedMiniApps(input, prepareMiniAppTurn) {
     return async ({ input: message, sessionId, turnId, source, signal }) => {
@@ -619,10 +634,18 @@ function mentionInitiator(source, members) {
  * today; the guard only keeps settlement total. A thrown release would leave the plugins in the
  * foreground tier until restart.
  */
-function releaseMiniAppTurn(memory) {
+function settleTurnHolds(memory, workspaceIndexing) {
+    if (!memory && !workspaceIndexing?.endTurn)
+        return undefined;
     return (turn) => {
         try {
-            memory.releaseTurn(turn);
+            memory?.releaseTurn(turn);
+        }
+        catch {
+            // The Turn settles regardless.
+        }
+        try {
+            workspaceIndexing?.endTurn?.(turn.sessionId, turn.turnId);
         }
         catch {
             // The Turn settles regardless.
@@ -768,6 +791,16 @@ function createRuntimeHistoryProjections(input) {
 function memorySummaryHostOptions(memory) {
     return memory ? { memorySummaryContext: memory.summaryContext } : {};
 }
+function createRuntimeSegmentMediaDescriptions(input) {
+    return createBunnyMediaDescriptionRepository({
+        db: input.options.bunnyDb,
+        // Read when a description is stored, not while the coordinator is composed.
+        messages: {
+            get: (sessionId, id) => input.sessionSystem.repositories.messages.get(sessionId, id),
+        },
+        nowMs: input.nowMs,
+    });
+}
 function withTitleReviewCapability(input) {
     return {
         ...withCoordinatorCapabilities(input),
@@ -777,96 +810,6 @@ function withTitleReviewCapability(input) {
                 ? createReplyTitleReviewHandler(input.sessionSystem, input.product.executor.reportFailure)
                 : undefined,
         },
-    };
-}
-/**
- * `beta.ptcScripts`, read once while the Turn System is composed and
- * never again. The switch decides whether run_code offers the saved-script
- * child tool, so a value that changed mid-Session would change the prompt
- * prefix; turning it on or off therefore needs a restart, which is deliberate.
- * Task child capture resolves the switch again per child Session, so the two
- * can disagree until that restart (`ptcScriptsEnabled` in
- * `task-agent-binding-capture.ts`).
- */
-function ptcScriptsSwitch(input) {
-    return resolveBetaFeature('ptcScripts', input.product.preparation.configBuilder.config().beta?.ptcScripts, currentBetaResolutionContext());
-}
-/**
- * The PTC script directories and the catalog reminder that lists what is saved
- * in them. The directories are the project `.minimax/ptc`, the user
- * `<dataDir>/ptc` and the skill roots PTC asks for, so a script shipped inside
- * a skill can be imported. A Session that is not in PTC mode gets no catalog at
- * all.
- *
- * Those skill roots are what `ptcScriptSkillRoots` returns for this call,
- * which is still not exactly the set the skill registry ends up scanning: PTC
- * passes no `compatibleAgentNames`, so the compatibility directories of legacy
- * agent names are missing. It does apply the registry's Agent-resource rule
- * (`excludeAgentResources` and the frozen owner incarnation), so the
- * agent-level and Agent-scoped builtin roots the registry would drop are
- * dropped here too.
- *
- * The catalog below lists only the project and user directories
- * (`ptcScriptCatalogDirectories`); a skill root is never listed, so an
- * unverified Agent incarnation has nothing to hide from the reminder even
- * though the loader allowlist is what really decides what `import()` reads.
- *
- * `scriptsEnabled` is `beta.ptcScripts`, already resolved by the caller. Off
- * wires nothing at all, which is the same shape a host without script
- * support has: `ptcScriptSupport` then returns undefined, so no save tool is
- * built, the Worker installs no `import()` loader, and the catalog
- * reminder is withdrawn.
- */
-function ptcScriptHostOptions(input, scriptsEnabled) {
-    if (!scriptsEnabled)
-        return {};
-    const config = () => input.product.preparation.configBuilder.config();
-    const host = createPtcScriptHost({
-        dataDir: () => config().dataDir,
-        homeDir: () => homedir(),
-        // The Agent resource scope travels with the call: `ptcScriptSupport`
-        // forwards this Turn's `agentProfile`, so the roots the loader allowlist
-        // gets obey the same private-resource rule the `skill` tool obeys.
-        skillRoots: (scope) => ptcScriptSkillRoots(config(), scope),
-        refusedImport: ptcScriptRefusedImport,
-    });
-    return {
-        ptcScripts: host,
-        ptcScriptCatalog: async (sessionId) => {
-            const session = await input.sessionSystem.sessions.repository.get(sessionId);
-            // Not a PTC Session, or already gone: no copy may reach the model. Only
-            // the tool call mode decides this, so a window that already carries a
-            // copy is withdrawn without touching the script directories.
-            if (!session || session.toolCallMode !== 'ptc')
-                return { status: 'disabled' };
-            return {
-                status: 'enabled',
-                // Reading both directories and every listed header happens here, so it
-                // runs only on a Turn that really places a copy.
-                load: async () => {
-                    const catalog = readPtcScriptCatalog(
-                    // The same filtered roots the loader gets, so the reminder never
-                    // offers a script `import()` would refuse.
-                    host.importable({
-                        workspaceDir: session.workspaceDir,
-                        agentName: session.agentName,
-                        ...(session.isDefaultWorkspace ? { isDefaultWorkspace: true } : {}),
-                    }));
-                    const content = renderPtcScriptCatalog(catalog);
-                    return content
-                        ? {
-                            content,
-                            entries: catalog.entries.length,
-                            truncated: catalog.hidden > 0,
-                        }
-                        : undefined;
-                },
-            };
-        },
-        // Counted when a copy really reaches a provider request, not on every Turn
-        // that looked for one: a window that already carries a frozen copy places
-        // nothing, and an empty catalog places nothing either.
-        ptcScriptCatalogInjected: (injected) => report(() => input.product.runner.metricsClient?.histogram('ptc_script_catalog_entries', injected.entries, { truncated: injected.truncated ? 'true' : 'false' })),
     };
 }
 //# sourceMappingURL=turn-system-composition.js.map

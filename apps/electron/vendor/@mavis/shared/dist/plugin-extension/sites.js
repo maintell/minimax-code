@@ -77,12 +77,23 @@ export function validateAbovePromptRows(received, candidate) {
     }
     return { ok: true, rows };
 }
-/** A status band: text, tags, spinners, progress, links, buttons and inline drawings; no form controls. */
+/** Render option keys an `above-prompt` drawing may carry alongside its `site`. */
+export const ABOVE_PROMPT_RENDER_OPTION_FIELDS = Object.freeze(['frameless', 'overlay']);
+export function isAbovePromptRenderOptionField(value) {
+    return value === 'frameless' || value === 'overlay';
+}
+/**
+ * A status band: text, tags, form controls (`Input`, `Select`, `Switch`), spinners, progress,
+ * links, buttons and inline drawings; no `Markdown` or `Code` blocks.
+ */
 const ABOVE_PROMPT_ELEMENTS = Object.freeze([
     'Box',
     'Text',
     'Button',
     'Tag',
+    'Input',
+    'Select',
+    'Switch',
     'Spinner',
     'Progress',
     'Link',

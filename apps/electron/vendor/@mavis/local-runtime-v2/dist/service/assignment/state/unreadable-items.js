@@ -46,7 +46,6 @@ export class OptionalReads {
             return { ok: false };
         }
     }
-    /** `read` for a part read synchronously. */
     readSync(item, read) {
         if (!this.skip)
             return { ok: true, value: read() };

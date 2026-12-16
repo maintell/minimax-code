@@ -166,7 +166,6 @@ export class Registry {
         }
         return loaded.enabledGlobal;
     }
-    // ─── Owner-scoped ExtensionAPI ─────────────────────────────────────
     createExtensionApi(owner) {
         return {
             params: this.params,
@@ -221,7 +220,6 @@ export class Registry {
             throw new Error(`Registry.${method}: ExtensionAPI owner '${owner.id}' is outside its init window${activeOwnerDetail}`);
         }
     }
-    // ─── Assembly ───────────────────────────────────────────────────────
     async assembleModelContext(ctx, seed) {
         this.assertReady('assembleModelContext');
         const tools = [...(seed?.tools ?? [])];

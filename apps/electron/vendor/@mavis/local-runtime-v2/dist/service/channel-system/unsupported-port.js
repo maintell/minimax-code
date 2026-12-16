@@ -74,6 +74,18 @@ export function buildNoChannelCapabilityPort(input) {
                 clientName: ctx.clientName,
             });
         },
+        // Proactive notification: an empty subsystem has no bots, and a send is
+        // refused with the same stable no-client contract as reply delivery.
+        listImBots: async () => [],
+        sendImNotification: async () => {
+            logger.error({ agentName, mode: 'no-im' }, `IM notification rejected (${CHANNEL_CLIENT_UNAVAILABLE}): host has no IM capability`);
+            return {
+                ok: false,
+                status: 'failed',
+                code: 'SEND_FAILED',
+                message: `${CHANNEL_CLIENT_UNAVAILABLE}: host has no IM capability`,
+            };
+        },
         // Cron gate: nothing is ever configured on a no-IM host, so cron channel
         // delivery is skipped upstream (existing skip path, no new error).
         isChannelConfigured: async () => false,

@@ -1,7 +1,7 @@
 import { nativeImage, ipcMain, app, screen, BrowserWindow } from "electron";
 import path from "node:path";
 import { existsSync } from "node:fs";
-import { isEn } from "../../config/env";
+import { getIsEn } from "../../utils/tool";
 import { getCategoryLogger } from "../../utils/logger";
 import { registerTransparentWindow } from "../../windows/utils";
 import { getVerifiedComputerUseAppBundle, getComputerUsePermissionStatus } from "../local-runtime/computer-use/component-permissions";
@@ -161,15 +161,16 @@ export class ComputerUsePermissionGuide {
             if (this.window === window)
                 this.close();
         });
+        const english = getIsEn();
         const title = kind === 'accessibility'
-            ? isEn
+            ? english
                 ? 'Accessibility'
                 : '辅助功能'
-            : isEn
+            : english
                 ? 'Screen Recording'
                 : '屏幕录制';
         try {
-            await window.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(permissionGuideHtml(path.basename(bundle, '.app'), this.dragIcon.toDataURL(), label(presentation?.title, title), label(presentation?.instruction, isEn ? 'Drag the app below into the permission list, then turn on its switch. If already listed, turn on the existing switch.' : '将下方应用拖入权限列表，再打开开关。如果已在列表中，直接打开已有开关。'), label(presentation?.closeLabel, isEn ? 'Close' : '关闭'), permissionIcon.toDataURL(), label(presentation?.recoveryHint, isEn ? 'Permission is on, but the app still reports it is missing? Select this app in the system permission list and click “−” to remove it. Then drag the app below back into the list and turn on its switch. Restart the app if prompted by macOS.' : '已开启权限但仍提示未授权？请在系统权限列表中选中当前应用，点击「−」移除，再将下方应用拖入列表并开启权限。如系统提示重新启动，请重启应用后再试。')))}`);
+            await window.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(permissionGuideHtml(path.basename(bundle, '.app'), this.dragIcon.toDataURL(), label(presentation?.title, title), label(presentation?.instruction, english ? 'Drag the app below into the permission list, then turn on its switch. If already listed, turn on the existing switch.' : '将下方应用拖入权限列表，再打开开关。如果已在列表中，直接打开已有开关。'), label(presentation?.closeLabel, english ? 'Close' : '关闭'), permissionIcon.toDataURL(), label(presentation?.recoveryHint, english ? 'Permission is on, but the app still reports it is missing? Select this app in the system permission list and click “−” to remove it. Then drag the app below back into the list and turn on its switch. Restart the app if prompted by macOS.' : '已开启权限但仍提示未授权？请在系统权限列表中选中当前应用，点击「−」移除，再将下方应用拖入列表并开启权限。如系统提示重新启动，请重启应用后再试。')))}`);
             if (this.window !== window || window.isDestroyed())
                 return;
             window.showInactive();

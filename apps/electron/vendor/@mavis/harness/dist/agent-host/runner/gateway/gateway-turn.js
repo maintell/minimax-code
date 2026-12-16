@@ -8,13 +8,21 @@ import { chainedResolveMissingTool, deferredToolDirectCallWiring, } from '../pol
 import { directPtcChildCallWiring } from '../ptc-direct-call-wiring.js';
 import { appendCancelledTurn, combineAbortSignals, isTerminalStatus, missingTurnToolMessage, requireToolContext, toPiRunTurnInput, withTurnEventReporter, } from '../turn-runner-support.js';
 import { GatewayOutputEventWriter } from './gateway-output-event-writer.js';
+import { createGatewayOutputReview } from './gateway-output-review.js';
 import { buildGatewayRunnerResult, createGatewayRunnerState, onContentRejected, settleGatewayTurn, } from './gateway-settlement.js';
 export class GatewayTurnRunner {
     deps;
     constructor(deps) {
         this.deps = deps;
     }
-    async runTurnCore(input, observation) {
+    runTurnCore(rawInput, observation, externalHistoryHolder) {
+        const historyHolder = externalHistoryHolder ?? {
+            ...(rawInput.history ? { history: rawInput.history } : {}),
+        };
+        const input = rawInput.history === undefined ? rawInput : { ...rawInput, history: undefined };
+        return this.executeTurnCore(input, historyHolder, observation);
+    }
+    async executeTurnCore(input, historyHolder, observation) {
         const baseToolContext = requireToolContext(input);
         const observedLlm = withLlmResponseIdentifierLogging(input.llm, {
             sessionId: input.sessionId,
@@ -24,6 +32,7 @@ export class GatewayTurnRunner {
         const state = createGatewayRunnerState(input);
         const toolContext = withTurnEventReporter(baseToolContext, state);
         if (input.signal?.aborted) {
+            delete historyHolder.history;
             await appendCancelledTurn(input, state);
             return buildGatewayRunnerResult(input, state);
         }
@@ -36,7 +45,7 @@ export class GatewayTurnRunner {
         await input.sideEventRouter?.attach(writer);
         const turnAbort = new AbortController();
         const scope = { input, toolContext, observedLlm, state, writer, turnAbort, observation };
-        const result = await this.runPi({ ...scope, acceptance });
+        const result = await this.runPi({ ...scope, acceptance }, historyHolder);
         if (state.recallFailure)
             throw state.recallFailure.error;
         // 只有 onRejected 收过尾（writer 已 block）的结果才接管终态；否则 Pi 的终态帧已经照常下发。
@@ -45,7 +54,7 @@ export class GatewayTurnRunner {
         reportDeferredInputAcceptance(input, state);
         return buildGatewayRunnerResult(input, state);
     }
-    async runPi(scope) {
+    async runPi(scope, historyHolder) {
         const { input, toolContext, observedLlm, state, writer, turnAbort } = scope;
         const displayWriter = sendToUserDisplayWriter(input, writer);
         const contextUsageAttempt = this.deps.prepareContextUsageAttempt(input, observedLlm, displayWriter);
@@ -58,29 +67,19 @@ export class GatewayTurnRunner {
         let result;
         const signal = combineAbortSignals(input.signal, turnAbort.signal);
         try {
-            result = await this.deps.piRunner.runTurn({
-                ...toPiRunTurnInput(input),
-                ...observeSteering(input, state),
-                ...(hooks ? { hooks } : {}),
-                ...(contentReview ? { contentReview } : {}),
-                ...turnTimingField(input),
-                ...state.visibleText.runInput(),
+            result = await this.deps.piRunner.runTurn(consumeAndBuildPiRunTurnInput(input, historyHolder, {
+                state,
+                hooks,
+                contentReview,
                 llm: contextUsageAttempt?.llm ?? observedLlm,
                 eventWriter: contextUsageAttempt?.eventWriter ?? displayWriter,
                 signal: signal.signal,
-                captureToolTiming: getRuntimeBuildEnv() !== 'prod',
-                eventIdGenerator: state.eventIdGenerator,
-                runtimeSeqGenerator: state.runtimeSeqGenerator,
-                toolConfig: {
-                    tools: input.tools ?? [],
-                    ...direct.toolConfig,
-                    ...deferred,
-                    resolveMissingTool,
-                    missingToolMessage: (toolName) => missingTurnToolMessage(toolName, ptcTools),
-                    disableBuiltinToolFallback: input.disableBuiltinToolFallback ?? true,
-                    context: toolContext,
-                },
-            });
+                directToolConfig: direct.toolConfig,
+                deferredToolConfig: deferred,
+                resolveMissingTool,
+                ptcTools,
+                toolContext,
+            }));
         }
         catch (runFailure) {
             throw await attemptFailureAfterDrain(writer, runFailure);
@@ -91,15 +90,28 @@ export class GatewayTurnRunner {
         await writer.drain();
         return result;
     }
-    /** 只给托管模型（经网关）的 turn 开启网关打回处理；BYOK 直连 provider，不经审核。 */
+    /** 只给托管模型的 turn 开启打回处理；BYOK 直连 provider，不经审核。 */
     contentReviewOptions(scope) {
         const { input } = scope;
         if (input.contentReviewRequired === false)
             return undefined;
+        const defaultGuidePrompt = input.outputRevisionInstruction ?? DEFAULT_OUTPUT_REVISION_INSTRUCTION;
+        const reviewResponse = this.deps.reviewOutput
+            ? createGatewayOutputReview({
+                review: this.deps.reviewOutput,
+                defaultGuidePrompt,
+                sessionId: input.sessionId,
+                turnId: input.turnId,
+                ...(this.deps.contentSafety ? { contentSafety: this.deps.contentSafety } : {}),
+                ...(this.deps.logger ? { logger: this.deps.logger } : {}),
+                ...(this.deps.metricsClient ? { metricsClient: this.deps.metricsClient } : {}),
+            })
+            : undefined;
         return {
             maxRegenerations: this.deps.maxRegenerations,
-            defaultGuidePrompt: input.outputRevisionInstruction ?? DEFAULT_OUTPUT_REVISION_INSTRUCTION,
+            defaultGuidePrompt,
             onRejected: (rejection) => onContentRejected({ ...scope, rejection }),
+            ...(reviewResponse ? { reviewResponse } : {}),
         };
     }
 }
@@ -209,6 +221,34 @@ function sendToUserDisplayWriter(input, writer) {
  * 用户中止时压住 Pi 的终态帧：Pi 中止时不发最后一条 assistant 完成帧，由 runner 先把已显示的部分
  * 按原消息 id 落库，再写中止终态（见 `appendCancelledTurn`）。
  */
+function consumeAndBuildPiRunTurnInput(input, historyHolder, options) {
+    const history = historyHolder.history;
+    delete historyHolder.history;
+    return {
+        ...toPiRunTurnInput(input),
+        ...(history ? { history } : {}),
+        ...observeSteering(input, options.state),
+        ...(options.hooks ? { hooks: options.hooks } : {}),
+        ...(options.contentReview ? { contentReview: options.contentReview } : {}),
+        ...turnTimingField(input),
+        ...options.state.visibleText.runInput(),
+        llm: options.llm,
+        eventWriter: options.eventWriter,
+        signal: options.signal,
+        captureToolTiming: getRuntimeBuildEnv() !== 'prod',
+        eventIdGenerator: options.state.eventIdGenerator,
+        runtimeSeqGenerator: options.state.runtimeSeqGenerator,
+        toolConfig: {
+            tools: input.tools ?? [],
+            ...options.directToolConfig,
+            ...options.deferredToolConfig,
+            resolveMissingTool: options.resolveMissingTool,
+            missingToolMessage: (toolName) => missingTurnToolMessage(toolName, options.ptcTools),
+            disableBuiltinToolFallback: input.disableBuiltinToolFallback ?? true,
+            context: options.toolContext,
+        },
+    };
+}
 function gateTerminalOnAbort(input) {
     const suppressTerminal = () => input.signal?.aborted === true;
     return {

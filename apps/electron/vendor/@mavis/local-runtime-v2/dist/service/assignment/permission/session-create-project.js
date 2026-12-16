@@ -1,11 +1,13 @@
 import path from 'node:path';
 import { readSessionCreateScope } from '@mavis/agent-tools/namespaced-tools';
+import { isBunnyEnglishLocale } from '@mavis/shared/bunny-task-report';
 import { resolveExistingWorktreeRepository } from '../../workspace/index.js';
-import { containingProject, normalizeProjectDir, } from '../orchestration/execution-location.js';
+import { containingProject, normalizeProjectDir, registeredDirectory, workspaceProjectRank, } from '../orchestration/execution-location.js';
 const UNKNOWN_PROJECT = 'SESSION_CREATE_UNKNOWN_PROJECT';
 /** How the model may name the default project: its key and the name project_list shows. */
 const DEFAULT_PROJECT_REFERENCES = new Set(['default', 'No project selected']);
 const DEFAULT_PROJECT_REFUSAL = '默认项目没有目录，不能用作 project。请换一个项目，或请用户先在界面里给它加上目录。';
+const DEFAULT_PROJECT_REFUSAL_EN = 'The default project has no directory and cannot be used as project. Choose another project, or ask the user to assign a directory to it in the UI first.';
 /**
  * The project a session_create `project` names: the one registered project whose
  * name, as project_list shows it, is the reference; else assignment_create's match
@@ -19,16 +21,19 @@ const DEFAULT_PROJECT_REFUSAL = '默认项目没有目录，不能用作 project
 export async function sessionCreateProject(projects, reference) {
     const wanted = reference.trim();
     const registered = await registeredProjects(projects);
-    const named = [...registered].flatMap(([dir, project]) => project.name === wanted ? [{ dir, project }] : []);
+    const named = [...registered].flatMap(([dir, project]) => {
+        const workspaceDir = project.exactNames.get(wanted);
+        return workspaceDir ? [{ dir, workspaceDir }] : [];
+    });
     const [only] = named;
     if (named.length === 1 && only)
         return {
             projectDir: only.dir,
             projectName: path.basename(only.dir),
-            directory: only.project.workspaceDir,
+            directory: only.workspaceDir,
         };
     try {
-        return registeredDirectory(registered, await projects.project(wanted));
+        return registeredDirectory(registered, await projects.project(wanted), wanted);
     }
     catch (error) {
         if (!(error instanceof Error) || !('candidates' in error))
@@ -37,9 +42,10 @@ export async function sessionCreateProject(projects, reference) {
             name: registered.get(dir)?.name ?? path.basename(dir),
             path: dir,
         }));
-        const refusal = DEFAULT_PROJECT_REFERENCES.has(wanted)
-            ? DEFAULT_PROJECT_REFUSAL
-            : error.message;
+        const defaultRefusal = isBunnyEnglishLocale()
+            ? DEFAULT_PROJECT_REFUSAL_EN
+            : DEFAULT_PROJECT_REFUSAL;
+        const refusal = DEFAULT_PROJECT_REFERENCES.has(wanted) ? defaultRefusal : error.message;
         throw unknownProject(refusal, candidates);
     }
 }
@@ -47,32 +53,37 @@ export async function sessionCreateProject(projects, reference) {
  * project_list's name and registered directory for each registered project, keyed
  * as the candidates are. The key stays the comparison directory, so matching,
  * de-duplication and the saved approvals are unchanged; the directory the project
- * registered is kept beside it, because on Windows the key is folded and a session
- * running in it would open a second project for the same folder.
+ * registered is kept beside it, preferring visible active rows over empty or
+ * hidden historical case-variant duplicates on Windows.
  */
 async function registeredProjects(projects) {
     const registered = new Map();
-    for (const { displayName, workspaceDir } of await projects.projects()) {
+    for (const row of await projects.projects()) {
+        const { displayName, workspaceDir } = row;
         if (!workspaceDir)
             continue;
         const dir = normalizeProjectDir(workspaceDir);
-        registered.set(dir, { name: displayName || path.basename(dir), workspaceDir });
+        const rank = workspaceProjectRank(row);
+        const name = displayName || path.basename(workspaceDir);
+        const resolved = path.resolve(workspaceDir);
+        const current = registered.get(dir);
+        if (!current || rank > current.rank) {
+            registered.set(dir, {
+                name,
+                workspaceDir,
+                rank,
+                exactDirs: new Map([[resolved, workspaceDir]]),
+                exactNames: new Map([[name, workspaceDir]]),
+            });
+        }
+        else if (rank === current.rank) {
+            if (!current.exactDirs.has(resolved))
+                current.exactDirs.set(resolved, workspaceDir);
+            if (!current.exactNames.has(name))
+                current.exactNames.set(name, workspaceDir);
+        }
     }
     return registered;
-}
-/**
- * The same correction for the assignment match: it reports the comparison key as
- * the directory of a project root, so a registered root whose directory differs
- * from its key, as a Windows path with capitals does, is put back. A directory
- * inside a project keeps the one it resolved to, and a directory no registered
- * project claims is left as it is.
- */
-function registeredDirectory(registered, target) {
-    const key = normalizeProjectDir(target.projectDir);
-    if (normalizeProjectDir(target.directory) !== key)
-        return target;
-    const project = registered.get(key);
-    return project ? { ...target, directory: project.workspaceDir } : target;
 }
 /**
  * The directory the hosted project approval asks about, read from the tool's

@@ -1,12 +1,14 @@
-import { normalizePrimaryAgentResolutionConflict } from '../../service/channel-system/index.js';
+import { LocalImConnectionError, normalizePrimaryAgentResolutionConflict } from '../../service/channel-system/index.js';
 import { gatewayErrorCode, gatewayJson, wireErrorFromGatewayResult, } from './channel-gateway.js';
 import { canonicalChannelProject, projectRefForChannelProjectKey, projectStoredChannelBinding, resolveChannelStatusExactOwner, resolvePhysicalDefaultBindingKey, selectAgentDefaultStoredChannelBinding, } from './binding-projection.js';
 import { channelWireError, isAgentContractLikeError } from './wire-error.js';
 export class ChannelApplication {
     gateway;
+    pairQQBot;
     agentResolver;
     constructor(deps) {
         this.gateway = deps.gateway;
+        this.pairQQBot = deps.beginQQBotPairing;
         this.agentResolver = deps.agentResolver;
     }
     async listChannelConnections(req) {
@@ -108,6 +110,8 @@ export class ChannelApplication {
         // same way the renderer's `agentNameForClient` does: wechat:/telegram: carry
         // a prefix, feishu uses the bare agent name.
         const id = (req.bindingId ?? '').trim();
+        if (await this.disconnectQQBinding(id))
+            return { ok: true };
         let platform;
         let agentName;
         if (id.startsWith('wechat:')) {
@@ -127,6 +131,15 @@ export class ChannelApplication {
         }
         const result = await gatewayJson(this.gateway, `/mavis/api/channel-bridge/${platform}/unbind`, { method: 'POST', body: { agentName } });
         return { ok: result.ok ?? result.unbound ?? true };
+    }
+    async disconnectQQBinding(id) {
+        if (!id.startsWith('qq:') && !id.startsWith('binding_'))
+            return false;
+        const binding = (await this.listV2ChannelBindings('qq')).find((candidate) => candidate.bindingId === id || candidate.clientName === id);
+        if (!binding)
+            return id.startsWith('qq:');
+        await this.disconnectChannelConnection({ connectionId: binding.connectionId });
+        return true;
     }
     /** Retains the V2 physical Binding id for CAS, with the legacy lookup as fallback. */
     async updateChannelBindingTarget(req) {
@@ -193,6 +206,18 @@ export class ChannelApplication {
         }
         catch {
             return undefined;
+        }
+    }
+    async beginQQBotPairing(req) {
+        if (!this.pairQQBot)
+            throw channelWireError(503, 'QQ pairing is unavailable.', 'QQ_UNAVAILABLE');
+        try {
+            return await this.pairQQBot(req);
+        }
+        catch (err) {
+            if (err instanceof LocalImConnectionError)
+                throw channelWireError(err.status, err.message, err.code);
+            throw err;
         }
     }
     async bindTelegram(req) {
@@ -324,7 +349,7 @@ function buildBindingRoutingTarget(binding, projectRef, fallbackRoutingMode) {
  */
 function recoverWantedAgentsFromDisplayConflict(err, requestedAgent, wanted) {
     const primaryConflict = normalizePrimaryAgentResolutionConflict(err, {
-        platform: wanted === 'feishu' || wanted === 'telegram' || wanted === 'wechat' ? wanted : 'wechat',
+        platform: wanted === 'feishu' || wanted === 'telegram' || wanted === 'wechat' || wanted === 'qq' ? wanted : 'wechat',
         canonicalAgentName: 'mavis',
         agentNames: ['mavis', 'main'],
     });
@@ -389,7 +414,7 @@ function requiredProjectionString(value) {
 }
 function requiredProjectionChannel(value) {
     const channel = requiredProjectionString(value);
-    if (channel !== 'feishu' && channel !== 'telegram' && channel !== 'wechat') {
+    if (channel !== 'feishu' && channel !== 'telegram' && channel !== 'wechat' && channel !== 'qq') {
         throw invalidV2ChannelBindingProjection();
     }
     return channel;

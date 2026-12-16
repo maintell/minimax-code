@@ -1,5 +1,10 @@
-import { BROWSER_PROGRAM_MAX_TIMEOUT_MS } from '@mavis/agent-tools/desktop';
+import { BROWSER_PROGRAM_INPUT_OPS, BROWSER_PROGRAM_MAX_OPS, BROWSER_PROGRAM_MAX_TIMEOUT_MS, } from '@mavis/agent-tools/desktop';
 const MAX_LISTED_WRITES = 30;
+/**
+ * Steps and writes the structured result carries: as many as the page-op
+ * limit allows, so only keyboard and mouse loops (a game) are cut.
+ */
+const MAX_REPORTED_STEPS = BROWSER_PROGRAM_MAX_OPS;
 const MAX_STEP_URL_CHARS = 200;
 const MAX_RETURN_TEXT_BYTES = 64 * 1024;
 function readRecord(value) {
@@ -67,7 +72,9 @@ function stepTab(name, result, step, op) {
     const tabId = tabIdOf(step.tabId) ??
         tabIdOf(op.tabId) ??
         tabIdOf(readRecord(op.target).tabId) ??
-        (name === 'newPage' && result.ok === true ? tabIdOf(readRecord(result.value).tabId) : undefined);
+        (name === 'newPage' && result.ok === true
+            ? tabIdOf(readRecord(result.value).tabId)
+            : undefined);
     return tabId === undefined ? {} : { tabId };
 }
 /** The lease fields of a step: an op that took control of a tab, or a popup that gave it back. */
@@ -146,8 +153,18 @@ function returnText(valueJson) {
     return `${Buffer.from(valueJson).subarray(0, MAX_RETURN_TEXT_BYTES).toString('utf8')}\n[return value cut at ${MAX_RETURN_TEXT_BYTES} of ${bytes} bytes; return a summary instead]`;
 }
 const NAVIGATION_OPS = { goto: true, back: true, reload: true };
+/** The held-input limit line, when that limit stopped the program. */
+function inputOpLimitLine(report) {
+    const inputOps = report.steps.filter((step) => BROWSER_PROGRAM_INPUT_OPS[step.op] === true);
+    if (inputOps.length < report.inputOpLimit)
+        return undefined;
+    return `The program reached its limit of ${report.inputOpLimit} input operations (keyboard and mouse down, up, move, wheel): ${report.refusedOps} later call(s) threw BROWSER_OP_LIMIT, so its return value is not used${report.stopNote ? '' : '; what it put in state is kept'}. Split a long play session into several programs that continue from state.`;
+}
 /** What a program stopped at its op limit had done, and how to do it in fewer operations. */
 function opLimitLine(report, writes) {
+    const input = inputOpLimitLine(report);
+    if (input)
+        return input;
     const counts = new Map();
     let navigations = 0;
     for (const step of report.steps) {
@@ -185,6 +202,8 @@ const PAGE_WRITE_OPS = {
     press: true,
     selectOption: true,
     evaluate: true,
+    keyDown: true,
+    mouseDown: true,
 };
 const UNFINISHED_OUTCOME = 'did not finish, outcome unknown';
 function writesLines(writes, unfinishedWrites, failed, multiTab) {
@@ -228,6 +247,11 @@ function reportLines(report, writes, unfinishedWrites) {
     lines.push(...runNotes(report, writes.length));
     if (report.stateNote)
         lines.push(report.stateNote);
+    if (report.autoReleased) {
+        lines.push(`Released when the program ended (it was still holding them): ${report.autoReleased.join(', ')}.`);
+    }
+    if (report.releaseNote)
+        lines.push(report.releaseNote);
     if (report.console) {
         lines.push(`console:\n${report.console}${report.consoleTruncated ? '\n[console output cut]' : ''}`);
     }
@@ -261,8 +285,11 @@ function resultText(report, writes, unfinishedWrites) {
     const lines = reportLines(report, writes, unfinishedWrites);
     // Error tool results stay text-only: providers reject an error result that
     // carries images (see local-browser.ts).
-    if (!report.ok && report.media.length > 0) {
-        lines.push(`${report.media.length} screenshot(s) the program took are not attached: a failed program returns text only. Take them again after the program succeeds.`);
+    const omittedScreenshots = report.ok
+        ? 0
+        : report.media.filter((part) => part.type === 'image').length;
+    if (omittedScreenshots > 0) {
+        lines.push(`${omittedScreenshots} screenshot(s) the program took are not attached: a failed program returns text only. Take them again after the program succeeds.`);
     }
     return lines.join('\n');
 }
@@ -305,7 +332,8 @@ export function browserProgramToolResult(report) {
                 writes: writes.length,
                 ...(failure ? { failure } : {}),
                 ...(report.unfinishedOps.length > 0 ? { unfinishedOps: report.unfinishedOps } : {}),
-                steps: report.steps,
+                steps: report.steps.slice(0, MAX_REPORTED_STEPS),
+                ...omitted('stepsOmitted', report.steps.length),
             },
         },
         // What a run_code caller reads as `r.data`: the program's return value
@@ -317,7 +345,7 @@ export function browserProgramToolResult(report) {
                 ...value,
                 ops: report.steps.length,
                 writes: [
-                    ...writes.map((step) => ({
+                    ...writes.slice(0, MAX_REPORTED_STEPS).map((step) => ({
                         op: step.op,
                         ...(step.target ? { target: step.target } : {}),
                         ...(step.tabId === undefined ? {} : { tabId: step.tabId }),
@@ -325,11 +353,24 @@ export function browserProgramToolResult(report) {
                     })),
                     ...unfinishedWrites.map((op) => ({ op, outcome: UNFINISHED_OUTCOME })),
                 ],
+                ...omitted('writesOmitted', writes.length),
                 ...(failure ? { failure: { ...failure, message: failureLine(report) } } : {}),
-                ...(report.stopNote ? { stopNote: report.stopNote } : {}),
-                ...(report.stateNote ? { stateNote: report.stateNote } : {}),
+                ...programNotes(report),
             },
         },
+    };
+}
+/** `{ [key]: n }` for the entries past MAX_REPORTED_STEPS (a long play loop), else nothing. */
+function omitted(key, count) {
+    return count > MAX_REPORTED_STEPS ? { [key]: count - MAX_REPORTED_STEPS } : {};
+}
+/** The notes a run_code caller reads beside the value: stop, state and input release. */
+function programNotes(report) {
+    return {
+        ...(report.stopNote ? { stopNote: report.stopNote } : {}),
+        ...(report.stateNote ? { stateNote: report.stateNote } : {}),
+        ...(report.autoReleased ? { autoReleased: report.autoReleased } : {}),
+        ...(report.releaseNote ? { releaseNote: report.releaseNote } : {}),
     };
 }
 /** `{ value }` for a return value that fits, `{ valueCut: true }` for one that does not. */

@@ -5,6 +5,7 @@ import { compactContext, } from './algorithm/compact-context.js';
 import { checkpointGenerationObservers, createCheckpointSession, } from './execution/checkpoint-provider.js';
 import { resolveCheckpointSharedPrefix } from './execution/checkpoint-shared-prefix.js';
 import { checkpointFactsFromCompactionInput } from './execution/checkpoint-model-facts.js';
+import { projectRequestMedia } from './execution/request-projection/request-media-projection.js';
 import { createLocalContextFootprintMeasurer, PAIRED_FOOTPRINT_SOURCE, } from './execution/local-context-footprint.js';
 import { ContextUsageAnchorState } from './execution/usage-anchor.js';
 export class AutomaticContextCompactor {
@@ -32,13 +33,13 @@ export class AutomaticContextCompactor {
     }
     probeBeforeLlm(input) {
         input.signal?.throwIfAborted();
-        const preparation = prepareAutomaticCompaction(input, this.usageAnchor, this.readCompactionTriggerAt());
+        const preparation = prepareAutomaticCompaction(input, this.usageAnchor, this.readCompactionTriggerAt(), this.mainRequestMessages);
         logFootprintSourceBestEffort(this.logger, input, preparation);
         return { shouldStart: preparation.shouldStart };
     }
     async compactBeforeLlm(input, hooks) {
         input.signal?.throwIfAborted();
-        const preparation = prepareAutomaticCompaction(input, this.usageAnchor, this.readCompactionTriggerAt());
+        const preparation = prepareAutomaticCompaction(input, this.usageAnchor, this.readCompactionTriggerAt(), this.mainRequestMessages);
         logFootprintSourceBestEffort(this.logger, input, preparation);
         if (!preparation.shouldStart) {
             return { status: 'unchanged', reason: 'nothing-to-compact' };
@@ -116,9 +117,20 @@ function logFootprintSourceBestEffort(logger, input, preparation) {
  * its requests keep every image, so a byte estimate would rewrite the prefix
  * before any rejection; an oversized request is rejected and recovered instead.
  */
-function prepareAutomaticCompaction(input, usageAnchor, compactionTriggerAt) {
+function prepareAutomaticCompaction(input, usageAnchor, compactionTriggerAt, mainRequestMessages) {
     const measurer = createAutomaticFootprintMeasurer(input, usageAnchor);
-    const footprint = measurer.measureDetailed(input.messages);
+    // Token trigger measures the media-guarded request without post-compaction cross-model
+    // fallback trimming, so downsize model switches still trigger a durable checkpoint while
+    // historical images already omitted by request-media-guard do not inflate tokens or bytes.
+    const mediaProjectedMessages = projectRequestMedia(input).messages;
+    const tokenFootprint = measurer.measureDetailed(mediaProjectedMessages);
+    const footprint = measureMainRequestBytes({
+        input,
+        measurer,
+        mediaProjectedMessages,
+        tokenFootprint,
+        mainRequestMessages,
+    });
     const { providerInputLimit, automaticTriggerAt } = resolveCompactionTokenBudget({
         contextWindow: input.model.contextWindow,
         configuredMaxOutputTokens: input.maxTokens ?? input.model.maxTokens,
@@ -132,6 +144,27 @@ function prepareAutomaticCompaction(input, usageAnchor, compactionTriggerAt) {
             (!hasThinkingPrefixBinding(input.model) &&
                 serializedBytesExceed(input, footprint.serializedBytes)),
         providerInputLimit,
+    };
+}
+function measureMainRequestBytes(options) {
+    const { input, measurer, mediaProjectedMessages, tokenFootprint, mainRequestMessages } = options;
+    if (!mainRequestMessages)
+        return tokenFootprint;
+    const requestMessages = mainRequestMessages({
+        sessionId: input.sessionId,
+        messages: input.messages,
+        model: input.model,
+        ...(input.maxSerializedInputBytes === undefined
+            ? {}
+            : { maxSerializedInputBytes: input.maxSerializedInputBytes }),
+    });
+    if (requestMessages.length === mediaProjectedMessages.length &&
+        requestMessages.every((message, index) => message === mediaProjectedMessages[index])) {
+        return tokenFootprint;
+    }
+    return {
+        ...tokenFootprint,
+        serializedBytes: measurer.measureSerializedBytes(requestMessages),
     };
 }
 function serializedBytesExceed(input, serializedBytes) {

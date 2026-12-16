@@ -11,22 +11,24 @@ const LOCAL_GATEWAY_PREFIX = '/mavis/api/v1/mcp/';
 export class DesktopGatewayHttpError extends Error {
     pathname;
     statusCode;
-    errorCode;
-    responsePreview;
     backend;
-    constructor(pathname, statusCode, errorCode, 
-    /** First 500 characters of the response body. */
-    responsePreview = '', 
+    errorCode;
+    serverMessage;
+    responsePreview;
+    constructor(pathname, statusCode, errorCode, responseText = '', 
     /** Whose credential the request carried, so a 401 names the right one. */
     backend) {
         // Preserve the pre-existing error text for every non-WebSearch caller.
-        super(`Matrix backend ${pathname} HTTP ${statusCode}: ${responsePreview}`);
+        const preview = responseText.slice(0, 500);
+        super(`Matrix backend ${pathname} HTTP ${statusCode}: ${preview}`);
         this.pathname = pathname;
         this.statusCode = statusCode;
-        this.errorCode = errorCode;
-        this.responsePreview = responsePreview;
         this.backend = backend;
         this.name = 'DesktopGatewayHttpError';
+        this.responsePreview = preview;
+        const body = parseGatewayErrorBody(responseText);
+        this.errorCode = errorCode ?? readGatewayErrorCode(body);
+        this.serverMessage = readGatewayErrorMessage(body);
     }
 }
 /**
@@ -34,10 +36,21 @@ export class DesktopGatewayHttpError extends Error {
  * MatrixAuthRequiredError, so generic Matrix callers keep their auth-required handling.
  */
 export class DesktopMatrixAuthError extends MatrixAuthRequiredError {
-    constructor(message, reason = 'managed_login') {
+    accountHoldEndAt;
+    constructor(message, reason = 'managed_login', 
+    /** Hold end (Unix ms) when `reason` is `account_on_hold`; drives the tool-result text. */
+    accountHoldEndAt) {
         // Keeps the MatrixAuthRequiredError name so separately bundled readers still match it.
         super(reason, message);
+        this.accountHoldEndAt = accountHoldEndAt;
     }
+}
+/** Reads the hold end carried by a {@link DesktopMatrixAuthError}, across bundles. */
+export function readMatrixAccountHoldEndAt(err) {
+    if (!(err instanceof Error))
+        return undefined;
+    const endAt = err.accountHoldEndAt;
+    return typeof endAt === 'number' && Number.isFinite(endAt) ? endAt : undefined;
 }
 export class DesktopMatrixClient {
     baseUrl;
@@ -104,7 +117,7 @@ export class DesktopMatrixClient {
             const res = await this.fetchImpl(`${this.baseUrl}${pathname}${buildQueryString(query)}`, init);
             const text = await res.text();
             if (!res.ok) {
-                throw new DesktopGatewayHttpError(pathname, res.status, readGatewayErrorCode(text), text.slice(0, 500), this.managedEndpoint ? 'managed' : 'custom');
+                throw new DesktopGatewayHttpError(pathname, res.status, undefined, text, this.managedEndpoint ? 'managed' : 'custom');
             }
             return text ? JSON.parse(text) : {};
         }
@@ -188,16 +201,35 @@ function buildQueryString(query) {
     const serialized = search.toString();
     return serialized ? `?${serialized}` : '';
 }
-function readGatewayErrorCode(text) {
-    if (!text)
-        return undefined;
+function parseGatewayErrorBody(text) {
     try {
-        const parsed = JSON.parse(text);
-        return typeof parsed.error_code === 'string' ? parsed.error_code : undefined;
+        const value = JSON.parse(text);
+        return value && typeof value === 'object' && !Array.isArray(value)
+            ? value
+            : undefined;
     }
     catch {
         return undefined;
     }
+}
+function readGatewayErrorCode(body) {
+    // biz-gateway writes `errorCode`; older Matrix routes write `error_code`.
+    for (const value of [body?.errorCode, body?.error_code]) {
+        if (typeof value === 'string')
+            return value;
+        if (typeof value === 'number' && Number.isFinite(value))
+            return String(value);
+    }
+    return undefined;
+}
+export function readGatewayErrorMessage(body) {
+    const base = body?.base_resp;
+    const statusMessage = Number(base?.status_code) === 0 ? undefined : base?.status_msg;
+    for (const value of [body?.error, body?.message, statusMessage]) {
+        if (typeof value === 'string' && value.trim())
+            return value.trim();
+    }
+    return undefined;
 }
 export function toLocalGatewayPath(pathname) {
     if (pathname.startsWith(MATRIX_PROXY_PREFIX)) {

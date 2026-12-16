@@ -2,26 +2,72 @@ import { randomUUID } from 'node:crypto';
 import { closeSync, lstatSync, openSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { logger } from '../logging/logger.js';
-import { clearTrashRuntimeCache, inspectTrashRuntime, } from './ensure-trash-script.js';
+import { clearTrashRuntimeCache, inspectTrashRuntimeAsync, runWithTrashShutdownTracking, } from './ensure-trash-script.js';
 import { WINDOWS_TRASH_RUNTIME_FILES } from './trash-script-win.js';
 const REPAIR_COOLDOWN_MS = 60_000;
 const lastRepairAttempts = new Map();
+const CANCELLED_TRASH_STATUS = {
+    available: false,
+    reason: 'mavis-trash probe cancelled during shutdown',
+};
 /**
- * Repair only a verified content mismatch, using trusted bundled bytes. The
- * synchronous critical section serializes callers in this runtime. A second
- * process can still replace either file: never treat writing as proof of health.
+ * Repair only a verified content mismatch, using trusted bundled bytes.
+ * Serialized per dataDir without blocking the Runtime event loop so a slow
+ * Windows launcher probe never starves health heartbeats during an active Turn.
+ * A second process can still replace either file: never treat writing as proof of health.
  */
-export function inspectAndRepairWindowsTrashRuntime(dataDir, probe) {
-    const status = inspectTrashRuntime(dataDir, 'win32', probe);
-    if (status.available || status.diagnostics?.failure !== 'content-mismatch')
-        return status;
-    const key = path.resolve(dataDir).toLowerCase();
-    const now = Date.now();
+const inflightWindowsTrashRepairs = new Map();
+export async function inspectAndRepairWindowsTrashRuntimeAsync(dataDir, probe, options) {
+    return runWithTrashShutdownTracking(dataDir, options?.isShuttingDown, async (isCancelled) => {
+        if (isCancelled())
+            return CANCELLED_TRASH_STATUS;
+        const key = path.resolve(dataDir).toLowerCase();
+        const previous = inflightWindowsTrashRepairs.get(key);
+        let release;
+        const gate = new Promise((resolve) => {
+            release = resolve;
+        });
+        inflightWindowsTrashRepairs.set(key, gate);
+        try {
+            if (previous)
+                await previous;
+            if (isCancelled())
+                return CANCELLED_TRASH_STATUS;
+            return await runInspectAndRepairWindowsTrashRuntimeAsync({
+                dataDir,
+                key,
+                probe,
+                probeOptions: buildTrashProbeOptions(isCancelled, options),
+                isCancelled,
+            });
+        }
+        finally {
+            if (inflightWindowsTrashRepairs.get(key) === gate) {
+                inflightWindowsTrashRepairs.delete(key);
+            }
+            release();
+        }
+    });
+}
+function buildTrashProbeOptions(isCancelled, options) {
+    return { ...options, isCancelled };
+}
+function isRepairCoolingDown(key, now) {
     for (const [directory, attemptedAt] of lastRepairAttempts) {
         if (now - attemptedAt >= REPAIR_COOLDOWN_MS)
             lastRepairAttempts.delete(directory);
     }
-    if (lastRepairAttempts.has(key)) {
+    return lastRepairAttempts.has(key);
+}
+async function runInspectAndRepairWindowsTrashRuntimeAsync(input) {
+    const { dataDir, key, probe, probeOptions, isCancelled } = input;
+    const status = await inspectTrashRuntimeAsync(dataDir, 'win32', probe, probeOptions);
+    if (isCancelled())
+        return CANCELLED_TRASH_STATUS;
+    if (status.available || status.diagnostics?.failure !== 'content-mismatch')
+        return status;
+    const now = Date.now();
+    if (isRepairCoolingDown(key, now)) {
         return {
             ...status,
             reason: 'mavis-trash files are stale; automatic repair is cooling down. Close other app versions sharing this data directory and restart the app.',
@@ -34,7 +80,9 @@ export function inspectAndRepairWindowsTrashRuntime(dataDir, probe) {
     try {
         replaceWindowsTrashFiles(dataDir);
         clearTrashRuntimeCache(dataDir, 'win32');
-        repaired = inspectTrashRuntime(dataDir, 'win32', probe);
+        if (isCancelled())
+            return CANCELLED_TRASH_STATUS;
+        repaired = await inspectTrashRuntimeAsync(dataDir, 'win32', probe, probeOptions);
     }
     catch (error) {
         clearTrashRuntimeCache(dataDir, 'win32');

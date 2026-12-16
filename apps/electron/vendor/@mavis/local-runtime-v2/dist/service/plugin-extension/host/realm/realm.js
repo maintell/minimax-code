@@ -1,5 +1,5 @@
 import vm from 'node:vm';
-import { Icon, ICON_NAMES, TREE_LIMITS } from '@mavis/shared/plugin-extension';
+import { ABOVE_PROMPT_SITE, Icon, ICON_NAMES, isAbovePromptRenderOptionField, TREE_LIMITS, UI_RENDER_EVENT, } from '@mavis/shared/plugin-extension';
 import { EXTENSION_SDK_SPECIFIERS } from '../../contracts.js';
 import * as authorRoot from '../../sdk/author/index.js';
 import { ExtensionError } from '../../sdk/diagnostics.js';
@@ -222,21 +222,31 @@ export function normalizeMatcher(slot, value) {
     if (typeof value !== 'object' || value === null || Array.isArray(value)) {
         throw new ExtensionError('EXTENSION_MATCHER_INVALID', slot);
     }
+    // Only an `above-prompt` drawing takes its render options, and only as booleans, as the scan does.
+    const isAbovePromptUiRender = slot === UI_RENDER_EVENT && value.site === ABOVE_PROMPT_SITE;
     const out = {};
     for (const [field, raw] of Object.entries(value)) {
         if (raw === undefined)
             continue;
-        if (typeof raw === 'string') {
-            out[field] = raw;
-        }
-        else if (raw instanceof RegExp || Object.prototype.toString.call(raw) === '[object RegExp]') {
-            out[field] = String(raw);
-        }
-        else {
+        const text = isAbovePromptRenderOptionField(field)
+            ? renderOptionText(isAbovePromptUiRender, raw)
+            : matcherValueText(raw);
+        if (text === undefined)
             throw new ExtensionError('EXTENSION_MATCHER_INVALID', `${slot}.${field}`);
-        }
+        out[field] = text;
     }
     return out;
+}
+function renderOptionText(isAbovePromptUiRender, raw) {
+    return isAbovePromptUiRender && typeof raw === 'boolean' ? String(raw) : undefined;
+}
+function matcherValueText(raw) {
+    if (typeof raw === 'string')
+        return raw;
+    if (raw instanceof RegExp || Object.prototype.toString.call(raw) === '[object RegExp]') {
+        return String(raw);
+    }
+    return undefined;
 }
 function hookSignature(hook) {
     const matcher = hook.matcher

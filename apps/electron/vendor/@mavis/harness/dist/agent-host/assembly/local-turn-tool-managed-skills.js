@@ -1,4 +1,4 @@
-import { desktopToolFailure, isDesktopToolErrorCode, isPtcTopLevelNamespacedToolName, namespaceForSkill, namespaceMetricLabel, namespacesUnlockingToolName, sharedReadsForNamespace, skillForNamespace, } from '@mavis/agent-tools/namespaced-tools';
+import { desktopToolFailure, isBuiltinSkillDisabled, isDesktopToolErrorCode, isPtcTopLevelNamespacedToolName, namespaceForSkill, namespaceMetricLabel, namespacesUnlockingToolName, sharedReadsForNamespace, skillForNamespace, } from '@mavis/agent-tools/namespaced-tools';
 import { incrementMetric, managedToolErrorCodeLabel, managedToolLabel, observeMetric, } from '@mavis/shared/local-runtime-logging/metric-registry';
 import { ManagedSkillReceipts, } from '@mavis/shared/local-runtime-managed-skills';
 /**
@@ -43,6 +43,7 @@ export function managedSkillToolsDeps(input, ptc) {
         receipts: input.skillReceipts,
         ptc: ptc === true,
         coordinator: input.coordinator === true,
+        ...(input.disabledSkillNames?.length ? { disabledSkillNames: input.disabledSkillNames } : {}),
         ...(input.metricsClient ? { metrics: input.metricsClient } : {}),
         ...(error ? { logger: { error: (fields, message) => error(fields, message) } } : {}),
     };
@@ -71,7 +72,7 @@ function gateTool(tool, deps) {
     const namespaceLabel = namespaceMetricLabel(tool.def.namespace);
     const label = managedToolLabel(name);
     const mode = deps.ptc === true ? 'ptc' : 'non_ptc';
-    const unlocking = unlockingSkills(tool.def.namespace, name);
+    const unlocking = unlockingSkills(tool.def.namespace, name, deps.disabledSkillNames);
     return {
         ...tool,
         impl: {
@@ -95,7 +96,7 @@ function gateTool(tool, deps) {
                         error_code: 'skill_required',
                     });
                     deps.logger?.error({ namespace, tool: label, tool_name: name, error_code: 'SKILL_REQUIRED' }, '[local-runtime-v2] managed tool blocked: Skill not loaded');
-                    const hint = unlocking.own ?? unlocking.all[0] ?? namespace;
+                    const hint = unlocking.all[0] ?? unlocking.own ?? namespace;
                     return desktopToolFailure(name, 'SKILL_REQUIRED', `Load the \`${hint}\` Skill with the \`skill\` tool first, then call this tool again.`);
                 }
                 // `receipt` is the tool's own Skill; `shared_read` is another namespace's
@@ -307,13 +308,19 @@ function requestedSkillName(input) {
  * The field wins over the registry, so a namespaced tool is reachable even
  * before its name is registered in `BUILTIN_NAMESPACE_TOOL_NAMES`.
  */
-function unlockingSkills(namespace, name) {
-    const own = namespace === undefined ? undefined : skillForNamespace(namespace);
+function unlockingSkills(namespace, name, disabledSkillNames) {
+    const ownCandidate = namespace === undefined ? undefined : skillForNamespace(namespace);
+    const ownEnabled = isBuiltinSkillDisabled(ownCandidate, disabledSkillNames)
+        ? undefined
+        : ownCandidate;
     const shared = namespacesUnlockingToolName(name)
         .filter((candidate) => candidate !== namespace)
         .map((candidate) => skillForNamespace(candidate))
-        .filter((skill) => skill !== undefined);
-    return { own, all: [...new Set([...(own === undefined ? [] : [own]), ...shared])] };
+        .filter((skill) => skill !== undefined && !isBuiltinSkillDisabled(skill, disabledSkillNames));
+    return {
+        own: ownCandidate,
+        all: [...new Set([...(ownEnabled === undefined ? [] : [ownEnabled]), ...shared])],
+    };
 }
 /**
  * A failed managed call logs one line whose `tool` matches the metric label, so a

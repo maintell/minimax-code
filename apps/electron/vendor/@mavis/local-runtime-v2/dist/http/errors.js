@@ -1,5 +1,5 @@
 import { AppError } from '../application/errors.js';
-export { AppError, NotImplementedError } from '../application/errors.js';
+export { ACCOUNT_ON_HOLD_ERROR_KEY, AppError, NotImplementedError, } from '../application/errors.js';
 /** Unknown failures never leak internals to the response body. */
 export function toErrorBody(err) {
     if (err instanceof AppError) {

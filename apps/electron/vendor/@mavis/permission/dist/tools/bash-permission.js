@@ -149,9 +149,6 @@ export { splitCommand, stripLeadingShellKeyword } from './bash-split.js';
 export { parseShellRule, matchShellRule, matchWildcardPattern };
 // Re-export safety scan helpers — moved to ./bash-safety-scan.ts.
 export { bashCommandIsSafe, checkDangerousPatterns, getShellPermissionCheckSurface };
-// ---------------------------------------------------------------------------
-// Shell quoting / tokenization helpers
-// ---------------------------------------------------------------------------
 // Re-export so existing consumers (which import shellTokenize from this
 // module — e.g. unit tests) keep working without churn. New consumers
 // should import from './shell-tokenize.js' directly.
@@ -166,9 +163,6 @@ export function shellQuote(s) {
         return s;
     return `'${s.replace(/'/g, "'\\''")}'`;
 }
-// ---------------------------------------------------------------------------
-// rm command detection helpers
-// ---------------------------------------------------------------------------
 /**
  * Check if a command is an `rm` command (first word is `rm`, optionally
  * prefixed by transparent wrappers like `nohup` / `setsid -f` / `timeout 30`).
@@ -1018,7 +1012,6 @@ function evaluateSingleSubcommand(command, bashRules, mode, bashCtx) {
     const matchesUserRule = (parsedRule) => !!parsedRule &&
         (matchShellRule(command, parsedRule) ||
             (!!wrapperStrippedCommand && matchShellRule(wrapperStrippedCommand, parsedRule)));
-    // Step 1: user deny rule
     for (const { rule, parsedRule } of bashRules) {
         if (rule.ruleBehavior !== 'deny')
             continue;
@@ -1029,7 +1022,6 @@ function evaluateSingleSubcommand(command, bashRules, mode, bashCtx) {
             return logLayer('user-deny', { verdict: 'deny', reason: { type: 'rule', rule } });
         }
     }
-    // Step 2: user ask rule
     for (const { rule, parsedRule } of bashRules) {
         if (rule.ruleBehavior !== 'ask')
             continue;
@@ -1337,7 +1329,6 @@ function evaluateSingleSubcommand(command, bashRules, mode, bashCtx) {
             },
         }, { firstWord });
     }
-    // -------- TAIL --------
     return logLayer('tail', {
         verdict: mode === 'auto' ? 'undecided' : 'ask',
         reason: {

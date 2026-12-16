@@ -74,6 +74,7 @@ export function buildBackgroundTaskDeliveryInput(input) {
         name: task.description?.trim() || task.taskId,
         status: task.status,
     }));
+    const continuedFromTurnId = backgroundTaskOriginTurnId(input.tasks);
     return {
         sessionId: input.ownerSessionId,
         source: 'background-task',
@@ -99,9 +100,37 @@ export function buildBackgroundTaskDeliveryInput(input) {
                 ...(displayTasks.length ? { tasks: displayTasks } : {}),
                 // Read back by the final-reply observer from the Turn's source; AgentHost drops it.
                 ...(input.replyChannel ? { replyChannel: input.replyChannel } : {}),
+                ...(continuedFromTurnId ? { continuedFromTurnId } : {}),
             },
         },
     };
+}
+function taskOriginTurnId(task) {
+    const continued = task.metadata?.['continuedFromTurnId'];
+    if (typeof continued === 'string' && continued.length > 0)
+        return continued;
+    const parent = task.metadata?.['parentTurnId'];
+    return typeof parent === 'string' && parent.length > 0 ? parent : undefined;
+}
+/**
+ * Attributes a delivery batch only when every task in the batch shares the same
+ * origin turn. Mixed-origin batches stay unattributed so a Bunny-dispatched task
+ * is never silently closed as a user round.
+ */
+function backgroundTaskOriginTurnId(tasks) {
+    let sharedOrigin;
+    for (const task of tasks) {
+        const origin = taskOriginTurnId(task);
+        if (!origin)
+            return undefined;
+        if (sharedOrigin === undefined) {
+            sharedOrigin = origin;
+        }
+        else if (sharedOrigin !== origin) {
+            return undefined;
+        }
+    }
+    return sharedOrigin;
 }
 function batchDeliveryIdentity(taskIds) {
     if (taskIds.length === 1 && taskIds[0])

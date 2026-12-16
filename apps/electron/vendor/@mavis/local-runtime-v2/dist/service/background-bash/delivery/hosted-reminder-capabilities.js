@@ -2,7 +2,6 @@
 const RESUMED_REMINDER_MARK = 'resumedReminderAtMs';
 /** Newest user-resumed rounds read for one reminder; the list is a small suffix. */
 const RESUMED_REMINDER_SCAN_LIMIT = 50;
-/** The statuses a round that has not ended yet can be in. */
 const ACTIVE_RESUMED_STATUSES = ['queued', 'running', 'stopping'];
 /**
  * A round the user resumed from a task child Session that has not been announced

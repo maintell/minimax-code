@@ -29,6 +29,7 @@ files:
 npmRebuild: false
 asarUnpack:
   - node_modules/@earendil-works/**
+  - node_modules/@esbuild/win32-x64/**
   - node_modules/@jitl/**
   - node_modules/@mariozechner/**
   - node_modules/@minimax/**
@@ -36,6 +37,7 @@ asarUnpack:
   - node_modules/@ubjs/**
   - node_modules/@vscode/**
   - node_modules/better-sqlite3/**
+  - node_modules/esbuild/**
   - node_modules/jszip/**
   - node_modules/node-pty/**
   - node_modules/node-screenshots-win32-x64-msvc/**
@@ -52,6 +54,7 @@ asarUnpack:
   - node_modules/@mavis/harness/dist/agent-host/execution/ptc/**
   - node_modules/@mavis/harness/dist/agent-host/runner/ptc/**
   - node_modules/@mavis/local-runtime-v2/package.json
+  - node_modules/@mavis/local-runtime-v2/assets/mac-apps/**
   - node_modules/@mavis/local-runtime-v2/dist/infra/async/settle.js
   - node_modules/@mavis/local-runtime-v2/dist/infra/util/asar-unpacked-path.js
   - node_modules/@mavis/local-runtime-v2/dist/service/browser-use/program/**

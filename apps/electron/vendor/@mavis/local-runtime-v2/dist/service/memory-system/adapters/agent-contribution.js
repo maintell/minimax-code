@@ -130,9 +130,6 @@ function extractUsageMarker(text) {
         .trimEnd();
     return { cleanText, sourceSessionIds: [...ids] };
 }
-// ---------------------------------------------------------------------------
-// Summary encoding
-// ---------------------------------------------------------------------------
 /**
  * Encode untrusted summary content to prevent prompt injection via closing tags,
  * including a forged `</system-reminder>`.

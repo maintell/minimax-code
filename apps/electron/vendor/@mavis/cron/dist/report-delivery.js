@@ -80,7 +80,6 @@ export function collectCronTurnText(sessionBridge, input, onComplete) {
         }
     });
 }
-/** Deliver the cron result to the explicitly configured channel target. */
 export async function deliverToChannel(state, delivery, text, sessionId, cronHost = {}) {
     const ctx = backgroundCtx();
     const channelDelivery = cronHost.channelDelivery ?? getChannelDelivery();

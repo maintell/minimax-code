@@ -1,9 +1,10 @@
 import { isAdvisorReleasedInConfig, resolveAdvisorSwitch } from '@mavis/config';
 import { lookupLocalModelLimits } from '../../../infra/config/model-catalog.js';
 import { MANAGED_MINIMAX_PROVIDER_ID, MINIMAX_API_PROVIDER_ID } from '../identity.js';
-import { parseProviderId } from '../resolution/model-key.js';
+import { parseProviderId, parseSourceQualifiedModelKey } from '../resolution/model-key.js';
 import { BYOK_FALLBACK_CONTEXT_WINDOW, CODEX_OAUTH_FALLBACK_CONTEXT_WINDOW, isCodexOAuthProviderConfig, } from '../resolution/model-resolver-byok.js';
 import { AgentModelSelectionError, resolveEffectiveAgentModelSelection, } from './agent-model-selection.js';
+import { modelConfigForRef } from './list-models.js';
 const DROPPABLE_PARAMETER = {
     MODEL_EFFORT_UNSUPPORTED: 'effort',
     MODEL_LIMIT_INVALID: 'contextWindow',
@@ -39,9 +40,13 @@ export function readAdvisorSelection(config, stored) {
  * keeps the stored model.
  */
 export function readStoredAdvisorSelection(config, stored) {
-    let selection = stored;
     const dropped = [];
-    const model = stored.model;
+    let selection = stored;
+    if (hasParameter(selection, 'contextWindow')) {
+        selection = withoutParameter(selection, 'contextWindow');
+        dropped.push('contextWindow');
+    }
+    const model = selection.model;
     if (!model)
         return { selection, dropped };
     for (;;) {
@@ -81,8 +86,24 @@ function selectionFailure(error) {
  * The strict form of {@link readAdvisorSelection} for selection writes: the same resolution, but
  * an unusable model, effort or window throws the catalog's `AgentModelSelectionError`.
  */
+/**
+ * An advisor never triggers compaction; its input size is bounded by the main conversation, so
+ * capping a multi-window model at its smaller compaction default only forces truncation and busts
+ * the prompt cache. Resolve to the largest declared `contextWindowOptions` entry when valid.
+ */
+function maxDeclaredAdvisorContextWindow(config, modelKey) {
+    const parsed = parseSourceQualifiedModelKey(modelKey);
+    if (!parsed)
+        return undefined;
+    const modelConfig = modelConfigForRef(config, parsed.providerId, parsed.modelId);
+    if (!modelConfig || modelConfig.parameterErrors?.contextOptions)
+        return undefined;
+    const options = modelConfig.contextWindowOptions?.filter((value) => Number.isSafeInteger(value) && value > 0);
+    return options && options.length > 0 ? Math.max(...options) : undefined;
+}
 export function validateAdvisorModel(config, selection) {
     const effort = selection.thinking?.effort;
+    const maxContextWindow = maxDeclaredAdvisorContextWindow(config, selection.model);
     const resolved = resolveEffectiveAgentModelSelection({
         config,
         sources: [
@@ -91,9 +112,7 @@ export function validateAdvisorModel(config, selection) {
                 selection: {
                     model: selection.model,
                     ...(effort === undefined ? {} : { effort }),
-                    ...(selection.contextWindow === undefined
-                        ? {}
-                        : { contextWindow: selection.contextWindow }),
+                    ...(maxContextWindow === undefined ? {} : { contextWindow: maxContextWindow }),
                 },
                 requireCatalog: true,
             },

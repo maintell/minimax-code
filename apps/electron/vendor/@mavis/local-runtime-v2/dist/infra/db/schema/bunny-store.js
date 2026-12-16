@@ -291,6 +291,94 @@ export const bunnyReadStates = sqliteTable('local_runtime_bunny_read_states', {
     /** Newest reply this state has seen without gaps; 0 when the caller did not say. */
     observedThroughMs: integer('observed_through_ms').notNull().default(0),
 }, (table) => [primaryKey({ columns: [table.userId, table.sessionId] })]);
+/** The processing states of an inbox event: two open ones, then five terminal ones. */
+export const BUNNY_INBOX_STATUSES = [
+    'pending',
+    'claimed',
+    'done',
+    'skipped',
+    'abandoned',
+    'expired',
+    'bypassed',
+];
+/**
+ * Bunny's inbox (event-driven phase one, spec 2): one row per event that wakes the main
+ * conversation, the user's own input included, and per signal the Worker uses itself. Producers
+ * only insert; the Worker is the only reader and the only writer of `status`, `attempts`,
+ * `awaiting_idle`, `claimed_until_ms` and the outcome columns.
+ */
+export const bunnyInbox = sqliteTable('local_runtime_bunny_inbox', {
+    seq: integer('seq').primaryKey({ autoIncrement: true }),
+    type: text('type').notNull(),
+    producer: text('producer').notNull(),
+    targetSessionId: text('target_session_id').notNull(),
+    /** The task Session a report or a verdict is about. */
+    taskSessionId: text('task_session_id'),
+    payload: text('payload_json', { mode: 'json' }).$type().notNull(),
+    dedupeKey: text('dedupe_key').notNull(),
+    /** The earliest moment the Worker may process it. */
+    notBeforeMs: integer('not_before_ms').notNull(),
+    status: text('status', { enum: BUNNY_INBOX_STATUSES }).notNull(),
+    /** It waits for its target Session to go idle; only that signal takes it up again. */
+    awaitingIdle: integer('awaiting_idle', { mode: 'boolean' }).notNull().default(false),
+    attempts: integer('attempts').notNull().default(0),
+    lastError: text('last_error'),
+    claimedUntilMs: integer('claimed_until_ms'),
+    createdAtMs: integer('created_at_ms').notNull(),
+    updatedAtMs: integer('updated_at_ms').notNull(),
+    finishedAtMs: integer('finished_at_ms'),
+}, (table) => [
+    uniqueIndex('idx_bunny_inbox_dedupe').on(table.dedupeKey),
+    index('idx_bunny_inbox_open')
+        .on(table.targetSessionId, table.seq)
+        .where(sql `${table.status} IN ('pending', 'claimed')`),
+    index('idx_bunny_inbox_task')
+        .on(table.taskSessionId, table.type)
+        .where(sql `${table.taskSessionId} IS NOT NULL AND ${table.status} IN ('pending', 'claimed')`),
+    check('bunny_inbox_identity', sql `length(trim(${table.type})) > 0 AND length(trim(${table.producer})) > 0
+        AND length(trim(${table.targetSessionId})) > 0 AND length(trim(${table.dedupeKey})) > 0`),
+    check('bunny_inbox_payload', sql `json_valid(${table.payload}) AND json_type(${table.payload}) = 'object'`),
+    check('bunny_inbox_status', sql `${table.status} IN ('pending', 'claimed', 'done', 'skipped', 'abandoned', 'expired', 'bypassed')`),
+    check('bunny_inbox_flags', sql `${table.awaitingIdle} IN (0, 1) AND ${table.attempts} >= 0`),
+    check('bunny_inbox_timestamps', sql `${table.createdAtMs} >= 0 AND ${table.updatedAtMs} >= ${table.createdAtMs} AND ${table.notBeforeMs} >= 0`),
+]);
+/** The kinds of an outbox record (event-driven phase one, spec 6.1). */
+export const BUNNY_OUTBOX_KINDS = ['message', 'main_turn_ended'];
+/**
+ * Bunny's outbox (event-driven phase one, spec 6): one row per output of the main conversation
+ * the user sees — a `send_to_user` call, the end of a main-conversation Turn. Records carry no
+ * state. Dispatch is its only reader for the outlets.
+ */
+export const bunnyOutbox = sqliteTable('local_runtime_bunny_outbox', {
+    seq: integer('seq').primaryKey({ autoIncrement: true }),
+    kind: text('kind', { enum: BUNNY_OUTBOX_KINDS }).notNull(),
+    /** The main conversation that spoke or ran the Turn. */
+    sessionId: text('session_id').notNull(),
+    turnId: text('turn_id'),
+    /** The IM chat the work came from; null when it started on the desktop. */
+    originChannel: text('origin_channel_json', { mode: 'json' }).$type(),
+    payload: text('payload_json', { mode: 'json' }).$type().notNull(),
+    dedupeKey: text('dedupe_key').notNull(),
+    createdAtMs: integer('created_at_ms').notNull(),
+    /** Changed once at most: a Turn end takes its IM reply facts when they are read. */
+    updatedAtMs: integer('updated_at_ms').notNull(),
+}, (table) => [
+    uniqueIndex('idx_bunny_outbox_dedupe').on(table.dedupeKey),
+    index('idx_bunny_outbox_turn')
+        .on(table.sessionId, table.turnId)
+        .where(sql `${table.turnId} IS NOT NULL`),
+    check('bunny_outbox_identity', sql `length(trim(${table.kind})) > 0 AND length(trim(${table.sessionId})) > 0
+        AND length(trim(${table.dedupeKey})) > 0`),
+    check('bunny_outbox_kind', sql `${table.kind} IN ('message', 'main_turn_ended')`),
+    check('bunny_outbox_payload', sql `json_valid(${table.payload}) AND json_type(${table.payload}) = 'object'`),
+    check('bunny_outbox_timestamps', sql `${table.createdAtMs} >= 0 AND ${table.updatedAtMs} >= ${table.createdAtMs}`),
+]);
+/** How far each asynchronous outlet read the outbox: the last record it took (spec 6.3). */
+export const bunnyOutboxCursors = sqliteTable('local_runtime_bunny_outbox_cursors', {
+    outlet: text('outlet').primaryKey().notNull(),
+    throughSeq: integer('through_seq').notNull(),
+    updatedAtMs: integer('updated_at_ms').notNull(),
+});
 const BUNNY_STORE_TABLES = [
     bunnyTaskTelemetry,
     bunnySpaces,
@@ -307,6 +395,9 @@ const BUNNY_STORE_TABLES = [
     bunnyScheduleOrigins,
     bunnyMessageReactions,
     bunnyReadStates,
+    bunnyInbox,
+    bunnyOutbox,
+    bunnyOutboxCursors,
 ];
 /** 启动时的轻量 schema 检查用：每张表应有的列。 */
 export const BUNNY_STORE_TABLE_METADATA = BUNNY_STORE_TABLES.map((table) => {
@@ -315,7 +406,7 @@ export const BUNNY_STORE_TABLE_METADATA = BUNNY_STORE_TABLES.map((table) => {
 });
 /**
  * Bunny 步快照（service/bunny-step-snapshot，经 infra/db/bunny-store-snapshot.ts 只读）整表复制的表：
- * 这些行原地更新，只有副本能说明当时的值。不含任务遥测、媒体描述、产物库、消息表情、已读状态（不进提示词）和只追加的事件表。
+ * 这些行原地更新，只有副本能说明当时的值。不含任务遥测、媒体描述、产物库、消息表情、已读状态、inbox 与 outbox（不进提示词）和只追加的事件表。
  */
 export const BUNNY_STEP_SNAPSHOT_TABLE_NAMES = [
     bunnySpaces,

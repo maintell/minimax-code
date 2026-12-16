@@ -83,7 +83,7 @@ export function buildCustomProviderView(config, cache, { providerKey, provider }
     const providerId = `${CUSTOM_PROVIDER_ID_PREFIX}${providerKey}`;
     const providerName = provider.name ?? providerKey;
     const { modelAccess, credential } = externalAccessFields(providerKey, provider, viewOptions);
-    const providerKind = customProviderKind(provider);
+    const providerKind = customProviderKind(provider, providerKey);
     return {
         providerId,
         name: providerName,

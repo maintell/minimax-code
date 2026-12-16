@@ -74,6 +74,7 @@ export class WorkspaceIndexingRemoteWorker {
                 store: options.store,
                 getCollectionPolicy: options.getCollectionPolicy,
                 readManifest: options.readManifest,
+                ...(options.isAccountOnHold ? { isAccountOnHold: options.isAccountOnHold } : {}),
             }),
             cancellations: this.cancellations,
             metrics: this.metrics,

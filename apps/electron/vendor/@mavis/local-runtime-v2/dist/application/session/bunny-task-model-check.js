@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { getRuntimePresetKey, resolveModelAvailability, resolveModelCallRoute, } from '@mavis/config';
-import { ModelLoginRequiredError, modelLoginRequiredMessage, } from '../../service/model-system/index.js';
+import { isModelAccountOnHoldError, ModelLoginRequiredError, modelLoginRequiredMessage, resolveRequestedSessionModel, } from '../../service/model-system/index.js';
 /** Logging/attribution anchor only: resolution writes no Session state. */
 const TASK_MODEL_CHECK_ANCHOR = 'bunny_task_model_check';
 /**
@@ -21,13 +21,33 @@ export class TaskModelCheckError extends Error {
  * The task model needs an OAuth login this Runtime does not have. The model is
  * valid, so saving it is allowed; a dispatch on it is refused with this message.
  */
-export class TaskModelLoginRequiredError extends TaskModelCheckError {
+class TaskModelLoginRequiredError extends TaskModelCheckError {
     code = 'MODEL_LOGIN_REQUIRED';
     constructor(model, modelId) {
         super(model, modelLoginRequiredMessage(modelId));
         this.name = 'TaskModelLoginRequiredError';
         this.message = this.reason;
     }
+}
+/**
+ * The task model is a platform model this account cannot use while it is on hold. The model
+ * itself is valid and saving it only writes local config, so saving is allowed exactly like a
+ * missing login: a dispatch on it is refused with this message.
+ */
+class TaskModelAccountOnHoldError extends TaskModelCheckError {
+    code = 'MODEL_ACCOUNT_ON_HOLD';
+    constructor(model, reason) {
+        super(model, reason);
+        this.name = 'TaskModelAccountOnHoldError';
+        this.message = this.reason;
+    }
+}
+/**
+ * Errors that leave the model itself valid, so the setting may still be saved: a login the
+ * Runtime does not have, and an account hold. Both are refused at dispatch instead.
+ */
+export function isTaskModelSaveAllowedError(error) {
+    return (error instanceof TaskModelLoginRequiredError || error instanceof TaskModelAccountOnHoldError);
 }
 /**
  * Checks that a task model would resolve on its first turn, without sending a
@@ -59,12 +79,13 @@ export function createTaskModelCheck(input) {
                 throw new TaskModelCheckError(key, availability.message);
         }
         try {
+            resolveRequestedSessionModel(config, selection);
             await input.resolver.resolveModel({
                 sessionId: TASK_MODEL_CHECK_ANCHOR,
                 turnId: `turn_model_check_${randomUUID()}`,
                 agentConfig: {
                     system_prompt: '',
-                    // Identity is what decides resolvability; thinking parameters never fail it.
+                    // Session-save parameter validation ran above; resolver checks credentials/route.
                     model: { provider: providerId, model_id: modelId },
                     tools: [],
                     skills: [],
@@ -72,12 +93,23 @@ export function createTaskModelCheck(input) {
             });
         }
         catch (error) {
-            if (error instanceof ModelLoginRequiredError) {
-                throw new TaskModelLoginRequiredError(key, modelId);
-            }
-            const message = error instanceof Error ? error.message : String(error);
-            throw new TaskModelCheckError(key, message.replace(/^LocalModelResolver:\s*/, ''));
+            throw taskModelCheckErrorFor(key, modelId, error);
         }
     };
+}
+/**
+ * Maps a resolver failure to the error `withTaskModelCheck` sees. A missing login and an account
+ * hold both leave the model itself valid, so they map to the save-allowed errors; anything else
+ * keeps the resolver's own reason.
+ */
+function taskModelCheckErrorFor(key, modelId, error) {
+    if (error instanceof ModelLoginRequiredError) {
+        return new TaskModelLoginRequiredError(key, modelId);
+    }
+    if (isModelAccountOnHoldError(error)) {
+        return new TaskModelAccountOnHoldError(key, error.message);
+    }
+    const message = error instanceof Error ? error.message : String(error);
+    return new TaskModelCheckError(key, message.replace(/^LocalModelResolver:\s*/, ''));
 }
 //# sourceMappingURL=bunny-task-model-check.js.map

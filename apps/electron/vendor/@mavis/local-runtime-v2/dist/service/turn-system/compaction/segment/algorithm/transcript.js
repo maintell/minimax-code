@@ -1,4 +1,4 @@
-import { hasTaskReport, readTaskReport, REPORT_DIGEST_UNKNOWN_TASK, reportDigestLine, TASK_REPORT_DONE_STATUS, taskReportBodies, } from '../../../../coordinator-text/index.js';
+import { hasTaskReport, readTaskReport, resolveReportDigestUnknownTask, resolveTaskReportDoneStatus, reportDigestLine, taskReportBodies, } from '../../../../coordinator-text/index.js';
 import { isStateDeltaMessage } from '@mavis/harness';
 import { readGenuineUserQueryText } from '@mavis/harness/compaction';
 /** Bunny's reply tool; its content is what Bunny said to the user (3.11). */
@@ -112,12 +112,12 @@ const SUMMARY_TOOL_NAME = 'assignment_summary';
 function reduceTaskReport(text, conclusions = new Map()) {
     const lines = taskReportBodies(text).map((body) => {
         const report = readTaskReport(body);
-        const task = report.sessionId ?? REPORT_DIGEST_UNKNOWN_TASK;
+        const task = report.sessionId ?? resolveReportDigestUnknownTask();
         return reportDigestLine({
             task,
             title: report.title,
             conclusion: conclusions.get(task),
-            status: report.status ?? TASK_REPORT_DONE_STATUS,
+            status: report.status ?? resolveTaskReportDoneStatus(),
         });
     });
     return lines.length > 0 ? lines.join('\n') : undefined;

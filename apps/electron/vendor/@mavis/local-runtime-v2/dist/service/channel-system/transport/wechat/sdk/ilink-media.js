@@ -10,6 +10,7 @@
 import { settleOr } from '../../../settle.js';
 import crypto, { createCipheriv, createDecipheriv } from 'node:crypto';
 import { ilinkFetch } from './ilink-fetch.js';
+import { timedOutError, withIlinkRet } from './ilink-client.js';
 import { UploadMediaType } from './ilink-types.js';
 // ---------------------------------------------------------------------------
 // AES-128-ECB primitives
@@ -121,14 +122,14 @@ const UPLOAD_MAX_RETRIES = 3;
  * Returns the download encrypted_query_param from the CDN response.
  */
 async function uploadBufferToCdn(params) {
-    const { buf, uploadParam, uploadFullUrl, filekey, cdnBaseUrl, aeskey } = params;
+    const { buf, uploadParam, uploadFullUrl, filekey, cdnBaseUrl, aeskey, uploadTimeoutMs } = params;
     const ciphertext = encryptAesEcb(buf, aeskey);
     const cdnUrl = uploadFullUrl || buildCdnUploadUrl({ cdnBaseUrl, uploadParam, filekey });
     let downloadParam;
     let lastError;
     for (let attempt = 1; attempt <= UPLOAD_MAX_RETRIES; attempt++) {
         try {
-            downloadParam = await uploadCiphertextOnce(cdnUrl, ciphertext);
+            downloadParam = await uploadCiphertextOnce(cdnUrl, ciphertext, uploadTimeoutMs);
             break;
         }
         catch (err) {
@@ -147,13 +148,44 @@ async function uploadBufferToCdn(params) {
     }
     return { downloadParam };
 }
-/** One CDN POST; returns the x-encrypted-param download handle. */
-async function uploadCiphertextOnce(cdnUrl, ciphertext) {
-    const res = await ilinkFetch(cdnUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/octet-stream' },
-        body: new Uint8Array(ciphertext),
-    });
+/**
+ * One CDN POST; returns the x-encrypted-param download handle.
+ *
+ * `uploadTimeoutMs` is the caller's own ceiling for this upload. Omitted
+ * means no timer at all: only the caller's signal can end the request, which
+ * is what the WeChat final-reply path has always relied on.
+ */
+async function uploadCiphertextOnce(cdnUrl, ciphertext, uploadTimeoutMs) {
+    const controller = new AbortController();
+    let timerFired = false;
+    const timer = uploadTimeoutMs === undefined
+        ? undefined
+        : setTimeout(() => {
+            timerFired = true;
+            controller.abort();
+        }, uploadTimeoutMs);
+    let res;
+    try {
+        res = await ilinkFetch(cdnUrl, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/octet-stream' },
+            body: new Uint8Array(ciphertext),
+            signal: controller.signal,
+        });
+    }
+    catch (err) {
+        if (timerFired)
+            throw timedOutError(`CDN upload timed out after ${uploadTimeoutMs}ms`, err);
+        throw err;
+    }
+    finally {
+        if (timer !== undefined)
+            clearTimeout(timer);
+    }
+    return readUploadResponse(res);
+}
+/** The download handle the CDN answered with, or its own refusal. */
+async function readUploadResponse(res) {
     if (res.status >= 400 && res.status < 500) {
         const errMsg = res.headers.get('x-error-message') ?? (await res.text());
         throw new Error(`CDN upload client error ${res.status}: ${errMsg}`);
@@ -177,7 +209,7 @@ async function uploadCiphertextOnce(cdnUrl, ciphertext) {
  *   5. Return UploadedFileInfo
  */
 export async function uploadMedia(params) {
-    const { client, buf, toUserId, cdnBaseUrl, mediaType } = params;
+    const { client, buf, toUserId, cdnBaseUrl, mediaType, uploadTimeoutMs } = params;
     const rawsize = buf.length;
     const rawfilemd5 = crypto.createHash('md5').update(buf).digest('hex');
     const filesize = aesEcbPaddedSize(rawsize);
@@ -194,10 +226,10 @@ export async function uploadMedia(params) {
         aeskey: aeskey.toString('hex'),
     });
     if (uploadUrlResp.ret !== undefined && uploadUrlResp.ret !== 0) {
-        throw new Error(`getUploadUrl failed: ret=${uploadUrlResp.ret}`);
+        throw withIlinkRet(new Error(`getUploadUrl failed: ret=${uploadUrlResp.ret}`), uploadUrlResp.ret, uploadUrlResp.errmsg);
     }
     if (uploadUrlResp.errcode !== undefined && uploadUrlResp.errcode !== 0) {
-        throw new Error(`getUploadUrl failed: errcode=${uploadUrlResp.errcode}`);
+        throw withIlinkRet(new Error(`getUploadUrl failed: errcode=${uploadUrlResp.errcode}`), uploadUrlResp.errcode, uploadUrlResp.errmsg);
     }
     const uploadFullUrl = uploadUrlResp.upload_full_url?.trim();
     const uploadParam = uploadUrlResp.upload_param;
@@ -211,6 +243,7 @@ export async function uploadMedia(params) {
         filekey,
         cdnBaseUrl,
         aeskey,
+        ...(uploadTimeoutMs !== undefined ? { uploadTimeoutMs } : {}),
     });
     return {
         filekey,
@@ -220,15 +253,12 @@ export async function uploadMedia(params) {
         fileSizeCiphertext: filesize,
     };
 }
-/** Convenience: upload an image buffer. */
 export async function uploadImage(params) {
     return uploadMedia({ ...params, mediaType: UploadMediaType.IMAGE });
 }
-/** Convenience: upload a video buffer. */
 export async function uploadVideo(params) {
     return uploadMedia({ ...params, mediaType: UploadMediaType.VIDEO });
 }
-/** Convenience: upload a file buffer. */
 export async function uploadFile(params) {
     return uploadMedia({ ...params, mediaType: UploadMediaType.FILE });
 }

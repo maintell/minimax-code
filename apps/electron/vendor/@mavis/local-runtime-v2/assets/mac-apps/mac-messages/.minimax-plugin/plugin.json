@@ -1,0 +1,19 @@
+{
+  "schemaVersion": 1,
+  "name": "mac-messages",
+  "displayName": "信息",
+  "version": "1.0.0",
+  "description": "按电话或邮箱读取最近 20 条信息，或回复已有的单人会话。读取需要完全磁盘访问权限，发送前会请你确认。",
+  "author": "MiniMax",
+  "icon": "icon.png",
+  "category": "Other",
+  "exampleQueries": [
+    "帮我查看和指定电话最近的信息，先问我号码",
+    "回复刚查到的单人会话，告诉对方我稍后到"
+  ],
+  "apps": [],
+  "mcpServers": [],
+  "skills": [
+    "skills/mac-messages/SKILL.md"
+  ]
+}

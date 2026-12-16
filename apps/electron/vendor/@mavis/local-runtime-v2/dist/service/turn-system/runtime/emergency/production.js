@@ -1,3 +1,4 @@
+import { isModelAccountOnHoldError } from '@mavis/shared/account-hold-error';
 import { usesSegmentContextProfile } from '@mavis/shared/agent-coordination';
 import { emergencyFilesGrantSource, } from '../session-readable-grants.js';
 import { createEmergencyArtifacts } from './emergency-state.repository.js';
@@ -23,6 +24,7 @@ export function productionEmergencyPorts(input) {
         emergency: artifacts.store,
         emergencyFiles: artifacts.files,
         classifyFailure: classifyTurnFailure,
+        isUnrepairablePreparationFailure: isModelAccountOnHoldError,
         historyRepair: createHistoryRepair(input.sessions, input.getImageEncoding),
         ...(input.configRepair ? { configRepair: input.configRepair } : {}),
         ...(input.metrics ? { metrics: input.metrics } : {}),

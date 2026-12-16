@@ -75,7 +75,7 @@ function backupAgentDirectories(dataDir, backupDir, mappings) {
     const agentBackupDir = path.join(backupDir, 'agents');
     for (const mapping of mappings) {
         const source = path.join(dataDir, 'agents', mapping.from);
-        if (!fs.existsSync(source))
+        if (!lstatOptional(source))
             continue;
         fs.mkdirSync(agentBackupDir, { recursive: true, mode: 0o700 });
         const target = path.join(agentBackupDir, mapping.from);
@@ -86,13 +86,13 @@ function backupCredentialsAndPlans(dataDir, backupDir, mappings) {
     const credentialsBackupDir = path.join(backupDir, 'credentials');
     for (const mapping of mappings) {
         const source = path.join(dataDir, 'credentials', mapping.from);
-        if (!fs.existsSync(source))
+        if (!lstatOptional(source))
             continue;
         const target = path.join(credentialsBackupDir, mapping.from);
-        if (fs.existsSync(target))
+        if (hasPublishedBackupTarget(target))
             continue;
         fs.mkdirSync(path.dirname(target), { recursive: true, mode: 0o700 });
-        fs.cpSync(source, target, { recursive: true });
+        backupMappedPlainDirectory(source, target);
     }
     const planBackupDir = path.join(backupDir, 'plans');
     for (const plan of readAffectedPlanFiles(dataDir, mappings)) {
@@ -149,6 +149,26 @@ function backupMemoryTracking(dataDir, backupDir) {
         }
     }
 }
+function backupMappedPlainDirectory(source, target) {
+    if (hasPublishedBackupTarget(target))
+        return;
+    const staging = `${target}.agent-name-conflict-staging`;
+    removeStagingTree(staging);
+    const sourceMetadata = fs.lstatSync(source);
+    if (sourceMetadata.isSymbolicLink()) {
+        publishTopLevelSymlinkBackup(source, staging, target);
+        return;
+    }
+    if (sourceMetadata.isDirectory()) {
+        copyDirectoryContentsForBackup(source, staging);
+        fs.renameSync(staging, target);
+        return;
+    }
+    if (sourceMetadata.isFile()) {
+        fs.copyFileSync(source, staging);
+        fs.renameSync(staging, target);
+    }
+}
 /**
  * A root `agent.md` with denied read access is a per-Agent configuration
  * failure: preserve it by rename, leave a recovery marker in the backup, and
@@ -158,34 +178,66 @@ function backupMemoryTracking(dataDir, backupDir) {
 function backupMappedAgentDirectory(source, target) {
     // Backups are immutable once published. Their existence means a previous
     // invocation completed the entire Agent directory backup.
-    if (fs.existsSync(target))
+    if (hasPublishedBackupTarget(target))
         return;
-    const sourceAgentDefinition = path.resolve(source, ROOT_AGENT_DEFINITION_FILE);
     const staging = `${target}.agent-name-conflict-staging`;
     // Publish only a complete directory. Failed copies remain in staging, so a
     // retry cannot mistake a partial directory for a complete backup.
-    fs.rmSync(staging, { recursive: true, force: true });
+    removeStagingTree(staging);
+    const sourceMetadata = fs.lstatSync(source);
+    if (sourceMetadata.isSymbolicLink()) {
+        publishTopLevelSymlinkBackup(source, staging, target);
+        return;
+    }
+    if (!sourceMetadata.isDirectory()) {
+        if (sourceMetadata.isFile()) {
+            fs.copyFileSync(source, staging);
+            fs.renameSync(staging, target);
+        }
+        return;
+    }
+    const sourceAgentDefinition = path.resolve(source, ROOT_AGENT_DEFINITION_FILE);
     const definition = inspectRootAgentDefinitionForBackup(sourceAgentDefinition);
-    fs.cpSync(source, staging, {
-        recursive: true,
-        filter: (entry) => path.resolve(entry) !== sourceAgentDefinition,
-    });
-    if (definition.status === 'copied') {
-        fs.cpSync(sourceAgentDefinition, path.join(staging, ROOT_AGENT_DEFINITION_FILE), {
-            recursive: definition.recursive,
-        });
-    }
+    fs.mkdirSync(staging, { recursive: true, mode: 0o700 });
+    const rootEntries = fs.readdirSync(source).sort();
+    const reservedNames = new Set(rootEntries);
     if (definition.status === 'unreadable') {
-        fs.writeFileSync(path.join(staging, UNREADABLE_ROOT_AGENT_DEFINITION_MARKER_FILE), UNREADABLE_ROOT_AGENT_DEFINITION_MARKER, {
-            mode: 0o600,
+        reservedNames.add(UNREADABLE_ROOT_AGENT_DEFINITION_MARKER_FILE);
+    }
+    for (const entryName of rootEntries) {
+        const sourceEntry = path.join(source, entryName);
+        if (path.resolve(sourceEntry) === sourceAgentDefinition)
+            continue;
+        copyDirectoryChildForBackup({
+            sourceEntry,
+            targetDir: staging,
+            entryName,
+            reservedNames,
         });
     }
+    backupRootAgentDefinition({
+        sourceAgentDefinition,
+        staging,
+        definition,
+        reservedNames,
+    });
     fs.renameSync(staging, target);
 }
 function inspectRootAgentDefinitionForBackup(source) {
-    let metadata;
+    const metadata = readRootAgentDefinitionMetadata(source);
+    if ('status' in metadata)
+        return metadata;
+    if (metadata.isSymbolicLink())
+        return inspectRootAgentDefinitionSymlink(source);
+    if (metadata.isDirectory())
+        return { status: 'directory' };
+    if (!metadata.isFile())
+        return { status: 'ignored' };
+    return verifyRootAgentDefinitionReadableFile(source);
+}
+function readRootAgentDefinitionMetadata(source) {
     try {
-        metadata = fs.lstatSync(source);
+        return fs.lstatSync(source);
     }
     catch (error) {
         const knownFailure = rootAgentDefinitionAccessFailure(error);
@@ -193,11 +245,22 @@ function inspectRootAgentDefinitionForBackup(source) {
             return knownFailure;
         throw error;
     }
-    // `lstatSync` deliberately distinguishes a direct directory from a symlink
-    // to one. Only a real directory needs recursive copying; links and special
-    // files retain the ordinary `cpSync` behavior used by the original backup.
-    if (!metadata.isFile())
-        return { status: 'copied', recursive: metadata.isDirectory() };
+}
+function inspectRootAgentDefinitionSymlink(source) {
+    try {
+        return { status: 'symlink', linkTarget: fs.readlinkSync(source) };
+    }
+    catch (error) {
+        const knownFailure = rootAgentDefinitionAccessFailure(error);
+        if (knownFailure)
+            return knownFailure;
+        if (errorCode(error) === 'ENOSYS') {
+            return { status: 'symlink', linkTarget: null, reason: 'ENOSYS' };
+        }
+        throw error;
+    }
+}
+function verifyRootAgentDefinitionReadableFile(source) {
     let descriptor;
     try {
         descriptor = fs.openSync(source, 'r');
@@ -209,15 +272,316 @@ function inspectRootAgentDefinitionForBackup(source) {
         throw error;
     }
     fs.closeSync(descriptor);
-    return { status: 'copied', recursive: false };
+    return { status: 'file' };
+}
+function backupRootAgentDefinition(input) {
+    const { sourceAgentDefinition, staging, definition, reservedNames } = input;
+    const stagedTarget = path.join(staging, ROOT_AGENT_DEFINITION_FILE);
+    switch (definition.status) {
+        case 'file':
+            fs.copyFileSync(sourceAgentDefinition, stagedTarget);
+            return;
+        case 'directory':
+            copyDirectoryContentsForBackup(sourceAgentDefinition, stagedTarget);
+            return;
+        case 'symlink':
+            backupRootAgentDefinitionSymlink({
+                sourceAgentDefinition,
+                staging,
+                linkTarget: definition.linkTarget,
+                fallbackReason: definition.reason,
+                reservedNames,
+            });
+            return;
+        case 'unreadable':
+            writeUnreadableRootAgentDefinitionMarker(staging);
+            break;
+        case 'missing':
+        case 'ignored':
+            break;
+    }
+}
+function backupRootAgentDefinitionSymlink(input) {
+    const { sourceAgentDefinition, staging, linkTarget, fallbackReason, reservedNames } = input;
+    const stagedTarget = path.join(staging, ROOT_AGENT_DEFINITION_FILE);
+    let skipReason = fallbackReason;
+    if (linkTarget !== null && !skipReason) {
+        const created = tryCreateSymlink(linkTarget, sourceAgentDefinition, stagedTarget);
+        if (created === 'created')
+            return;
+        skipReason = created;
+    }
+    fallbackRootSymlinkContent({
+        sourceAgentDefinition,
+        staging,
+        stagedTarget,
+        linkTarget,
+        reason: skipReason ?? 'EPERM',
+        reservedNames,
+    });
+}
+function fallbackRootSymlinkContent(input) {
+    const targetState = inspectDereferencedRootTarget(input.sourceAgentDefinition);
+    if (targetState === 'unreadable') {
+        writeUnreadableRootAgentDefinitionMarker(input.staging);
+        return;
+    }
+    if (targetState === 'readable_file') {
+        fs.copyFileSync(input.sourceAgentDefinition, input.stagedTarget);
+    }
+    writeSymlinkSkippedMarker({
+        targetDir: input.staging,
+        entryName: ROOT_AGENT_DEFINITION_FILE,
+        reservedNames: input.reservedNames,
+        reason: input.reason,
+        linkTarget: input.linkTarget,
+    });
+}
+function inspectDereferencedRootTarget(source) {
+    let targetStat;
+    try {
+        targetStat = fs.statSync(source);
+    }
+    catch (error) {
+        if (isAccessDeniedError(error))
+            return 'unreadable';
+        if (isBrokenSymlinkTargetError(error))
+            return 'skipped_target';
+        throw error;
+    }
+    if (!targetStat.isFile())
+        return 'skipped_target';
+    const fileAccess = verifyRootAgentDefinitionReadableFile(source);
+    if (fileAccess.status === 'unreadable')
+        return 'unreadable';
+    return fileAccess.status === 'file' ? 'readable_file' : 'skipped_target';
+}
+function writeUnreadableRootAgentDefinitionMarker(staging) {
+    fs.writeFileSync(path.join(staging, UNREADABLE_ROOT_AGENT_DEFINITION_MARKER_FILE), UNREADABLE_ROOT_AGENT_DEFINITION_MARKER, { mode: 0o600 });
+}
+function copyDirectoryContentsForBackup(sourceDir, targetDir) {
+    fs.mkdirSync(targetDir, { recursive: true, mode: 0o700 });
+    const entries = fs.readdirSync(sourceDir).sort();
+    const reservedNames = new Set(entries);
+    for (const entryName of entries) {
+        copyDirectoryChildForBackup({
+            sourceEntry: path.join(sourceDir, entryName),
+            targetDir,
+            entryName,
+            reservedNames,
+        });
+    }
+}
+function copyDirectoryChildForBackup(input) {
+    const metadata = lstatOptional(input.sourceEntry);
+    if (!metadata)
+        return;
+    if (metadata.isSymbolicLink()) {
+        copySymlinkChildForBackup(input);
+        return;
+    }
+    const targetEntry = path.join(input.targetDir, input.entryName);
+    if (metadata.isDirectory()) {
+        copyDirectoryContentsForBackup(input.sourceEntry, targetEntry);
+        return;
+    }
+    if (metadata.isFile()) {
+        fs.copyFileSync(input.sourceEntry, targetEntry);
+    }
+}
+function copySymlinkChildForBackup(input) {
+    const readResult = readSymlinkTargetForBackup(input.sourceEntry);
+    if (readResult.status === 'skipped') {
+        writeSymlinkSkippedMarker({
+            targetDir: input.targetDir,
+            entryName: input.entryName,
+            reservedNames: input.reservedNames,
+            reason: readResult.reason,
+            linkTarget: null,
+        });
+        return;
+    }
+    const targetEntry = path.join(input.targetDir, input.entryName);
+    const created = tryCreateSymlink(readResult.linkTarget, input.sourceEntry, targetEntry);
+    if (created === 'created')
+        return;
+    writeSymlinkSkippedMarker({
+        targetDir: input.targetDir,
+        entryName: input.entryName,
+        reservedNames: input.reservedNames,
+        reason: created,
+        linkTarget: readResult.linkTarget,
+    });
+}
+function publishTopLevelSymlinkBackup(source, staging, target) {
+    const entryName = path.basename(target);
+    const readResult = readSymlinkTargetForBackup(source);
+    if (readResult.status === 'target') {
+        const created = tryCreateSymlink(readResult.linkTarget, source, staging);
+        if (created === 'created') {
+            fs.renameSync(staging, target);
+            return;
+        }
+        publishTopLevelSymlinkMarker(staging, target, {
+            entryName,
+            reason: created,
+            linkTarget: readResult.linkTarget,
+        });
+        return;
+    }
+    publishTopLevelSymlinkMarker(staging, target, {
+        entryName,
+        reason: readResult.reason,
+        linkTarget: null,
+    });
+}
+function publishTopLevelSymlinkMarker(staging, target, marker) {
+    const markerStaging = `${staging}.symlink.json`;
+    fs.writeFileSync(markerStaging, formatSymlinkSkippedMarker(marker.entryName, marker.reason, marker.linkTarget), { mode: 0o600 });
+    fs.renameSync(markerStaging, `${target}.symlink.json`);
+}
+function readSymlinkTargetForBackup(sourceEntry) {
+    try {
+        return { status: 'target', linkTarget: fs.readlinkSync(sourceEntry) };
+    }
+    catch (error) {
+        const reason = symlinkPrivilegeFailureCode(error);
+        if (reason)
+            return { status: 'skipped', reason };
+        throw error;
+    }
+}
+function tryCreateSymlink(linkTarget, sourceEntry, targetEntry) {
+    const symlinkType = resolveWindowsSymlinkType(sourceEntry);
+    try {
+        if (symlinkType)
+            fs.symlinkSync(linkTarget, targetEntry, symlinkType);
+        else
+            fs.symlinkSync(linkTarget, targetEntry);
+        return 'created';
+    }
+    catch (error) {
+        const reason = symlinkPrivilegeFailureCode(error);
+        if (!reason)
+            throw error;
+        fs.rmSync(targetEntry, { force: true });
+        return reason;
+    }
+}
+function resolveWindowsSymlinkType(sourceEntry) {
+    if (process.platform !== 'win32')
+        return undefined;
+    try {
+        return fs.statSync(sourceEntry).isDirectory() ? 'dir' : 'file';
+    }
+    catch {
+        return 'file';
+    }
+}
+function writeSymlinkSkippedMarker(input) {
+    const markerPath = resolveSymlinkMarkerPath(input.targetDir, input.entryName, input.reservedNames);
+    fs.writeFileSync(markerPath, formatSymlinkSkippedMarker(input.entryName, input.reason, input.linkTarget), { mode: 0o600 });
+}
+function formatSymlinkSkippedMarker(entryName, reason, linkTarget) {
+    return `${JSON.stringify({
+        schemaVersion: 1,
+        source: entryName,
+        status: 'symlink_skipped',
+        reason,
+        linkTarget,
+        recovery: 'The original symbolic link remains in the renamed directory.',
+    }, null, 2)}\n`;
+}
+function resolveSymlinkMarkerPath(targetDir, entryName, reservedNames) {
+    const baseCandidate = `${entryName}.symlink.json`;
+    if (!reservedNames.has(baseCandidate) && !lstatOptional(path.join(targetDir, baseCandidate))) {
+        return path.join(targetDir, baseCandidate);
+    }
+    let suffix = 2;
+    let candidate = `${entryName}.symlink.${suffix}.json`;
+    while (reservedNames.has(candidate) || Boolean(lstatOptional(path.join(targetDir, candidate)))) {
+        suffix += 1;
+        candidate = `${entryName}.symlink.${suffix}.json`;
+    }
+    return path.join(targetDir, candidate);
+}
+function hasPublishedBackupTarget(target) {
+    return Boolean(lstatOptional(target) ?? lstatOptional(`${target}.symlink.json`));
+}
+function removeStagingTree(staging) {
+    rmTreeForceWritable(staging);
+    rmTreeForceWritable(`${staging}.symlink.json`);
+}
+function rmTreeForceWritable(targetPath) {
+    try {
+        fs.rmSync(targetPath, { recursive: true, force: true });
+    }
+    catch (error) {
+        if (!isAccessDeniedError(error))
+            throw error;
+        makeTreeWritableBestEffort(targetPath);
+        fs.rmSync(targetPath, { recursive: true, force: true });
+    }
+}
+function makeTreeWritableBestEffort(targetPath) {
+    const metadata = lstatOptional(targetPath);
+    if (!metadata || metadata.isSymbolicLink())
+        return;
+    if (metadata.isDirectory()) {
+        unlockDirectoryEntriesBestEffort(targetPath);
+        return;
+    }
+    try {
+        fs.chmodSync(targetPath, 0o600);
+    }
+    catch {
+        // Best-effort unlock before the authoritative rmSync retry.
+    }
+}
+function unlockDirectoryEntriesBestEffort(directoryPath) {
+    try {
+        fs.chmodSync(directoryPath, 0o700);
+        for (const entry of fs.readdirSync(directoryPath)) {
+            makeTreeWritableBestEffort(path.join(directoryPath, entry));
+        }
+    }
+    catch {
+        // Best-effort unlock before the authoritative rmSync retry.
+    }
+}
+function lstatOptional(targetPath) {
+    try {
+        return fs.lstatSync(targetPath);
+    }
+    catch (error) {
+        if (errorCode(error) === 'ENOENT')
+            return undefined;
+        throw error;
+    }
 }
 function rootAgentDefinitionAccessFailure(error) {
-    const code = error?.code;
-    if (code === 'EACCES' || code === 'EPERM')
+    if (isAccessDeniedError(error))
         return { status: 'unreadable' };
-    if (code === 'ENOENT')
+    if (errorCode(error) === 'ENOENT')
         return { status: 'missing' };
     return undefined;
+}
+function symlinkPrivilegeFailureCode(error) {
+    const code = errorCode(error);
+    if (code === 'EPERM' || code === 'EACCES' || code === 'ENOSYS')
+        return code;
+    return undefined;
+}
+function isAccessDeniedError(error) {
+    const code = errorCode(error);
+    return code === 'EACCES' || code === 'EPERM';
+}
+function isBrokenSymlinkTargetError(error) {
+    const code = errorCode(error);
+    return code === 'ENOENT' || code === 'ELOOP' || code === 'ENOTDIR';
+}
+function errorCode(error) {
+    return error?.code;
 }
 function backupSqlite(db, target) {
     if (fs.existsSync(target))

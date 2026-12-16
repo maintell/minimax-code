@@ -13,7 +13,7 @@ import { realmKeyOf } from './protocol.js';
 import { GestureQueues, RenderRegistry, siteKeyOf } from './render/render-registry.js';
 import { PerPluginRateLimiter } from '../services/quota.js';
 import { RealmLoadError, WorkerSupervisor } from './supervisor.js';
-import { dispatchBand, pausedBandRows, prepareRenderTarget, } from './render/above-prompt-band.js';
+import { dispatchBand, pausedBandRows, prepareRenderTarget } from './render/above-prompt-band.js';
 import { handleSites } from './render/handle-sites.js';
 import { handleKey, isCoreOnly, siteCore } from './render/tree-guard.js';
 /**
@@ -143,8 +143,6 @@ export class ExtensionHost {
         });
         this.services.emit({ type: 'entries-changed', pluginId: input.pluginId });
     }
-    // -------------------------------------------------------------------------------------------
-    // Activations
     async prepare(input) {
         if (this.lifetime.signal.aborted) {
             return { ok: false, code: 'EXTENSION_HOST_CLOSED', message: 'host closed' };
@@ -382,8 +380,6 @@ export class ExtensionHost {
             key: evaluation.key,
         });
     }
-    // -------------------------------------------------------------------------------------------
-    // Render
     async render(request) {
         const claimed = this.claimRenderSite(request);
         if ('kind' in claimed)
@@ -569,7 +565,9 @@ export class ExtensionHost {
         return {
             tree: result.invocation.tree ?? siteCore(site),
             own: result.invocation.own ?? [],
-            ...(result.invocation.limitExceeded ? { limitExceeded: result.invocation.limitExceeded } : {}),
+            ...(result.invocation.limitExceeded
+                ? { limitExceeded: result.invocation.limitExceeded }
+                : {}),
         };
     }
     aborted(job, pass) {
@@ -662,8 +660,6 @@ export class ExtensionHost {
         });
         return request.props;
     }
-    // -------------------------------------------------------------------------------------------
-    // Gestures and menu items
     press(request) {
         return this.gesture('press', request);
     }
@@ -809,8 +805,6 @@ export class ExtensionHost {
         }
         return this.observers.runHook(request);
     }
-    // -------------------------------------------------------------------------------------------
-    // Failures, crashes, console
     recordFailure(layer, failure, where, 
     /** False: reported only, not counted toward the breaker. */
     counted = true) {
@@ -882,8 +876,6 @@ export class ExtensionHost {
             this.supervisor.slotHosting(layer.realmKey)?.release(layer.realmKey, [renderSeq]);
         }
     }
-    // -------------------------------------------------------------------------------------------
-    // Inspect and close
     inspect(filter = {}) {
         const ownsRealm = (key) => filter.pluginId === undefined || key.startsWith(`${filter.pluginId}@`);
         const health = this.ledger.snapshot();
@@ -917,12 +909,21 @@ function isGestureTarget(value) {
 function issuedUses(record, realmKey) {
     return [...record.layers.values()].some((layer) => layer.realmKey === realmKey);
 }
+/** The row metadata `dispatchBand` adds to the `above-prompt` core props, on top of the site's own. */
 function isAbovePromptCoreProps(original, props) {
     if (!Object.hasOwn(props, 'rowPlugins'))
         return false;
-    const { rowPlugins, ...rest } = props;
+    const { rowPlugins, rowFrameless, rowOverlay, ...rest } = props;
     return (Array.isArray(rowPlugins) &&
         rowPlugins.every((entry) => typeof entry === 'string' || entry === null) &&
+        isOptionalRowFlags(rowFrameless, rowPlugins.length) &&
+        isOptionalRowFlags(rowOverlay, rowPlugins.length) &&
         keepsSitePropKinds(original, rest));
+}
+function isOptionalRowFlags(value, length) {
+    return (value === undefined ||
+        (Array.isArray(value) &&
+            value.length === length &&
+            value.every((entry) => typeof entry === 'boolean')));
 }
 //# sourceMappingURL=host.js.map

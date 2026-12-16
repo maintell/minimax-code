@@ -19,7 +19,6 @@ const EXTENSION_BY_IMAGE_MIME = {
     'image/jpeg': 'jpg',
     'image/webp': 'webp',
 };
-/** Input formats and rejection message of each Canvas cloud image tool. */
 const CANVAS_IMAGE_TOOLS = {
     removeBackground: {
         mimeTypes: ['image/png', 'image/jpeg', 'image/webp', 'image/bmp', 'image/tiff'],

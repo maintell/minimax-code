@@ -10,6 +10,7 @@ export function initializeLocalMatrixHttpClient(input) {
         ...(input.authContextGetter ? { authContext: input.authContextGetter() } : {}),
         routingContextGetter: input.routingContextGetter,
         ...(input.fetchImpl ? { fetchImpl: input.fetchImpl } : {}),
+        ...(input.accountHoldReporter ? { accountHoldReporter: input.accountHoldReporter } : {}),
     });
 }
 //# sourceMappingURL=initialize.js.map

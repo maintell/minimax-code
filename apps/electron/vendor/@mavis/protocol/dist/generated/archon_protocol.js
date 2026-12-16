@@ -150,6 +150,7 @@ export var SafetyRecallScope;
 (function (SafetyRecallScope) {
     SafetyRecallScope[SafetyRecallScope["ATTEMPT"] = 1] = "ATTEMPT";
     SafetyRecallScope[SafetyRecallScope["TURN"] = 2] = "TURN";
+    SafetyRecallScope[SafetyRecallScope["MESSAGE"] = 3] = "MESSAGE";
 })(SafetyRecallScope || (SafetyRecallScope = {}));
 export var RuntimeDebugTraceLevel;
 (function (RuntimeDebugTraceLevel) {

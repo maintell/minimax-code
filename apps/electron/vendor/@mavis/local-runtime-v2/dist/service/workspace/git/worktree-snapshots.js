@@ -1,7 +1,7 @@
 import { existsSync } from 'node:fs';
-import { readFile, readdir, rm, rmdir, stat, writeFile } from 'node:fs/promises';
+import { readFile, readdir, realpath, rm, rmdir, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { isAbsolute, join, relative, resolve } from 'node:path';
 import { git } from '../operations/git-process.js';
 import { canonicalWorktreePath, inspectRepositoryWorktrees, } from '../operations/worktree-registry.js';
 /** Snapshot commits live outside branches/tags so they never show up in normal history. */
@@ -48,6 +48,65 @@ export async function worktreeCreatedAtMs(worktreeDir) {
     catch {
         return undefined;
     }
+}
+/** Canonical `<mainRoot>/.worktrees` directory when present inside `mainRoot`. */
+export async function resolveManagedWorktreeParent(mainRoot) {
+    try {
+        const [realMain, realParent] = await Promise.all([
+            realpath(mainRoot),
+            realpath(join(mainRoot, '.worktrees')),
+        ]);
+        if (!(await stat(realParent)).isDirectory())
+            return undefined;
+        const rel = relative(realMain, realParent);
+        return rel !== '' && !rel.startsWith('..') && !isAbsolute(rel) ? realParent : undefined;
+    }
+    catch {
+        return undefined;
+    }
+}
+/**
+ * Last Git or filesystem activity of an intact linked worktree that holds no
+ * uncommitted or untracked files; undefined when dirty or unreadable.
+ */
+export async function inspectCleanWorktreeActivityMs(worktreeDir, signal) {
+    const adminDir = await linkedWorktreeAdminDir(worktreeDir);
+    if (!adminDir)
+        return undefined;
+    const run = (args, env) => git(args, worktreeDir, { ...(signal ? { signal } : {}), ...(env ? { env } : {}) });
+    const source = await inspectSnapshotSource(worktreeDir, run);
+    if (source.kind === 'skipped' || source.dirty)
+        return undefined;
+    if (!source.branch && !(await isHeadContainedInNamedRef(run, source.head)))
+        return undefined;
+    try {
+        const dirInfo = await stat(worktreeDir);
+        const birthMs = dirInfo.birthtimeMs > 0 ? dirInfo.birthtimeMs : dirInfo.ctimeMs;
+        const adminTimes = await Promise.all([join(adminDir, 'HEAD'), join(adminDir, 'index'), join(adminDir, 'logs', 'HEAD')].map(async (file) => {
+            try {
+                return (await stat(file)).mtimeMs;
+            }
+            catch {
+                return 0;
+            }
+        }));
+        return Math.trunc(Math.max(dirInfo.mtimeMs, birthMs, ...adminTimes));
+    }
+    catch {
+        return undefined;
+    }
+}
+async function isHeadContainedInNamedRef(run, head) {
+    const refs = await run([
+        'for-each-ref',
+        '--count=1',
+        '--format=%(refname)',
+        '--contains',
+        head,
+        'refs/heads',
+        'refs/remotes',
+    ]);
+    return refs.code === 0 && refs.stdout.trim().length > 0;
 }
 /** Administrative directory of the intact linked worktree containing the directory. */
 async function linkedWorktreeAdminDir(worktreeDir) {
@@ -227,6 +286,16 @@ async function removeQuietly(path, directory = false) {
 /** Removes a snapshotted worktree; its branch is always kept. */
 export async function removeWorktreeForCleanup(mainRoot, worktreeDir, signal) {
     const result = await git(['worktree', 'remove', '--force', '--', worktreeDir], mainRoot, signal ? { signal } : {});
+    return result.code === 0
+        ? { ok: true }
+        : { ok: false, error: result.stderr || result.stdout || 'Failed to remove worktree' };
+}
+/**
+ * Removes an ownerless managed worktree without `--force`, so Git itself
+ * refuses removal if uncommitted or untracked files appeared since inspection.
+ */
+export async function removeCleanWorktreeForCleanup(mainRoot, worktreeDir, signal) {
+    const result = await git(['worktree', 'remove', '--', worktreeDir], mainRoot, signal ? { signal } : {});
     return result.code === 0
         ? { ok: true }
         : { ok: false, error: result.stderr || result.stdout || 'Failed to remove worktree' };

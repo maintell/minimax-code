@@ -1,4 +1,6 @@
-import { getDesktopMatrixEndpoint } from '@mavis/agent-tools/desktop';
+import { accountHoldDisplayEndAt, accountOnHoldToolText, getDesktopMatrixEndpoint, isAccountOnHoldPayload, readAccountHoldWindowFromPayload, } from '@mavis/agent-tools/desktop';
+import { ACCOUNT_ON_HOLD_ERROR_CODE } from '@mavis/shared/platform-error-codes';
+import { accountHoldOf } from '../../account-hold/index.js';
 import { SessionHandoffError } from '../errors.js';
 const PREPARE_PATH = '/minimax-cloud/api/v1/session-dispatch/prepare';
 const SOURCE_TOKEN_HEADER = 'X-Mavis-Session-Dispatch-Token';
@@ -23,6 +25,12 @@ export class SessionHandoffCloudClient {
         this.fetchImpl = options.fetchImpl ?? globalThis.fetch;
     }
     async prepare(input) {
+        // Starting a handoff is a write the server intercepts, so an account on hold
+        // is refused here and no prepare request is sent. Preflight and status reads
+        // stay untouched.
+        const hold = accountHoldOf(this.options.authContextGetter());
+        if (hold)
+            throw accountOnHoldHandoffError(accountHoldDisplayEndAt(hold));
         const response = asPrepareResponse(await this.requestPrepareJson({
             client_request_id: input.clientRequestId,
             handoff_operation_id: input.handoffOperationId,
@@ -63,7 +71,7 @@ export class SessionHandoffCloudClient {
                 },
             },
         }));
-        assertBaseResponse(response.base_resp, `POST ${PREPARE_PATH}`);
+        assertBaseResponse(response.base_resp, `POST ${PREPARE_PATH}`, response);
         const dispatchId = requiredString(response.dispatch?.dispatch_id, 'dispatch id');
         assertPrepareState(response.dispatch?.state);
         const sourceDeviceToken = requiredString(response.source_device_token, 'source token');
@@ -102,7 +110,7 @@ export class SessionHandoffCloudClient {
     async get(dispatchId, sourceDeviceToken) {
         const path = `/minimax-cloud/api/v1/session-dispatch?dispatch_id=${encodeURIComponent(dispatchId)}`;
         const response = asPrepareResponse(await this.requestGetJson(path, { [SOURCE_TOKEN_HEADER]: sourceDeviceToken }));
-        assertBaseResponse(response.base_resp, `GET ${path}`);
+        assertBaseResponse(response.base_resp, `GET ${path}`, response);
         const dispatch = response.dispatch;
         return {
             dispatchId: requiredString(dispatch?.dispatch_id, 'dispatch id'),
@@ -145,7 +153,7 @@ export class SessionHandoffCloudClient {
     async listResultChanges(input) {
         const path = `/minimax-cloud/api/v1/session/${encodeURIComponent(input.cloudSessionId)}/result/${encodeURIComponent(input.resultId)}/diffs`;
         const response = asResultDiffsResponse(await this.requestGetJson(path, {}));
-        assertBaseResponse(response.base_resp, `GET ${path}`);
+        assertBaseResponse(response.base_resp, `GET ${path}`, response);
         if (!Array.isArray(response.diffs))
             throw cloudError('result diffs response invalid');
         return response.diffs.map((value) => {
@@ -161,7 +169,7 @@ export class SessionHandoffCloudClient {
     async syncResult(input) {
         const path = `/minimax-cloud/api/v1/session/${encodeURIComponent(input.cloudSessionId)}/result/${encodeURIComponent(input.resultId)}/sync`;
         const response = asSyncResponse(await this.requestJson(path, { selected_paths: input.selectedPaths }, { [SOURCE_TOKEN_HEADER]: input.sourceDeviceToken }));
-        assertBaseResponse(response.base_resp, `POST ${path}`);
+        assertBaseResponse(response.base_resp, `POST ${path}`, response);
         if (!response.transfer)
             throw cloudError('result sync returned no transfer ticket');
         return readTransferTicket(response.transfer);
@@ -219,7 +227,7 @@ export class SessionHandoffCloudClient {
     async resolveDispatch(dispatchId, sourceDeviceToken, decision, reason) {
         const path = `/minimax-cloud/api/v1/session-dispatch/${encodeURIComponent(dispatchId)}/resolve`;
         const response = asPrepareResponse(await this.requestJson(path, { decision, ...(reason ? { reason } : {}) }, { [SOURCE_TOKEN_HEADER]: sourceDeviceToken }));
-        assertBaseResponse(response.base_resp, `POST ${path}`);
+        assertBaseResponse(response.base_resp, `POST ${path}`, response);
         return response;
     }
     requestPrepareJson(body) {
@@ -513,23 +521,46 @@ function readStringMap(value) {
 }
 // `context` is "<METHOD> <pathname>" — identical business errors from different
 // routes are indistinguishable without it (base_resp carries no request info).
-function assertBaseResponse(value, context) {
-    if (value === undefined || value === null)
+function assertBaseResponse(value, context, body) {
+    const rejected = readBaseRejection(value, context);
+    if (!rejected)
         return;
+    // 服务端兜底：本地标记过期时请求已经发出去了。认出来才能让出口给 400
+    // ACCOUNT_ON_HOLD，而不是当成一次普通的业务拒绝。
+    refuseServerAccountHold(body);
+    throw cloudError(`${context}: cloud status ${String(rejected.code)}: ${rejected.message}`, false, {
+        reason: 'business_rejected',
+        ...(typeof rejected.code === 'number' ? { cloudStatusCode: rejected.code } : {}),
+    });
+}
+/** base_resp 的非零状态；没有拒绝时返回 undefined。 */
+function readBaseRejection(value, context) {
+    if (value === undefined || value === null)
+        return undefined;
     if (typeof value !== 'object' || Array.isArray(value)) {
         throw cloudError(`${context}: base response invalid`);
     }
     const response = value;
     const code = response.status_code ?? response.statusCode;
     if (code === undefined || code === 0)
+        return undefined;
+    return {
+        code,
+        message: typeof response.status_msg === 'string'
+            ? response.status_msg
+            : 'Matrix backend rejected request',
+    };
+}
+/**
+ * 服务端兜底：本地标记过期时请求已经发出去了。
+ * 认出来才能让出口给 400 ACCOUNT_ON_HOLD，而不是当成一次普通的业务拒绝。
+ */
+function refuseServerAccountHold(body) {
+    if (!isAccountOnHoldPayload(body))
         return;
-    const message = typeof response.status_msg === 'string'
-        ? response.status_msg
-        : 'Matrix backend rejected request';
-    throw cloudError(`${context}: cloud status ${String(code)}: ${message}`, false, {
-        reason: 'business_rejected',
-        ...(typeof code === 'number' ? { cloudStatusCode: code } : {}),
-    });
+    // 读不到结束时间就传 undefined，由 accountOnHoldToolText 按永久封禁输出，
+    // 和画布、插件、资料空间几条路径一致。
+    throw accountOnHoldHandoffError(readAccountHoldWindowFromPayload(body)?.endAt);
 }
 function requiredString(value, name) {
     if (typeof value !== 'string' || value.length === 0)
@@ -541,6 +572,12 @@ function requiredInteger(value, name) {
         throw cloudError(`${name} invalid`);
     }
     return value;
+}
+function accountOnHoldHandoffError(endAtMs) {
+    return new SessionHandoffError('HANDOFF_UNAVAILABLE', accountOnHoldToolText(endAtMs), false, {
+        reason: 'account_on_hold',
+        errorCode: ACCOUNT_ON_HOLD_ERROR_CODE,
+    });
 }
 function cloudError(message, retryable = false, diagnostic = { reason: 'invalid_response' }) {
     return new SessionHandoffError('HANDOFF_UNAVAILABLE', message, retryable, diagnostic);

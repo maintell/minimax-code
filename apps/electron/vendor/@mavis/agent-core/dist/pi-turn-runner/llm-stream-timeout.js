@@ -1,5 +1,5 @@
 import { createAssistantMessageEventStream, streamSimple, } from '@earendil-works/pi-ai';
-import { LLM_FIRST_EVENT_TIMEOUT_MS, LLM_FIRST_EVENT_TIMEOUT_ENV, LLM_STREAM_IDLE_TIMEOUT_ENV, LLM_STREAM_IDLE_TIMEOUT_MS, } from './defaults.js';
+import { LLM_FIRST_EVENT_TIMEOUT_MS, LLM_FIRST_EVENT_TIMEOUT_ENV, LLM_REQUEST_TIMEOUT_MS, LLM_STREAM_IDLE_TIMEOUT_ENV, LLM_STREAM_IDLE_TIMEOUT_MS, } from './defaults.js';
 import { withLLMStreamFailure } from './llm-stream-failure.js';
 /** Marker included in every synthesized timeout message; matches the shared timeout classifier. */
 export const LLM_STREAM_TIMEOUT_MESSAGE_PREFIX = 'LLM request timed out';
@@ -49,7 +49,13 @@ export function withLLMStreamTimeouts(inner, timeouts, resume) {
         const watchdog = new StreamWatchdog(model, options?.signal, timeouts, resume);
         let opened;
         try {
-            opened = await watchdog.untilTimeout(Promise.resolve(base(model, context, { ...(options ?? {}), signal: watchdog.signal })));
+            const baseOptions = options ?? {};
+            const wrappedOnPayload = watchdog.wrapOnPayload(baseOptions.onPayload);
+            opened = await watchdog.untilTimeout(Promise.resolve(base(model, context, {
+                ...baseOptions,
+                ...(wrappedOnPayload ? { onPayload: wrappedOnPayload } : {}),
+                signal: watchdog.signal,
+            })));
         }
         catch (error) {
             watchdog.settle();
@@ -69,6 +75,8 @@ class StreamWatchdog {
     resolveTimedOut;
     timer;
     settled = false;
+    receivedFirst = false;
+    payloadDepth = 0;
     lastPartial;
     timeoutMessage;
     unsubscribeResume;
@@ -93,6 +101,19 @@ class StreamWatchdog {
     }
     get signal() {
         return this.controller.signal;
+    }
+    wrapOnPayload(onPayload) {
+        if (!onPayload)
+            return undefined;
+        return async (payload, payloadModel) => {
+            this.beginPayloadPreparation();
+            try {
+                return await onPayload(payload, payloadModel);
+            }
+            finally {
+                this.endPayloadPreparation();
+            }
+        };
     }
     untilTimeout(pending) {
         return Promise.race([this.timedOut, pending]);
@@ -122,11 +143,10 @@ class StreamWatchdog {
     }
     async *read(stream) {
         const iterator = stream[Symbol.asyncIterator]();
-        let receivedFirst = false;
         let completed = false;
         try {
             for (;;) {
-                if (receivedFirst)
+                if (this.receivedFirst)
                     this.armBetweenEvents();
                 const next = await this.untilTimeout(iterator.next());
                 if (next === TIMED_OUT) {
@@ -141,7 +161,7 @@ class StreamWatchdog {
                     completed = true;
                     return;
                 }
-                receivedFirst = true;
+                this.receivedFirst = true;
                 const event = next.value;
                 const partial = partialOf(event);
                 if (partial)
@@ -168,6 +188,32 @@ class StreamWatchdog {
         this.resumePending = true;
         this.arm(this.resume.stallMs, 'resume');
     };
+    beginPayloadPreparation() {
+        this.payloadDepth += 1;
+        if (this.payloadDepth !== 1 ||
+            this.settled ||
+            this.receivedFirst ||
+            this.resumePending ||
+            this.timeouts.firstEventTimeoutMs <= 0) {
+            return;
+        }
+        // Pre-request payload transforms (e.g. File API media uploads) carry their own
+        // bounded upload timeouts before the provider HTTP request is sent. Keep an
+        // outer request-ceiling backstop during preparation, then arm the full
+        // first-event budget once the final payload leaves on the wire.
+        this.arm(Math.max(this.timeouts.firstEventTimeoutMs, LLM_REQUEST_TIMEOUT_MS), 'first');
+    }
+    endPayloadPreparation() {
+        if (this.payloadDepth > 0)
+            this.payloadDepth -= 1;
+        if (this.payloadDepth !== 0 || this.settled || this.receivedFirst)
+            return;
+        if (this.resumePending && this.resume) {
+            this.arm(this.resume.stallMs, 'resume');
+            return;
+        }
+        this.arm(this.timeouts.firstEventTimeoutMs, 'first');
+    }
     armBetweenEvents() {
         if (this.resumePending && this.resume)
             this.arm(this.resume.stallMs, 'resume');

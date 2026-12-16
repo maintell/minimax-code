@@ -14,6 +14,7 @@ export function createManagedLocalWebSearchClient(options = {}) {
             : {}),
         ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
         routingContextGetter: options.routingContextGetter,
+        ...(options.accountHoldReporter ? { accountHoldReporter: options.accountHoldReporter } : {}),
     });
 }
 //# sourceMappingURL=initialize.js.map

@@ -1,0 +1,19 @@
+{
+  "schemaVersion": 1,
+  "name": "mac-notes",
+  "displayName": "备忘录",
+  "version": "1.0.0",
+  "description": "按标题查找 Mac 备忘录并阅读内容，也可以新建备忘录。",
+  "author": "MiniMax",
+  "icon": "icon.png",
+  "category": "Other",
+  "exampleQueries": [
+    "查找标题中含「旅行」的备忘录",
+    "新建一条叫「周末采购」的备忘录，记下牛奶和面包"
+  ],
+  "apps": [],
+  "mcpServers": [],
+  "skills": [
+    "skills/mac-notes/SKILL.md"
+  ]
+}

@@ -1,7 +1,3 @@
-/**
- * Ripgrep 模块
- * 提供高性能的文件内容搜索功能，基于 @vscode/ripgrep
- */
 import * as cp from "child_process";
 import * as rg from "@vscode/ripgrep";
 import { truncateGrepResult, MAX_TOKENS } from "../../utils/token";
@@ -9,9 +5,6 @@ const ASAR_PATH_PATTERN = /\.asar([/\\])/;
 export function resolveRipgrepBinaryPath(rgPath = rg.rgPath) {
     return rgPath.replace(ASAR_PATH_PATTERN, '.asar.unpacked$1');
 }
-/**
- * 解析 ripgrep JSON 输出
- */
 function parseRipgrepOutput(output, outputMode) {
     const lines = output
         .trim()
@@ -20,14 +13,12 @@ function parseRipgrepOutput(output, outputMode) {
     const matches = [];
     const filesSet = new Set();
     const countsMap = new Map();
-    // 用于存储上下文行
     const contextMap = new Map();
     for (const line of lines) {
         if (!line.trim())
             continue;
         try {
             const json = JSON.parse(line);
-            // 处理匹配行
             if (json.type === 'match' && json.data) {
                 const data = json.data;
                 const filePath = data.path?.text || '';
@@ -36,17 +27,14 @@ function parseRipgrepOutput(output, outputMode) {
                 const firstSubmatch = data.submatches?.[0];
                 if (filePath) {
                     filesSet.add(filePath);
-                    // 更新计数
                     countsMap.set(filePath, (countsMap.get(filePath) || 0) + 1);
-                    // content 模式：收集详细匹配信息
                     if (outputMode === 'content') {
                         const match = {
                             file: filePath,
                             line: lineNumber,
                             column: firstSubmatch?.start || 0,
-                            content: lineText.replace(/\n$/, ''), // 移除末尾换行
+                            content: lineText.replace(/\n$/, ''),
                         };
-                        // 如果有上下文信息，添加到 match
                         const contextKey = `${filePath}:${lineNumber}`;
                         const context = contextMap.get(contextKey);
                         if (context) {
@@ -87,21 +75,15 @@ function parseRipgrepOutput(output, outputMode) {
         total_matches: matches.length || filesSet.size || 0,
     };
 }
-/**
- * 执行 ripgrep 搜索
- */
 export async function executeRipgrep(params) {
     const startTime = Date.now();
     try {
         const { pattern, path: searchPath = process.cwd(), output_mode = 'files_with_matches', glob, type, i: ignoreCase, n: showLineNumbers, A: linesAfter, B: linesBefore, C: linesContext, multiline, head_limit, } = params;
         console.log(`[Ripgrep] Searching for pattern: "${pattern}" in: ${searchPath}`);
-        // 构建 ripgrep 参数
         const args = [];
-        // 使用 JSON 输出便于解析
         args.push('--json');
         // 基本参数：pattern 必须在前面
         args.push(pattern);
-        // 输出模式
         if (output_mode === 'files_with_matches') {
             args.push('--files-with-matches');
         }
@@ -109,7 +91,6 @@ export async function executeRipgrep(params) {
             args.push('--count');
         }
         // content 模式不需要特殊参数，默认就是输出内容
-        // 大小写
         if (ignoreCase) {
             args.push('-i');
         }
@@ -117,7 +98,6 @@ export async function executeRipgrep(params) {
         if (showLineNumbers && output_mode === 'content') {
             args.push('-n');
         }
-        // 上下文行
         if (linesAfter && linesAfter > 0) {
             args.push('-A', String(linesAfter));
         }
@@ -127,32 +107,26 @@ export async function executeRipgrep(params) {
         if (linesContext && linesContext > 0) {
             args.push('-C', String(linesContext));
         }
-        // 多行模式
         if (multiline) {
             args.push('-U', '--multiline-dotall');
         }
-        // 限制结果数量
         if (head_limit && head_limit > 0) {
             args.push('-m', String(head_limit));
         }
-        // Glob 过滤
         if (glob) {
             args.push('--glob', glob);
         }
-        // 文件类型过滤
         if (type) {
             args.push('--type', type);
         }
-        // 其他有用的默认参数
-        args.push('--no-heading'); // 不显示文件名标题
-        args.push('--no-messages'); // 不显示错误消息（如权限拒绝）
+        args.push('--no-heading');
+        args.push('--no-messages');
         // 搜索路径必须在最后添加
         if (searchPath) {
             args.push(searchPath);
         }
         const rgPath = resolveRipgrepBinaryPath();
         console.log(`[Ripgrep] Command: ${rgPath} ${args.join(' ')}`);
-        // 执行 ripgrep
         return new Promise((resolve) => {
             const rgProcess = cp.spawn(rgPath, args, {
                 // 不设置 cwd，让 ripgrep 使用绝对路径
@@ -184,11 +158,9 @@ export async function executeRipgrep(params) {
                     });
                     return;
                 }
-                // code 为 0 或 1 都是正常情况
                 try {
                     const result = parseRipgrepOutput(stdout, output_mode);
                     console.log(`[Ripgrep] Found ${result.total_matches} matches in ${duration}ms`);
-                    // 应用 token 限制截断
                     const truncatedResult = truncateGrepResult(result, Math.floor(MAX_TOKENS * 0.7));
                     resolve({
                         success: true,
@@ -229,9 +201,6 @@ export async function executeRipgrep(params) {
         };
     }
 }
-/**
- * 获取 ripgrep 版本信息
- */
 export async function getRipgrepVersion() {
     return new Promise((resolve, reject) => {
         const rgProcess = cp.spawn(resolveRipgrepBinaryPath(), ['--version']);
@@ -252,9 +221,6 @@ export async function getRipgrepVersion() {
         });
     });
 }
-/**
- * 检查 ripgrep 是否可用
- */
 export function isRipgrepAvailable() {
     try {
         return resolveRipgrepBinaryPath().length > 0;

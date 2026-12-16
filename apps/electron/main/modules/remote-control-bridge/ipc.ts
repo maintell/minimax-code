@@ -19,7 +19,7 @@
  *     state.bound_user_id, disconnect({unbind:true}) to clear the stale
  *     binding (account switch semantics, plan §8.2)
  */
-import { app, net, BrowserWindow, ipcMain } from "electron";
+import { app, net, session, BrowserWindow, ipcMain } from "electron";
 import * as path from "node:path";
 import { IPC_CHANNELS, DOMAIN_URL } from "../../config/constants";
 import { isDev, isTest, isStaging } from "../../config/env";
@@ -28,6 +28,7 @@ import { handleLocalRuntimeRequest, isLocalRuntimeReady } from "../local-runtime
 import { setRemoteAccessEnabled } from "../power";
 import { createRcAuditLogger } from "./audit-log";
 import { getHostDeviceName } from "./device-name";
+import { createRemoteControlWebSocketFactory } from "./ws-proxy";
 import { registerRemoteSessionRcDeviceIdProvider } from "../local-runtime/utility/remote-session-broker";
 import { createRemoteControlGlobalEventSource } from "./global-events";
 let remoteControlBridgeModulePromise = null;
@@ -160,6 +161,10 @@ function buildDefaultProxy(logger, bridge) {
         isRuntimeHealthy: () => isLocalRuntimeReady(),
         getCurrentUserId: () => resolveCurrentUserId(getUserInfo()),
         getWebSocketHeaders,
+        wsFactory: createRemoteControlWebSocketFactory({
+            logger,
+            resolveProxy: (probeUrl) => session?.defaultSession?.resolveProxy(probeUrl) ?? Promise.resolve('DIRECT'),
+        }),
         // Reverse loop: main can't sign GET /desktop/bindings, so ask the renderer to
         // re-sign and push credentials back (self-heal design §4.2).
         requestRendererRefresh: () => broadcastRefreshBinding(logger),

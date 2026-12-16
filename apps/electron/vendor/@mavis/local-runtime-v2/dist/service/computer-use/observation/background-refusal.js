@@ -16,20 +16,28 @@ export function parseStructuredRecord(value) {
 }
 export function readOperationalSignal(structured) {
     const refusedRoute = refusedBackgroundRoute(structured);
+    const escalationTarget = readEscalationTarget(structured);
     return {
         degraded: structured.degraded === true,
         code: stringValue(structured.code),
         effect: stringValue(structured.effect),
         degradedReason: stringValue(structured.degraded_reason),
-        recommended: recommendedEscalation(structured),
+        recommended: recommendedEscalation(structured, escalationTarget),
+        escalationTarget,
         routeRefused: refusedRoute !== undefined,
         refusedReason: refusedRoute?.reason,
     };
 }
-function recommendedEscalation(structured) {
+function readEscalationTarget(structured) {
     if (!isRecord(structured.escalation))
         return undefined;
-    return stringValue(structured.escalation.recommended);
+    return stringValue(structured.escalation.target);
+}
+function recommendedEscalation(structured, escalationTarget) {
+    if (!isRecord(structured.escalation))
+        return undefined;
+    return (stringValue(structured.escalation.recommended) ??
+        (escalationTarget === 'foreground' ? 'foreground' : undefined));
 }
 function refusedBackgroundRoute(structured) {
     if (!isRecord(structured.background_input))
@@ -109,7 +117,21 @@ export function hasForegroundEscalationSignal(signal) {
         signal.routeRefused ||
         Boolean(signal.refusedReason));
 }
-/** Whether the driver refused a background input and left foreground as the remaining route. */
+const UNCONFIRMED_BACKGROUND_EFFECTS = new Set([
+    'unverifiable',
+    'suspected_noop',
+    'not_applied',
+]);
+function hasUnconfirmedBackgroundEffect(signal) {
+    if (signal.effect !== undefined && UNCONFIRMED_BACKGROUND_EFFECTS.has(signal.effect)) {
+        return true;
+    }
+    return signal.escalationTarget === 'pixel' || signal.escalationTarget === 'foreground';
+}
+/**
+ * Whether a background window input was refused or returned an unconfirmed/noop
+ * driver effect, unlocking macOS foreground fallback when background remains insufficient.
+ */
 export function isBackgroundInputRefusal(value, name = '') {
     const record = isRecord(value) ? value : undefined;
     const structured = record ? parseStructuredRecord(record) : undefined;
@@ -118,6 +140,6 @@ export function isBackgroundInputRefusal(value, name = '') {
     const signal = readOperationalSignal(structured);
     if (heldBackgroundGuidance(signal, name) !== undefined)
         return false;
-    return hasForegroundEscalationSignal(signal);
+    return hasForegroundEscalationSignal(signal) || hasUnconfirmedBackgroundEffect(signal);
 }
 //# sourceMappingURL=background-refusal.js.map

@@ -1,9 +1,12 @@
 import { createHash } from 'node:crypto';
+import { DesktopGatewayHttpError, DesktopMatrixAuthError } from '@mavis/agent-tools/desktop';
 import { createReadStream, createWriteStream } from 'node:fs';
 import { rm, stat } from 'node:fs/promises';
 import { Readable, Transform } from 'node:stream';
 import { ReadableStream as NodeReadableStream } from 'node:stream/web';
 import { pipeline } from 'node:stream/promises';
+import { readAccountHoldFromResponseBody, } from '../../../account-hold/index.js';
+import { WORKSPACE_ACCOUNT_ON_HOLD_CODE } from './remote-error.js';
 import { LocalMatrixClient } from '../../../matrix/index.js';
 import { WORKSPACE_MANIFEST_SCHEMA_VERSION, WORKSPACE_SEMANTIC_INDEX_SCHEMA_VERSION, } from '../../../../infra/legacy-db/workspace-indexing-types.js';
 import { MAX_WORKSPACE_SEMANTIC_INDEX_ARCHIVE_BYTES } from '../../../../infra/legacy-db/workspace-indexing-semantic-index-store.js';
@@ -12,6 +15,7 @@ const GET_UPLOAD_URL_PATH = `${WORKSPACE_INDEXING_GATEWAY_PREFIX}/uploads/presig
 const REGISTER_REVISION_PATH = `${WORKSPACE_INDEXING_GATEWAY_PREFIX}/revisions/register`;
 const REVISION_STATUS_PATH = `${WORKSPACE_INDEXING_GATEWAY_PREFIX}/revisions/status`;
 const QUERY_EMBEDDING_PATH = `${WORKSPACE_INDEXING_GATEWAY_PREFIX}/query-embedding`;
+// 交给 revision runner 按「策略暂停」处理：不计失败次数，停在 `retry_wait`，解封后恢复上传。
 const DEFAULT_REMOTE_TIMEOUT_MS = 120_000;
 const DEFAULT_UPLOAD_TIMEOUT_MS = 1_500_000;
 export class LocalWorkspaceIndexingRemoteClient {
@@ -22,33 +26,42 @@ export class LocalWorkspaceIndexingRemoteClient {
             this.getGateway = () => injectedGateway;
             return;
         }
-        const dynamicAuthContext = options.authContextGetter
-            ? {
-                get accessToken() {
-                    return options.authContextGetter?.()?.accessToken;
-                },
-            }
-            : options.authContext;
         let gateway;
         this.getGateway = () => {
             gateway ??= new LocalMatrixClient({
                 ...(options.baseUrl ? { baseUrl: options.baseUrl } : {}),
-                ...(dynamicAuthContext ? { authContext: dynamicAuthContext } : {}),
-                ...(options.authContextGetter ? { authContextGetter: options.authContextGetter } : {}),
+                ...authSourceOf(options),
                 ...(options.authContextInvalidator
                     ? { authContextInvalidator: options.authContextInvalidator }
                     : {}),
                 ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
+                ...(options.accountHoldReporter
+                    ? { accountHoldReporter: options.accountHoldReporter }
+                    : {}),
                 routingContextGetter: options.routingContextGetter,
             });
             return gateway;
         };
     }
+    /**
+     * 所有走网关的远端调用都经这里。封控拒绝不论来自 HTTP 200 包体、非 2xx 的
+     * `DesktopGatewayHttpError`，还是 `LocalMatrixClient` 的本地前置拦截，都抛同一个错误码。
+     */
+    async postGateway(pathname, body, signal, timeoutMs) {
+        try {
+            return await this.getGateway().postGatewayJson(pathname, body, signal, timeoutMs);
+        }
+        catch (error) {
+            if (isAccountOnHoldRejection(error))
+                throw remoteError(WORKSPACE_ACCOUNT_ON_HOLD_CODE);
+            throw error;
+        }
+    }
     async uploadFile(input) {
         const file = await stat(input.localPath);
         if (!file.isFile())
             throw remoteError('workspace_upload_not_file');
-        const response = await this.getGateway().postGatewayJson(GET_UPLOAD_URL_PATH, {
+        const response = await this.postGateway(GET_UPLOAD_URL_PATH, {
             filename: input.filename,
             mime_type: input.mimeType,
             size_bytes: file.size,
@@ -72,7 +85,7 @@ export class LocalWorkspaceIndexingRemoteClient {
         if (!record.archiveOssKey || !record.manifestOssKey) {
             throw remoteError('workspace_revision_oss_keys_missing');
         }
-        const response = await this.getGateway().postGatewayJson(REGISTER_REVISION_PATH, {
+        const response = await this.postGateway(REGISTER_REVISION_PATH, {
             manifest_schema_version: WORKSPACE_MANIFEST_SCHEMA_VERSION,
             semantic_index_schema_version: WORKSPACE_SEMANTIC_INDEX_SCHEMA_VERSION,
             workspace_id: record.workspaceId,
@@ -91,7 +104,7 @@ export class LocalWorkspaceIndexingRemoteClient {
         assertSuccess(response, 'workspace_register_revision_failed');
     }
     async getRevisionStatus(input) {
-        const response = await this.getGateway().postGatewayJson(REVISION_STATUS_PATH, {
+        const response = await this.postGateway(REVISION_STATUS_PATH, {
             workspace_id: input.workspaceId,
             session_id: input.sessionId,
             revision_id: input.revisionId,
@@ -174,7 +187,7 @@ export class LocalWorkspaceIndexingRemoteClient {
         }
     }
     async embedQuery(input) {
-        const response = await this.getGateway().postGatewayJson(QUERY_EMBEDDING_PATH, {
+        const response = await this.postGateway(QUERY_EMBEDDING_PATH, {
             workspace_id: input.workspaceId,
             revision_id: input.revisionId,
             query: input.query,
@@ -191,6 +204,17 @@ export class LocalWorkspaceIndexingRemoteClient {
         }
         return vector;
     }
+}
+/**
+ * 完整的登录态交给 LocalMatrixClient：token 仍按每次请求现取（和今天一样），
+ * 顺带让封控标记在索引路径上也能被本地前置拦截看到。
+ */
+function authSourceOf(options) {
+    if (options.authContextGetter)
+        return { authContextGetter: options.authContextGetter };
+    if (options.authContext)
+        return { authContext: options.authContext };
+    return {};
 }
 function fileUploadStream(localPath) {
     const source = Readable.toWeb(createReadStream(localPath));
@@ -229,7 +253,33 @@ function forwardStreamReader(reader) {
         },
     };
 }
+/**
+ * 一次远端调用是不是被封控拒绝。
+ *
+ * 非 2xx 的网关错误带 `responsePreview`；本地前置拦截抛的是 `DesktopMatrixAuthError`，
+ * reason 是 `account_on_hold`（F5 让索引路径也走这条拦截之后才会出现）。
+ */
+function isAccountOnHoldRejection(error) {
+    if (error instanceof DesktopMatrixAuthError)
+        return error.reason === 'account_on_hold';
+    if (error instanceof DesktopGatewayHttpError) {
+        return readAccountHoldFromResponseBody(parseJsonQuietly(error.responsePreview)) !== undefined;
+    }
+    return false;
+}
+function parseJsonQuietly(text) {
+    try {
+        return JSON.parse(text);
+    }
+    catch {
+        return undefined;
+    }
+}
 function assertSuccess(response, fallbackCode) {
+    // HTTP 200 的包体也可能是一次封控拒绝：先认它，再看 base_resp。
+    if (readAccountHoldFromResponseBody(response) !== undefined) {
+        throw remoteError(WORKSPACE_ACCOUNT_ON_HOLD_CODE);
+    }
     const baseResp = response.base_resp && typeof response.base_resp === 'object'
         ? response.base_resp
         : undefined;

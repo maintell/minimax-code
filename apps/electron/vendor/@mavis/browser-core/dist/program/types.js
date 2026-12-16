@@ -29,7 +29,39 @@ const FIELD_KINDS = {
     text: true,
     innerText: true,
     value: true,
+    checked: true,
     html: true,
+};
+const CONSOLE_LEVELS = {
+    debug: true,
+    info: true,
+    log: true,
+    warn: true,
+    warning: true,
+    error: true,
+};
+const NETWORK_STATUSES = {
+    pending: true,
+    success: true,
+    failed: true,
+    '2xx': true,
+    '3xx': true,
+    '4xx': true,
+    '5xx': true,
+};
+const NETWORK_RESOURCE_TYPES = {
+    document: true,
+    stylesheet: true,
+    image: true,
+    media: true,
+    font: true,
+    script: true,
+    xhr: true,
+    fetch: true,
+    eventsource: true,
+    manifest: true,
+    preflight: true,
+    other: true,
 };
 /** A page script's source, as page.evaluate in a run_script page script allows. */
 const MAX_EVALUATE_SOURCE_CHARS = 64 * 1024;
@@ -305,7 +337,22 @@ export function parseProgramOp(raw) {
         case 'networkCheckpoint':
         case 'url':
         case 'title':
+        case 'releaseInput':
             return { ...base, op: raw.op };
+        case 'consoleMessages':
+            return parseConsoleMessagesOp(raw, base);
+        case 'networkRequests':
+            return parseNetworkRequestsOp(raw, base);
+        case 'keyDown':
+        case 'keyUp': {
+            const key = boundedString(raw.key, 'key', 128);
+            if (!key)
+                throw invalid(`${raw.op} needs a key, for example "ArrowLeft" or "KeyW".`);
+            return { ...base, op: raw.op, key };
+        }
+        case 'mouseDown':
+        case 'mouseUp':
+            return { ...base, op: raw.op, ...parseButton(raw) };
         case 'observe':
             return {
                 ...base,
@@ -363,19 +410,15 @@ function parseMouseOp(raw, base) {
             deltaY: raw.deltaY === undefined ? 0 : viewportNumber(raw.deltaY, 'deltaY'),
         };
     }
+    return { ...base, op: 'mouseClick', x, y, ...parseButton(raw) };
+}
+function parseButton(raw) {
     const button = raw.button === undefined ? 'left' : raw.button;
     if (typeof button !== 'string' || MOUSE_BUTTONS[button] !== true) {
         throw invalid('button must be "left", "right" or "middle".');
     }
     const clickCount = optionalNumber(raw.clickCount, 'clickCount', 1, 3) ?? 1;
-    return {
-        ...base,
-        op: 'mouseClick',
-        x,
-        y,
-        button: button,
-        clickCount,
-    };
+    return { button: button, clickCount };
 }
 function parseEvaluateOp(raw, base) {
     const source = boundedString(raw.source, 'The page script', MAX_EVALUATE_SOURCE_CHARS);
@@ -406,6 +449,53 @@ function parseEvaluateOp(raw, base) {
         ...(target ? { target } : {}),
         ...(raw.all === true ? { all: true } : {}),
         ...(raw.poll === true ? { poll: true } : {}),
+    };
+}
+function parseEnumArray(raw, allowed, label, maxItems) {
+    if (raw === undefined)
+        return undefined;
+    if (!Array.isArray(raw) || raw.length === 0 || raw.length > maxItems) {
+        throw invalid(`${label} must be an array of 1-${maxItems} values.`);
+    }
+    const seen = new Set();
+    const out = [];
+    for (const item of raw) {
+        if (typeof item !== 'string' || allowed[item] !== true) {
+            throw invalid(`Unknown ${label} entry ${JSON.stringify(item)}.`);
+        }
+        if (!seen.has(item)) {
+            seen.add(item);
+            out.push(item);
+        }
+    }
+    return out;
+}
+function parseConsoleMessagesOp(raw, base) {
+    const levels = parseEnumArray(raw.levels, CONSOLE_LEVELS, 'levels', 6);
+    const filter = raw.filter === undefined ? undefined : boundedString(raw.filter, 'filter', 1_000);
+    const limit = optionalNumber(raw.limit, 'limit', 1, 200);
+    return {
+        ...base,
+        op: 'consoleMessages',
+        ...(levels ? { levels } : {}),
+        ...(filter === undefined ? {} : { filter }),
+        ...(limit === undefined ? {} : { limit }),
+    };
+}
+function parseNetworkRequestsOp(raw, base) {
+    const status = parseEnumArray(raw.status, NETWORK_STATUSES, 'status', 7);
+    const resourceTypes = parseEnumArray(raw.resourceTypes, NETWORK_RESOURCE_TYPES, 'resourceTypes', 12);
+    const filter = raw.filter === undefined ? undefined : boundedString(raw.filter, 'filter', 1_000);
+    const afterSequence = optionalNumber(raw.afterSequence, 'afterSequence', 0, Number.MAX_SAFE_INTEGER);
+    const limit = optionalNumber(raw.limit, 'limit', 1, 200);
+    return {
+        ...base,
+        op: 'networkRequests',
+        ...(status ? { status } : {}),
+        ...(resourceTypes ? { resourceTypes } : {}),
+        ...(filter === undefined ? {} : { filter }),
+        ...(afterSequence === undefined ? {} : { afterSequence }),
+        ...(limit === undefined ? {} : { limit }),
     };
 }
 function parseRowsOp(raw, base) {

@@ -1,3 +1,4 @@
+import { CANVAS_HOST_OPERATIONS } from '@mavis/shared/plugin-mention';
 import { describeLocalBrowserToolInput } from '@mavis/agent-tools/desktop';
 import { HostCapabilityRegistry } from '@mavis/harness';
 /**
@@ -49,7 +50,14 @@ export function createHostCapabilityRegistry(cliProductPolicy) {
         // CLI keeps its native Browser path; only CU uses the shared interactive Binding.
         ...(cliProductPolicy
             ? []
-            : [createBrowserHostCapabilityAdapter(describeLocalBrowserToolInput)]),
+            : [
+                createBrowserHostCapabilityAdapter(describeLocalBrowserToolInput),
+                ...Object.values(CANVAS_HOST_OPERATIONS).map(({ capabilityId, toolName }) => ({
+                    capability: { id: capabilityId, version: 1 },
+                    discoverViaSkill: true,
+                    selectTarget: (tools) => tools.find((tool) => tool.def.name === toolName),
+                })),
+            ]),
         createComputerUseHostCapabilityAdapter(),
     ], { reserveInlineGateway: !cliProductPolicy });
 }

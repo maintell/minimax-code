@@ -19,6 +19,9 @@
       "import": "./dist/browser-telemetry.js",
       "default": "./dist/browser-telemetry.js"
     },
+    "./canvas-agent": {
+      "import": "./dist/canvas-agent.js"
+    },
     "./memory-limits": {
       "import": "./dist/memory-limits.js"
     },
@@ -40,9 +43,6 @@
     "./text-preview-limits": {
       "import": "./dist/text-preview-limits.js"
     },
-    "./task-suggestions": {
-      "import": "./dist/task-suggestions.js"
-    },
     "./desktop-login-diagnostics": {
       "import": "./dist/desktop-login-diagnostics.js",
       "default": "./dist/desktop-login-diagnostics.js"
@@ -62,11 +62,31 @@
     "./platform-error-codes": {
       "import": "./dist/platform-error-codes.js"
     },
+    "./account-hold-status": {
+      "import": "./dist/account-hold-status.js"
+    },
+    "./account-hold-error": {
+      "import": "./dist/account-hold-error.js"
+    },
     "./bunny-links": {
       "import": "./dist/bunny-links.js"
     },
+    "./web-link-preview-policy": {
+      "import": "./dist/web-link-preview-policy.js",
+      "default": "./dist/web-link-preview-policy.js"
+    },
+    "./bunny-island": {
+      "import": "./dist/bunny-island.js",
+      "default": "./dist/bunny-island.js"
+    },
     "./bunny-task-report": {
       "import": "./dist/bunny-task-report.js"
+    },
+    "./bunny-item-brief": {
+      "import": "./dist/bunny-item-brief.js"
+    },
+    "./byok-model-policy": {
+      "import": "./dist/byok-model-policy.js"
     },
     "./navigation-text": {
       "import": "./dist/navigation-text.js"
@@ -293,6 +313,14 @@
       "import": "./dist/browser-device-preview.js",
       "default": "./dist/browser-device-preview.js"
     },
+    "./browser-history": {
+      "import": "./dist/browser-history.js",
+      "default": "./dist/browser-history.js"
+    },
+    "./local-server-origins": {
+      "import": "./dist/local-server-origins.js",
+      "default": "./dist/local-server-origins.js"
+    },
     "./plugin-appearance": {
       "import": "./dist/plugin-appearance.js",
       "default": "./dist/plugin-appearance.js"
@@ -412,6 +440,9 @@
       "import": "./dist/project-icon.js",
       "default": "./dist/project-icon.js"
     },
+    "./project-bound-miniapp": {
+      "import": "./dist/project-bound-miniapp.js"
+    },
     "./ppt-preview": {
       "import": "./dist/ppt-preview.js"
     },
@@ -425,6 +456,9 @@
     "./miniapp-deprecated-api": {
       "import": "./dist/miniapp-deprecated-api.js",
       "default": "./dist/miniapp-deprecated-api.js"
+    },
+    "./subagent-model-rules": {
+      "import": "./dist/subagent-model-rules.js"
     }
   },
   "main": "./dist/index.js",
@@ -460,8 +494,17 @@
       "bunny-links": [
         "src/bunny-links.ts"
       ],
+      "web-link-preview-policy": [
+        "src/web-link-preview-policy.ts"
+      ],
       "bunny-task-report": [
         "src/bunny-task-report.ts"
+      ],
+      "bunny-item-brief": [
+        "src/bunny-item-brief.ts"
+      ],
+      "byok-model-policy": [
+        "src/byok-model-policy.ts"
       ],
       "navigation-text": [
         "src/navigation-text.ts"
@@ -607,6 +650,12 @@
       "browser-device-preview": [
         "src/browser-device-preview.ts"
       ],
+      "browser-history": [
+        "src/browser-history.ts"
+      ],
+      "local-server-origins": [
+        "src/local-server-origins.ts"
+      ],
       "desktop-appearance": [
         "src/desktop-appearance.ts"
       ],
@@ -658,11 +707,23 @@
       "project-icon": [
         "src/project-icon.ts"
       ],
+      "account-hold-status": [
+        "src/account-hold-status.ts"
+      ],
+      "account-hold-error": [
+        "src/account-hold-error.ts"
+      ],
+      "project-bound-miniapp": [
+        "src/project-bound-miniapp.ts"
+      ],
       "miniapp-suggestion": [
         "src/miniapp-suggestion.ts"
       ],
       "miniapp-deprecated-api": [
         "src/miniapp-deprecated-api.ts"
+      ],
+      "subagent-model-rules": [
+        "src/subagent-model-rules.ts"
       ]
     }
   },

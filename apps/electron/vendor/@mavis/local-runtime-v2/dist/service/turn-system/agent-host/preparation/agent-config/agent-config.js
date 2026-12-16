@@ -47,6 +47,10 @@ export function createAgentConfig(scope) {
         isCoordinatorProfile(profile)) {
         agentConfig.computerUseGrantable = true;
     }
+    // The profile's own declaration, the same one the tool catalog filters on.
+    if (trustedProfileCoordination(profile)?.blockOperatorTools === true) {
+        agentConfig.operatorToolsBlocked = true;
+    }
     if (input.session.isDefaultWorkspace)
         agentConfig.isDefaultWorkspace = true;
     return agentConfig;

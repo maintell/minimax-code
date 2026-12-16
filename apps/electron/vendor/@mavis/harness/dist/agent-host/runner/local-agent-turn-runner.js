@@ -6,7 +6,7 @@ import { createDialogSafetyReview, } from './policy/dialog-safety-review.js';
 import { LocalOutputSafetyEventWriter, } from './output/output-safety-event-writer.js';
 import { reportInputReviewResolution, reviewInputText, } from './policy/input-review.js';
 import { closeSideEventRouter } from '../events/turn-side-event-router.js';
-import { callableTurnToolNames, isComputerUseTool, runWithLocalEvalReporter, } from './eval-reporter.js';
+import { callableTurnToolNames, hasComputerUseHistory, runWithLocalEvalReporter, } from './eval-reporter.js';
 import { deriveLocalTurnRuntimeOutcome } from './turn-outcome.js';
 import { withLlmResponseIdentifierLogging } from './observability/llm-response-identifiers.js';
 import { hasSendToUserTool, SendToUserDisplayProjectionWriter, } from './output/send-to-user-display-projection.js';
@@ -18,6 +18,7 @@ import { chainedResolveMissingTool, deferredToolDirectCallWiring, } from './poli
 import { directPtcChildCallWiring } from './ptc-direct-call-wiring.js';
 import { appendCancelledTurn, appendSyntheticCompleted, combineAbortSignals, isTerminalStatus, missingTurnToolMessage, recallAttempt, requireToolContext, toPiRunTurnInput, withTurnEventReporter, } from './turn-runner-support.js';
 import { GatewayTurnRunner } from './gateway/gateway-turn.js';
+import { withHostSkillContractContext } from '../assembly/host-capability/skill-disclosure.js';
 const OUTPUT_SAFETY_MAX_REGENERATIONS = 3;
 /**
  * V2 production runner: direct Pi invocation plus local input/output safety policy.
@@ -45,20 +46,36 @@ export class LocalAgentTurnRunner {
                 : new GatewayTurnRunner({
                     piRunner: this.piRunner,
                     maxRegenerations: this.outputSafetyMaxRegenerations,
+                    ...(options.reviewOutput ? { reviewOutput: options.reviewOutput } : {}),
+                    ...(options.contentSafety ? { contentSafety: options.contentSafety } : {}),
                     ...(options.logger ? { logger: options.logger } : {}),
                     ...(options.metricsClient ? { metricsClient: options.metricsClient } : {}),
                     prepareContextUsageAttempt: (input, llm, eventWriter) => this.prepareContextUsageAttempt(input, llm, eventWriter),
                 });
     }
-    async runTurn(input) {
+    runTurn(rawInput) {
+        const useGateway = Boolean(this.gateway && this.reviewsInGateway());
+        const historyHasComputerUse = useGateway && hasComputerUseHistory(rawInput.history);
+        const historyHolder = useGateway && rawInput.history ? { history: rawInput.history } : undefined;
+        const input = useGateway && rawInput.history !== undefined ? { ...rawInput, history: undefined } : rawInput;
+        return this.executeRunTurn(input, useGateway, historyHasComputerUse, historyHolder);
+    }
+    async executeRunTurn(input, useGateway, historyHasComputerUse, historyHolder) {
         const isUserTurn = input.reviewUserInput !== undefined &&
             (input.caller === undefined || input.caller === 'chat' || input.caller === 'channel_feishu');
         const observation = { regenerations: 0 };
         try {
-            const capture = this.beginComputerUseCapture(input);
-            return await runWithLocalEvalReporter(this.options.evalReporterFactory, { ...input, computerUseCapture: capture ? await capture : undefined }, (reportedInput) => this.runTurnCore(reportedInput, observation), this.options.logger);
+            const capture = this.beginComputerUseCapture(input, historyHasComputerUse);
+            const observedInput = withHostSkillContractContext(input);
+            return await runWithLocalEvalReporter(this.options.evalReporterFactory, {
+                ...observedInput,
+                computerUseCapture: capture ? await capture : undefined,
+                historyHasComputerUse,
+            }, (reportedInput) => this.runTurnCore(reportedInput, observation, useGateway, historyHolder), this.options.logger);
         }
         finally {
+            if (historyHolder)
+                delete historyHolder.history;
             if (isUserTurn)
                 this.recordRegenerations(input, observation.regenerations);
             // A PTC Turn ends with one `ptc turn summary` line; no-op on other Turns.
@@ -66,11 +83,14 @@ export class LocalAgentTurnRunner {
             await closeSideEventRouter(input.sideEventRouter, input, this.options.logger);
         }
     }
-    beginComputerUseCapture(input) {
-        // computer_* may be run_code children on a PTC Turn; capture still applies.
+    beginComputerUseCapture(input, historyHasComputerUse = false) {
         const toolNames = callableTurnToolNames(input.tools);
-        if (input.signal?.aborted || !toolNames.some(isComputerUseTool))
+        if (input.signal?.aborted ||
+            (!toolNames.some((name) => name.startsWith('computer_')) &&
+                !historyHasComputerUse &&
+                !hasComputerUseHistory(input.history))) {
             return undefined;
+        }
         return this.options.beginComputerUseCapture?.({
             sessionId: input.sessionId,
             turnId: input.turnId,
@@ -93,9 +113,9 @@ export class LocalAgentTurnRunner {
             return false;
         }
     }
-    async runTurnCore(input, observation) {
-        if (this.gateway && this.reviewsInGateway()) {
-            return this.gateway.runTurnCore(input, observation);
+    async runTurnCore(input, observation, useGateway, historyHolder) {
+        if (useGateway && this.gateway) {
+            return this.gateway.runTurnCore(input, observation, historyHolder);
         }
         const baseToolContext = requireToolContext(input);
         const observedLlm = withLlmResponseIdentifierLogging(input.llm, {

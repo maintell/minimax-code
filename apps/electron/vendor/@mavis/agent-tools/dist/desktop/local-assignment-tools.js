@@ -6,8 +6,8 @@ import { Value } from '@sinclair/typebox/value';
 import { buildCreateAssignmentRequest } from './local-mavis-bunny.js';
 /**
  * The IM chat of the current turn, as an address the task can keep. Only
- * routing fields are copied: the WeChat context token and the inbound message
- * id stay with the channel. Undefined on desktop turns or an incomplete address.
+ * routing fields are copied. QQ also needs the incoming message id for reports.
+ * Undefined on desktop turns or for an incomplete address.
  * The sender counts as part of the address: the runtime's delivery gate checks a
  * coordinator chat's creator by it, so an address without one could never be
  * answered, and is not kept.
@@ -41,6 +41,7 @@ function originAddress(channel) {
     if (!platform || !clientName || !chatId || !chatType || !senderId)
         return undefined;
     const threadId = text('threadId');
+    const sourceMessageId = platform === 'qq' ? text('sourceMessageId') : undefined;
     return {
         platform,
         clientName,
@@ -48,6 +49,7 @@ function originAddress(channel) {
         chatType,
         senderId,
         ...(threadId ? { threadId } : {}),
+        ...(sourceMessageId ? { sourceMessageId } : {}),
     };
 }
 const requiredText = (description) => Type.String({ minLength: 1, description });
@@ -104,8 +106,8 @@ function storedCriterion(item) {
  *
  * **Off** (the default), dispatching a separate review assignment is disabled: neither
  * `assignment_claim_verdict` nor `assignment_create.review_of` is on the tool surface, and a raw
- * call that still passes `review_of` is rejected with guidance to verify via a `verifier` or
- * `explore` sub-agent instead.
+ * call that still passes `review_of` is rejected with guidance to verify via a `verifier`
+ * sub-agent instead.
  *
  * **On** (`bunny.verdictGate: true`), `assignment_claim_verdict` appears with the claim moment in
  * front of its description, and `assignment_create` gains `review_of` with the trigger rule and
@@ -153,19 +155,19 @@ const attachmentPaths = Type.Optional(Type.Array(requiredText('Readable local re
 }));
 /**
  * `computer_use` on `assignment_create` / `assignment_send`. The model only relays the user's
- * explicit request; whether it counts is the Turn's trusted `computerUseGrantSource` (harness
+ * explicit request; whether it counts is the Turn's trusted `computerUseGrant` state (harness
  * `computer-use-grant-policy.ts`) and, for IM, the runtime's creator check.
  */
 const computerUseProperty = Type.Optional(Type.Boolean({
     description: 'Allow this task to operate native desktop apps with Computer Use. Omit by default. ' +
-        'Set true only when the user explicitly grants access in their own message this turn and wants this task to operate a desktop app. ' +
-        'On desktop the user selects @电脑操控; in a Feishu or WeChat direct message with the bot they type @computer-use. ' +
-        'Other IM platforms, group chats and Remote Control cannot grant; the user grants from the MCode desktop app instead. ' +
+        'Set true only when the user’s own message this turn asks this task to operate a desktop app. ' +
+        'On the local MCode desktop app a direct user message qualifies when Computer Use is enabled in Settings; in a Feishu or WeChat direct message with the bot the user must type @computer-use. ' +
+        'Other IM platforms, group chats and Remote Control cannot grant; the user sends the request from the MCode desktop app instead. ' +
         'The runtime checks the grant for this turn and, in IM, verifies that the sender created the bot. ' +
         'Grants are rejected in groups and on turns triggered by schedules, task reports or background notifications. ' +
-        'Past grants, default conversation settings and your own access do not authorize a task. ' +
-        'The grant covers only this task. A follow-up needs a fresh grant in that turn. ' +
-        'If denied, dispatch without Computer Use or ask the user to grant it in a message. Do not bypass the refusal.',
+        'Past grants and your own access do not authorize a task. ' +
+        'The grant covers only this task. A follow-up needs a fresh user request in that turn. ' +
+        'If denied, dispatch without Computer Use or tell the user how to enable or grant it. Do not bypass the refusal.',
 }));
 const createSchema = Type.Object({
     title: requiredText("Official title shown in lists, cards and task links. Use a short, stable label, usually two to six words, written in the user's language: the language of the user's own messages, not the language of the state block, existing names or this description. Preserve relevant product names and IDs as the user writes them. Put instructions, steps, status and progress in content. Use a title the user specified verbatim. See <naming>."),
@@ -184,10 +186,17 @@ const createSchema = Type.Object({
             'With project omitted, the launch directory must be a Git repository. Passing true for a space directory or a non-Git project fails.',
     })),
     agent_name: Type.Optional(requiredText('Execution agent. Defaults to the user’s primary agent. Specify only when the user names an agent.')),
+    model: Type.Optional(requiredText('Temporary model override for this task only (`<provider>/<model>`, display name, or model ID). ' +
+        'Omit by default to use the configured global task model in settings (including on takes_over). ' +
+        'Pass only when the user explicitly specifies a model for this task, when taking over a task that used a user-specified model to keep that model, or when the user picks a temporary model to continue a blocked task; never guess or choose a model yourself. ' +
+        'Check bunny_task_model_list first when the exact catalog name is not in context.')),
+    effort: Type.Optional(requiredText('Temporary thinking effort for this task (for example low, medium, high, or on/off on switch-based models). ' +
+        'Omit by default so the runtime selects the model’s highest supported thinking effort. ' +
+        'Pass only when the user explicitly specifies a reasoning level; unsupported values fail with the model’s valid options.')),
     request_id: Type.Optional(requiredText('Idempotency key for retries')),
     takes_over: Type.Optional(requiredText('Session ID of your own open task to take over, including running, stopped, failed or waiting for user input. Closed, canceled or superseded tasks cannot be taken over. Use assignment_send to continue a completed task. ' +
         'Use takeover for an unrecoverable execution error or a conversation too long to resume. Do not cancel first. For rework, send the request to the original task with assignment_send. ' +
-        'The original stops and closes as superseded before its replacement starts. Omit space to inherit its space. Describe previous progress and file locations for the replacement.')),
+        'The original stops and closes as superseded before its replacement starts. Omit space to inherit its space. Omitting model uses the global task model in settings; pass model explicitly to keep a user-specified model from the original task or to switch temporarily without changing settings. Describe previous progress and file locations for the replacement.')),
     computer_use: computerUseProperty,
 });
 const { takes_over: takesOverSchemaProperty, computer_use: computerUseSchemaProperty, ...createSchemaLeadProperties } = createSchema.properties;
@@ -277,7 +286,8 @@ const CLAIM_VERDICT_TRIGGER = 'When <verdict-notice> wakes you, read the verdict
  * alone is enough to turn this into a retryable error.
  */
 const sendToUserSchema = Type.Object({
-    content: Type.Optional(Type.Union([Type.String({ minLength: 1 }), Type.Array(Type.String({ minLength: 1 }), { minItems: 1 })], {
+    content: Type.Optional(Type.Array(Type.String({ minLength: 1 }), {
+        minItems: 1,
         description: 'Each entry is one bubble. Usually send one or two. Keep related reasons and a complete list in the same entry. Omit with end_turn=true only for a system-only turn or after replying to the latest user input.',
     })),
     quote_question: Type.Optional(Type.Boolean({
@@ -288,6 +298,8 @@ const sendToUserSchema = Type.Object({
     })),
 }, { additionalProperties: false });
 export const SEND_TO_USER_TOOL_NAME = 'send_to_user';
+/** Consecutive invalid send_to_user calls in one turn before forcing turn termination (MCT-202612-TOTUWPXE). */
+const SEND_TO_USER_MAX_CONSECUTIVE_FAILURES = 3;
 const SEND_TO_USER_DESCRIPTION = 'Your only channel for speaking to the user. Send chat replies and task reports as an array of Markdown strings in content. Use one entry for a single message. You may send the first point as soon as it is ready and follow up later. See <turn> for timing and end_turn, and <replies> for writing. When referring to a known task, link its title to #bunny/task/<actual-session-id>. A short answer can simply include the link.';
 /**
  * The delivery a send_to_user call would make, or undefined when the call cannot reach
@@ -313,41 +325,81 @@ export function readSendToUserDelivery(args) {
     catch {
         return undefined;
     }
+    // Backward compatibility: the published schema uses a plain string[] (no anyOf) so proxies and
+    // providers that drop anyOf properties still pass `content`, while callers or models that still
+    // send a single string (or a stringified JSON array) remain accepted here.
+    const rawStringContent = typeof candidate.content === 'string' ? candidate.content : undefined;
+    if (rawStringContent !== undefined) {
+        if (!rawStringContent.trim())
+            return undefined;
+        candidate.content = [rawStringContent];
+    }
     Value.Convert(sendToUserSchema, candidate);
     if (!Value.Check(sendToUserSchema, candidate))
         return undefined;
-    const content = candidate.content;
-    if (Array.isArray(content)) {
-        if (!content.every((text) => typeof text === 'string' && text.trim()))
-            return undefined;
+    if (rawStringContent !== undefined) {
+        const unpacked = unpackStringifiedContentArray(rawStringContent);
+        if (unpacked) {
+            return {
+                content: unpacked.join('\n\n'),
+                messages: unpacked,
+                quoteQuestion: candidate.quote_question === true,
+            };
+        }
         return {
-            content: content.join('\n\n'),
-            messages: content,
+            content: rawStringContent,
             quoteQuestion: candidate.quote_question === true,
         };
     }
-    if (typeof content !== 'string' || !content.trim())
+    const content = candidate.content;
+    if (!Array.isArray(content) ||
+        !content.every((text) => typeof text === 'string' && text.trim())) {
         return undefined;
+    }
     return {
-        content,
+        content: content.join('\n\n'),
+        messages: content,
         quoteQuestion: candidate.quote_question === true,
     };
 }
-const DESKTOP_MENU_GRANT = 'pick 电脑操控 from the @ menu in the message box so it shows as a selected item';
+/**
+ * Some third-party models (e.g. Step5, payton-coding, glm-5.4) stringify the JSON array passed
+ * to `send_to_user.content` (MCT-202612-HNLQMYG0). Unpack it when it parses cleanly as a
+ * non-empty array of non-blank strings; leave ordinary text and malformed/empty/non-string
+ * arrays untouched.
+ */
+function unpackStringifiedContentArray(raw) {
+    const trimmed = raw.trim();
+    if (!trimmed.startsWith('[') || !trimmed.endsWith(']'))
+        return undefined;
+    let parsed;
+    try {
+        parsed = JSON.parse(trimmed);
+    }
+    catch {
+        return undefined;
+    }
+    if (!Array.isArray(parsed) ||
+        parsed.length === 0 ||
+        !parsed.every((item) => typeof item === 'string' && item.trim().length > 0)) {
+        return undefined;
+    }
+    return parsed;
+}
+const DESKTOP_SETTINGS_GRANT = 'enable Computer Use in Settings and send the request directly in the MCode desktop app';
 /**
  * How to authorize, for each place a Turn can come from (harness `computerUseGrantRoute`, which
  * reads the channel grant policy: Feishu and WeChat direct messages only). Telling a user to do
  * something that never grants where they are sends them in a circle.
  */
 const COMPUTER_USE_GRANT_HOW = {
-    desktop: `On the desktop, the user must ${DESKTOP_MENU_GRANT}; typing @电脑操控 or @computer-use as ` +
-        'plain text does not count.',
+    desktop: `On the desktop, the user must ${DESKTOP_SETTINGS_GRANT}.`,
     channel: 'In IM, only a Feishu or WeChat direct message from the bot creator that writes ' +
         '@computer-use counts; group chats never qualify.',
     channel_unsupported: 'This chat cannot grant it: IM grants work only in a Feishu or WeChat direct message from ' +
-        `the bot creator. The user can grant it from the MCode desktop app instead: ${DESKTOP_MENU_GRANT}.`,
-    remote_control: 'Remote Control cannot grant it, because it has no @ menu for plugins. The user must send the ' +
-        `message from the MCode desktop app itself and ${DESKTOP_MENU_GRANT}.`,
+        `the bot creator. The user can send the request from the MCode desktop app instead (${DESKTOP_SETTINGS_GRANT}).`,
+    remote_control: 'Remote Control cannot grant it. The user must send the ' +
+        `message from the MCode desktop app itself (${DESKTOP_SETTINGS_GRANT}).`,
 };
 /**
  * The refusal names only the way to authorize that fits where this Turn came from. Without the
@@ -355,32 +407,33 @@ const COMPUTER_USE_GRANT_HOW = {
  * treated as the desktop.
  */
 function computerUseRefusal(ctx) {
-    const how = COMPUTER_USE_GRANT_HOW[ctx.computerUseGrantRoute ?? (ctx.channelContext ? 'channel' : 'desktop')];
+    const how = COMPUTER_USE_GRANT_HOW[ctx.computerUseGrant?.route ?? (ctx.channelContext ? 'channel' : 'desktop')];
     return ('computer_use is accepted only when the user explicitly authorized it in their own message ' +
         `that started this turn. ${how} Scheduled, task-report and background turns never qualify. ` +
         'Dispatch without computer_use, or tell the user exactly this way to authorize it and wait ' +
         'for that message.');
 }
 /**
- * The task model is the user's choice in Bunny settings, never Bunny's: the tool takes no
- * `model`. A stale call that still sends one is not forwarded (MCT-202611-KWIJTTR0).
+ * Bunny's assignment tools. Tasks default to the user's configured task model; `model` and
+ * `effort` on `assignment_create` are strictly opt-in for explicit user-directed overrides.
  */
 export function buildLocalAssignmentTools(deps) {
     const adapter = deps.sessionAdapter;
+    const consecutiveSendToUserFailures = new Map();
     const verdictGate = deps.verdictGate === true;
     /**
-     * `computer_use: true` becomes a grant only when the trusted preflight froze a grant path for
-     * this Turn (`computerUseGrantSource`). An IM grant names the chat it came from, taken from the
-     * Turn's trusted `channelContext`, so the runtime can verify the sender as the Bot's creator;
-     * nothing the message text says is used. Bunny's own saved selection and the conversation
-     * default never count.
+     * `computer_use: true` becomes a grant only when the Turn holds an active `computerUseGrant.source`
+     * (from a direct local desktop message with Computer Use enabled, or a verified IM `@computer-use`
+     * DM; revoked in place if a non-granting or Remote Control steer joins the Turn). An IM grant names
+     * the chat from trusted `channelContext` so the runtime verifies the sender as the Bot's creator.
      */
     function requireComputerUseGrant(ctx, requested) {
         if (requested !== true)
             return {};
-        if (ctx.computerUseGrantSource === 'desktop')
+        const grantSource = ctx.computerUseGrant?.source;
+        if (grantSource === 'desktop')
             return { computerUse: { source: 'desktop' } };
-        const channel = ctx.computerUseGrantSource === 'channel' ? assignmentOriginChannel(ctx) : undefined;
+        const channel = grantSource === 'channel' ? assignmentOriginChannel(ctx) : undefined;
         if (channel)
             return { computerUse: { source: 'channel', channel } };
         throw new Error(computerUseRefusal(ctx));
@@ -399,7 +452,7 @@ export function buildLocalAssignmentTools(deps) {
             schema: (verdictGate
                 ? createSchemaWithReviewTrigger
                 : createSchema),
-            description: 'Dispatch a task in a space at the selected location and send its first instructions. The runtime supplies the space context and execution agreements and reports completion or failure. The response includes the session ID, space, execution directory and queue status. Report a successful dispatch only after receiving a session ID. Up to 20 tasks per user can run across all spaces; additional tasks queue. Tasks awaiting approval, input or review, failed tasks and stopped tasks do not occupy slots. Bunny only.',
+            description: 'Dispatch a task in a space at the selected location and send its first instructions. The runtime supplies the space context and execution agreements and reports completion or failure. The response includes the session ID, space, execution directory and queue status. Report a successful dispatch only after receiving a session ID. Up to 20 tasks per user can run across all spaces; additional tasks queue. Tasks awaiting approval, input or review, failed tasks and stopped tasks do not occupy slots. A task has the in-app Browser by default: browser work needs no parameter and no grant from the user. Bunny only.',
             execute: (ctx, input, signal) => run('assignment_create', async () => {
                 const callerSessionId = await requireBunny(ctx);
                 if (!input.title.trim() ||
@@ -415,8 +468,14 @@ export function buildLocalAssignmentTools(deps) {
                     throw new Error('Assignment creation is unavailable');
                 const computerUse = requireComputerUseGrant(ctx, input.computer_use);
                 if (!verdictGate && input.review_of !== undefined) {
-                    throw new Error('Dispatching a separate review assignment with review_of is disabled. Verify the result with a verifier or explore sub-agent via task, or send rework to the original task with assignment_send.');
+                    throw new Error('Dispatching a separate review assignment with review_of is disabled. Verify the result with a verifier sub-agent via task, or send rework to the original task with assignment_send.');
                 }
+                const model = input.model?.trim();
+                if (input.model !== undefined && !model)
+                    throw new Error('model must not be empty');
+                const effort = input.effort?.trim();
+                if (input.effort !== undefined && !effort)
+                    throw new Error('effort must not be empty');
                 const takesOver = input.takes_over?.trim();
                 const reviewSessionId = input.review_of?.session_id.trim();
                 const reviewReportKey = input.review_of?.report_key?.trim();
@@ -443,6 +502,8 @@ export function buildLocalAssignmentTools(deps) {
                         // Unnamed: the runtime gives the user's primary Agent, which is `main`
                         // rather than `mavis` on installs upgraded from older versions.
                         agent: input.agent_name,
+                        ...(model ? { model } : {}),
+                        ...(effort ? { effort } : {}),
                         space: input.space,
                         worktree: input.worktree,
                         requestId: input.request_id,
@@ -569,12 +630,44 @@ export function buildLocalAssignmentTools(deps) {
             name: SEND_TO_USER_TOOL_NAME,
             schema: sendToUserSchema,
             description: SEND_TO_USER_DESCRIPTION,
-            execute: async (_ctx, input) => sendToUser(input),
+            prepareArguments: prepareSendToUserArguments,
+            execute: async (ctx, input) => sendToUser(input, consecutiveSendToUserFailures, sendToUserTurnKey(ctx)),
         }),
     ];
 }
-function sendToUser(input) {
+function prepareSendToUserArguments(args) {
+    if (!args || typeof args !== 'object' || Array.isArray(args)) {
+        return args;
+    }
+    const record = args;
+    const raw = record.content;
+    if (typeof raw !== 'string')
+        return args;
+    const trimmed = raw.trim();
+    if (trimmed.startsWith('[')) {
+        try {
+            const parsed = JSON.parse(trimmed);
+            if (Array.isArray(parsed) &&
+                parsed.length > 0 &&
+                parsed.every((item) => typeof item === 'string' && item.trim().length > 0)) {
+                return { ...record, content: parsed };
+            }
+        }
+        catch {
+            // Fall through and treat as a single string bubble.
+        }
+    }
+    if (raw.length > 0) {
+        return { ...record, content: [raw] };
+    }
+    return args;
+}
+function sendToUserTurnKey(ctx) {
+    return `${ctx.sessionId ?? ''}:${ctx.turnId ?? ''}`;
+}
+function sendToUser(input, consecutiveFailures, turnKey) {
     if (input.content === undefined && input.end_turn === true) {
+        consecutiveFailures.delete(turnKey);
         const text = JSON.stringify({ delivered: false, ended: true });
         return {
             tool_name: SEND_TO_USER_TOOL_NAME,
@@ -586,6 +679,24 @@ function sendToUser(input) {
     }
     const content = readSendToUserDelivery(input)?.content ?? '';
     if (!content.trim()) {
+        const failures = (consecutiveFailures.get(turnKey) ?? 0) + 1;
+        consecutiveFailures.set(turnKey, failures);
+        if (failures >= SEND_TO_USER_MAX_CONSECUTIVE_FAILURES) {
+            const text = JSON.stringify({
+                delivered: false,
+                ended: true,
+                circuit_broken: true,
+                error: `send_to_user failed ${failures} consecutive times with missing or empty content; ending turn to prevent an infinite retry loop.`,
+            });
+            return {
+                tool_name: SEND_TO_USER_TOOL_NAME,
+                text,
+                content: [{ type: 'text', text }],
+                details: { [TURN_TERMINATING_TOOL_RESULT_DETAIL]: true },
+                isError: true,
+                terminate: true,
+            };
+        }
         const text = JSON.stringify({
             delivered: false,
             error: 'Provide content with non-empty text, or set end_turn=true without content to end silently',
@@ -597,6 +708,7 @@ function sendToUser(input) {
             isError: true,
         };
     }
+    consecutiveFailures.delete(turnKey);
     const text = JSON.stringify({ delivered: true });
     const result = {
         tool_name: SEND_TO_USER_TOOL_NAME,

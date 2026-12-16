@@ -11,9 +11,6 @@
  */
 import crypto from 'node:crypto';
 import { MessageType, MessageState, MessageItemType, } from './ilink-types.js';
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
 function generateClientId() {
     return `sdk-wx-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
 }
@@ -42,9 +39,6 @@ function buildSendReq(params) {
 function aesKeyHexToBase64(hexKey) {
     return Buffer.from(hexKey).toString('base64');
 }
-// ---------------------------------------------------------------------------
-// Send functions
-// ---------------------------------------------------------------------------
 /**
  * Send a plain text message.
  * @throws If contextToken is missing.

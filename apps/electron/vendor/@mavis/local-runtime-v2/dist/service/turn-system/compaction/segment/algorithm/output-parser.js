@@ -1,4 +1,4 @@
-import { SEGMENT_LEDGER_BLOCK, SEGMENT_MEDIA_BLOCK, SEGMENT_SUMMARY_HEADINGS, SEGMENT_UNSEEN_MEDIA_PREFIX, } from '../../../../coordinator-text/index.js';
+import { SEGMENT_LEDGER_BLOCK, SEGMENT_MEDIA_BLOCK, SEGMENT_SUMMARY_HEADINGS, SEGMENT_SUMMARY_HEADINGS_EN, SEGMENT_UNSEEN_MEDIA_PREFIX, SEGMENT_UNSEEN_MEDIA_PREFIX_EN, } from '../../../../coordinator-text/index.js';
 /**
  * The output broke the Bunny protocol; the whole result is discarded (12.1). The message names
  * the broken rule and is traced as written, so it is a fixed phrase with at most a line or
@@ -56,8 +56,11 @@ function parseSections(head) {
     if (sections.length !== SEGMENT_SUMMARY_HEADINGS.length) {
         throw new SegmentCheckpointFormatError('summary must have exactly five sections');
     }
+    const expectedHeadings = sections[0]?.heading === SEGMENT_SUMMARY_HEADINGS_EN[0]
+        ? SEGMENT_SUMMARY_HEADINGS_EN
+        : SEGMENT_SUMMARY_HEADINGS;
     return sections.map((section, index) => {
-        if (section.heading !== SEGMENT_SUMMARY_HEADINGS[index]) {
+        if (section.heading !== expectedHeadings[index]) {
             throw new SegmentCheckpointFormatError(`section ${String(index + 1)} heading is wrong`);
         }
         const body = section.body.join('\n').trim();
@@ -172,7 +175,9 @@ function parseMediaLine(line, index) {
         throw new SegmentCheckpointFormatError(`${label} seen must be a boolean`);
     }
     const description = requireText(value.description, label);
-    if (!value.seen && !description.startsWith(SEGMENT_UNSEEN_MEDIA_PREFIX)) {
+    if (!value.seen &&
+        !description.startsWith(SEGMENT_UNSEEN_MEDIA_PREFIX) &&
+        !description.startsWith(SEGMENT_UNSEEN_MEDIA_PREFIX_EN)) {
         throw new SegmentCheckpointFormatError(`${label} must say the content was not seen`);
     }
     return {

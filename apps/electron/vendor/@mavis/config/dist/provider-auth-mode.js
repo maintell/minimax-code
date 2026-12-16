@@ -1,32 +1,11 @@
-const MANAGED_PROVIDER_HOSTS = [
-    'matrix-test.xaminim.com',
-    'matrix-pre.xaminim.com',
-    'matrix-overseas-test.xaminim.com',
-    'matrix-overseas-pre.xaminim.com',
-    'agent.minimax.io',
-    'agent.minimax.cn',
-    // Retain the historical China origin so existing user config migrates as managed.
-    'agent.minimaxi.com',
-];
-const MANAGED_PROVIDER_ORIGINS = new Set(MANAGED_PROVIDER_HOSTS.map((host) => `https://${host}`));
+import { isLegacyManagedMinimaxCustomProvider, isManagedMinimaxBaseUrl, } from '@mavis/shared/byok-model-policy';
 /** Recognizes generated MiniMax aliases, including dangling refs, while preserving custom endpoints. */
 export function isLegacyManagedMinimaxProvider(providerId, baseURL) {
-    return (/^custom_provider:minimax-legacy(?:-\d+)?$/u.test(providerId) &&
-        (!baseURL || isManagedProviderBaseUrl(baseURL)));
+    return (providerId.startsWith('custom_provider:') &&
+        isLegacyManagedMinimaxCustomProvider(providerId, baseURL));
 }
 export function isManagedProviderBaseUrl(baseURL) {
-    try {
-        const parsed = new URL(baseURL);
-        // URL credentials change the authority string the user intended to trust.
-        // Treat them as untrusted even when the host portion matches an allowlisted
-        // managed MiniMax origin, matching the preview opencode plugin contract.
-        if (parsed.username || parsed.password)
-            return false;
-        return MANAGED_PROVIDER_ORIGINS.has(parsed.origin.toLowerCase());
-    }
-    catch {
-        return false;
-    }
+    return isManagedMinimaxBaseUrl(baseURL);
 }
 function parseExplicitAuthMode(value) {
     if (value !== 'managed-login' && value !== 'api-key' && value !== 'oauth')

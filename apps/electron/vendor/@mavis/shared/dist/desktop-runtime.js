@@ -2,6 +2,15 @@
 export const LOCAL_DESKTOP_RUNTIME_ID = 'local';
 /** Namespace for runtimes owned by persisted SSH projects. */
 export const SSH_PROJECT_RUNTIME_ID_PREFIX = 'ssh-project:';
+const SESSION_WINDOW_SESSION_ID_PATTERN = /^[A-Za-z0-9._:-]{1,256}$/u;
+/**
+ * Session id an independent Desktop Session window may be opened for. Main
+ * validates the IPC request and the window's renderer re-reads it from its URL
+ * with this same check, so both sides always agree on which ids are valid.
+ */
+export function isSessionWindowSessionId(value) {
+    return typeof value === 'string' && SESSION_WINDOW_SESSION_ID_PATTERN.test(value);
+}
 const PROJECT_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu;
 /**
  * Remote Runtime business feature declared in the SSH app-server initialize
@@ -40,6 +49,9 @@ export const RUNTIME_FEATURE_MODEL_ACCESS_AUTHORING = 'model-access.authoring';
  * per-Session `/memory` policy controls it. Older hosts do not assemble Memory V2.
  */
 export const RUNTIME_FEATURE_MEMORY_V2 = 'memory.v2';
+export function isDesktopSshRemoteBuildEnv(value) {
+    return value === 'dev' || value === 'test' || value === 'staging' || value === 'prod';
+}
 export function sshProjectRuntimeId(projectId) {
     if (!PROJECT_ID_PATTERN.test(projectId)) {
         throw new Error('invalid_ssh_project_id');

@@ -2,7 +2,7 @@ import { captureMiniAppPageSnapshot } from "./miniapp-content-preview";
 import { app, dialog, webContents as electronWebContents } from "electron";
 import { sanitizeConsoleDiagnosticUrl, AgentBrowserControl, withTimeout, BROWSER_TIMEOUTS, AGENT_READ_ACTIONS, browserUserTakeoverError, miniAppNavigateBlockedError, PROGRAM_POPUP_WAIT_MS, PROGRAM_TAB_OPS, programTabResult, programUserTakeoverResult, programThrownResult, readProgramKeepOp, programTabFailure, PROGRAM_CARRYOVER_NOTICE, programCloseNotOwnedFailure, PROGRAM_READ_OPS, programOpTabId, programTabNotControlledError, PROGRAM_POPUP_POLL_MS, tabNotControlledError, CARRYOVER_NOTICE } from "@mavis/browser-core";
 import { getConfig, resolveBrowserReadV2 } from "@mavis/config";
-import { MINIAPP_ATTENTION_MAX_TABS } from "./miniapp-attention";
+import { MINIAPP_ATTENTION_MAX_OPENING, MINIAPP_ATTENTION_MAX_TABS } from "./miniapp-attention";
 import { randomUUID } from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -23,8 +23,11 @@ import { captureTabScreenshotWithoutAgentCursor, withDevicePreviewLease, bestEff
 import { windowManager } from "../../windows/manager";
 import { getMainWindow } from "../../windows/mainWindow";
 import { getCategoryLogger } from "../../utils/logger";
+import { getBrowserHistoryStore } from "../browser-history";
+import { EmbeddedBrowserHistoryRecorder } from "./embedded-browser-history-recorder";
+import { readAgentBrowserHistory } from "./embedded-browser-agent-history";
 import { openExternalTarget } from "../../utils/open-external-target";
-import { PersistentBrowserRegistry, normalizePersistedBrowserUrl, MAX_PERSISTED_BROWSER_HISTORY_ENTRIES, createPersistentBrowserRegistry } from "./persistent-browser-registry";
+import { PersistentBrowserRegistry, normalizePersistedBrowserUrl, trimNavigationSnapshotToActiveEntry, MAX_PERSISTED_BROWSER_HISTORY_ENTRIES, createPersistentBrowserRegistry } from "./persistent-browser-registry";
 import { ENABLE_BROWSER_INPUT_DIAGNOSTICS, safeError, nowMs, normalizeBrowserTarget, urlHost, OFFSCREEN_BOUNDS, presentationLoadError, normalizeCommentSelectionMode, normalizeCommentKeys, normalizeCommentRevisions, normalizeUrl, isWithinAgentKeepalive, HIDDEN_SWEEP_INTERVAL_MS, MAX_HIDDEN_TABS, AGENT_OPERATION_KEEPALIVE_MS, SELECTED_TAB_PROTECTION_MS, HIDDEN_LOADING_GRACE_MS, finiteNumber, DEFAULT_BOUNDS, isMainDocumentNavigation, asRecord, asString, asCommentRenumberMap, asNumber, normalizeCommentPayload, PENDING_COMMENT_EVENT_LIMIT, assertBrowserTabBelongsToSession, AGENT_BROWSER_ACTIONS } from "./embedded-browser-manager-helpers";
 import { setTabDevicePreviewMode, updateTabDevicePreview } from "./embedded-browser-device-preview";
 import { resolveElectronBrowserActionRoute } from "./electron-browser-route-policy";
@@ -34,12 +37,13 @@ import { capturePageResume, restorePageResume } from "./embedded-browser-page-re
 import { safeEmbeddedBrowserFaviconUrl } from "./embedded-browser-tab-metadata";
 import { runFindInPage, createEmbeddedBrowserFindReporter, toEmbeddedBrowserFindResult, pendingEmbeddedBrowserFindResult, isEmbeddedBrowserFindShortcut } from "./embedded-browser-find";
 import { isEmbeddedBrowserReloadShortcut } from "./embedded-browser-reload";
+import { forwardEmbeddedBrowserPageShortcut } from "./embedded-browser-host-shortcut";
 import { isAgentInputActive } from "./agent-input-marker";
 import { isUserScrollGuarded, setUserScrollGuard } from "./agent-scroll-guard";
 import { isDetachedWindowInView, openDetachedWindow, attachDetachedTab, releaseDetachedWindow, closeKeptDetachedWindow, bindKeptDetachedWindow, adoptDetachedWindow, showDetachedPlaceholder, hideDetachedPlaceholder, closeDetachedWindow } from "./miniapp-detached-window";
 import { registerMiniAppLoopbackAuth } from "./miniapp-loopback-auth";
 import { MiniAppDevicePermissionGate } from "./miniapp-device-permissions";
-import { revealMiniAppWindow, readMiniAppWindowState, updateMiniAppWindow, focusMiniAppWindow } from "./miniapp-window-handle";
+import { presentMiniAppWindowMinimized, revealMiniAppWindow, readMiniAppWindowState, updateMiniAppWindow, focusMiniAppWindow } from "./miniapp-window-handle";
 const logger = getCategoryLogger('archon');
 /** show_tab waits this long for the renderer to put the page on screen. */
 const SHOW_TAB_TIMEOUT_MS = 4000;
@@ -113,6 +117,11 @@ const MAX_IN_MEMORY_HISTORY_PAGE_STATE_BYTES = 4 * 1024 * 1024;
 /** Covers the 30s page load timeout of a page opened by an Agent action. */
 const AGENT_PAGE_OPEN_SETTLE_TIMEOUT_MS = 35000;
 /**
+ * How long a Mini App open waits for the runtime to acknowledge that a page is opening. Past it
+ * the open goes on; the broker request keeps its own deadline.
+ */
+const MINIAPP_OPENING_REPORT_TIMEOUT_MS = 2000;
+/**
  * A Browser program keeps the glow on between its ops. Without its end signal
  * the glow goes off after this idle time; a running program (its start
  * signal came) only after the long idle time, in case its end never arrives.
@@ -164,6 +173,8 @@ export class EmbeddedBrowserManager {
         this.crashedTabRebuildAt = new Map();
         /** Webview tabs whose guest renderer died; their page is rebuilt once it is destroyed. */
         this.crashedWebviewRebuildTabIds = new Set();
+        /** Opens in progress per plugin; reported as `opening` until each open ends. */
+        this.miniAppOpenings = new Map();
         this.resumingTabs = new Map();
         this.recoveringWebviewTabs = new Map();
         /**
@@ -216,14 +227,20 @@ export class EmbeddedBrowserManager {
         /** Tabs the user is closing (tab strip close); closing the controlled tab is a takeover. */
         this.userClosingTabIds = new Set();
         /** Popup outcomes during the current Agent action. */
+        this.questionnaireHandoffs = new Map();
         this.agentTabOutcomes = new Map();
         this.inputBlockedNotifiedAt = new Map();
         this.getShortcutOverrides = () => ({});
         this.lastResourceDiagnosticPressure = 'normal';
+        this.navigationHistoryClearEpoch = 0;
         this.registry = options.registry ?? new PersistentBrowserRegistry();
         this.backgroundRenderHost = options.backgroundRenderHost ?? new BackgroundBrowserRenderHost();
         this.isAgentCursorEnabled = options.isAgentCursorEnabled ?? (() => true);
         this.onMiniAppAttentionChanged = options.onMiniAppAttentionChanged ?? (() => undefined);
+        this.historyRecorder = new EmbeddedBrowserHistoryRecorder(options.historySink ?? (() => null), {
+            warn: (payload) => logger.warn(payload),
+        });
+        this.historyReader = options.historyReader ?? (() => null);
         // Dynamic: `miniapp-surface` imports this module (a static import would be circular) and pulls
         // in the Utility bridge, which this module must not load just by being imported.
         this.reopenMiniAppTab =
@@ -339,11 +356,12 @@ export class EmbeddedBrowserManager {
             pluginId,
             signal: input.signal,
             isGenerationCurrent: input.isGenerationCurrent,
-        }, (revocationSignal) => this.openMiniAppTabOnce(input, sessionId, revocationSignal));
+        }, (revocationSignal) => this.openReportedMiniAppTab(input, sessionId, revocationSignal));
     }
     /**
      * Presents a Mini App tab of `sessionId` the way an open does: selects it in the session and
      * reveals its pop-out window. For a tab an open made without presenting (`present: false`).
+     * `minimized` (autostart) puts a hidden pop-out in the Dock / taskbar without taking focus.
      */
     presentMiniAppTab(input) {
         const tab = this.tabs.get(input.tabId);
@@ -351,7 +369,11 @@ export class EmbeddedBrowserManager {
             throw miniAppTabNotFoundError();
         this.markTabSessionSelected(tab);
         const detachedWindow = tab.detachedWindow;
-        if (detachedWindow && !detachedWindow.isDestroyed())
+        if (!detachedWindow || detachedWindow.isDestroyed())
+            return;
+        if (input.minimized)
+            presentMiniAppWindowMinimized(detachedWindow);
+        else
             revealMiniAppWindow(detachedWindow);
     }
     waitForMiniAppVisible(sessionId, tabId) {
@@ -748,11 +770,60 @@ export class EmbeddedBrowserManager {
             return null;
         }
     }
-    /** The Host renderer switched a Mini App permission; device switches also answer page checks. */
+    /**
+     * The Host renderer set a Mini App permission; `enabled` is anything but a deny. Device
+     * switches also answer page checks.
+     */
     onMiniAppPermissionChanged(pluginId, permission, enabled) {
         this.miniAppDevicePermissions.applySwitch(pluginId, permission, enabled);
         for (const listener of this.miniAppPermissionListeners)
             listener(pluginId, permission, enabled);
+    }
+    /** The signed-in account changed: page checks re-read every cached Mini App's device grants. */
+    reloadMiniAppDevicePermissions() {
+        return this.miniAppDevicePermissions.reloadAll();
+    }
+    /**
+     * The Mini App whose live page a pop-out window shows, when `sender` is that window's host
+     * document (its main frame). Null for any other sender, and for a tab that is asleep or closed.
+     */
+    miniAppOfPopoutHost(sender, senderFrame) {
+        if (sender.isDestroyed() || !senderFrame || senderFrame !== sender.mainFrame)
+            return null;
+        const popout = this.miniAppPopouts().find((candidate) => candidate.host === sender);
+        if (!popout)
+            return null;
+        const { pluginId, displayName } = popout.miniApp.miniApp;
+        return {
+            pluginId,
+            pluginName: displayName || pluginId,
+            anchorKey: browserWebviewAnchorKey(popout.tabId),
+        };
+    }
+    /** The host documents of pop-out windows showing a live page of `pluginId` (of any Mini App). */
+    miniAppPopoutHosts(pluginId) {
+        return this.miniAppPopouts()
+            .filter(({ miniApp }) => pluginId === undefined || miniApp.miniApp.pluginId === pluginId)
+            .map(({ host, miniApp }) => ({
+            host,
+            pluginId: miniApp.miniApp.pluginId,
+            runId: miniApp.runId,
+        }));
+    }
+    /** Live Mini App tabs in a pop-out window with a host document; sleeping records are not tabs. */
+    miniAppPopouts() {
+        const popouts = [];
+        for (const tab of this.tabs.values()) {
+            const window = tab.detachedWindow;
+            const miniApp = tab.miniApp;
+            if (!miniApp || !window || window.isDestroyed() || !('webContents' in window))
+                continue;
+            const host = window.webContents;
+            if (host.isDestroyed())
+                continue;
+            popouts.push({ host, tabId: tab.tabId, miniApp });
+        }
+        return popouts;
     }
     captureMiniAppPage(sender, senderFrame) {
         const tab = this.resolveMiniAppSenderTab(sender, senderFrame);
@@ -1092,7 +1163,12 @@ export class EmbeddedBrowserManager {
                 hiddenAtMs: record.hiddenAt,
             });
         }
-        return { tabs: tabs.slice(0, MINIAPP_ATTENTION_MAX_TABS), atMs: nowMs() };
+        const opening = [...this.miniAppOpenings.keys()].slice(0, MINIAPP_ATTENTION_MAX_OPENING);
+        return {
+            tabs: tabs.slice(0, MINIAPP_ATTENTION_MAX_TABS),
+            atMs: nowMs(),
+            ...(opening.length > 0 ? { opening } : {}),
+        };
     }
     miniAppSleepRefusal(tab) {
         if (isMiniAppTabInView(tab))
@@ -1493,6 +1569,68 @@ export class EmbeddedBrowserManager {
             throw error;
         }
     }
+    /**
+     * Every open first tells the runtime that a page of this Mini App is opening: a tab being
+     * created is not in the attention snapshot, and its page may call the Host as soon as it loads.
+     * The report comes before the open's own awaits, so nothing awaits between the credential read
+     * and its use. The plugin stays in `opening` until the open ends, whatever its outcome.
+     */
+    async openReportedMiniAppTab(input, sessionId, revocationSignal) {
+        const pluginId = input.miniApp.pluginId;
+        this.miniAppOpenings.set(pluginId, (this.miniAppOpenings.get(pluginId) ?? 0) + 1);
+        try {
+            const flush = managedMiniAppAttentionFlush;
+            if (flush) {
+                await this.reportMiniAppOpening(flush, input.signal, revocationSignal);
+                // The wait stops listening once it settles: an abort since then must still stop the open.
+                revocationSignal.throwIfAborted();
+                input.signal?.throwIfAborted();
+            }
+            return await this.openMiniAppTabOnce(input, sessionId, revocationSignal);
+        }
+        finally {
+            const remaining = (this.miniAppOpenings.get(pluginId) ?? 1) - 1;
+            if (remaining > 0)
+                this.miniAppOpenings.set(pluginId, remaining);
+            else
+                this.miniAppOpenings.delete(pluginId);
+            this.notifyMiniAppAttention();
+        }
+    }
+    /**
+     * Waits for the runtime's acknowledgement, at most `MINIAPP_OPENING_REPORT_TIMEOUT_MS`. A failed
+     * or late report is logged and the open goes on; an aborted signal fails the open at once.
+     */
+    async reportMiniAppOpening(flush, callerSignal, revocationSignal) {
+        const signal = callerSignal
+            ? AbortSignal.any([callerSignal, revocationSignal])
+            : revocationSignal;
+        signal.throwIfAborted();
+        await new Promise((resolve, reject) => {
+            let settled = false;
+            // The first outcome wins; a report failing after the wait ended is not logged again.
+            const settle = (finish, failure) => {
+                if (settled)
+                    return;
+                settled = true;
+                clearTimeout(timer);
+                signal.removeEventListener('abort', onAbort);
+                if (failure)
+                    logger.warn(`[EmbeddedBrowser] Mini App opening report ${failure}`);
+                finish();
+            };
+            const onAbort = () => settle(() => reject(signal.reason));
+            const timer = setTimeout(() => settle(resolve, 'was not acknowledged in time'), MINIAPP_OPENING_REPORT_TIMEOUT_MS);
+            signal.addEventListener('abort', onAbort, { once: true });
+            const failed = (error) => settle(resolve, `failed: ${safeError(error)}`);
+            try {
+                flush().then(() => settle(resolve), failed);
+            }
+            catch (error) {
+                failed(error);
+            }
+        });
+    }
     async openMiniAppTabOnce(input, sessionId, revocationSignal) {
         const { url, runId } = input;
         const origin = new URL(url).origin;
@@ -1741,10 +1879,15 @@ export class EmbeddedBrowserManager {
         const hasVisiblePredecessor = !existingSessionTab && Array.from(this.tabs.values()).some(isShownInPanel);
         const restoreBounds = visible && !hasVisiblePredecessor ? normalizedBounds : OFFSCREEN_BOUNDS;
         const tab = await this.ensureTabForSession(restoreBounds, normalizedSessionId, initialUrl && initialUrl !== 'about:blank' ? initialUrl : undefined, 'presentation', !hasVisiblePredecessor);
+        const reusedExistingTab = existingSessionTab?.tabId === tab.tabId;
+        const explicitInitialUrl = initialUrl && initialUrl !== 'about:blank' ? initialUrl : undefined;
         if (visible) {
             await this.backgroundRenderHost.claimForeground(tab.controller);
         }
-        else {
+        else if (!reusedExistingTab || explicitInitialUrl) {
+            // Hidden restore of an existing tab without an explicit navigation only reads metadata;
+            // waiting here would stall the panel's restore -> show foreground handoff behind long
+            // background actions such as run_script/wait.
             await this.backgroundRenderHost.waitForTarget(tab.controller);
         }
         if (visible) {
@@ -1756,18 +1899,18 @@ export class EmbeddedBrowserManager {
                 return { ...this.tabSummary(tab), deferred: 'presentation-pending' };
             }
         }
-        else if (!existingSessionTab || existingSessionTab.tabId !== tab.tabId) {
+        else if (!reusedExistingTab) {
             tab.controller.setBounds(OFFSCREEN_BOUNDS);
             tab.bounds = OFFSCREEN_BOUNDS;
             this.markTabHidden(tab);
         }
-        if (initialUrl && initialUrl !== 'about:blank' && existingSessionTab?.tabId === tab.tabId) {
+        if (explicitInitialUrl && reusedExistingTab) {
             // A newly restored tab already attempted the explicit entry URL inside
             // openTab. Existing tabs re-read it because the same URL can represent
             // updated local content, but a failed cold load must not be retried here.
             tab.lastLoadError = null;
-            const result = await this.withTabOperation(tab, tab.url === initialUrl ? 'initial-reload' : 'initial-navigate', () => tab.controller.loadForPresentation({ url: initialUrl }));
-            tab.lastLoadError = presentationLoadError(tab.lastLoadError, result, initialUrl);
+            const result = await this.withTabOperation(tab, tab.url === explicitInitialUrl ? 'initial-reload' : 'initial-navigate', () => tab.controller.loadForPresentation({ url: explicitInitialUrl }));
+            tab.lastLoadError = presentationLoadError(tab.lastLoadError, result, explicitInitialUrl);
             this.refreshTabState(tab);
         }
         // adoptSession may have handed this tab to another session while it was restored.
@@ -2431,6 +2574,7 @@ export class EmbeddedBrowserManager {
             ];
         });
         const requestedPagelessTab = typeof params?.tabId === 'number' ? this.pagelessTabs.get(params.tabId) : undefined;
+        const browserHandoff = requestedSessionId && this.describeQuestionnaireHandoff(requestedSessionId);
         return {
             success: true,
             activeTabId: tab?.tabId ?? requestedPagelessTab?.tabId ?? null,
@@ -2444,6 +2588,7 @@ export class EmbeddedBrowserManager {
             ...(requestedSessionId
                 ? { browserControl: this.agentControl.snapshot(requestedSessionId) }
                 : {}),
+            ...(browserHandoff ? { browserHandoff } : {}),
             annotationEnabled: tab?.commentModeEnabled ?? false,
             annotationModeId: tab?.commentModeId,
             commentEvents,
@@ -2462,10 +2607,16 @@ export class EmbeddedBrowserManager {
         if (origin === 'user')
             this.takeOverOnUserPageAction(tab);
         tab.lastLoadError = null;
-        return this.withTabOperation(tab, 'go-back', () => tab.controller.goBack(), {
-            signal,
-            userNavigation: origin === 'user',
-        });
+        this.historyRecorder.noteNavigationIntent(tab, 'forward-back');
+        try {
+            return await this.withTabOperation(tab, 'go-back', () => tab.controller.goBack(), {
+                signal,
+                userNavigation: origin === 'user',
+            });
+        }
+        finally {
+            this.historyRecorder.clearNavigationIntent(tab, 'forward-back');
+        }
     }
     async goForward(target, signal, origin = 'user') {
         const tab = await this.requireBrowserTab(target, {
@@ -2476,10 +2627,16 @@ export class EmbeddedBrowserManager {
         if (origin === 'user')
             this.takeOverOnUserPageAction(tab);
         tab.lastLoadError = null;
-        return this.withTabOperation(tab, 'go-forward', () => tab.controller.goForward(), {
-            signal,
-            userNavigation: origin === 'user',
-        });
+        this.historyRecorder.noteNavigationIntent(tab, 'forward-back');
+        try {
+            return await this.withTabOperation(tab, 'go-forward', () => tab.controller.goForward(), {
+                signal,
+                userNavigation: origin === 'user',
+            });
+        }
+        finally {
+            this.historyRecorder.clearNavigationIntent(tab, 'forward-back');
+        }
     }
     async reload(target, signal, origin = 'user') {
         const tab = await this.requireBrowserTab(target, {
@@ -2590,6 +2747,45 @@ export class EmbeddedBrowserManager {
         const generation = ++this.findGenerationSequence;
         this.findGenerations.set(tabId, generation);
         return generation;
+    }
+    /**
+     * Clearing all browsing history also drops every Browser tab's back and
+     * forward entries; each tab keeps the page it shows now.
+     */
+    clearAllNavigationHistory() {
+        this.navigationHistoryClearEpoch += 1;
+        try {
+            this.registry.trimNavigationHistoryToActiveEntry();
+        }
+        catch (error) {
+            logger.warn(`[EmbeddedBrowser] saved navigation history trim failed: ${safeError(error)}`);
+        }
+        for (const snapshot of this.coldResumeSnapshots.values()) {
+            const history = snapshot.navigationHistory;
+            if (!history || history.entries.length <= 1)
+                continue;
+            snapshot.navigationHistory = trimNavigationSnapshotToActiveEntry(history);
+        }
+        for (const tab of this.tabs.values()) {
+            if (tab.miniApp)
+                continue;
+            const wc = this.getWebContents(tab);
+            if (!wc || wc.isDestroyed())
+                continue;
+            try {
+                // Chromium keeps the last committed entry, so the page itself stays.
+                wc.navigationHistory.clear();
+            }
+            catch (error) {
+                logger.warn(`[EmbeddedBrowser] navigation history clear failed tab=${tab.tabId}: ${safeError(error)}`);
+            }
+        }
+        try {
+            this.registry.flush();
+        }
+        catch (error) {
+            logger.warn(`[EmbeddedBrowser] saved navigation history flush failed: ${safeError(error)}`);
+        }
     }
     async clearCookies(target) {
         let tab;
@@ -3001,8 +3197,12 @@ export class EmbeddedBrowserManager {
             pendingCount: tab.commentEvents.length,
         };
     }
-    /** User navigation from the address bar or a new tab; never Agent control. */
-    async navigate(url, target) {
+    /**
+     * User navigation from the Browser UI (address bar, retry, links opened in a tab); never
+     * Agent control. Only `typed` navigations count as address bar input in history.
+     */
+    async navigate(url, target, options) {
+        const typed = options?.typed === true;
         let tab = null;
         try {
             tab = this.resolveBrowserTab(target, { allowLegacyActive: true });
@@ -3014,13 +3214,18 @@ export class EmbeddedBrowserManager {
             this.takeOverOnUserPageAction(tab);
             tab.userNavigationCount = (tab.userNavigationCount ?? 0) + 1;
             this.noteUserBrowserTakeover(tab);
+            if (typed)
+                this.historyRecorder.noteNavigationIntent(tab, 'typed');
         }
         try {
             return await this.executeTool('navigate', { ...(target ?? {}), url: normalizeUrl(url) });
         }
         finally {
-            if (tab)
+            if (tab) {
                 tab.userNavigationCount = Math.max(0, (tab.userNavigationCount ?? 1) - 1);
+                if (typed)
+                    this.historyRecorder.clearNavigationIntent(tab, 'typed');
+            }
         }
     }
     getActiveTab() {
@@ -3446,6 +3651,13 @@ export class EmbeddedBrowserManager {
     async suspendTab(tab, reason) {
         if (this.suspendingTabIds.has(tab.tabId) || !this.canDestroyHiddenTab(tab))
             return;
+        const canColdResume = typeof tab.sessionId === 'string' && typeof tab.persistentTabId === 'string';
+        if (!canColdResume) {
+            // Sessionless hidden tabs (e.g. settings maintenance targets) keep no cold-resume
+            // state; destroy them synchronously so a back-to-back create never reuses a dying tab.
+            this.destroyTab(tab, reason, { preserveLogicalTab: false });
+            return;
+        }
         this.suspendingTabIds.add(tab.tabId);
         try {
             const pageResume = await Promise.race([
@@ -3555,6 +3767,9 @@ export class EmbeddedBrowserManager {
     }
     canDestroyHiddenTab(tab) {
         if (tab.miniApp)
+            return false;
+        const handoff = tab.sessionId ? this.questionnaireHandoffs.get(tab.sessionId) : undefined;
+        if (handoff?.tab === tab)
             return false;
         if (tab.hiddenAt == null || (tab.operationCount ?? 0) > 0 || tab.commentEvents.length > 0) {
             return false;
@@ -3933,6 +4148,7 @@ export class EmbeddedBrowserManager {
         }
     }
     async openPersistedOrBlankTab(args) {
+        const clearEpoch = this.navigationHistoryClearEpoch;
         const persisted = typeof args.sessionId === 'string' ? this.registry.getSelectedTab(args.sessionId) : null;
         const coldResume = persisted && typeof args.sessionId === 'string'
             ? this.coldResumeSnapshots.get(this.coldResumeKey({
@@ -3951,13 +4167,14 @@ export class EmbeddedBrowserManager {
                     : undefined));
         const tab = await this.openTab({
             ...args,
-            ...(navigationHistory ? { navigationHistory } : {}),
+            ...(navigationHistory ? { navigationHistory, navigationHistoryClearEpoch: clearEpoch } : {}),
             ...(!args.initialUrl && coldResume?.pageResume ? { pageResume: coldResume.pageResume } : {}),
             ...(persisted
                 ? {
                     persistentTabId: persisted.persistentTabId,
                     ...(persisted.requestedUrl ? { requestedUrl: persisted.requestedUrl } : {}),
                     url: args.initialUrl ?? persisted.url,
+                    ...(args.initialUrl ? {} : { restoredPage: true }),
                 }
                 : args.initialUrl
                     ? { url: args.initialUrl }
@@ -3995,7 +4212,9 @@ export class EmbeddedBrowserManager {
             const isEn = getIsEn();
             await dialog.showMessageBox(parent, {
                 type: 'info',
-                message: isEn ? 'This link can only be opened inside the Mini App.' : '此链接只能在轻应用内打开。',
+                message: isEn
+                    ? 'This link can only be opened inside the Mini App.'
+                    : '此链接只能在轻应用内打开。',
                 buttons: [isEn ? 'Close' : '关闭'],
                 noLink: true,
             });
@@ -4049,10 +4268,7 @@ export class EmbeddedBrowserManager {
             return host !== null && isDetachedWindowInView(host);
         };
         // A detached page needs a currently visible panel to reveal a Browser tab.
-        if (!openedByAgent &&
-            source.miniApp &&
-            source.detachedWindow &&
-            !canRevealDetachedPanel()) {
+        if (!openedByAgent && source.miniApp && source.detachedWindow && !canRevealDetachedPanel()) {
             const target = new URL(url);
             if (this.isUncommittedMiniAppTab(source) ||
                 !isDetachedWindowInView(source.detachedWindow) ||
@@ -4314,11 +4530,18 @@ export class EmbeddedBrowserManager {
                 requestedAt: telemetryRequestedAt,
                 restored: telemetryRestored,
             });
+            // Reopening a page the tab already showed is not a new history visit.
+            const restoringPage = Boolean(args.navigationHistory) || args.restoredPage === true;
+            const reopenedUrl = args.navigationHistory?.entries[args.navigationHistory.activeIndex]?.url ?? args.url;
+            if (restoringPage && reopenedUrl)
+                this.historyRecorder.noteRestoredPage(tab, reopenedUrl);
             const historyRestored = args.navigationHistory
-                ? await this.restoreNavigationSnapshot(tab, args.navigationHistory)
+                ? await this.restoreNavigationSnapshot(tab, args.navigationHistory, args.navigationHistoryClearEpoch)
                 : false;
             if (args.url && !historyRestored) {
                 const url = normalizeUrl(args.url);
+                if (restoringPage)
+                    this.historyRecorder.noteRestoredPage(tab, url);
                 try {
                     if (args.miniApp && args.initialMiniAppWindow) {
                         const signal = args.operationSignal ?? args.signal ?? new AbortController().signal;
@@ -4382,6 +4605,7 @@ export class EmbeddedBrowserManager {
             .getSession(suspended.sessionId)
             ?.tabs.find((tab) => tab.persistentTabId === suspended.persistentTabId);
         const resumeKey = this.coldResumeKey(suspended);
+        const clearEpoch = this.navigationHistoryClearEpoch;
         const coldResume = this.coldResumeSnapshots.get(resumeKey);
         const navigationHistory = coldResume?.navigationHistory ??
             (persisted?.navigationHistory
@@ -4404,7 +4628,7 @@ export class EmbeddedBrowserManager {
                 ? { requestedUrl: suspended.requestedUrl ?? persisted?.requestedUrl }
                 : {}),
             ...(navigationHistory
-                ? { navigationHistory }
+                ? { navigationHistory, navigationHistoryClearEpoch: clearEpoch }
                 : fallbackUrl && fallbackUrl !== 'about:blank'
                     ? { url: fallbackUrl, loadMode: 'presentation' }
                     : {}),
@@ -4464,15 +4688,29 @@ export class EmbeddedBrowserManager {
             return null;
         }
     }
-    async restoreNavigationSnapshot(tab, snapshot) {
+    async restoreNavigationSnapshot(tab, snapshot, clearEpoch) {
         const wc = this.getWebContents(tab);
         if (!wc || wc.isDestroyed() || snapshot.entries.length === 0)
             return false;
         try {
-            await this.withTabOperation(tab, 'restore-navigation-history', () => wc.navigationHistory.restore({
-                entries: snapshot.entries.map((entry) => ({ ...entry })),
-                index: snapshot.activeIndex,
-            }));
+            await this.withTabOperation(tab, 'restore-navigation-history', async () => {
+                // An all-time clear while the page was being created drops back/forward entries here too.
+                const current = clearEpoch !== undefined && this.navigationHistoryClearEpoch !== clearEpoch
+                    ? trimNavigationSnapshotToActiveEntry(snapshot)
+                    : snapshot;
+                if (!current || current.entries.length === 0)
+                    return;
+                const epochBeforeRestore = this.navigationHistoryClearEpoch;
+                await wc.navigationHistory.restore({
+                    entries: current.entries.map((entry) => ({ ...entry })),
+                    index: current.activeIndex,
+                });
+                if (this.navigationHistoryClearEpoch !== epochBeforeRestore &&
+                    !wc.isDestroyed() &&
+                    current.entries.length > 1) {
+                    wc.navigationHistory.clear();
+                }
+            });
             await tab.controller.completeDeferredInitialization();
             this.refreshTabState(tab);
             return true;
@@ -4762,13 +5000,18 @@ export class EmbeddedBrowserManager {
         this.bindAgentControlInputGuard(tab, wc);
         this.bindFindInPageEvents(tab, wc);
         this.bindPageReloadEvents(tab, wc);
-        this.addTabListener(tab, wc, 'page-title-updated', () => this.refreshTabState(tab));
+        this.addTabListener(tab, wc, 'page-title-updated', (...args) => {
+            this.refreshTabState(tab);
+            if (typeof args[1] === 'string')
+                this.historyRecorder.onTitleUpdated(tab, args[1]);
+        });
         this.addTabListener(tab, wc, 'page-favicon-updated', (_event, favicons) => {
             const faviconUrl = Array.isArray(favicons)
                 ? (favicons.map(safeEmbeddedBrowserFaviconUrl).find(Boolean) ?? null)
                 : null;
             if (faviconUrl) {
                 tab.faviconUrl = faviconUrl;
+                this.historyRecorder.onFaviconUpdated(tab, faviconUrl);
             }
         });
         if (!tab.miniApp) {
@@ -4780,6 +5023,8 @@ export class EmbeddedBrowserManager {
         this.addTabListener(tab, wc, 'did-navigate', (...args) => {
             tab.controller.handleAgentSurfaceNavigationCommitted?.();
             this.refreshTabState(tab);
+            if (typeof args[1] === 'string')
+                this.historyRecorder.onMainDocumentCommitted(tab, args[1]);
             const state = this.navigationDiagnostics.get(tab.tabId);
             const rawUrl = typeof args[1] === 'string' ? args[1] : tab.url;
             const status = typeof args[2] === 'number' ? args[2] : undefined;
@@ -4789,7 +5034,16 @@ export class EmbeddedBrowserManager {
                     state.status = status;
             }
         });
-        this.addTabListener(tab, wc, 'did-navigate-in-page', () => this.refreshTabState(tab));
+        this.addTabListener(tab, wc, 'did-navigate-in-page', (...args) => {
+            this.refreshTabState(tab);
+            // args: event, url, isMainFrame, frameProcessId, frameRoutingId
+            if (typeof args[1] === 'string' && args[2] !== false) {
+                this.historyRecorder.onSameDocumentNavigation(tab, args[1], {
+                    title: tab.title,
+                    faviconUrl: tab.faviconUrl ?? null,
+                });
+            }
+        });
         this.addTabListener(tab, wc, 'did-start-navigation', (...args) => {
             if (!isMainDocumentNavigation(args))
                 return;
@@ -5139,6 +5393,7 @@ export class EmbeddedBrowserManager {
                     .getSession(tab.sessionId)
                     ?.tabs.find((item) => item.persistentTabId === tab.persistentTabId)?.navigationHistory
                 : undefined;
+            const clearEpoch = this.navigationHistoryClearEpoch;
             const history = this.captureNavigationSnapshot(tab) ?? persistedHistory ?? null;
             const geometry = old.getWebContents()
                 ? await withTimeout(() => capturePageResume(old), 250, 'webview-resume-capture').catch(() => null)
@@ -5203,7 +5458,11 @@ export class EmbeddedBrowserManager {
             if (geometry)
                 tab.pendingPageResume = geometry;
             replacement.setBackgroundThrottlingAllowed(false);
-            const restored = !tab.miniApp && history ? await this.restoreNavigationSnapshot(tab, history) : false;
+            // The rebuilt page reloads what the tab already showed; that is not a new history visit.
+            this.historyRecorder.noteRestoredPage(tab, url);
+            const restored = !tab.miniApp && history
+                ? await this.restoreNavigationSnapshot(tab, history, clearEpoch)
+                : false;
             let loadError = null;
             if (!restored) {
                 await replacement.completeDeferredInitialization();
@@ -5528,6 +5787,22 @@ export class EmbeddedBrowserManager {
             hasScreenshot: Boolean(screenshotDataUrl),
         });
         return {};
+    }
+    /**
+     * A Ctrl/Cmd key the page itself left unhandled, reported by the page preload
+     * after dispatch. Page-first host shortcuts (browsing history) open in the host
+     * only then, so a site that uses the same key keeps it. Keys typed while the
+     * Agent controls the page never reach it, and a page in its own window has no
+     * host panel to open.
+     */
+    handlePageShortcutKey(sender, report) {
+        const tab = Array.from(this.tabs.values()).find((candidate) => {
+            const webContents = this.getWebContents(candidate);
+            return Boolean(sender && webContents && webContents === sender);
+        });
+        if (!tab || tab.miniApp || tab.detachedWindow || this.blocksUserInput(tab))
+            return false;
+        return forwardEmbeddedBrowserPageShortcut(report, this.getHostRenderer(), this.getShortcutOverrides());
     }
     async handleCommentBridgeEvent(sender, envelope) {
         const tab = Array.from(this.tabs.values()).find((candidate) => {
@@ -5944,7 +6219,6 @@ export class EmbeddedBrowserManager {
         return (Array.from(this.tabs.values()).find((tab) => tab.sessionId === sessionId && !tab.miniApp) ??
             null);
     }
-    /** True while one of this session's pages is on screen in the panel. */
     isSessionShownInPanel(sessionId) {
         for (const tab of this.tabs.values()) {
             if (tab.sessionId === sessionId && isShownInPanel(tab))
@@ -6010,8 +6284,11 @@ export class EmbeddedBrowserManager {
         if (sessionId === undefined)
             return null;
         for (const tab of this.tabs.values()) {
-            if (tab.sessionId === null)
+            if (tab.sessionId === null &&
+                !this.suspendingTabIds.has(tab.tabId) &&
+                !this.destroyingTabIds.has(tab.tabId)) {
                 return tab;
+            }
         }
         return null;
     }
@@ -6038,6 +6315,7 @@ export class EmbeddedBrowserManager {
         await this.waitForAgentPageOpens(sessionId, signal);
         let result;
         try {
+            this.assertNoQuestionnaireHandoff(sessionId, context.turnId);
             this.beginAgentBrowserCall(sessionId, context);
             this.agentControl.assertNotTakenOver(sessionId);
             // A page an earlier click opened after it returned took the lease, or the
@@ -6061,7 +6339,7 @@ export class EmbeddedBrowserManager {
                             error: `${tool} was not run: the tab you controlled closed itself; control returned to tab ${pending.leaseReturnedTo}. Inspect it before writing.`,
                             recovery: `Inspect tab ${pending.leaseReturnedTo} before writing.`,
                         }
-                        : await this.runAgentBrowserAction(sessionId, tool, rawArgs, signal, context.reveal);
+                        : await this.runAgentBrowserAction(sessionId, tool, rawArgs, signal, context.reveal, context.bunnyBrowserHandoff ? context.turnId : undefined);
         }
         catch (error) {
             this.agentTabOutcomes.delete(sessionId);
@@ -6122,7 +6400,7 @@ export class EmbeddedBrowserManager {
             return result;
         return { ...record, ...extra, controlledTabId: this.agentControl.controlledTabId(sessionId) };
     }
-    async runAgentBrowserAction(sessionId, tool, rawArgs, signal, reveal) {
+    async runAgentBrowserAction(sessionId, tool, rawArgs, signal, reveal, turnId) {
         switch (tool) {
             case 'open_tab': {
                 const opened = await this.runWithAgentToolScope(() => this.openAgentTab(sessionId, rawArgs, signal));
@@ -6141,6 +6419,9 @@ export class EmbeddedBrowserManager {
                 return this.showAgentTab(sessionId, this.resolveShowTabId(sessionId, rawArgs), reveal, signal);
             case 'list_tabs':
                 return this.listAgentTabs(sessionId);
+            case 'history':
+                // The user's global history, not this session's tabs: no tab is touched.
+                return readAgentBrowserHistory(this.historyReader(), rawArgs);
             case 'select_tab':
                 return this.selectAgentTab(sessionId, rawArgs);
             case 'close_tab':
@@ -6148,7 +6429,7 @@ export class EmbeddedBrowserManager {
             case 'mark_tab':
                 return this.markAgentTab(sessionId, rawArgs);
             case 'release_tab':
-                return this.releaseAgentTab(sessionId, rawArgs);
+                return this.releaseAgentTab(sessionId, rawArgs, turnId);
             default:
                 break;
         }
@@ -6194,6 +6475,8 @@ export class EmbeddedBrowserManager {
      */
     async executeAgentProgramOp(sessionId, op, signal, context = {}) {
         const name = typeof op.op === 'string' ? op.op : 'unknown';
+        // Lifting held keys or buttons must reach Browser Core even after the user took over the page.
+        const lifting = name === 'keyUp' || name === 'mouseUp' || name === 'releaseInput';
         const startedAt = nowMs();
         const trustedSessionId = sessionId.trim();
         // Set once the op reached the page: a takeover then may have hit a write that landed.
@@ -6204,10 +6487,13 @@ export class EmbeddedBrowserManager {
                 throw new Error('ABORTED: The Browser program was cancelled.');
             if (!trustedSessionId)
                 throw new Error('Browser tool requires an active session');
-            this.pauseProgramGlowIdle(trustedSessionId);
+            if (!lifting)
+                this.pauseProgramGlowIdle(trustedSessionId);
             await this.waitForAgentPageOpens(trustedSessionId, signal);
+            this.assertNoQuestionnaireHandoff(trustedSessionId, context.turnId);
             this.beginAgentBrowserCall(trustedSessionId, context);
-            this.agentControl.assertNotTakenOver(trustedSessionId);
+            if (!lifting)
+                this.agentControl.assertNotTakenOver(trustedSessionId);
             // A popup an earlier op opened was reported by it; one that closed itself
             // since then (its lease went back to its opener) is reported by this op.
             const returned = this.agentTabOutcomes.get(trustedSessionId)?.leaseReturnedTo;
@@ -6219,14 +6505,16 @@ export class EmbeddedBrowserManager {
                 PROGRAM_TAB_OPS[name] === true
                     ? programTabResult(name, await this.runProgramTabOp(trustedSessionId, name, op, signal, context.reveal), startedAt, op)
                     : await this.runProgramPageOp(trustedSessionId, name, op, startedAt, dispatched, signal);
-            if (this.agentControl.peekSession(trustedSessionId)?.mode === 'user') {
+            if (!lifting && this.agentControl.peekSession(trustedSessionId)?.mode === 'user') {
                 result = programUserTakeoverResult(name, result, startedAt, op);
             }
         }
         catch (error) {
             // A takeover during the op aborts it; report the takeover, not the abort.
             // A write the page already received may have landed: its outcome is unknown.
-            const takenOver = trustedSessionId !== '' && this.agentControl.peekSession(trustedSessionId)?.mode === 'user';
+            const takenOver = !lifting &&
+                trustedSessionId !== '' &&
+                this.agentControl.peekSession(trustedSessionId)?.mode === 'user';
             result = takenOver
                 ? programUserTakeoverResult(name, dispatched.write
                     ? { step: { op: name, write: true, durationMs: nowMs() - startedAt } }
@@ -6382,6 +6670,11 @@ export class EmbeddedBrowserManager {
         // A Mini App page keeps the app: goto never replaces it with another URL.
         if (name === 'goto' && target.miniApp)
             throw miniAppNavigateBlockedError();
+        const liftingUnderUser = (name === 'keyUp' || name === 'mouseUp' || name === 'releaseInput') &&
+            this.agentControl.peekSession(sessionId)?.mode === 'user';
+        if (liftingUnderUser) {
+            return this.runWithAgentToolScope(() => this.toolRuntime.executeAgentProgramOp(target, op, signal));
+        }
         await this.holdProgramGlow(sessionId, target);
         const execute = () => {
             dispatched.write = !read;
@@ -6808,7 +7101,7 @@ export class EmbeddedBrowserManager {
      * blocked and does not take the page over; an Agent page stays through this
      * turn end. The Agent selects the tab again before writing it.
      */
-    releaseAgentTab(sessionId, rawArgs) {
+    releaseAgentTab(sessionId, rawArgs, turnId) {
         if (this.agentControl.isEphemeral(sessionId)) {
             throw new Error("SUBAGENT_BROWSER_PRIVATE: A sub-Agent's Browser is private; the user cannot act in it");
         }
@@ -6822,13 +7115,61 @@ export class EmbeddedBrowserManager {
                 notice: 'No tab was under your control; nothing changed.',
             };
         }
+        const tab = this.tabs.get(released);
+        const browserHandoffId = turnId && tab && !tab.miniApp && !tab.detachedWindow
+            ? randomUUID()
+            : undefined;
+        if (browserHandoffId && turnId && tab) {
+            this.questionnaireHandoffs.set(sessionId, { turnId, tab, id: browserHandoffId });
+        }
         return {
             success: true,
             ...this.describeAgentTab(sessionId, released),
+            ...(browserHandoffId ? { browserHandoffId } : {}),
             releasedControl: true,
             controlledTabId: null,
             notice: 'The user can now act in this page. Before writing it again, select_tab it and inspect it: the user may have changed it.',
         };
+    }
+    updateQuestionnaireHandoff(sessionId, turnId, action, { handoffId, requestId }) {
+        const handoff = this.questionnaireHandoffs.get(sessionId);
+        if (!handoff || handoff.turnId !== turnId || handoff.id !== handoffId ||
+            typeof requestId !== 'string' || !requestId)
+            return false;
+        if (action === 'finish_handoff') {
+            if (handoff.requestId !== requestId)
+                return false;
+            this.questionnaireHandoffs.delete(sessionId);
+            return true;
+        }
+        if (handoff.requestId ||
+            handoff.tab.sessionId !== sessionId ||
+            this.tabs.get(handoff.tab.tabId) !== handoff.tab ||
+            handoff.tab.detachedWindow ||
+            this.agentControl.controlledTabId(sessionId) !== null ||
+            (handoff.tab.operationCount ?? 0) > 0)
+            return false;
+        handoff.requestId = requestId;
+        return true;
+    }
+    describeQuestionnaireHandoff(sessionId) {
+        const handoff = this.questionnaireHandoffs.get(sessionId);
+        if (!handoff?.requestId)
+            return undefined;
+        const { tab, requestId } = handoff;
+        return {
+            requestId,
+            tabId: tab.tabId,
+            available: this.tabs.get(tab.tabId) === tab && tab.sessionId === sessionId && !tab.detachedWindow,
+        };
+    }
+    assertNoQuestionnaireHandoff(sessionId, turnId) {
+        const handoff = this.questionnaireHandoffs.get(sessionId);
+        if (handoff?.requestId && (!turnId || handoff.turnId === turnId)) {
+            throw new Error('BROWSER_HANDOFF_PENDING: Wait for the user to finish the pending question.');
+        }
+        if (handoff)
+            this.questionnaireHandoffs.delete(sessionId);
     }
     markAgentTab(sessionId, rawArgs) {
         if (this.agentControl.isEphemeral(sessionId)) {
@@ -6981,7 +7322,6 @@ export class EmbeddedBrowserManager {
             return;
         this.agentControl.grantLease(sessionId, tabId);
     }
-    /** Turn lifecycle from the Runtime (turn end, a Browser program's start and end). */
     handleAgentLifecycle(event) {
         const sessionId = event.sessionId.trim();
         if (!sessionId)
@@ -7010,6 +7350,9 @@ export class EmbeddedBrowserManager {
     }
     /** Turn end: release the lease, hand touched or delivered pages to the user, close the rest. */
     finalizeAgentTurn(sessionId, turnId) {
+        if (turnId && this.questionnaireHandoffs.get(sessionId)?.turnId === turnId) {
+            this.questionnaireHandoffs.delete(sessionId);
+        }
         // Nothing the turn's pages did is reported to the next turn.
         this.agentTabOutcomes.delete(sessionId);
         // A turn that ends leaves no Agent cursor on any page it kept.
@@ -7535,6 +7878,7 @@ function hasLoadedBrowserPage(url) {
 }
 let embeddedBrowserManager = null;
 const managedMiniAppAttentionListeners = new Set();
+let managedMiniAppAttentionFlush = null;
 /**
  * The Browser's config switches as manager options. Each one reads the config
  * (and its environment override) on every call, so a changed switch applies to
@@ -7551,6 +7895,8 @@ export function getEmbeddedBrowserManager() {
         const manager = new EmbeddedBrowserManager({
             registry: createPersistentBrowserRegistry(),
             ...embeddedBrowserConfigOptions(),
+            historySink: () => getBrowserHistoryStore(),
+            historyReader: () => getBrowserHistoryStore(),
             onMiniAppAttentionChanged: () => {
                 for (const listener of managedMiniAppAttentionListeners)
                     listener();
@@ -7560,6 +7906,14 @@ export function getEmbeddedBrowserManager() {
         setBrowserTelemetryProcessSource(() => manager.getBrowserProcessIds());
     }
     return embeddedBrowserManager;
+}
+/** Pop-out host documents without instantiating the Browser owner (no owner, no pop-out). */
+export function managedMiniAppPopoutHosts(pluginId) {
+    return embeddedBrowserManager?.miniAppPopoutHosts(pluginId) ?? [];
+}
+/** Re-reads cached device grants without instantiating the Browser owner (nothing cached then). */
+export function reloadManagedMiniAppDevicePermissions() {
+    return embeddedBrowserManager?.reloadMiniAppDevicePermissions() ?? Promise.resolve();
 }
 /** Revokes managed Mini App tabs without instantiating the Browser owner. */
 export function destroyAllManagedMiniAppTabs() {
@@ -7593,6 +7947,13 @@ export function managedMiniAppAttentionSnapshot() {
 export function subscribeManagedMiniAppAttention(listener) {
     managedMiniAppAttentionListeners.add(listener);
     return () => managedMiniAppAttentionListeners.delete(listener);
+}
+/**
+ * Sends the attention snapshot at once and settles when the runtime has it; a Mini App open
+ * awaits it before the page loads. `null` unbinds it.
+ */
+export function setManagedMiniAppAttentionFlush(flush) {
+    managedMiniAppAttentionFlush = flush;
 }
 export async function openEmbeddedBrowserExternally(target) {
     const state = getEmbeddedBrowserManager().getState(target);

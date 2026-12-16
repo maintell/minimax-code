@@ -8,7 +8,7 @@
 import { withProgrammaticResult, } from '@mavis/agent-core/tools';
 import { sanitizeBashSubprocessEnv } from '@mavis/agent-core/bash-subprocess-env';
 import { resolveBashDescription } from '../desktop/local-bash-input.js';
-import { DEFAULT_FOREGROUND_BASH_SOFT_YIELD_MS, MAX_BASH_TIMEOUT_SECONDS, resolveLocalBashTiming, validateBashCommand, withLocalBashTiming, } from '../desktop/local-bash-timing.js';
+import { bashTimeoutMs, DEFAULT_FOREGROUND_BASH_SOFT_YIELD_MS, MAX_BASH_TIMEOUT_SECONDS, resolveLocalBashTiming, validateBashCommand, withLocalBashTiming, } from '../desktop/local-bash-timing.js';
 import { readBashExecutionOutcome } from '../desktop/local-bash-result.js';
 import { copyWithPermissionExecutionPlan, readPermissionExecutionPlan, resolvePermissionBashEnvPolicy, } from '../desktop/permission-execution.js';
 import { withDesktopCompletenessReport } from '../desktop/ptc-result-projection.js';
@@ -32,9 +32,10 @@ export class CoreBashTool {
         this.envPolicy = options.envPolicy;
         this.backgroundAdapter = options.backgroundAdapter;
     }
-    async execute(ctx, input, signal) {
+    async execute(ctx, args, signal) {
         if (signal?.aborted)
             throw new Error('Operation aborted');
+        const input = localBashInput(args);
         let timing;
         let description;
         try {
@@ -120,7 +121,8 @@ export class CoreBashTool {
                     isError: true,
                 };
             }
-            const started = await this.backgroundAdapter.startBackground(ctx, input, signal);
+            // The adapter runs the resolved timeout, so a capped request stays capped.
+            const started = await this.backgroundAdapter.startBackground(ctx, withCommandTimeout(input, timing.commandTimeoutSeconds, permissionExecutionPlan), signal);
             if (started.status !== 'started' || !started.taskId) {
                 const errorMessage = started.errorMessage ?? 'Local background bash failed to start';
                 const text = `<bash_error>${errorMessage}</bash_error>`;
@@ -139,9 +141,7 @@ export class CoreBashTool {
             }), this.options.backgroundCompletion);
         }
         const { run_in_background: _runInBackground, ...rest } = input;
-        const withTimeout = (timeout) => permissionExecutionPlan
-            ? copyWithPermissionExecutionPlan({ ...rest, timeout }, permissionExecutionPlan)
-            : { ...rest, timeout };
+        const withTimeout = (timeout) => withCommandTimeout(rest, timeout, permissionExecutionPlan);
         // A PTC child runs against its program's deadline instead of the ordinary
         // foreground limit; the program reports that decision itself.
         let foregroundTiming = ptcTimeout
@@ -424,7 +424,7 @@ function directForegroundTiming(timeout, maxSeconds) {
 }
 /**
  * Program deadline a PTC Bash child runs against. A foreground call whose own
- * `timeout` (seconds) is longer than the program has left asks Agent Core to
+ * timeout (`timeout_ms`, here in seconds) is longer than the program has left asks Agent Core to
  * extend the program, which owns that rule, its margin and the one-hour cap:
  * a model that gave tools.bash a long timeout but no run_code timeout_ms
  * expects the command to get that long, not to be cut at the program's 120s.
@@ -443,12 +443,33 @@ function ptcBashDeadline(input, deadline, maxSeconds) {
     const extendTo = maxSeconds === undefined ? requested : Math.min(requested, maxSeconds);
     return deadline.extendForTimeout?.(extendTo) ?? deadline.atMs;
 }
+/**
+ * The model's arguments as the input every host path runs with: `timeout_ms`
+ * becomes `timeout` in seconds, the unit of the timing rules, the background
+ * task record and Pi. A `timeout` key in the arguments is dropped: the schema
+ * rejects it, so only a caller that skipped validation can send one, and it
+ * must not be read as seconds. The approved permission plan stays attached.
+ */
+function localBashInput(args) {
+    const { timeout_ms: timeoutMs, timeout: _unvalidated, ...rest } = args;
+    const input = timeoutMs === undefined ? rest : { ...rest, timeout: timeoutMs / 1000 };
+    const plan = readPermissionExecutionPlan(args);
+    return plan ? copyWithPermissionExecutionPlan(input, plan) : input;
+}
+/** The input with the timeout that actually runs; no timeout leaves the key out. */
+function withCommandTimeout(input, timeout, permissionExecutionPlan) {
+    const { timeout: _requested, ...rest } = input;
+    const resolved = timeout === undefined ? rest : { ...rest, timeout };
+    return permissionExecutionPlan
+        ? copyWithPermissionExecutionPlan(resolved, permissionExecutionPlan)
+        : resolved;
+}
 /** States a host maximum that lowered a run_code child's foreground timeout. */
 function withHostTimeoutLimit(result, limitSeconds, requestedSeconds) {
     const asked = requestedSeconds === undefined
         ? "the program's remaining time"
-        : `requested ${requestedSeconds}s`;
-    const text = `${result.text}\n\n[bash timeout: ${asked}; effective ${limitSeconds}s command limit, the most this host allows for one foreground command.]`;
+        : `requested ${bashTimeoutMs(requestedSeconds)}`;
+    const text = `${result.text}\n\n[bash timeout: ${asked}; effective ${bashTimeoutMs(limitSeconds)} command limit, the most this host allows for one foreground command.]`;
     return { ...result, text, content: [{ type: 'text', text }] };
 }
 /**
@@ -481,8 +502,11 @@ function backgroundBashToolResult(taskId, status, details, completion) {
         ? 'The command is still running and was yielded to a managed background task without restarting it.'
         : 'Background Bash task accepted; command startup may still be in progress.';
     const timing = details.timing;
+    const requested = timing?.requestedTimeoutSeconds !== undefined
+        ? ` (requested ${bashTimeoutMs(timing.requestedTimeoutSeconds)})`
+        : '';
     const timingText = timing?.commandTimeoutSeconds !== undefined
-        ? ` Command limit: ${timing.commandTimeoutSeconds}s total; yielding does not reset it.`
+        ? ` Command limit: ${bashTimeoutMs(timing.commandTimeoutSeconds)} total${requested}; yielding does not reset it.`
         : '';
     const purpose = typeof details.description === 'string'
         ? `Purpose: ${limitDesktopHeadTailLines(details.description, {

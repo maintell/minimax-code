@@ -50,6 +50,13 @@ export class MiniAppDevicePermissionGate {
             // Unreachable: checks keep the last known answer (denied when never read).
         }
     }
+    /**
+     * Reads every Mini App in the cache again (the signed-in account changed, so its grants may
+     * have). A read that fails keeps that Mini App's previous snapshot, as `load` does.
+     */
+    async reloadAll() {
+        await Promise.all([...this.enabledDevices.keys()].map((pluginId) => this.load(pluginId)));
+    }
     /** The page's document ended (navigation, crash, rebuild); its grant and in-flight request go. */
     forgetPage(webContentsId) {
         this.microphoneGrants.delete(webContentsId);

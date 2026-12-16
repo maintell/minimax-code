@@ -1,16 +1,12 @@
 import { getInstalledUpdateCache } from "../modules/updater/installed-cache-electron";
-/**
- * 桌面设置 IPC 处理
- * 处理托盘、开机自启动、全局快捷键、通知等设置
- *
- */
 import { resolveShortcutBindings } from "@mavis/shared/keyboard-shortcuts";
 import os from "os";
 import path from "path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { app, globalShortcut, BrowserWindow, shell, dialog, ipcMain } from "electron";
-import { createTray, getTray, destroyTray } from "../modules/tray";
+import { createTray, getTray, destroyTray, refreshTrayMenu } from "../modules/tray";
+import { setupArchonMenu } from "../modules/menu";
 import { toggleArchonMiniChatWindow } from "../windows";
 import { windowManager } from "../windows/manager";
 import { SHORTCUT_KEYS, IPC_CHANNELS } from "../config/constants";
@@ -112,7 +108,6 @@ export function registerGlobalShortcuts() {
 export function unregisterGlobalShortcuts() {
     unregisterCaptureShortcut();
     const globalAccessShortcut = getDesktopConfig().globalAccessShortcut || {};
-    // 遍历所有配置的快捷键值并取消注册
     Object.values(globalAccessShortcut).forEach((shortcutKey) => {
         if (!shortcutKey)
             return;
@@ -232,9 +227,6 @@ export function applyShortcutOverrides(overrides, enabled) {
     }
     return { success: true, overrides };
 }
-/**
- * 设置开机自启动
- */
 function setLoginItemSettings(enabled) {
     app.setLoginItemSettings({
         // Unpackaged dev apps use a per-worktree bundle identity. Registering one
@@ -244,9 +236,6 @@ function setLoginItemSettings(enabled) {
         openAsHidden: false,
     });
 }
-/**
- * 获取开机自启动状态
- */
 function getLoginItemSettings() {
     if (!app.isPackaged)
         return false;
@@ -295,7 +284,6 @@ export const openSystemNotificationSettings = async () => {
  */
 export function initDesktopSettings(options = {}) {
     const config = getDesktopConfig();
-    // 初始化托盘
     if (config.menuBarVisible !== false) {
         createTrayWithLifecycleQuit(options);
     }
@@ -346,9 +334,6 @@ async function showDataDirRollbackNotice(notice) {
         logger.warn('[DataDirGuard] Failed to show data directory rollback notice');
     }
 }
-/**
- * 设置桌面设置 IPC 处理器
- */
 export function setupDesktopSettingsIPC(options = {}) {
     const requestQuit = options.requestQuit;
     if (requestQuit) {
@@ -358,7 +343,6 @@ export function setupDesktopSettingsIPC(options = {}) {
             await requestRendererRelaunch({ requestQuit }, 'data-dir-relocation');
         });
     }
-    // 设置托盘可见性
     ipcMain.handle(IPC_CHANNELS.DESKTOP_SET_TRAY_VISIBLE, (_, visible) => {
         try {
             if (visible) {
@@ -376,11 +360,9 @@ export function setupDesktopSettingsIPC(options = {}) {
             return { success: false, error: String(error) };
         }
     });
-    // 获取托盘可见性
     ipcMain.handle(IPC_CHANNELS.DESKTOP_GET_TRAY_VISIBLE, () => {
         return !!getTray();
     });
-    // 设置开机自启动
     ipcMain.handle(IPC_CHANNELS.DESKTOP_SET_RUN_ON_STARTUP, (_, enabled) => {
         try {
             setLoginItemSettings(enabled);
@@ -393,7 +375,6 @@ export function setupDesktopSettingsIPC(options = {}) {
             return { success: false, error: String(error) };
         }
     });
-    // 获取开机自启动状态
     ipcMain.handle(IPC_CHANNELS.DESKTOP_GET_RUN_ON_STARTUP, () => {
         return getLoginItemSettings();
     });
@@ -447,7 +428,6 @@ export function setupDesktopSettingsIPC(options = {}) {
             return { success: false, error: String(error) };
         }
     });
-    // 快捷键设置
     ipcMain.handle(IPC_CHANNELS.DESKTOP_SET_GLOBAL_ACCESS_SHORTCUT, (_, globalAccessShortcut) => {
         try {
             const currentOverrides = getDesktopConfig().shortcutOverrides || {};
@@ -484,7 +464,6 @@ export function setupDesktopSettingsIPC(options = {}) {
             };
         }
     });
-    // 打开系统通知设置
     ipcMain.handle(IPC_CHANNELS.DESKTOP_OPEN_NOTIFICATION_SETTINGS, async () => {
         try {
             await (0, openSystemNotificationSettings)();
@@ -495,14 +474,26 @@ export function setupDesktopSettingsIPC(options = {}) {
             return { success: false };
         }
     });
-    // 设置语言（需要重启生效）
     ipcMain.handle(IPC_CHANNELS.DESKTOP_SET_LANGUAGE, (_, language) => {
         if (language !== 'en' && language !== 'zh') {
             return { success: false, error: `Unsupported language: ${String(language)}` };
         }
         try {
             setDesktopConfig({ language });
-            return { success: true, requiresRestart: true };
+            process.env.MAVIS_ELECTRON_LOCALE = language;
+            try {
+                setupArchonMenu();
+            }
+            catch (menuError) {
+                logger.warn('[DesktopSettings] Failed to refresh application menu after language change:', menuError);
+            }
+            try {
+                refreshTrayMenu();
+            }
+            catch (trayError) {
+                logger.warn('[DesktopSettings] Failed to refresh tray menu after language change:', trayError);
+            }
+            return { success: true, requiresRestart: false };
         }
         catch (error) {
             return { success: false, error: String(error) };

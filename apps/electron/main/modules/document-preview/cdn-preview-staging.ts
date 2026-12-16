@@ -1,30 +1,9 @@
 import { mkdtemp, open, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-/** Operations assets use the same public CDNs as announcement images in both regions. */
-const CDN_HOSTS = new Set([
-    'cdn.hailuoai.com',
-    'cdn.hailuoai.video',
-    'agent-cdn.minimax.io',
-    'file.cdn.minimax.io',
-    'filecdn.minimax.chat',
-]);
+import { isAllowedPreviewCdnUrl } from "@mavis/shared/document-preview";
+export { isAllowedPreviewCdnUrl };
 export let MAX_CDN_PREVIEW_BYTES = 64 * 1024 * 1024;
-export function isAllowedPreviewCdnUrl(value) {
-    if (typeof value !== 'string' || value.length > 8192)
-        return false;
-    try {
-        const url = new URL(value);
-        return (url.protocol === 'https:' &&
-            !url.username &&
-            !url.password &&
-            !url.port &&
-            CDN_HOSTS.has(url.hostname));
-    }
-    catch {
-        return false;
-    }
-}
 /** No cookies, arbitrary paths or renderer bytes. The source owner releases this private copy. */
 export async function stageCdnPreview(input, request = fetch) {
     const signal = AbortSignal.any([input.signal, AbortSignal.timeout(120000)]);

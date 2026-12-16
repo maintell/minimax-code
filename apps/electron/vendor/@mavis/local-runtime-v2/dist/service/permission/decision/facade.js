@@ -35,14 +35,9 @@ import { applyAskGate } from './ask-gate.js';
 import { evaluateLocalPermissionCheck } from './checkers.js';
 import { expandMavisWholeToolRules } from './mavis-rule-expansion.js';
 import { registerMavisSplitToolCheckers } from './mavis-split-tool-checker.js';
-import { CLASSIFIER_SOURCES, decisionSourceOf, emitDecisionMetrics, engineDecisionSource, fastAllowKind, permissionReasonLogFields, tagDecision, } from './decision-attribution.js';
-import { evaluateNativeDeleteSafety, evaluatePosixTrashSafety, evaluateWindowsHardSafety, needsDeleteRewrite, runtimeCheckerShell, } from './runtime-safety.js';
-import { classifyDenySource, formatTimeoutSuffixSeconds, isOrdinaryFallbackAsk, mapClassifierRecommendation, resolveBoundaryDenial, resolveLocalPolicyAsk, serializeToolInput, } from './verdict-mapping.js';
-function readPermissionPolicyOwner(value) {
-    if (value === undefined || value === 'core')
-        return 'core';
-    return 'engine';
-}
+import { CLASSIFIER_SOURCES, classifierSkipReason, decisionSourceOf, emitDecisionMetrics, engineDecisionSource, fastAllowKind, permissionReasonLogFields, tagDecision, } from './decision-attribution.js';
+import { createSessionShellMemory, evaluateNativeDeleteSafety, evaluatePosixTrashSafety, evaluateWindowsHardSafety, needsDeleteRewrite, runtimeCheckerShell, } from './runtime-safety.js';
+import { bashCommandLogFields, classifyDenySource, createWebFetchPolicyGuard, formatTimeoutSuffixSeconds, isOrdinaryFallbackAsk, mapClassifierRecommendation, normalizeEngineMode, readPermissionPolicyOwner, resolveBoundaryDenial, resolveLocalPolicyVerdict, serializeToolInput, } from './verdict-mapping.js';
 /** A Hook recheck keeps its validated plan's setting; otherwise read the current opt-in. */
 function readNativeDelete(params, config) {
     return params.nativeDeleteSnapshot ?? config.permission?.nativeDelete === true;
@@ -52,25 +47,16 @@ function readCommand(input) {
         return input.command;
     return typeof input.cmd === 'string' ? input.cmd : undefined;
 }
-function bashCommandLogFields(toolName, command) {
-    return toolName === 'bash' && command ? { command } : {};
-}
-function normalizeEngineMode(mode) {
-    if (mode === 'acceptEdits')
-        return 'default';
-    return mode === 'off' ? 'bypassPermissions' : mode;
-}
-// ---------------------------------------------------------------------------
-// Facade
-// ---------------------------------------------------------------------------
 export class LocalPermissionFacade {
     shellResolver;
     deps;
     cloudGateway;
     engine;
     cloudGatewayTimeoutMs;
+    webFetchGuard;
     /** Last `permission.context` written per Session: the local day plus the settings. */
     loggedPermissionContexts = new Map();
+    sessionShells = createSessionShellMemory();
     constructor(deps) {
         this.deps = deps;
         this.cloudGatewayTimeoutMs = deps.cloudGatewayTimeoutMs ?? 60_000;
@@ -79,6 +65,11 @@ export class LocalPermissionFacade {
         this.engine = new PermissionEngine();
         registerDefaultCheckers(this.engine);
         registerMavisSplitToolCheckers(this.engine);
+        this.webFetchGuard =
+            deps.webFetchGuard ??
+                createWebFetchPolicyGuard({
+                    dataDir: () => this.deps.configGetter().dataDir,
+                });
     }
     /** Host-owned Session shell binding; never derived from tool or HTTP input. */
     bindShellResolver(resolve) {
@@ -93,7 +84,9 @@ export class LocalPermissionFacade {
         // shell, so only Bash resolves the binding.
         if (params.toolName !== 'bash')
             return params;
-        return { ...params, trustedShellFamily: await this.shellResolver(params.sessionId) };
+        const trustedShellFamily = await this.shellResolver(params.sessionId);
+        this.sessionShells.remember(params.sessionId, trustedShellFamily);
+        return { ...params, trustedShellFamily };
     }
     /**
      * Decision entrypoint. Consumed by routes and the pi-turn-runner
@@ -170,7 +163,7 @@ export class LocalPermissionFacade {
                 toolName: params.toolName,
                 input: params.input,
                 ...(verdict.rewrittenInput ? { rewrittenInput: verdict.rewrittenInput } : {}),
-                shell: params.trustedShellFamily ?? this.deps.shellFamily ?? 'unknown',
+                shell: this.sessionShells.resolve(params, Boolean(this.shellResolver), () => this.deps.shellFamily, this.deps.platform ?? process.platform),
                 context: {
                     workingDirectory: await this.resolveWorkingDirectory(params.sessionId, params.agentName),
                     homeDir: homedir(),
@@ -241,10 +234,14 @@ export class LocalPermissionFacade {
         }, 'boundary_deny');
     }
     runtimeSafetyDeps() {
+        const { deps } = this;
         return {
-            configGetter: this.deps.configGetter,
-            shellFamily: this.deps.shellFamily,
-            trashRuntimeProbe: this.deps.trashRuntimeProbe,
+            configGetter: deps.configGetter,
+            get shellFamily() {
+                return deps.shellFamily;
+            },
+            isShuttingDown: deps.isShuttingDown,
+            trashRuntimeProbe: deps.trashRuntimeProbe,
             resolveExplicitWorkspaceDirectory: (sessionId, agentName) => this.resolveExplicitWorkspaceDirectory(sessionId, agentName),
             resolveWorkingDirectory: (sessionId, agentName) => this.resolveWorkingDirectory(sessionId, agentName),
         };
@@ -329,7 +326,7 @@ export class LocalPermissionFacade {
             additionalWorkspaceDirs: params.trustedAdditionalWorkingPaths,
             platform,
             skipWindowsHardSafetyChecks: this.skipsWindowsHardSafety(platform),
-            ...runtimeCheckerShell(this.deps.shellFamily, params, nativeDelete),
+            ...runtimeCheckerShell(() => this.deps.shellFamily, params, nativeDelete),
         });
         const boundaryDenial = resolveBoundaryDenial({
             params,
@@ -402,20 +399,18 @@ export class LocalPermissionFacade {
     }
     async resolveEngineDecision(input) {
         const { params, decision, localHardCheck, rules, askPolicy, workingDirectory, localeHint, policyOwner, } = input;
-        // policy deny (sensitive credential path) under default/auto — demote
-        // allow → ask so the LLM gate / user can authorize. Under
-        // bypassPermissions we skip this branch so the engine's allow stays
-        // allow (matches "始终允许" semantics).
-        //
-        // Exception: when the user has a persisted allow rule that matches this
-        // tool call (either via the engine's rule match or the local rule store's
-        // content-specific matching — e.g. web_fetch(*)), the user has explicitly
-        // authorized this tool; overriding it back to ask would make the stored
-        // rule ineffective and cause repeated permission popups on every call
-        // despite the user clicking "Always allow".
-        const policyAsk = resolveLocalPolicyAsk({ askPolicy, localHardCheck, decision, rules, params });
-        if (policyAsk)
-            return tagDecision(policyAsk, 'local_policy');
+        // Local-policy checks (`web_fetch`, `website_deploy`, sensitive credential
+        // paths); see `resolveLocalPolicyVerdict` for rule and `auto` handling.
+        const policyVerdict = await resolveLocalPolicyVerdict({
+            askPolicy,
+            localHardCheck,
+            decision,
+            rules,
+            params,
+            webFetchGuard: this.webFetchGuard,
+        });
+        if (policyVerdict)
+            return tagDecision(policyVerdict.verdict, policyVerdict.source);
         // ALLOW / DENY — return as-is, render reason from structured DecisionReason.
         const source = engineDecisionSource(decision);
         if (decision.behavior === 'allow') {
@@ -537,7 +532,7 @@ export class LocalPermissionFacade {
             agentName: params.agentName,
             sessionId: params.sessionId,
             platform: snapshot.platform,
-            shellFamily: params.trustedShellFamily ?? this.deps.shellFamily ?? 'unknown',
+            shellFamily: this.sessionShells.resolve(params, Boolean(this.shellResolver), () => this.deps.shellFamily, snapshot.platform),
         });
     }
     /**
@@ -590,7 +585,10 @@ export class LocalPermissionFacade {
         // Bearer token resolver). Pure local dev daemons + tests fall through to
         // ask so they don't hang on a real HTTP call.
         if (decision.skipAutoClassifier || !shouldUseCloudClassify()) {
-            logClassifierDecision('skipped', 'ask', decision.skipAutoClassifier ? 'policy' : 'unavailable');
+            logClassifierDecision('skipped', 'ask', classifierSkipReason({
+                policySkip: decision.skipAutoClassifier === true,
+                accountOnHold: this.deps.accountOnHold?.() === true,
+            }));
             return baseAsk;
         }
         const conversationContext = await this.buildConversationContext(params.sessionId, params.latestUserMessages, params.recentMessages);
@@ -693,6 +691,7 @@ export class LocalPermissionFacade {
         });
     }
     async clearPluginHookSessionPermissions(sessionId) {
+        this.sessionShells.forget(sessionId);
         const store = this.deps.pluginHookPermissionStore;
         if (!store)
             throw new Error('Plugin Hook permission owner is unavailable.');
@@ -708,9 +707,6 @@ export class LocalPermissionFacade {
             cwd,
         });
     }
-    // -------------------------------------------------------------------------
-    // Helpers
-    // -------------------------------------------------------------------------
     /** Built-in skill assets may be read without granting access to private runtime state. */
     resolveSandboxAllowPaths(toolName, workingDirectory, agentName) {
         // Read-only tool set parity with `READ_ONLY_TOOLS`

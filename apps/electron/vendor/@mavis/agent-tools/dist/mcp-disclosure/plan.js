@@ -100,6 +100,7 @@ export function planMcpDisclosure(input) {
             isCandidate,
             gatewaysExposed,
             maxSchemaTextLen,
+            ...(input.disabledSkillNames ? { disabledSkillNames: input.disabledSkillNames } : {}),
             stats: (deferred) => stats(deferred, deferred.length),
         });
         if ('plan' in continued)
@@ -122,7 +123,7 @@ export function planMcpDisclosure(input) {
         : undefined;
     const deferredEntries = entries.filter(({ tool, source }) => explicitlyDeferred(tool) ||
         (automaticallyDefer && source === 'configured' && tool.def.loading !== 'default'));
-    const plan = freshPlan(entries, deferredEntries, maxSchemaTextLen, stats);
+    const plan = freshPlan(entries, deferredEntries, maxSchemaTextLen, input.disabledSkillNames, stats);
     const decided = autoDecision ? { ...plan, autoDecision, thresholdTokens } : plan;
     if (!windowInput) {
         // Tool Search is off for this Turn: nothing deviates, earlier notices are withdrawn.
@@ -133,18 +134,22 @@ export function planMcpDisclosure(input) {
         entries,
         isCandidate,
         gatewaysExposed,
+        ...(input.disabledSkillNames ? { disabledSkillNames: input.disabledSkillNames } : {}),
         fingerprint,
         ...(reset ? { reset } : {}),
     });
     const notice = toolAvailabilityNotice(windowInput.told, started.deviation, [], entries);
     return { ...decided, window: started, ...(notice ? { availability: notice } : {}) };
 }
-function freshPlan(entries, deferredEntries, maxSchemaTextLen, stats) {
+function freshPlan(entries, deferredEntries, maxSchemaTextLen, disabledSkillNames, stats) {
     if (deferredEntries.length === 0) {
         return { deferred: false, inlineTools: entries.map(({ tool }) => tool) };
     }
     const deferredRegistry = new Map(deferredEntries.map(({ tool }) => [tool.def.name, tool]));
-    const index = buildOrReuseIndex(deferredEntries, { maxSchemaTextLen });
+    const index = buildOrReuseIndex(deferredEntries, {
+        maxSchemaTextLen,
+        ...(disabledSkillNames ? { disabledSkillNames } : {}),
+    });
     return {
         deferred: true,
         inlineTools: entries

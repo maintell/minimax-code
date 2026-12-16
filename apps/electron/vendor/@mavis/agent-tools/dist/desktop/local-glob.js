@@ -41,6 +41,7 @@ import { bindTool } from '@mavis/agent-core/tools';
 import { CoreGlobTool } from '../core-tools/glob-tool.js';
 import { LocalGlobToolDef } from './builtin-defs.js';
 import { localCoreToolHost } from './local-core-tool-host.js';
+import { resolveDesktopPrivateRuntimeRoots } from './local-grep.js';
 export { buildGlobArgs, splitAbsoluteGlob } from '../core-tools/glob-tool.js';
 let LocalGlobTool = (() => {
     let _classDecorators = [bindTool(LocalGlobToolDef)];
@@ -57,10 +58,12 @@ let LocalGlobTool = (() => {
             if (_metadata) Object.defineProperty(_classThis, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
             __runInitializers(_classThis, _classExtraInitializers);
         }
-        constructor(workspaceRoot, 
-        /** Runner overrides (byte cap / timeouts) — used by tests; production uses defaults. */
-        rgOptions = {}) {
-            super(workspaceRoot, localCoreToolHost, { rgOptions });
+        constructor(workspaceRoot, options = {}) {
+            const { privateRuntimeRoots, ...rgOptions } = options;
+            super(workspaceRoot, localCoreToolHost, {
+                rgOptions,
+                privateRuntimeRoots: resolveDesktopPrivateRuntimeRoots(privateRuntimeRoots),
+            });
         }
     };
     return LocalGlobTool = _classThis;

@@ -1,3 +1,4 @@
+import { createAccountHoldBashShimResolver } from '../process/account-hold-shim.js';
 import { DatabaseClient } from './client.js';
 import { openBunnyStoreLazily } from './bunny-store-open.js';
 import { createDatabaseBackupIfPending, pruneSupersededDatabaseBackups, } from './backup.js';
@@ -397,6 +398,14 @@ function reportDatabaseMigration(observer, phase, startedAtEpochMs, pendingMigra
 }
 /** Completes legacy layout migration before opening the authoritative V2 database. */
 export async function initializeRuntimeStorage(options) {
+    // Background bash here and the foreground Bash tool (through the returned
+    // field) share this one resolver, so both read the same state.
+    const accountHoldBashShimDir = options.readAccountHold
+        ? createAccountHoldBashShimDirResolver({
+            dataDir: options.dataDir,
+            readHold: options.readAccountHold,
+        })
+        : undefined;
     const measure = (stage, run) => {
         const started = Date.now();
         try {
@@ -435,7 +444,8 @@ export async function initializeRuntimeStorage(options) {
             bunnyStore,
             initialization,
             layoutMigration,
-            resolveBashEnvPolicy: (nativeDelete) => resolveAgentBashEnvPolicy(options.dataDir, process.platform, nativeDelete),
+            accountHoldBashShimDir,
+            resolveBashEnvPolicy: (nativeDelete) => resolveAgentBashEnvPolicy(options.dataDir, process.platform, nativeDelete, accountHoldBashShimDir),
         };
     }
     catch (error) {
@@ -450,5 +460,14 @@ export async function initializeRuntimeStorage(options) {
     finally {
         options.stageTimings.db_initialize_ms = Math.max(0, Date.now() - started);
     }
+}
+/**
+ * 封控期 mcode-tools 替身目录的来源。放在 infra/db 这一层是为了让 `runtime.ts` 拿到它：
+ * 组合根只能直接依赖 `infra/db/*`，不能直接 import `infra/process/*`。
+ *
+ * 前台 Bash 工具和后台 bash 共用同一个 resolver，所以两处读的是同一份状态。
+ */
+function createAccountHoldBashShimDirResolver(input) {
+    return createAccountHoldBashShimResolver({ dataDir: input.dataDir, readHold: input.readHold });
 }
 //# sourceMappingURL=initialize.js.map

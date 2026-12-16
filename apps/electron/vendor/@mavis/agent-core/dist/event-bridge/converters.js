@@ -16,7 +16,6 @@ import { ProtocolErrorCode } from '@mavis/protocol';
 import { applyRespDataTransform } from './resp-data.js';
 import { sanitizeToolCallForDisplay } from './display-sanitize.js';
 import { MsgType, Role, RespDataType, ToolCallStatus, } from '../protocol/agent-message.js';
-/** Wrap a `RespData` envelope in a `stream.resp` runtime event. */
 export function buildStreamRespEvent(input) {
     return {
         schema: RUNTIME_EVENT_SCHEMA,
@@ -71,7 +70,6 @@ function buildCompletedRespData(input) {
     };
     return { type: RespDataType.AgentMessage, agent_message: msg };
 }
-// ─── Tool-call status mapping ───────────────────────────────────────────
 /**
  * Map pi tool-execution lifecycle to the legacy `ToolCallStatus`
  * tri-state. `started` → 1, `completed` → 2, `failed` → 3.
@@ -206,7 +204,6 @@ export function extractDeltaUpdate(raw) {
     }
     return undefined;
 }
-// ─── pi AgentMessage extraction ─────────────────────────────────────────
 /**
  * Pull the visible text concatenation out of a pi assistant `AgentMessage`.
  * pi stores content as an array of `{ type: 'text' | 'thinking' | 'toolCall' }`
@@ -249,7 +246,6 @@ export function extractAssistantThinking(message) {
     })
         .join('');
 }
-/** Extract `RuntimeToolCall[]` from a pi assistant message's content blocks. */
 export function extractAssistantToolCalls(message) {
     if (!message || typeof message !== 'object')
         return [];
@@ -279,14 +275,12 @@ export function extractAssistantToolCalls(message) {
         ];
     });
 }
-/** True when a pi assistant message reports `stopReason === 'error'`. */
 export function isAssistantError(message) {
     if (!message || typeof message !== 'object')
         return false;
     const m = message;
     return m.role === 'assistant' && m.stopReason === 'error';
 }
-/** Extract `errorMessage` from a pi assistant message, if any. */
 export function extractAssistantErrorMessage(message) {
     if (!message || typeof message !== 'object')
         return undefined;
@@ -358,7 +352,6 @@ export function extractAssistantUsage(message, contextWindow) {
         ...(cacheWrite > 0 ? { cache_write: cacheWrite } : {}),
     };
 }
-/** Build the `text_delta` chunk frame. */
 export function buildTextDeltaChunk(ctx) {
     return buildStreamRespEvent({
         sessionId: ctx.sessionId,
@@ -374,7 +367,6 @@ export function buildTextDeltaChunk(ctx) {
         }),
     });
 }
-/** Build the `thinking_delta` chunk frame. */
 export function buildThinkingDeltaChunk(ctx) {
     return buildStreamRespEvent({
         sessionId: ctx.sessionId,
@@ -461,7 +453,6 @@ export async function buildCompletedAssistantMessage(input, respDataTransform) {
         respData,
     });
 }
-/** Build the initial `session.status running` frame for a turn. */
 export function buildRunningSessionStatusEvent(input) {
     return {
         schema: RUNTIME_EVENT_SCHEMA,
@@ -472,7 +463,6 @@ export function buildRunningSessionStatusEvent(input) {
         payload: { status: RuntimeEventStatus.RUNNING },
     };
 }
-/** Build the terminal `session.status completed` frame. */
 export function buildCompletedTerminalStatusEvent(input) {
     return {
         schema: RUNTIME_EVENT_SCHEMA,
@@ -487,7 +477,6 @@ export function buildCompletedTerminalStatusEvent(input) {
         },
     };
 }
-/** Build the terminal `session.status aborted` frame. */
 export function buildAbortedTerminalStatusEvent(input) {
     return {
         schema: RUNTIME_EVENT_SCHEMA,
@@ -502,7 +491,6 @@ export function buildAbortedTerminalStatusEvent(input) {
         },
     };
 }
-/** Build the terminal `session.status failed` frame. */
 export function buildFailedTerminalStatusEvent(input) {
     const stopReason = {
         type: RuntimeStopReasonType.ERROR,

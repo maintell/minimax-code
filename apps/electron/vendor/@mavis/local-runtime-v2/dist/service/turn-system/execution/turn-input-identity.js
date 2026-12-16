@@ -1,5 +1,6 @@
+import { isOrdinaryQuestionnaireResponseOrigin } from '@mavis/shared/questionnaire';
 import { digestSafetyInput } from '../../content-safety/index.js';
-import { isUserAuthoredSource, isUserAuthoredTurnSource } from './message-query-authorship.js';
+import { isUserAuthoredSource, isUserAuthoredTurnSource, resolveGenuineUserQueryText, } from './message-query-authorship.js';
 export function digestTurnInput(input, clientIntent) {
     const identity = clientIntent === undefined ? input : { input, clientIntent };
     return digestSafetyInput(identity);
@@ -29,6 +30,8 @@ export function admissionInput(input, values) {
 }
 function admissionBase(input, values) {
     const foreground = isForegroundTurn(input);
+    const provenance = isQueueSubmission(input) ? input.ingress.provenance : input.provenance;
+    const continuedFromTurnId = continuationOriginOf(provenance);
     return {
         sessionId: input.sessionId,
         turnId: values.turnId,
@@ -36,7 +39,8 @@ function admissionBase(input, values) {
         inputDigest: digestTurnInput(input.input, input.clientIntent),
         inputMetadata: {
             ...metadata(input.input),
-            source: isQueueSubmission(input) ? input.ingress.provenance.source : input.provenance.source,
+            source: provenance.source,
+            ...(continuedFromTurnId ? { continuedFromTurnId } : {}),
         },
         candidateCreatedAtMs: values.candidateCreatedAtMs,
         ...genuineUserAdmission(input),
@@ -46,6 +50,28 @@ function admissionBase(input, values) {
         ...(values.bypassPriorityFence ? { bypassPriorityFence: true } : {}),
         ...(values.bypassSessionMutation ? { bypassSessionMutation: true } : {}),
     };
+}
+const CONTINUATION_CHAIN_SOURCES = new Set([
+    'turn-continuation',
+    'background-task',
+    'questionnaire',
+]);
+function readContinuedFromTurnId(value) {
+    if (!value || typeof value !== 'object' || Array.isArray(value))
+        return undefined;
+    const origin = value['continuedFromTurnId'];
+    return typeof origin === 'string' && origin.length > 0 ? origin : undefined;
+}
+function continuationOriginOf(provenance) {
+    const nested = provenance.sourceContext?.['origin'];
+    const isRequeuedQuestionnaire = provenance.source === 'api' && isOrdinaryQuestionnaireResponseOrigin(nested);
+    if (!CONTINUATION_CHAIN_SOURCES.has(provenance.source) && !isRequeuedQuestionnaire) {
+        return undefined;
+    }
+    const direct = provenance.sourceContext?.['continuedFromTurnId'];
+    if (typeof direct === 'string' && direct.length > 0)
+        return direct;
+    return readContinuedFromTurnId(nested);
 }
 function queueAdmissionPriority(input, candidateCreatedAtMs) {
     if (input.queueSelection === 'exact') {
@@ -165,7 +191,14 @@ function commonHostRequest(input) {
                                 ? { quotedMessage: member.message.quotedMessage }
                                 : {}),
                         },
-                        genuineUserQueryText: member.message.displayContent ?? member.message.content,
+                        genuineUserQueryText: resolveGenuineUserQueryText({
+                            input: { text: member.message.content },
+                            provenance: member.provenance,
+                            delivery: {
+                                hideUserMessage: member.message.hideUserMessage,
+                                displayContent: member.message.displayContent,
+                            },
+                        }),
                         userMessageId: member.userMessageId,
                         messageKey: member.messageKey,
                         createdAt: member.createdAt,

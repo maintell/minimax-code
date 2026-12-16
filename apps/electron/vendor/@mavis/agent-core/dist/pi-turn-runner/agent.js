@@ -261,6 +261,11 @@ async function startAgent(agent, turn, startMode, emit) {
  * `messageDelta` exactly like a tool batch result.
  */
 async function resumePendingToolCalls(agent, turn, emit) {
+    if (!(await executePendingToolCallsBatch(agent, turn, emit)))
+        return;
+    await agent.continue();
+}
+async function executePendingToolCallsBatch(agent, turn, emit) {
     const { assistant, pending, settled } = pendingToolCalls(agent.state.messages);
     const anchor = turn.input.resumeAssistantMessageId;
     if (anchor) {
@@ -276,7 +281,7 @@ async function resumePendingToolCalls(agent, turn, emit) {
     const toolResults = [];
     for (const toolCall of pending) {
         if (turn.input.signal?.aborted)
-            return;
+            return false;
         const outcome = await executeToolCall(context, assistant, toolCall, config, turn.input.signal, emit);
         const message = toolResultMessage(outcome);
         agent.state.messages.push(message);
@@ -286,9 +291,7 @@ async function resumePendingToolCalls(agent, turn, emit) {
         toolResults.push(message);
     }
     await emit({ type: 'turn_end', message: assistant, toolResults });
-    if (turn.input.signal?.aborted || stopsAgent(outcomes))
-        return;
-    await agent.continue();
+    return !turn.input.signal?.aborted && !stopsAgent(outcomes);
 }
 const INTERRUPTED_TOOL_CALL_CODE = 'TOOL_CALL_INTERRUPTED_BY_RUN_RESTART';
 const INTERRUPTED_TOOL_CALL_MESSAGE = 'This tool call was interrupted because the run executing it stopped (instance restart or failure). Its result is unknown and it may already have had side effects. Do not replay it automatically; check the current state first when the outcome matters.';
@@ -302,6 +305,11 @@ const INTERRUPTED_TOOL_CALL_MESSAGE = 'This tool call was interrupted because th
  * `messageDelta` exactly like a tool batch result.
  */
 async function settleInterruptedToolCalls(agent, turn, emit) {
+    if (!(await settleInterruptedToolCallsBatch(agent, turn, emit)))
+        return;
+    await agent.continue();
+}
+async function settleInterruptedToolCallsBatch(agent, turn, emit) {
     const { assistant, pending, settled } = pendingToolCalls(agent.state.messages);
     const anchor = turn.input.resumeAssistantMessageId;
     if (anchor) {
@@ -310,7 +318,7 @@ async function settleInterruptedToolCalls(agent, turn, emit) {
     const toolResults = [];
     for (const toolCall of pending) {
         if (turn.input.signal?.aborted)
-            return;
+            return false;
         const result = {
             content: [{ type: 'text', text: INTERRUPTED_TOOL_CALL_MESSAGE }],
             details: { interrupted: { code: INTERRUPTED_TOOL_CALL_CODE, outcome_unknown: true } },
@@ -339,9 +347,7 @@ async function settleInterruptedToolCalls(agent, turn, emit) {
         toolResults.push(message);
     }
     await emit({ type: 'turn_end', message: assistant, toolResults });
-    if (turn.input.signal?.aborted)
-        return;
-    await agent.continue();
+    return !turn.input.signal?.aborted;
 }
 function pendingToolCalls(messages) {
     let index = messages.length - 1;

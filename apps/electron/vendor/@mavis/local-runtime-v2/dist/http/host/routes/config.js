@@ -1,6 +1,6 @@
 import { getConfig, resolveBetaFeature, resolveEffectivePtc } from '@mavis/config';
 import { json, readFirstString, readJsonBody, sanitizeConfig, sanitizeProviderConfig, splitModelId, } from '../../../infra/transport/host-http.js';
-import { buildPermissionModeOptionsResponse, emitPermissionModeChangeMetric, isLocalPermissionModeString, normalizePermissionModeConfigBody, readLocalPermissionMode, } from '../../../service/permission/index.js';
+import { ACCOUNT_ON_HOLD_PERMISSION_MODE_CODE, ACCOUNT_ON_HOLD_PERMISSION_MODE_MESSAGE, buildPermissionModeOptionsResponse, emitPermissionModeChangeMetric, isLocalPermissionModeString, normalizePermissionModeConfigBody, readLocalPermissionMode, } from '../../../service/permission/index.js';
 import { listLocalRuntimeModels } from '../host-support.js';
 import { isPeekEnabled } from '../../../service/turn-system/index.js';
 /**
@@ -58,8 +58,9 @@ function handleLocalConfigGet(deps) {
 }
 /** The body GET and PUT share. `beta.ptc` is the effective value, the one new Sessions take. */
 function localConfigBody(deps, config) {
-    const { explicitPtc, ...publicConfig } = config;
+    const { explicitPtc, ptcSurfaceDefault, ...publicConfig } = config;
     void explicitPtc;
+    void ptcSurfaceDefault;
     const ptc = resolveEffectivePtc(config);
     return {
         ...sanitizeConfig(publicConfig),
@@ -108,33 +109,55 @@ async function handlePtcRemoteApply(deps, request) {
 async function handleLocalConfigPut(deps, request) {
     try {
         const body = normalizePermissionModeConfigBody(await readJsonBody(request));
-        const previousConfig = deps.configGetter();
-        const previousPermissionMode = previousConfig.permissionMode;
-        const { config } = await deps.configUpdater(body);
-        if (deps.permissionSeedRunner) {
-            try {
-                await deps.permissionSeedRunner(body);
-            }
-            catch {
-                // Best-effort.
-            }
+        // 带权限模式的写入整段排队，和 writer 路径按到达顺序生效；
+        // 不带 permissionMode 的配置写入不排队，不会被一次等封控复查的写入挡住。
+        const apply = () => applyLocalConfigPut(deps, body);
+        if (readRequestedPermissionMode(body) !== undefined && deps.serializePermissionModeUpdate) {
+            return await deps.serializePermissionModeUpdate(apply);
         }
-        const requestedPermissionMode = readRequestedPermissionMode(body);
-        if (requestedPermissionMode &&
-            requestedPermissionMode !== previousPermissionMode &&
-            config.permissionMode === requestedPermissionMode) {
-            emitPermissionModeChangeMetric(deps.metricsClient, readLocalPermissionMode(previousPermissionMode), readLocalPermissionMode(requestedPermissionMode));
-            deps.publishGlobalEvent?.({
-                type: 'config.permission_mode.changed',
-                payload: { permissionMode: requestedPermissionMode },
-            });
-        }
-        return json({ success: true, ...localConfigBody(deps, config) });
+        return await apply();
     }
     catch (err) {
         const message = err instanceof Error ? err.message : String(err);
         return json({ success: false, error: message }, { status: 400 });
     }
+}
+/**
+ * 封控检查 → 读旧值 → configUpdater → permissionSeedRunner → 指标和事件。
+ * 带 permissionMode 时这整段在权限模式队列里执行，避免并发的另一次切换插到中间，
+ * 让「先发的请求覆盖后发的」不再发生。响应和直接执行时完全一样。
+ */
+async function applyLocalConfigPut(deps, body) {
+    // 封控期切到智能授权直接报错，配置不变；切到其他模式照常，也不触发复查。
+    if (readRequestedPermissionMode(body) === 'auto' && (await deps.accountOnHold?.()) === true) {
+        return json({
+            success: false,
+            error: ACCOUNT_ON_HOLD_PERMISSION_MODE_MESSAGE,
+            code: ACCOUNT_ON_HOLD_PERMISSION_MODE_CODE,
+        }, { status: 400 });
+    }
+    const previousConfig = deps.configGetter();
+    const previousPermissionMode = previousConfig.permissionMode;
+    const { config } = await deps.configUpdater(body);
+    if (deps.permissionSeedRunner) {
+        try {
+            await deps.permissionSeedRunner(body);
+        }
+        catch {
+            // Best-effort.
+        }
+    }
+    const requestedPermissionMode = readRequestedPermissionMode(body);
+    if (requestedPermissionMode &&
+        requestedPermissionMode !== previousPermissionMode &&
+        config.permissionMode === requestedPermissionMode) {
+        emitPermissionModeChangeMetric(deps.metricsClient, readLocalPermissionMode(previousPermissionMode), readLocalPermissionMode(requestedPermissionMode));
+        deps.publishGlobalEvent?.({
+            type: 'config.permission_mode.changed',
+            payload: { permissionMode: requestedPermissionMode },
+        });
+    }
+    return json({ success: true, ...localConfigBody(deps, config) });
 }
 function readRequestedPermissionMode(body) {
     const candidate = body.field === 'permissionMode' && Object.prototype.hasOwnProperty.call(body, 'set')

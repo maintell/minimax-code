@@ -1,5 +1,5 @@
 import { projectConversationRootPredicate } from '../../sessions/repo/filters.js';
-import { and, eq, exists as sqlExists, isNull, ne, notInArray, or, sql, } from 'drizzle-orm';
+import { and, eq, inArray, isNull, ne, notInArray, or, sql, } from 'drizzle-orm';
 import { explicitWorkspaceProjectPredicate } from '../repo/activity.js';
 import { sessions as s, sessionAgentState as a } from '../../../../infra/db/schema/sessions.js';
 import { projects as p } from '../../../../infra/db/schema/projects.js';
@@ -32,12 +32,16 @@ export function eligible(includeHiddenProject = false, internalRootIds = [], inc
  * ones. The sidebar query and the Session repository (which lists a returning project first)
  * share it; `excludedSessionId` asks how it stood before that Session was created.
  */
-export function listedProjectPredicate(db, { internalRootIds, query, excludedSessionId, }) {
-    const hasEligibleSession = (includeArchived) => sqlExists(db
-        .select({ id: s.sessionId })
-        .from(s)
-        .where(and(eq(s.projectId, p.projectId), excludedSessionId === undefined ? undefined : ne(s.sessionId, excludedSessionId), eligible(false, internalRootIds, includeArchived, query), ordinarySidebarSession))
-        .limit(1));
+export function listedProjectPredicate(db, { internalRootIds, query, excludedSessionId, projectId, }) {
+    // 一次求出有匹配会话的项目。单项目的重新列出检查直接限定项目 ID。
+    const hasEligibleSession = (includeArchived) => {
+        const candidates = db
+            .select({ id: s.projectId })
+            .from(s)
+            .innerJoin(p, eq(p.projectId, s.projectId))
+            .where(and(projectId === undefined ? undefined : eq(s.projectId, projectId), excludedSessionId === undefined ? undefined : ne(s.sessionId, excludedSessionId), eligible(false, internalRootIds, includeArchived, query), ordinarySidebarSession));
+        return inArray(p.projectId, projectId === undefined ? candidates : candidates.limit(1));
+    };
     return or(hasEligibleSession(false), and(eq(p.projectKind, 'workspace'), hasEligibleSession(true)), explicitWorkspaceProjectPredicate);
 }
 export function sidebarProjectPredicate(q, includePinnedProject = false) {

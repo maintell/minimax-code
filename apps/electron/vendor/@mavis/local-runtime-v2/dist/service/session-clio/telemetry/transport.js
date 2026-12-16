@@ -4,6 +4,49 @@ const DEFAULT_REQUEST_TIMEOUT_MS = 10_000;
 const DEFAULT_CLIO_REQUEST_TIMEOUT_MS = 30_000;
 const MAX_CLIO_REQUEST_TIMEOUT_MS = 120_000;
 const CLIO_SLOW_UPLINK_FLOOR_BYTES_PER_SEC = 8 * 1024;
+/** How much of a rejected response body may reach a log line or the durable outbox. */
+const MAX_CLIO_HTTP_ERROR_SNIPPET_CHARS = 200;
+/** Appended when the body was cut, so a reader never mistakes the prefix for all of it. */
+const CLIO_HTTP_ERROR_TRUNCATION_MARKER = '…[truncated]';
+/**
+ * Key names whose value must never reach a log line. A gateway error body routinely echoes
+ * the request headers or the rejected payload back to the caller, so a plain truncation still
+ * leaks whatever credential happened to sit near the front.
+ */
+const SENSITIVE_KEY_PATTERN = 'access[_-]?token|refresh[_-]?token|id[_-]?token|token|api[_-]?key|apikey|client[_-]?secret|secret|password|passwd|pwd|authorization|auth|cookie|session[_-]?id|signature|sig';
+/** The same names with their separators flattened, to compare a whole JSON key against. */
+const SENSITIVE_KEY_NAMES = new Set(SENSITIVE_KEY_PATTERN.split('|').map((name) => name.replaceAll('[_-]?', '')));
+/**
+ * A compound key that ends in one of these names a credential as well, so `x-api-key`,
+ * `set-cookie` and `accessToken` are matched once case and separators are flattened.
+ */
+const SENSITIVE_KEY_SUFFIXES = [
+    'token',
+    'secret',
+    'password',
+    'passwd',
+    'cookie',
+    'apikey',
+    'auth',
+];
+/**
+ * A quoted value after a credential-named key, in a JSON body, in a header dump, and inside a
+ * JSON string where those quotes are escaped. The whole value goes, spaces and `;` included.
+ */
+const SENSITIVE_QUOTED_VALUE_PATTERN = new RegExp(String.raw `(\b(?:${SENSITIVE_KEY_PATTERN})\b\\*"?\s*[:=]\s*\\*")(?:[^"\\]|\\.)*(\\*)"`, 'giu');
+/** A value whose opening quote never closes — a body cut mid-value — goes to its end. */
+const SENSITIVE_UNTERMINATED_QUOTED_PATTERN = new RegExp(String.raw `(\b(?:${SENSITIVE_KEY_PATTERN})\b\\*"?\s*[:=]\s*\\*")(?:[^"\\]|\\.)*$`, 'giu');
+/**
+ * An unquoted value after a credential-named key: everything up to the next `,`, `}`, `&` or
+ * the end, so a password with spaces and a cookie header carrying several pairs go whole.
+ */
+const SENSITIVE_BARE_VALUE_PATTERN = new RegExp(String.raw `(\b(?:${SENSITIVE_KEY_PATTERN})\b\\*"?\s*[:=]\s*)(?!\\*")([^,}&]+)`, 'giu');
+const AUTHORIZATION_SCHEME_PATTERN = /\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]+/giu;
+/** A JWT is a credential even where no key name precedes it. */
+const JWT_PATTERN = /\beyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}/gu;
+const EMAIL_PATTERN = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/gu;
+/** Opaque secrets and identifiers long enough that no prose word matches. */
+const OPAQUE_TOKEN_PATTERN = /\b[A-Za-z0-9_-]{24,}\b/gu;
 /**
  * Makes one attempt to upload a serialized eval request. Every transport/protocol
  * failure is fail-open: it is logged, counted and returned, never thrown.
@@ -110,14 +153,35 @@ export async function uploadLocalClioSteps(input) {
         });
     }
     catch (error) {
-        return {
+        return logClioFailure(input.sessionId, {
             status: 'failed',
             retryable: true,
+            // The request never reached the server: nothing was refused, so nothing is spent.
+            serverRejected: false,
             reason: `transport:${error instanceof Error ? error.message : String(error)}`,
-        };
+        });
     }
     const responseText = await readClioResponseText(response);
-    return classifyClioResponse(response, responseText);
+    return logClioFailure(input.sessionId, classifyClioResponse(response, responseText));
+}
+/**
+ * Logs every failed Clio upload with the server's status and its sanitized body.
+ *
+ * Only this layer sees the raw response, and a rejection that never reaches a log line cannot
+ * be explained afterwards: a status code says that the server refused, never what it refused.
+ */
+function logClioFailure(sessionId, outcome) {
+    if (outcome.status !== 'failed')
+        return outcome;
+    logger.warn({
+        sessionId,
+        retryable: outcome.retryable,
+        serverRejected: outcome.serverRejected,
+        reason: outcome.reason,
+        ...(outcome.httpStatus !== undefined ? { status: outcome.httpStatus } : {}),
+        ...(outcome.responseBody ? { responseBody: outcome.responseBody } : {}),
+    }, '[eval-capture] session clio upload failed');
+    return outcome;
 }
 function resolveClioRequestTimeoutMs(body, options) {
     const explicit = options.clio?.requestTimeoutMs;
@@ -136,23 +200,129 @@ async function readClioResponseText(response) {
         return '';
     }
 }
+/**
+ * Reduces a rejected response body to something safe to log and to keep in the outbox.
+ *
+ * A body that parses as JSON is redacted by structure, so the whole value of a
+ * credential-named key goes even when it carries spaces, `;` or escaped quotes; anything else
+ * falls back to text rules covering the same shapes. What remains is cut to a short prefix:
+ * a gateway may echo the rejected payload — real conversation content — back in its error body.
+ */
+function sanitizeClioResponseBody(responseText) {
+    const normalized = responseText
+        .replace(/[\r\n\t]+/gu, ' ')
+        .replace(/\s{2,}/gu, ' ')
+        .trim();
+    if (!normalized)
+        return '';
+    const redacted = (redactJsonSensitiveValues(normalized) ?? normalized)
+        .replace(AUTHORIZATION_SCHEME_PATTERN, '$1 [redacted]')
+        .replace(JWT_PATTERN, '[redacted-jwt]')
+        .replace(SENSITIVE_QUOTED_VALUE_PATTERN, '$1[redacted]$2')
+        .replace(SENSITIVE_UNTERMINATED_QUOTED_PATTERN, '$1[redacted]')
+        .replace(SENSITIVE_BARE_VALUE_PATTERN, '$1[redacted]')
+        .replace(EMAIL_PATTERN, '[redacted-email]')
+        .replace(OPAQUE_TOKEN_PATTERN, '[redacted]');
+    return redacted.length > MAX_CLIO_HTTP_ERROR_SNIPPET_CHARS
+        ? `${redacted.slice(0, MAX_CLIO_HTTP_ERROR_SNIPPET_CHARS)}${CLIO_HTTP_ERROR_TRUNCATION_MARKER}`
+        : redacted;
+}
+/**
+ * Replaces the value of every credential-named key in a JSON body, whole.
+ *
+ * A text rule has to guess where a value ends; a parsed body knows, so a cookie carrying
+ * several pairs or a password containing spaces is removed entirely instead of up to its
+ * first delimiter. Returns undefined when the body is not JSON, for the text rules to take.
+ */
+function redactJsonSensitiveValues(text) {
+    let parsed;
+    try {
+        parsed = JSON.parse(text);
+    }
+    catch {
+        return undefined;
+    }
+    return JSON.stringify(redactJsonValue(parsed));
+}
+function redactJsonValue(value) {
+    if (Array.isArray(value))
+        return value.map(redactJsonValue);
+    if (value === null || typeof value !== 'object')
+        return value;
+    const redacted = {};
+    for (const [key, entry] of Object.entries(value)) {
+        redacted[key] = isSensitiveKey(key) ? '[redacted]' : redactJsonValue(entry);
+    }
+    return redacted;
+}
+/** Whether a JSON key names a credential, compared without case or separators. */
+function isSensitiveKey(key) {
+    const normalized = key.toLowerCase().replace(/[^a-z0-9]/gu, '');
+    return (SENSITIVE_KEY_NAMES.has(normalized) ||
+        SENSITIVE_KEY_SUFFIXES.some((suffix) => normalized.endsWith(suffix)));
+}
+/**
+ * One failed Clio upload, carrying the server's own words beside its status.
+ *
+ * `reason` stays short and greppable for the outbox's `last_error` column; the status code and
+ * the sanitized body travel as their own fields so a log line can say what was rejected.
+ */
+function clioFailure(input) {
+    const responseBody = input.responseText ? sanitizeClioResponseBody(input.responseText) : '';
+    return {
+        status: 'failed',
+        retryable: input.retryable,
+        serverRejected: input.serverRejected,
+        reason: input.reason,
+        ...(input.httpStatus !== undefined ? { httpStatus: input.httpStatus } : {}),
+        ...(responseBody ? { responseBody } : {}),
+    };
+}
 function classifyClioResponse(response, responseText) {
+    const status = response.status;
     if (!response.ok) {
-        return {
-            status: 'failed',
-            retryable: isRetryableClioStatus(response.status),
-            reason: `http:${response.status}`,
-        };
+        const retryable = isRetryableClioStatus(status);
+        return clioFailure({
+            retryable,
+            // A status this transport would not retry is the server refusing these exact bytes;
+            // 5xx, 408, 429, 401 and 403 say nothing about the record itself.
+            serverRejected: !retryable,
+            reason: `http:${status}`,
+            httpStatus: status,
+            responseText,
+        });
     }
     const payload = parseEvalResponse(responseText);
-    if (!payload)
-        return { status: 'failed', retryable: true, reason: 'non-json-response' };
+    if (!payload) {
+        return clioFailure({
+            retryable: true,
+            // An answer nobody can read is not a refusal of these bytes.
+            serverRejected: false,
+            reason: 'non-json-response',
+            httpStatus: status,
+            responseText,
+        });
+    }
     const statusCode = payload.base_resp?.status_code;
     if (typeof statusCode === 'number' && statusCode !== 0) {
-        return { status: 'failed', retryable: true, reason: `business:${statusCode}` };
+        const statusMessage = payload.base_resp?.status_msg;
+        return clioFailure({
+            retryable: true,
+            // The server read the batch and refused it, so the same bytes will be refused again.
+            serverRejected: true,
+            reason: `business:${statusCode}`,
+            httpStatus: status,
+            responseText: typeof statusMessage === 'string' ? statusMessage : responseText,
+        });
     }
     if (typeof payload.error === 'string' && payload.error.length > 0) {
-        return { status: 'failed', retryable: true, reason: `business:${payload.error.slice(0, 120)}` };
+        return clioFailure({
+            retryable: true,
+            serverRejected: true,
+            reason: `business:${sanitizeClioResponseBody(payload.error)}`,
+            httpStatus: status,
+            responseText: payload.error,
+        });
     }
     return { status: 'reported' };
 }

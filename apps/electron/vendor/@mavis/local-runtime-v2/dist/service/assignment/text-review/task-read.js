@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { SESSION_MESSAGES_MAX_OUTPUT_CHARS, projectSessionMessagesPage, sessionMessagesView, } from '@mavis/agent-tools/desktop';
 import { formatBunnyLink } from '@mavis/shared/bunny-links';
+import { isBunnyEnglishLocale } from '@mavis/shared/bunny-task-report';
 /** The fields a stored message may carry its text in, in the order they are read. */
 const BODY_KEYS = ['msg_content', 'msgContent', 'content'];
 /** The stored tool call fields a read projects (arguments, streamed arguments, result). */
@@ -110,9 +111,9 @@ function passKey(taskId, message, view) {
  * what the review refused.
  *
  * A message an earlier read with the same view let through, unchanged since, is not sent again
- * ({@link PassedReads}). A recorded exact refusal takes precedence over an earlier pass. If the
- * gateway cannot judge a message, a recorded refusal copied in full is withheld too, including
- * fields this view clips. A fragment already stored without the rest relies on gateway review.
+ * ({@link PassedReads}). A complete copy of a recorded refusal takes precedence over a pass,
+ * including a copy that starts in the visible part of a clipped field. Text stored as fragments
+ * or rewritten still goes through gateway review.
  *
  * @param taskId the coordinator's task the page belongs to; the notice links to it.
  * @param view what the read returns; the command's defaults when absent.
@@ -121,7 +122,7 @@ export async function withheldTaskMessages(gate, taskId, messages, view = sessio
     if (!gate)
         return messages;
     const { passed } = gate;
-    const projected = messages.map((message) => projectMessage(message, view));
+    const projected = messages.map((message) => projectMessageForReview(message, view));
     const texts = projected.map((message) => {
         const parts = [];
         collectText(message, parts);
@@ -140,24 +141,20 @@ export async function withheldTaskMessages(gate, taskId, messages, view = sessio
         return text;
     });
     const { refused, unsure } = await refusedMessages(gate, sent, reviewUnits(sent));
+    const hasRefusedCopy = gate.getRefusedCopyMatcher?.();
     texts.forEach((text, index) => {
         if (refused.has(index))
             return;
-        if (exactRefusals.has(index) || gate.hasExactRefusal?.(text)) {
+        if (exactRefusals.has(index) ||
+            gate.hasExactRefusal?.(text) ||
+            (hasRefusedCopy &&
+                (hasRefusedCopy(text) ||
+                    hasClippedRefusedCopy(messages[index], view, projected[index], hasRefusedCopy)))) {
             refused.add(index);
             return;
         }
-        if (unsure.has(index)) {
-            const { hasRefusedCopy } = gate;
-            if (hasRefusedCopy &&
-                (hasRefusedCopy(text) ||
-                    hasClippedRefusedCopy(messages[index], view, projected[index], hasRefusedCopy))) {
-                refused.add(index);
-            }
-            return;
-        }
         const key = keys[index];
-        if (key && sent[index]?.trim())
+        if (!unsure.has(index) && key && sent[index]?.trim())
             passed?.add(key, text);
     });
     if (refused.size === 0)
@@ -172,9 +169,7 @@ export async function withheldTaskMessages(gate, taskId, messages, view = sessio
 async function refusedMessages(gate, texts, units) {
     // A read has no caller who could act on where a refusal sits, so it is judged, not narrowed:
     // narrowing would only cost serial probes.
-    const outcomes = units.length
-        ? await gate.checkAll(units.map((unit) => unit.text), { locate: false })
-        : [];
+    const outcomes = units.length ? await gate.checkAll(units.map((unit) => unit.text)) : [];
     const refused = new Set();
     const unsure = new Set();
     units.forEach((unit, at) => {
@@ -186,7 +181,7 @@ async function refusedMessages(gate, texts, units) {
         if (unit.members.length === 1)
             unit.members.forEach((m) => refused.add(m));
     const groups = shared.filter((unit) => unit.members.length > 1);
-    const alone = await gate.checkAll(groups.flatMap((unit) => unit.members.map((member) => texts[member] ?? '')), { locate: false });
+    const alone = await gate.checkAll(groups.flatMap((unit) => unit.members.map((member) => texts[member] ?? '')));
     let next = 0;
     for (const unit of groups) {
         const judged = unit.members.map((member) => ({ member, kind: alone[next++]?.kind }));
@@ -224,7 +219,7 @@ function reviewUnits(texts) {
     });
     return units;
 }
-function projectMessage(message, view) {
+function projectMessageForReview(message, view) {
     return projectSessionMessagesPage({ messages: [message] }, view).messages?.[0];
 }
 /** Check full fields only for copies overlapping the prefix this view returns. */
@@ -232,9 +227,14 @@ function hasClippedRefusedCopy(message, view, visible, hasRefusedCopy) {
     if (!visible)
         return false;
     const visibleCalls = toolCalls(visible);
-    if (!visibleCalls.length && typeof visible.thinking_content !== 'string')
+    const clippedCall = visibleCalls.some((call) => call.args_truncated === true ||
+        call.result_truncated === true ||
+        (typeof call.args_preview === 'string' &&
+            typeof call.args_chars === 'number' &&
+            call.args_preview.length < call.args_chars));
+    if (!clippedCall && visible.thinking_truncated !== true)
         return false;
-    const full = projectMessage(message, {
+    const full = projectMessageForReview(message, {
         ...view,
         includeToolOutputs: true,
         maxOutputChars: Number.MAX_SAFE_INTEGER,
@@ -309,6 +309,11 @@ function withheldCall(call) {
 }
 /** @internal Exported for focused tests. */
 export function withheldMessage(taskId) {
+    if (isBunnyEnglishLocale()) {
+        return ('This task message was not forwarded: pre-write content review did not pass, and the body, thinking, tool arguments, and tool results were omitted. ' +
+            `The original text remains in the task session; open the task to view it when needed: ${formatBunnyLink({ kind: 'task', id: taskId })} (session ${taskId}). ` +
+            'Decide whether the user should inspect it directly; do not guess the original text or attempt to re-read it by another method.');
+    }
     return ('这条任务消息没有转交：写入前内容审核未通过，正文、思考和工具参数与结果都已略去。' +
         `原文仍在任务会话里，需要时打开任务查看：${formatBunnyLink({ kind: 'task', id: taskId })}（会话 ${taskId}）。` +
         '请据此判断是否需要用户本人查看，不要猜测原文内容，也不要换别的方式重读。');

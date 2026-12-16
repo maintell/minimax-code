@@ -22,6 +22,20 @@ export function captureTabCaller(manager, event) {
     };
 }
 /**
+ * Runs a short page request that may wait for the user, aborting it when its page closes,
+ * sleeps or navigates away; nothing is left waiting for a page that is gone.
+ */
+export async function untilPageEnds(manager, page, call) {
+    const controller = new AbortController();
+    const stopWatching = manager.observeMiniAppPageEnd(page, () => controller.abort());
+    try {
+        return await call(controller.signal);
+    }
+    finally {
+        stopWatching();
+    }
+}
+/**
  * Recognised codes are expected outcomes. Anything else (a Main or broker bug, a lost port) is
  * still reported as `result_unknown`, since the request may have applied, but is logged.
  */

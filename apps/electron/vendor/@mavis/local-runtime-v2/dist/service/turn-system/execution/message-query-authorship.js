@@ -3,7 +3,8 @@ import { isUserAuthoredSource, isUserAuthoredTurnSource, resolveInputWakeReason,
 export { isUserAuthoredSource, isUserAuthoredTurnSource };
 /** Resolves exact user-query authorship before execution and display diverge. */
 export function resolveGenuineUserQueryText(input) {
-    if (input.provenance.source === 'background-task')
+    const userAuthored = isUserAuthoredSource(input.provenance.source);
+    if (!userAuthored && input.provenance.source !== 'questionnaire')
         return '';
     const displayContent = input.delivery?.displayContent;
     if (typeof displayContent === 'string' && displayContent.length > 0) {
@@ -12,7 +13,7 @@ export function resolveGenuineUserQueryText(input) {
     }
     if (input.delivery?.hideUserMessage === true)
         return '';
-    return isUserAuthoredSource(input.provenance.source) ? input.input.text : '';
+    return userAuthored ? input.input.text : '';
 }
 /**
  * Who authored a delivered message, by its producer (source plus origin):

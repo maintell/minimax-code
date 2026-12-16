@@ -1,6 +1,4 @@
 /**
- * autoUpdater 事件监听
- *
  * 所有 UI 反馈都通过 IPC 发送给渲染进程，由 React UI 处理
  */
 import { autoUpdater } from "electron-updater";
@@ -43,9 +41,6 @@ function primeNativeUpdateAfterDownload() {
 function testBuildOf(info) {
     return info.testBuild;
 }
-/**
- * 设置 autoUpdater 事件监听
- */
 export function setupAutoUpdaterEvents() {
     const sendStatusToRenderer = (event) => {
         // WindowManager's current window (single-tab 'archon' window)
@@ -67,7 +62,6 @@ export function setupAutoUpdaterEvents() {
         }
         logger.warn(`[Updater] 无法发送状态到渲染进程: 没有可用的窗口或 Tab`);
     };
-    // 检查更新中
     autoUpdater.on('checking-for-update', () => {
         if (isPendingUpdateCheck())
             return;
@@ -93,7 +87,6 @@ export function setupAutoUpdaterEvents() {
             updateInfo: { version: info.version },
         });
     });
-    // 没有可用更新
     autoUpdater.on('update-not-available', async () => {
         if (isPendingUpdateCheck())
             return;
@@ -106,7 +99,6 @@ export function setupAutoUpdaterEvents() {
             updateInfo: { version: currentVersion },
         });
     });
-    // 下载进度
     autoUpdater.on('download-progress', (progress) => {
         setUpdateStatus('downloading');
         setCachedProgress({
@@ -126,7 +118,6 @@ export function setupAutoUpdaterEvents() {
             updateInfo: { progress },
         });
     });
-    // 下载完成
     autoUpdater.on('update-downloaded', async (info) => {
         // electron-updater passes UpdateDownloadedEvent which extends UpdateInfo
         // with a `downloadedFile` property containing the absolute path.
@@ -148,19 +139,16 @@ export function setupAutoUpdaterEvents() {
         // instead of silently skipping (autoInstallOnAppQuit is disabled).
         primeNativeUpdateAfterDownload();
     });
-    // 更新错误
     autoUpdater.on('error', async (error) => {
         if (isPendingUpdateCheck())
             return;
         logger.error(`[Updater] 更新错误: ${error.message}`);
-        // 检查是否是 HTTP/2 协议错误，如果是则自动重试
         const isHttp2Error = error.message.includes('ERR_HTTP2_PROTOCOL_ERROR') ||
             error.message.includes('ERR_HTTP2') ||
             error.message.includes('PROTOCOL_ERROR');
         if (isHttp2Error && getRetryCount() < getMaxRetryCount()) {
             const count = incrementRetryCount();
             logger.info(`[Updater] 检测到 HTTP/2 错误，正在重试... (${count}/${getMaxRetryCount()})`);
-            // 等待一段时间后重试
             await new Promise((resolve) => setTimeout(resolve, 2000 * count));
             try {
                 await autoUpdater.checkForUpdates();
@@ -170,9 +158,7 @@ export function setupAutoUpdaterEvents() {
                 logger.error(`[Updater] 重试失败: ${retryError}`);
             }
         }
-        // 重置重试计数
         resetRetryCount();
-        // 发送错误状态给渲染进程
         setUpdateStatus('error');
         sendStatusToRenderer({ status: 'error', error: error.message });
         resetTempFlags();

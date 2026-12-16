@@ -44,7 +44,6 @@ export var AgentRole;
     AgentRole[AgentRole["Worker"] = 0] = "Worker";
     AgentRole[AgentRole["Orchestrator"] = 1] = "Orchestrator";
 })(AgentRole || (AgentRole = {}));
-/** Underlying agent framework. */
 export var AgentFrameworkType;
 (function (AgentFrameworkType) {
     /** @deprecated Legacy opencode sessions are only resumable through the legacy boundary. */
@@ -52,7 +51,6 @@ export var AgentFrameworkType;
     AgentFrameworkType["PiAgent"] = "pi-agent";
     AgentFrameworkType["Codex"] = "codex";
 })(AgentFrameworkType || (AgentFrameworkType = {}));
-// ─── Evolution Config ────────────────────────────────────────────────────────
 export const EVOLUTION_CONFIG = {
     /** First memory-write reminder fires after this many turns. */
     MEMORY_REMINDER_INITIAL_INTERVAL: 10,

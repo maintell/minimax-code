@@ -7,6 +7,7 @@ import { LocalQuestionnaireError } from '../../../infra/legacy-db/questionnaire-
 import { serializeQuestionnaireResponseMessage } from '@mavis/shared/questionnaire-response';
 import { questionnaireImageEntries, recoverQuestionnaireImageAttachments, } from './context-images.js';
 import { publishQuestionnaireState } from './v2-state.js';
+import { reportStartedTurn } from '../../session-system/index.js';
 /** Same identity as the legacy reply queue item, so the queue dedupes both paths. */
 function v2AnswerIdentity(requestId) {
     return `questionnaire-reply:${requestId}`;
@@ -178,6 +179,7 @@ async function steerV2Answer(input) {
             ...(preDelivery ? { preDelivery } : {}),
         });
         if (steered.mode === 'activated') {
+            reportStartedTurn(record.sessionId, steered.turnId);
             await markV2Injected(deps, record.requestId, 'steer_activated');
             logger.info({
                 ...fields,
@@ -242,6 +244,7 @@ async function queueV2Answer(deps, conversation, record, message) {
             dedupeKey: identity,
             message,
         });
+        reportStartedTurn(record.sessionId, accepted?.turnId);
         // Secondary signal for the rare case where the queue hands the item to a
         // running Turn instead of admitting a new one (no admission hook fires).
         settleInBackground(markQueuedAnswerSettled(deps, record, accepted.completion, fields));
@@ -324,6 +327,9 @@ async function v2AnswerMessage(deps, record, reply) {
             requestId: record.requestId,
             mode: 'questionnaire',
             purpose: 'ordinary',
+            ...(record.request.requester?.runId?.trim()
+                ? { continuedFromTurnId: record.request.requester.runId.trim() }
+                : {}),
         },
         // The chat the question was asked in. A late answer returns there, and the
         // queued or started Turn carries it as its own reply target. The stored

@@ -10,6 +10,7 @@
  */
 import { feishuClientId } from '../transport/feishu/feishu-store.js';
 import { telegramClientId, } from '../transport/telegram/telegram-store.js';
+import { isCoordinatorAgentName } from '../ingress/coordinator-inbound.js';
 import { wechatClientId } from '../transport/wechat/wechat-store.js';
 import { imLogger as logger } from '@mavis/shared/local-runtime-logging/im-logger';
 /**
@@ -61,6 +62,7 @@ export async function restoreFeishuBindings(input) {
         const attempts = [];
         let skipped = 0;
         for (const record of records) {
+            await backfillFeishuOwner(record, input.ownerStore);
             if (visitFeishuRecord(record, input) === 'skipped') {
                 skipped += 1;
                 continue;
@@ -87,6 +89,26 @@ export async function restoreFeishuBindings(input) {
         logger.error({ err, platform: 'feishu' }, 'Channel inbound loop restore failed');
         throw err;
     }
+}
+/**
+ * Adopt a binding's stored registration creator as its owner. Such a binding
+ * was created before ownership moved to bind time, so without this the user
+ * would have to re-authorize before the bot answers anyone.
+ */
+async function backfillFeishuOwner(record, ownerStore) {
+    const openId = record.registrationCreator?.openId;
+    if (!ownerStore || !record.enabled || !openId)
+        return;
+    if (await ownerStore.getOwner(record.clientId))
+        return;
+    await ownerStore.setOwner(record.clientId, openId, { source: 'migration' });
+    logger.info({
+        scope: 'channel.owner',
+        op: 'feishu_owner_backfilled',
+        agentName: record.agentName,
+        clientId: record.clientId,
+        source: 'migration',
+    }, 'Feishu binding owner backfilled from its registration creator');
 }
 /**
  * One Feishu record's registration + skip gates. Registration side effects
@@ -197,6 +219,9 @@ export async function restoreWeChatBindings(input) {
         let skipped = 0;
         let failure;
         for (const record of records) {
+            // Before the monitor starts: a binding whose scan named its owner must
+            // not be left ownerless under the owner-only Access Control policy.
+            await backfillWeChatOwner(record, input.ownerStore);
             const outcome = await visitWeChatRecord(record, input);
             if (outcome.kind === 'skipped') {
                 skipped += 1;
@@ -218,6 +243,27 @@ export async function restoreWeChatBindings(input) {
         logger.error({ err, platform: 'wechat' }, 'Channel inbound loop restore failed');
         throw err;
     }
+}
+/**
+ * Adopt a WeChat binding's verified QR scanner as its owner. Such a binding
+ * was created before ownership moved to bind time, so without this every
+ * inbound message would stay denied by the owner-only Access Control policy.
+ * Only the scan itself proves who the human is — an inbound message never does.
+ */
+async function backfillWeChatOwner(record, ownerStore) {
+    const userId = record.registrationCreator?.userId;
+    if (!ownerStore || !record.enabled || !record.connected || !userId)
+        return;
+    if (await ownerStore.getOwner(record.clientId))
+        return;
+    await ownerStore.setOwner(record.clientId, userId, { source: 'migration' });
+    logger.info({
+        scope: 'channel.owner',
+        op: 'wechat_owner_backfilled',
+        agentName: record.agentName,
+        clientId: record.clientId,
+        source: 'migration',
+    }, 'WeChat binding owner backfilled from its registration creator');
 }
 /** One WeChat record's gates + monitor start; mirrors v1 order exactly. */
 async function visitWeChatRecord(record, input) {
@@ -294,6 +340,8 @@ export async function restoreTelegramBindings(input) {
         let skipped = 0;
         let failure;
         for (const record of records) {
+            // Before the poller starts: an unclaimed binding must already owe a code.
+            await backfillTelegramClaimCode(record, input.ownerStore, input.telegramStore);
             const outcome = await visitTelegramRecord(record, input);
             if (outcome.kind === 'skipped') {
                 skipped += 1;
@@ -315,6 +363,33 @@ export async function restoreTelegramBindings(input) {
         logger.error({ err, platform: 'telegram' }, 'Channel inbound loop restore failed');
         throw err;
     }
+}
+/**
+ * Issue a one-time claim code to a binding that has no owner. Binding before
+ * ownership was decided at bind time left these rows claimable by whoever
+ * messaged first; a code keeps them usable without reopening that hole. The
+ * code itself is never logged.
+ *
+ * A coordinator (Bunny) binding owes a code even when a public owner row
+ * exists: Bunny's creator gate accepts only this binding's own claim proof,
+ * so a legacy TOFU owner is never promoted into `verifiedOwner` — the owner
+ * has to present the code once to migrate.
+ */
+async function backfillTelegramClaimCode(record, ownerStore, telegramStore) {
+    if (!ownerStore || !telegramStore || !record.enabled || record.pendingOwnerClaimCode)
+        return;
+    const needsCoordinatorClaim = isCoordinatorAgentName(record.agentName) && record.verifiedOwner?.source !== 'telegram-claim';
+    if (!needsCoordinatorClaim && (await ownerStore.getOwner(record.clientId)))
+        return;
+    if (!(await telegramStore.ensurePendingOwnerClaimCode(record.agentName)))
+        return;
+    logger.info({
+        scope: 'channel.owner',
+        op: 'telegram_legacy_claim_code_backfilled',
+        agentName: record.agentName,
+        clientId: record.clientId,
+        reason: needsCoordinatorClaim ? 'coordinator_creator_unproven' : 'no_owner',
+    }, 'Telegram binding without a proven owner was issued a one-time claim code');
 }
 /** One Telegram record's gates + poller start; mirrors v1 order exactly. */
 async function visitTelegramRecord(record, input) {

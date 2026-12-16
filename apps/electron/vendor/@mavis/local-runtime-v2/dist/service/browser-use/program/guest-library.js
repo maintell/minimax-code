@@ -102,7 +102,7 @@ export const BROWSER_PROGRAM_GUEST_SETUP = String.raw `
   };
 
   // Ops that leave the page as it was: list copies stay current across them.
-  const READ_ONLY_OPS = { read: 1, readAll: 1, rows: 1, url: 1, title: 1, tabs: 1, observe: 1, screenshot: 1, networkCheckpoint: 1, keep: 1, show: 1 };
+  const READ_ONLY_OPS = { read: 1, readAll: 1, rows: 1, url: 1, title: 1, tabs: 1, observe: 1, consoleMessages: 1, networkRequests: 1, screenshot: 1, networkCheckpoint: 1, keep: 1, show: 1 };
   let pageEpoch = 0;
   // Ops reach the page one at a time, in call order, also from Promise.all.
   let tail = Promise.resolve();
@@ -381,8 +381,13 @@ export const BROWSER_PROGRAM_GUEST_SETUP = String.raw `
     const text = String(spec);
     if (text === 'text') return { what: 'text' };
     if (text === 'value') return { what: 'value' };
+    if (text === 'checked') return { what: 'checked' };
     const at = /^([\s\S]*?)\s*@([A-Za-z_][\w.:-]*)$/.exec(text);
-    if (at && !at[1].endsWith('\\')) return { what: at[2].toLowerCase() === 'html' ? 'html' : { attr: at[2] }, ...(at[1] ? { sel: at[1] } : {}) };
+    if (at && !at[1].endsWith('\\')) {
+      const prop = at[2].toLowerCase();
+      const what = prop === 'html' ? 'html' : prop === 'value' ? 'value' : prop === 'checked' ? 'checked' : { attr: at[2] };
+      return { what, ...(at[1] ? { sel: at[1] } : {}) };
+    }
     return { what: 'text', sel: text };
   };
   const warnTruncated = (read) => {
@@ -575,8 +580,9 @@ export const BROWSER_PROGRAM_GUEST_SETUP = String.raw `
         press(key, options) { return runValue({ op: 'press', key: String(key), tabId, ...timeoutOf(options) }); },
         type(value, options) { return runValue({ op: 'type', value: String(value), tabId, ...timeoutOf(options) }); },
         insertText(value) { return runValue({ op: 'type', value: String(value), tabId }); },
-        down: notAvailable('page.keyboard.down()', 'Use page.keyboard.press("Shift+ArrowDown") with the whole chord, or locator.press(key).'),
-        up: notAvailable('page.keyboard.up()', 'Use page.keyboard.press(key) with the whole chord, or locator.press(key).'),
+        // Held until keyboard.up(key), or until the program ends (the host lifts it then).
+        down(key) { return runValue({ op: 'keyDown', key: String(key), tabId }); },
+        up(key) { return runValue({ op: 'keyUp', key: String(key), tabId }); },
       });
     }
     get mouse() {
@@ -585,6 +591,10 @@ export const BROWSER_PROGRAM_GUEST_SETUP = String.raw `
         if (typeof x !== 'number' || typeof y !== 'number') throw new TypeError('page.mouse takes viewport coordinates x and y in CSS pixels.');
         return { x, y };
       };
+      const buttonOf = (options) => ({
+        ...(options && options.button ? { button: options.button } : {}),
+        ...(options && options.clickCount ? { clickCount: options.clickCount } : {}),
+      });
       return Object.freeze({
         click(x, y, options) {
           return runWrite({ op: 'mouseClick', tabId, ...point(x, y), ...(options && options.button ? { button: options.button } : {}), ...(options && options.clickCount ? { clickCount: options.clickCount } : {}) });
@@ -597,8 +607,9 @@ export const BROWSER_PROGRAM_GUEST_SETUP = String.raw `
           const at = options && typeof options.x === 'number' && typeof options.y === 'number' ? point(options.x, options.y) : { x: 1, y: 1 };
           return runValue({ op: 'mouseWheel', tabId, ...at, deltaX: Number(deltaX) || 0, deltaY: Number(deltaY) || 0 });
         },
-        down: notAvailable('page.mouse.down()', 'Use page.mouse.click(x, y) or locator.click().'),
-        up: notAvailable('page.mouse.up()', 'Use page.mouse.click(x, y) or locator.click().'),
+        // At the pointer position the last move, click or locator action set.
+        down(options) { return runValue({ op: 'mouseDown', tabId, ...buttonOf(options) }); },
+        up(options) { return runValue({ op: 'mouseUp', tabId, ...buttonOf(options) }); },
       });
     }
     _load(op, options) {
@@ -700,6 +711,28 @@ export const BROWSER_PROGRAM_GUEST_SETUP = String.raw `
       return runValue({ op: 'waitForResponse', urlIncludes, afterSequence, tabId: this.tabId, ...timeoutOf(options) });
     }
     observe(options) { return runValue({ op: 'observe', tabId: this.tabId, ...(options && options.mode ? { mode: options.mode } : {}) }); }
+    consoleMessages(options) {
+      const o = options && typeof options === 'object' ? options : {};
+      return runValue({
+        op: 'consoleMessages',
+        tabId: this.tabId,
+        ...(Array.isArray(o.levels) ? { levels: o.levels.map(String) } : {}),
+        ...(typeof o.filter === 'string' ? { filter: o.filter } : {}),
+        ...(o.limit !== undefined ? { limit: Number(o.limit) } : {}),
+      });
+    }
+    networkRequests(options) {
+      const o = options && typeof options === 'object' ? options : {};
+      return runValue({
+        op: 'networkRequests',
+        tabId: this.tabId,
+        ...(Array.isArray(o.status) ? { status: o.status.map(String) } : {}),
+        ...(Array.isArray(o.resourceTypes) ? { resourceTypes: o.resourceTypes.map(String) } : {}),
+        ...(typeof o.filter === 'string' ? { filter: o.filter } : {}),
+        ...(o.afterSequence !== undefined ? { afterSequence: Number(o.afterSequence) } : {}),
+        ...(o.limit !== undefined ? { limit: Number(o.limit) } : {}),
+      });
+    }
     evaluate(fn, arg) { return runPageScript({ tabId: this.tabId }, fn, arg); }
     $eval(selector, fn, arg) { return this.locator(selector).first().evaluate(fn, arg); }
     $$eval(selector, fn, arg) { return this.locator(selector).evaluateAll(fn, arg); }
@@ -803,6 +836,9 @@ export const BROWSER_PROGRAM_GUEST_SETUP = String.raw `
     for (const key of Object.keys(value)) out[key] = revive(value[key]);
     return out;
   };
+  const rawArg = globalThis.__programArg;
+  delete globalThis.__programArg;
+  globalThis.arg = typeof rawArg === 'string' ? JSON.parse(rawArg) : undefined;
   const initial = globalThis.__programInitialState;
   delete globalThis.__programInitialState;
   globalThis.state = typeof initial === 'string' ? revive(JSON.parse(initial)) : {};

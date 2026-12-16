@@ -2,6 +2,7 @@ import { platformModifier, splitKeyCombo } from '../browser-action-helpers.js';
 import { MainFrameNavigationPending, pendingLoadFacts, pendingNavigationResult, } from '../browser-main-frame-load.js';
 import { selectMutationFailure, SELECT_MUTATION_FUNCTION } from '../browser-extended-actions.js';
 import { ensureMainFrameKnown, sendMainFrameNavigationCommand, watchMainFrameNavigation, } from '../browser-navigation-watch.js';
+import { deliverInputRelease } from '../browser-held-input.js';
 import { asString, cdp, delay, isRecord } from '../browser-state.js';
 import { isBrowserOperationInterruption } from '../operation-timeout.js';
 import { awaitMainFrameCommit, callOnceReady, isRetryablePageError, retryUntilOk, } from './actionability.js';
@@ -86,6 +87,10 @@ export class BrowserProgramOps {
                 return this.waitFor(op);
             case 'waitForResponse':
                 return this.waitForResponse(op.urlIncludes, op.afterSequence, op.timeoutMs ?? DEFAULT_WAIT_TIMEOUT_MS);
+            case 'consoleMessages':
+                return this.consoleMessages(op);
+            case 'networkRequests':
+                return this.networkRequests(op);
             case 'observe':
                 return this.observe(op.mode ?? 'interactive');
             case 'url':
@@ -99,6 +104,13 @@ export class BrowserProgramOps {
                 return this.mouseMove(op.x, op.y);
             case 'mouseWheel':
                 return this.mouseWheel(op.x, op.y, op.deltaX, op.deltaY);
+            case 'keyDown':
+            case 'mouseDown':
+            case 'keyUp':
+            case 'mouseUp':
+                return this.holdOrLift(op);
+            case 'releaseInput':
+                return this.releaseInput();
             case 'evaluate':
                 return runPageScript(this.host, op);
             default:
@@ -136,9 +148,49 @@ export class BrowserProgramOps {
     }
     async mouseWheel(x, y, deltaX, deltaY) {
         await awaitMainFrameCommit(this.state, Date.now() + DEFAULT_ACTION_TIMEOUT_MS);
-        await cdp(this.state, 'Input.dispatchMouseEvent', { type: 'mouseWheel', x, y, deltaX, deltaY });
+        await this.host.dispatchMouse(x, y, 'mouseWheel', { deltaX, deltaY });
         this.host.invalidateObservation();
         return { success: true, value: {}, effect: { dispatched: true } };
+    }
+    /**
+     * keyboard.down / mouse.down: the key or button stays down for the ops that
+     * follow (a game's movement, a drag) until the program lifts it with
+     * keyboard.up / mouse.up, or ends. Lifting never waits for a pending load.
+     */
+    async holdOrLift(op) {
+        const { input } = this.host;
+        const lifting = op.op === 'keyUp' || op.op === 'mouseUp';
+        // Lifting runs without control of the page: it only ever lifts what this
+        // page's programs hold, never sends a stray keyup or mouseup to the page.
+        if (lifting && !('key' in op ? input.isKeyHeld(op.key) : input.isButtonHeld(op.button))) {
+            return { success: true, value: { released: [] } };
+        }
+        if (!lifting)
+            await awaitMainFrameCommit(this.state, Date.now() + DEFAULT_ACTION_TIMEOUT_MS);
+        if ('key' in op) {
+            await input.key(op.op === 'keyDown' ? 'down' : 'up', op.key);
+        }
+        else {
+            const type = op.op === 'mouseDown' ? 'mousePressed' : 'mouseReleased';
+            await input.button(type, op.button, op.clickCount);
+        }
+        this.host.invalidateObservation();
+        return { success: true, value: {}, effect: { dispatched: true } };
+    }
+    /**
+     * Lifts every key and button the page's programs hold, on its own budget
+     * like run_script's release. What did not reach the page stays on the
+     * session, and the op ends as an interruption so Browser Core resends it on
+     * the recovered connection (or recreates the page).
+     */
+    async releaseInput() {
+        const { released, events } = this.host.input.takeRelease();
+        const undelivered = await deliverInputRelease(this.state, events);
+        if (undelivered.length > 0) {
+            this.state.pendingInputRelease = undelivered;
+            throw Object.assign(new Error(`BROWSER_OPERATION_TIMEOUT: held input could not be released (${released.join(', ')})`), { code: 'BROWSER_OPERATION_TIMEOUT' });
+        }
+        return { success: true, value: { released } };
     }
     async goto(url, wait, timeoutMs) {
         if (!/^https?:\/\//iu.test(url) && url !== 'about:blank') {
@@ -502,10 +554,12 @@ export class BrowserProgramOps {
         return { success: true, value: {}, effect: { dispatched: true } };
     }
     async press(target, combo, timeoutMs) {
-        if (target)
-            await retryUntilOk(this.state, target, { kind: 'focus' }, timeoutMs);
         const parts = splitKeyCombo(combo);
         const key = parts.at(-1) ?? combo;
+        // Before focusing anything: a refused press changes nothing on the page.
+        this.host.input.assertNotHeld(key);
+        if (target)
+            await retryUntilOk(this.state, target, { kind: 'focus' }, timeoutMs);
         await this.host.enableNetworkForSubmit();
         await ensureMainFrameKnown(this.state);
         const watch = watchMainFrameNavigation(this.state);
@@ -671,6 +725,74 @@ export class BrowserProgramOps {
             return result.code === 'ACTION_TIMEOUT' ? { ...result, code: 'TIMEOUT' } : result;
         }
         return { success: true, value: result.entry ?? {} };
+    }
+    async consoleMessages(op) {
+        await awaitMainFrameCommit(this.state, Date.now() + (op.timeoutMs ?? DEFAULT_ACTION_TIMEOUT_MS));
+        const page = await this.host.query({
+            kind: 'console',
+            ...(op.levels ? { levels: op.levels } : {}),
+            ...(op.filter === undefined ? {} : { filter: op.filter }),
+            limit: op.limit ?? 50,
+        });
+        if (!isRecord(page))
+            throw new BrowserProgramError('BROWSER_OP_FAILED', 'consoleMessages returned nothing.');
+        if (page.success === false)
+            return page;
+        const entries = Array.isArray(page.entries)
+            ? page.entries.filter(isRecord).map((entry) => ({
+                sequence: entry.sequence,
+                level: asString(entry.level),
+                source: asString(entry.source),
+                message: asString(entry.message),
+                ...(typeof entry.url === 'string' && entry.url ? { url: entry.url } : {}),
+                ...(typeof entry.lineNumber === 'number' ? { lineNumber: entry.lineNumber } : {}),
+            }))
+            : [];
+        return {
+            success: true,
+            url: page.url,
+            value: entries,
+        };
+    }
+    async networkRequests(op) {
+        await awaitMainFrameCommit(this.state, Date.now() + (op.timeoutMs ?? DEFAULT_ACTION_TIMEOUT_MS));
+        const page = await this.host.query({
+            kind: 'network',
+            ...(op.status ? { status: op.status } : {}),
+            ...(op.resourceTypes ? { resourceTypes: op.resourceTypes } : {}),
+            ...(op.filter === undefined ? {} : { filter: op.filter }),
+            ...(op.afterSequence === undefined ? {} : { afterSequence: op.afterSequence }),
+            limit: op.limit ?? 50,
+        });
+        if (!isRecord(page))
+            throw new BrowserProgramError('BROWSER_OP_FAILED', 'networkRequests returned nothing.');
+        if (page.success === false)
+            return page;
+        const entries = Array.isArray(page.entries)
+            ? page.entries.filter(isRecord).map((entry) => ({
+                sequence: entry.sequence,
+                method: asString(entry.method),
+                url: asString(entry.url),
+                resourceType: asString(entry.resourceType),
+                outcome: asString(entry.outcome),
+                ...(typeof entry.status === 'number' ? { status: entry.status } : {}),
+                ...(typeof entry.failureReason === 'string' && entry.failureReason
+                    ? { failureReason: entry.failureReason }
+                    : {}),
+                ...(typeof entry.durationMs === 'number' ? { durationMs: entry.durationMs } : {}),
+                ...(entry.interrupted === true ? { interrupted: true } : {}),
+            }))
+            : [];
+        return {
+            success: true,
+            url: page.url,
+            value: {
+                entries,
+                lastSequence: typeof page.lastSequence === 'number' ? page.lastSequence : 0,
+                ...(page.truncated === true ? { truncated: true } : {}),
+                ...(typeof page.notice === 'string' && page.notice ? { notice: page.notice } : {}),
+            },
+        };
     }
     async observe(mode) {
         const page = await this.host.inspect({ limit: MAX_OBSERVE_ELEMENTS });

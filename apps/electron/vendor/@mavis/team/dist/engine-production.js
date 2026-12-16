@@ -1,14 +1,8 @@
-/**
- * EngineProduction — production phase execution for the CycleEngine.
- *
- * Handles: dispatching tasks to agents, timeout enforcement, status sync to owner.
- */
 import { backgroundCtx, logger } from './host-utils.js';
 import { buildTaskPrompt } from './prompt-builder.js';
 import { BoardWatcher, ACTIVITY_RECENCY_THRESHOLD_MS, } from './board-watcher.js';
 import { Role, ToolCallStatus, MsgType, } from '@mavis/agent-core/protocol/agent-message';
 import { createEngineMessenger, sendError, sendFailed } from './engine-communication.js';
-// ─── Constants ──────────────────────────────────────────────────────
 export const MAX_TASK_RUNTIME_MS = 30 * 60 * 1000; // 30 minutes
 export const STATUS_SYNC_INTERVAL_MS = 5 * 60 * 1000; // 5 minutes
 export const HEARTBEAT_SUMMARY_DEPTH = 3;
@@ -19,7 +13,6 @@ export const MAX_NO_DELIVERABLE_RETRIES = 2;
 export const DELIVERABLE_WATCH_INTERVAL_MS = 1_000;
 /** Number of identical stat snapshots required before accepting a deliverable as complete. */
 export const DELIVERABLE_STABLE_SAMPLES_REQUIRED = 2;
-// ─── Production Phase ───────────────────────────────────────────────
 export async function runProductionPhase(planId, batch, _plan, deps) {
     const ctx = backgroundCtx();
     const { store, communication, sessions, reporting, workspace } = deps;
@@ -220,7 +213,6 @@ export async function runProductionPhase(planId, batch, _plan, deps) {
                     // Timeout — no retry, will be handled below
                     return { taskId, result };
                 }
-                // Check for deliverable
                 if (workspace.hasCurrentDeliverable(planId, taskId, store.getState(planId)?.results.find((r) => r.task_id === taskId)?.started_at)) {
                     // Success — has deliverable
                     return { taskId, result };
@@ -263,14 +255,12 @@ export async function runProductionPhase(planId, batch, _plan, deps) {
                     // Treat failed send as exhausted retries — return current result
                     return { taskId, result };
                 }
-                // Activate after send
                 currentHandle.activate();
                 logger.info(ctx, `[team-engine] In-cycle retry dispatched: planId=${planId} taskId=${taskId} agentName=${agentName} sessionId=${sessionId} retry=${retries}`);
             }
         }));
         clearInterval(syncInterval);
         boardWatcher.stop();
-        // ── Process results ─────────────────────────────────────────────
         for (const settled of results) {
             if (settled.status === 'fulfilled') {
                 const { taskId, result } = settled.value;
@@ -288,7 +278,6 @@ export async function runProductionPhase(planId, batch, _plan, deps) {
                         ?.timeout_extended_ms ?? 0;
                     const deathReason = `Task killed: exceeded ${elapsed}min runtime ` +
                         `(base max 30min${extendedMs > 0 ? ` + ${formatDuration(extendedMs)} owner extension` : ''})`;
-                    // 1. Abort the session
                     if (sessionId) {
                         const abortResult = await messenger.sendAbort(sessionId);
                         if (sendFailed(abortResult)) {
@@ -311,7 +300,6 @@ export async function runProductionPhase(planId, batch, _plan, deps) {
                             logger.warn(ctx, `[team-engine] Best-effort timeout memory prompt failed: planId=${planId} taskId=${taskId} sessionId=${sessionId} err=${sendError(memoryResult)}`);
                         }
                     }
-                    // 3. Notify owner
                     const state = store.getState(planId);
                     await reporting.sendToOwner(state, `## Task Killed: ${taskId}\n\n` +
                         `Agent: ${agentName}\n` +
@@ -344,7 +332,6 @@ export async function runProductionPhase(planId, batch, _plan, deps) {
         boardWatcher.stop();
     }
 }
-// ─── Helpers ────────────────────────────────────────────────────────
 /**
  * Threshold (ms-from-timeout) at which the heartbeat starts hinting that the
  * owner may need to intervene. Stays well clear of suggesting "abort" — the

@@ -4,6 +4,19 @@ import { createWriteStream } from 'node:fs';
 import { open } from 'node:fs/promises';
 import { finished } from 'node:stream/promises';
 import { crc32, createDeflateRaw } from 'node:zlib';
+/** Maximum packed archive size (4 GiB) allowed for a feedback Workspace snapshot. */
+export const FEEDBACK_MAX_PACKED_BYTES = 4 * 1024 * 1024 * 1024;
+export class WorkspaceArchiveSizeLimitError extends Error {
+    limit;
+    observed;
+    code = 'workspace_archive_exceeds_max_bytes';
+    constructor(limit, observed) {
+        super(`workspace_archive_exceeds_max_bytes:${observed}>${limit}`);
+        this.limit = limit;
+        this.observed = observed;
+        this.name = 'WorkspaceArchiveSizeLimitError';
+    }
+}
 /** bit 3: CRC and sizes follow the data (descriptor); bit 11: UTF-8 names. */
 const GENERAL_PURPOSE_FLAGS = 0x0808;
 const VERSION_NEEDED = 20;
@@ -50,8 +63,12 @@ export const writeWorkspaceArchive = async (input) => {
     const write = async (chunk) => {
         if (outputError)
             throw outputError;
+        const nextOffset = offset + chunk.byteLength;
+        if (input.maxArchiveBytes !== undefined && nextOffset > input.maxArchiveBytes) {
+            throw new WorkspaceArchiveSizeLimitError(input.maxArchiveBytes, nextOffset);
+        }
         archiveHash.update(chunk);
-        offset += chunk.byteLength;
+        offset = nextOffset;
         if (!output.write(chunk))
             await once(output, 'drain');
     };

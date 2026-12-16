@@ -9,6 +9,7 @@ const CATEGORY_IDS = {
     Business: MarketplaceCategory.BUSINESS,
     Sales: MarketplaceCategory.SALES,
     Productivity: MarketplaceCategory.PRODUCTIVITY,
+    Tools: MarketplaceCategory.TOOLS,
     'Science & Healthcare': MarketplaceCategory.SCIENCE_AND_HEALTHCARE,
     Education: MarketplaceCategory.EDUCATION,
 };

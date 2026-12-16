@@ -4,7 +4,7 @@ import { detach } from '../../channel-system/settle.js';
 import { MINIAPP_AGENT_MAX_STARTS_PER_MINUTE, MINIAPP_AGENT_RATE_PER_SLOT, MINIAPP_AGENT_RATE_WINDOW_MS, MINIAPP_AGENT_NAME, MiniAppAgentError, } from './contracts.js';
 import { invalidAnswer, invalidReply, invalidText, isId, readRequestedAgent, readRequestedModel, readWhenBusy, } from './gateway-input.js';
 import { bindSlot, createRunSlotPool, drain, hasFreeSlot, joinSlot, occupy, releasePool, releaseSlot, runningSlot, } from './run-slots.js';
-import { AUDIT_MESSAGE, BUSY_MESSAGES, READ_PERMISSION, RUN_PERMISSION, abortError, authorize, declares, errorName, isSwitchedOn, permissionError, reject, revocationError, unavailable, } from './gateway-admission.js';
+import { AUDIT_MESSAGE, BUSY_MESSAGES, READ_PERMISSION, RUN_PERMISSION, abortError, allowsRun, authorize, declares, errorName, judgeAccess, permissionError, reject, revocationError, setupFailure, unavailable, onAccountReset, } from './gateway-admission.js';
 import { endObservers, getSession, listSessions, observe } from './gateway-reads.js';
 /**
  * Host-side admission for Mini App Agent runs: policy, per-plugin run slots with a bounded FIFO
@@ -13,6 +13,7 @@ import { endObservers, getSession, listSessions, observe } from './gateway-reads
 export function createMiniAppAgentGateway(options) {
     const state = {
         options,
+        accountEpoch: 1,
         arenas: new Map(),
         recentStartsMs: new Map(),
         observers: new Map(),
@@ -25,12 +26,19 @@ export function createMiniAppAgentGateway(options) {
             state.ports = next;
             state.unsubscribeAsks = next.subscribePermissionAsks((ask) => forwardAsk(state, ask));
         },
-        bindPermissionSwitches(switches) {
-            state.unsubscribeSwitches?.();
-            state.switches = switches;
-            state.unsubscribeSwitches = switches.subscribe((change) => {
-                if (!change.enabled)
+        bindGrants(grants) {
+            state.unsubscribeGrants?.();
+            state.grants = grants;
+            state.unsubscribeGrants = grants.subscribe((change) => {
+                if (change.kind === 'reset' && change.pluginId === undefined) {
+                    onAccountReset(state);
+                    return;
+                }
+                if (change.kind === 'permission' &&
+                    change.resource === undefined &&
+                    change.state === 'deny') {
                     onPermissionRevoked(state, change.pluginId, change.permission);
+                }
             });
         },
         registerArena: (arena) => registerArena(state, arena),
@@ -62,7 +70,7 @@ export function createMiniAppAgentGateway(options) {
         },
         models: (caller) => listModelOptions(state, caller),
         agents: (caller) => listAgentOptions(state, caller),
-        create: (caller, input = {}) => createBoundSession(state, caller, input.agent),
+        create: (caller, input = {}, createOptions = {}) => createBoundSession(state, caller, input.agent, createOptions.onDispatch),
         reply: (caller, input) => replyPermission(state, caller, input),
         open: (caller, input) => openSession(state, caller, input),
         observe: (caller, input, observeOptions) => observe(state, caller, input, observeOptions),
@@ -151,7 +159,8 @@ function onPermissionRevoked(state, pluginId, permission) {
     if (!arena)
         return;
     // An observer of the plugin's own session may rest on `agent.run` alone.
-    if (!isSwitchedOn(state, pluginId, 'session.read') || !declares(arena.policy, 'session.read')) {
+    if (judgeAccess(state, pluginId, 'session.read') !== 'allow' ||
+        !declares(arena.policy, 'session.read')) {
         endObservers(state, pluginId, permission);
     }
     const queued = arena.queue.splice(0);
@@ -432,7 +441,17 @@ async function execute(state, admitted, call, slot) {
     try {
         // Before the session exists: an unusable model must not leave a new session behind.
         const requested = await resolveRequestedModel(state, bound, call);
-        const { sessionId, agentName, model } = await resolveSession(state, bound, call, requested);
+        // A stale turn must not create a session after the account switch invalidated its admission.
+        if (state.accountEpoch !== admitted.accountEpoch) {
+            throw reject(state, call.caller, abortError(controller.signal), {
+                stage: 'admission',
+                operation: call.operation,
+            });
+        }
+        const { sessionId, agentName, model } = await resolveSession(state, bound, call, {
+            model: requested,
+            signal,
+        });
         if (slot.session.sessionId === undefined)
             bindSlot(arena, slot.session, sessionId);
         if (signal.aborted) {
@@ -453,7 +472,7 @@ async function execute(state, admitted, call, slot) {
             sessionId,
             signal,
             ...events.turn,
-            beforeDelivery: () => confirmDelivery(state, call.caller, signal),
+            beforeDelivery: () => confirmDelivery(state, call.caller, signal, admitted.accountEpoch),
         };
         return await dispatch(state, call, { sessionId, agentName, model: requested ?? model, queuedAt, joined }, () => call.start(bound, turn));
     }
@@ -467,8 +486,12 @@ async function execute(state, admitted, call, slot) {
  * The call was admitted before its lookups; a switch turned off or a cancel since then must stop
  * the text before it reaches a turn.
  */
-function confirmDelivery(state, caller, signal) {
-    if (!(state.switches?.isEnabled(caller.pluginId, RUN_PERMISSION) ?? true)) {
+function confirmDelivery(state, caller, signal, accountEpoch) {
+    if (state.accountEpoch !== accountEpoch) {
+        throw abortError(signal);
+    }
+    // Only a deny stops admitted work; switching back to "not chosen yet" does not.
+    if (judgeAccess(state, caller.pluginId, 'agent.run') === 'deny') {
         throw permissionError('PERMISSION_DENIED');
     }
     if (signal.aborted) {
@@ -503,15 +526,6 @@ async function saveSessionModel(state, bound, call, target) {
     catch (error) {
         throw modelFailure(state, call, error, { stage: 'set-session-model', sessionId });
     }
-}
-/**
- * A failure before the session ran anything: a `MiniAppAgentError` (e.g. INVALID_ARGUMENTS) reaches
- * the caller as it is, anything else is a retryable `AGENT_UNAVAILABLE`.
- */
-function setupFailure(state, caller, error, context) {
-    if (!(error instanceof MiniAppAgentError))
-        return unavailable(state, caller, error, context);
-    return reject(state, caller, error, { ...context, errorName: errorName(error) });
 }
 function modelFailure(state, call, error, context) {
     return setupFailure(state, call.caller, error, { ...context, operation: call.operation });
@@ -559,7 +573,7 @@ async function dispatch(state, call, admission, start) {
 }
 /** A Mini App never writes the user's permission rules: only `allowOnce` / `deny` pass. */
 async function replyPermission(state, caller, input) {
-    const { bound } = authorize(state, caller);
+    const { bound } = authorize(state, caller, allowsRun, { undecided: 'pass' });
     const invalid = invalidReply(input);
     if (invalid !== undefined) {
         throw reject(state, caller, new MiniAppAgentError('INVALID_ARGUMENTS', invalid));
@@ -656,7 +670,7 @@ async function requireOwner(state, caller, sessionId, readOwner) {
  * `agentName` is set only for a newly created session; continuing never changes the agent or
  * the working directory, both bound at creation.
  */
-async function resolveSession(state, bound, call, requestedModel) {
+async function resolveSession(state, bound, call, options) {
     const { caller, sessionId } = call;
     if (sessionId !== undefined) {
         await requireOwned(state, bound, caller, sessionId);
@@ -665,7 +679,8 @@ async function resolveSession(state, bound, call, requestedModel) {
     return bindNewSession(state, bound, caller, {
         agent: call.agent,
         operation: call.operation,
-        model: requestedModel,
+        model: options.model,
+        signal: options.signal,
     });
 }
 /** Creates the session a first `run` would, in the agent / directory / model the caller's context gives. */
@@ -673,6 +688,9 @@ async function bindNewSession(state, bound, caller, request) {
     const { pluginId, hostSessionId } = caller;
     try {
         const context = await creationContext(state, bound, caller, request.agent);
+        // Stop before persisting a session if the turn was cancelled, revoked, or switched out during lookup.
+        if (request.signal?.aborted)
+            throw abortError(request.signal);
         const { agentName, workspaceDir, createDir } = context;
         const model = request.model ?? context.model;
         // The default's limit belongs to the default selection only, not to a model the call chose.
@@ -696,12 +714,13 @@ async function bindNewSession(state, bound, caller, request) {
     }
 }
 /** `create`: a session bound like a first `run`'s, with no turn and no run slot. */
-async function createBoundSession(state, caller, agent) {
+async function createBoundSession(state, caller, agent, onDispatch) {
     const { bound } = authorize(state, caller);
     const requested = readRequestedAgent(agent, undefined);
     if (requested.invalid !== undefined) {
         throw reject(state, caller, new MiniAppAgentError('INVALID_ARGUMENTS', requested.invalid));
     }
+    onDispatch?.();
     const { sessionId, agentName, model } = await bindNewSession(state, bound, caller, {
         agent: requested.call.agent,
         operation: 'create',
@@ -719,7 +738,7 @@ async function createBoundSession(state, caller, agent) {
     return { sessionId };
 }
 async function listModelOptions(state, caller) {
-    const { bound } = authorize(state, caller);
+    const { bound } = authorize(state, caller, allowsRun, { undecided: 'pass' });
     try {
         const [models, fallback] = await Promise.all([bound.listModels(), bound.resolveModel()]);
         const host = caller.hostSessionId
@@ -732,7 +751,7 @@ async function listModelOptions(state, caller) {
     }
 }
 async function listAgentOptions(state, caller) {
-    const { bound } = authorize(state, caller);
+    const { bound } = authorize(state, caller, allowsRun, { undecided: 'pass' });
     try {
         return { agents: await bound.listAgents() };
     }

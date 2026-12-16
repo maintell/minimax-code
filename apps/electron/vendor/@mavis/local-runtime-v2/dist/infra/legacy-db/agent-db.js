@@ -92,6 +92,7 @@ function ensureAgentSchema(db) {
 }
 function configureAgentDb(db) {
     db.exec(`
+    PRAGMA temp_store = MEMORY;
     PRAGMA journal_mode = WAL;
     PRAGMA busy_timeout = 5000;
     PRAGMA synchronous = NORMAL;

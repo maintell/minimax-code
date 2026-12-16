@@ -17,6 +17,6 @@ export { createCheckpointSession, } from './execution/checkpoint-provider.js';
 export { resolveCheckpointSharedPrefix, } from './execution/checkpoint-shared-prefix.js';
 export { createLocalContextFootprintMeasurer } from './execution/local-context-footprint.js';
 export { createCompactionTriggerAtGetter, createContextCompactors, } from './execution/production-context-compactors.js';
-export { createMainRequestProjection, } from './execution/request-projection.js';
+export { createMainRequestProjection, } from './execution/request-projection/request-projection.js';
 export { ContextUsageAnchorState } from './execution/usage-anchor.js';
 //# sourceMappingURL=index.js.map

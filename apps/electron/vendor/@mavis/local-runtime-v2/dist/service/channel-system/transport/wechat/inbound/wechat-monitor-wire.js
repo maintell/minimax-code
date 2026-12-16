@@ -206,9 +206,6 @@ export class LocalWeChatMonitorWire {
     transportStatus() {
         return this.transport.snapshot();
     }
-    // -------------------------------------------------------------------------
-    // Internals
-    // -------------------------------------------------------------------------
     /** Monitor start precondition: a live (non-QR-pending) bot token. */
     async readStartableRecord() {
         const { agentName, store } = this.options;

@@ -1,7 +1,3 @@
-/**
- * 热更新模块配置常量
- */
-
 import { isDev, isInternalBuild, isInsideBuild, isProd, isStaging, isTest, isEn } from "../../config";
 export let HOT_UPDATE_CHANNELS = Object.freeze([
     'prod',
@@ -75,13 +71,10 @@ export function resolveHotUpdateSigningPublicKeys(channel) {
             return [];
     }
 }
-/** 当前构建信任的 manifest 签名公钥 */
 export let HOT_UPDATE_SIGNING_PUBLIC_KEYS = resolveHotUpdateSigningPublicKeys(HOT_UPDATE_CHANNEL);
-/** 清单文件名 */
 export let MANIFEST_FILENAME = 'manifest.json';
 /** 热更新缓存目录名（位于 userData 下） */
 export let HOT_UPDATE_DIR = 'hot-update';
-/** 状态文件名 */
 export let STATE_FILENAME = 'state.json';
 /** 打包时写入 dist/ 的壳指纹文件名 */
 export let SHELL_FINGERPRINT_FILENAME = 'hot-update-shell.json';
@@ -89,7 +82,6 @@ export let SHELL_FINGERPRINT_FILENAME = 'hot-update-shell.json';
 export let VERSION_COMPLETE_MARKER = '.hot-update-complete.json';
 /** 定时检查间隔（毫秒）- 6 小时 */
 export let CHECK_INTERVAL = 6 * 60 * 60 * 1000;
-/** 首屏可见后延迟多久开始第一次检查 */
 export let FIRST_CHECK_DELAY_AFTER_VISIBLE_MS = 30 * 1000;
 /** 首屏一直未可见时的兜底检查延迟 */
 export let FIRST_CHECK_FALLBACK_DELAY_MS = 5 * 60 * 1000;

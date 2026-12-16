@@ -24,7 +24,6 @@
  */
 // ── Deterministic safety registries (verbatim regex source of truth) ──
 export { HARD_BLOCKED_REGISTRY, SOFT_RISK_REGISTRY, SUBCOMMAND_DANGEROUS_PATTERNS, ALL_DANGEROUS_COMMAND_PATTERNS, DESTRUCTIVE_STANDALONE_COMMANDS, CROSS_PLATFORM_CODE_EXEC, DANGEROUS_BASH_PATTERNS, PIPE_TO_SHELL_PATTERN, LOCAL_SCRIPT_INTERPRETERS_RE, hardBlockedCategoryIsFinalDeny, matchHardBlockedBash, matchHardBlockedFsRead, matchSecretReadForm, allPipeToShellAreInlineLiteralC, isDangerousBashPermission, } from './classifier/dangerous-patterns.js';
-// ── Decision engine ──
 export { PermissionEngine } from './engine.js';
 export { registerDefaultCheckers } from './tools/index.js';
 export { EXTENSION_DEV_ROOT_SEGMENTS, EXTENSION_DEV_SESSION_SEGMENT, } from './tools/extension-dev-directory.js';
@@ -53,23 +52,20 @@ export { readBashCommand, gitBashCommandName } from './tools/bash-command.js';
 export { findHeredocBodies } from './tools/bash-split.js';
 export { isShellCommentStart, findShellCommentLineEnd, readBashExpansion, } from './tools/bash-expansion.js';
 export { commandHasExecutedHeredocBody, commandHasShellScriptHeredocBody, } from './tools/bash-safety-scan.js';
-// ── Permission Core contract / reducer ──
 export { reducePermissionClassifierDecision, reducePermissionDecision, reducePermissionEvaluation, permissionModeToProfile, } from './permission-core.js';
 // ── MCP rule identity `(plugin, server, tool)` ──
 export { MCP_ALLOW_NOT_INHERITED, MCP_PLUGIN_RULE_PREFIX, mcpPluginRuleKey, } from './mcp-rule-subject.js';
 export { adaptLegacyPermissionResult, evaluateLegacyPermission, } from './legacy-permission-adapter.js';
-// ── Cloud gateway gating ──
 export { shouldUseCloudClassify } from './classifier/cloud-classify-client.js';
 // ── Default cloud-gateway classifier budget. `HttpCloudGatewayClient` uses
 //    this as its per-call timeout default.
 export const AUTO_CLASSIFIER_TIMEOUT_MS_DEFAULT = 60_000;
 // ── Host-port surface (consumed by hosts to wire concrete deps) ──
-export { configurePermissionHost, resetPermissionHostForTesting, getPermissionManagedAuthToken, getPermissionPrompt, } from './host-utils.js';
+export { configurePermissionHost, resetPermissionHostForTesting, getPermissionManagedAuthToken, getPermissionManagedBackendRoutingHeaders, getPermissionAccountHoldReporter, getPermissionPrompt, } from './host-utils.js';
 // ── Localized reason formatter (shared wire output) ──
 export { formatDecisionReason, formatAutoClassifierReason, formatBlockedToolReason, localeOrDefault, } from './reason-format.js';
 // ── User-locale detection (used by hosts to pick zh/en templates) ──
 export { detectTextLocale, detectMessagesLocale } from './locale-detect.js';
-// ── Ask-policy + cloud gateway ──
 export { modeToAskPolicy } from './ask-policy.js';
 export { renderConversationContext } from './conversation-renderer.js';
 export { HttpCloudGatewayClient } from './http-cloud-gateway-client.js';

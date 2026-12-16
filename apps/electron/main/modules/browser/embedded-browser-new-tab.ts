@@ -37,7 +37,9 @@ async function createNewEmbeddedBrowserTabOnce(manager, bounds, sessionId, optio
     const target = { tabId: tab.tabId, sessionId: tab.sessionId };
     try {
         if (initialUrl !== null) {
-            await manager.navigate(initialUrl, target);
+            await (options.initialUrlTyped
+                ? manager.navigate(initialUrl, target, { typed: true })
+                : manager.navigate(initialUrl, target));
         }
         if (options.visible) {
             const shown = await manager.show(bounds, target, options.viewport, options.layoutContext);

@@ -19,6 +19,7 @@
  * - minimax://plugin/try?name=xxx     试用指定插件（Chrome 扩展），见 plugin-try.ts
  * - minimax://plugin/details?name=xxx 打开该本地插件的详情页（插件设置区），见 plugin-details.ts
  * - minimax://plugin/boot?name=xxx    把该插件的开机页面设为开机画面（转换器安装后调用），见 plugin-boot.ts
+ * - minimax://plugin/marketplace?name=xxx 打开该官方插件的市场详情（Web 端「在桌面端打开」），见 plugin-marketplace.ts
  */
 import * as path from "path";
 import { app } from "electron";
@@ -36,6 +37,7 @@ import { WORKSPACE_OPEN_ACTION, rememberWorkspaceOpenRequest, setupWorkspaceOpen
 import { PLUGIN_TRY_ACTION, rememberPluginTryRequest, setupPluginTry } from "./plugin-try";
 import { PLUGIN_DETAILS_ACTION, rememberPluginDetailsRequest } from "./plugin-details";
 import { PLUGIN_BOOT_ACTION, rememberPluginBootRequest } from "./plugin-boot";
+import { PLUGIN_MARKETPLACE_ACTION, rememberPluginMarketplaceRequest, setupPluginMarketplace } from "./plugin-marketplace";
 function getProtocolEnvSuffix() {
     const domainUrl = process.env.NEXT_PUBLIC_DOMAIN_URL || '';
     if (isTest ||
@@ -63,17 +65,14 @@ export let PROTOCOL_NAME = getProtocolNameByEnv();
 function isDeepLinkUrl(url) {
     return isSupportedDeepLinkUrl(url);
 }
-// 注册的处理器
 const handlers = new Map([
     [WORKSPACE_OPEN_ACTION, rememberWorkspaceOpenRequest],
     [PLUGIN_TRY_ACTION, rememberPluginTryRequest],
     [PLUGIN_DETAILS_ACTION, rememberPluginDetailsRequest],
     [PLUGIN_BOOT_ACTION, rememberPluginBootRequest],
+    [PLUGIN_MARKETPLACE_ACTION, rememberPluginMarketplaceRequest],
 ]);
 let deepLinkEventHandlersInstalled = false;
-/**
- * 处理 Deep Link
- */
 async function handleDeepLink(url) {
     // The registered protocol may be invoked with an invalid legacy callback.
     // Never log the raw URL because it can contain credentials before parsing
@@ -85,7 +84,7 @@ async function handleDeepLink(url) {
         return;
     }
     console.log('[DeepLink] Parsed action:', parsed.action, 'params:', Object.keys(parsed.params));
-    // 只有注册了处理器的 action（workspace/open、share、plugin/try、plugin/details、plugin/boot）走下面的分支；其他深链保持原有流程。
+    // 只有注册了处理器的 action（workspace/open、share、plugin/try、plugin/details、plugin/boot、plugin/marketplace）走下面的分支；其他深链保持原有流程。
     // 处理器暂存的状态（如 pendingShareLink）必须在任何渲染进程能拉取之前就绪。
     const handler = handlers.get(parsed.action);
     if (handler) {
@@ -109,7 +108,6 @@ async function handleDeepLink(url) {
             return;
         }
     }
-    // 确保窗口存在并聚焦
     let mainWindow = getMainWindow();
     if (!mainWindow) {
         await windowManager.createInitialWindow();
@@ -120,7 +118,6 @@ async function handleDeepLink(url) {
             mainWindow.restore();
         }
         mainWindow.focus();
-        // 通知渲染进程
         mainWindow.webContents.send(IPC_CHANNELS.DEEPLINK_RECEIVED, parsed);
     }
     if (!handler) {
@@ -128,9 +125,6 @@ async function handleDeepLink(url) {
         console.log('[DeepLink] No handler for action:', parsed.action);
     }
 }
-/**
- * 注册 Deep Link 处理器
- */
 export function registerDeepLinkHandler(action, handler) {
     handlers.set(action, handler);
 }
@@ -169,10 +163,8 @@ export function acquireSingleInstanceLock() {
         // the existing lock owner, including Windows OAuth launches.
         if (isDev && !process.argv.some(isDeepLinkUrl))
             return true;
-        // 另一个实例已在运行，退出当前实例
-        // 不要做任何其他操作，直接退出
         app.quit();
-        return false; // 提前返回，避免执行后续代码
+        return false;
     }
     return true;
 }
@@ -190,6 +182,7 @@ export function setupDeepLinkEventHandlers() {
     process.env.MCODE_APP_SCHEME = PROTOCOL_NAME;
     setupWorkspaceOpen();
     setupPluginTry();
+    setupPluginMarketplace();
     app.on('second-instance', (_event, commandLine) => {
         const url = commandLine.find(isDeepLinkUrl);
         if (url) {
@@ -211,7 +204,6 @@ export function setupDeepLink(lockAlreadyAcquired = false) {
     if (!gotTheLock)
         return false;
     setupDeepLinkEventHandlers();
-    // 设置为默认协议处理器
     if (isDev && process.platform === 'darwin') {
         // 每个 worktree 都有独立的开发版 .app，却共用测试环境的回调协议。
         // macOS 可能把当前 app 识别为协议客户端，同时仍把 URL 交给旧 worktree；
@@ -247,10 +239,8 @@ export function setupDeepLink(lockAlreadyAcquired = false) {
             }
         }
     }
-    // 检查启动参数中是否有 deep link（冷启动时）
     const deepLinkUrl = process.argv.find(isDeepLinkUrl);
     if (deepLinkUrl) {
-        // 等待 app ready 后处理
         app.whenReady().then(() => {
             // 稍微延迟，确保窗口已创建
             setTimeout(() => handleDeepLink(deepLinkUrl), 500);
@@ -273,9 +263,6 @@ function buildDevProtocolLaunchEnvironment() {
         MAVIS_ELECTRON_DEV_PORT: process.env.MAVIS_ELECTRON_DEV_PORT,
     };
 }
-/**
- * 获取协议名称
- */
 export function getProtocolName() {
     return PROTOCOL_NAME;
 }

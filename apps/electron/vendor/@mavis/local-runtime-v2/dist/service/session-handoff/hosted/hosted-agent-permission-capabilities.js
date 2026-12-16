@@ -4,7 +4,6 @@ import { buildLocalPermissionRuleContents, readLocalPermissionMode, buildPermiss
 import { safeJsonStringify } from '../../../infra/transport/host-http.js';
 import { requestLocalPermissionApproval, } from '../../permission/index.js';
 /** Adapts v1 permission policy and approval ownership for hosted v2 Agent Turns. */
-/** Maps one permission verdict onto the hosted Agent decision contract. */
 function toHostedPermissionDecision(decision) {
     if (decision.behavior === 'deny') {
         return { behavior: 'deny', reason: decision.reason };
@@ -212,6 +211,9 @@ function permissionOrigin(channelContext) {
         chatId: channelContext.chatId,
         ...(channelContext.chatType?.trim() ? { chatType: channelContext.chatType } : {}),
         ...(channelContext.threadId?.trim() ? { threadId: channelContext.threadId } : {}),
+        ...(channelContext.platform === 'qq'
+            ? { senderId: channelContext.senderId, sourceMessageId: channelContext.sourceMessageId }
+            : {}),
     };
 }
 //# sourceMappingURL=hosted-agent-permission-capabilities.js.map

@@ -345,7 +345,7 @@ class WorkspaceFileController extends WorkspaceFileControllerBase {
             catch {
                 /* A failed observation must not affect the Git response. */
             }
-        });
+        }, ctx.signal);
     }
     async getWorkspaceGitMetadata(ctx, req) {
         void ctx;

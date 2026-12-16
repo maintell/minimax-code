@@ -30,6 +30,30 @@ export function buildPreviewArtifactResourceUrlV1(previewId, resourceId) {
 export function isPreviewArtifactResourceUrlV1(value) {
     return typeof value === 'string' && PREVIEW_ARTIFACT_RESOURCE_URL_V1.test(value);
 }
+/** Public operations CDNs shared by Desktop native PPT staging and renderer fallback routing. */
+export const PREVIEW_CDN_HOSTS_V1 = Object.freeze([
+    'cdn.hailuoai.com',
+    'cdn.hailuoai.video',
+    'agent-cdn.minimax.io',
+    'file.cdn.minimax.io',
+    'filecdn.minimax.chat',
+]);
+const PREVIEW_CDN_HOST_SET_V1 = new Set(PREVIEW_CDN_HOSTS_V1);
+export function isAllowedPreviewCdnUrl(value) {
+    if (typeof value !== 'string' || value.length > 8192)
+        return false;
+    try {
+        const url = new URL(value);
+        return (url.protocol === 'https:' &&
+            !url.username &&
+            !url.password &&
+            !url.port &&
+            PREVIEW_CDN_HOST_SET_V1.has(url.hostname));
+    }
+    catch {
+        return false;
+    }
+}
 const SAFE_PREVIEW_DIAGNOSTICS = {
     invalid_request: 'Invalid document preview request',
     invalid_source_archive: 'The document archive is invalid',

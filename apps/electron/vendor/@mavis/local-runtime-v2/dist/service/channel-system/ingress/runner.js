@@ -14,6 +14,7 @@
  */
 import { createHash } from 'node:crypto';
 import {} from '@mavis/conversation-contract';
+import { isChannelEnglishLocale } from '../delivery/receipt-locale.js';
 import { isRejectedChatText, } from '../interaction/questionnaire-contracts.js';
 import { buildCollectedOutbound } from '../delivery/outbound-message.js';
 import { collectChannelResponseFromMessages, withReplyAttachments, } from '../delivery/response-collector.js';
@@ -33,23 +34,33 @@ export { LocalChannelOutboundStore, } from '../delivery/outbound-store.js';
  */
 function formatQueuedNoticeText(ahead) {
     const count = Math.max(1, ahead);
-    return `⏳ 已加入队列，前方还有 ${count} 条消息，请稍候...`;
+    return isChannelEnglishLocale()
+        ? `⏳ Added to queue (${count} message(s) ahead). Please wait...`
+        : `⏳ 已加入队列，前方还有 ${count} 条消息，请稍候...`;
 }
 /** Acknowledgement for an IM follow-up merged into the running IM Turn. */
-const STEERED_NOTICE_TEXT = '✅ 已收到，已补充到当前任务中。';
-const QUEUE_REASON_NOTICE_TEXT = {
+function steeredNoticeText() {
+    return isChannelEnglishLocale()
+        ? '✅ Received and added to the current task.'
+        : '✅ 已收到，已补充到当前任务中。';
+}
+const QUEUE_REASON_NOTICE_ZH = {
     non_im_turn: '⏳ 当前任务不是从 IM 发起的，消息无法立即发送，已加入队列，当前任务结束后处理。',
     other_im_chat: '⏳ 当前任务来自另一个 IM 对话，消息无法立即发送，已加入队列，当前任务结束后处理。',
 };
-/**
- * Reason notice for an "immediate send" follow-up that still had to queue. It
- * replaces the generic queued notice. The text already says the message waits
- * for the current task, so the count names only the other queued messages in
- * front of it; the running Turn is not one of them.
- */
+const QUEUE_REASON_NOTICE_EN = {
+    non_im_turn: '⏳ The current task was not started from IM, so this message was queued until it finishes.',
+    other_im_chat: '⏳ The current task belongs to another IM chat, so this message was queued until it finishes.',
+};
+/** Reason notice for an "immediate send" follow-up that still had to queue. */
 function formatQueueReasonNoticeText(reason, queuedMessagesAhead) {
-    const text = QUEUE_REASON_NOTICE_TEXT[reason];
-    return queuedMessagesAhead > 0 ? `${text}前方还有 ${queuedMessagesAhead} 条消息。` : text;
+    const en = isChannelEnglishLocale();
+    const text = (en ? QUEUE_REASON_NOTICE_EN : QUEUE_REASON_NOTICE_ZH)[reason];
+    if (queuedMessagesAhead <= 0)
+        return text;
+    return en
+        ? `${text} ${queuedMessagesAhead} message(s) ahead.`
+        : `${text}前方还有 ${queuedMessagesAhead} 条消息。`;
 }
 /** Stable failure for a bound channel whose exact delivery edge is absent. */
 export const CHANNEL_CLIENT_UNAVAILABLE = 'CHANNEL_CLIENT_UNAVAILABLE';
@@ -92,6 +103,10 @@ export class LocalMultiChannelClientRegistry {
     }
     unregister(clientId) {
         this.clients.delete(clientId);
+    }
+    /** Non-throwing lookup by exact client id, for callers with no channel context. */
+    find(clientId) {
+        return this.clients.get(clientId);
     }
     get(ctx) {
         const client = this.clients.get(ctx.clientName);
@@ -228,6 +243,7 @@ export class LocalChannelRunner {
         const inbound = await this.options.infra.handleInbound({
             ctx: input.ctx,
             text: input.text,
+            conversationText: input.conversationText,
             ...(input.attachments ? { attachments: input.attachments } : {}),
             ...(input.quotedMessage ? { quotedMessage: input.quotedMessage } : {}),
             ...(input.eventId ? { eventId: input.eventId } : {}),
@@ -286,7 +302,7 @@ export class LocalChannelRunner {
             // Merged into the running IM Turn: its reply already lands on this chat.
             // A `duplicate` replay was acknowledged the first time, so stay quiet.
             if (inbound.steered === 'merged') {
-                await this.deliverNotice(ctx, STEERED_NOTICE_TEXT, 'steered');
+                await this.deliverNotice(ctx, steeredNoticeText(), 'steered');
             }
             return;
         }
@@ -426,7 +442,7 @@ export class LocalChannelRunner {
             channel: ctx.platform,
             phase: 'replied',
         });
-        return { inbound, questionnaireReply: true };
+        return { inbound, questionnaireReply: true, questionnaireSubmissionStatus: outcome.status };
     }
     /**
      * Chat text the closed questionnaire did not take as an answer goes on as an
@@ -587,6 +603,7 @@ export class LocalChannelRunner {
             ctx,
             sessionId,
             workspaceDir,
+            taskFileWorkspaces: deliver.attachments?.taskFileWorkspaces,
             collected: collectedReply,
             queueItemId,
             replyScope: deliver.replyScope,

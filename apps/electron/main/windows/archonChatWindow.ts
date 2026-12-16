@@ -1,5 +1,4 @@
 /**
- * Archon Chat Window
  * The new default primary window after login.
  * Loads the /archon-chat Next.js page (single-tab architecture).
  * Managed by WindowManager as type 'archon', same level as 'main'.
@@ -105,7 +104,6 @@ export async function createArchonChatWindow(context) {
     attachPluginBootOverlay(window, 'main');
     // Production: daemon API proxy handled by app:// protocol handler (modules/protocol)
     // Dev mode: Next.js rewrites in next.config.js forward /mavis/* → 127.0.0.1:15321
-    // Show window when ready
     window.once('ready-to-show', () => {
         // 先还原最大化再 show，避免窗口先以常态尺寸闪现一帧。
         if (startupState.maximized) {
@@ -114,7 +112,6 @@ export async function createArchonChatWindow(context) {
         window?.show();
         window?.focus();
     });
-    // Handle load failure with retry in dev mode
     window.webContents.on('did-fail-load', async (_event, errorCode, errorDescription, validatedURL) => {
         console.error(`[ArchonChat] Failed to load: ${validatedURL}, Error: ${errorDescription} (${errorCode})`);
         if (isDev && errorCode !== -3) {
@@ -131,7 +128,6 @@ export async function createArchonChatWindow(context) {
             abortAllStreams();
         }
     });
-    // Check for --target-url command-line parameter
     const targetUrlArg = process.argv.find((arg) => arg.startsWith('--target-url='));
     const targetUrl = targetUrlArg ? targetUrlArg.replace('--target-url=', '') : null;
     const getArchonPageUrl = () => {
@@ -212,6 +208,13 @@ export async function createArchonChatWindow(context) {
         }
         return { action: 'allow' };
     });
+    // Once application quit is underway, bypass page beforeunload guards so
+    // unsaved editor state cannot silently cancel BrowserWindow.close().
+    window.webContents.on('will-prevent-unload', (event) => {
+        if (context.isAppQuitting() || context.isForceQuit()) {
+            event.preventDefault();
+        }
+    });
     // Close handler
     // - forceQuit (renderer confirmed / update installed) → close immediately
     // - App quitting (Cmd+Q / tray quit / quitAndInstall) → notify renderer, wait for confirm
@@ -241,7 +244,6 @@ export async function createArchonChatWindow(context) {
             }
         }
     });
-    // Monitor maximize/fullscreen state changes
     window.on('maximize', () => {
         context.getWindow()?.webContents.send(IPC_CHANNELS.WINDOW_MAXIMIZED_CHANGED, true);
     });

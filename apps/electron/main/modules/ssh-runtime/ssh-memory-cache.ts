@@ -1,4 +1,3 @@
-/** Per-host budget of the in-memory read cache. */
 export let SSH_MEMORY_CACHE_HOST_BUDGET_BYTES = 256 * 1024 * 1024;
 /**
  * Bytes read over an SSH data channel, kept in Main's memory so reopening the same file does not

@@ -170,6 +170,9 @@ export function createPtcToolExecutor(options) {
                         ...unknown,
                         record: { ...finalizedOutcome.record, ...unknown.record },
                         retainedFacts: [...finalizedOutcome.retainedFacts, ...unknown.retainedFacts],
+                        ...(finalizedOutcome.taskOutputReads
+                            ? { taskOutputReads: finalizedOutcome.taskOutputReads }
+                            : {}),
                         terminateAgent: finalizedOutcome.terminateAgent,
                     }
                     : unknown;
@@ -257,6 +260,9 @@ function withPtcChildExecutionDetails(result, outcome) {
                 version: 1,
                 record: outcome.record,
                 retained_facts: outcome.retainedFacts,
+                ...(outcome.taskOutputReads && outcome.taskOutputReads.length > 0
+                    ? { task_output_reads: outcome.taskOutputReads }
+                    : {}),
             },
         },
     };
@@ -352,10 +358,24 @@ function completedOutcome(baseRecord, args, result, isError, failure, isErrorOri
                     readToolRejectionReason(own.thrown?.error))
                 : undefined))
         : undefined;
-    const error = effectiveIsError ? outcomeError(failure, result, ownership.owned) : undefined;
+    const builtinErrorCode = sources.evidenceSource === 'builtin' &&
+        ownership.owned &&
+        isPtcToolErrorCode(programmatic?.errorCode)
+        ? programmatic.errorCode
+        : undefined;
+    const error = effectiveIsError
+        ? outcomeError(failure, result, ownership.owned, builtinErrorCode)
+        : undefined;
     const toolErrorCode = error ? thrownToolErrorCode(own, failure) : undefined;
+    const projectedFacts = projected?.retainedFacts ?? [];
+    const projectedTaskOutputReads = projected?.taskOutputReads ?? [];
+    const taskOutputReads = sources.evidenceSource === 'builtin' &&
+        baseRecord.tool_name === 'task_output' &&
+        projectedTaskOutputReads.length === 0
+        ? builtinTaskOutputReads(baseRecord.child_tool_call_id, args, result, effectiveIsError, isErrorOrigin)
+        : projectedTaskOutputReads;
     const retainedFacts = [
-        ...(projected?.retainedFacts ?? []),
+        ...projectedFacts,
         ...(error
             ? [
                 {
@@ -401,6 +421,7 @@ function completedOutcome(baseRecord, args, result, isError, failure, isErrorOri
         // result goes back to the model once the program ends. Stopping the
         // whole program is the Turn's stop button, not the deny button.
         retainedFacts,
+        ...(taskOutputReads.length > 0 ? { taskOutputReads } : {}),
         terminateAgent,
     };
 }
@@ -693,16 +714,58 @@ function logChildTimeout(logger, record, decision) {
     }
 }
 /**
+ * The `task_output` polling observation a host without a PTC result
+ * projection still records. It travels beside `retainedFacts` so a reader
+ * that predates it keeps the whole `details.ptc` envelope.
+ */
+function builtinTaskOutputReads(childToolCallId, args, result, isError, isErrorOrigin) {
+    if (!isRecord(args) || typeof args.task_id !== 'string' || !args.task_id.trim())
+        return [];
+    const taskId = args.task_id;
+    const details = isRecord(result.details) ? result.details : undefined;
+    const receiptTaskId = details && typeof details.task_id === 'string' && details.task_id.trim()
+        ? details.task_id
+        : undefined;
+    if (receiptTaskId !== undefined && receiptTaskId !== taskId)
+        return [];
+    const pollingNoProgress = isErrorOrigin !== 'hook' &&
+        (details?.error_code === 'TASK_POLLING_NO_PROGRESS' ||
+            details?.errorCode === 'TASK_POLLING_NO_PROGRESS');
+    if (!pollingNoProgress &&
+        (isError || !details || details.ok === false || details.is_error === true)) {
+        return [
+            { child_tool_call_id: childToolCallId, task_id: taskId, is_error: true },
+        ];
+    }
+    if (!details || receiptTaskId !== taskId)
+        return [];
+    const status = typeof details.status === 'string' && details.status.length > 0 ? details.status : undefined;
+    const nextOffset = typeof details.next_offset === 'number' &&
+        Number.isSafeInteger(details.next_offset) &&
+        details.next_offset >= 0
+        ? details.next_offset
+        : undefined;
+    return [
+        {
+            child_tool_call_id: childToolCallId,
+            task_id: taskId,
+            ...(status ? { status } : {}),
+            ...(nextOffset === undefined ? {} : { next_offset: nextOffset }),
+        },
+    ];
+}
+/**
  * Guest-facing error for a failed child. `code` always comes from the host's
  * enumeration below. `message` is the tool's own error text when the tool
  * returned an error result that no hook rewrote (MCP/plugin `isError`);
  * otherwise it stays the host or Pi message used before.
  */
-function outcomeError(failure, result, owned) {
+function outcomeError(failure, result, owned, builtinErrorCode) {
     const base = errorFromFailure(failure);
     if (failure === undefined) {
+        const code = builtinErrorCode ?? base.code;
         const text = owned ? boundErrorMessage(resultText(result)) : '';
-        return text ? { code: base.code, message: text, quotable: true } : base;
+        return text ? { code, message: text, quotable: true } : { ...base, code };
     }
     return {
         code: base.code,

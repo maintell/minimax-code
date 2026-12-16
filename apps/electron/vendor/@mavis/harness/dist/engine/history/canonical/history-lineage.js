@@ -1,5 +1,5 @@
 import { boundaryNotFound, HistoryMutationError } from '../history-mutation-error.js';
-import { semanticHistoryRevision, withoutHistoryArtifact, } from './canonical-record.js';
+import { createIncrementalHistoryHasher, semanticHistoryRevision, withoutHistoryArtifact, } from './canonical-record.js';
 const EXTERNAL_USER_ID = /^msg-user-v1-.+$/u;
 const EMPTY_RECORDS = Object.freeze([]);
 /** A lineage the rules cannot trust. Host readers raise the storage codes. */
@@ -40,6 +40,37 @@ export function historyMutationErrorOf(error) {
     return error;
 }
 /**
+ * Builds a single-pass archive summary scanner: feed each decoded canonical record
+ * via `push(record)` and immediately drop its message body; `finish()` yields the
+ * exact semantic revision, leading record, envelope identities, and external-user
+ * fingerprints required by `verifyHistoryLineage` and `indexHistoryLineage`.
+ */
+export function createHistoryArchiveScanner() {
+    const hasher = createIncrementalHistoryHasher();
+    let first;
+    const records = [];
+    const users = [];
+    return {
+        push(record) {
+            if (first === undefined)
+                first = record;
+            hasher.push(record);
+            records.push({ message_id: record.message_id, turn_id: record.turn_id });
+            for (const occurrence of externalUsers([record])) {
+                users.push(occurrence);
+            }
+        },
+        finish() {
+            return {
+                revision: hasher.digest(),
+                headRecords: first ? [first] : EMPTY_RECORDS,
+                records,
+                users,
+            };
+        },
+    };
+}
+/**
  * Walks parent pointers from the active history. Each parent must be listed,
  * plain, reached once and match the revision its pointer stores; external user
  * identities must keep their payload from one generation to the next.
@@ -59,10 +90,10 @@ export async function resolveHistoryLineage(source) {
  * are read, so at most one archive is held at a time.
  */
 export async function verifyHistoryLineage(source) {
-    const verified = await scanVerifiedLineage(source, ({ entry, revision, records }) => ({
+    const verified = await scanVerifiedLineage(source, ({ entry, revision, users }) => ({
         entry,
         revision,
-        users: [...externalUsers(records)],
+        users,
     }));
     return {
         activeGeneration: verified.links.length,
@@ -87,15 +118,15 @@ export async function indexHistoryLineage(source) {
     };
 }
 export async function indexVerifiedHistoryLineage(source) {
-    const verified = await scanVerifiedLineage(source, ({ entry, revision, records }) => {
-        const first = records[0];
+    const verified = await scanVerifiedLineage(source, ({ entry, revision, headRecords, records, users }) => {
+        const first = headRecords[0];
         const summaryId = first?.message.role === 'compactionSummary' ? first.message_id : undefined;
         return {
             entry,
             revision,
             ...(summaryId === undefined ? {} : { summaryId }),
-            records: records.map(({ message_id, turn_id }) => ({ message_id, turn_id })),
-            users: [...externalUsers(records)],
+            records,
+            users,
         };
     });
     return {
@@ -156,12 +187,43 @@ function assertPointerMatchesArchive(pointer, archive) {
     }
 }
 async function scanVerifiedLineage(source, keep) {
-    const walk = await walkHistoryLineage(source, keep);
+    const walk = source.scanArchive
+        ? await walkScannedHistoryLineage(source, source.scanArchive, keep)
+        : await walkHistoryLineage(source, ({ entry, revision, records }) => keep({
+            entry,
+            revision,
+            headRecords: records[0] ? [records[0]] : EMPTY_RECORDS,
+            records: records.map(({ message_id, turn_id }) => ({ message_id, turn_id })),
+            users: [...externalUsers(records)],
+        }));
     validateExternalUserLineage([
         ...walk.links.map(({ users }, generation) => ({ generation, users })),
         { generation: walk.links.length, users: externalUsers(source.active) },
     ]);
     return walk;
+}
+async function walkScannedHistoryLineage(source, scanArchive, keep) {
+    const entries = await source.listArchives();
+    const claimed = source.codec.storedGeneration?.(source.active);
+    let pointer = source.codec.parentOf(source.active, claimed, entries);
+    const reached = new Set();
+    const links = [];
+    while (pointer) {
+        const entry = parentEntry(entries, pointer);
+        if (entry.regular === false)
+            throw new HistoryLineageError('unsafe-artifact');
+        if (reached.has(entry))
+            throw new HistoryLineageError('invalid-generation-marker');
+        reached.add(entry);
+        let scanned = await scanArchive(entry);
+        if (pointer.revision !== undefined && scanned.revision !== pointer.revision) {
+            throw new HistoryLineageError('artifact-revision-mismatch');
+        }
+        links.unshift(keep({ entry, ...scanned }));
+        pointer = source.codec.parentOf(scanned.headRecords, pointer.generation, entries);
+        scanned = undefined;
+    }
+    return { links, orphans: entries.filter((entry) => !reached.has(entry)) };
 }
 /** Reachable parents oldest first, each reduced by `keep` before the next one is read. */
 async function walkHistoryLineage(source, keep) {

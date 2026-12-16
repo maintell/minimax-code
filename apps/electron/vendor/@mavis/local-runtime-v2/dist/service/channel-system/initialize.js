@@ -1,6 +1,5 @@
 import { ChannelFinalReplyObserver } from './delivery/channel-final-reply-observer.js';
 import { ChannelTurnLifecycle } from './delivery/channel-turn-lifecycle.js';
-/** Initializes the v2 owner for Channel ingress, routing and delivery capabilities. */
 function initializeChannelSystem(options) {
     const turnLifecycle = new ChannelTurnLifecycle({ typing: options.product.typing });
     const terminalReplies = new ChannelFinalReplyObserver({
@@ -13,6 +12,12 @@ function initializeChannelSystem(options) {
     return {
         turnLifecycle,
         terminalReplies,
+        finalReplies: {
+            bindHandoff: (handoff) => terminalReplies.bindHandoff(handoff),
+            deliverTurnEnd: (context, end) => terminalReplies.deliverTurnEnd(context, end),
+            deliverFacts: (context, facts) => terminalReplies.deliverFacts(context, facts),
+            resolveRoute: (context) => terminalReplies.resolveRoute(context),
+        },
         resolveTurnReplyChannel: (sessionId, turnId) => terminalReplies.resolvePersistedTurnChannel(sessionId, turnId),
     };
 }

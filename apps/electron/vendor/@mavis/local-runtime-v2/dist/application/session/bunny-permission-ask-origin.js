@@ -80,16 +80,6 @@ function originOf(ports, sessionId, channel, reason) {
         ports.logger?.warn({ sessionId, platform: channel.platform, missing, reason }, 'Bunny permission ask stays on the desktop: its chat address is incomplete');
         return undefined;
     }
-    const address = readReplyAddress(channel);
-    if (!address)
-        return undefined;
-    return {
-        platform: address.platform,
-        clientName: address.clientName,
-        chatId: address.chatId,
-        senderId: address.senderId,
-        chatType: address.chatType,
-        ...(address.threadId ? { threadId: address.threadId } : {}),
-    };
+    return readReplyAddress(channel);
 }
 //# sourceMappingURL=bunny-permission-ask-origin.js.map

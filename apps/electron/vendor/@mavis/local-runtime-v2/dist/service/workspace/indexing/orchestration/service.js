@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { createWorkspaceCapture } from '../capture/capture.js';
 import { emitWorkspaceIndexingObservation, resolveWorkspaceIndexingObservationSink, WorkspaceIndexingMetrics, } from '../scan/metrics.js';
@@ -5,25 +6,56 @@ import { normalizeInitialPreparationTimeoutMs, runInitialPreparationWithDeadline
 import { KeyedOperationQueue } from '../../../../infra/util/keyed-operation-queue.js';
 import { bindWorkspacePreparedSnapshot, createWorkspacePreparedSnapshot, } from '../revision/prepared-snapshot.js';
 import { WorkspacePrewarmCoordinator, } from './prewarm-coordinator.js';
-import { isWorkspaceScanCurrent as isWorkspaceScanCurrentDefault, scanWorkspace as scanWorkspaceDefault, } from '../scan/scanner.js';
+import { isWorkspaceScanCurrent as isWorkspaceScanCurrentDefault, scanWorkspace as scanWorkspaceDefault, WorkspaceFileHashCache, } from '../scan/scanner.js';
+import { FEEDBACK_MAX_PACKED_BYTES } from '../scan/workspace-archive-writer.js';
 import { WorkspaceIndexingCaptureRunner } from './service-capture.js';
+import { WorkspaceEvalTurnCaptures, } from './eval-turn-captures.js';
 import { WorkspaceInitialSnapshotError, } from './service-types.js';
 import { WorkspaceSemanticIndexStore } from '../../../../infra/legacy-db/workspace-indexing-semantic-index-store.js';
-import { assertSameWorkspaceBinding, normalizeWorkspaceIndexingErrorCode, sha256, } from './service-helpers.js';
+import { assertSameWorkspaceBinding, detachWorkspacePreparation, normalizeWorkspaceIndexingErrorCode, sha256, } from './service-helpers.js';
 import { deleteLocalWorkspaceArtifacts, measureLocalWorkspaceArtifacts, } from '../../../../infra/legacy-db/workspace-indexing-workspace-artifact-store.js';
 const DEFAULT_INITIAL_SCAN_ATTEMPTS = 2;
 /**
  * Feedback snapshots (internal builds only) ship inside the feedback log
  * bundle, never to the index, so they use their own ceiling instead of the
- * indexing one (10k files / 100MB): large monorepos would otherwise always be
- * skipped. Source compresses to roughly a quarter, so 1GB of source lands near
- * the bundle's 512MB cap; a snapshot that does not fit is the first artifact
- * dropped and the logs still ship.
+ * indexing one (10k files / 100MB). Uncompressed source bytes are not capped
+ * during scanning — size enforcement applies exclusively to the packed archive
+ * (`FEEDBACK_MAX_PACKED_BYTES` = 4 GiB), while the per-file 10MB filter, 100k
+ * file count limit, and secret/noise exclusion rules remain active.
  */
 const FEEDBACK_SNAPSHOT_SCAN_LIMITS = {
     maxFiles: 100_000,
-    maxTotalBytes: 1024 * 1024 * 1024,
+    maxTotalBytes: Number.MAX_SAFE_INTEGER,
+    // Images and documents the user works with are part of the evidence; other
+    // artifacts (archives, databases, binaries) stay excluded, secret files stay
+    // excluded, and the per-file 10MB cap still applies.
+    includeBinaryArtifacts: isFeedbackArtifact,
 };
+const FEEDBACK_ARTIFACT_EXTENSIONS = new Set([
+    'png',
+    'jpg',
+    'jpeg',
+    'gif',
+    'webp',
+    'bmp',
+    'ico',
+    'tif',
+    'tiff',
+    'heic',
+    'avif',
+    'pdf',
+    'doc',
+    'docx',
+    'xls',
+    'xlsx',
+    'ppt',
+    'pptx',
+]);
+function isFeedbackArtifact(relativePath) {
+    const leaf = relativePath.slice(Math.max(relativePath.lastIndexOf('/'), relativePath.lastIndexOf('\\')) + 1);
+    const dot = leaf.lastIndexOf('.');
+    return dot > 0 && FEEDBACK_ARTIFACT_EXTENSIONS.has(leaf.slice(dot + 1).toLowerCase());
+}
 /**
  * Metric and observation shape per terminal preparation status. `observed`
  * absent means the status is real bookkeeping but not a user-visible
@@ -56,15 +88,20 @@ export class WorkspaceIndexingService {
     metrics;
     createObservationSink;
     onWeakDependencyError;
+    /** Present only on internal builds; see {@link WorkspaceEvalTurnCaptures}. */
+    evalTurns;
     constructor(options) {
         this.dataDir = options.dataDir;
         this.store = options.store;
         this.isEnabled = options.isEnabled;
         const scan = options.scanWorkspace ?? scanWorkspaceDefault;
-        const scanOptions = options.scanOptions ?? {};
         this.metrics = options.metrics ?? new WorkspaceIndexingMetrics();
         this.createObservationSink = options.createObservationSink;
         this.nowMs = options.nowMs ?? Date.now;
+        const scanOptions = {
+            ...options.scanOptions,
+            hashCache: options.scanOptions?.hashCache ?? new WorkspaceFileHashCache({ nowMs: this.nowMs }),
+        };
         const maxScanAttempts = Math.max(1, Math.floor(options.maxInitialScanAttempts ?? DEFAULT_INITIAL_SCAN_ATTEMPTS));
         this.initialPreparationTimeoutMs = normalizeInitialPreparationTimeoutMs(options.initialPreparationTimeoutMs);
         this.prewarm = new WorkspacePrewarmCoordinator({
@@ -89,6 +126,23 @@ export class WorkspaceIndexingService {
         this.resumeRemote = options.resumeRemote ?? (() => undefined);
         this.onWeakDependencyError = options.onWeakDependencyError;
         this.capture = this.createCaptureRunner(options, { scan, scanOptions, maxScanAttempts });
+        this.evalTurns = this.createEvalTurns(options, scanOptions, maxScanAttempts);
+    }
+    createEvalTurns(options, scanOptions, maxScanAttempts) {
+        if (!options.evalTurnCaptures)
+            return undefined;
+        const tuning = typeof options.evalTurnCaptures === 'object' ? options.evalTurnCaptures : {};
+        return new WorkspaceEvalTurnCaptures({
+            dataDir: options.dataDir,
+            // Same retried scan and the same ceiling as the feedback snapshot: the
+            // chain ships in the same bundle.
+            scan: (workspaceDir, signal) => this.capture.scanStable(workspaceDir, maxScanAttempts, signal, FEEDBACK_SNAPSHOT_SCAN_LIMITS),
+            createCapture: options.createCapture ?? createWorkspaceCapture,
+            makeId: options.makeId ?? ((prefix) => `${prefix}_${randomUUID()}`),
+            nowMs: this.nowMs,
+            getCollectionPolicy: scanOptions.getCollectionPolicy,
+            ...tuning,
+        });
     }
     createCaptureRunner(options, scanning) {
         return new WorkspaceIndexingCaptureRunner({
@@ -115,9 +169,20 @@ export class WorkspaceIndexingService {
     async prewarmWorkspace(workspaceDir) {
         return this.prewarm.prewarmWorkspace(workspaceDir);
     }
-    /** Stops best-effort refresh work. Session and Revision state are untouched. */
+    async holdWorkspaceTurn(workspaceDir, turnKey) {
+        await this.prewarm.holdTurn(workspaceDir, turnKey);
+    }
+    releaseWorkspaceTurn(turnKey) {
+        this.prewarm.releaseTurn(turnKey);
+    }
+    /** Stops best-effort refresh work. Session, Revision, and eval-capture state are untouched. */
     closeWorkspacePrewarm() {
         this.prewarm.close();
+    }
+    /** Stops all background timers on Runtime shutdown, including pending eval Turn captures. */
+    close() {
+        this.prewarm.close();
+        this.evalTurns?.close();
     }
     async prepareSessionStart(input) {
         return this.prepareSessionStartForSession(input.sessionId, async () => input);
@@ -290,7 +355,53 @@ export class WorkspaceIndexingService {
      * metrics, or the remote queue.
      */
     async captureFeedbackSnapshot(input, limits = FEEDBACK_SNAPSHOT_SCAN_LIMITS) {
-        return this.capture.captureStandaloneSnapshot({ ...input, limits });
+        // A Session with an eval chain secondary-packs its chain (including a
+        // feedback-time Revision) into `revisions.tar.gz` at feedback time. If the
+        // packed chain exceeds the 4 GiB upload ceiling, drop the Workspace
+        // snapshot directly rather than falling back to a one-off snapshot; only
+        // Sessions without a chain or chains blocked by live policy take a fresh
+        // standalone snapshot.
+        const chain = await this.evalTurns?.exportForFeedback({
+            ...input,
+            ...(limits.maxPackedBytes === undefined ? {} : { maxPackedBytes: limits.maxPackedBytes }),
+        });
+        if (chain?.status === 'exported')
+            return { status: 'captured_chain', files: chain.files };
+        if (chain?.status === 'skipped_limit')
+            return chain;
+        return this.capture.captureStandaloneSnapshot({
+            ...input,
+            limits: {
+                maxFiles: limits.maxFiles ?? FEEDBACK_SNAPSHOT_SCAN_LIMITS.maxFiles,
+                maxTotalBytes: limits.maxTotalBytes ?? FEEDBACK_SNAPSHOT_SCAN_LIMITS.maxTotalBytes,
+                includeBinaryArtifacts: limits.includeBinaryArtifacts ?? FEEDBACK_SNAPSHOT_SCAN_LIMITS.includeBinaryArtifacts,
+            },
+            maxArchiveBytes: limits.maxPackedBytes ?? FEEDBACK_MAX_PACKED_BYTES,
+        });
+    }
+    /** True only on internal builds; other builds must not even look up the Session. */
+    get evalTurnCapturesEnabled() {
+        return this.evalTurns !== undefined;
+    }
+    /**
+     * Internal builds: records the Workspace into the Session's eval chain.
+     * Independent of the indexing preference, store and per-Session lane.
+     */
+    async captureEvalTurn(input) {
+        if (!this.evalTurns)
+            return;
+        // Housekeeping runs detached on a throttled cadence so stale >7d chains are
+        // reclaimed even when the user continues existing Sessions without opening new ones.
+        await this.evalTurns.capture(input);
+        const housekeeping = input.eval.trigger === 'session_created'
+            ? this.evalTurns.pruneExpired()
+            : this.evalTurns.pruneIfDue();
+        if (housekeeping)
+            detachWorkspacePreparation(housekeeping);
+    }
+    /** Detached startup sweep for expired eval chains on internal builds. */
+    pruneExpiredEvalCaptures() {
+        return this.evalTurns?.pruneExpired() ?? Promise.resolve();
     }
     async deleteSession(sessionId, completeSessionDeletion) {
         await this.operations.run(sessionId, async () => {
@@ -306,6 +417,7 @@ export class WorkspaceIndexingService {
                 this.resumeRemote(sessionId);
             }
         });
+        await this.evalTurns?.deleteSession(sessionId);
     }
     /**
      * Read-only footprint of every Session that still owns local snapshots. It

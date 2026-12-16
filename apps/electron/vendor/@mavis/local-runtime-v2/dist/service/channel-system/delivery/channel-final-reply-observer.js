@@ -2,10 +2,11 @@ import { stat } from 'node:fs/promises';
 import { RuntimeEventStatus, RuntimeEventType, } from '@mavis/agent-core/protocol';
 import { sameArtifactPath } from '@mavis/shared/asset-markup';
 import { isSelfReminderId } from '@mavis/shared/cron-purpose';
+import { ACCOUNT_ON_HOLD_ERROR_CODE } from '@mavis/shared/platform-error-codes';
 import { imLogger } from '@mavis/shared/local-runtime-logging/im-logger';
 import { isTurnLifecycleMessageKind } from '@mavis/shared/turn-message-kind';
 import { toConversationCommittedMessage } from '../../session-system/index.js';
-import { coordinatorRequiresCreatorProof } from '../ingress/coordinator-inbound.js';
+import { coordinatorHasPlatformCreatorIdentity } from '../ingress/coordinator-inbound.js';
 import { rebaseMediaPath } from '../ingress/media/media-path-resolve.js';
 import { isChineseLocale, resolveLocalRuntimeLocale } from './receipt-locale.js';
 import { collectChannelResponseFromMessages } from './response-collector.js';
@@ -95,99 +96,158 @@ function readField(value, key) {
  */
 export class ChannelFinalReplyObserver {
     options;
+    handoff;
     constructor(options) {
         this.options = options;
     }
-    async observeRuntimeEvent(input) {
-        const status = terminalStatus(input.event);
-        if (!status)
-            return;
-        try {
-            await this.deliverTerminal(input.context, input.event, status);
-        }
-        finally {
-            await this.options.turnLifecycle.end(input.context);
-        }
+    /**
+     * A capability owner that takes some Turns' final replies over: it sends them later through
+     * {@link deliverTurnEnd}. Every other Turn is sent here, as it ends.
+     */
+    bindHandoff(handoff) {
+        this.handoff = handoff;
     }
-    async deliverTerminal(context, event, status) {
-        const route = await this.resolveReplyChannel(context);
-        if (!route)
-            return this.deliverAssignmentReply(context, event, status);
-        const [messages, session] = await Promise.all([
-            this.options.messages.listTurn(context.sessionId, context.turnId),
-            this.options.sessions.get(context.sessionId),
-        ]);
-        if (status !== 'failed' && !messages.some(isAssistantReply))
+    async observeRuntimeEvent(input) {
+        const end = channelTurnEnd(input.event);
+        if (!end)
             return;
-        const error = status === 'failed' ? terminalError(event) : undefined;
-        await this.options.delivery.deliver({
-            channelContext: route,
-            sessionId: context.sessionId,
-            messages: messages.map(toConversationCommittedMessage),
-            ...(session ? { workspaceDir: session.workspaceDir } : {}),
-            ...(error ? { error } : {}),
-        });
+        if (this.handedOff(input.context))
+            return this.handOver(input.context, end);
+        await this.deliverTurnEnd(input.context, end);
     }
     /**
-     * A report-back or verdict Turn of a task dispatched from an IM chat, a run of
-     * a schedule Bunny created from one, or a delivery of background tasks Bunny
-     * started from one, sends its result back there. Best effort: the desktop shows the Turn either way,
-     * so a chat that cannot be reached (no client, no WeChat token, a send
-     * error) is logged and nothing else is tried, and the Turn still ends.
+     * Sends one ended Turn's final reply by the rules below, then ends its typing: what a Turn
+     * that ends here gets, and what a handed-off Turn gets when its owner sends it.
      */
-    async deliverAssignmentReply(context, event, status) {
-        if (status === 'aborted')
-            return;
-        const { outbound, missing } = await this.resolveOutboundReply(context);
-        if (!outbound) {
-            if (missing)
-                this.warnIncompleteAddress(context, missing);
-            return;
-        }
-        // Only a final failure reaches the chat; a retried one would repeat itself there.
-        if (status === 'failed' && outbound.retriedOnFailure)
-            return;
+    async deliverTurnEnd(context, end) {
         try {
-            await this.sendAssignmentReply(context, event, status, outbound);
+            return await this.send(context, decideFinalReply(context.sessionId, await this.collect(context, end)));
         }
-        catch (error) {
-            (this.options.logger ?? imLogger).warn({
-                sessionId: context.sessionId,
-                turnId: context.turnId,
-                platform: outbound.route.platform,
-                error: error instanceof Error ? error.message : String(error),
-            }, 'Assignment reply could not reach its chat; it stays on the desktop');
+        finally {
+            await this.options.turnLifecycle.end(context);
         }
     }
-    /** Sends a final Turn's reply to its chat; a completed Turn only when it has something for the user. */
-    async sendAssignmentReply(context, event, status, outbound) {
+    /**
+     * Sends a handed-off Turn's final reply from the facts {@link collect} read at its end, by the
+     * same rules, without reading the Turn again; then ends its typing.
+     */
+    async deliverFacts(context, facts) {
+        try {
+            return await this.send(context, decideFinalReply(context.sessionId, facts));
+        }
+        finally {
+            await this.options.turnLifecycle.end(context);
+        }
+    }
+    /** Where the Turn's final reply goes, as {@link collect} reads it; undefined for no chat. */
+    async resolveRoute(context) {
+        const route = await this.resolveReplyChannel(context);
+        if (route)
+            return { kind: 'channel', address: route };
+        const { outbound } = await this.resolveOutboundReply(context);
+        return outbound ? outboundRoute(outbound) : undefined;
+    }
+    handedOff(context) {
+        try {
+            return this.handoff?.takes(context) === true;
+        }
+        catch {
+            return false;
+        }
+    }
+    /**
+     * A handed-off Turn: its facts are read now, when the Turn ended, and given to its owner, which
+     * sends them later. Unreadable facts are given as none; the owner then sends by the Turn.
+     */
+    async handOver(context, end) {
+        const handoff = this.handoff;
+        if (!handoff?.handOver)
+            return;
+        let facts;
+        try {
+            facts = await this.collect(context, end);
+        }
+        catch {
+            facts = undefined;
+        }
+        try {
+            handoff.handOver(context, facts);
+        }
+        catch {
+            // The owner keeps the Turn and sends it by the Turn itself.
+        }
+    }
+    /**
+     * What the final reply of a Turn is decided from, read when the Turn ended: where it goes (the
+     * Turn's own chat, or the chat a Bunny report, verdict, schedule or background task answers),
+     * the Turn's committed rows in order and its workspace. A Turn without an address has none.
+     */
+    async collect(context, end) {
+        const route = await this.resolveReplyChannel(context);
+        if (route)
+            return { end, route: { kind: 'channel', address: route }, ...(await this.read(context)) };
+        if (end.status === 'aborted')
+            return { end };
+        const { outbound, missing } = await this.resolveOutboundReply(context);
+        if (!outbound)
+            return { end, ...(missing ? { missing } : {}) };
+        const replyRoute = outboundRoute(outbound);
+        // Only a final failure reaches the chat; a retried one would repeat itself there.
+        if (end.status === 'failed' && outbound.retriedOnFailure)
+            return { end, route: replyRoute };
+        try {
+            return { end, route: replyRoute, ...(await this.read(context)) };
+        }
+        catch (error) {
+            return { end, route: replyRoute, unreadable: errorText(error) };
+        }
+    }
+    /** The Turn's committed rows, when the first of them was written, and its workspace. */
+    async read(context) {
         const [messages, session] = await Promise.all([
             this.options.messages.listTurn(context.sessionId, context.turnId),
             this.options.sessions.get(context.sessionId),
         ]);
-        const committed = messages.map(toConversationCommittedMessage);
-        if (status === 'completed' && !repliesToUser(outbound, committed))
-            return;
-        // The desktop hangs a closed task's deliverables under the reply that closed it; the chat
-        // gets them with the same reply, never as a message of their own. Only chats whose owner is
-        // proven (Feishu, WeChat) get files Bunny did not attach itself.
-        const attachments = status === 'completed' &&
-            coordinatorRequiresCreatorProof(outbound.route.platform)
-            ? await this.closedTaskAttachments(context, outbound, committed, {
-                since: turnStartedAt(messages),
-                workspaceDir: session?.workspaceDir,
-            })
-            : undefined;
-        const error = status === 'failed' ? terminalError(event) : undefined;
-        await this.options.delivery.deliver({
-            channelContext: outbound.route,
-            sessionId: context.sessionId,
-            messages: committed,
+        const startedAt = turnStartedAt(messages);
+        return {
+            messages: messages.map(toConversationCommittedMessage),
+            ...(startedAt !== undefined ? { startedAt } : {}),
             ...(session ? { workspaceDir: session.workspaceDir } : {}),
-            ...(error ? { error } : {}),
-            replyScope: outbound.replyScope,
-            ...(attachments ? { attachments } : {}),
-        });
+        };
+    }
+    /**
+     * Sends what the rules decided. A Turn's own chat gets its reply or the error; a reply to a
+     * chat a Bunny Turn answers is best effort: the desktop shows the Turn either way, so a chat
+     * that cannot be reached (no client, no WeChat token, a send error) is logged and nothing else
+     * is tried, and the Turn still ends; the caller is told it went `unsent`.
+     */
+    async send(context, decision) {
+        if (decision.missing)
+            this.warnIncompleteAddress(context, decision.missing);
+        if (decision.unreadable !== undefined) {
+            this.warnUnsent(context, decision.platform, decision.unreadable);
+            return 'unsent';
+        }
+        if (!decision.deliver)
+            return 'none';
+        if (!decision.bestEffort) {
+            await this.options.delivery.deliver(decision.deliver);
+            return 'sent';
+        }
+        try {
+            const attachments = decision.closedTasks
+                ? await this.closedTaskAttachments(context, decision.deliver, decision.closedTasks)
+                : undefined;
+            await this.options.delivery.deliver({
+                ...decision.deliver,
+                ...(attachments ? { attachments } : {}),
+            });
+            return 'sent';
+        }
+        catch (error) {
+            this.warnUnsent(context, decision.platform, errorText(error));
+            return 'unsent';
+        }
     }
     /**
      * The deliverables of the tasks this report Turn closed that its words did not attach
@@ -195,35 +255,46 @@ export class ChannelFinalReplyObserver {
      * Turn sent back is not closed; an unreadable send target counts as a send back to all. Over
      * the reply's file bound, none go out and the reply says so.
      */
-    async closedTaskAttachments(context, outbound, messages, turn) {
+    async closedTaskAttachments(context, reply, closed) {
+        const qq = reply.channelContext.platform === 'qq';
+        if (qq && !this.options.delivery.canAttachQQTaskFiles?.(reply.channelContext)) {
+            return undefined;
+        }
         const attached = [
-            ...new Set((collectChannelResponseFromMessages(messages).media ?? []).map((ref) => rebaseMediaPath(ref, turn.workspaceDir).path)),
+            ...new Set((collectChannelResponseFromMessages(reply.messages).media ?? []).map((ref) => rebaseMediaPath(ref, reply.workspaceDir).path)),
         ];
         // The same file written another way (`file://`, the other slash) is still the same file.
-        const files = (await this.closedTaskFiles(context, outbound, messages, turn.since)).filter((path) => !attached.some((ref) => sameArtifactPath(ref, path)));
-        return replyAttachments(files, attached.length);
+        const taskFiles = await this.closedTaskFiles(context, closed);
+        const extraFiles = taskFiles.map(({ path }) => path).filter((path) => !attached.some((ref) => sameArtifactPath(ref, path)));
+        const attachments = await replyAttachments(extraFiles, attached.length);
+        if (!qq || !taskFiles.length)
+            return attachments;
+        // Keep the workspace for explicit tags too: a file the reply already names
+        // still needs to be authorized against the task that actually produced it.
+        return {
+            ...(attachments ?? { files: [] }),
+            taskFileWorkspaces: new Map(taskFiles.map(({ path, workspaceDir }) => [path, workspaceDir])),
+        };
     }
-    async closedTaskFiles(context, outbound, messages, since) {
+    async closedTaskFiles(context, closed) {
         const read = this.options.closedTaskFiles;
-        if (!read || !outbound.reportedTaskIds)
+        if (!read || closed.sentBack === 'all')
             return [];
-        const sentBack = sentBackTasks(messages);
-        if (sentBack === 'all')
-            return [];
-        const taskIds = [...outbound.reportedTaskIds].filter((id) => !sentBack.has(id));
+        const sentBack = new Set(closed.sentBack);
+        const taskIds = [...closed.reportedTaskIds].filter((id) => !sentBack.has(id));
         if (!taskIds.length)
             return [];
         try {
-            return [...new Set(await read({ taskIds, ...(since !== undefined ? { since } : {}) }))];
+            const since = closed.since;
+            return await read({ taskIds, ...(since !== undefined ? { since } : {}) });
         }
         catch (error) {
-            (this.options.logger ?? imLogger).warn({
-                sessionId: context.sessionId,
-                turnId: context.turnId,
-                error: error instanceof Error ? error.message : String(error),
-            }, 'Closed task files could not be read; the reply goes without them');
+            (this.options.logger ?? imLogger).warn({ sessionId: context.sessionId, turnId: context.turnId, error: errorText(error) }, 'Closed task files could not be read; the reply goes without them');
             return [];
         }
+    }
+    warnUnsent(context, platform, error) {
+        (this.options.logger ?? imLogger).warn({ sessionId: context.sessionId, turnId: context.turnId, platform, error }, 'Assignment reply could not reach its chat; it stays on the desktop');
     }
     /**
      * The reply of the first source that carries a usable address: the in-process
@@ -285,6 +356,16 @@ export class ChannelFinalReplyObserver {
         return resolveChannelRoute(persisted);
     }
 }
+/**
+ * How a terminal runtime event ended a Turn, as the final reply reads it: its status, and for a
+ * failure the error the reply carries. Undefined for any other event.
+ */
+export function channelTurnEnd(event) {
+    const status = terminalStatus(event);
+    if (!status)
+        return undefined;
+    return status === 'failed' ? { status, error: terminalError(event) } : { status };
+}
 function terminalStatus(event) {
     if (event.type !== RuntimeEventType.SESSION_STATUS &&
         event.type !== RuntimeEventType.TURN_TERMINAL) {
@@ -297,21 +378,132 @@ function terminalStatus(event) {
     return event.payload.status === RuntimeEventStatus.ABORTED ? 'aborted' : undefined;
 }
 function terminalError(event) {
+    // 线上写的是平台业务码，不是 thrift 枚举；按数字比。
+    const errorCode = event.payload.error?.code;
+    if (errorCode === ACCOUNT_ON_HOLD_ERROR_CODE) {
+        // 封控的兜底文案。失败事件的原文是内部英文，IM 里读不懂。
+        return isChineseLocale(resolveLocalRuntimeLocale())
+            ? '账号当前处于封控期，暂时无法使用该功能。'
+            : "Your account is on hold and can't use this feature.";
+    }
     const error = event.payload.error?.message?.trim();
     if (error)
         return error;
     const stopReason = event.payload.stop_reason?.message?.trim();
     return stopReason || 'Turn failed';
 }
+/**
+ * The final reply rules over a Turn's facts. A Turn's own chat gets every Turn with an assistant
+ * row and every failure. A Bunny report, verdict, schedule or background-task Turn answers its
+ * chat only as {@link OutboundReply} says; an aborted one, or a failure that will be retried,
+ * never.
+ */
+function decideFinalReply(sessionId, facts) {
+    const { end, route } = facts;
+    if (!route)
+        return facts.missing ? { missing: facts.missing } : {};
+    const platform = route.address.platform;
+    if (facts.unreadable !== undefined)
+        return { platform, unreadable: facts.unreadable };
+    // What the rules read from the rows: kept by the end record, so that a reply decided from it
+    // reads no tool call (6.1); a record written without them is read by its rows, as before (6.9).
+    const rows = facts.rows ?? turnRowFacts(facts);
+    const deliver = deliverInput(sessionId, route.address, facts);
+    if (route.kind === 'channel')
+        return answersOwnChat(end, rows) ? { deliver } : {};
+    if (!answersBunnyChat(end, route, rows))
+        return {};
+    return {
+        deliver: { ...deliver, replyScope: route.replyScope },
+        bestEffort: true,
+        platform,
+        ...closedTasksOf(facts, route, rows),
+    };
+}
+/**
+ * What the final reply rules read from a Turn's rows, read once when the Turn ended: an end
+ * record keeps these instead of the rows' tool calls, so the outlet decides it from its record.
+ */
+export function turnRowFacts(facts) {
+    const messages = facts.messages ?? [];
+    return {
+        answered: messages.some((message) => message.role === 'assistant'),
+        files: deliversFiles(messages),
+        words: hasWordsForUser(messages),
+        concluded: concludesForUser(messages),
+        outcome: toldUserTaskOutcome(messages, reportedTaskIdsOf(facts)),
+        sentBack: sentBackList(messages),
+    };
+}
+/** The tasks a report Turn reports on; absent for a channel Turn and a verdict wake. */
+function reportedTaskIdsOf(facts) {
+    return facts.route?.kind === 'outbound' ? facts.route.reportedTaskIds : undefined;
+}
+/**
+ * The desktop hangs a closed task's deliverables under the reply that closed it; the chat gets
+ * them with the same completed report reply, never as a message of their own. Only chats whose
+ * owner is proven by the platform itself (Feishu, WeChat) get files Bunny did not attach itself;
+ * a Telegram claim code is not that proof.
+ */
+function closedTasksOf(facts, route, rows) {
+    if (facts.end.status !== 'completed' || !route.reportedTaskIds)
+        return {};
+    if (!coordinatorHasPlatformCreatorIdentity(route.address.platform))
+        return {};
+    const since = facts.startedAt;
+    return {
+        closedTasks: {
+            reportedTaskIds: route.reportedTaskIds,
+            sentBack: rows.sentBack,
+            ...(since !== undefined ? { since } : {}),
+        },
+    };
+}
+/** A Turn's own chat gets every Turn with an assistant row and every failure. */
+function answersOwnChat(end, rows) {
+    return end.status === 'failed' || rows.answered;
+}
+/** A Bunny Turn answers its chat as {@link OutboundReply} says; never aborted or to be retried. */
+function answersBunnyChat(end, route, rows) {
+    if (end.status === 'aborted')
+        return false;
+    if (end.status === 'failed')
+        return !route.retriedOnFailure;
+    return repliesToUser(route, rows);
+}
+function deliverInput(sessionId, channelContext, facts) {
+    const error = facts.end.status === 'failed' ? facts.end.error : undefined;
+    return {
+        channelContext,
+        sessionId,
+        messages: facts.messages ?? [],
+        ...(facts.workspaceDir !== undefined ? { workspaceDir: facts.workspaceDir } : {}),
+        ...(error ? { error } : {}),
+    };
+}
+function outboundRoute(outbound) {
+    return {
+        kind: 'outbound',
+        address: outbound.route,
+        requiresConclusion: outbound.requiresConclusion,
+        reportsTask: outbound.reportsTask,
+        retriedOnFailure: outbound.retriedOnFailure,
+        ...(outbound.reportedTaskIds ? { reportedTaskIds: outbound.reportedTaskIds } : {}),
+        replyScope: outbound.replyScope,
+    };
+}
+function errorText(error) {
+    return error instanceof Error ? error.message : String(error);
+}
 /** A completed Turn's reply goes out only when it says what its kind of Turn must. */
-function repliesToUser(outbound, messages) {
-    if (deliversFiles(messages))
+function repliesToUser(outbound, rows) {
+    if (rows.files)
         return true;
     if (!outbound.requiresConclusion)
-        return hasWordsForUser(messages);
-    if (concludesForUser(messages))
+        return rows.words;
+    if (rows.concluded)
         return true;
-    return outbound.reportsTask && toldUserTaskOutcome(messages, outbound.reportedTaskIds);
+    return outbound.reportsTask && rows.outcome;
 }
 /**
  * A task report or verdict Turn that told the user where the task stands without
@@ -339,6 +531,11 @@ function sendsBackTo(args, reportedTaskIds) {
         return true;
     const target = sendTarget(args);
     return target === undefined || reportedTaskIds.has(target);
+}
+/** The same, as an end record keeps it: a list, or `all`. */
+function sentBackList(messages) {
+    const tasks = sentBackTasks(messages);
+    return tasks === 'all' ? 'all' : [...tasks];
 }
 /** The tasks this Turn sent work back to; `all` when a send names no readable task. */
 function sentBackTasks(messages) {
@@ -448,8 +645,5 @@ function finalReplyText(messages) {
         body += message.text;
     }
     return body.trim();
-}
-function isAssistantReply(message) {
-    return message.role === 'assistant';
 }
 //# sourceMappingURL=channel-final-reply-observer.js.map

@@ -1,5 +1,6 @@
-import { isSensitiveSearchRoot } from '@mavis/agent-tools/desktop';
+import { accountHoldOf } from '../../../account-hold/index.js';
 import { logger } from '../../../../infra/logging/logger.js';
+import { isSensitiveWorkspaceCaptureRoot } from '../scan/scanner.js';
 import { emitWorkspaceIndexingObservation, resolveWorkspaceIndexingObservationSink, WorkspaceIndexingMetrics, } from '../scan/metrics.js';
 import { isWorkspaceIndexingSessionEligible } from '../scan/preference.js';
 import { LocalWorkspaceIndexingRemoteClient } from '../capture/remote-client.js';
@@ -20,6 +21,7 @@ export function createWorkspaceIndexingHostSubsystem(options) {
             authContextInvalidator: options.authContextInvalidator,
             routingContextGetter: options.routingContextGetter,
             fetchImpl: options.fetchImpl,
+            ...(options.accountHoldReporter ? { accountHoldReporter: options.accountHoldReporter } : {}),
         });
     const remoteWorker = options.workspaceIndexingRemoteWorker ??
         new WorkspaceIndexingRemoteWorker({
@@ -29,6 +31,9 @@ export function createWorkspaceIndexingHostSubsystem(options) {
             isEnabled: options.isEnabled,
             nowMs: options.nowMs,
             getCollectionPolicy: options.getCollectionPolicy,
+            // Account hold: indexing routes are ours, so a held account parks on the
+            // policy re-check rather than burning the retry ladder.
+            isAccountOnHold: () => accountHoldOf(options.authContextGetter?.()) !== undefined,
             metrics,
             createObservationSink: options.createWorkspaceIndexingObservationSink,
             onError: (event) => logger.warn(event, 'Workspace indexing remote work failed and will retry'),
@@ -57,10 +62,14 @@ export function createWorkspaceIndexingHostSubsystem(options) {
             metrics,
             createObservationSink: options.createWorkspaceIndexingObservationSink,
             enqueueRemote: (revisionId) => remoteWorker.enqueue(revisionId),
+            evalTurnCaptures: options.workspaceEvalTurnCaptures === true,
             cancelRemote: (sessionId) => remoteWorker.cancelSession(sessionId),
             resumeRemote: (sessionId) => remoteWorker.resumeSession(sessionId),
             onWeakDependencyError: (event) => logger.warn(event, 'Workspace indexing weak dependency failed'),
         });
+    if (options.workspaceEvalTurnCaptures === true && !options.workspaceIndexingService) {
+        detachWorkspacePreparation(service.pruneExpiredEvalCaptures());
+    }
     return { store, service, remoteClient, remoteWorker, semanticIndexStore, semanticSearchService };
 }
 function workspaceIndexingErrorCode(error, fallback) {
@@ -150,8 +159,9 @@ export async function hostCaptureWorkspaceFeedbackSnapshot(host, sessionId, outp
         return { status: 'no_session' };
     if (!isWorkspaceIndexingSessionEligible(session))
         return { status: 'no_workspace' };
-    if (await isSensitiveSearchRoot(session.workspaceDir))
+    if (await isSensitiveWorkspaceCaptureRoot(session.workspaceDir)) {
         return { status: 'sensitive_workspace' };
+    }
     return host.workspaceIndexingService.captureFeedbackSnapshot({
         sessionId,
         workspaceDir: session.workspaceDir,

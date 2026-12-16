@@ -11,7 +11,6 @@
  * remote-API implementations of the same ports without changing any code
  * inside agent-core.
  */
-// ── Public engine surface ───────────────────────────────────────────
 export { CycleEngine } from './engine.js';
 export { PlanGc } from './gc.js';
 export { EngineSessionManager, DEFAULT_END_EVENT_GRACE_MS, } from './engine-session.js';
@@ -22,12 +21,10 @@ export { runVerificationPhase, runVerifiersInParallel, } from './engine-verifica
 export { BoardWatcher, parseBoardEntries, BOARD_POLL_INTERVAL_MS, BOARD_AGGREGATION_INTERVAL_MS, MAX_NUDGE_COUNT, ACTIVITY_RECENCY_THRESHOLD_MS, BOARD_STALE_THRESHOLD_MS, } from './board-watcher.js';
 export { NudgeRegistry } from './nudge-registry.js';
 export { collectFloorViolations, isVerifySkippedTaskAutoContinuable, validatePlanFloor, FloorValidationError, } from './engine-floor-validator.js';
-// ── Pure helpers ────────────────────────────────────────────────────
 export { buildTaskPrompt, buildVerificationPrompt, parseVerifierVerdict, formatCycleReport, } from './prompt-builder.js';
 export { extractJsonFromText, parseStructuredResponse, parseVerifierResponse, buildRetryPrompt, VerifierVerdictSchema, } from './structured-response.js';
 export { PlanSchema, PlanTaskSchema, PlanStateSchema, PlanStatusEnum, DecisionSchema, 
 /** @deprecated Use DecisionSchema instead. */
 PMDecisionSchema, TaskStatusEnum, CyclePhaseEnum, TaskOutputSchema, ObjectiveGateSchema, VerifierResultSchema, TaskResultSchema, TERMINAL_PLAN_STATUSES, VALID_TASK_TRANSITIONS, assertValidTaskTransition, } from './types.js';
-// ── Host wiring ─────────────────────────────────────────────────────
 export { configureTeamHost, resetTeamHostForTesting, getPlanStore, getSessionLifecycle, getSessionBridge, getCommunicationManager, getAgentManager, logger, backgroundCtx, AppError, getMetricsReporter, nowMs, formatLocalDateTime, } from './host-utils.js';
 //# sourceMappingURL=index.js.map

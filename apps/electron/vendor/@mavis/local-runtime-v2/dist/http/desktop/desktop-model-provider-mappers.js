@@ -1,3 +1,4 @@
+import { toContextWindowOptionBadges } from '../controllers/model-provider-mappers.js';
 export function toModelInfo(entry) {
     const record = entry;
     return {
@@ -28,11 +29,16 @@ function toModelContextInfo(record) {
         ...(record.contextWindowOptionHints
             ? { contextWindowOptionHints: { ...record.contextWindowOptionHints } }
             : {}),
+        ...toContextWindowOptionBadgeInfo(record),
         ...(typeof record.modelConfigId === 'string' ? { modelConfigId: record.modelConfigId } : {}),
         ...(typeof record.maxOutputTokens === 'number'
             ? { maxOutputTokens: record.maxOutputTokens }
             : {}),
     };
+}
+function toContextWindowOptionBadgeInfo(record) {
+    const contextWindowOptionBadges = toContextWindowOptionBadges(record.contextWindowOptionBadges);
+    return contextWindowOptionBadges ? { contextWindowOptionBadges } : {};
 }
 function toModelReasoningInfo(record) {
     const thinkingConfig = record.thinkingConfig;

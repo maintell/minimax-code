@@ -230,6 +230,8 @@ class DefaultMcpOAuthService {
                 this.emit(state, binding);
             return { state, revoked: false };
         }
+        if (!attempt)
+            this.lastAttempts.delete(key);
         this.observations.set(key, { ...this.observationScope(binding), authState: 'needs_auth' });
         this.watch(binding, key, 0);
         const revoked = removed ? await this.revoke(binding, removed) : false;
@@ -529,7 +531,7 @@ class DefaultMcpOAuthService {
         };
         // Re-checked inside the lock like commitTokens: a cancel / clear that already ended the
         // attempt must not be followed by a late `failed` record.
-        const { result: current } = await this.store.update(attempt.credentialKey, async (record) => {
+        const { record: persisted, result: current } = await this.store.update(attempt.credentialKey, async (record) => {
             if (this.attempts.get(attempt.id) !== attempt) {
                 return { mutation: { kind: 'keep' }, result: false };
             }
@@ -549,6 +551,9 @@ class DefaultMcpOAuthService {
         });
         if (!current)
             return { errorCode };
+        if (persisted?.state && this.watches.has(attempt.credentialKey)) {
+            this.watch(attempt.binding, attempt.credentialKey, persisted.revision);
+        }
         this.logger?.warn('MCP OAuth authorization failed', {
             target: attempt.binding.target.kind,
             errorCode,
@@ -642,6 +647,7 @@ class DefaultMcpOAuthService {
     }
     onAuthorizerRecordChanged(binding, record) {
         const key = this.credentialKey(binding);
+        this.lastAttempts.delete(key);
         this.observations.delete(key);
         if (record?.state)
             this.watch(binding, key, record.revision);
@@ -726,6 +732,7 @@ class DefaultMcpOAuthService {
                     continue;
                 this.watches.delete(key);
                 this.observations.delete(key);
+                this.lastAttempts.delete(key);
                 if (record?.state?.authState === 'needs_reauth')
                     this.watch(watch.binding, key, record.revision);
                 this.emit(this.viewFor(watch.binding, key, record), watch.binding);

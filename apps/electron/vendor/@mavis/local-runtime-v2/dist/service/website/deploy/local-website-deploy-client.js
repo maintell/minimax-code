@@ -152,6 +152,7 @@ function buildDeployGateway(options) {
             ...(options.baseUrl ? { baseUrl: options.baseUrl } : {}),
             ...(options.authContext ? { authContext: options.authContext } : {}),
             ...(options.authContextGetter ? { authContextGetter: options.authContextGetter } : {}),
+            ...(options.accountHoldReporter ? { accountHoldReporter: options.accountHoldReporter } : {}),
             routingContextGetter: options.routingContextGetter,
         });
     if (!options.authContextGetter)

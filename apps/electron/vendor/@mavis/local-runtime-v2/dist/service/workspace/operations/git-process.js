@@ -2,42 +2,72 @@ import { realpath } from 'node:fs/promises';
 import { addGitObservation, startGitCommandObservation, finishGitCommandObservation, } from '../git-read-observation.js';
 import { execFile as execFileCallback, spawn } from 'node:child_process';
 import { resolve } from 'node:path';
-import { promisify } from 'node:util';
+import { promisify, TextDecoder } from 'node:util';
 import { WorkspaceGitCommandError } from '../contracts.js';
 const execFile = promisify(execFileCallback);
 const GIT_MAX_BUFFER = 16 * 1024 * 1024;
+const FATAL_UTF8_DECODER = new TextDecoder('utf-8', { fatal: true });
+const DIFF_GIT_PREFIX = Buffer.from('diff --git ');
+const DIFF_CC_PREFIX = Buffer.from('diff --cc ');
+const DIFF_COMBINED_PREFIX = Buffer.from('diff --combined ');
+function buildGitExecOptions(workspace, options) {
+    return {
+        cwd: resolve(workspace),
+        encoding: 'buffer',
+        env: gitEnv(options.env),
+        maxBuffer: GIT_MAX_BUFFER,
+        windowsHide: true,
+        ...(options.timeoutMs !== undefined && options.timeoutMs > 0
+            ? { timeout: options.timeoutMs }
+            : {}),
+        ...(options.signal ? { signal: options.signal } : {}),
+    };
+}
+function isGitCommandTimeoutFailure(error, timeoutMs) {
+    return Boolean(error.killed &&
+        timeoutMs !== undefined &&
+        timeoutMs > 0 &&
+        error.code !== 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER');
+}
+function formatGitFailureStderr(err, timedOut, timeoutMs) {
+    const rawStderr = bufferToString(err.stderr);
+    if (!timedOut)
+        return rawStderr || err.message;
+    const timeoutMessage = `Git command timed out after ${timeoutMs}ms`;
+    const trimmed = rawStderr.trim();
+    return trimmed ? `${timeoutMessage}: ${trimmed}` : timeoutMessage;
+}
+function buildGitFailureResult(error, options) {
+    const err = error;
+    const timedOut = isGitCommandTimeoutFailure(err, options.timeoutMs);
+    const stdoutBytes = Buffer.isBuffer(err.stdout) ? err.stdout : undefined;
+    return {
+        code: typeof err.code === 'number' ? err.code : 1,
+        stdout: bufferToString(err.stdout),
+        stderr: formatGitFailureStderr(err, timedOut, options.timeoutMs),
+        ...(timedOut ? { timedOut: true } : {}),
+        ...(stdoutBytes ? { stdoutBytes } : {}),
+    };
+}
 export async function git(args, workspace, options = {}) {
     if (options.signal?.aborted)
         throw abortError();
     const started = startGitCommandObservation(options.trace);
     try {
-        const pending = execFile('git', gitCommandArgs(args), {
-            cwd: resolve(workspace),
-            encoding: 'utf-8',
-            env: gitEnv(options.env),
-            maxBuffer: GIT_MAX_BUFFER,
-            ...(options.signal ? { signal: options.signal } : {}),
-        });
+        const pending = execFile('git', gitCommandArgs(args), buildGitExecOptions(workspace, options));
         if (options.input !== undefined) {
             // An early Git exit can close stdin before all revisions are written.
             // execFile's completion reports the process failure to the caller.
             pending.child.stdin?.on('error', () => { });
             pending.child.stdin?.end(options.input);
         }
-        const result = await pending;
-        return { code: 0, stdout: String(result.stdout ?? ''), stderr: String(result.stderr ?? '') };
+        return toGitRunSuccess(await pending);
     }
     catch (error) {
-        if (isAbortFailure(error, options.signal)) {
+        if (isAbortFailure(error, options.signal))
             throw abortError();
-        }
         addGitObservation(options.trace, 'nonzero_exit_count');
-        const err = error;
-        return {
-            code: typeof err.code === 'number' ? err.code : 1,
-            stdout: bufferToString(err.stdout),
-            stderr: bufferToString(err.stderr) || err.message,
-        };
+        return buildGitFailureResult(error, options);
     }
     finally {
         finishGitCommandObservation(options.trace, args, started);
@@ -152,16 +182,64 @@ function gitEnv(extra) {
     }
     return extra ? { ...env, ...extra } : env;
 }
-function abortError() {
+export function abortError() {
     const error = new Error('Git operation aborted');
     error.name = 'AbortError';
     return error;
 }
-function isAbortFailure(error, signal) {
+export function isAbortFailure(error, signal) {
     return signal?.aborted === true || (error instanceof Error && error.name === 'AbortError');
+}
+function toGitRunSuccess(result) {
+    const stdoutBytes = Buffer.isBuffer(result.stdout)
+        ? result.stdout
+        : Buffer.from(String(result.stdout ?? ''), 'utf-8');
+    return {
+        code: 0,
+        stdout: stdoutBytes.toString('utf-8'),
+        stderr: bufferToString(result.stderr),
+        stdoutBytes,
+    };
 }
 function bufferToString(value) {
     return Buffer.isBuffer(value) ? value.toString('utf-8') : String(value ?? '');
+}
+export function isValidUtf8Bytes(bytes) {
+    if (!bytes)
+        return true;
+    try {
+        FATAL_UTF8_DECODER.decode(bytes);
+        return true;
+    }
+    catch {
+        return false;
+    }
+}
+function isDiffHeaderAt(bytes, offset, allowCombined) {
+    if (bytes.subarray(offset, offset + DIFF_GIT_PREFIX.length).equals(DIFF_GIT_PREFIX))
+        return true;
+    if (!allowCombined)
+        return false;
+    return (bytes.subarray(offset, offset + DIFF_CC_PREFIX.length).equals(DIFF_CC_PREFIX) ||
+        bytes.subarray(offset, offset + DIFF_COMBINED_PREFIX.length).equals(DIFF_COMBINED_PREFIX));
+}
+export function splitGitDiffBuffers(bytes, allowCombined = false) {
+    if (bytes.length === 0)
+        return [];
+    const starts = [];
+    if (isDiffHeaderAt(bytes, 0, allowCombined))
+        starts.push(0);
+    let newline = bytes.indexOf(0x0a);
+    while (newline >= 0) {
+        const next = newline + 1;
+        if (next < bytes.length && isDiffHeaderAt(bytes, next, allowCombined)) {
+            starts.push(next);
+        }
+        newline = bytes.indexOf(0x0a, next);
+    }
+    if (starts.length === 0)
+        return [];
+    return starts.map((start, index) => bytes.subarray(start, starts[index + 1] ?? bytes.length));
 }
 export async function gitRoot(workspace) {
     const result = await git(['rev-parse', '--show-toplevel'], workspace);

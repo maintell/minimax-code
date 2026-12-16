@@ -1,7 +1,3 @@
-/**
- * 热更新模块工具函数
- */
-
 import * as path from "path";
 import * as fs from "fs";
 import * as crypto from "crypto";
@@ -9,10 +5,6 @@ import { app, net } from "electron";
 import { getCategoryLogger } from "../../utils/logger";
 import { HOT_UPDATE_DIR, SHELL_FINGERPRINT_FILENAME } from "./config";
 const logger = getCategoryLogger('update');
-// ==================== 路径相关 ====================
-/**
- * 获取热更新缓存目录路径
- */
 export function getHotUpdateDir() {
     return path.join(app.getPath('userData'), HOT_UPDATE_DIR);
 }
@@ -30,15 +22,11 @@ export function readShellFingerprint(appPath = app.getAppPath()) {
         return null;
     }
 }
-/**
- * 确保目录存在
- */
 export function ensureDir(dirPath) {
     if (!fs.existsSync(dirPath)) {
         fs.mkdirSync(dirPath, { recursive: true });
     }
 }
-// ==================== 网络请求 ====================
 /**
  * 使用 Electron net.fetch 发起 GET 请求；404 返回 null（该通道/版本尚未发布热更新）
  */
@@ -57,9 +45,6 @@ export async function fetchText(url) {
     }
     return response.text();
 }
-/**
- * 计算文件的 SHA256 哈希值
- */
 export async function calculateFileSha256(filePath) {
     return new Promise((resolve, reject) => {
         const hash = crypto.createHash('sha256');
@@ -115,7 +100,6 @@ export async function downloadFile(url, destPath, options) {
         if (expectedSize !== undefined && downloadedSize !== expectedSize) {
             throw new Error(`Size mismatch: expected ${expectedSize}, got ${downloadedSize}`);
         }
-        // 验证 SHA256
         if (expectedSha256) {
             logger.info('[HotUpdate] Verifying file integrity...');
             const actualSha256 = await calculateFileSha256(destPath);
@@ -134,14 +118,9 @@ export async function downloadFile(url, destPath, options) {
         throw error;
     }
     finally {
-        // 释放 reader 资源
         reader?.releaseLock?.();
     }
 }
-// ==================== 版本相关 ====================
-/**
- * 获取当前应用版本
- */
 export function getAppVersion() {
     return app.getVersion();
 }
@@ -151,7 +130,6 @@ export function getAppVersion() {
  */
 export function getBaseAppVersion() {
     const version = app.getVersion();
-    // 匹配 x.y.z 格式，忽略后面的 -xxx.xx 后缀
     const match = version.match(/^(\d+\.\d+\.\d+)/);
     return match ? match[1] : version;
 }

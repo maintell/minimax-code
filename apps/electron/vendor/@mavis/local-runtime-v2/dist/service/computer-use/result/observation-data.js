@@ -67,6 +67,21 @@ function appStateData(input, structured) {
  * only when that row shows it. `token` is the row's ref, so programs written
  * as "act on e.token" get an id that survives later reads.
  */
+const ACTIONABLE_TEXT_CONTAINER_ROLES = new Set([
+    'AXButton',
+    'AXPopUpButton',
+    'AXMenuButton',
+    'AXLink',
+    'AXRadioButton',
+    'AXCheckBox',
+    'AXSwitch',
+    'AXTab',
+    'AXRow',
+    'AXOutlineRow',
+    'AXMenuItem',
+    'AXMenuBarItem',
+    'AXDisclosureTriangle',
+]);
 function shownElements(elements, text, refs) {
     if (!Array.isArray(elements))
         return [];
@@ -76,20 +91,35 @@ function shownElements(elements, text, refs) {
         if (match && !rows.has(Number(match[1])))
             rows.set(Number(match[1]), line);
     }
-    return elements.filter(isRecord).flatMap((element) => {
+    const records = elements.filter(isRecord);
+    return records.flatMap((element, position) => {
         const index = element.element_index;
         const row = Number.isInteger(index) ? rows.get(index) : undefined;
         if (row === undefined)
             return [];
         const ref = refs?.get(index);
+        const role = stringValue(element.role);
+        const label = shownLabel(row, element.label);
+        const actions = shownActions(row, element.actions);
+        const childText = isTextBearingControl(role, actions)
+            ? shownDescendantStaticText({
+                records,
+                parentPos: position,
+                rows,
+                parentRow: row,
+                ownLabel: label,
+            })
+            : undefined;
         return [
             definedFields({
                 index,
-                role: stringValue(element.role),
-                label: quotedIn(row, element.label),
+                role,
+                label,
+                text: childText,
                 value: typeof element.value === 'string'
                     ? quotedIn(row, element.value)
                     : annotatedValue(row, element.value),
+                actions,
                 ref,
                 token: ref,
                 depth: numberValue(element.depth),
@@ -99,6 +129,107 @@ function shownElements(elements, text, refs) {
             }),
         ];
     });
+}
+function shownLabel(row, rawLabel) {
+    if (typeof rawLabel === 'string' && rawLabel) {
+        if (quotedIn(row, rawLabel) !== undefined || row.includes(`(${rawLabel})`)) {
+            return rawLabel;
+        }
+        return undefined;
+    }
+    const paren = /^\s*- \[\d+\]\s+\S+\s+\(([^()\r\n]+)\)(?:\s|$)/u.exec(row);
+    return paren?.[1]?.trim() || undefined;
+}
+function shownActions(row, rawActions) {
+    const block = /\[actions=\[([^\]]+)\]\]/u.exec(row)?.[1];
+    if (!block)
+        return undefined;
+    const shown = new Set(block
+        .split(',')
+        .map((item) => item.trim())
+        .filter(Boolean));
+    if (Array.isArray(rawActions)) {
+        const matched = rawActions.filter((item) => typeof item === 'string' && shown.has(item));
+        return matched.length > 0 ? matched : undefined;
+    }
+    return shown.size > 0 ? [...shown] : undefined;
+}
+function isTextBearingControl(role, actions) {
+    if (role && ACTIONABLE_TEXT_CONTAINER_ROLES.has(role))
+        return true;
+    return actions?.includes('press') === true;
+}
+function shownTextOnChildRow(childRow, child) {
+    const fromValue = typeof child.value === 'string' ? quotedIn(childRow, child.value) : undefined;
+    if (fromValue !== undefined)
+        return fromValue.trim();
+    const fromLabel = typeof child.label === 'string' ? quotedIn(childRow, child.label) : undefined;
+    return fromLabel?.trim();
+}
+function readShownStaticChildRow(child, rows) {
+    if (child.role !== 'AXStaticText' || !Number.isInteger(child.element_index))
+        return undefined;
+    const childRow = rows.get(child.element_index);
+    return childRow ? shownTextOnChildRow(childRow, child) : undefined;
+}
+function collectShownChildRowsText(records, parentPos, rows) {
+    const parentDepth = numberValue(records[parentPos]?.depth);
+    if (parentDepth === undefined || parentDepth < 1)
+        return undefined;
+    const parts = [];
+    for (let i = parentPos + 1; i < records.length; i += 1) {
+        const child = records[i];
+        const childDepth = numberValue(child.depth);
+        if (childDepth === undefined || childDepth <= parentDepth)
+            break;
+        const text = readShownStaticChildRow(child, rows);
+        if (text && !parts.includes(text))
+            parts.push(text);
+    }
+    return parts.length > 0 ? parts.join(' ') : undefined;
+}
+function extractStaticChildText(child) {
+    if (child.role !== 'AXStaticText')
+        return '';
+    const val = typeof child.value === 'string' ? child.value.trim() : '';
+    if (val)
+        return val;
+    return typeof child.label === 'string' ? child.label.trim() : '';
+}
+/**
+ * Aggregates trimmed descendant AXStaticText strings under `records[parentPos]`
+ * in tree order. Shared by `interactive_only` row formatting and PTC
+ * `data.elements` projection so multi-child texts match identically.
+ */
+export function collectDescendantStaticTexts(records, parentPos) {
+    const parentDepth = numberValue(records[parentPos]?.depth);
+    if (parentDepth === undefined || parentDepth < 1)
+        return undefined;
+    const parts = [];
+    for (let index = parentPos + 1; index < records.length; index += 1) {
+        const child = records[index];
+        const childDepth = numberValue(child.depth);
+        if (childDepth === undefined || childDepth <= parentDepth)
+            break;
+        const text = extractStaticChildText(child);
+        if (text && !parts.includes(text))
+            parts.push(text);
+    }
+    return parts.length > 0 ? parts.join(' ') : undefined;
+}
+function inlinedStaticTextOnParentRow(records, parentPos, parentRow) {
+    const aggregated = collectDescendantStaticTexts(records, parentPos);
+    if (!aggregated)
+        return undefined;
+    if (quotedIn(parentRow, aggregated) !== undefined || parentRow.includes(`(${aggregated})`)) {
+        return aggregated;
+    }
+    return undefined;
+}
+function shownDescendantStaticText(input) {
+    const joined = collectShownChildRowsText(input.records, input.parentPos, input.rows) ??
+        inlinedStaticTextOnParentRow(input.records, input.parentPos, input.parentRow);
+    return joined && joined !== input.ownLabel ? joined : undefined;
 }
 /**
  * Rows quote payloads natively ("x") or JSON-escaped when they span lines;

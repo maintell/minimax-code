@@ -66,8 +66,12 @@ function hostDesktopFallbackWords(record) {
 export function hostDesktopFallbackNote(reason, words) {
     const why = words ?? 'the background desktop could not start this time';
     const note = `This runs on the user's own desktop because ${why} (code ${reason}), so Computer Use moves their mouse and windows. Tell the user this once, briefly and in plain words, then go on with the task.`;
-    return reason === 'shadow_not_enabled'
-        ? `${note} End your final reply with <genui-computer-desktop-setup mode="notice" /> on its own line: it lets the user turn the background desktop on for later tasks.`
-        : note;
+    if (reason === 'shadow_not_enabled')
+        return `${note} End your final reply with <genui-computer-desktop-setup mode="notice" /> on its own line: it lets the user turn the background desktop on for later tasks.`;
+    if (reason === 'shadow_credentials_required' || reason === 'shadow_credentials_rejected') {
+        const tagReason = reason === 'shadow_credentials_rejected' ? 'credentials_rejected' : 'credentials_required';
+        return `${note} End your final reply with <genui-computer-desktop-setup mode="notice" reason="${tagReason}" /> on its own line: it lets the user save their Windows account password for the background desktop for later tasks.`;
+    }
+    return note;
 }
 //# sourceMappingURL=desktop-note.js.map

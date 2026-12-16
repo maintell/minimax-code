@@ -66,6 +66,7 @@ export function createTurnExecutor(dependencies, scope, state) {
         runtime: new LocalAgentTurnRunner({
             ...observability,
             reviewContent: host.safety.reviewContent,
+            reviewOutput: 'reviewOutput' in host.safety ? host.safety.reviewOutput : undefined,
             onSlowReview: host.safety.onSlowReview,
             reviewOfflineWait: host.safety.reviewOfflineWait,
             gatewayReviewEnabled: host.safety.gatewayReviewEnabled,
@@ -129,9 +130,6 @@ function reminderHooks(dependencies, scope, state) {
             ...createRunMainRequestProjection(scope).hooks,
             state.outputLimitRecovery.afterCompactionHook,
         ],
-        ...(scope.host.requestTailReminders
-            ? { requestTailReminders: scope.host.requestTailReminders }
-            : {}),
         ...(scope.host.productRequestHooks
             ? { productRequestHooks: scope.host.productRequestHooks }
             : {}),

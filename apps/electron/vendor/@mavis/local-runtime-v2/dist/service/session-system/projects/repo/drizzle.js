@@ -3,7 +3,8 @@ import { and, asc, desc, eq, getTableColumns, gt, isNotNull, lt, or, sql, } from
 import { DEFAULT_PROJECT_ORDER_INDEX, projects } from '../../../../infra/db/schema/projects.js';
 import { sessions } from '../../../../infra/db/schema/sessions.js';
 import { canonicalProjectWorkspaceDir } from '../../shared/workspace.js';
-import { listedFirstValues, moveProjectInList } from '../../shared/project-list-position.js';
+import { listedFirstValues } from '../../shared/project-list-position.js';
+import { moveProjectInList } from './project-list-move.js';
 import { recordProjectRemoval, restoreSessionAfterProjectRemoval, } from '../../shared/project-removal.js';
 import { eligible } from '../sidebar/predicate.js';
 import { sessionAgentNamePredicate } from '../../sessions/repo/agent-name-predicate.js';
@@ -116,15 +117,24 @@ class DrizzleProjectRepository {
         const kind = includeHiddenProjects ? 'catalog-all' : 'catalog-visible';
         const cursor = decodeProjectCursor(options.cursor, kind);
         const limit = normalizeProjectLimit(options.limit);
-        const sessionCountExpression = this.options.db.$count(sessions, projectRootPredicate(options));
+        const counts = this.options.db
+            .select({
+            projectId: sessions.projectId,
+            total: sql `count(*)`.as('total'),
+        })
+            .from(sessions)
+            .where(projectRootPredicate(options))
+            .groupBy(sessions.projectId)
+            .as('project_root_counts');
         const values = this.options.db
             .select({
             project: projects,
-            filteredSessionCount: sessionCountExpression,
+            filteredSessionCount: sql `coalesce(${counts.total}, 0)`,
             listActivityAtMs: projectListActivityExpression,
         })
             .from(projects)
-            .where(and(userProjects, includeHiddenProjects ? undefined : eq(projects.hidden, 0), projectSessionCountPredicate(options, sessionCountExpression), cursor?.kind === 'catalog-visible' || cursor?.kind === 'catalog-all'
+            .leftJoin(counts, eq(counts.projectId, projects.projectId))
+            .where(and(userProjects, includeHiddenProjects ? undefined : eq(projects.hidden, 0), projectSessionCountPredicate(options, counts.total), cursor?.kind === 'catalog-visible' || cursor?.kind === 'catalog-all'
             ? catalogCursorPredicate(cursor)
             : undefined))
             .orderBy(desc(projects.pinned), asc(projects.orderIndex), desc(projectListActivityExpression), asc(projects.projectId))
@@ -160,9 +170,10 @@ class DrizzleProjectRepository {
     async setMetadata(projectId, metadata, nowMs) {
         // Metadata and any legacy removal boundary are committed together;
         // updatedAt advances once and other metadata remains unchanged.
-        const { displayName, iconJson, workspaceRoots, unhide, relist } = metadata;
+        const { displayName, iconJson, boundMiniAppJson, workspaceRoots, unhide, relist } = metadata;
         if (displayName === undefined &&
             iconJson === undefined &&
+            boundMiniAppJson === undefined &&
             workspaceRoots === undefined &&
             !unhide &&
             !relist) {
@@ -173,6 +184,9 @@ class DrizzleProjectRepository {
             extraDataPaths.push(sql `'$.projectIcon', json(${iconJson})`);
         if (workspaceRoots !== undefined) {
             extraDataPaths.push(sql `'$.workspaceRoots', json(${JSON.stringify(workspaceRoots)})`);
+        }
+        if (boundMiniAppJson !== undefined) {
+            extraDataPaths.push(sql `'$.boundMiniApp', json(${boundMiniAppJson})`);
         }
         this.options.db.transaction((tx) => {
             if (unhide) {
@@ -194,7 +208,7 @@ class DrizzleProjectRepository {
             })
                 .where(eq(projects.projectId, projectId))
                 .run();
-        });
+        }, { behavior: 'immediate' });
         return this.getById(projectId);
     }
     async setPinned(projectId, pinned, nowMs) {
@@ -225,7 +239,7 @@ class DrizzleProjectRepository {
             })
                 .where(eq(projects.projectId, projectId))
                 .run();
-        });
+        }, { behavior: 'immediate' });
         return this.getById(projectId);
     }
     async restoreSessionAfterRemoval(sessionId, nowMs) {
@@ -234,7 +248,7 @@ class DrizzleProjectRepository {
             .from(sessions)
             .innerJoin(projects, eq(sessions.projectId, projects.projectId))
             .where(and(eq(sessions.sessionId, sessionId), eligible(true)))
-            .get())));
+            .get())), { behavior: 'immediate' });
     }
     async putOrder(projectIds, nowMs) {
         this.options.db.transaction((tx) => projectIds.forEach((projectId, orderIndex) => {
@@ -242,10 +256,12 @@ class DrizzleProjectRepository {
                 .set({ pinned: 1, orderIndex, updatedAtMs: nowMs })
                 .where(eq(projects.projectId, projectId))
                 .run();
-        }));
+        }), { behavior: 'immediate' });
     }
     async moveListed(projectId, afterProjectId, nowMs) {
-        this.options.db.transaction((tx) => moveProjectInList(tx, projectId, afterProjectId, nowMs));
+        this.options.db.transaction((tx) => moveProjectInList(tx, projectId, afterProjectId, nowMs), {
+            behavior: 'immediate',
+        });
         return this.getById(projectId);
     }
     async touchRecent(projectId, nowMs) {
@@ -262,7 +278,7 @@ const DEFAULT_PROJECT_SESSION_FILTER = {
     excludeInternalTreeSessions: true,
 };
 function projectRootPredicate(options) {
-    return and(eq(sessions.columnarVersion, 3), eq(sessions.projectId, projects.projectId), sessionAgentNamePredicate(options.agentName), projectTaskRootPredicate(options.sessionFilter ?? DEFAULT_PROJECT_SESSION_FILTER));
+    return and(eq(sessions.columnarVersion, 3), isNotNull(sessions.projectId), sessionAgentNamePredicate(options.agentName), projectTaskRootPredicate(options.sessionFilter ?? DEFAULT_PROJECT_SESSION_FILTER));
 }
 /** Undefined when empty projects are listed too. */
 function projectSessionCountPredicate(options, sessionCountExpression) {

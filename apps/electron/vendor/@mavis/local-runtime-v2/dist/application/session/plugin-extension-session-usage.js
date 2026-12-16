@@ -30,6 +30,17 @@ export function createPluginExtensionSessionUsage(deps) {
             return result.snapshot;
         },
         contextWindow: async (sessionId) => contextWindow(deps, sessionId, await row(sessionId)),
+        totals: async (sessionId) => {
+            const summary = await deps.usage.summarizeSession({ sessionId });
+            if (summary.turns <= 0)
+                return undefined;
+            return {
+                inputTokens: summary.inputTokens,
+                outputTokens: summary.outputTokens,
+                cacheReadTokens: summary.cacheReadTokens,
+                cacheWriteTokens: summary.cacheWriteTokens,
+            };
+        },
     };
 }
 async function latestContext(messages, sessionId, previous) {
@@ -67,11 +78,16 @@ function messageId(message) {
     const id = message?.['msg_id'];
     return typeof id === 'string' ? id : undefined;
 }
+/**
+ * Assistant replies persist wire snake_case (`decorateEvent`), while manual `compaction` rows and
+ * older history rows persist in-memory camelCase.
+ */
 function snapshotOf(message) {
     const value = message?.context_usage ?? message?.contextUsage;
     if (!isRecord(value))
         return undefined;
-    const { contextWindowTokens, usedTokens } = value;
+    const contextWindowTokens = value.context_window_tokens ?? value.contextWindowTokens;
+    const usedTokens = value.used_tokens ?? value.usedTokens;
     if (!isCount(contextWindowTokens) || contextWindowTokens <= 0 || !isCount(usedTokens))
         return undefined;
     const components = Array.isArray(value.components)

@@ -1,5 +1,4 @@
 /**
- * 系统通知 IPC 处理
  * 使用 Electron 主进程的 Notification API
  * 即使窗口隐藏也能发送通知
  */
@@ -8,8 +7,20 @@ import { randomUUID } from "node:crypto";
 import { Notification, app, ipcMain } from "electron";
 import { IPC_CHANNELS } from "../config/constants";
 import { getMainWindow, windowManager } from "../windows";
+import { isSessionFocusedInSessionWindow, focusSessionWindow } from "../windows/sessionWindows";
+import { isSessionWindowSender } from "../windows/sessionWindowIdentity";
 import { isDev } from "../config/env";
 import { NotificationClickPayloadStore } from "./notification-click-payloads";
+/** Local session id carried by a notification payload; cloud sessions never own a Session window. */
+function readNotificationSessionId(data) {
+    if (!data)
+        return null;
+    const source = data.source;
+    if (source !== undefined && source !== 'local')
+        return null;
+    const sessionId = data.sessionId;
+    return typeof sessionId === 'string' && sessionId ? sessionId : null;
+}
 const MAX_RETAINED_NOTIFICATIONS = 100;
 const ACTIVATION_DEDUP_WINDOW_MS = 2000;
 const MAX_RECENT_ACTIVATIONS = 100;
@@ -148,12 +159,8 @@ function trimRetainedNotifications() {
         releaseNotification(oldestId, { deletePayload: false });
     }
 }
-/**
- * 显示系统通知
- */
 async function showNotification(options) {
     const { title, body, icon, silent = false, data, skipFocusCheck = false } = options;
-    // 检查是否支持通知
     if (!Notification.isSupported()) {
         console.warn('[Notification] System notifications not supported');
         return;
@@ -166,6 +173,12 @@ async function showNotification(options) {
             // 窗口已聚焦，通过 IPC 通知渲染进程更新 UI 即可
             return;
         }
+    }
+    // 用户正在独立会话窗口里看这个会话：兜底抑制单会话通知。合并通知还包含别的会话，
+    // 由主窗口渲染进程在入批前过滤已聚焦的小窗会话，这里不能整条丢弃。
+    const notifiedSessionId = data?.merged === true ? null : readNotificationSessionId(data);
+    if (notifiedSessionId && isSessionFocusedInSessionWindow(notifiedSessionId)) {
+        return;
     }
     // macOS 自带左侧应用图标，显式 icon 会变成右侧附件，导致 logo 重复。
     let iconPath;
@@ -309,7 +322,26 @@ function setupWindowCreatedObserver() {
         scheduleFlushWhenWindowLoads(win);
     });
 }
+/**
+ * A plain "open this session" click that its Session window can satisfy by
+ * coming forward. Clicks that need more (a Bunny page, a jump to one message)
+ * stay with the main window, which owns that navigation.
+ */
+function readSessionWindowClickTarget(data) {
+    if (!data)
+        return null;
+    const action = data.action;
+    if (action !== undefined && action !== 'navigate_to_session')
+        return null;
+    if (data.messageId !== undefined)
+        return null;
+    return readNotificationSessionId(data);
+}
 function activateAndDispatch(data) {
+    // A local session open in an independent window takes a plain open click itself.
+    const clickedSessionId = readSessionWindowClickTarget(data);
+    if (clickedSessionId && focusSessionWindow(clickedSessionId))
+        return;
     const win = getMainWindow();
     if (!win || win.isDestroyed()) {
         setPendingClick(data);
@@ -383,9 +415,6 @@ async function restoreDeliveredNotifications() {
         console.warn('[Notification] Failed to restore delivered notifications:', error);
     }
 }
-/**
- * 设置通知 IPC 处理器
- */
 export function setupNotificationIPC() {
     setPendingClick(undefined);
     const existingWindow = getMainWindow();
@@ -393,7 +422,12 @@ export function setupNotificationIPC() {
     payloadStore = new NotificationClickPayloadStore(path.join(app.getPath('userData'), 'notification-click-payloads.json'));
     setupWindowCreatedObserver();
     setupWindowsNotificationActivation();
-    ipcMain.handle(IPC_CHANNELS.NOTIFICATION_SHOW, async (_event, options) => {
+    ipcMain.handle(IPC_CHANNELS.NOTIFICATION_SHOW, async (event, options) => {
+        // One producer per app: the main window decides notifications for every
+        // session; a Session window only displays its own conversation.
+        if (isSessionWindowSender(event?.sender)) {
+            return { success: false, error: 'not_notification_owner' };
+        }
         try {
             // Keep startup non-blocking while preventing history cleanup from racing a new delivery.
             await notificationRestorePromise;

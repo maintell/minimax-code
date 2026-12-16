@@ -140,6 +140,7 @@
     "@modelcontextprotocol/sdk": "^1.30.0",
     "@napi-rs/keyring": "2.1.1",
     "@sinclair/typebox": "^0.34.0",
+    "@tencent-connect/qqbot-nodejs": "1.1.0",
     "better-sqlite3": "file:../../better-sqlite3",
     "bmp-js": "0.1.0",
     "croner": "^9",

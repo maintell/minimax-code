@@ -24,6 +24,7 @@ const AGENT_CONFIG_ALLOWLIST = [
     'computerUseActive',
     'hostCapabilityNeedsTools',
     'computerUseGrantable',
+    'operatorToolsBlocked',
     'desktopPluginSkills',
     'ptc_enabled',
     'capability_ceiling',
@@ -239,6 +240,8 @@ export function isComputerUseDefaultEligible(session, request) {
         !session.originCronId &&
         session.visibility !== 'hidden' &&
         !session.archived &&
+        request.provenance.sourceContext?.remoteControl !== true &&
+        request.provenance.sourceContext?.unattended !== true &&
         (request.executionMode === 'continuation'
             ? request.provenance.source === 'turn-continuation'
             : request.provenance.source === 'api') &&
@@ -258,6 +261,16 @@ const FOREGROUND_USER_SOURCES = new Set([
     'questionnaire',
     'turn-continuation',
 ]);
+/** Direct user input, including a questionnaire answer, resend or Continue. */
+export function isForegroundUserConversationInput(request) {
+    const { source, sourceContext } = request.provenance;
+    return (FOREGROUND_USER_SOURCES.has(source) &&
+        (source !== 'api' || request.executionMode !== 'continuation') &&
+        !arrivedThroughChannel(request) &&
+        !request.input.origin &&
+        !request.input.queuedMessages?.some((message) => message.origin) &&
+        readRecord(sourceContext?.questionnaireOwner).kind !== 'thread-goal');
+}
 /**
  * Nobody is waiting, but the card stays in the Session until the user reads the result.
  * A message from another Session counts: a reminder or a peer drove the Turn, not the user.

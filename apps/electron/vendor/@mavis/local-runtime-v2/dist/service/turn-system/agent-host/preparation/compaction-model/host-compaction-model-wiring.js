@@ -4,6 +4,10 @@ export function createHostCompactionModelWiring(input) {
         compactionModel: createCompactionModelSource({
             resolveModel: input.resolveModel,
             readConfig: input.readConfig,
+            ...(input.authContextGetter ? { authContextGetter: input.authContextGetter } : {}),
+            ...(input.readApolloWrittenModel
+                ? { readApolloWrittenModel: input.readApolloWrittenModel }
+                : {}),
             ...(input.metricsClient ? { metricsClient: input.metricsClient } : {}),
         }),
         // The local `compaction.requestShape` first, then the remote kill switch: `isolated` restores

@@ -28,6 +28,7 @@
     }
   },
   "dependencies": {
+    "@mavis/shared": "file:../shared",
     "@modelcontextprotocol/sdk": "^1.30.0",
     "proper-lockfile": "^4"
   }

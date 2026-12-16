@@ -263,11 +263,21 @@ function postScriptTextOutcome(text, sizeBytes, textPreviewMaxBytes) {
         readSucceeded: true,
     };
 }
+function hasInvalidUtf8Bytes(bytes) {
+    try {
+        FATAL_UTF8_DECODER.decode(bytes);
+        return false;
+    }
+    catch {
+        return true;
+    }
+}
 function decodeWorkspaceTextOutcome(bytes, ext, includeSize) {
     const utf16Text = decodeUtf16TextBytes(bytes);
     if (utf16Text === undefined && !TEXT_EXTENSIONS.has(ext) && isProbablyBinary(bytes)) {
         return { value: { type: 'binary', content: '' }, readSucceeded: true };
     }
+    const lossyUtf8 = utf16Text === undefined && hasInvalidUtf8Bytes(bytes);
     return {
         value: {
             type: 'text',
@@ -275,6 +285,7 @@ function decodeWorkspaceTextOutcome(bytes, ext, includeSize) {
             ...(includeSize ? { sizeBytes: bytes.byteLength } : {}),
         },
         readSucceeded: true,
+        ...(lossyUtf8 ? { lossyUtf8: true } : {}),
     };
 }
 function oversizedPreviewOutcome(error, kind = 'office') {

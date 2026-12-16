@@ -166,32 +166,27 @@ export function setupDocumentPreviewProtocolHandler(options = defaultDocumentPre
  * @returns 解析后的文件路径
  */
 function resolveFilePath(basePaths, urlPath) {
-    // 遍历所有基础路径，找到第一个存在的文件
     for (const basePath of basePaths) {
         const filePath = path.join(basePath, urlPath);
         // 防止路径穿越：resolved 路径必须在 basePath 内
         if (!filePath.startsWith(basePath))
             continue;
-        // 如果有扩展名，检查文件是否存在
         if (path.extname(filePath)) {
             if (fs.existsSync(filePath)) {
                 return filePath;
             }
             continue;
         }
-        // 检查是否是目录，加载 index.html
         if (fs.existsSync(filePath) && fs.statSync(filePath).isDirectory()) {
             const indexPath = path.join(filePath, 'index.html');
             if (fs.existsSync(indexPath)) {
                 return indexPath;
             }
         }
-        // 尝试 .html 扩展名
         const htmlPath = filePath + '.html';
         if (fs.existsSync(htmlPath)) {
             return htmlPath;
         }
-        // 尝试目录下的 index.html
         const indexPath = path.join(filePath, 'index.html');
         if (fs.existsSync(indexPath)) {
             return indexPath;
@@ -203,7 +198,6 @@ function resolveFilePath(basePaths, urlPath) {
     if (path.extname(filePath)) {
         return filePath;
     }
-    // 默认返回 index.html
     return path.join(primaryPath, urlPath, 'index.html');
 }
 // ─── Upstream connection tracking ──────────────────────────────────────────
@@ -464,7 +458,6 @@ export function setupProtocolHandler(options = {}) {
             }
         }
         // ── Static files: serve from the boot renderer root ──
-        // 处理根路径
         if (urlPath === '/' || urlPath === '') {
             urlPath = '/index.html';
         }

@@ -213,10 +213,14 @@ function applyAgentNameConflictMigration(dataDir, state, nowMs) {
     let failureStep = 'manifest_prepare';
     try {
         failureStep = 'manifest_prepare';
+        manifest.status = mappings.some((mapping) => mapping.stage === 'renamed')
+            ? 'in_progress'
+            : 'prepared';
         manifest.phase = 'backup';
         manifest.updatedAtMs = nowMs();
         manifest.durationMs = durationSince(startedAtMs, manifest.updatedAtMs);
-        manifest.failureStep = undefined;
+        delete manifest.errorCode;
+        delete manifest.failureStep;
         writeAgentNameConflictManifest(manifestPath, manifest);
         failureStep = 'backup';
         ensureBackup(dataDir, agentDb, backupDir, mappings);
@@ -267,7 +271,9 @@ function applyAgentNameConflictMigration(dataDir, state, nowMs) {
         manifest.updatedAtMs = nowMs();
         manifest.status = 'completed';
         manifest.phase = 'completed';
-        manifest.failureStep = undefined;
+        delete manifest.errorCode;
+        delete manifest.failureStep;
+        manifest.errors = [];
         manifest.durationMs = durationSince(startedAtMs, manifest.updatedAtMs);
         failureStep = 'manifest_prepare';
         writeAgentNameConflictManifest(manifestPath, manifest);

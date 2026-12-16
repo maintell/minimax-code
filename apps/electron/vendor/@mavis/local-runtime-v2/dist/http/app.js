@@ -25,6 +25,7 @@ import { mountBunnyDebugRoutes } from './routing/bunny-debug.js';
 import { mountBunnyVariantRoutes } from './routing/bunny-variant.js';
 import { mountBunnyShadowRoutes } from './routing/bunny-shadow.js';
 import { mountBunnyFirstStepRoutes } from './routing/bunny-first-step.js';
+import { canvasFailureDetails } from '@mavis/shared/canvas-agent';
 import { isRemoteControlRequest } from '../infra/transport/remote-control-request.js';
 export { createV2AgentRuntimeManagementPort } from './controllers/agent-runtime-port.js';
 export { createLocalRuntimeHost } from './host/initialize.js';
@@ -155,7 +156,6 @@ export function ownerCapabilitiesForServices(services) {
             services?.bunnyMessageReactions,
             services?.bunnyReadStates,
         ].some(Boolean),
-        taskSuggestions: Boolean(services?.taskSuggestions),
         sessionActivity: Boolean(services?.sessionActivity),
     };
 }
@@ -356,6 +356,7 @@ function toUiRequestReply(body) {
     return {
         ok: false,
         code: typeof body.code === 'string' ? body.code : 'UI_REQUEST_FAILED',
+        ...(body.canvasError ? { canvasError: canvasFailureDetails(body.canvasError) } : {}),
         ...(typeof body.message === 'string' ? { message: body.message } : {}),
     };
 }

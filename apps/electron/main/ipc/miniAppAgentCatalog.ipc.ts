@@ -3,7 +3,7 @@ import { readMiniAppAgentCreateRequest } from "@mavis/shared/miniapp-surface";
 import { IPC_CHANNELS } from "../config/constants.js";
 import { getEmbeddedBrowserManager } from "../modules/browser/embedded-browser-manager.js";
 import { modelsUtilityMiniAppAgent, agentsUtilityMiniAppAgent, createUtilityMiniAppAgent } from "../modules/local-runtime/utility";
-import { failure, captureTabCaller, toFailure } from "./miniAppAgentIpcSupport";
+import { failure, captureTabCaller, toFailure, untilPageEnds } from "./miniAppAgentIpcSupport";
 /** `models` / `agents` take no page input; the tab alone decides what they list. */
 const readNoInput = () => ({});
 /**
@@ -24,7 +24,7 @@ export function setupMiniAppAgentCatalogIPC() {
             if (!caller)
                 return failure('not_permitted');
             try {
-                return { ok: true, result: await call(caller, input) };
+                return { ok: true, result: await call(caller, input, event.sender) };
             }
             catch (error) {
                 return toFailure(error, { pluginId: caller.pluginId, method });
@@ -33,7 +33,9 @@ export function setupMiniAppAgentCatalogIPC() {
     };
     serve(IPC_CHANNELS.MINIAPP_AGENT_MODELS, 'agent.models', readNoInput, (caller) => modelsUtilityMiniAppAgent({ caller }));
     serve(IPC_CHANNELS.MINIAPP_AGENT_AGENTS, 'agent.agents', readNoInput, (caller) => agentsUtilityMiniAppAgent({ caller }));
-    serve(IPC_CHANNELS.MINIAPP_AGENT_CREATE, 'agent.create', readMiniAppAgentCreateRequest, (caller, { agent }) => createUtilityMiniAppAgent({ caller, ...(agent !== undefined ? { agent } : {}) }));
+    serve(IPC_CHANNELS.MINIAPP_AGENT_CREATE, 'agent.create', readMiniAppAgentCreateRequest,
+    // Only `create` may wait for the user; it ends with its page.
+    (caller, { agent }, page) => untilPageEnds(manager, page, (signal) => createUtilityMiniAppAgent({ caller, ...(agent !== undefined ? { agent } : {}) }, { signal })));
     return () => {
         for (const channel of channels)
             ipcMain.removeHandler(channel);

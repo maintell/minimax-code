@@ -16,8 +16,8 @@
  * via `__setPtySpawnerForTests` without paying the cost of loading the
  * native binding (which is also unavailable in vitest's sandbox).
  */
-import { v4 } from "uuid";
 import { homedir } from "node:os";
+import { v4 } from "uuid";
 import { LOCAL_DESKTOP_RUNTIME_ID } from "@mavis/shared/desktop-runtime";
 import { nativeTheme } from "electron";
 import { logger } from "../../utils";
@@ -25,6 +25,7 @@ import { IPC_CHANNELS } from "../../config/constants";
 import { detectShell } from "./shell-detect";
 import { resolveTerminalCwd } from "./cwd";
 import { resolveWindowsPtyCommand, formatWindowsMissingPtyCommandError } from "./windows-command";
+import { isIgnoredWindowsConsoleHelper, createWindowsChildProcessProbe } from "./windows-process-probe";
 import { OscTitleParser } from "./osc-parser";
 import { ScrollbackBuffer } from "./ring-buffer";
 let cachedSpawner = null;
@@ -52,11 +53,14 @@ export class TerminalManager {
         this.runtimeSuspensions = new Map();
         this.pendingCreations = new Set();
         this.dataObservers = new Set();
+        this.windowsProbe = null;
         this.options = {
             spawner: options.spawner ?? null,
             scrollbackCapacity: options.scrollbackCapacity ?? 10000,
             titleBroadcastDebounceMs: options.titleBroadcastDebounceMs ?? TITLE_BROADCAST_DEBOUNCE_MS,
             windowsCommandDeps: options.windowsCommandDeps,
+            windowsChildProcessProbe: options.windowsChildProcessProbe,
+            windowsProcessProbeOptions: options.windowsProcessProbeOptions,
         };
     }
     /**
@@ -215,6 +219,12 @@ export class TerminalManager {
                 throw error;
             }
         }
+        if (process.platform === 'win32' &&
+            !spec.inline &&
+            spec.runtimeId === LOCAL_DESKTOP_RUNTIME_ID &&
+            !this.options.windowsChildProcessProbe) {
+            this.getOrCreateWindowsProbe().warmUp();
+        }
         logger.info(`[TerminalManager] created terminal id=${id} session=${sessionId} runtime=${spec.runtimeId} command=${spec.command}${spawnCommand !== spec.command ? ` resolved=${spawnCommand}` : ''} cwd=${spawnCwd}`);
         return {
             terminalId: id,
@@ -367,6 +377,56 @@ export class TerminalManager {
             return;
         this.killAndCleanup(record);
     }
+    /**
+     * Check whether a local interactive terminal currently has an active
+     * foreground/child command running (excluding an idle login shell).
+     * SSH terminals run `ssh` locally and cannot inspect remote shell children
+     * from the host OS, so they report `{ running: false }`.
+     */
+    async getActiveProcess(terminalId, runtimeId = LOCAL_DESKTOP_RUNTIME_ID) {
+        const record = this.getTerminalForRuntime(terminalId, runtimeId);
+        if (!record ||
+            record.exited ||
+            record.inline ||
+            record.runtimeId !== LOCAL_DESKTOP_RUNTIME_ID) {
+            return { running: false };
+        }
+        if (process.platform === 'win32') {
+            return this.getActiveWindowsProcess(terminalId, record);
+        }
+        return getActivePosixProcess(record);
+    }
+    async getActiveWindowsProcess(terminalId, record) {
+        const pid = record.pty.pid;
+        if (!Number.isInteger(pid) || pid <= 0)
+            return { running: false };
+        const childName = this.options.windowsChildProcessProbe
+            ? await this.options.windowsChildProcessProbe(pid)
+            : await this.getOrCreateWindowsProbe().probe(pid);
+        if (this.terminals.get(terminalId) !== record ||
+            record.exited ||
+            !childName ||
+            isIgnoredWindowsConsoleHelper(childName)) {
+            return { running: false };
+        }
+        const display = cleanProcessDisplayName(childName);
+        return display ? { running: true, processName: display } : { running: true };
+    }
+    getOrCreateWindowsProbe() {
+        this.windowsProbe ?? (this.windowsProbe = createWindowsChildProcessProbe(this.options.windowsProcessProbeOptions));
+        return this.windowsProbe;
+    }
+    releaseWindowsProbeIfIdle() {
+        if (!this.windowsProbe)
+            return;
+        for (const record of this.terminals.values()) {
+            if (!record.exited && !record.inline && record.runtimeId === LOCAL_DESKTOP_RUNTIME_ID) {
+                return;
+            }
+        }
+        this.windowsProbe.dispose();
+        this.windowsProbe = null;
+    }
     /** Revoke interactive PTYs only; Runtime daemon tasks have a separate owner. */
     disposeByRuntime(runtimeId) {
         for (const pending of this.pendingCreations) {
@@ -428,6 +488,8 @@ export class TerminalManager {
         for (const t of Array.from(this.terminals.values())) {
             this.killAndCleanup(t);
         }
+        this.windowsProbe?.dispose();
+        this.windowsProbe = null;
     }
     /**
      * Visible for tests — read the internal record. Do NOT use from production
@@ -519,6 +581,7 @@ export class TerminalManager {
         for (const fn of record.disposers)
             fn();
         record.disposers = [];
+        this.releaseWindowsProbeIfIdle();
     }
     broadcast(record, channel, payload) {
         const dead = [];
@@ -596,13 +659,11 @@ export class TerminalManager {
             this.removeSubscriber(record, id);
         record.scrollback.clear();
         record.oscParser.reset();
+        this.releaseWindowsProbeIfIdle();
         logger.info(`[TerminalManager] disposed terminal id=${record.id}`);
     }
 }
 
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
 function computeShellArgs(isWindows, shellType) {
     if (!isWindows) {
         // Unix: load the user's profile so PATH and aliases match the regular
@@ -668,6 +729,47 @@ function resolveTerminalUtf8LocaleFallback() {
     }
     return 'C.UTF-8';
 }
+function getActivePosixProcess(record) {
+    let rawProcess;
+    try {
+        rawProcess = record.pty.process;
+    }
+    catch {
+        return { running: false };
+    }
+    if (!rawProcess || rawProcess === 'kernel_task') {
+        return { running: false };
+    }
+    const fgName = normalizeProcessBaseName(rawProcess);
+    if (!fgName)
+        return { running: false };
+    const shellBase = normalizeProcessBaseName(record.shell);
+    const shellTypeBase = normalizeProcessBaseName(record.shellType);
+    // Darwin truncates `p_comm` to MAXCOMLEN (16 bytes).
+    const matchesShell = fgName === shellBase ||
+        fgName === shellTypeBase ||
+        (process.platform === 'darwin' && shellBase.length > 16 && fgName === shellBase.slice(0, 16));
+    if (matchesShell) {
+        return { running: false };
+    }
+    const display = cleanProcessDisplayName(rawProcess);
+    return display ? { running: true, processName: display } : { running: true };
+}
+function normalizeProcessBaseName(raw) {
+    const trimmed = raw.trim().replace(/^-+/, '');
+    if (!trimmed)
+        return '';
+    const base = trimmed.split(/[\\/]/).pop() ?? '';
+    return base.replace(/\.exe$/i, '').toLowerCase();
+}
+function cleanProcessDisplayName(raw) {
+    const trimmed = raw.trim().replace(/^-+/, '');
+    if (!trimmed)
+        return '';
+    const token = trimmed.split(/\s+/)[0] ?? '';
+    const base = token.split(/[\\/]/).pop() ?? token;
+    return base.replace(/\.exe$/i, '');
+}
 function safeDispose(disp) {
     try {
         disp?.dispose();
@@ -677,9 +779,6 @@ function safeDispose(disp) {
         // already gone.
     }
 }
-// ---------------------------------------------------------------------------
-// Singleton accessor
-// ---------------------------------------------------------------------------
 let singleton = null;
 export function getTerminalManager() {
     if (!singleton) {

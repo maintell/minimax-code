@@ -64,21 +64,22 @@ export function planLegacyProfileOverlay(input) {
         ...(input.primaryDisplayNameLocked
             ? {}
             : overlayField('displayName', input.canonicalIdentity?.displayName, input.legacyIdentity?.displayName, input.seedIdentity.displayName)),
-        ...overlayField('description', input.canonicalIdentity?.description, input.legacyIdentity?.description, input.seedIdentity.description),
+        ...overlayField('description', input.canonicalIdentity?.description, input.legacyIdentity?.description, [input.seedIdentity.description, ...(input.seedDefaultDescriptions ?? [])]),
         ...overlayField('avatar', input.canonicalIdentity?.avatar, input.legacyIdentity?.avatar, input.seedIdentity.avatar),
         ...overlayField('defaultWorkspaceDir', input.canonicalConfig?.defaultWorkspaceDir, input.legacyConfig?.defaultWorkspaceDir, undefined),
     };
     return Object.keys(plan).length === 0 ? undefined : plan;
 }
-function overlayField(field, canonicalValue, legacyValue, seedDefault) {
+function overlayField(field, canonicalValue, legacyValue, seedDefaults) {
     const legacy = legacyValue?.trim();
-    const seed = seedDefault?.trim() ?? '';
-    if (!legacy || legacy === seed)
+    const rawSeeds = Array.isArray(seedDefaults) ? seedDefaults : [seedDefaults];
+    const seeds = new Set(rawSeeds.map((s) => s?.trim()).filter((s) => Boolean(s)));
+    if (!legacy || seeds.has(legacy))
         return {};
     const canonical = canonicalValue?.trim() ?? '';
     // A canonical value the user already changed always wins; the legacy row
     // stays as read-only history.
-    if (canonical !== '' && canonical !== seed)
+    if (canonical !== '' && !seeds.has(canonical))
         return {};
     return { [field]: legacy };
 }

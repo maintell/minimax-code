@@ -1,4 +1,5 @@
-import { and, asc, eq, gt, inArray, isNull, lte, lt, min, notInArray, or, sql } from 'drizzle-orm';
+import { and, asc, eq, gt, isNull, lte, lt, min, notInArray, or, sql } from 'drizzle-orm';
+import { queueSessionFilter, queueStatusFilter } from '../../../infra/db/queue-storage.js';
 import { queueItems, queuePauses } from '../../../infra/db/schema/queue.js';
 /**
  * Gives already-enqueued work priority without leaking Queue persistence into
@@ -41,7 +42,7 @@ export function createQueueTurnAdmissionPriorityFence(options = {}) {
             const pendingCount = db
                 .select({ total: sql `count(*)`.mapWith(Number) })
                 .from(queueItems)
-                .where(and(eq(queueItems.sessionId, input.sessionId), inArray(queueItems.status, ['queued', 'claimed']), or(eq(queueItems.status, 'claimed'), isNull(queueItems.expiresAtMs), gt(queueItems.expiresAtMs, input.pausedAtMs))))
+                .where(and(queueSessionFilter(input.sessionId), queueStatusFilter('queued', 'claimed'), or(queueStatusFilter('claimed'), isNull(queueItems.expiresAtMs), gt(queueItems.expiresAtMs, input.pausedAtMs))))
                 .get()?.total ?? 0;
             if (pendingCount === 0)
                 return [];
@@ -78,7 +79,7 @@ export function createQueueTurnAdmissionPriorityFence(options = {}) {
             const pending = Boolean(db
                 .select({ id: queueItems.id })
                 .from(queueItems)
-                .where(and(eq(queueItems.sessionId, input.sessionId), inArray(queueItems.status, ['queued', 'claimed']), or(eq(queueItems.status, 'claimed'), isNull(queueItems.expiresAtMs), gt(queueItems.expiresAtMs, input.restoredAtMs))))
+                .where(and(queueSessionFilter(input.sessionId), queueStatusFilter('queued', 'claimed'), or(queueStatusFilter('claimed'), isNull(queueItems.expiresAtMs), gt(queueItems.expiresAtMs, input.restoredAtMs))))
                 .limit(1)
                 .get());
             if (!pending)
@@ -128,7 +129,7 @@ function blocksQueueCandidate(db, input) {
     return Boolean(db
         .select({ id: queueItems.id })
         .from(queueItems)
-        .where(and(eq(queueItems.sessionId, input.sessionId), inArray(queueItems.status, ['queued', 'claimed']), lte(queueItems.createdAtMs, input.priority.candidateCreatedAtMs)))
+        .where(and(queueSessionFilter(input.sessionId), queueStatusFilter('queued', 'claimed'), lte(queueItems.createdAtMs, input.priority.candidateCreatedAtMs)))
         .orderBy(asc(queueItems.id))
         .limit(1)
         .get());
@@ -137,7 +138,7 @@ function claimedQueueItemBlocks(db, sessionId, priority, queueClaimId) {
     const firstClaimedId = db
         .select({ id: min(queueItems.id) })
         .from(queueItems)
-        .where(and(eq(queueItems.sessionId, sessionId), eq(queueItems.claimId, queueClaimId), eq(queueItems.status, 'claimed')))
+        .where(and(queueSessionFilter(sessionId), eq(queueItems.claimId, queueClaimId), queueStatusFilter('claimed')))
         .get()?.id;
     if (firstClaimedId === null || firstClaimedId === undefined)
         return true;
@@ -150,7 +151,7 @@ function claimedQueueItemBlocks(db, sessionId, priority, queueClaimId) {
     return Boolean(db
         .select({ id: queueItems.id })
         .from(queueItems)
-        .where(and(eq(queueItems.sessionId, sessionId), inArray(queueItems.status, ['queued', 'claimed']), lt(queueItems.id, firstClaimedId), ...(yieldedItemIds.length > 0
+        .where(and(queueSessionFilter(sessionId), queueStatusFilter('queued', 'claimed'), lt(queueItems.id, firstClaimedId), ...(yieldedItemIds.length > 0
         ? [notInArray(queueItems.itemId, [...yieldedItemIds])]
         : [])))
         .orderBy(asc(queueItems.id))

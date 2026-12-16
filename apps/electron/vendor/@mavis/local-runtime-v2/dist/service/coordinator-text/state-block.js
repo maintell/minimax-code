@@ -10,18 +10,36 @@
  * Bunny's memory (the last section) is read at the end of the system prompt instead, rebuilt
  * when the memory files change, so it is part of the cached system prefix.
  */
+import { isBunnyEnglishLocale } from '@mavis/shared/bunny-task-report';
 // The block's sections and its own lines.
 export const STATE_SECTIONS = {
-    tasks: '任务：',
-    ledger: '近期约定：',
-    contexts: '事项简报 context.md：',
-    spaces: '事项：',
-    projects: '近期项目：',
+    get tasks() {
+        return isBunnyEnglishLocale() ? 'Tasks:' : '任务：';
+    },
+    get ledger() {
+        return isBunnyEnglishLocale() ? 'Recent agreements:' : '近期约定：';
+    },
+    get contexts() {
+        return isBunnyEnglishLocale() ? 'Item briefs context.md:' : '事项简报 context.md：';
+    },
+    get spaces() {
+        return isBunnyEnglishLocale() ? 'Items:' : '事项：';
+    },
+    get projects() {
+        return isBunnyEnglishLocale() ? 'Recent projects:' : '近期项目：';
+    },
 };
 /** An empty list. */
-export const STATE_NONE = '无';
+const STATE_NONE = '无';
+export function resolveStateNone() {
+    return isBunnyEnglishLocale() ? 'None' : STATE_NONE;
+}
 /** The line a block carries when the view read took longer than its cap. */
+/** @internal */
 export const STALE_STATE_LINE = '状态可能滞后';
+export function resolveStaleStateLine() {
+    return isBunnyEnglishLocale() ? 'State may be lagging' : STALE_STATE_LINE;
+}
 /** The line a part of the block that could not be read writes in its place. */
 const STATE_UNREADABLE_LINE = {
     task_view: '任务：这一轮读不出，读得出后补上',
@@ -35,16 +53,45 @@ const STATE_UNREADABLE_LINE = {
     reminders: '提醒：这一轮读不出，读得出后补上',
     memory: '记忆：这一轮读不出，读得出后补上',
 };
+const STATE_UNREADABLE_LINE_EN = {
+    task_view: 'Tasks: unavailable this turn; will catch up once readable',
+    previous_turn_start: 'Previous turn start time: unavailable this turn',
+    space_list: 'Item list: unavailable this turn; will catch up once readable',
+    ledger: 'Recent agreements: ledger temporarily unavailable; will catch up once readable. Use working_state list if needed',
+    overview: 'Items and recent projects: unavailable this turn; will catch up once readable',
+    ui_view: 'Interface: unavailable this turn',
+    recall_precheck: 'Possibly relevant earlier conversations: unavailable this turn; use conversation_search if needed',
+    space_context: 'Item briefs context.md: unavailable this turn; will catch up once readable',
+    reminders: 'Reminders: unavailable this turn; will catch up once readable',
+    memory: 'Memory: unavailable this turn; will catch up once readable',
+};
 /** That line, naming the entries of the part that could not be read when `detail` is given. */
 export function stateUnreadableLine(item, detail) {
+    if (isBunnyEnglishLocale()) {
+        const line = STATE_UNREADABLE_LINE_EN[item];
+        return detail ? line.replace(': ', `: ${detail} `) : line;
+    }
     const line = STATE_UNREADABLE_LINE[item];
     return detail ? line.replace('：', `：${detail} `) : line;
 }
 export function stateTimeLine(nowMs, previousStartMs) {
+    if (isBunnyEnglishLocale()) {
+        const since = previousStartMs === undefined ? '' : `, ${stateAge(nowMs - previousStartMs)} since last turn`;
+        return `Now: ${stateLocalTime(nowMs)}${since}`;
+    }
     const since = previousStartMs === undefined ? '' : `，距上一轮 ${stateAge(nowMs - previousStartMs)}`;
     return `现在：${stateLocalTime(nowMs)}${since}`;
 }
 export function panelViewLine(view, nowMs) {
+    if (isBunnyEnglishLocale()) {
+        if (!view)
+            return 'Interface: unknown';
+        const prefix = `Interface (reported ${stateAge(nowMs - view.reportedAtMs)} ago): `;
+        if (!view.panelOpen)
+            return `${prefix}Bunny panel closed`;
+        const space = view.spaceName === undefined ? 'All items' : view.spaceName;
+        return `${prefix}Bunny panel open, viewing item ${space}`;
+    }
     if (!view)
         return '界面：未知';
     const prefix = `界面（${stateAge(nowMs - view.reportedAtMs)}前上报）：`;
@@ -54,28 +101,52 @@ export function panelViewLine(view, nowMs) {
     return `${prefix}Bunny 面板已打开，打开的事项是${space}`;
 }
 export function spaceOverviewLine(space) {
+    if (isBunnyEnglishLocale()) {
+        const open = space.openTasks === undefined ? '' : `Open tasks: ${String(space.openTasks)}`;
+        return `- ${space.name} (${space.id}): ${spaceDetail(space)}${open}`.trimEnd();
+    }
     const open = space.openTasks === undefined ? '' : `未结束的任务 ${String(space.openTasks)} 个`;
     return `- ${space.name}（${space.id}）：${spaceDetail(space)}${open}`;
 }
 function spaceDetail(space) {
+    if (isBunnyEnglishLocale()) {
+        const goal = space.goal ? `Goal: ${space.goal}. ` : 'No goal. ';
+        const projects = space.projects.length ? space.projects.join(', ') : resolveStateNone();
+        return `${goal}Linked projects: ${projects}. `;
+    }
     const goal = space.goal ? `目标是${space.goal}。` : '没有目标。';
     const projects = space.projects.length ? space.projects.join('、') : STATE_NONE;
     return `${goal}关联项目：${projects}。`;
 }
 export function recentProjectLine(name, dir, idleMs) {
+    if (isBunnyEnglishLocale()) {
+        return `- ${name}  ${dir}  ${stateAge(idleMs)} ago`;
+    }
     return `- ${name}  ${dir}  ${stateAge(idleMs)}前`;
 }
 function stateAge(ms) {
     const minutes = Math.max(0, Math.floor(ms / 60_000));
+    if (isBunnyEnglishLocale()) {
+        if (minutes < 60)
+            return `${String(minutes)} min`;
+        if (minutes < 1440)
+            return `${String(Math.floor(minutes / 60))} hr`;
+        const days = Math.floor(minutes / 1440);
+        return `${String(days)} ${days === 1 ? 'day' : 'days'}`;
+    }
     if (minutes < 60)
         return `${String(minutes)} 分钟`;
     if (minutes < 1440)
         return `${String(Math.floor(minutes / 60))} 小时`;
     return `${String(Math.floor(minutes / 1440))} 天`;
 }
+const EN_WEEKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 function stateLocalTime(ms) {
     const d = new Date(ms);
     const pad = (n) => String(n).padStart(2, '0');
+    if (isBunnyEnglishLocale()) {
+        return `${String(d.getFullYear())}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${EN_WEEKDAYS[d.getDay()]} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+    }
     return `${String(d.getFullYear())}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} 周${'日一二三四五六'[d.getDay()]} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 // Task rows (assignment/state/task-delta.ts, assignment/orchestration/snapshot.service.ts).
@@ -83,81 +154,169 @@ function stateLocalTime(ms) {
 export function taskRow(label, parts) {
     return `- [${label}] ${parts.join(' · ')}`;
 }
-export const TASK_STOPPED_DETAIL = '已停止';
+const TASK_STOPPED_DETAIL = '已停止';
+export function resolveTaskStoppedDetail() {
+    return isBunnyEnglishLocale() ? 'Stopped' : TASK_STOPPED_DETAIL;
+}
 /** A task whose last round the user stopped; going on is theirs to ask for. */
-export const TASK_STOPPED_BY_USER_DETAIL = '已停止（用户手动停止，等用户说继续再派）';
+const TASK_STOPPED_BY_USER_DETAIL = '已停止（用户手动停止，等用户说继续再派）';
+export function resolveTaskStoppedByUserDetail() {
+    return isBunnyEnglishLocale()
+        ? 'Stopped (manually stopped by user; wait until user asks to continue)'
+        : TASK_STOPPED_BY_USER_DETAIL;
+}
 export function taskTakenOverDetail(successorSessionId) {
-    return `由任务 ${successorSessionId} 接手`;
+    return isBunnyEnglishLocale()
+        ? `Taken over by task ${successorSessionId}`
+        : `由任务 ${successorSessionId} 接手`;
 }
 /** How a row names each way a task closes. */
 export const TASK_CLOSURE_LABEL = {
-    review_passed: '已关闭（核对后结案）',
+    get review_passed() {
+        return isBunnyEnglishLocale()
+            ? 'Closed (concluded after verification)'
+            : '已关闭（核对后结案）';
+    },
     /** Bunny reached this one by re-checking the work itself, after the dispatched review gave up. */
-    reReviewed: '已关闭（Bunny 重新核对后结案）',
-    user_marked: '已关闭（用户标记完成）',
-    user_round: '已关闭（用户完成）',
-    cancelled: '已取消',
-    taken_over: '已关闭（被接手）',
+    get reReviewed() {
+        return isBunnyEnglishLocale()
+            ? 'Closed (concluded after Bunny re-verification)'
+            : '已关闭（Bunny 重新核对后结案）';
+    },
+    get user_marked() {
+        return isBunnyEnglishLocale() ? 'Closed (marked complete by user)' : '已关闭（用户标记完成）';
+    },
+    get user_round() {
+        return isBunnyEnglishLocale() ? 'Closed (completed by user)' : '已关闭（用户完成）';
+    },
+    get cancelled() {
+        return isBunnyEnglishLocale() ? 'Cancelled' : '已取消';
+    },
+    get taken_over() {
+        return isBunnyEnglishLocale() ? 'Closed (taken over)' : '已关闭（被接手）';
+    },
     /** The runtime closed a round that made no progress; the user decides how it ends. */
-    stalled: '执行中断（长时间无进展，等用户重试、标记完成或取消）',
+    get stalled() {
+        return isBunnyEnglishLocale()
+            ? 'Execution interrupted (no progress for a long time; waiting for user to retry, mark complete, or cancel)'
+            : '执行中断（长时间无进展，等用户重试、标记完成或取消）';
+    },
 };
-export const TASK_CLOSED_LABEL = '已关闭';
+const TASK_CLOSED_LABEL = '已关闭';
+export function resolveTaskClosedLabel() {
+    return isBunnyEnglishLocale() ? 'Closed' : TASK_CLOSED_LABEL;
+}
 export const TASK_CATEGORY_LABEL = {
-    attention: '等你处理',
-    error: '出错',
-    ended: '刚结束',
-    running: '进行中',
+    get attention() {
+        return isBunnyEnglishLocale() ? 'Waiting for you' : '等你处理';
+    },
+    get error() {
+        return isBunnyEnglishLocale() ? 'Error' : '出错';
+    },
+    get ended() {
+        return isBunnyEnglishLocale() ? 'Recently ended' : '刚结束';
+    },
+    get running() {
+        return isBunnyEnglishLocale() ? 'In progress' : '进行中';
+    },
 };
 /** A row for a task leaving a state, and the label of each state a task can be in. */
 export const TASK_STATE_LABEL = {
-    recovered: '已处理，恢复进行中',
-    unstalled: '有新进展，不再停滞',
-    waitingApproval: '等你批准',
-    failed: '出错',
-    reviewFailed: '核对出错',
-    attention: '等你处理',
-    queued: '排队中',
-    running: '进行中',
-    stalled: '进行中 · 停滞',
-    reviewing: '核对中',
+    get recovered() {
+        return isBunnyEnglishLocale() ? 'Handled, resumed in progress' : '已处理，恢复进行中';
+    },
+    get unstalled() {
+        return isBunnyEnglishLocale() ? 'New progress, no longer stalled' : '有新进展，不再停滞';
+    },
+    get waitingApproval() {
+        return isBunnyEnglishLocale() ? 'Waiting for your approval' : '等你批准';
+    },
+    get failed() {
+        return isBunnyEnglishLocale() ? 'Error' : '出错';
+    },
+    get reviewFailed() {
+        return isBunnyEnglishLocale() ? 'Verification error' : '核对出错';
+    },
+    get attention() {
+        return isBunnyEnglishLocale() ? 'Waiting for you' : '等你处理';
+    },
+    get queued() {
+        return isBunnyEnglishLocale() ? 'Queued' : '排队中';
+    },
+    get running() {
+        return isBunnyEnglishLocale() ? 'In progress' : '进行中';
+    },
+    get stalled() {
+        return isBunnyEnglishLocale() ? 'In progress · Stalled' : '进行中 · 停滞';
+    },
+    get reviewing() {
+        return isBunnyEnglishLocale() ? 'Verifying' : '核对中';
+    },
     /**
      * A round that was stopped and is still open; the row's detail says who stopped it. Not 已结束,
      * which a task report uses for a round that ran to its end (TASK_REPORT_DONE_STATUS).
      */
-    stopped: '已中止',
+    get stopped() {
+        return isBunnyEnglishLocale() ? 'Stopped' : '已中止';
+    },
 };
 export function taskRemovedRow(sessionId) {
-    return `- [${TASK_CLOSED_LABEL}] ${sessionId}（任务已归档或删除）`;
+    return isBunnyEnglishLocale()
+        ? `- [${resolveTaskClosedLabel()}] ${sessionId} (task archived or deleted)`
+        : `- [${TASK_CLOSED_LABEL}] ${sessionId}（任务已归档或删除）`;
 }
 /** The changed tasks a block only counts, by category label. */
 export function taskCountLine(total, categories) {
+    if (isBunnyEnglishLocale()) {
+        const parts = categories.map(({ label, count }) => `${label}: ${String(count)}`);
+        return `${String(total)} more task changes not listed (${parts.join(', ')}); will catch up in later turns`;
+    }
     const parts = categories.map(({ label, count }) => `${label} ${String(count)} 个`);
     return `另有 ${String(total)} 个任务变化未列出（${parts.join('，')}），之后几轮补上`;
 }
 /** Why a running task counts as stalled (assignment/orchestration/activity.service.ts). */
 export function stallRepeatedError(firstLine) {
-    return `同样的错误连续出现 3 次：${firstLine}`;
+    return isBunnyEnglishLocale()
+        ? `Same error occurred 3 times in a row: ${firstLine}`
+        : `同样的错误连续出现 3 次：${firstLine}`;
 }
-export const STALL_NO_PROGRESS = '10 分钟没有进展';
+const STALL_NO_PROGRESS = '10 分钟没有进展';
+export function resolveStallNoProgress() {
+    return isBunnyEnglishLocale() ? 'No progress for 10 minutes' : STALL_NO_PROGRESS;
+}
 /** The round's own work never came back and the task was closed for it. */
 export function stallHungWork(minutes) {
-    return `工具调用或后台任务超过 ${minutes} 分钟没有返回，任务已收口并保留已产出内容`;
+    return isBunnyEnglishLocale()
+        ? `Tool call or background task did not return after ${minutes} minutes; task was closed while keeping produced outputs`
+        : `工具调用或后台任务超过 ${minutes} 分钟没有返回，任务已收口并保留已产出内容`;
 }
 // The user's context.md edits (assignment/state/context-delta.ts); every text comes escaped.
 /** The heading a change before the first `## ` section is named by. */
+/** @internal */
 export const CONTEXT_PREAMBLE_HEADING = '开头';
+export function resolveContextPreambleHeading() {
+    return isBunnyEnglishLocale() ? 'Preamble' : CONTEXT_PREAMBLE_HEADING;
+}
 export function contextRevisionLine(space, revision, changedSections) {
     // Only a prefix, and said to be one: a caller that splices it onto a remembered suffix
     // writes a revision that never matches. A write needs the full one, which a read returns.
+    if (isBunnyEnglishLocale()) {
+        const head = `- context.md for item ${contextSpaceName(space)} was modified ` +
+            `(new revision prefix ${revision.slice(0, 8)}, not a writable revision; call bunny_task_space_context_read before writing)`;
+        return changedSections.length ? `${head}, changed: ${changedSections.join(', ')}` : head;
+    }
     const head = `- 事项 ${contextSpaceName(space)}的 context.md 被改过` +
         `（新版本前缀 ${revision.slice(0, 8)}，不是可写的 revision；写前先 bunny_task_space_context_read）`;
     return changedSections.length ? `${head}，改了：${changedSections.join('、')}` : head;
 }
 export function contextGoalLine(space, goal) {
+    if (isBunnyEnglishLocale()) {
+        return `- Goal for item ${contextSpaceName(space)} changed to: ${goal || resolveStateNone()}`;
+    }
     return `- 事项 ${contextSpaceName(space)}的目标改为：${goal || STATE_NONE}`;
 }
 function contextSpaceName(space) {
-    return `${space.name}（${space.id}）`;
+    return isBunnyEnglishLocale() ? `${space.name} (${space.id})` : `${space.name}（${space.id}）`;
 }
 const KIND_LABEL = {
     correction: '纠正',
@@ -165,17 +324,37 @@ const KIND_LABEL = {
     open_question: '待答问题',
     context_gap: '待写进 context.md 的决定',
 };
+const KIND_LABEL_EN = {
+    correction: 'Correction',
+    constraint: 'Constraint',
+    open_question: 'Open question',
+    context_gap: 'Decision pending context.md',
+};
 const CLOSE_LABEL = {
     done: '已完成',
     answered: '已回答',
     withdrawn: '已撤回',
     expired: '已到期',
 };
+const CLOSE_LABEL_EN = {
+    done: 'Done',
+    answered: 'Answered',
+    withdrawn: 'Withdrawn',
+    expired: 'Expired',
+};
 /** Header sections in injection order. */
 const SECTIONS = [
-    { title: '纠正与约束', kinds: ['correction', 'constraint'] },
-    { title: '待答问题', kinds: ['open_question'] },
-    { title: '待写进 context.md 的决定', kinds: ['context_gap'] },
+    {
+        title: '纠正与约束',
+        titleEn: 'Corrections and constraints',
+        kinds: ['correction', 'constraint'],
+    },
+    { title: '待答问题', titleEn: 'Open questions', kinds: ['open_question'] },
+    {
+        title: '待写进 context.md 的决定',
+        titleEn: 'Decisions pending context.md',
+        kinds: ['context_gap'],
+    },
 ];
 /** What the closing note is, by close reason. */
 const NOTE_LABEL = {
@@ -184,11 +363,23 @@ const NOTE_LABEL = {
     withdrawn: '撤回原因',
     expired: '说明',
 };
+const NOTE_LABEL_EN = {
+    done: 'Note',
+    answered: 'Answer',
+    withdrawn: 'Withdrawal reason',
+    expired: 'Note',
+};
 const CLOSED_BY = {
     user: '用户关闭',
     system: '到期自动关闭',
     compactor: '整理对话时关闭',
     front: '你关闭',
+};
+const CLOSED_BY_EN = {
+    user: 'Closed by user',
+    system: 'Auto-closed on expiry',
+    compactor: 'Closed during compaction',
+    front: 'Closed by you',
 };
 export function ledgerLocalTime(ms) {
     const d = new Date(ms);
@@ -196,17 +387,33 @@ export function ledgerLocalTime(ms) {
     return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 function closeNote(entry) {
-    return entry.status === 'done' && entry.closeNote
-        ? `${NOTE_LABEL[entry.closeReason ?? 'done']}：${entry.closeNote}`
-        : '';
+    if (entry.status !== 'done' || !entry.closeNote)
+        return '';
+    const labels = isBunnyEnglishLocale() ? NOTE_LABEL_EN : NOTE_LABEL;
+    const sep = isBunnyEnglishLocale() ? ': ' : '：';
+    return `${labels[entry.closeReason ?? 'done']}${sep}${entry.closeNote}`;
 }
 function closedMark(entry) {
-    return entry.status === 'done'
-        ? `【已关闭：${entry.closeReason ? CLOSE_LABEL[entry.closeReason] : CLOSE_LABEL.done}】`
-        : '';
+    if (entry.status !== 'done')
+        return '';
+    if (isBunnyEnglishLocale()) {
+        const label = entry.closeReason ? CLOSE_LABEL_EN[entry.closeReason] : CLOSE_LABEL_EN.done;
+        return `[Closed: ${label}] `;
+    }
+    return `【已关闭：${entry.closeReason ? CLOSE_LABEL[entry.closeReason] : CLOSE_LABEL.done}】`;
 }
 /** One entry as the model reads it: ID, kind, text and the fields that change how to act. */
-function formatLedgerEntry(entry) {
+function formatLedgerEntryEn(entry) {
+    const details = [
+        closeNote(entry),
+        entry.scope === 'global' ? '' : `item ${entry.scope.slice('space:'.length)}`,
+        entry.replaces ? `Do not: ${entry.replaces}` : '',
+        entry.expiresAtMs === undefined ? '' : `expires ${ledgerLocalTime(entry.expiresAtMs)}`,
+        entry.inferred ? 'inferred' : '',
+    ].filter(Boolean);
+    return `[${entry.id}] ${closedMark(entry)}${KIND_LABEL_EN[entry.kind]}: ${entry.text}${details.length ? ` (${details.join('; ')})` : ''}`;
+}
+function formatLedgerEntryZh(entry) {
     const details = [
         closeNote(entry),
         entry.scope === 'global' ? '' : `事项 ${entry.scope.slice('space:'.length)}`,
@@ -216,18 +423,32 @@ function formatLedgerEntry(entry) {
     ].filter(Boolean);
     return `[${entry.id}] ${closedMark(entry)}${KIND_LABEL[entry.kind]}：${entry.text}${details.length ? `（${details.join('；')}）` : ''}`;
 }
+function formatLedgerEntry(entry) {
+    return isBunnyEnglishLocale() ? formatLedgerEntryEn(entry) : formatLedgerEntryZh(entry);
+}
 function sectionLines(entries) {
+    const en = isBunnyEnglishLocale();
     const lines = [];
     for (const section of SECTIONS) {
         const items = entries.filter((entry) => section.kinds.includes(entry.kind));
         if (!items.length)
             continue;
-        lines.push(`${section.title}：`, ...items.map((entry) => `- ${formatLedgerEntry(entry)}`));
+        const heading = en ? `${section.titleEn}:` : `${section.title}：`;
+        lines.push(heading, ...items.map((entry) => `- ${formatLedgerEntry(entry)}`));
     }
     return lines;
 }
 /** The ledger section of a handoff header, with the count of entries cut for its share. */
 export function ledgerHeaderText(entries, truncated) {
+    if (isBunnyEnglishLocale()) {
+        if (!entries.length && !truncated)
+            return 'Recent agreements: None.';
+        return [
+            'Recent agreements (working-state ledger, follow current entries):',
+            ...sectionLines(entries),
+            ...(truncated ? [ledgerOmittedLine(truncated)] : []),
+        ].join('\n');
+    }
     if (!entries.length && !truncated)
         return '近期约定：无。';
     return [
@@ -238,21 +459,34 @@ export function ledgerHeaderText(entries, truncated) {
 }
 /** The line that stands for ledger entries cut for length, in a header or a full block. */
 export function ledgerOmittedLine(count) {
-    return `另有 ${count} 条因篇幅没有列出，用 working_state list 读全。`;
+    return isBunnyEnglishLocale()
+        ? `${count} more entries omitted for length; use working_state list to read all.`
+        : `另有 ${count} 条因篇幅没有列出，用 working_state list 读全。`;
 }
 /**
  * A compactor entry withdrawn after a late review refusal. Its text is what the review refused,
  * so the line names only its ID.
  */
 export function ledgerWithdrawnLine(id) {
-    return `- [${id}] 整理对话时写入的这条约定已撤下（写入后内容审核未通过），不要再按它行事。`;
+    return isBunnyEnglishLocale()
+        ? `- [${id}] This agreement written during compaction was withdrawn (post-write content review did not pass); do not act on it.`
+        : `- [${id}] 整理对话时写入的这条约定已撤下（写入后内容审核未通过），不要再按它行事。`;
 }
 /** An entry's line in a state block; a full block lists it as it stands. */
-export function ledgerDeltaLine(entry, full) {
-    if (entry.status === 'superseded')
-        return undefined;
-    if (full)
-        return `- ${formatLedgerEntry(entry)}`;
+function ledgerDeltaLineEn(entry) {
+    if (entry.status === 'done') {
+        const note = closeNote(entry);
+        const reason = entry.closeReason ? CLOSE_LABEL_EN[entry.closeReason] : CLOSE_LABEL_EN.done;
+        return `- [${entry.id}] ${CLOSED_BY_EN[entry.updatedBy]} (${reason}): ${entry.text}${note ? ` (${note})` : ''}`;
+    }
+    if (entry.updatedBy === 'compactor')
+        return `- Written during compaction ${formatLedgerEntry(entry)}`;
+    const verb = entry.supersedes
+        ? `Modified by user (supersedes ${entry.supersedes})`
+        : 'Added by user';
+    return `- ${verb} ${formatLedgerEntry(entry)}`;
+}
+function ledgerDeltaLineZh(entry) {
     if (entry.status === 'done') {
         const note = closeNote(entry);
         return `- [${entry.id}] ${CLOSED_BY[entry.updatedBy]}（${entry.closeReason ? CLOSE_LABEL[entry.closeReason] : CLOSE_LABEL.done}）：${entry.text}${note ? `（${note}）` : ''}`;
@@ -262,19 +496,47 @@ export function ledgerDeltaLine(entry, full) {
     const verb = entry.supersedes ? `用户修改（替代 ${entry.supersedes}）` : '用户新增';
     return `- ${verb} ${formatLedgerEntry(entry)}`;
 }
+export function ledgerDeltaLine(entry, full) {
+    if (entry.status === 'superseded')
+        return undefined;
+    if (full)
+        return `- ${formatLedgerEntry(entry)}`;
+    return isBunnyEnglishLocale() ? ledgerDeltaLineEn(entry) : ledgerDeltaLineZh(entry);
+}
 // Recall pointers (bunny/conversation-search/precheck.ts); the heading stays with the
 // AgentHost, which writes and recognises the pointer message.
 export function recallPointerLine(pointer) {
     return `- [${pointer.messageId}] ${pointer.time} ${pointer.snippet}`;
 }
 // Bunny's memory at the end of the system prompt (bunny/memory/format.ts).
+const MEMORY_BASIS_EN = {
+    用户原话: "user's words",
+    用户确认: 'user confirmed',
+    'AI 推断': 'AI inferred',
+};
+const MEMORY_GROUP_EN = {
+    做法: 'Practices',
+    画像: 'Profile',
+    倾向: 'Preferences',
+    去处: 'Locations',
+};
 /** One remembered entry; `basis` says how it was learned. */
 export function memoryInjectionLine(entry) {
+    if (isBunnyEnglishLocale()) {
+        const basis = MEMORY_BASIS_EN[entry.basis] ?? entry.basis;
+        return `- ${entry.content}${entry.example ? ` e.g.: ${entry.example}` : ''} (${basis}${entry.repeated ? ', repeated' : ''})`;
+    }
     return `- ${entry.content}${entry.example ? ` 例：${entry.example}` : ''}（${entry.basis}${entry.repeated ? '，多次' : ''}）`;
 }
 export function memoryInjectionGroup(type, lines) {
-    return `${type}\n${lines.join('\n')}`;
+    const heading = isBunnyEnglishLocale() ? (MEMORY_GROUP_EN[type] ?? type) : type;
+    return `${heading}\n${lines.join('\n')}`;
 }
 /** Where the details behind the injected memory are. */
-export const MEMORY_INJECTION_TAIL = '这里只有已经确认的条目；还没确认的条目、细节和出处在 memory/memory.md 和 memory/daily/YYYY/MM/DD.md，需要时用 grep 和 read 查。';
+const MEMORY_INJECTION_TAIL = '这里只有已经确认的条目；还没确认的条目、细节和出处在 memory/memory.md 和 memory/daily/YYYY/MM/DD.md，需要时用 grep 和 read 查。';
+export function resolveMemoryInjectionTail() {
+    return isBunnyEnglishLocale()
+        ? 'Only confirmed entries appear here; unconfirmed entries, details, and sources are in memory/memory.md and memory/daily/YYYY/MM/DD.md — inspect them with grep and read when needed.'
+        : MEMORY_INJECTION_TAIL;
+}
 //# sourceMappingURL=state-block.js.map

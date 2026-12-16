@@ -1,4 +1,4 @@
-import { MEDIA_PLACEHOLDER_WEIGHT, mediaPlaceholderText, movedFilePath, movedToolMediaPlaceholder, movedToolResultText, savedToolMediaLine, } from '../../../../coordinator-text/index.js';
+import { resolveMediaPlaceholderWeight, mediaPlaceholderText, movedFilePath, movedToolMediaPlaceholder, movedToolResultText, savedToolMediaLine, } from '../../../../coordinator-text/index.js';
 import { inlineAttachmentFlags } from '../algorithm/transcript.js';
 /** Text blocks a level wrote in place of media, told apart from the message's own text. */
 const placeholderBlocks = new WeakSet();
@@ -101,7 +101,7 @@ function mediaWeighedAsText(message) {
         return message;
     return {
         ...message,
-        content: content.map((block) => isMedia(block) ? { type: 'text', text: MEDIA_PLACEHOLDER_WEIGHT } : block),
+        content: content.map((block) => isMedia(block) ? { type: 'text', text: resolveMediaPlaceholderWeight() } : block),
     };
 }
 /** Images and videos become text placeholders: user attachments by asset, tool output by file. */

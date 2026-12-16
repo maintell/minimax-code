@@ -79,6 +79,35 @@ export class LocalWeChatChannelApi {
         };
     }
     /**
+     * Adopt the QR scanner as this binding's owner. The iLink confirmation is
+     * the only place that names the human behind a WeChat binding, so it is
+     * also the only place an owner is established: without it the default
+     * Access Control policy (owner-only) denies every inbound message.
+     *
+     * Runs only after the binding is really finalised, so a rolled-back
+     * binding leaves no owner row behind. Never logs the bot token.
+     */
+    async recordBindOwner(agentName) {
+        const ownerStore = this.ownerStore;
+        if (!ownerStore)
+            return;
+        // Same key the inbound wire uses: `wechat-monitor-wire.ts` passes
+        // `agentName` to `parseLocalWeChatEvent`, which resolves `ctx.clientName`
+        // as `wechatClientId(agentName)`.
+        const clientName = wechatClientId(agentName);
+        const userId = (await this.store.get(agentName))?.registrationCreator?.userId?.trim();
+        if (userId) {
+            await ownerStore.setOwner(clientName, userId, { source: 'wechat_qr' });
+        }
+        logger.info({
+            scope: 'channel.owner',
+            op: 'wechat_bind_owner',
+            agentName,
+            clientName,
+            recorded: Boolean(userId),
+        }, 'WeChat binding owner recorded from the verified QR scanner');
+    }
+    /**
      * Arm or revive the iLink monitor after a confirmed binding. Pending and
      * disabled shadows remain inert (delegated to the family reconciler);
      * an enabled real winner may use this awaited, idempotent hook.
@@ -203,6 +232,9 @@ export class LocalWeChatChannelApi {
             // Arm the monitor before reporting confirmation. A transport failure is
             // an explicit 503 contract, never a false-positive `confirmed` state.
             await this.fireBindFinalised(record.agentName);
+            // The scan named the human behind the bot; record them as the owner so
+            // the owner-only Access Control policy admits their private chat.
+            await this.recordBindOwner(record.agentName);
             return json({
                 status: 'confirmed',
                 sessionId,
@@ -421,7 +453,6 @@ function nonConfirmedBindStatusResponse(sessionId, record, polled) {
     if (polled.status === 'error') {
         return weChatIlinkQrFailureResponse();
     }
-    // pending
     return json({
         status: 'pending',
         sessionId,

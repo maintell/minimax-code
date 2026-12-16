@@ -89,6 +89,7 @@ async function prepareTurnStart(options, turn, request) {
                 input: request.input,
                 sessionId: turn.sessionId,
                 turnId: turn.turnId,
+                turnSequence: turn.acceptedSequence,
                 source: request.provenance.source,
                 signal: turn.signal,
             }),
@@ -127,18 +128,18 @@ async function settleAgentTurn(options, turn, request, pending) {
     }
     catch (error) {
         // Ended by force (context reset spec 3.2): it was already settled as stopped.
-        if (options.controller.isForceReleased?.(turn.sessionId, turn.turnId)) {
-            return { status: 'aborted', reason: 'force-released' };
-        }
+        const forced = settleIfForceReleased(options, turn, false);
+        if (forced)
+            return forced;
         outcome = { status: 'failed', error };
         // Close admission cancellation before the failure projection.
         options.onBeginSettlement?.(turn.sessionId, turn.turnId);
         settlementStarted = true;
         await projectPostHostFailure(options, turn, error, originOf(request));
     }
-    if (options.controller.isForceReleased?.(turn.sessionId, turn.turnId)) {
-        return { status: 'aborted', reason: 'force-released' };
-    }
+    const forced = settleIfForceReleased(options, turn, settlementStarted);
+    if (forced)
+        return forced;
     const settlementOptions = settlementStarted
         ? { ...options, onBeginSettlement: undefined }
         : options;
@@ -153,6 +154,13 @@ async function settleAgentTurn(options, turn, request, pending) {
             : outcome.status === 'aborted' && wakesQueueOnAbort(turn.signal.reason),
     });
     return settlementError ? { status: 'failed', error: settlementError } : outcome;
+}
+function settleIfForceReleased(options, turn, settlementStarted) {
+    if (!options.controller.isForceReleased?.(turn.sessionId, turn.turnId))
+        return undefined;
+    if (!settlementStarted)
+        options.onBeginSettlement?.(turn.sessionId, turn.turnId);
+    return { status: 'aborted', reason: 'force-released' };
 }
 async function wakesQueueWhileWaitingForUser(options, sessionId) {
     try {

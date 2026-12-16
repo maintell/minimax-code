@@ -173,7 +173,6 @@ function parseUrl(value) {
 }
 /** Clone URL rebuilt from the URL parts git needs; a browser page gets the conventional `.git`. */
 function urlRemoteParts(url, transport, segments, page) {
-    // `www.github.com` pages clone from the canonical host.
     const hostname = url.hostname === 'www.github.com' ? 'github.com' : url.hostname;
     const host = url.port ? `${hostname}:${url.port}` : hostname;
     const user = url.username ? `${url.username}@` : '';

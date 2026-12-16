@@ -3,8 +3,8 @@ import { MiniAppAgentError, } from '../../agent/contracts.js';
 import { MINIAPP_TOOL_ERROR_MESSAGES, } from '../../contracts.js';
 import { bindMiniAppIpcChannel, encodeMiniAppIpcMessage, sendMiniAppIpcMessage, } from '../node-runtime/ipc-transport.js';
 import { createMiniAppDeprecationReporter, } from './host-connector-deprecation.js';
-import { agentClientError, decodeAgentResult, decodeAgentWireError, encodeAgentAnswerParams, encodeAgentCreateParams, encodeAgentObserveParams, encodeAgentReplyParams, encodeAgentRunParams, } from './host-connector-agent.js';
-import { decodeAgentRunEvent } from './host-connector-agent-events.js';
+import { agentClientError, decodeAgentResult, decodeAgentWireError, encodeAgentAnswerParams, encodeAgentCreateParams, encodeAgentObserveParams, encodeAgentReplyParams, encodeAgentRunParams, } from './agent/agent-codec.js';
+import { decodeAgentRunEvent } from './agent/agent-events.js';
 import { decodeToolResult, encodeToolCallParams, encodeToolRequestParams, toolClientError, toolRequestOutcome, } from './host-connector-tool.js';
 import { HostConnectorError, HostConnectorProtocolError, isSafeHostConnectorDiagnosticConstraint, isSafeHostConnectorDiagnosticPath, } from './host-connector-errors.js';
 import { hasExactKeys, hasHostConnectorRequestCapacity, isAgentMethod, isAgentSessionReadMethod, isAgentStreamMethod, isBoundedIdentifier, isRecord, isRequestId, isToolMethod, REQUEST_MAX_BYTES, RESPONSE_MAX_BYTES, } from './host-connector-wire.js';
@@ -42,6 +42,10 @@ export function createMiniAppHostConnectorRuntimeClient(options) {
             throw new HostConnectorProtocolError('Host Connector response id is unknown');
         if (value.receipt === 'admitted') {
             recordAdmissionReceipt(value, entry);
+            return;
+        }
+        if (value.receipt === 'waiting') {
+            recordWaitingReceipt(value, entry);
             return;
         }
         if ('event' in value) {
@@ -83,6 +87,7 @@ export function createMiniAppHostConnectorRuntimeClient(options) {
                 resolve,
                 reject,
                 written: false,
+                waiting: false,
                 ...(events ? { events } : {}),
                 ...(signal ? { signal } : {}),
             };
@@ -376,6 +381,13 @@ function recordAdmissionReceipt(value, entry) {
         throw new HostConnectorProtocolError('Host Connector admission receipt is invalid');
     }
     entry.invocationId = value.invocationId;
+}
+/** At most one per request; afterwards the request no longer counts against its lane. */
+function recordWaitingReceipt(value, entry) {
+    if (entry.waiting || !hasExactKeys(value, ['v', 'id', 'receipt'])) {
+        throw new HostConnectorProtocolError('Host Connector waiting receipt is invalid');
+    }
+    entry.waiting = true;
 }
 function assertInvocationIdentity(entry, value) {
     const family = familyOf(entry.method);

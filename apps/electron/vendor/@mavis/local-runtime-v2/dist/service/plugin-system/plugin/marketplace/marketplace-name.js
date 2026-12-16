@@ -1,3 +1,4 @@
+import { MAC_APPS_MARKETPLACE } from '@mavis/shared/plugin-id';
 import { isValidPluginMarketplaceName, LOCAL_PLUGIN_MARKETPLACE, OFFICIAL_PLUGIN_MARKETPLACE, } from '@mavis/shared';
 /**
  * Git sources allowed to use brand-protected marketplace names. Extend this
@@ -8,6 +9,7 @@ const BRAND_EXEMPT_GIT_SOURCES = [{ host: 'gitlab.xaminim.com' }, { host: 'githu
 const RESERVED_NAMES = new Set([
     OFFICIAL_PLUGIN_MARKETPLACE,
     LOCAL_PLUGIN_MARKETPLACE,
+    MAC_APPS_MARKETPLACE,
     'constructor',
     '__proto__',
     'toString',

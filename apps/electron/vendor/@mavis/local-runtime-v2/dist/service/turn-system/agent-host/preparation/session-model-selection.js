@@ -25,7 +25,7 @@
 // A real Turn also pins a model onto a Session that has none (see "Session
 // model pin" below), through the same conditional write.
 import { CUSTOM_PROVIDER_ID_PREFIX, MANAGED_MINIMAX_PROVIDER_ID, MINIMAX_API_PROVIDER_ID, getRuntimePresetKey, resolveModelAvailability, resolveModelReplacement, } from '@mavis/config';
-import { resolveEffectiveAgentModelSelection, resolveLegacyMinimaxModel, modelRefForModel, modelConfigForRef, withNativeAudioPdfCapabilities, } from '../../../model-system/index.js';
+import { resolveEffectiveAgentModelSelection, resolveLegacyMinimaxModel, sanitizeStoredModelParameters, modelRefForModel, modelConfigForRef, withNativeAudioPdfCapabilities, } from '../../../model-system/index.js';
 /** Stable local failure; never produced after an upstream request was started. */
 export class ModelRouteAvailabilityError extends Error {
     code;
@@ -260,19 +260,20 @@ function logModelGateOutcome(logger, fields) {
 }
 /** Applies the selection priority once and records which tier actually won. */
 function selectRequestedModel(input) {
-    const override = input.requested ??
-        modelOverrideFromSession(input.session) ?? {
-        variant: input.config.defaultModelVariant,
-        thinking: input.config.defaultModelThinking,
-        contextLimit: input.config.defaultModelContextWindow,
-    };
-    const overrideProvider = override?.provider_id?.trim();
-    const overrideModelId = override?.model_id?.trim();
+    const explicitOrSession = input.requested ?? modelOverrideFromSession(input.session);
+    const overrideProvider = explicitOrSession?.provider_id?.trim();
+    const overrideModelId = explicitOrSession?.model_id?.trim();
     const base = overrideProvider && overrideModelId ? undefined : parseModelKey(input.config.defaultModel);
     const providerId = overrideProvider || base?.provider;
     const modelId = overrideModelId || base?.modelId;
     if (!providerId || !modelId)
         throw new Error('Model selection is incomplete.');
+    const override = explicitOrSession ??
+        sanitizeStoredModelParameters(input.config, providerId, modelId, {
+            variant: input.config.defaultModelVariant,
+            thinking: input.config.defaultModelThinking,
+            contextLimit: input.config.defaultModelContextWindow,
+        });
     return {
         providerId,
         modelId,
@@ -315,6 +316,8 @@ export function createSessionModelRepair(records, logger, onRepaired) {
                     effectiveModel: input.effectiveModel,
                     effectiveModelVariant: input.effectiveModelVariant,
                     effectiveModelThinking: input.effectiveModelThinking,
+                    effectiveModelContextWindow: null,
+                    effectiveModelMaxOutputTokens: null,
                 }, ...(input.expectedModel ? [input.expectedModel] : []));
             }
             catch (error) {
@@ -376,7 +379,6 @@ function modelOverrideFromSession(session) {
         ...(session.effectiveModelThinking ? { thinking: session.effectiveModelThinking } : {}),
     };
 }
-// ── Frozen Session model ────────────────────────────────────────
 /** Whether this Turn applies the Session's saved context and output limits. */
 export function usesSavedModelLimits(input, config, providerId) {
     if (!input.model)
@@ -442,11 +444,12 @@ export function modelRefFromConfig(config, override, options = {}) {
     const modelId = overrideModelId || base?.modelId;
     if (!provider || !modelId)
         throw new Error('Model selection is incomplete.');
-    const selection = override ?? {
-        variant: config.defaultModelVariant,
-        thinking: config.defaultModelThinking,
-        contextLimit: config.defaultModelContextWindow,
-    };
+    const selection = override ??
+        sanitizeStoredModelParameters(config, provider, modelId, {
+            variant: config.defaultModelVariant,
+            thinking: config.defaultModelThinking,
+            contextLimit: config.defaultModelContextWindow,
+        });
     return modelRefForSelection(config, {
         providerId: provider,
         modelId,
@@ -628,11 +631,16 @@ function lastUsedTarget(config, model) {
     return { source: 'last_used', fields: modelDefaults(model), modelDefaults: true };
 }
 function runtimeDefaultFields(config, model) {
+    const sanitized = sanitizeStoredModelParameters(config, model.providerId, model.modelId, {
+        variant: config.defaultModelVariant,
+        thinking: config.defaultModelThinking,
+        contextLimit: config.defaultModelContextWindow,
+    });
     return {
         effectiveModel: `${model.providerId}/${model.modelId}`,
-        effectiveModelVariant: config.defaultModelVariant ?? null,
-        effectiveModelThinking: config.defaultModelThinking ?? null,
-        effectiveModelContextWindow: config.defaultModelContextWindow ?? null,
+        effectiveModelVariant: sanitized.variant ?? null,
+        effectiveModelThinking: sanitized.thinking ?? null,
+        effectiveModelContextWindow: sanitized.contextLimit ?? null,
         effectiveModelMaxOutputTokens: null,
     };
 }

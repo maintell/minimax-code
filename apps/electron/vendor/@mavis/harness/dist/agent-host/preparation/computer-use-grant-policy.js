@@ -1,4 +1,3 @@
-import { parsePluginMentions } from '@mavis/shared/plugin-mention';
 import { arrivedThroughChannel } from '../assembly-context.js';
 /** The policy in force. Each switch documents its current value and what changing it means. */
 export const COMPUTER_USE_GRANT_POLICY = Object.freeze({
@@ -12,10 +11,9 @@ export const COMPUTER_USE_GRANT_POLICY = Object.freeze({
 /**
  * The grant path this Turn's own user message opens, under `policy`, or undefined.
  *
- * `pluginId` is the trusted Computer Use Plugin (`computer-use@official`) and `pluginName` its
- * manifest name; `intentMentioned` says whether the Turn's text names that Plugin, canonical or
- * plain-text (`detectReferencedOfficialHostCapabilityPlugins`). Host preconditions (trusted Plugin
- * enabled, global switch on) are the caller's.
+ * On the local desktop path any direct person-authored message qualifies once host preconditions
+ * (trusted Plugin enabled, global switch on) hold; `intentMentioned` says whether an IM message
+ * names the trusted Plugin (`detectReferencedOfficialHostCapabilityPlugins`).
  */
 export function computerUseGrantSource(input, policy = COMPUTER_USE_GRANT_POLICY) {
     const { session, request } = input;
@@ -26,7 +24,34 @@ export function computerUseGrantSource(input, policy = COMPUTER_USE_GRANT_POLICY
             ? 'channel'
             : undefined;
     }
-    return isDesktopGrantMessage(request, input.pluginId) ? 'desktop' : undefined;
+    return isDesktopGrantMessage(request) ? 'desktop' : undefined;
+}
+/**
+ * Re-evaluates an active coordinator Turn's grant when a steered message joins the Turn.
+ * Never escalates an ungranted Turn; revokes an existing grant if the steered message comes from
+ * Remote Control, an unverified channel, or a non-person producer.
+ */
+export function reconcileSteeredComputerUseGrant(input) {
+    const policy = input.policy ?? COMPUTER_USE_GRANT_POLICY;
+    const steeredRequest = {
+        input: input.steering.message,
+        genuineUserQueryText: input.steering.genuineUserQueryText,
+        provenance: input.steering.provenance.source === 'composer-steer'
+            ? { ...input.steering.provenance, source: 'api' }
+            : input.steering.provenance,
+    };
+    const route = computerUseGrantRoute(steeredRequest, policy);
+    if (!input.currentSource)
+        return { computerUseGrantRoute: route };
+    const steeredSource = computerUseGrantSource({
+        session: input.session,
+        request: steeredRequest,
+        intentMentioned: input.intentMentioned,
+    }, policy);
+    return {
+        ...(steeredSource ? { computerUseGrantSource: steeredSource } : {}),
+        computerUseGrantRoute: route,
+    };
 }
 export function computerUseGrantRoute(request, policy = COMPUTER_USE_GRANT_POLICY) {
     if (isChannelTurn(request)) {
@@ -69,12 +94,11 @@ function isPersonAuthoredTurn(session, request) {
         return false;
     return !request.input.origin && !request.input.queuedMessages?.some((message) => message.origin);
 }
-/** Desktop path: typed in an MCode client with the explicit selection's own evidence. */
-function isDesktopGrantMessage(request, pluginId) {
-    if (request.provenance.source !== 'api' || request.input.computerUse?.enable !== true) {
-        return false;
-    }
-    return [request.input.text, ...(request.input.queuedMessages ?? []).map((m) => m.text)].some((text) => parsePluginMentions(text).some((mention) => mention.pluginId === pluginId));
+/** Desktop path: typed in a local MCode client (excludes Remote Control and explicit opt-out). */
+function isDesktopGrantMessage(request) {
+    return (request.provenance.source === 'api' &&
+        request.provenance.sourceContext?.remoteControl !== true &&
+        request.input.computerUse?.enable !== false);
 }
 /**
  * IM path, Turn-level half: a direct message on a listed platform, every batched message from

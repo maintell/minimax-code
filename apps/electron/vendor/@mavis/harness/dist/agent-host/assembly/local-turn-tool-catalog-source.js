@@ -12,11 +12,7 @@ sendsUserMessage = true) {
         agentName: context.agentName,
         resourceAgentName: readString(context.agentConfig, 'resourceAgentName') ?? context.agentName,
         ...(builtinCapabilities ? { builtinCapabilities } : {}),
-        computerUseActive: context.agentConfig.computerUseActive === true,
-        ...(context.agentConfig.hostCapabilityNeedsTools === true
-            ? { hostCapabilityNeedsTools: true }
-            : {}),
-        ...(context.agentConfig.computerUseGrantable === true ? { computerUseGrantable: true } : {}),
+        ...readComputerUseCatalogFlags(context.agentConfig),
         workspaceDir: context.workspaceDir,
         llmModel: readResolvedModel(context.model),
         effectivePluginSkills: readEffectivePluginSkills(context.agentConfig),
@@ -27,6 +23,14 @@ sendsUserMessage = true) {
         ...(desktopCapabilities ? { desktopCapabilities } : {}),
         ...(context.history.length === 0 ? { sessionFirstTurn: true } : {}),
         sendsUserMessage,
+    };
+}
+function readComputerUseCatalogFlags(agentConfig) {
+    return {
+        computerUseActive: agentConfig.computerUseActive === true,
+        ...(agentConfig.hostCapabilityNeedsTools === true ? { hostCapabilityNeedsTools: true } : {}),
+        ...(agentConfig.computerUseGrantable === true ? { computerUseGrantable: true } : {}),
+        ...(agentConfig.operatorToolsBlocked === true ? { operatorToolsBlocked: true } : {}),
     };
 }
 /** Frozen per-Turn facts of the built AgentConfig that decide what this catalog offers. */

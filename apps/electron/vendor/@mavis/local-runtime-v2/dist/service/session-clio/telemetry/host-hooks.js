@@ -90,7 +90,7 @@ export function finishLocalEvalTurn(reporter, outcome) {
         });
     });
 }
-export function withLocalEvalReporting(hooks, reporter, model) {
+export function withLocalEvalReporting(hooks, reporter, model, gatewayCall) {
     const toolStartedAtMs = new Map();
     return {
         ...hooks,
@@ -98,6 +98,10 @@ export function withLocalEvalReporting(hooks, reporter, model) {
             ...(hooks?.beforeLlmCallHook ?? []),
             (input) => {
                 runLocalEvalCapture('snapshot', () => {
+                    if (gatewayCall) {
+                        gatewayCall.reserve();
+                        return;
+                    }
                     reporter.reportSnapshot({
                         turnId: input.turnId,
                         phase: input.phase,

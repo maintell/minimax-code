@@ -58,10 +58,10 @@ export class TurnCommitPipeline {
     userMessageIdentities;
     fallbackHistoryOperationSequence = 0;
     deliveredEvents = 0;
-    constructor(dependencies) {
+    constructor({ initialHistory, ...dependencies }) {
         this.dependencies = dependencies;
-        this.terminal = new TerminalEventBuffer(dependencies.isRuntimeErrorRetryable);
-        this.committedHistoryState = new TurnCommittedHistoryState(dependencies.initialHistory);
+        this.terminal = new TerminalEventBuffer(dependencies.isRuntimeErrorRetryable, dependencies.terminalProtocolError);
+        this.committedHistoryState = new TurnCommittedHistoryState(initialHistory);
         this.userMessageIdentities = new CanonicalUserMessageIdentityLane(dependencies.primaryUserMessageId, dependencies.primaryUserMessageBatch, { alignAssistantMessageIds: dependencies.alignAssistantMessageIds === true });
         this.historyReplay = new AgentHistoryOperationReplayCoordinator({
             context: dependencies.context,
@@ -217,6 +217,9 @@ export class TurnCommitPipeline {
             try {
                 await this.commitAndHandleHistory(prepared.change, (commit) => {
                     this.committedHistoryState.record(commit);
+                    if (prepared.change.reason === 'replaceMessages') {
+                        this.dependencies.onHistoryReplaced?.(this.committedHistoryState.currentMessages);
+                    }
                 });
             }
             catch (error) {
@@ -327,10 +330,12 @@ class OrderedAgentEventLane {
 }
 class TerminalEventBuffer {
     isRuntimeErrorRetryable;
+    terminalProtocolError;
     claimedOutcome;
     staged;
-    constructor(isRuntimeErrorRetryable) {
+    constructor(isRuntimeErrorRetryable, terminalProtocolError) {
         this.isRuntimeErrorRetryable = isRuntimeErrorRetryable;
+        this.terminalProtocolError = terminalProtocolError;
     }
     claim(outcome) {
         if (this.claimedOutcome) {
@@ -380,7 +385,7 @@ class TerminalEventBuffer {
     failedEvent(context, error) {
         return this.staged?.outcome === 'failed'
             ? this.staged.event
-            : buildHostFailedEvent(context, error);
+            : buildHostFailedEvent(context, error, this.terminalProtocolError);
     }
 }
 class TerminalConfirmation {

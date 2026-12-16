@@ -36,19 +36,24 @@ const RELEASE_SCRIPT = `window[${JSON.stringify(GUARD_KEY)}]?.block(false)`;
 const PASS_SCRIPT = `window[${JSON.stringify(GUARD_KEY)}]?.pass(${AGENT_SCROLL_PASS_MS})`;
 const guarded = new WeakSet();
 function runInFrames(contents, script) {
-    let frames;
+    let runs;
     try {
         if (contents.isDestroyed())
             return Promise.resolve();
-        frames = contents.mainFrame.framesInSubtree;
+        // Electron can return undefined for framesInSubtree during a cross-origin main-frame swap.
+        const frames = contents.mainFrame?.framesInSubtree;
+        if (!Array.isArray(frames) || frames.length === 0)
+            return Promise.resolve();
+        runs = frames.map((frame) => Promise.resolve()
+            .then(() => !frame || frame.isDestroyed() || frame.detached
+            ? undefined
+            : frame.executeJavaScript(script))
+            .catch(() => undefined));
     }
     catch {
         // Destroyed or not yet committed: nothing to guard.
         return Promise.resolve();
     }
-    const runs = frames.map((frame) => Promise.resolve()
-        .then(() => (frame.isDestroyed() ? undefined : frame.executeJavaScript(script)))
-        .catch(() => undefined));
     // A busy page must not stall the Agent action or the control change.
     return Promise.race([
         Promise.all(runs).then(() => undefined),

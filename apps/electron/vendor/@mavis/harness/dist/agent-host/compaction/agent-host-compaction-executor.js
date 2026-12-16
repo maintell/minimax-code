@@ -385,6 +385,7 @@ export class AgentHostCompactionExecutor {
                 sessionId: input.lease.sessionId,
                 turnId: input.lease.turnId,
                 metricsClient: compactionDependencies.metricsClient,
+                ...(compactionDependencies.llmRetry ? { llmRetry: compactionDependencies.llmRetry } : {}),
             });
             const payloadTransform = this.dependencies.buildRequestPayloadTransform?.({
                 agentConfig: preparation.agentConfig,

@@ -1,6 +1,3 @@
-/**
- * 对话框 IPC 处理
- */
 import { ipcMain, dialog } from "electron";
 import { IPC_CHANNELS } from "../config/constants";
 import { resolveParentWindow, showDialogWithoutOverlay } from "../utils/dialog";
@@ -8,9 +5,6 @@ import { runWhileKeepingMiniChatVisible } from "../windows/archonMiniChatWindow"
 import { getMainWindow } from "../windows/mainWindow";
 import { inspectSessionHandoffPaths } from "./session-handoff-paths";
 import { captureSelectedFileIssuer } from "../modules/document-preview/selected-file-authority";
-/**
- * 设置对话框 IPC 处理器
- */
 export function setupDialogIPC() {
     ipcMain.handle(IPC_CHANNELS.DIALOG_INSPECT_HANDOFF_PATHS, async (_event, value) => {
         return inspectSessionHandoffPaths(value);
@@ -45,7 +39,6 @@ export function setupDialogIPC() {
         }
         return { success: true, paths: result.filePaths, canceled: false };
     });
-    // 选择工作目录
     ipcMain.handle(IPC_CHANNELS.DIALOG_SELECT_DIRECTORY, async (event, options) => {
         const parentWindow = resolveParentWindow(event, getMainWindow);
         const properties = [
@@ -74,7 +67,6 @@ export function setupDialogIPC() {
             canceled: false,
         };
     });
-    // 选择文件
     ipcMain.handle(IPC_CHANNELS.DIALOG_SELECT_FILE, async (event, options) => {
         const parentWindow = resolveParentWindow(event, getMainWindow);
         const issueSelectedFiles = event.senderFrame === event.sender.mainFrame
@@ -105,7 +97,6 @@ export function setupDialogIPC() {
             canceled: false,
         };
     });
-    // 保存文件对话框
     ipcMain.handle(IPC_CHANNELS.DIALOG_SAVE_FILE, async (event, options) => {
         const parentWindow = resolveParentWindow(event, getMainWindow);
         const dialogOptions = {

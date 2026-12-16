@@ -1,7 +1,9 @@
+import { isBunnyEnglishLocale } from '@mavis/shared/bunny-task-report';
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { mkdir, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
+import { parseBunnyItemBrief } from '@mavis/shared/bunny-item-brief';
 import { desc, eq, inArray } from 'drizzle-orm';
 import { markBunnyFirstUse } from '../../../../infra/db/bunny-store.js';
 import { bunnyArtifactLibrary, bunnySpaces, bunnySpaceSessions, } from '../../../../infra/db/schema/bunny-store.js';
@@ -11,7 +13,7 @@ import { artifactId, artifactView } from './paths.js';
 import { createImportedArtifacts } from './imports.js';
 import { ArtifactCatalogError } from './errors.js';
 import { checkTidiedSpaceContext, currentSpaceContext, nextSpaceContextSummary, readSpaceContext, syncSpaceContextGoal, writeSpaceContext, writeTidiedSpaceContext, } from './space-context.js';
-import { LEGACY_DEFAULT_SPACE_ID, SPACE_ARTIFACTS_DIR, SPACE_IMPORTS_DIR, SPACE_STAGING_PREFIX, resolveSpaceDirectory, spaceDirectoryName, spaceStagingDirectory, spacesRoot, trashRoot, } from './space-directory.js';
+import { LEGACY_DEFAULT_SPACE_ID, SPACE_ARTIFACTS_DIR, SPACE_STAGING_PREFIX, resolveSpaceDirectory, resolveSpaceImportsDir, spaceDirectoryName, spaceStagingDirectory, spacesRoot, trashRoot, } from './space-directory.js';
 import { readSpaceMeta, spaceMetaMatches, spaceMetaOf, unclaimedSpaceDirectories, writeSpaceMeta, writeSpaceMetaIn, } from './space-meta.js';
 import { KeyedOperationQueue } from '../../../../infra/util/keyed-operation-queue.js';
 import { WriteReviewBlockedError, } from '../../../write-review/index.js';
@@ -34,6 +36,26 @@ function nameTooLong(copy) {
     return new ArtifactCatalogError(copy === 0
         ? 'File name is too long for the file system'
         : `File name is too long to add the " (${copy})" that a same-name import needs`);
+}
+/**
+ * Compares panel-rendered brief lines before and after merging `context.md` using the shared
+ * `parseBunnyItemBrief` parser. Any visible `progress` or `suggestion` line newly added or
+ * changed in `nextSummary` (including via embedded `## 最新进展` / `## 推进建议` headings inside
+ * another section's content) is reviewed; unchanged panel-visible lines are not re-reviewed.
+ */
+function extractChangedByokPanelBriefFields(previousSummary, nextSummary) {
+    const before = parseBunnyItemBrief(previousSummary);
+    const after = parseBunnyItemBrief(nextSummary);
+    const fields = [];
+    if (after.progress && after.progress !== before.progress) {
+        fields.push({ text: after.progress, label: 'context.md 最新进展' });
+    }
+    for (const [index, text] of after.suggestions.entries()) {
+        if (text !== before.suggestions[index]) {
+            fields.push({ text, label: `context.md 推进建议第 ${index + 1} 条` });
+        }
+    }
+    return fields;
 }
 /**
  * Writes an imported file without replacing one already there. A taken name gets the next free
@@ -178,11 +200,12 @@ export class ArtifactLibraryService {
         const review = this.options.itemReview;
         if (!review)
             return;
+        const en = isBunnyEnglishLocale();
         const checks = [];
         if (values.name !== current?.name)
-            checks.push(review.name.assertWritable(values.name, '事项名称'));
+            checks.push(review.name.assertWritable(values.name, en ? 'Item name' : '事项名称'));
         if (values.objective !== (current?.objective ?? ''))
-            checks.push(review.goal.assertWritable(values.objective, '事项目标'));
+            checks.push(review.goal.assertWritable(values.objective, en ? 'Item goal' : '事项目标'));
         const refused = (await Promise.allSettled(checks)).find((result) => result.status === 'rejected');
         if (refused)
             throw refused.reason;
@@ -270,8 +293,8 @@ export class ArtifactLibraryService {
         // to this space do not wait on it; the queue below checks again, so nothing written
         // meanwhile is lost.
         const current = currentSpaceContext(this.directory(input.id), input);
-        nextSpaceContextSummary(current.summary, input);
-        await this.reviewContext(input);
+        const nextSummary = nextSpaceContextSummary(current.summary, input);
+        await this.reviewContext(input, current.summary, nextSummary, input.callerSessionId);
         input.signal?.throwIfAborted();
         return this.spaceWrites.run(input.id, async () => {
             const space = this.requireSpace(input.id);
@@ -288,18 +311,41 @@ export class ArtifactLibraryService {
      * Reviews a context.md write before the file is touched, so a refusal leaves it as it was. A
      * section write reviews each heading and each body on its own, together and with the gate's
      * cap on reviews in flight, so the wait is about one review rather than one per field; a
-     * refusal names the first refused field in section order and an offset inside it. The sections the write leaves alone were reviewed when written.
+     * refusal names the first refused field in section order and its length. The sections the write
+     * leaves alone were reviewed when written.
      */
-    async reviewContext(input) {
+    async reviewContext(input, previousSummary, nextSummary, callerSessionId) {
         const gate = this.writeReview;
         if (!gate)
             return;
+        let byokCaller = false;
+        if (callerSessionId !== undefined) {
+            try {
+                byokCaller = (await this.options.isByokSession?.(callerSessionId)) === true;
+            }
+            catch {
+                byokCaller = false;
+            }
+        }
+        if (byokCaller) {
+            const visible = extractChangedByokPanelBriefFields(previousSummary, nextSummary);
+            if (visible.length > 0)
+                await gate.assertAllWritable(visible);
+            return;
+        }
+        const en = isBunnyEnglishLocale();
         const fields = input.sections
             ? input.sections.flatMap((section, k) => [
-                [section.heading, `context.md 第 ${k + 1} 段（标题）`],
-                [section.content, `context.md 第 ${k + 1} 段（正文）`],
+                [
+                    section.heading,
+                    en ? `context.md section ${k + 1} (heading)` : `context.md 第 ${k + 1} 段（标题）`,
+                ],
+                [
+                    section.content,
+                    en ? `context.md section ${k + 1} (body)` : `context.md 第 ${k + 1} 段（正文）`,
+                ],
             ])
-            : [[input.summary, '空间 context.md 简报']];
+            : [[input.summary, en ? 'Space context.md brief' : '空间 context.md 简报']];
         await gate.assertAllWritable(fields.map(([text, label]) => ({ text, label })));
     }
     /**
@@ -314,7 +360,7 @@ export class ArtifactLibraryService {
         // a candidate they refuse is never sent to the review.
         const current = currentSpaceContext(this.directory(input.id), input);
         checkTidiedSpaceContext(current.summary, input.summary);
-        await this.reviewTidied(input);
+        await this.reviewTidied(input, current.summary);
         return this.spaceWrites.run(input.id, async () => {
             const space = this.requireSpace(input.id);
             const directory = this.directory(input.id);
@@ -329,11 +375,30 @@ export class ArtifactLibraryService {
     }
     /**
      * The tidy runs outside any Turn and its own warn reaches telemetry only when that is wired,
-     * so a refusal is also logged here: the space and the length, never the text.
+     * so a refusal is also logged here: the space and the length, never the text. In BYOK mode
+     * (judged against Bunny's active root Session) it mirrors `writeContext`: only newly added or
+     * changed panel-visible `1 + 2` brief lines go to the review; internal archived sections and
+     * unchanged visible lines are skipped.
      */
-    async reviewTidied(input) {
+    async reviewTidied(input, previousSummary) {
+        const gate = this.writeReview;
+        if (!gate)
+            return;
+        let byok = false;
         try {
-            await this.writeReview?.assertWritable(input.summary, '空间 context.md 整理稿');
+            byok = (await this.options.isByokSession?.(undefined, { allowRootFallback: true })) === true;
+        }
+        catch {
+            byok = false;
+        }
+        try {
+            if (byok) {
+                const visible = extractChangedByokPanelBriefFields(previousSummary, input.summary);
+                if (visible.length > 0)
+                    await gate.assertAllWritable(visible);
+                return;
+            }
+            await gate.assertWritable(input.summary, isBunnyEnglishLocale() ? 'Space context.md tidied draft' : '空间 context.md 整理稿');
         }
         catch (error) {
             if (error instanceof WriteReviewBlockedError)
@@ -425,7 +490,9 @@ export class ArtifactLibraryService {
         const { name, data, category } = importContents(input);
         this.requireSpace(spaceId);
         const assetKey = randomUUID();
-        const workspaceDir = path.join(this.directory(spaceId), SPACE_ARTIFACTS_DIR, SPACE_IMPORTS_DIR);
+        const spaceDir = this.directory(spaceId);
+        const importsDir = resolveSpaceImportsDir(spaceDir);
+        const workspaceDir = path.join(spaceDir, SPACE_ARTIFACTS_DIR, importsDir);
         const id = artifactId('', assetKey);
         await mkdir(workspaceDir, { recursive: true });
         const written = await writeUnderFreeName(workspaceDir, name, data);

@@ -1,10 +1,13 @@
 // Option builders for the v1 service compatibility that `createV1RuntimeCompatibility` hands the
 // HTTP host; split out so the composition file stays within its size budget.
 export function createV1PluginOptions(host, options, api) {
+    const accountHold = api.accountHold;
     return {
         dataDir: host.dataDir,
         configGetter: api.configGetter,
-        authContextGetter: options.authContextGetter ?? (() => undefined),
+        // The api host getter is the one entry the account-hold marker is overlaid
+        // on; the raw host getter would leave the Plugin System unable to see it.
+        authContextGetter: api.authContextGetter ?? (() => undefined),
         ...(options.authContextInvalidator
             ? { authContextInvalidator: options.authContextInvalidator }
             : {}),
@@ -12,6 +15,16 @@ export function createV1PluginOptions(host, options, api) {
         fetchImpl: options.fetchImpl ?? globalThis.fetch,
         ...(options.appVersion ? { appVersion: options.appVersion } : {}),
         metrics: host.metricsClient,
+        // 官方插件对账在封控期跳过，解封后补一次；云端通道收到 40321 时上报。
+        ...(accountHold
+            ? {
+                accountHold: {
+                    currentHold: () => accountHold.currentHold(),
+                    subscribe: (listener) => accountHold.subscribe(listener),
+                },
+                accountHoldReporter: (body, sender) => accountHold.reportFromResponseBody(body, sender),
+            }
+            : {}),
     };
 }
 /** Leaves >= 3 of Chromium's 6 per-origin HTTP/1.1 sockets free for concurrent POST RPCs. */

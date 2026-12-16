@@ -44,6 +44,7 @@ export function createRuntimeUserApplications(input) {
             inspection: () => input.owners.turnSystem.inspection,
             isSessionDeleting: (sessionId) => input.sessionSystem.sessions.deletion.isDeleting(sessionId),
         }),
+        userInputInbox: () => input.options.compatibility.userInputInbox?.(),
     });
     const launchpad = new LaunchpadApplication({
         db: input.options.db,
@@ -97,6 +98,7 @@ export function createRuntimeProcessLocalApplication(input) {
             compatibility: options.compatibility,
             listRuntimeSkills: (request) => skill.listRuntimeSkills(request),
             listSkills: owners.skillSystem.management.listSkills,
+            setSkillEnabled: owners.skillSystem.management.setSkillEnabled,
             plugins: owners.plugin.plugin,
             ...(modelAccess ? { modelAccess } : {}),
             pluginControl: owners.plugin,
@@ -108,6 +110,10 @@ export function createRuntimeProcessLocalApplication(input) {
             ...(owners.miniAppComposition.services.miniAppMemory
                 ? { miniAppMemory: owners.miniAppComposition.services.miniAppMemory }
                 : {}),
+            ...(owners.miniAppComposition.services.miniAppGrantWaits
+                ? { miniAppGrantWaits: owners.miniAppComposition.services.miniAppGrantWaits }
+                : {}),
+            ...(owners.miniAppAutostart ? { miniAppAutostart: owners.miniAppAutostart } : {}),
             planEntryEnabled,
             sessionReports: sessionSystem.reporting,
             ...(bunnyFeedback ? { bunnyFeedback } : {}),

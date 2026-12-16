@@ -1,4 +1,3 @@
-// ─── HTTP response header constants ─────────────────────────────────────
 const JSON_HEADERS = { 'Content-Type': 'application/json' };
 export const SSE_HEADERS = {
     'Content-Type': 'text/event-stream',
@@ -48,11 +47,9 @@ export class SseWriter {
         }
     }
 }
-// ─── Pure URL/path helpers ─────────────────────────────────────────────
 export function splitPath(pathname) {
     return pathname.split('/').filter(Boolean);
 }
-// ─── Response factories ────────────────────────────────────────────────
 export function json(data, init) {
     return new Response(JSON.stringify(data), {
         status: init?.status ?? 200,
@@ -74,7 +71,6 @@ export async function readJsonBody(request) {
         return {};
     }
 }
-// ─── Field readers ─────────────────────────────────────────────────────
 export function readString(data, key) {
     const value = data[key];
     return typeof value === 'string' && value.length > 0 ? value : undefined;
@@ -92,7 +88,6 @@ export function readRequestedFramework(data) {
     const raw = data.frameworkType ?? data.framework_type ?? data.engine;
     return typeof raw === 'string' && raw.length > 0 ? raw : undefined;
 }
-// ─── Agent name + model id helpers ─────────────────────────────────────
 export function buildGeneratedAgentName() {
     const random = globalThis.crypto?.randomUUID?.().replaceAll('-', '').slice(0, 12) ??
         `${Date.now().toString(16)}${Math.random().toString(16).slice(2)}`.slice(0, 12);
@@ -119,7 +114,6 @@ export function readFirstString(data, keys) {
     }
     return undefined;
 }
-// ─── SSE encoding + ID generation ──────────────────────────────────────
 function encodeSSEData(data) {
     return `data: ${data.replace(/\r\n|\r|\n/g, '\ndata: ')}\n\n`;
 }

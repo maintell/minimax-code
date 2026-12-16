@@ -117,6 +117,8 @@ const colorValue = (value, path) => isColorValue(value)
     : fail(path, `Expected one of ${TONE_TOKENS.join(' | ')} or a hex color`);
 /** A whole percentage from `"1%"` to `"100%"`. */
 const percentWidth = (value, path) => isPercentWidth(value) ? ok(value) : fail(path, 'Expected a percentage from 1% to 100%');
+/** `Svg.width`: a `percentWidth` string, else `svgSize` pixels. */
+const svgWidth = (value, path) => typeof value === 'string' ? percentWidth(value, path) : svgSize(value, path);
 const handle = (value, path) => {
     if (!isRecord(value))
         return fail(path, 'Expected a callback handle');
@@ -260,7 +262,7 @@ function elementFields(limits, node) {
         Svg: element('Svg', {
             source: svgSource,
             alt: shortText,
-            width: optional(svgSize),
+            width: optional(svgWidth),
             height: optional(svgSize),
         }),
     };

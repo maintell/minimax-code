@@ -41,6 +41,9 @@ export function bindQuotaAutoResumeRuntime(capability, host) {
                     parentSessionId: record.parentSessionId ?? null,
                     archived: record.archived,
                     ...sessionModelFacts(record, host.defaultModel),
+                    ...(record.miniAppOrigin?.pluginId
+                        ? { miniAppPluginId: record.miniAppOrigin.pluginId }
+                        : {}),
                 };
             },
             latestTurnId: async (sessionId) => (await host.turnSystem.inspection?.latestTurnActivity?.(sessionId))?.turnId,
@@ -69,7 +72,10 @@ export function bindQuotaAutoResumeRuntime(capability, host) {
                     },
                 });
                 try {
-                    const result = await delivery.open(sessionId, { signal: controller.signal });
+                    const result = await delivery.open(sessionId, {
+                        signal: controller.signal,
+                        unattended: true,
+                    });
                     return result.accepted ? { accepted: true, turnId: result.turnId } : { accepted: false };
                 }
                 finally {
@@ -84,6 +90,9 @@ export function bindQuotaAutoResumeRuntime(capability, host) {
                     return;
                 openingControllers.delete(sessionId);
                 controller.abort();
+            },
+            abortRunning: async (sessionId, turnId) => {
+                await host.turnSystem.turns.abort({ sessionId, turnId, reason: 'miniapp-uninstalled' });
             },
         },
     });

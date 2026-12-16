@@ -3,7 +3,7 @@ import { ConnectorGatewayError, } from '../host-connector-system/index.js';
 import { MiniAppToolError, MINIAPP_TOOL_CALL_PERMISSION, MINIAPP_TOOL_REQUEST_MAX_NAMES, } from './contracts.js';
 import { raceWithSignal } from './process/host-connector/host-connector-abort.js';
 import { isMiniAppToolNameWithinLimit } from './process/host-connector/host-connector-wire.js';
-import { currentMiniAppToolRules, judgeMiniAppToolCall, requestMiniAppToolPermissions, } from './tool-permission.js';
+import { connectorDenied, currentMiniAppToolRules, judgeMiniAppToolCall, requestMiniAppToolPermissions, } from './tool-permission.js';
 const DEFAULT_ABORT_GRACE_MS = 250;
 const DEFAULT_CONNECTOR_CALL_TIMEOUT_MS = 30_000;
 const DEFAULT_MCP_CALL_TIMEOUT_MS = 120_000;
@@ -75,7 +75,7 @@ class ToolSession {
         const listing = await this.#listAll(input.signal);
         // With `tool:call` off every call would be refused, whatever the rules say.
         const rules = this.#switchedOn()
-            ? await currentMiniAppToolRules(listing.targets, this.options.permissions)
+            ? await currentMiniAppToolRules(this.#ports(), this.caller.pluginId, listing.targets)
             : undefined;
         const tools = [];
         for (const [index, tool] of listing.tools.entries()) {
@@ -94,7 +94,7 @@ class ToolSession {
             // With `tool:call` off nothing could be allowed: answer deny without a prompt.
             const verdict = this.#switchVerdict();
             if (verdict) {
-                this.#auditRequest(names, startedAtMs, 'completed', verdict);
+                this.#auditRequest(names, startedAtMs, 'completed', { code: verdict });
                 return {
                     permissions: Object.fromEntries(names.map((name) => [name, 'deny'])),
                     approvalRequired: false,
@@ -107,20 +107,23 @@ class ToolSession {
                 return resolved;
             });
             // The switch may have gone off while the last name was being listed; no prompt opens then.
+            // A denied Connector is judged right before the prompt opens, so its tools never reach it.
             const afterResolve = this.#switchVerdict();
             if (afterResolve)
                 throw new MiniAppToolError(afterResolve);
+            const judgement = {};
             const result = await this.#phase(input.signal, this.#timeouts().approvalMs, (signal) => requestMiniAppToolPermissions(this.#ports(), {
                 targets,
                 pluginId: this.caller.pluginId,
                 signal,
+                judgement,
             }));
-            this.#auditRequest(names, startedAtMs, 'completed');
+            this.#auditRequest(names, startedAtMs, 'completed', judgement);
             return result;
         }
         catch (error) {
             const failure = callFailure(error, false);
-            this.#auditRequest(names ?? [], startedAtMs, failure.disposition, failure.code);
+            this.#auditRequest(names ?? [], startedAtMs, failure.disposition, failure);
             throw failure.error;
         }
     }
@@ -141,10 +144,13 @@ class ToolSession {
             }));
             if (input.signal.aborted)
                 throw new MiniAppToolError('REQUEST_CANCELLED');
-            // The switch may have gone off while the prompt was open.
+            // The switch, or the tool's Connector, may have been denied while the prompt was open.
             const verdict = this.#switchVerdict();
             if (verdict)
                 throw new MiniAppToolError(verdict);
+            if (connectorDenied(this.options.grants, this.caller.pluginId, resolved)) {
+                throw new MiniAppToolError('PERMISSION_DENIED');
+            }
             // Dispatch is not raced: each owner settles an abort itself and says whether it ran.
             const result = await this.#phase(input.signal, this.#callMs(input.name), (signal) => this.#dispatch(resolved, input, signal, () => {
                 input.onDispatch();
@@ -407,8 +413,8 @@ class ToolSession {
         };
     }
     #switchedOn() {
-        const switches = this.options.permissionSwitches;
-        return !switches || switches.isEnabled(this.caller.pluginId, MINIAPP_TOOL_CALL_PERMISSION);
+        const grants = this.options.grants;
+        return !grants || grants.judge(this.caller.pluginId, MINIAPP_TOOL_CALL_PERMISSION) !== 'deny';
     }
     #switchVerdict() {
         return miniAppPermissionVerdict({ declared: true, enabled: this.#switchedOn() });
@@ -417,9 +423,14 @@ class ToolSession {
         return (this.options.nowMs ?? Date.now)();
     }
     #ports() {
-        return { permissions: this.options.permissions, approvals: this.options.approvals };
+        return {
+            permissions: this.options.permissions,
+            approvals: this.options.approvals,
+            grants: this.options.grants,
+        };
     }
-    #auditRequest(names, startedAtMs, outcome, code) {
+    #auditRequest(names, startedAtMs, outcome, detail = {}) {
+        const { code, ruleWriteFailed } = detail;
         const finishedAtMs = this.#nowMs();
         try {
             this.options.audit?.record({
@@ -430,6 +441,7 @@ class ToolSession {
                 ...this.caller,
                 clientRequestId: '',
                 name: names.join(','),
+                ...(ruleWriteFailed ? { ruleWriteFailed: true } : {}),
                 outcome,
                 ...(code ? { code } : {}),
                 durationMs: finishedAtMs - startedAtMs,
@@ -452,6 +464,7 @@ class ToolSession {
                 name: input.name,
                 ...(target ? { kind: target.kind } : {}),
                 ...(judgement.rule ? { rule: judgement.rule } : {}),
+                ...(judgement.grant ? { grant: judgement.grant } : {}),
                 ...(judgement.decision ? { decision: judgement.decision } : {}),
                 ...(judgement.ruleWriteFailed ? { ruleWriteFailed: true } : {}),
                 outcome,

@@ -1,5 +1,6 @@
 import { asBoolean, asNumber, asRecord, asString, branchKey, chunk, definedFields, DESCRIPTION_HTML_LIMIT, emptyHostQueryResult, FAILED_JOBS_LIMIT, gqlStringList, limitHtml, nextCursor, nodesOf, packByCost, parseTimeMs, probeCli, readApiLog, readAuthStatusHosts, runGraphql, someFields, } from './adapter.js';
 import { CodeHostRequestError } from './cli-runner.js';
+import { readGitLabUpload } from './review/gitlab-upload.js';
 import { GITLAB_NOTE_FIELDS, gitLabActions, gitLabState, gitLabThreads, lastSegment, readProjectSettings, } from './gitlab-actions.js';
 import { enableGitLabAutoMerge, GITLAB_ACTIVITY_FIELDS, gitLabAutoMergeHistory, gitLabOffersAutoMerge, } from './review/gitlab-auto-merge.js';
 import { gitLabReviewActions, gitLabViewerApproved, readGitLabPendingComments, } from './review/gitlab-review.js';
@@ -123,6 +124,7 @@ export function createGitLabAdapter(nowMs) {
             return { queued: false, autoMergeEnabled: true };
         },
         ...gitLabReviewActions(nowMs, versions),
+        upload: (ref, url, call) => readGitLabUpload(ref, url, { call, versions }),
     };
 }
 /** @internal Exported only for focused tests. */

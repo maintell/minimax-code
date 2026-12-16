@@ -1,15 +1,16 @@
-const ELEMENT_TOKEN_DESCRIPTION = 'The short ref shown beside the control in the latest read of this window, such as e12. Never use a numeric index or invent a ref. Omit this field for coordinate targeting.';
-const CLICK_TARGETS = 'Click using either a full element_token from the latest state or x/y from that exact window screenshot. These target modes are mutually exclusive: set unused target fields to null or omit them; mixed targets are rejected before input.';
-const TYPE_TEXT_NOTES = 'Type UTF-8 text into an exact field. In rich-text editors, a multi-line string may not create paragraph breaks: use separate text and Return operations, verifying the resulting blocks. A type_text_incomplete count is not a proven prefix boundary; inspect actual content before recovery.';
-const SELECT_TEXT_COORDINATE_ROUTE = 'This coordinate route clicks the field before selecting; verify selection or replacement from fresh state.';
-const FOCUS_COORDINATE_DESCRIPTION = 'Optional with y: focus this control before the shortcut. Use pixels from the latest exact window screenshot. Use coordinates only when a new focus click is intended; omit x/y to preserve the current caret or selection.';
-const SCROLL_REGION_POINT = 'With y, use a point inside the visible scroll region in the latest exact window screenshot. Omit element_token for this route. Use it when an element center is outside the viewport';
-const MACOS_FOREGROUND_GATE = "On macOS, foreground delivery is accepted only after the driver refused background input on this app's window in this session.";
-const APP_ACTIVATE_TARGET = 'Use pid from app_list/launch; optionally pass a fresh window_ref to activate one exact existing window. After activation, list windows and read state: activation alone does not prove a closed window reopened. Do not use Cmd+Tab as a substitute.';
-const APP_STATE_INTRO = 'Inspect one exact application window and return its AX/UIA state plus screenshot.';
-const APP_STATE_NOTES = "Each row of a control shows a short ref such as e12: pass it as element_token to act on that control; it stays valid across reads of this window. Omit x/y for element actions; omit element_token for coordinate actions. For a known target such as Search, pass query to return matching semantic nodes and their refs without reading a large unrelated tree. An action on a window you already read reports what changed in it, and an action at x/y also returns a fresh screenshot of its window, so read again only when you need more than that. ax_selected describes selection, not keyboard focus or a checkbox/radio's checked value; for value controls inspect ax_value and the rendered UI. Without an explicit focus observation, focus is unknown. AX control frames are not verified screenshot coordinates: for pixel actions, locate the control in a fresh screenshot. Use only a fresh exact window_ref; if the result is degraded, follow its recovery guidance and do not substitute another same-process window.";
-const SET_VALUE_INTRO = 'Set the native value of an accessible control in an exact window.';
-const SET_VALUE_NOTES = 'A visible value change does not prove the application input handler ran; verify dependent UI such as search results. If it does not update, select the existing text and use computer_type instead of repeating set_value. This is an accessibility-only operation; native set_value has no delivery_mode or foreground fallback. If it cannot change this control, inspect fresh state and use computer_type with an explicitly supported delivery mode.';
+const ELEMENT_TOKEN_DESCRIPTION = 'Short ref from the latest read of this window (e.g. e12); never a numeric index. Omit or null for x/y targeting.';
+const CLICK_TARGETS = 'Click by element_token or by window-screenshot x/y (mutually exclusive: omit or set unused target fields to null).';
+const TYPE_TEXT_NOTES = 'Type UTF-8 text into an exact field (inserts at caret; use set_value or select_text first to replace). For rich-text paragraphs, send text and Return separately and inspect actual content on partial delivery.';
+const SELECT_TEXT_COORDINATE_ROUTE = 'Clicks the field before selecting; verify from fresh state.';
+const FOCUS_COORDINATE_DESCRIPTION = 'Optional window-screenshot pixel X (with y) to click-focus before input; omit to keep current caret/selection.';
+const SCROLL_REGION_POINT = 'Window-screenshot pixel X (with y, omitting element_token) inside the visible scroll region';
+const MACOS_FOREGROUND_GATE = "On macOS, foreground delivery requires a prior refused or unconfirmed background input on this app's window in this session (briefly fronts that window and restores the user's frontmost app).";
+const APP_ACTIVATE_TARGET = 'Pass pid and optional fresh window_ref; re-list windows and inspect state afterward (never use Cmd+Tab).';
+const APP_STATE_INTRO = 'Inspect one exact application window (AX/UIA tree and optional screenshot, including occluded windows).';
+const APP_STATE_NOTES = 'Controls carry stable short refs like e12 for element_token. On dense Electron/Web windows pass interactive_only:true; for one label pass query. When holding a fresh window screenshot with background coordinate support, click visible controls directly via background x/y if their ref is absent or truncated. Inside run_code, pair actions with computer_batch(screenshot:true) or a follow-up computer_app_state. Inspect ax_value for value controls; never use AX frames or shell screencapture.';
+const SET_VALUE_INTRO = 'Set the native accessibility value of a control (replaces text or picks a popup option by title).';
+const SET_VALUE_NOTES = 'Accessibility-only (no delivery_mode). Verify dependent UI; if handlers did not fire, select_text and use computer_type.';
+const WINDOW_OR_DESKTOP_SCOPE_DESCRIPTION = 'Default window. desktop targets the primary display in the foreground (moves real cursor; announce focus first, omit pid/window_ref/element_token, and inspect computer_desktop_state first).';
 export const ACTIONS = [
     [
         'computer_app_list',
@@ -40,19 +41,19 @@ export const ACTIONS = [
     ],
     [
         'computer_window_list',
-        'List exact native windows owned by one running application process. Each window has a short window_ref such as w1 that stays valid for this session; pass it as window_ref to the other tools. Select a specific window_ref from this fresh result; on_current_space describes Space membership and is_on_screen is not a reliable frontmost/visibility signal.',
+        'List native windows of one running pid. Returns session-stable short window_ref ids (such as w1); on_current_space indicates Space membership and is_on_screen is not focus.',
         'window_list',
         { pid: { type: 'integer', minimum: 1 } },
     ],
     [
         'computer_display_list',
-        'Read the current connected displays, including primary/internal flags, logical desktop bounds, work areas, scale factors and current cursor coordinates/display_id. Cursor coordinates also use electron_dip, not screenshot pixels. Resolution does not establish display position. Only combine these bounds with native window coordinates when matches_native_window_coordinates is true; screenshot pixels are a different space.',
+        'Read connected displays (primary/internal flags, logical electron_dip bounds/work_area, scale_factor and cursor). Combine with window bounds only when matches_native_window_coordinates is true; screenshot pixels use a separate coordinate space.',
         'display_list',
         {},
     ],
     [
         'computer_window_set_frame',
-        'Move or resize one exact window using desktop coordinates from computer_window_list, not screenshot pixels. For moving between displays first read computer_display_list and use a compatible destination work_area. For a move, OMIT width and height: the host preserves the current window dimensions. Provide dimensions only when the user requests resizing. Native geometry readback reports the effect; refresh window_list and app_state afterward. This does not imply that desktop screenshots can capture secondary displays.',
+        'Move or resize an exact window in desktop coordinates from computer_window_list (not screenshot pixels). Omit width/height when moving to preserve size; refresh window_list and app_state afterward.',
         'window_set_frame',
         {
             pid: { type: 'integer', minimum: 1 },
@@ -62,91 +63,95 @@ export const ACTIONS = [
             width: {
                 type: 'number',
                 minimum: 1,
-                description: 'Optional resize width; omit to preserve the current width.',
+                description: 'Optional resize width; omit to preserve.',
             },
             height: {
                 type: 'number',
                 minimum: 1,
-                description: 'Optional resize height; omit to preserve the current height.',
+                description: 'Optional resize height; omit to preserve.',
             },
         },
     ],
     [
         'computer_desktop_state',
-        'Inspect the primary display and return its screenshot. Use this for system launcher recovery when no actionable application window exists; this facade intentionally pins desktop capture to the CUA driver primary display on multi-display systems.',
+        'Inspect the primary display and return its screenshot (used for system launcher or foreground desktop recovery).',
         'desktop_state',
         {},
     ],
     [
         'computer_app_launch',
-        'Launch a desktop application in the background. Prefer bundle_id from computer_app_list; launch does not foreground an existing window, so use an exact window_ref and supported background actions for interaction. Before foreground recovery, tell the user which app will take focus and why; then proceed without extra confirmation unless the user requires background-only.',
+        'Launch a desktop application in the background (prefer bundle_id from computer_app_list). Tell the user which app will take focus before any foreground recovery.',
         'app_launch',
         {
             name: { type: 'string' },
             bundle_id: { type: 'string' },
             launch_path: {
                 type: 'string',
-                description: 'Windows only: copy the exact launch_path from computer_app_list for a registered desktop application. Do not invent an executable path. For packaged apps prefer their observed AUMID in bundle_id. Omit on macOS.',
+                description: 'Windows only: exact launch_path from computer_app_list (prefer AUMID in bundle_id for packaged apps).',
             },
             urls: {
                 type: 'array',
                 items: { type: 'string' },
-                description: 'On macOS, open the requested document or URL in this application; for a local document use its file:// URL and inspect the returned window. An application with no window comes to the front when it opens a document: when a launch returns no window, open one first with the New Window shortcut through computer_key addressed by pid alone, and never create a file only to obtain a window. On Windows the native urls route uses the system URL handler and does not guarantee the specified application: use that application’s observed Open dialog for a document instead.',
+                description: 'macOS: open URLs or file:// paths (if windowless, open a window via pid-only computer_key cmd+n first so it stays in background). Windows: use the app Open dialog instead.',
             },
         },
     ],
     [
         'computer_app_activate',
-        `Persistently activate a running app. This steals foreground from the user and leaves it there, and can switch the user to another desktop Space. Background windows covered by other windows do not need activation: observation and background input reach them directly. On macOS activation is accepted only after the driver refused background input on an exact window of this app in this session. Tell the user which app will take focus and why. ${APP_ACTIVATE_TARGET}`,
+        `Persistently activate a running app and leave it in the foreground without restoring the user's prior app (for single input fallbacks prefer delivery_mode:"foreground" on click/type/key/scroll; occluded windows do not need activation). Tell the user which app will take focus and why. ${MACOS_FOREGROUND_GATE} ${APP_ACTIVATE_TARGET}`,
         'app_activate',
         { pid: { type: 'integer', minimum: 1 }, window_ref: { type: 'string' } },
     ],
     [
         'computer_app_state',
-        `${APP_STATE_INTRO} The screenshot captures the exact window even when other windows cover it, so an occluded window does not need activation. Shell screen captures such as screencapture -R show whatever is on top of the screen, not this window; never use them to judge the target. ${APP_STATE_NOTES}`,
+        `${APP_STATE_INTRO} ${APP_STATE_NOTES}`,
         'app_state',
         {
             pid: { type: 'integer' },
             window_ref: { type: 'string' },
             include_screenshot: {
                 type: 'boolean',
-                description: 'Default false: AX state is sufficient for semantic controls. Set true when you need visual inspection or screenshot coordinates. This captures the exact window; separately rendered menus or popups may be absent. Use desktop_state or inspect the popup window itself to verify those surfaces.',
+                description: 'Default false. Set true for visual inspection or screenshot x/y targeting (captures exact window; separate popup windows need their own read or desktop_state).',
             },
             max_elements: {
                 type: 'integer',
                 minimum: 1,
-                description: 'Normally OMIT: native default is designed for ordinary observations. This counts visited nodes, not returned elements. Use to widen an explicitly truncated tree; lowering it may hide visible controls. Do not infer absence from truncation.',
+                description: 'Normally omit; raise only to widen a truncated walk.',
             },
             max_depth: {
                 type: 'integer',
                 minimum: 1,
-                description: 'Normally OMIT, including with query. Lowering the native tree depth can hide nested visible controls; only change it for a demonstrated observation need.',
+                description: 'Normally omit.',
             },
             query: {
                 type: 'string',
-                description: 'Optional case-insensitive semantic text filter for the target control; use the displayed UI language. Omit to inspect the full window. For unnamed window buttons, inspect with include_screenshot:true and match the Window-level AXButton controls summary to the screenshot instead of repeatedly querying Close.',
+                description: 'Optional case-insensitive UI-language text filter. Omit for the full window.',
+            },
+            interactive_only: {
+                type: 'boolean',
+                description: 'Default false. Set true on dense/Electron/Web windows to walk 2000 nodes and return actionable controls, token-bearing rows/scroll targets and inline child text.',
             },
         },
     ],
     [
         'computer_click',
-        `${CLICK_TARGETS} Background delivery is the default. Prefer a supported semantic action from the observed element; otherwise escalate in order: background element_token, then background x/y on the same exact window, then foreground delivery; move on only after the previous route is refused or verified ineffective. Before foreground delivery, tell the user which app will take focus and why, without asking for additional confirmation. Respect an explicit background-only constraint and verify prior effects before retrying. Verify the resulting UI. When pressing a popup/select button returns its options, choose one with computer_set_value on the same element_token, with value set to the option title. ${MACOS_FOREGROUND_GATE}`,
+        `${CLICK_TARGETS} Background delivery is default: use element_token when observed, or background x/y directly from a fresh window screenshot when the ref is absent/truncated; announce focus before foreground escalation. For popup options use computer_set_value. ${MACOS_FOREGROUND_GATE}`,
         'click',
         {
             scope: {
                 type: 'string',
                 enum: ['window', 'desktop'],
-                description: 'Default window. desktop targets the primary display for visible desktop interaction or recovery from verified window-input no-ops. Desktop input is foreground input: it moves the real cursor and acts on whatever is frontmost, so use it only after window-scoped routes fail, with the same foreground notice. Omit pid, window_ref and element_token. Inspect computer_desktop_state first and establish the intended foreground control before desktop keys or typing.',
+                description: WINDOW_OR_DESKTOP_SCOPE_DESCRIPTION,
             },
             pid: { type: 'integer' },
             window_ref: { type: 'string' },
             x: {
                 type: 'number',
-                description: 'X in pixels of the original latest screenshot, relative to that exact window (or primary desktop for desktop scope). Use the reported screenshot dimensions; do not use logical display points or absolute AX frame coordinates.',
+                description: 'Pixel X from the latest window screenshot (or primary desktop screenshot for desktop scope).',
             },
             y: {
                 type: 'number',
-                description: 'Y in pixels of the original latest screenshot, using the same coordinate space as x.',
+                description: 'Pixel Y in the same screenshot coordinate space as x.',
             },
             element_token: {
                 type: 'string',
@@ -155,7 +160,7 @@ export const ACTIONS = [
             action: {
                 type: 'string',
                 enum: ['auto', 'press', 'show_menu', 'pick', 'confirm', 'cancel', 'open'],
-                description: 'Use auto for ordinary element or coordinate clicks (equivalent to omitting action). Other values explicitly select a macOS AX action matching an action advertised by the observed element (AXConfirm/confirm -> confirm; AXShowMenu/showmenu -> show_menu; AXPress/press -> press). Only non-auto actions require element_token, left button and a single click. Use auto or omit action for coordinate clicks or double clicks. This does not synthesize a keyboard shortcut or guarantee an application effect; inspect fresh state afterward.',
+                description: 'Default auto (use for coordinate or multi-clicks). Non-auto selects an advertised macOS AX action on a single left element_token click.',
             },
             button: { type: 'string' },
             click_count: { type: 'integer' },
@@ -164,7 +169,7 @@ export const ACTIONS = [
     ],
     [
         'computer_drag',
-        'Drag within an exact application window using coordinates from its fresh screenshot. On macOS default to delivery_mode:"foreground" unless the active host explicitly reports background drag support. On Windows prefer supported background delivery. Before foreground input, tell the user which app will take mouse/keyboard control. Respect an explicit background-only constraint, do not repeat a refused delivery route, and verify effects before retrying.',
+        'Drag within an exact window using fresh screenshot coordinates (foreground on macOS <=14 after telling the user which app takes focus; background default on Windows).',
         'drag',
         {
             pid: { type: 'integer' },
@@ -178,13 +183,13 @@ export const ACTIONS = [
     ],
     [
         'computer_type',
-        `${TYPE_TEXT_NOTES} Typing inserts at the caret and keeps the existing content; there is no clear option. To replace content, use computer_set_value, or computer_select_text and then type. Background delivery is the default. Escalate in order: background element_token, then background x/y on the same exact window, then foreground delivery; move on only after the previous route is refused or verified ineffective. Before foreground delivery, tell the user which app will take focus and why, without asking for additional confirmation. Respect an explicit background-only constraint and verify prior effects before retrying. ${MACOS_FOREGROUND_GATE}`,
+        `${TYPE_TEXT_NOTES} Background delivery is default: try element_token, then single-call window x/y (omitting element_token to pixel-focus and type in background), then announced single-call delivery_mode:"foreground" if a focus-polling window still drops keys. ${MACOS_FOREGROUND_GATE}`,
         'type',
         {
             scope: {
                 type: 'string',
                 enum: ['window', 'desktop'],
-                description: 'Default window. desktop targets the primary display for visible desktop interaction or recovery from verified window-input no-ops. Desktop input is foreground input: it moves the real cursor and acts on whatever is frontmost, so use it only after window-scoped routes fail, with the same foreground notice. Omit pid, window_ref and element_token. Inspect computer_desktop_state first and establish the intended foreground control before desktop keys or typing.',
+                description: WINDOW_OR_DESKTOP_SCOPE_DESCRIPTION,
             },
             pid: { type: 'integer' },
             window_ref: { type: 'string' },
@@ -195,18 +200,18 @@ export const ACTIONS = [
             },
             x: {
                 type: 'number',
-                description: 'Optional with y and without element_token: locate the editable control using pixels from the latest exact window screenshot. This performs a real click before typing and can move the caret or collapse a selection. After establishing and verifying focus, omit x/y for continued typing or replacement of the current selection; do not repeatedly click old coordinates. Verify the resulting text and selection.',
+                description: 'Optional window-screenshot pixel X (with y, without element_token); clicks before typing, so omit once focused.',
             },
             y: {
                 type: 'number',
-                description: 'Screenshot-pixel Y paired with x. Use numbers, not strings.',
+                description: 'Screenshot-pixel Y paired with x.',
             },
             delivery_mode: { type: 'string', enum: ['background', 'foreground'] },
         },
     ],
     [
         'computer_set_value',
-        `${SET_VALUE_INTRO} On a text field the value replaces the whole content, such as a prefilled file name; on a popup/select button the value is the title of the option to select. ${SET_VALUE_NOTES}`,
+        `${SET_VALUE_INTRO} ${SET_VALUE_NOTES}`,
         'set_value',
         {
             pid: { type: 'integer' },
@@ -220,7 +225,7 @@ export const ACTIONS = [
     ],
     [
         'computer_select_text',
-        `Select all text in the observed editable field. Use its fresh element_token for background delivery. Before foreground recovery, tell the user which app will take focus and why; then proceed without extra confirmation unless the user requires background-only. If background selection is refused or verified ineffective, do not retry the same token: inspect the exact window with include_screenshot:true, then use this tool with delivery_mode:"foreground" and x/y inside that field in the original screenshot, omitting element_token. ${SELECT_TEXT_COORDINATE_ROUTE} ${MACOS_FOREGROUND_GATE}`,
+        `Select all text in an editable field via fresh element_token in background; if refused/ineffective, announce focus and use foreground x/y from a fresh window screenshot. ${SELECT_TEXT_COORDINATE_ROUTE} ${MACOS_FOREGROUND_GATE}`,
         'select_text',
         {
             pid: { type: 'integer' },
@@ -231,55 +236,55 @@ export const ACTIONS = [
             },
             x: {
                 type: 'number',
-                description: `Foreground only; ignored in background mode. ${FOCUS_COORDINATE_DESCRIPTION}`,
+                description: `Foreground only. ${FOCUS_COORDINATE_DESCRIPTION}`,
             },
             y: {
                 type: 'number',
-                description: 'Screenshot-pixel Y of the same observed control; supply with x.',
+                description: 'Screenshot-pixel Y paired with x.',
             },
             delivery_mode: { type: 'string', enum: ['background', 'foreground'] },
         },
     ],
     [
         'computer_key',
-        `Press a key or keyboard shortcut in an exact window. Background delivery is the default: use a fresh element_token or a window-level key, and escalate to foreground delivery only after the background key is refused or verified ineffective. Before foreground delivery, tell the user which app will take focus and why, without asking for additional confirmation. Respect an explicit background-only constraint and verify prior effects before retrying. ${MACOS_FOREGROUND_GATE} On macOS, a Command shortcut addressed by pid alone, with no window_ref, reaches an application that has no window: it runs the matching enabled menu command (cmd+n for a new window or document) without activating the application. List its windows again afterwards.`,
+        `Press a key or shortcut in an exact window (background default via element_token or window-level key; announce focus before foreground escalation). ${MACOS_FOREGROUND_GATE} On macOS, pid-only cmd shortcuts (e.g. cmd+n) reach windowless apps in the background.`,
         'key',
         {
             scope: {
                 type: 'string',
                 enum: ['window', 'desktop'],
-                description: 'Default window. desktop targets the primary display for visible desktop interaction or recovery from verified window-input no-ops. Desktop input is foreground input: it moves the real cursor and acts on whatever is frontmost, so use it only after window-scoped routes fail, with the same foreground notice. Omit pid, window_ref and element_token. Inspect computer_desktop_state first and establish the intended foreground control before desktop keys or typing.',
+                description: WINDOW_OR_DESKTOP_SCOPE_DESCRIPTION,
             },
             pid: { type: 'integer' },
             window_ref: { type: 'string' },
             element_token: {
                 type: 'string',
                 minLength: 1,
-                description: 'For an element-targeted key, pass the ref shown beside the control in the latest read, such as e12. For foreground coordinate targeting, omit element_token or set it to null and supply x/y instead; these are alternative target modes. Also omit it for a window-level shortcut or desktop scope. Do not use a numeric index.',
+                description: ELEMENT_TOKEN_DESCRIPTION,
             },
             key: {
                 type: 'string',
-                description: 'One base key only, for example f, Return, or Escape. Put modifiers in the separate modifiers array: Cmd+F is key:"f", modifiers:["cmd"]. Do not pass cmd+f as the key name.',
+                description: 'Base key name only (e.g. f, Return, Escape); put modifiers in modifiers[].',
             },
             modifiers: {
                 type: 'array',
                 items: { type: 'string', enum: ['cmd', 'win', 'shift', 'option', 'alt', 'ctrl', 'fn'] },
-                description: 'Use canonical driver names: cmd (macOS), win (Windows/Meta), shift, option/alt, ctrl, or fn. Win is not Ctrl.',
+                description: 'Canonical modifiers (cmd, win, shift, option/alt, ctrl, fn).',
             },
             x: {
                 type: 'number',
-                description: `Foreground only; ignored in background mode. ${FOCUS_COORDINATE_DESCRIPTION}`,
+                description: `Foreground only. ${FOCUS_COORDINATE_DESCRIPTION}`,
             },
             y: {
                 type: 'number',
-                description: 'Screenshot-pixel Y of the same observed control; supply with x.',
+                description: 'Screenshot-pixel Y paired with x.',
             },
             delivery_mode: { type: 'string', enum: ['background', 'foreground'] },
         },
     ],
     [
         'computer_scroll',
-        `Scroll an exact application window or element. Background delivery is the default. Escalate in order: background element_token, then background x/y on the same exact window, then foreground delivery; move on only after the previous route is refused or verified ineffective. Before foreground delivery, tell the user which app will take focus and why, without asking for additional confirmation. Respect an explicit background-only constraint and verify prior effects before retrying. ${MACOS_FOREGROUND_GATE}`,
+        `Scroll an exact window or element (background default via element_token or window-screenshot x/y; announce focus before foreground escalation). ${MACOS_FOREGROUND_GATE}`,
         'scroll',
         {
             pid: { type: 'integer' },
@@ -288,19 +293,19 @@ export const ACTIONS = [
             by: {
                 type: 'string',
                 enum: ['line', 'page'],
-                description: 'Scroll granularity; default line.',
+                description: 'Granularity; default line.',
             },
             amount: {
                 type: 'integer',
                 minimum: 1,
                 maximum: 50,
-                description: 'Count of wheel notches or key repetitions, NOT pixels. Default 3. Start with 1-3 and inspect the result.',
+                description: 'Wheel notches (1-50, NOT pixels; default 3).',
             },
             x: {
                 type: 'number',
-                description: `${SCROLL_REGION_POINT}; do not change to foreground merely to reuse an out-of-bounds center.`,
+                description: `${SCROLL_REGION_POINT}.`,
             },
-            y: { type: 'number', description: 'Window screenshot pixel Y; supply with x.' },
+            y: { type: 'number', description: 'Screenshot-pixel Y paired with x.' },
             element_token: {
                 type: 'string',
                 description: ELEMENT_TOKEN_DESCRIPTION,
@@ -310,7 +315,7 @@ export const ACTIONS = [
     ],
     [
         'computer_secondary_action',
-        'Invoke a native menu command by its complete observed path, for example ["File", "Save"], on an exact window. This operation manages foreground activation internally and requires a user-visible foreground notice before invocation, even if it restores the prior app afterward; respect an explicit background-only constraint. On an unverified-focus error, stop and inspect the actual desktop; do not retry with delivery_mode or another element token.',
+        'Invoke a native menu command by exact observed path (e.g. ["File", "Save"]) on a window; manages foreground internally, so tell the user beforehand and skip in background-only tasks.',
         'secondary_action',
         {
             pid: { type: 'integer' },
@@ -321,7 +326,7 @@ export const ACTIONS = [
     ],
     [
         'computer_verify_state',
-        'Verify a bounded expected state after an action. Derive predicates from the original user request, not merely your action arguments or observed output. Match the complete requested text including whitespace and non-ASCII characters. Satisfied predicates alone do not prove the whole task is complete.',
+        'Poll up to timeout_ms until predicates hold on an exact window; match the complete user-requested text.',
         'verify_state',
         {
             pid: { type: 'integer' },
@@ -330,7 +335,7 @@ export const ACTIONS = [
                 type: 'array',
                 minItems: 1,
                 maxItems: 8,
-                description: 'One to eight predicates combined with AND. Use one assertion per item: window.exists, window.bounds, or element.selector plus exactly one of exists/value_equals/enabled/selected. Put multiple assertions in separate items; never add unrelated placeholder conditions. Example: [{element:{selector:{role:"AXTextArea"},value_equals:"expected text"}}]. Use an observed role/label; multiple matching elements return unknown. selected is the control selection state, not a text selection range.',
+                description: '1-8 AND predicates (one assertion per item: window.exists, window.bounds, or element.selector + one of exists/value_equals/enabled/selected).',
                 items: {
                     anyOf: [
                         {
@@ -555,7 +560,7 @@ export function computerUseDescription(kind, description) {
     return (process.platform === 'linux' ? LINUX_DESCRIPTIONS[kind] : undefined) ?? description;
 }
 /** computer_batch items are the input tools above, so the batch carries their foreground notice. */
-export const BATCH_FOREGROUND_INPUT = `Each item follows the delivery rules of its computer_* tool. Before a batch with foreground input, meaning any item with delivery_mode:"foreground" or scope:"desktop", or a top-level scope:"desktop", tell the user which app will take focus and why, without asking for additional confirmation. Respect an explicit background-only constraint. ${MACOS_FOREGROUND_GATE}`;
+export const BATCH_FOREGROUND_INPUT = `Before a batch with delivery_mode:"foreground" or scope:"desktop", tell the user which app will take focus and why (respect background-only constraints). ${MACOS_FOREGROUND_GATE}`;
 export function computerUseProperties(kind, properties) {
     const linuxDescriptions = process.platform === 'linux' ? LINUX_PROPERTY_DESCRIPTIONS[kind] : undefined;
     return Object.fromEntries(Object.entries(properties)
@@ -574,32 +579,35 @@ export function computerUseProperties(kind, properties) {
                 key,
                 {
                     ...schema,
-                    description: `${schema.description} Desktop key/type use the current focus: omit x/y or set both to null. Coordinates do not focus a desktop control. Click separately when needed and verify focus/selection before typing.`,
+                    description: `${schema.description} Desktop key/type act on current focus (omit x/y).`,
                 },
             ];
         }
         if (kind === 'app_state' && ['max_depth', 'max_elements'].includes(key)) {
+            const { description, ...withoutDescription } = schema;
             return [
                 key,
                 {
-                    anyOf: [schema, { type: 'null' }],
-                    description: 'Normally use null or omit this field to keep the native observation default. Set a number only to recover a demonstrably truncated observation; do not invent a small bound, including with query.',
+                    anyOf: [withoutDescription, { type: 'null' }],
+                    description: typeof description === 'string'
+                        ? description
+                        : 'Normally omit or null to keep the native default.',
                 },
             ];
         }
         if (['click', 'type', 'key', 'select_text', 'scroll'].includes(kind) &&
             ['pid', 'window_ref', 'element_token', 'x', 'y'].includes(key)) {
-            const description = schema.description;
+            const { description, ...withoutDescription } = schema;
             return [
                 key,
                 {
                     anyOf: [
                         key === 'element_token'
-                            ? { ...schema, minLength: 1 }
-                            : schema,
+                            ? { ...withoutDescription, minLength: 1 }
+                            : withoutDescription,
                         { type: 'null' },
                     ],
-                    description: `${typeof description === 'string' ? description : ''} Optional target field: null means omitted. Coordinate input uses element_token:null; element input uses x:null and y:null. Never invent a target.`,
+                    ...(typeof description === 'string' ? { description } : {}),
                 },
             ];
         }

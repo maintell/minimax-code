@@ -56,9 +56,6 @@ export const MatrixWebSearchToolDef = WebSearchToolDef;
  * so cloud-runtime never registers a model-visible tool for it.
  */
 export const MATRIX_WEB_FETCH_TOOL_NAME = 'web_fetch';
-// ────────────────────────────────────────────────────────────────────────────
-// Image understanding / synthesize / search / reverse-search
-// ────────────────────────────────────────────────────────────────────────────
 export const MatrixImagesUnderstandToolDef = {
     name: 'images_understand',
     description: 'Offload local image FILES to a separate vision model for text descriptions. ' +
@@ -127,9 +124,6 @@ export const MatrixImageReverseSearchToolDef = {
         }),
     }),
 };
-// ────────────────────────────────────────────────────────────────────────────
-// Video generation
-// ────────────────────────────────────────────────────────────────────────────
 export const MAX_VIDEO_GENERATION_PROMPT_LENGTH = 7000;
 export const MAX_H3_REFERENCE_AUDIO_COUNT = 3;
 export const MAX_H3_REFERENCE_MEDIA_COUNT = 12;
@@ -305,9 +299,6 @@ export const MatrixBatchImageToVideoToolDef = {
         })),
     }),
 };
-// ────────────────────────────────────────────────────────────────────────────
-// Voice / Audio
-// ────────────────────────────────────────────────────────────────────────────
 export const MatrixGetVoiceListToolDef = {
     name: 'get_voice_list',
     description: 'List the voice presets (voice_id + voice_name) available to `synthesize_speech` and the batch TTS tools.',
@@ -376,9 +367,6 @@ export const MatrixBatchSynthesizeSpeechToolDef = {
         requests: Type.Array(AudioParamsSchema, { description: 'Up to 10 synthesize requests.' }),
     }),
 };
-// ────────────────────────────────────────────────────────────────────────────
-// Media understanding
-// ────────────────────────────────────────────────────────────────────────────
 export const MatrixAudiosUnderstandToolDef = {
     name: 'audios_understand',
     description: 'Analyze local audio files and return one description per audio.',

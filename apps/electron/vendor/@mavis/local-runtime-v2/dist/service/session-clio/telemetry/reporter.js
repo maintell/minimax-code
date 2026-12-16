@@ -5,6 +5,10 @@ import { buildLocalEvalSnapshotRequest } from './snapshot.js';
 import { collectLocalEvalSessionMetadata } from './session-metadata.js';
 const MAX_BATCH_STEPS = 16;
 const MAX_REPORT_BODY_BYTES = 6 << 20;
+// A single step above MAX_REPORT_BODY_BYTES (one field may be up to 8 MiB) is sent in a batch of its
+// own up to this size; biz-gateway accepts 17 MiB. Batching stays at 6 MiB so archon-server's 8 MiB
+// per-batch MySQL limit keeps accepting every batch it accepted before.
+const MAX_SINGLE_STEP_BODY_BYTES = 16 << 20;
 export class LocalEvalReporter {
     factory;
     context;
@@ -24,6 +28,7 @@ export class LocalEvalReporter {
     targetModel;
     metaInfoQueued = false;
     maxReportBodyBytes;
+    maxSingleStepBodyBytes;
     /** Counts a written `eval.capture_gaps` event reports, until its batch is queued. */
     carriedGaps;
     /**
@@ -35,6 +40,8 @@ export class LocalEvalReporter {
     constructor(input) {
         const { factory, context, nowMs, maxStepFieldBytes, maxSnapshotBytes, metricsClient } = input;
         this.maxReportBodyBytes = input.maxReportBodyBytes ?? MAX_REPORT_BODY_BYTES;
+        // An injected body budget (tests) also bounds a step sent alone.
+        this.maxSingleStepBodyBytes = input.maxReportBodyBytes ?? MAX_SINGLE_STEP_BODY_BYTES;
         this.factory = factory;
         this.context = context;
         this.nowMs = nowMs;
@@ -166,6 +173,17 @@ export class LocalEvalReporter {
             return;
         }
         this.factory.enqueue(snapshot.request, this.context.sessionId);
+    }
+    /**
+     * A managed call that biz-gateway records reports no snapshot; it takes the
+     * seq its snapshot would have taken, from the same counter, so the gateway
+     * record sits on the steps' timeline (sent as `X-Mavis-Eval-Seq`).
+     */
+    reserveCallSeq() {
+        if (!this.turnId)
+            return undefined;
+        const clientProducedTs = this.nowMs();
+        return clientProducedTs * 1_000 + this.factory.nextStepIndex(clientProducedTs);
     }
     reportLifecycle(event, details) {
         this.countingFailure('lifecycle', () => this.reportSteps([
@@ -354,6 +372,7 @@ export class LocalEvalReporter {
             content: input.eventType,
             ...(input.isError === undefined ? {} : { isError: input.isError }),
             usageJson: safeJsonStringify(input.payload, this.sensitiveValues),
+            ...(input.origin ? { turnId: input.origin.turnId } : {}),
             ...(input.origin?.toolCallId ? { toolCallId: input.origin.toolCallId } : {}),
         })), flushImmediately, independent);
     }
@@ -377,6 +396,7 @@ export class LocalEvalReporter {
                 ...(input.rawJson === undefined
                     ? {}
                     : { rawJson: truncateUtf8(input.rawJson, this.maxStepFieldBytes) }),
+                turnId: input.turnId ?? this.turnId,
                 stepIndex: this.factory.nextStepIndex(timestamp),
                 clientProducedTs: timestamp,
             };
@@ -406,6 +426,7 @@ export class LocalEvalReporter {
             steps,
             maxSteps: MAX_BATCH_STEPS,
             maxBodyBytes: this.maxReportBodyBytes,
+            maxSingleStepBodyBytes: this.maxSingleStepBodyBytes,
             sessionMetadata,
         });
         if (batches.droppedStepIndexes.length > 0) {
@@ -413,7 +434,7 @@ export class LocalEvalReporter {
             logger.warn({
                 sessionId: this.context.sessionId,
                 stepIndexes: batches.droppedStepIndexes,
-                maxBodyBytes: this.maxReportBodyBytes,
+                maxBodyBytes: this.maxSingleStepBodyBytes,
             }, '[eval-capture] skipped eval steps that exceed the upload body budget');
         }
         for (const batch of batches.bodies) {

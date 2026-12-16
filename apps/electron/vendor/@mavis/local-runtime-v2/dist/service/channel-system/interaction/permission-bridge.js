@@ -1,5 +1,5 @@
 import { imLogger as logger } from '@mavis/shared/local-runtime-logging/im-logger';
-/** Flatten a {@link ChannelPermissionRequestSnapshot} into the renderable form. */
+import { isChannelEnglishLocale } from '../delivery/receipt-locale.js';
 export function toRenderablePermission(request) {
     return {
         requestId: request.requestId,
@@ -354,12 +354,8 @@ function legacyBindingTarget(binding, origin) {
  * legacy path. Checked field by field against the Feishu / Telegram / WeChat
  * `renderPermission`: platform + clientName pick the adapter (Telegram also
  * loads its bot record by clientName), chatId is the send target, threadId
- * the topic/thread. sourceMessageId (Feishu thread anchor) and contextToken
- * (WeChat falls back to its per-chat cache) are missing on the legacy path
- * too. chatType ('p2p', as in `bindingToContext`) and lane are read by none.
- * senderId is only copied into WeChat's outbound audit record and never used
- * for routing; the origin carries no sender, so it stays empty instead of a
- * guess (the chat id is not the sender id on Feishu).
+ * the topic/thread. QQ also needs the original message or interaction to
+ * reply and the actual sender to check the pairing.
  */
 function originToContext(origin, platform) {
     return {
@@ -375,6 +371,7 @@ function originToContext(origin, platform) {
         senderId: origin.senderId ?? '',
         clientName: origin.clientName,
         ...(origin.threadId ? { threadId: origin.threadId } : {}),
+        ...(origin.sourceMessageId ? { sourceMessageId: origin.sourceMessageId } : {}),
     };
 }
 /**
@@ -386,7 +383,8 @@ function withTaskPrefix(renderable, taskTitle) {
     const title = taskTitle?.trim();
     if (!title)
         return renderable;
-    return { ...renderable, reason: `[任务：${title}] ${renderable.reason}` };
+    const prefix = isChannelEnglishLocale() ? `[Task: ${title}]` : `[任务：${title}]`;
+    return { ...renderable, reason: `${prefix} ${renderable.reason}` };
 }
 /**
  * Exhaustive over `ChannelPlatform`, so a new platform fails to compile until
@@ -396,6 +394,7 @@ function withTaskPrefix(renderable, taskTitle) {
 const CHANNEL_PLATFORMS = {
     feishu: 'feishu',
     telegram: 'telegram',
+    qq: 'qq',
     wechat: 'wechat',
 };
 /** Narrows the origin's plain-string platform; an unknown one has no V2 Binding. */

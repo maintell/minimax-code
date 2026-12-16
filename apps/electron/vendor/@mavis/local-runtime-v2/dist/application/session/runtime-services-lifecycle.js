@@ -352,6 +352,7 @@ export function createRuntimeServicesLifecycle(input) {
         await backgroundAgentRecovery?.settled;
         const failures = [];
         const closeSteps = [
+            () => Promise.resolve(input.closeCompactionDefaultModel?.()),
             () => Promise.resolve(input.worktreeCleanup?.close()),
             () => input.applications.backgroundTask.close(),
             () => input.applications.session.sideChat.close(),

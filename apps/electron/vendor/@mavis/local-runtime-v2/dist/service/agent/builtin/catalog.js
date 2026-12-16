@@ -11,6 +11,22 @@ import { captureLocalPromptAssets } from './prompt-assets.js';
 import { parseAgentSurfaceSwitches } from '../storage/agent-surface-switches.js';
 import { BUILTIN_AGENT_RENDERERS } from './renderers.js';
 export { canonicalBuiltinName, legacyNamesFor, resolveCanonicalCapabilities, } from './definitions.js';
+function collectDefaultDescriptions(personas) {
+    return Array.from(new Set(personas
+        .map((raw) => parseFrontmatter(raw ?? '').frontmatter.description)
+        .filter((desc) => typeof desc === 'string' && desc.trim().length > 0)));
+}
+function toStoreIdentity(frontmatter) {
+    return {
+        ...(typeof frontmatter.display_name === 'string'
+            ? { displayName: frontmatter.display_name }
+            : {}),
+        ...(typeof frontmatter.description === 'string'
+            ? { description: frontmatter.description }
+            : {}),
+        ...(typeof frontmatter.avatar === 'string' ? { avatar: frontmatter.avatar } : {}),
+    };
+}
 export class BuiltinAgentCatalog {
     assetsDirOverride;
     promptFileReader;
@@ -43,37 +59,34 @@ export class BuiltinAgentCatalog {
             },
         };
     }
-    async listDefinitions() {
+    async listDefinitions(locale = 'en') {
         const names = await this.readRoster();
-        return Promise.all(names.map((name) => this.readDefinition(name)));
+        return Promise.all(names.map((name) => this.readDefinition(name, locale)));
     }
     async hasBuiltin(name) {
         const canonical = canonicalBuiltinName(name);
         return (await this.readRoster()).includes(canonical);
     }
-    async readDefinition(name) {
+    async readDefinition(name, locale = 'en') {
         const canonical = canonicalBuiltinName(name);
         if (!(await this.readRoster()).includes(canonical)) {
             throw new Error(`Built-in Agent definition is not in the roster: ${name}`);
         }
         const agentDir = join(await this.assetsDir(), canonical);
-        const persona = await this.readLocalizedPersona(agentDir, 'en');
-        const frontmatter = parseFrontmatter(persona ?? '').frontmatter;
+        const [persona, personaEn, personaZh] = await Promise.all([
+            this.readLocalizedPersona(agentDir, locale),
+            this.readOptionalFile(join(agentDir, 'PERSONA.md')),
+            this.readOptionalFile(join(agentDir, 'PERSONA-zh.md')),
+        ]);
+        const defaultDescriptions = collectDefaultDescriptions([persona, personaEn, personaZh]);
         const { capabilityOverride, coordination, preloadSkills, surfaceFlags } = await this.readAgentConfig(agentDir, canonical);
-        const identity = {
-            ...(typeof frontmatter.display_name === 'string'
-                ? { displayName: frontmatter.display_name }
-                : {}),
-            ...(typeof frontmatter.description === 'string'
-                ? { description: frontmatter.description }
-                : {}),
-            ...(typeof frontmatter.avatar === 'string' ? { avatar: frontmatter.avatar } : {}),
-        };
+        const identity = toStoreIdentity(parseFrontmatter(persona ?? '').frontmatter);
         return {
             name: canonical,
             role: canonical === PRIMARY_AGENT_NAME ? 'orchestrator' : canonical,
             legacyNames: legacyNamesFor(canonical),
             identity,
+            ...(defaultDescriptions.length > 0 ? { defaultDescriptions } : {}),
             ...(capabilityOverride ? { capabilityOverride } : {}),
             ...(coordination ? { coordination } : {}),
             ...(preloadSkills ? { preloadSkills } : {}),

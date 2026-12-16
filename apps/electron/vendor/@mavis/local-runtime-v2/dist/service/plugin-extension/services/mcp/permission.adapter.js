@@ -1,3 +1,4 @@
+import { resolveRuntimeProcessLocale, translateRuntimeText } from '@mavis/shared/runtime-i18n';
 /**
  * Plugin calls go through the same permission facade as the agent, attributed with the rule
  * subject and marked as having no turn, so an auto-mode ask is not sent to the classifier.
@@ -21,7 +22,7 @@ export function createLocalMcpPermissionDecider(permission) {
                 turnId: `ext:${input.pluginId}:${input.callId}`,
                 toolName: input.toolRuntimeName,
                 toolInput: { ...input.args },
-                reason: `来自插件 ${input.pluginId}`,
+                reason: `${translateRuntimeText(resolveRuntimeProcessLocale(), 'permission.reason.fromPluginPrefix')}${input.pluginId}`,
                 ...(input.signal ? { signal: input.signal } : {}),
             });
             return decision === 'deny' ? 'deny' : 'allow';

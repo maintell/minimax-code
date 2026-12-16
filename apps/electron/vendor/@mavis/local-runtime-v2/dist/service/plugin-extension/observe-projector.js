@@ -1,6 +1,7 @@
 import { RuntimeEventStatus, RuntimeEventType, } from '@mavis/agent-core/protocol';
 import { RespDataType, ToolCallStatus, } from '@mavis/agent-core/protocol/agent-message';
 import { asJson } from './json-value.js';
+import { nonNegativeCount, optionalNonNegativeCount } from './sdk/model-usage.js';
 import { DENIED_PREFIX } from './sdk/observe-answer.js';
 const MAX_TRACKED_TURNS = 256;
 const MCP_PREFIX = 'mcp__';
@@ -55,13 +56,20 @@ export class TurnFrameProjector {
         const key = turnKey(frame);
         const track = this.turns.get(key);
         this.turns.delete(key);
-        const usage = terminalUsage(frame.event) ?? (track?.reportedUsage ? track : undefined);
+        const usage = terminalUsage(frame.event, track) ?? (track?.reportedUsage ? track : undefined);
         return [
             observed('turn.complete', frame, {
                 status: outcome,
                 durationMs: track?.startedAt === undefined ? 0 : Math.max(0, this.nowMs() - track.startedAt),
                 ...(usage
-                    ? { usage: { inputTokens: usage.inputTokens, outputTokens: usage.outputTokens } }
+                    ? {
+                        usage: {
+                            inputTokens: usage.inputTokens,
+                            outputTokens: usage.outputTokens,
+                            cacheReadTokens: usage.cacheReadTokens,
+                            cacheWriteTokens: usage.cacheWriteTokens,
+                        },
+                    }
                     : {}),
             }),
         ];
@@ -94,6 +102,8 @@ export class TurnFrameProjector {
                 settled: new Set(),
                 inputTokens: 0,
                 outputTokens: 0,
+                cacheReadTokens: 0,
+                cacheWriteTokens: 0,
                 reportedUsage: false,
             };
             this.turns.set(key, track);
@@ -186,10 +196,14 @@ function outputOf(output) {
     };
 }
 function addUsage(track, usage) {
-    if (typeof usage?.input_tokens !== 'number' || typeof usage.output_tokens !== 'number')
+    const inputTokens = optionalNonNegativeCount(usage?.input_tokens);
+    const outputTokens = optionalNonNegativeCount(usage?.output_tokens);
+    if (inputTokens === undefined || outputTokens === undefined)
         return;
-    track.inputTokens += usage.input_tokens;
-    track.outputTokens += usage.output_tokens;
+    track.inputTokens += inputTokens;
+    track.outputTokens += outputTokens;
+    track.cacheReadTokens += nonNegativeCount(usage?.cache_read);
+    track.cacheWriteTokens += nonNegativeCount(usage?.cache_write);
     track.reportedUsage = true;
 }
 function turnKey(frame) {
@@ -204,13 +218,18 @@ function terminalStatus(status) {
         return 'error';
     return undefined;
 }
-function terminalUsage(event) {
+function terminalUsage(event, track) {
     const usage = event.payload.usage;
-    const inputTokens = Number(usage?.input_tokens);
-    const outputTokens = Number(usage?.output_tokens);
-    if (!usage || !Number.isFinite(inputTokens) || !Number.isFinite(outputTokens))
+    const inputTokens = optionalNonNegativeCount(usage?.input_tokens);
+    const outputTokens = optionalNonNegativeCount(usage?.output_tokens);
+    if (inputTokens === undefined || outputTokens === undefined)
         return undefined;
-    return { inputTokens, outputTokens };
+    return {
+        inputTokens,
+        outputTokens,
+        cacheReadTokens: optionalNonNegativeCount(usage?.cache_read) ?? track?.cacheReadTokens ?? 0,
+        cacheWriteTokens: optionalNonNegativeCount(usage?.cache_write) ?? track?.cacheWriteTokens ?? 0,
+    };
 }
 /** The server segment of an MCP tool name (`mcp__<server>__<tool>`); none for built-ins. */
 function serverOf(toolName) {

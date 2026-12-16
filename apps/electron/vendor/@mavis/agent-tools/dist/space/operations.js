@@ -164,8 +164,6 @@ export async function downloadUrlSpace(ctx, input) {
             }),
     };
 }
-// ---------------------------------------------------------------------------
-// Download
 export async function downloadSpace(ctx, input) {
     const target = parseTarget(input);
     assertNotRoot(target, 'downloaded');
@@ -439,8 +437,6 @@ async function readLocal(ctx, input) {
     }
     return { absolutePath, ...file };
 }
-// ---------------------------------------------------------------------------
-// Organize
 export async function mkdirSpace(ctx, input) {
     const segments = pathSegments(input.space_path);
     if (segments.length === 0) {
@@ -725,8 +721,6 @@ function affectedOf(node, preview) {
 function confirmMismatch() {
     return new SpaceError('CONFIRM_INVALID', 'confirm_token belongs to a different item; preview this item again.');
 }
-// ---------------------------------------------------------------------------
-// Helpers
 function parseNodeType(value) {
     if (value === undefined)
         return undefined;

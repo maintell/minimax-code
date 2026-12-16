@@ -199,7 +199,6 @@ function normaliseQrContent(raw) {
     if (raw.startsWith('data:image/')) {
         return { qrcodeUrl: raw, isImageData: true };
     }
-    // Treat as raw base64 image data.
     return { qrcodeUrl: `data:image/png;base64,${raw}`, isImageData: true };
 }
 function ensureTrailingSlash(url) {

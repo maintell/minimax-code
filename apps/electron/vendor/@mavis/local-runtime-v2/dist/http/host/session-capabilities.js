@@ -1,5 +1,5 @@
 import { LocalTurnDiffCapability, LocalTurnDiffRewindCapability, } from '../../service/turn-system/index.js';
-import { registerLocalAsset, registerSessionLocalAsset, resolveSessionLocalAsset, } from '../../infra/file/assets-store.js';
+import { registerLocalAsset, registerSessionLocalAsset, resolveSessionLocalAsset, resolveSessionLocalAssets, } from '../../infra/file/assets-store.js';
 import { SqliteSessionAssetStore } from '../../infra/legacy-db/session-assets-session-asset-store.js';
 import { SqliteLocalCommunicationMessageStore, SqliteLocalTurnDiffStore, } from '../../infra/legacy-db/sqlite-persistence.js';
 import { readPreviewTrainPinnedItemsOrderPreference } from '../../infra/legacy-db/pin-legacy-preferences.js';
@@ -54,6 +54,14 @@ export function createV1SessionCompatibility(host) {
                     assetId,
                 });
                 return record ? toSessionAssetResolution(record) : undefined;
+            },
+            resolveMany: async ({ sessionId, assetIds }) => {
+                const records = await resolveSessionLocalAssets({
+                    dataDir: host.dataDir,
+                    sessionId,
+                    assetIds,
+                });
+                return new Map([...records].map(([assetId, record]) => [assetId, toSessionAssetResolution(record)]));
             },
             importGenerated: async ({ sessionId, path, fileName, mimeType, generatedBy }) => toSessionAssetResolution(await registerSessionLocalAsset({
                 dataDir: host.dataDir,

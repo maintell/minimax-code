@@ -1,6 +1,8 @@
-import { isLLMTransportRetryReason, normalizeLLMError, toLLMFailureErrorKind, toLLMMetricErrorKind, toLLMProtocolClassification, } from '@mavis/shared/llm-error-classifier';
+import { isLLMDeterministicRequestRejection, isLLMDeterministicStreamRefusal, isLLMRecoverableStreamInterruption, isLLMTransportRetryReason, normalizeLLMError, toLLMFailureErrorKind, toLLMMetricErrorKind, toLLMProtocolClassification, toLLMRetryDecision, } from '@mavis/shared/llm-error-classifier';
 import { isLocalResourceErrorKind } from '@mavis/shared/local-resource-errors';
 import { parseByokErrorAttribution } from '@mavis/shared/byok-error-attribution';
+import { LLM_PARTIAL_STREAM_RESET, readInFlightRequestHeaders, } from '../protocol/stream-reset.js';
+import { DEFAULT_LLM_REPLY_GUARD_POLICY, DEFAULT_LLM_RETRY_POLICY, } from './llm-retry.js';
 import { readLLMStreamFailureKind } from './llm-stream-failure.js';
 export const PUBLIC_ERROR_MESSAGES = {
     abort: 'LLM request was cancelled',
@@ -123,8 +125,10 @@ function callSettledEvent(context, thrown, final) {
 /** Keep the provider error of the current attempt while passing it to the caller's observer. */
 export function captureProviderError(options, state) {
     const callerOnProviderError = options?.onProviderError;
+    const inFlightHeaders = readInFlightRequestHeaders(options);
     return {
         ...(options ?? {}),
+        ...(inFlightHeaders ? { headers: { ...(options?.headers ?? {}), ...inFlightHeaders } } : {}),
         onProviderError(error, errorModel) {
             state.providerError = error;
             callerOnProviderError?.(error, errorModel);
@@ -384,24 +388,63 @@ function hasCommittedContent(message, holdReasoning) {
 export function isFailureMessage(message) {
     return message.stopReason === 'error' || message.stopReason === 'aborted';
 }
+/**
+ * Server-directed `Retry-After` / rate-limit reset waits may exceed the 30 s
+ * exponential backoff cap (e.g. a 60 s rolling RPM/TPM bucket), while staying
+ * bounded inside the logical retry window so a pathological header cannot stall
+ * a call for hours.
+ */
+export const MAX_SERVER_RETRY_AFTER_MS = 120_000;
+function serverRetryAfterCapMs(policy) {
+    return Math.max(policy.maxDelayMs, Math.min(MAX_SERVER_RETRY_AFTER_MS, Math.floor(policy.maxRetryElapsedMs / 2)));
+}
 export function retryDelayMs(retryAfterMs, retryAttempt, policy, random) {
-    if (retryAfterMs !== undefined)
-        return Math.min(policy.maxDelayMs, Math.max(0, retryAfterMs));
+    if (retryAfterMs !== undefined) {
+        return Math.min(serverRetryAfterCapMs(policy), Math.max(0, Math.ceil(retryAfterMs)));
+    }
     const exponential = Math.min(policy.maxDelayMs, policy.baseDelayMs * 2 ** (retryAttempt - 1));
     return Math.floor(exponential / 2 + (clampRandom(random()) * exponential) / 2);
+}
+/**
+ * Cap reported `maxRetries` when retrying a stream-watchdog timeout whose own
+ * per-attempt bound prevents all `policy.maxRetries` attempts from fitting
+ * inside the remaining `maxRetryElapsedMs` window (so a 300 s timeout under a
+ * 300 s window reports `1/1` rather than `1/10`).
+ */
+export function resolveEffectiveMaxRetries(policy, retriesUsed, remainingWindowMs, streamTimeoutMs) {
+    if (streamTimeoutMs === undefined || streamTimeoutMs <= 0)
+        return policy.maxRetries;
+    let max = retriesUsed;
+    let budgetMs = Math.max(0, remainingWindowMs);
+    while (max < policy.maxRetries) {
+        const minNextDelayMs = retryDelayMs(undefined, max + 1, policy, () => 0);
+        if (streamTimeoutMs + minNextDelayMs > budgetMs)
+            break;
+        budgetMs -= streamTimeoutMs + minNextDelayMs;
+        max += 1;
+    }
+    return max;
 }
 function clampRandom(value) {
     return Number.isFinite(value) ? Math.max(0, Math.min(1, value)) : 0;
 }
+function findHeader(headers, target) {
+    if (!headers)
+        return undefined;
+    for (const [name, value] of Object.entries(headers)) {
+        if (name.toLowerCase() === target)
+            return value;
+    }
+    return undefined;
+}
 export function parseRetryAfterMs(headers, nowMs) {
     if (!headers)
         return undefined;
-    const entries = Object.entries(headers);
-    const retryAfterMs = entries.find(([name]) => name.toLowerCase() === 'retry-after-ms')?.[1];
+    const retryAfterMs = findHeader(headers, 'retry-after-ms');
     const parsedMillis = retryAfterMs === undefined ? undefined : Number(retryAfterMs);
     if (parsedMillis !== undefined && Number.isFinite(parsedMillis))
         return Math.max(0, parsedMillis);
-    const retryAfter = entries.find(([name]) => name.toLowerCase() === 'retry-after')?.[1];
+    const retryAfter = findHeader(headers, 'retry-after');
     if (!retryAfter)
         return undefined;
     const parsedSeconds = Number(retryAfter);
@@ -410,15 +453,104 @@ export function parseRetryAfterMs(headers, nowMs) {
     const parsedDate = Date.parse(retryAfter);
     return Number.isNaN(parsedDate) ? undefined : Math.max(0, parsedDate - nowMs);
 }
+const GO_DURATION_PART_RE = /(\d+(?:\.\d+)?)(ms|h|m|s)/giu;
+const DURATION_UNIT_MS = {
+    ms: 1,
+    s: 1_000,
+    m: 60_000,
+    h: 3_600_000,
+};
+function parseDurationOrResetMs(raw, nowMs) {
+    const trimmed = raw?.trim();
+    if (!trimmed)
+        return undefined;
+    const numeric = Number(trimmed);
+    if (Number.isFinite(numeric)) {
+        if (numeric >= 1_000_000_000_000)
+            return Math.max(0, numeric - nowMs);
+        if (numeric >= 1_000_000_000)
+            return Math.max(0, numeric * 1_000 - nowMs);
+        return Math.max(0, numeric * 1_000);
+    }
+    let totalMs = 0;
+    let matchedChars = 0;
+    for (const match of trimmed.matchAll(GO_DURATION_PART_RE)) {
+        const amount = Number(match[1]);
+        const unit = DURATION_UNIT_MS[(match[2] ?? '').toLowerCase()];
+        if (!Number.isFinite(amount) || unit === undefined)
+            return undefined;
+        totalMs += amount * unit;
+        matchedChars += match[0].length;
+    }
+    if (matchedChars === trimmed.replace(/\s+/gu, '').length && matchedChars > 0) {
+        return Math.max(0, Math.ceil(totalMs));
+    }
+    const parsedDate = Date.parse(trimmed);
+    return Number.isNaN(parsedDate) ? undefined : Math.max(0, parsedDate - nowMs);
+}
+const RATE_LIMIT_RESET_HEADER_RE = /^(?:x-ratelimit-reset(?:-(?:requests|tokens))?|[\w-]+-ratelimit-(?:unified|requests|tokens)-reset)$/iu;
+function parseRateLimitResetHeadersMs(headers, nowMs) {
+    if (!headers)
+        return undefined;
+    const resetMsRaw = findHeader(headers, 'x-ratelimit-reset-ms');
+    const resetMs = resetMsRaw === undefined ? undefined : Number(resetMsRaw);
+    if (resetMs !== undefined && Number.isFinite(resetMs))
+        return Math.max(0, resetMs);
+    for (const [name, value] of Object.entries(headers)) {
+        if (!RATE_LIMIT_RESET_HEADER_RE.test(name))
+            continue;
+        const parsed = parseDurationOrResetMs(value, nowMs);
+        if (parsed !== undefined)
+            return parsed;
+    }
+    return undefined;
+}
+const MESSAGE_RETRY_HINT_MULTI_RE = /\b(?:please\s+)?(?:try\s+again|retry)\s+(?:in|after)\s+(\d+)\s*m(?:in(?:ute)?s?)?\s*(\d+(?:\.\d+)?)\s*s(?:ec(?:ond)?s?)?\b/iu;
+const MESSAGE_RETRY_HINT_SINGLE_RE = /\b(?:please\s+)?(?:try\s+again|retry)\s+(?:in|after)\s+(\d+(?:\.\d+)?)\s*(ms|milliseconds?|s|sec(?:ond)?s?|m|min(?:ute)?s?)\b/iu;
+const GOOGLE_RETRY_DELAY_RE = /"retryDelay"\s*:\s*"(\d+(?:\.\d+)?)s"/iu;
+function unitMultiplierMs(unit) {
+    const lower = unit.toLowerCase();
+    if (lower.startsWith('ms') || lower.startsWith('millisecond'))
+        return 1;
+    if (lower.startsWith('m'))
+        return 60_000;
+    return 1_000;
+}
+export function parseMessageRetryHintMs(...sources) {
+    for (const source of sources) {
+        const text = source instanceof Error ? source.message : typeof source === 'string' ? source : undefined;
+        if (!text || REFUSAL_COOLDOWN_RE.test(text))
+            continue;
+        const multi = MESSAGE_RETRY_HINT_MULTI_RE.exec(text);
+        if (multi?.[1] && multi[2]) {
+            return Math.ceil(Number(multi[1]) * 60_000 + Number(multi[2]) * 1_000);
+        }
+        const single = MESSAGE_RETRY_HINT_SINGLE_RE.exec(text);
+        if (single?.[1] && single[2]) {
+            return Math.ceil(Number(single[1]) * unitMultiplierMs(single[2]));
+        }
+        const google = GOOGLE_RETRY_DELAY_RE.exec(text);
+        if (google?.[1])
+            return Math.ceil(Number(google[1]) * 1_000);
+    }
+    return undefined;
+}
+export function parseShouldRetryHeader(responseHeaders, errors) {
+    const candidates = [responseHeaders, ...errors.map(errorHeaders)];
+    for (const headers of candidates) {
+        const raw = findHeader(headers, 'x-should-retry')?.trim().toLowerCase();
+        if (raw === 'true')
+            return true;
+        if (raw === 'false')
+            return false;
+    }
+    return undefined;
+}
 /**
- * The wait a failed attempt names: the provider response's `Retry-After`, or,
- * when the response never reached us, the one on the thrown HTTP error.
- *
- * Why the error too: SDKs throw on an error status before the provider can
- * report the response (`onResponse`), so a 429/529 with `Retry-After` only
- * carries the header on the error the provider hands to `onProviderError`.
+ * The wait a failed attempt names: explicit `Retry-After`, body retry hints,
+ * or (on rate-limit responses) the bucket reset header.
  */
-export function failureRetryAfterMs(responseHeaders, errors, nowMs) {
+export function failureRetryAfterMs(responseHeaders, errors, nowMs, options = {}) {
     const fromResponse = parseRetryAfterMs(responseHeaders, nowMs);
     if (fromResponse !== undefined)
         return fromResponse;
@@ -426,6 +558,19 @@ export function failureRetryAfterMs(responseHeaders, errors, nowMs) {
         const fromError = parseRetryAfterMs(errorHeaders(error), nowMs);
         if (fromError !== undefined)
             return fromError;
+    }
+    const fromHint = parseMessageRetryHintMs(...(options.messages ?? []), ...errors);
+    if (fromHint !== undefined)
+        return fromHint;
+    if (!options.rateLimited)
+        return undefined;
+    const fromReset = parseRateLimitResetHeadersMs(responseHeaders, nowMs);
+    if (fromReset !== undefined)
+        return fromReset;
+    for (const error of errors) {
+        const fromErrorReset = parseRateLimitResetHeadersMs(errorHeaders(error), nowMs);
+        if (fromErrorReset !== undefined)
+            return fromErrorReset;
     }
     return undefined;
 }
@@ -745,5 +890,220 @@ export async function notify(observer, event) {
     catch {
         // Observability must never change provider-call correctness.
     }
+}
+export const EMPTY_REPLY_MESSAGE = 'LLM provider returned an empty response: the reply ended without text or a tool call';
+export function streamInterruptionFailure(drained, facts, nowMs, thinkingGuard) {
+    if (drained.kind === 'done') {
+        const physical = thinkingGuard?.physical;
+        if (!physical || drained.spokeVisibleOutput || !thinkingGuard.canRetryEmpty)
+            return undefined;
+        if (!isEmptyReply(physical))
+            return undefined;
+        const normalized = normalizeLLMError({ errorMessage: EMPTY_REPLY_MESSAGE });
+        return {
+            kind: 'empty_response',
+            error: publicRetryError(normalized, 'empty_response'),
+            retryReason: 'empty_response',
+            partial: physical,
+            interruptedMessage: EMPTY_REPLY_MESSAGE,
+            handoverMessage: physical,
+        };
+    }
+    if (drained.kind !== 'error' && drained.kind !== 'thrown')
+        return undefined;
+    if (drained.kind === 'error' &&
+        !drained.spokeVisibleOutput &&
+        thinkingGuard?.canRetryLoop &&
+        readLLMStreamFailureKind({ final: drained.message }) === 'llm_reply_loop') {
+        const normalized = normalizeLLMError({ errorMessage: drained.message.errorMessage });
+        return {
+            kind: 'reply_loop',
+            error: publicRetryError(normalized, 'reply_loop'),
+            retryReason: 'reply_loop',
+            partial: drained.partial ?? drained.message,
+            interruptedMessage: drained.message.errorMessage ?? PUBLIC_ERROR_MESSAGES.reply_loop,
+        };
+    }
+    const final = drained.kind === 'error' ? drained.message : undefined;
+    const responseStatus = facts.response?.status;
+    const failureStatus = responseStatus !== undefined && (responseStatus < 200 || responseStatus >= 300)
+        ? responseStatus
+        : undefined;
+    const normalized = normalizeLLMError({
+        ...(drained.kind === 'thrown'
+            ? { raw: drained.error }
+            : facts.providerError !== undefined
+                ? { raw: { message: final?.errorMessage, cause: facts.providerError } }
+                : {}),
+        ...(final?.stopReason ? { finishReason: final.stopReason } : {}),
+        ...(final?.errorMessage ? { errorMessage: final.errorMessage } : {}),
+        ...(failureStatus !== undefined ? { statusCode: failureStatus } : {}),
+        explicitAbort: final?.stopReason === 'aborted',
+    });
+    const classified = toLLMRetryDecision(normalized);
+    const recoverable = drained.spokeVisibleOutput
+        ? isLLMRecoverableStreamInterruption(normalized)
+        : isLLMRecoverableStreamInterruption(normalized) ||
+            (classified.retryable && !isLLMDeterministicStreamRefusal(normalized));
+    if (!recoverable)
+        return undefined;
+    const metricReason = toLLMMetricErrorKind(normalized.facts);
+    const retryReason = classified.retryable ? classified.reason : 'network';
+    const rateLimited = retryReason === 'rate_limited' || retryReason === 'tpm_rate_limited';
+    return {
+        error: publicRetryError(normalized, metricReason),
+        retryReason,
+        retryAfterMs: failureRetryAfterMs(facts.response?.headers, [facts.providerError, drained.kind === 'thrown' ? drained.error : undefined], nowMs, { rateLimited, messages: [final?.errorMessage, normalized.sanitizedMessage] }),
+        ...(drained.partial ? { partial: drained.partial } : {}),
+        interruptedMessage: drained.kind === 'error'
+            ? (drained.message.errorMessage ?? PUBLIC_ERROR_MESSAGES.network)
+            : asError(drained.error).message,
+    };
+}
+export function partialStreamResetEvent(partial, model, settle) {
+    const cleared = clearedPartial(partial, model);
+    const event = {
+        type: 'text_start',
+        contentIndex: 0,
+        partial: cleared,
+    };
+    Object.defineProperty(event, LLM_PARTIAL_STREAM_RESET, {
+        value: {
+            abandoned: partial ?? cleared,
+            ...(settle ? { settle } : {}),
+        },
+        enumerable: true,
+    });
+    return event;
+}
+export async function waitResetOrAbort(settled, signal) {
+    if (!signal) {
+        await settled;
+        return;
+    }
+    if (signal.aborted)
+        return;
+    let onAbort;
+    const aborted = new Promise((resolve) => {
+        onAbort = resolve;
+        signal.addEventListener('abort', onAbort, { once: true });
+    });
+    try {
+        await Promise.race([settled, aborted]);
+    }
+    finally {
+        signal.removeEventListener('abort', onAbort);
+    }
+}
+function clearedPartial(partial, model) {
+    if (!partial) {
+        return {
+            role: 'assistant',
+            content: [],
+            api: String(model.api),
+            provider: String(model.provider),
+            model: String(model.id),
+            usage: {
+                input: 0,
+                output: 0,
+                cacheRead: 0,
+                cacheWrite: 0,
+                totalTokens: 0,
+                cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+            },
+            stopReason: 'stop',
+            timestamp: 0,
+        };
+    }
+    const cleared = { ...partial, content: [], stopReason: 'stop' };
+    delete cleared.errorMessage;
+    return cleared;
+}
+export function endedAfterReset(partial, model, stopReason, errorMessage) {
+    return { ...clearedPartial(partial, model), stopReason, errorMessage };
+}
+export function decideAttemptRetry(input) {
+    const { normalized } = input;
+    if (input.contentReviewed) {
+        return { retryable: false, reason: toLLMMetricErrorKind(normalized.facts) };
+    }
+    const classifiedDecision = toLLMRetryDecision(normalized);
+    const terminalDecision = !classifiedDecision.retryable &&
+        (classifiedDecision.reason === 'abort' ||
+            classifiedDecision.reason === 'auth' ||
+            classifiedDecision.reason === 'usage_limit' ||
+            classifiedDecision.reason === 'credits_exhausted' ||
+            classifiedDecision.reason === 'content_filter');
+    const deterministic = terminalDecision || isLLMDeterministicRequestRejection(normalized) || input.isOverflow;
+    if (input.vetoDeterministicRejections && isLLMDeterministicStreamRefusal(normalized)) {
+        return { retryable: false, reason: toLLMMetricErrorKind(normalized.facts) };
+    }
+    if (input.shouldRetryHeader === false &&
+        classifiedDecision.reason !== 'overloaded' &&
+        !isLLMTransportRetryReason(classifiedDecision.reason)) {
+        return { retryable: false, reason: toLLMMetricErrorKind(normalized.facts) };
+    }
+    if (!deterministic && (input.retryAllErrors || input.shouldRetryHeader === true)) {
+        if (!classifiedDecision.retryable) {
+            return { retryable: true, reason: classifiedDecision.reason };
+        }
+    }
+    if (!classifiedDecision.retryable &&
+        input.recoverStreamInterruptions &&
+        isLLMRecoverableStreamInterruption(normalized)) {
+        return { retryable: true, reason: 'network' };
+    }
+    return classifiedDecision;
+}
+export function isAbortFailure(failure) {
+    return failure.normalized.facts.explicitAbort;
+}
+export async function discardAttempt(failure) {
+    if (!failure.iterator?.return)
+        return;
+    await failure.iterator.return();
+}
+export function terminalFailure(failure) {
+    if (failure.streamFailure)
+        return failure.streamFailure.handover();
+    if (!failure.stream)
+        throw asError(failure.thrown);
+    if (failure.thrown !== undefined) {
+        return throwingReplayStream(failure.buffered, failure.thrown);
+    }
+    if (!failure.iterator)
+        throw new Error('LLM failure stream iterator is unavailable');
+    return replayStream(failure.stream, failure.iterator, failure.buffered);
+}
+export function observeTerminalFailure(failure, context) {
+    try {
+        return observeCallSettlement(terminalFailure(failure), context);
+    }
+    catch (error) {
+        notifyCallSettled(context, error);
+        throw error;
+    }
+}
+export function resolvePolicy(policy) {
+    return { ...DEFAULT_LLM_RETRY_POLICY, ...(policy ?? {}) };
+}
+export function resolveReplyGuardPolicy(policy, scope) {
+    const defaultHold = scope === 'agent' ? DEFAULT_LLM_REPLY_GUARD_POLICY.holdReasoning : true;
+    const merged = {
+        ...DEFAULT_LLM_REPLY_GUARD_POLICY,
+        holdReasoning: defaultHold,
+        ...(policy ?? {}),
+    };
+    const count = (value, fallback) => Number.isFinite(value) && value >= 0 ? Math.floor(value) : fallback;
+    const d = DEFAULT_LLM_REPLY_GUARD_POLICY;
+    return {
+        emptyRetries: count(merged.emptyRetries, d.emptyRetries),
+        holdReasoning: merged.holdReasoning === true,
+        holdReasoningMaxMs: count(merged.holdReasoningMaxMs, d.holdReasoningMaxMs),
+        holdReasoningMaxEvents: count(merged.holdReasoningMaxEvents, d.holdReasoningMaxEvents),
+        holdReasoningMaxChars: count(merged.holdReasoningMaxChars, d.holdReasoningMaxChars),
+        loopGuard: merged.loopGuard !== false,
+        loopRetries: count(merged.loopRetries, d.loopRetries),
+    };
 }
 //# sourceMappingURL=llm-retry-support.js.map

@@ -1,17 +1,18 @@
 import { assignmentEntryName, taskInstruction, assignmentLink, closureReason, validateCreateInput, } from '../task-input.js';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { checkedAssignmentModel, checkComputerUseGrant, saveComputerUseGrant, } from '../permission/task-preparation.js';
+import { checkedAssignmentModel, checkComputerUseGrant, resolveToolOverrideModel, saveComputerUseGrant, takeoverOriginal, } from '../permission/task-preparation.js';
 import { createBunnyAssignmentPurpose } from '@mavis/shared/bunny-assignment-purpose';
 import { AssignmentQueue } from './assignment-queue.js';
+import { enrichSummaryItem } from './report-assets.adapter.js';
 import { heldByBackground, stopHeldRound } from './status.service.js';
 import { taskAttachmentPaths } from '../../../infra/conversation/dispatch-attachments.js';
 import { assertAcceptableConclusion, assertBunnyAssigner, coded, refuseSend, requireReadableAttachments, } from '../state/assignment-refusals.js';
-import { claimDirectory, claimFile, containingProject, defaultProjectOf, executionLocationLabel, isDirectory, mergeClaims, normalizeProjectDir, projectByName, projectDirectoryOf, projectStart, releaseExecutionLocation, } from './execution-location.js';
+import { approvalKeyOf, claimDirectory, claimFile, collectRegisteredProjectDirs, containingProject, defaultProjectOf, executionLocationLabel, isDirectory, listWorkspaceProjects, mergeClaims, projectDirectoryOf, projectStart, releaseExecutionLocation, resolveRegisteredProjectTarget, } from './execution-location.js';
 import { assertTaskLimit, assignerSessionOf, listAssignmentPage, listDispatchedTasks, sortTasksByDispatchOrder, } from '../dispatched-tasks.js';
 import { readReviewTarget } from '../review-target-reader.js';
 import { BUNNY_AGENT_NAME } from '../../bunny/index.js';
-import { ASSIGNMENT_ERROR, assignmentSpaceNotFound, assignmentSpaceRequired, takeoverClosed, worktreeSubPathMissing, } from '../../coordinator-text/index.js';
+import { ASSIGNMENT_ERROR, assignmentSpaceNotFound, assignmentSpaceRequired, worktreeSubPathMissing, } from '../../coordinator-text/index.js';
 import { ASSIGNMENT_SEND_REASONS, isAssignedByBunny, SPACE_ARTIFACTS_DIR, } from '../../session-system/index.js';
 import { acceptedWith, deliverableCount, deliveredArtifacts, spaceLinkOf, } from '../contracts.js';
 import { endedOpenRound, reviewFailed, stalled } from '../state/assignment-status-facts.js';
@@ -65,23 +66,18 @@ export class AssignmentService {
     }
     /** Every verdict write and every conclusion write; see verdict/verdict-wiring.ts. */
     verdictWiring;
-    /** @see AssignmentVerdictWiring.startVerdictReview */
     startVerdictReview(input) {
         return this.verdictWiring.startVerdictReview(input);
     }
-    /** @see AssignmentVerdictWiring.recordVerdict */
     recordVerdict(input) {
         return this.verdictWiring.recordVerdict(input);
     }
-    /** @see AssignmentVerdictWiring.recordReviewerVerdict */
     recordReviewerVerdict(input) {
         return this.verdictWiring.recordReviewerVerdict(input);
     }
-    /** @see AssignmentVerdictWiring.abandonVerdictReview */
     abandonVerdictReview(input) {
         return this.verdictWiring.abandonVerdictReview(input);
     }
-    /** @see AssignmentVerdictWiring.claimVerdict */
     claimVerdict(input) {
         return this.verdictWiring.claimVerdict(input);
     }
@@ -115,8 +111,9 @@ export class AssignmentService {
                 'Wait for it to finish, then conclude them.', 'ASSIGNMENT_BACKGROUND_RUNNING');
         await textReview.withholdRefusedConclusions(this.options.writeReview?.summary, prepared);
         await this.verdictWiring.recordConclusions(prepared.map((entry) => entry.result), new Set(prepared.filter((entry) => entry.gated).map((entry) => entry.result.sessionId)), caller.sessionId);
+        const items = await Promise.all(prepared.map((entry) => enrichSummaryItem(this.options, entry)));
         // No session messages or delivery receipts are mutated here.
-        return { items: prepared.map((entry) => entry.summaryItem) };
+        return { items };
     }
     async requireSummaryAssignment(task, caller) {
         const assignment = await this.options.tasks.get(task.sessionId);
@@ -212,20 +209,8 @@ export class AssignmentService {
         // Messages queued while the turn was stopping.
         await this.dropQueued(sessionId);
     }
-    /**
-     * The task a new one takes over (R5.4): one of Bunny's tasks that is still
-     * open. Checked before anything is stopped or created.
-     */
-    async takeoverOriginal(sessionId) {
-        if (sessionId === undefined)
-            return undefined;
-        const session = await this.options.sessions.get(sessionId);
-        const assignment = session && !session.archived ? await this.options.tasks.get(sessionId) : undefined;
-        if (!isAssignedByBunny(assignment))
-            throw coded(ASSIGNMENT_ERROR.takeoverNotOwned, 'ASSIGNMENT_TAKEOVER_NOT_OWNED');
-        if (assignment.completion)
-            throw coded(takeoverClosed(assignment.completion.state), 'ASSIGNMENT_TAKEOVER_CLOSED');
-        return { sessionId, assignment };
+    takeoverOriginal(sessionId) {
+        return takeoverOriginal(this.options, sessionId);
     }
     /** A successor stays in its original's space unless Bunny names another. */
     successorSpace(named, original) {
@@ -235,23 +220,16 @@ export class AssignmentService {
     }
     /**
      * Stops the original so the two tasks never run at once; a queued one never
-     * ran. When it cannot stop yet, nothing is created and the claimed location
-     * is given back.
+     * ran. Caller releases the claimed location on failure.
      */
-    async stopTakenOver(original, claim) {
+    async stopTakenOver(original) {
         if (!original)
             return;
-        try {
-            if (!original.assignment.pendingStart)
-                await this.stopForCancel(original.sessionId, 'assignment_takeover', {
-                    message: ASSIGNMENT_ERROR.takeoverPending,
-                    code: 'ASSIGNMENT_TAKEOVER_PENDING',
-                });
-        }
-        catch (error) {
-            await releaseExecutionLocation(claim, this.options.logger);
-            throw error;
-        }
+        if (!original.assignment.pendingStart)
+            await this.stopForCancel(original.sessionId, 'assignment_takeover', {
+                message: ASSIGNMENT_ERROR.takeoverPending,
+                code: 'ASSIGNMENT_TAKEOVER_PENDING',
+            });
         this.queue.closed(original.sessionId);
     }
     async closeTakenOver(original, successorSessionId) {
@@ -321,9 +299,9 @@ export class AssignmentService {
      * so a state read for it can still see the admitted Turn; read again once
      * the Turn has settled. A coordinator that just settled takes its held reports.
      */
-    turnSettled(sessionId) {
+    turnSettled(sessionId, turnId) {
         this.mark(sessionId);
-        this.reports?.settled(sessionId);
+        this.reports?.settled(sessionId, turnId);
     }
     release(sessionId) {
         return this.serialize(async () => {
@@ -348,18 +326,37 @@ export class AssignmentService {
     ready() {
         return this.serialize(() => this.queue.startPending());
     }
+    /**
+     * Auto-resumes a restart-interrupted open task via system-level turn continuation (at most once
+     * per assignment `assignedAt`), respecting global concurrency slots. Returns `fallback` when
+     * the task is ineligible, out of retry budget, or continuation is rejected so the caller can
+     * report the interruption to Bunny instead.
+     */
+    continueAfterRestart(sessionId) {
+        return this.serialize(() => this.queue.continueAfterRestart(sessionId));
+    }
     async close() {
         await this.operation;
     }
     /**
-     * A create from `assignment_create`. The tool names no model: the task runs on the
-     * assigner's task model rule (Bunny's saved task model). A model a stale caller still
-     * sends is dropped here, never forwarded.
+     * A create from `assignment_create`. Resolves an explicit temporary `model` / `effort` against
+     * the enabled catalog before pre-write review and Session creation; omitting both runs on the
+     * assigner's global default task model rule (including on `takes_over`, which does not inherit
+     * the original task's model).
      */
-    createFromTool(input) {
-        const rest = { ...input };
-        delete rest.model;
-        return this.create(rest);
+    async createFromTool(input) {
+        const { model: namedModel, effort: namedEffort, ...rest } = input;
+        if (namedModel === undefined && namedEffort === undefined)
+            return this.create(rest);
+        const caller = await this.requireAssigner(rest.callerSessionId);
+        const replayed = await this.replay(rest);
+        if (replayed)
+            return replayed;
+        const resolved = await resolveToolOverrideModel(this.options, caller, {
+            model: namedModel,
+            effort: namedEffort,
+        });
+        return this.create({ ...rest, ...(resolved ? { model: resolved } : {}) });
     }
     /** The project an assignment tool dispatches into, by its own name and arguments. */
     async resolveAssignmentProject(callerSessionId, toolName, args) {
@@ -381,7 +378,7 @@ export class AssignmentService {
         if (target.isDefaultWorkspace)
             return 'default';
         if (target.projectWorkspaceDir)
-            return target.projectWorkspaceDir;
+            return approvalKeyOf(target.projectWorkspaceDir, await this.candidateProjectDirs());
         const dir = target.runLocation?.parentRepoDir ?? target.workspaceDir;
         // The same scope its create was approved under: the project containing the task.
         return (await containingProject(await this.candidateProjectDirs(), dir))?.projectDir ?? dir;
@@ -434,21 +431,22 @@ export class AssignmentService {
         const replayed = await this.replay(input); // a retried dispatch gets its task back unreviewed
         if (replayed)
             return replayed;
-        await textReview.assertCreateInputWritable(this.options.writeReview, input);
-        const key = input.requestId && JSON.stringify([input.callerSessionId, input.requestId]);
-        const current = key ? this.creates.get(key) : undefined;
-        if (current)
-            return { ...(await current), reused: true };
-        const operation = this.queuedCreate(input);
-        if (key)
-            this.creates.set(key, operation);
-        try {
-            return await operation;
-        }
-        finally {
+        return textReview.assertCreateInputWritable(this.options.writeReview, input, async () => {
+            const key = input.requestId && JSON.stringify([input.callerSessionId, input.requestId]);
+            const current = key ? this.creates.get(key) : undefined;
+            if (current)
+                return { ...(await current), reused: true };
+            const operation = this.queuedCreate(input);
             if (key)
-                this.creates.delete(key);
-        }
+                this.creates.set(key, operation);
+            try {
+                return await operation;
+            }
+            finally {
+                if (key)
+                    this.creates.delete(key);
+            }
+        });
     }
     /** The checked task's reply is reviewed outside the write queue, as the create's fields are. */
     async queuedCreate(input) {
@@ -456,50 +454,18 @@ export class AssignmentService {
         const target = reviewOf && (await readReviewTarget(this.options, { ...input, reviewOf }));
         return this.serialize(() => this.createSession(input, target));
     }
-    async projects() {
-        const projects = [];
-        let cursor;
-        do {
-            const page = await this.options.projects.listPage({
-                includeHiddenProjects: true,
-                // A project the user registered before opening any conversation in it is still theirs.
-                includeEmptyProjects: true,
-                limit: 200,
-                ...(cursor ? { cursor } : {}),
-            });
-            projects.push(...page.projects.filter((item) => item.projectKind === 'workspace' && item.workspaceDir));
-            cursor = page.hasMore ? page.nextCursor : undefined;
-            if (page.hasMore && !cursor)
-                throw new Error('Project pagination is missing its continuation cursor');
-        } while (cursor);
-        return projects;
+    projects() {
+        return listWorkspaceProjects(this.options.projects);
     }
     /**
      * Registered workspace projects plus the projects linked to spaces. A space's
      * linked project is a project the user chose, even before any session opened it.
      */
     async candidateProjectDirs() {
-        const registered = (await this.projects()).flatMap((item) => item.workspaceDir ? [normalizeProjectDir(item.workspaceDir)] : []);
-        const linked = (await this.options.worklines.list())
-            .flatMap((item) => item.projects ?? [])
-            .filter((dir) => path.isAbsolute(dir))
-            .map((dir) => normalizeProjectDir(dir));
-        return [...new Set([...registered, ...linked])];
+        return [...(await collectRegisteredProjectDirs(this.options)).keys()];
     }
-    async project(project) {
-        const dirs = await this.candidateProjectDirs();
-        const target = path.isAbsolute(project)
-            ? await containingProject(dirs, project)
-            : projectByName(dirs, project);
-        if (!target) {
-            throw Object.assign(new Error(path.isAbsolute(project)
-                ? ASSIGNMENT_ERROR.projectPathNotFound
-                : ASSIGNMENT_ERROR.projectNotMatched), {
-                code: 'ASSIGNMENT_PROJECT_NOT_FOUND',
-                candidates: dirs.map((dir) => ({ name: path.basename(dir), path: dir })),
-            });
-        }
-        return target;
+    project(project) {
+        return resolveRegisteredProjectTarget(this.options, project);
     }
     /** A follow-up round for one of Bunny's tasks, written before its message is delivered. */
     async assign(callerSessionId, targetId, send) {
@@ -669,7 +635,7 @@ export class AssignmentService {
         const original = await this.takeoverOriginal(input.takesOver);
         const sessionId = `mvs_${randomUUID().replaceAll('-', '')}`;
         const spaceId = await this.routeSpace(this.successorSpace(input.space, original));
-        const model = await checkedAssignmentModel(this.options, input, caller);
+        const model = await checkedAssignmentModel(this.options, input, caller, sessionId);
         // A dispatched review that the gate would refuse is refused here, with the other checks:
         // by this point a `takes_over` dispatch has not stopped anything yet, so a checked task
         // with no finished round fails the create instead of leaving the user with a failed
@@ -680,18 +646,20 @@ export class AssignmentService {
         const attachments = await taskAttachmentPaths(input.attachments, input.callerTurnId, (turnId) => this.options.facts.messages(input.callerSessionId, turnId));
         // Every check that can refuse the create has run: only now touch the disk.
         const location = await this.executionLocation(input, spaceId, sessionId);
-        await this.stopTakenOver(original, location.claim);
-        const queued = await this.queue.isFull();
-        const instruction = taskInstruction(input, target, verdictGate);
-        const assignment = this.createdAssignment(caller, input, queued, {
-            attachments,
-            instruction,
-            takenOver: original?.assignment,
-        });
-        const created = await this.recordSession(input, sessionId, location, model);
-        let session = created;
+        let session;
         let locationHint;
+        let assignment;
         try {
+            await this.stopTakenOver(original);
+            const queued = await this.queue.isFull();
+            const instruction = taskInstruction(input, target, verdictGate);
+            assignment = this.createdAssignment(caller, input, queued, {
+                attachments,
+                instruction,
+                takenOver: original?.assignment,
+            });
+            const created = await this.recordSession(input, sessionId, location, model);
+            session = created;
             ({ session, hint: locationHint } = await this.enterSubPath(created, location.subPath));
             // Before the first message (or the queued start) so the task's first Turn has the tools.
             // A refused grant fails the create and removes the task, like any other failure here.
@@ -712,13 +680,7 @@ export class AssignmentService {
                 await this.queue.submit(session, instruction, caller, attachments);
         }
         catch (error) {
-            // An unadmitted fresh conversation must not become a successful request-id replay.
-            try {
-                await this.options.conversation.lifecycle.deleteSession(session.sessionId);
-            }
-            finally {
-                await releaseExecutionLocation(location.claim, this.options.logger);
-            }
+            await this.cleanupFailedCreate(session?.sessionId, location.claim);
             throw error;
         }
         this.mark(session.sessionId);
@@ -750,36 +712,39 @@ export class AssignmentService {
                 : {}),
         };
     }
-    /** Creates the task conversation; a failed create gives back what this call put on disk. */
+    async cleanupFailedCreate(sessionId, claim) {
+        try {
+            if (sessionId)
+                await this.options.conversation.lifecycle.deleteSession(sessionId);
+        }
+        finally {
+            await releaseExecutionLocation(claim, this.options.logger);
+        }
+    }
+    /** Creates the task conversation; caller cleans up on failure. */
     async recordSession(input, sessionId, location, model) {
         const { project, workspaceDir, runLocation } = location;
-        try {
-            return await this.options.records.createSession({
-                sessionId,
-                agentName: await this.options.agents.taskAgent(input.agent),
-                workspaceDir,
-                // The space directory is allocated here, not by the caller: keep its identity.
-                isDefaultWorkspace: !project,
-                preserveDefaultWorkspaceIdentity: true,
-                // The task may run in a directory inside the Project: record the Project itself so
-                // that directory is never registered as a Project of its own.
-                ...(project ? { projectWorkspaceDir: project.projectDir } : {}),
-                ...(runLocation ? { runLocation, appMode: 'coding' } : {}),
-                title: input.title,
-                sessionKind: 'conversation',
-                parentSessionId: null,
-                // The task graph owns the assigner link; a Session-only reader (the TUI's
-                // delegation view) has no other way back to the coordinator that owns this
-                // task, so the dispatch records it on the Session record too.
-                purpose: createBunnyAssignmentPurpose(input.callerSessionId),
-                visibility: project ? 'visible' : 'hidden',
-                ...(model ? { model } : {}),
-            });
-        }
-        catch (error) {
-            await releaseExecutionLocation(location.claim, this.options.logger);
-            throw error;
-        }
+        return this.options.records.createSession({
+            sessionId,
+            agentName: await this.options.agents.taskAgent(input.agent),
+            workspaceDir,
+            // The space directory is allocated here, not by the caller: keep its identity.
+            isDefaultWorkspace: !project,
+            preserveDefaultWorkspaceIdentity: true,
+            // The task may run in a directory inside the Project: record the Project itself so
+            // that directory is never registered as a Project of its own.
+            ...(project ? { projectWorkspaceDir: project.projectRoot ?? project.projectDir } : {}),
+            ...(runLocation ? { runLocation, appMode: 'coding' } : {}),
+            title: input.title,
+            sessionKind: 'conversation',
+            parentSessionId: null,
+            // The task graph owns the assigner link; a Session-only reader (the TUI's
+            // delegation view) has no other way back to the coordinator that owns this
+            // task, so the dispatch records it on the Session record too.
+            purpose: createBunnyAssignmentPurpose(input.callerSessionId),
+            visibility: project ? 'visible' : 'hidden',
+            ...(model ? { model } : {}),
+        });
     }
     /**
      * Every task names its space (id or exact name), which must exist; a successor that names none

@@ -335,7 +335,7 @@ function toFailure(modules, error) {
         return failure('UNAUTHORIZED', 'Sign in to upload to Space');
     }
     const spaceError = modules.space.toSpaceError(error);
-    return failure(spaceError.code, spaceError.message);
+    return failure(spaceError.code, spaceError.message, spaceError.serverMessage);
 }
 /**
  * The renderer contract predates the Space core: `path` is required (empty when unknown).
@@ -353,6 +353,6 @@ function toAssetNode(node) {
 function errorName(error) {
     return error instanceof Error ? error.name : typeof error;
 }
-function failure(code, message) {
-    return { ok: false, code, message };
+function failure(code, message, serverMessage) {
+    return { ok: false, code, message, ...(serverMessage && { serverMessage }) };
 }

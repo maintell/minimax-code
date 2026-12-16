@@ -1,3 +1,5 @@
+import { KeyedOperationQueue } from '../../../infra/util/keyed-operation-queue.js';
+import { detachWorkspacePreparation } from '../indexing/orchestration/service-helpers.js';
 /** @internal Storage key shared by the V2 indexing adapter and its tests. */
 export const WORKSPACE_INDEXING_ENABLED_PREFERENCE_KEY = 'workspace-indexing-enabled';
 /**
@@ -8,6 +10,8 @@ export const WORKSPACE_INDEXING_ENABLED_PREFERENCE_KEY = 'workspace-indexing-ena
 export class WorkspaceIndexingServiceImpl {
     options;
     pendingPreferenceWrite = Promise.resolve();
+    evalIngress = new KeyedOperationQueue();
+    activeTurnTokens = new Map();
     closed = false;
     generation = 0;
     constructor(options) {
@@ -121,6 +125,96 @@ export class WorkspaceIndexingServiceImpl {
             return { status: 'degraded', code: errorCode(error, 'workspace_revision_capture_failed') };
         }
     }
+    captureEvalTurn(sessionId, trigger) {
+        if (this.closed || !this.options.worker?.captureEvalTurn)
+            return;
+        // Admission (`getSession` + synchronous worker enqueue) is serialized per
+        // Session so `turn_end(k)` always registers before `turn_start(k+1)` flushes it.
+        detachWorkspacePreparation((async () => {
+            const { settled } = await this.admitEvalCapture(sessionId, trigger);
+            await settled;
+        })());
+    }
+    async captureEvalTurnBeforeStart(sessionId, turn) {
+        if (this.closed || !this.options.worker?.captureEvalTurn)
+            return;
+        const { settled } = await this.admitEvalCapture(sessionId, { trigger: 'turn_start', turnId: turn.turnId, turnSequence: turn.turnSequence }, turn.signal);
+        await settled;
+    }
+    admitEvalCapture(sessionId, trigger, signal) {
+        return this.evalIngress.run(sessionId, async () => {
+            const capture = this.options.worker?.captureEvalTurn;
+            if (this.closed || !capture)
+                return { settled: Promise.resolve() };
+            try {
+                const session = await this.options.getSession?.(sessionId);
+                if (!session || !isEligible(session) || session.parentSessionId) {
+                    return { settled: Promise.resolve() };
+                }
+                if (session.visibility === 'hidden')
+                    return { settled: Promise.resolve() };
+                const pending = capture({
+                    sessionId,
+                    workspaceDir: session.workspaceDir,
+                    eval: trigger,
+                    ...(signal ? { signal } : {}),
+                });
+                return { settled: consumeEvalCaptureError(pending) };
+            }
+            catch {
+                return { settled: Promise.resolve() };
+            }
+        });
+    }
+    async beginTurn(sessionId, turnId, signal) {
+        const holdTurn = this.options.worker?.holdTurn;
+        if (!this.canAdmitTurnHold(holdTurn, signal))
+            return;
+        const turnKey = `${sessionId}:${turnId}`;
+        const token = Symbol(turnKey);
+        this.activeTurnTokens.set(turnKey, token);
+        try {
+            const workspaceDir = await this.resolveHeldTurnWorkspace(sessionId, turnKey, token, signal);
+            if (!workspaceDir) {
+                this.clearTurnToken(turnKey, token);
+                return;
+            }
+            await holdTurn({ workspaceDir, turnKey });
+            if (!this.ownsTurnToken(turnKey, token)) {
+                this.options.worker?.releaseTurn?.(turnKey);
+            }
+        }
+        catch {
+            this.clearTurnToken(turnKey, token);
+        }
+    }
+    canAdmitTurnHold(holdTurn, signal) {
+        return !this.closed && Boolean(holdTurn) && !signal?.aborted;
+    }
+    ownsTurnToken(turnKey, token) {
+        return !this.closed && this.activeTurnTokens.get(turnKey) === token;
+    }
+    clearTurnToken(turnKey, token) {
+        if (this.activeTurnTokens.get(turnKey) === token) {
+            this.activeTurnTokens.delete(turnKey);
+        }
+    }
+    async resolveHeldTurnWorkspace(sessionId, turnKey, token, signal) {
+        const session = await this.options.getSession?.(sessionId);
+        if (signal?.aborted || !this.ownsTurnToken(turnKey, token))
+            return undefined;
+        return session && isEligible(session) ? session.workspaceDir : undefined;
+    }
+    endTurn(sessionId, turnId) {
+        const turnKey = `${sessionId}:${turnId}`;
+        this.activeTurnTokens.delete(turnKey);
+        try {
+            this.options.worker?.releaseTurn?.(turnKey);
+        }
+        catch {
+            // Prewarm release is advisory; settlement must never throw.
+        }
+    }
     async deleteSession(sessionId, completeDeletion) {
         if (this.options.worker?.deleteSession) {
             await this.options.worker.deleteSession(sessionId, completeDeletion);
@@ -144,6 +238,7 @@ export class WorkspaceIndexingServiceImpl {
             return;
         this.closed = true;
         this.generation += 1;
+        this.activeTurnTokens.clear();
         this.options.worker?.closePrewarm();
     }
     isCurrent(generation) {
@@ -165,6 +260,14 @@ async function runPrewarm(prewarm, workspaceDir) {
     }
     catch {
         // Prewarm is advisory; a failed background request must not affect HTTP.
+    }
+}
+async function consumeEvalCaptureError(pending) {
+    try {
+        await pending;
+    }
+    catch {
+        // Eval captures are evidence for feedback; they never affect the Session.
     }
 }
 function isEligible(session) {

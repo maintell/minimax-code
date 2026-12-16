@@ -1,6 +1,6 @@
 import { basename } from 'node:path';
 import { observeGitRead } from '../git-read-observation.js';
-import { captureGitChangesBase, classifyWorkspacePathsIgnored, enrichGitChanges, getDefaultBranch, getGitBranches, listRecentGitBranches, searchGitBranches, getGitMetadata, isGitRepo, limitGitChangesFiles, } from '../operations/changes.js';
+import { captureGitChangesBase, classifyWorkspacePathsIgnored, enrichGitChanges, getDefaultBranch, getGitBranches, listRecentGitBranches, searchGitBranches, getGitMetadata, isGitRepo, isTransientPartialGitChanges, limitGitChangesFiles, } from '../operations/changes.js';
 import { getWorkspaceDiffContext, getWorkspaceFileDiff, listWorkspaceFileDiffs, } from '../operations/diffs.js';
 import { applyFileChangeAction, checkoutBranch, commit, commitAndPush, createBranch, push, saveWorkspaceFile, } from '../operations/mutations.js';
 import { createWorkspaceGitWorktree, listWorkspaceGitWorktrees } from '../operations/worktrees.js';
@@ -24,6 +24,7 @@ export class WorkspaceGitService {
         this.manager = new WorkspaceGitSnapshotManager({
             loadBase: captureGitChangesBase,
             loadFull: enrichGitChanges,
+            shouldCacheFull: (value) => !isTransientPartialGitChanges(value),
             loadMetadata: getGitMetadata,
             ...(options.watchWorkspace !== false
                 ? {
@@ -40,13 +41,16 @@ export class WorkspaceGitService {
             ...(options.maxWorkspaces ? { maxWorkspaces: options.maxWorkspaces } : {}),
         });
     }
-    async getChanges(workspace, mode, observer) {
+    async getChanges(workspace, mode, observer, signal) {
         return observeGitRead(mode, observer, async (trace) => {
             const identity = await this.resolveSnapshotIdentity(workspace);
             const snapshot = mode === 'fast'
-                ? await this.manager.getChanges(identity, 'fast', trace)
-                : await this.manager.getChanges(identity, 'full', trace);
-            const value = 'changes' in snapshot.value ? snapshot.value.changes : snapshot.value;
+                ? await this.manager.getChanges(identity, 'fast', trace, signal)
+                : await this.manager.getChanges(identity, 'full', trace, signal);
+            const rawValue = 'changes' in snapshot.value ? snapshot.value.changes : snapshot.value;
+            const value = snapshot.stale && rawValue.lineStatsStatus === 'ready'
+                ? { ...rawValue, lineStatsStatus: 'partial' }
+                : rawValue;
             const result = this.projectChanges(snapshot.snapshotId, value);
             if (trace) {
                 trace.is_git_repo = result.isGitRepo;
@@ -63,8 +67,8 @@ export class WorkspaceGitService {
      * `files` list is bounded (see `limitGitChangesFiles`). Internal consumers
      * that need every path keep using {@link getChanges}.
      */
-    async getChangesForResponse(workspace, mode, observer) {
-        const changes = await this.getChanges(workspace, mode, observer);
+    async getChangesForResponse(workspace, mode, observer, signal) {
+        const changes = await this.getChanges(workspace, mode, observer, signal);
         const cached = this.boundedChanges.get(changes);
         if (cached)
             return cached;

@@ -1,5 +1,5 @@
 import { incrementMetric } from '@mavis/shared/local-runtime-logging/metric-registry';
-import { HANDOFF_RESET_NO_SUMMARY, HANDOFF_RESET_UNREAD, handoffResetNote, } from '../../../../coordinator-text/index.js';
+import { HANDOFF_RESET_UNREAD, handoffResetNote, resolveHandoffResetNoSummary, resolveHandoffResetNoText, } from '../../../../coordinator-text/index.js';
 import { buildHeaderMessage, renderHandoffHeader } from '../algorithm/handoff-header.js';
 import { previewBody } from '../algorithm/retention.js';
 import { gatherHeaderMaterial } from '../rebuild-pipeline.js';
@@ -163,7 +163,7 @@ export class SegmentContextReset {
             shares: budget.shares,
             counter,
             formatTime,
-            noSummaryNote: HANDOFF_RESET_NO_SUMMARY,
+            noSummaryNote: resolveHandoffResetNoSummary(),
             noteUnreadable: true,
             unreadText: HANDOFF_RESET_UNREAD,
             resetNote: handoffResetNote({
@@ -224,7 +224,10 @@ function resetIdOf(turnId) {
 }
 function unrepliedPreview(message) {
     const preview = previewBody(message.text, UNREPLIED_PREVIEW_CHARS).replaceAll(/\s+/gu, ' ');
-    return { messageId: message.messageId, preview: preview || '（没有文字）' };
+    return {
+        messageId: message.messageId,
+        preview: preview || resolveHandoffResetNoText(),
+    };
 }
 /**
  * Only a file that cannot be written, or the main database, fails a reset

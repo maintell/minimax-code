@@ -23,6 +23,7 @@ export async function stopRunningTurn(options, sessionId) {
     const turn = controller.forceRelease?.(sessionId, turnId);
     if (!turn)
         return { stopped: true, forced: false };
+    options.onBeginSettlement?.(turn.sessionId, turn.turnId);
     await settleForcedTurn(options, turn);
     return { stopped: true, forced: true };
 }

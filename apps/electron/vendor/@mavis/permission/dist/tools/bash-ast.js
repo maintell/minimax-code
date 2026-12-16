@@ -122,9 +122,6 @@ export function parseShellLcSingleCommandPrefix(command) {
         return undefined;
     return words;
 }
-// ───────────────────────────────────────────────────────────────────────────
-// Internal scanning helpers
-// ───────────────────────────────────────────────────────────────────────────
 /**
  * Whole-script reject scan. Walks the source tracking quote state and rejects
  * any construct outside the word-only grammar. Single quotes are fully literal;
@@ -397,9 +394,6 @@ function containsExpansionOrSubstitution(text) {
     }
     return false;
 }
-// ───────────────────────────────────────────────────────────────────────────
-// Small utilities
-// ───────────────────────────────────────────────────────────────────────────
 function isAssignmentPrefix(word) {
     // `FOO=bar` / `FOO=` at the command head is a variable assignment, not a cmd.
     return /^[A-Za-z_][A-Za-z0-9_]*=/.test(word);

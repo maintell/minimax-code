@@ -1,7 +1,76 @@
 import { multimodalDemotionTextNotes, selectMultimodalAttachments, } from '@mavis/agent-tools/multimodal-attachments';
+const SUPERSEDABLE_CUA_MEDIA_TOOLS = new Set([
+    'computer_app_state',
+    'computer_desktop_state',
+    'computer_batch',
+]);
+function lastBatchActionRecord(record, toolName) {
+    if (toolName !== 'computer_batch' || !Array.isArray(record.actions))
+        return record;
+    const lastAction = [...record.actions]
+        .reverse()
+        .find((item) => item && typeof item === 'object' && item.tool !== 'wait');
+    return lastAction && typeof lastAction === 'object'
+        ? { ...record, ...lastAction }
+        : record;
+}
+function cuaTargetFromArgs(toolName, args) {
+    if (!args || typeof args !== 'object' || Array.isArray(args))
+        return undefined;
+    const effective = lastBatchActionRecord(args, toolName);
+    if (effective.scope === 'desktop')
+        return 'cua:desktop';
+    if (typeof effective.window_ref === 'string' && effective.window_ref.trim()) {
+        return `cua:ref:${effective.window_ref.trim()}`;
+    }
+    return typeof effective.pid === 'number' ? `cua:pid:${effective.pid}` : undefined;
+}
+function cuaTargetFromResultText(result) {
+    const text = result?.text;
+    if (typeof text !== 'string')
+        return undefined;
+    const match = /\bwindow_id=(\d+)\b/u.exec(text);
+    if (match)
+        return `cua:window:${match[1]}`;
+    return /^desktop screenshot\b/mu.test(text) ? 'cua:desktop' : undefined;
+}
+/** Identifies the exact window or desktop surface a CUA observation media block belongs to. */
+export function resolveCuaMediaTargetKey(toolName, args, outcome) {
+    if (!SUPERSEDABLE_CUA_MEDIA_TOOLS.has(toolName))
+        return undefined;
+    if (toolName === 'computer_desktop_state')
+        return 'cua:desktop';
+    const windowId = outcome.programmatic?.data?.windowId;
+    if (typeof windowId === 'number' && windowId > 0)
+        return `cua:window:${windowId}`;
+    return cuaTargetFromResultText(outcome.result) ?? cuaTargetFromArgs(toolName, args);
+}
+/**
+ * Drops intermediate CUA observation screenshots for the SAME target surface
+ * (per exact window or primary desktop) within one run_code execution so
+ * repeated observations of one window keep only its latest frame while
+ * side-by-side candidate window comparisons retain each distinct window's frame.
+ */
+function deduplicateIntermediateCuaScreenshots(media, cuaTargetKeys) {
+    if (!cuaTargetKeys || cuaTargetKeys.size === 0 || media.length <= 1)
+        return media;
+    const latestIndexByTarget = new Map();
+    for (let index = 0; index < media.length; index += 1) {
+        const targetKey = cuaTargetKeys.get(media[index].childToolCallId);
+        if (targetKey)
+            latestIndexByTarget.set(targetKey, index);
+    }
+    if (latestIndexByTarget.size === 0)
+        return media;
+    return media.filter((delivery, index) => {
+        const targetKey = cuaTargetKeys.get(delivery.childToolCallId);
+        return !targetKey || latestIndexByTarget.get(targetKey) === index;
+    });
+}
 /** Applies the same provider capability limits used for native user attachments. */
-export function projectPtcOuterMedia(media, capabilities) {
-    const candidates = media.flatMap((delivery, index) => {
+export function projectPtcOuterMedia(media, capabilities, cuaTargetKeys) {
+    const effectiveMedia = deduplicateIntermediateCuaScreenshots(media, cuaTargetKeys);
+    const candidates = effectiveMedia.flatMap((delivery, index) => {
         const content = delivery.content;
         if ((content.type !== 'image' && content.type !== 'video') ||
             typeof content.data !== 'string' ||
@@ -28,7 +97,10 @@ export function projectPtcOuterMedia(media, capabilities) {
             : 'budget_exceeded');
     }
     return {
-        content: selected.kept.map((item) => item.candidate.delivery.content),
+        content: selected.kept.flatMap((item) => {
+            const { content, dimensionNote } = item.candidate.delivery;
+            return dimensionNote ? [content, { type: 'text', text: dimensionNote }] : [content];
+        }),
         retainedFacts: [...statusByChild].map(([childToolCallId, state]) => ({
             kind: 'media_delivery',
             child_tool_call_id: childToolCallId,
@@ -62,5 +134,60 @@ function base64ByteSize(value) {
     else if (value.endsWith('='))
         padding = 1;
     return Math.max(0, Math.floor((value.length * 3) / 4) - padding);
+}
+function readContentBlocks(result) {
+    if (!result || typeof result !== 'object')
+        return [];
+    const content = Reflect.get(result, 'content');
+    return Array.isArray(content) ? content : [];
+}
+const IMAGE_DIMENSION_NOTE_PATTERN = /^\[Image: original \d+x\d+, displayed at \d+x\d+\./u;
+function readFollowingImageNote(next) {
+    if (!next || typeof next !== 'object' || Reflect.get(next, 'type') !== 'text')
+        return undefined;
+    const text = Reflect.get(next, 'text');
+    return typeof text === 'string' && IMAGE_DIMENSION_NOTE_PATTERN.test(text) ? text : undefined;
+}
+export function extractChildMedia(result) {
+    const content = readContentBlocks(result);
+    const media = [];
+    const notes = {};
+    for (let index = 0; index < content.length; index += 1) {
+        const block = content[index];
+        const type = block && typeof block === 'object' ? Reflect.get(block, 'type') : undefined;
+        if (type !== 'image' && type !== 'video')
+            continue;
+        const mediaIndex = media.length;
+        media.push(block);
+        const note = type === 'image' ? readFollowingImageNote(content[index + 1]) : undefined;
+        if (note)
+            notes[mediaIndex] = note;
+    }
+    return { media, notes };
+}
+/**
+ * A delivered image is attached right after this text; a line per image only
+ * repeats that, and Browser or Computer Use programs attach many. A delivered
+ * image that the tool also saved as a file (refs, e.g. an explicit Browser
+ * screenshot) gets a line with that path: the tool's own delivery text stays
+ * inside the program, and without the path the model invents one when the
+ * user asks for the image. The path is printed verbatim like the References
+ * line: a JSON-quoted Windows path doubles every backslash, and the model
+ * copies the text into <media src>. Like the Browser screenshot's own delivery
+ * instruction, the line limits delivery to an explicit user request, so the
+ * path does not invite proactive delivery. Unavailable or over-budget media
+ * still get a line.
+ */
+export function mediaDeliverySummary(fact, toolName) {
+    const uris = (fact.refs ?? []).map((ref) => ref.uri);
+    if (fact.status === 'delivered') {
+        if (uris.length === 0)
+            return [];
+        return [
+            `PTC child ${toolName ?? 'unknown-tool'} (${fact.child_tool_call_id}) attached media is saved at ${uris.join(', ')}; it is not shown to the user. Deliver it only if the user explicitly asks to see or receive it; then use that exact path as the <media> src and never construct another path.`,
+        ];
+    }
+    const refs = uris.length > 0 ? ` References: ${uris.join(', ')}` : '';
+    return [`PTC child ${fact.child_tool_call_id} media delivery is ${fact.status}.${refs}`];
 }
 //# sourceMappingURL=media-projection.js.map

@@ -1,7 +1,3 @@
-/**
- * 系统信息 IPC 处理
- * 主题相关、语言设置等
- */
 import * as fs from "fs";
 import * as path from "path";
 import * as os from "os";
@@ -45,8 +41,8 @@ async function collectBrowserDiagnosticsForUpload() {
     });
 }
 const UPLOAD_LOG_MAX_FILES = 4096;
-// 排查台超过 550MB 拒收，总量上限保持 512MB。
-const UPLOAD_LOG_MAX_BYTES = 512 * 1024 * 1024;
+// 反馈包与排查台统一按打包后最大 4GiB 卡控。
+const UPLOAD_LOG_MAX_BYTES = 4 * 1024 * 1024 * 1024;
 /** 排在所有日志之后的会话文件来源（工单会话的历史段、工具输出和子会话）。 */
 const DEFERRED_SESSION_REPORT_SOURCE = 'session-report-deferred';
 /** 内测版反馈附带的工作区快照，排在最后。 */
@@ -54,14 +50,15 @@ const WORKSPACE_SNAPSHOT_SOURCE = 'workspace-snapshot';
 const WORKSPACE_SNAPSHOT_ARCHIVE_NAME = 'workspace/workspace.zip';
 const WORKSPACE_SNAPSHOT_MANIFEST_NAME = 'workspace/manifest.json';
 /**
- * 可用磁盘空间低于这个值就不拍工作区快照：日志才是反馈的基础。快照源码上限 1GB，压缩后一般几百 MB，
- * 装包时快照本身、暂存副本和日志包里各占一份，留足余量才开始拍。
+ * 可用磁盘空间低于这个值就不拍工作区快照：日志才是反馈的基础。装包时快照本身、暂存副本和
+ * 最终日志包里各占一份空间，留足余量才开始拍。
  */
 const WORKSPACE_SNAPSHOT_MIN_FREE_BYTES = 2 * 1024 * 1024 * 1024;
 const DAY_MS = 24 * 60 * 60 * 1000;
 const RECENT_LOG_WINDOW_MS = 2 * DAY_MS;
-/** Bunny 保留一周日志与独立的多会话文件预算。 */
+/** Bunny 保留一周日志与独立的多会话文本文件预算（512MiB）。 */
 const BUNNY_FEEDBACK_MAX_FILES = 2048;
+const BUNNY_FEEDBACK_MAX_BYTES = 512 * 1024 * 1024;
 const BUNNY_FEEDBACK_LOG_WINDOW_MS = 7 * DAY_MS;
 /**
  * Room Bunny's report leaves for desktop-environment.json, bunny/collection.json
@@ -204,10 +201,13 @@ async function collectUploadDiagnosticBundle(input) {
             : []),
         ...(workspaceArtifacts.length > 0
             ? [
-                new runtime.StaticDiagnosticArtifactSource(WORKSPACE_SNAPSHOT_SOURCE, 'Workspace snapshot (internal builds)', workspaceArtifacts),
+                new runtime.StaticDiagnosticArtifactSource(WORKSPACE_SNAPSHOT_SOURCE, 'Workspace snapshot (internal builds)', workspaceArtifacts,
+                // 快照链的 zip 逐个叠加：装不下某一份时，它之后的也一起丢，不留断档。
+                { truncation: 'prefix' }),
             ]
             : []),
     ];
+    const workspaceRawBytes = workspaceArtifacts.reduce((sum, artifact) => sum + artifact.bytes, 0);
     const bundle = await runtime.collectDiagnosticBundle({
         sources,
         sinceMs: input.sinceMs,
@@ -216,7 +216,9 @@ async function collectUploadDiagnosticBundle(input) {
             maxFiles: input.maxFiles === undefined
                 ? UPLOAD_LOG_MAX_FILES
                 : Math.max(input.maxFiles, requiredArtifacts.length),
-            maxBytes: UPLOAD_LOG_MAX_BYTES,
+            // 工作区快照本身已是 <= 4GiB 的打包压缩产物，不与未压缩日志/会话报告争抢同一份原始字节上限；
+            // 最终合包能否保留工作区快照统一由外层打包后的 .zip 体积 <= maxArchiveBytes 决定。
+            maxBytes: input.maxBytes ?? UPLOAD_LOG_MAX_BYTES + workspaceRawBytes,
         },
     });
     bundle.manifest.skippedArtifacts = [
@@ -225,11 +227,7 @@ async function collectUploadDiagnosticBundle(input) {
     ];
     return bundle;
 }
-/**
- * 设置系统信息 IPC 处理器
- */
 export function setupSystemIPC(options = {}) {
-    // 获取系统主题
     ipcMain.handle(IPC_CHANNELS.SYSTEM_GET_THEME, () => {
         return nativeTheme.shouldUseDarkColors ? 'dark' : 'light';
     });
@@ -241,12 +239,10 @@ export function setupSystemIPC(options = {}) {
             themeSource: nativeTheme.themeSource,
         };
     });
-    // 监听系统主题变化
     nativeTheme.on('updated', () => {
         syncWindowBackgroundColors();
         getMainWindow()?.webContents.send(IPC_CHANNELS.SYSTEM_THEME_CHANGED, nativeTheme.shouldUseDarkColors ? 'dark' : 'light');
     });
-    // 获取日志文件路径
     ipcMain.handle(IPC_CHANNELS.SYSTEM_GET_LOG_FILE_PATH, () => {
         return getLogFilePath();
     });
@@ -291,13 +287,8 @@ export function setupSystemIPC(options = {}) {
         }
         return { success: true };
     });
-    // ============================================
-    // 工作区目录
-    // ============================================
-    // 创建工作区目录（如果已存在则不创建）
     ipcMain.handle(IPC_CHANNELS.SYSTEM_CREATE_DIR, async (_, dirPath) => {
         try {
-            // 使用 recursive: true 可以创建多级目录，且如果目录已存在不会报错
             await fs.promises.mkdir(dirPath, { recursive: true });
             return { success: true };
         }
@@ -309,7 +300,6 @@ export function setupSystemIPC(options = {}) {
     ipcMain.handle(IPC_CHANNELS.SYSTEM_ENSURE_DEFAULT_PROJECT_DIR, (_, projectName) => typeof projectName === 'string'
         ? ensureDefaultProjectDir(app.getPath('documents'), projectName)
         : { success: false, error: 'invalid-name' });
-    // 打开指定文件夹
     ipcMain.handle(IPC_CHANNELS.SYSTEM_OPEN_DIR, async (_, dirPath) => {
         try {
             const error = await shell.openPath(dirPath);
@@ -321,7 +311,6 @@ export function setupSystemIPC(options = {}) {
             return { success: false, error: String(error) };
         }
     });
-    // 在文件夹中显示文件
     ipcMain.handle(IPC_CHANNELS.SYSTEM_OPEN_FILE_IN_FOLDER, async (_, filePath) => {
         try {
             shell.showItemInFolder(filePath);
@@ -332,7 +321,6 @@ export function setupSystemIPC(options = {}) {
             return { success: false, error: String(error) };
         }
     });
-    // 获取用户 home 目录路径
     // macOS/Linux: ~
     // Windows: %USERPROFILE%
     ipcMain.handle(IPC_CHANNELS.SYSTEM_GET_HOME_PATH, () => {
@@ -347,9 +335,6 @@ export function setupSystemIPC(options = {}) {
     ipcMain.on(IPC_CHANNELS.SYSTEM_GET_APP_VERSION_SYNC, (event) => {
         event.returnValue = app.getVersion();
     });
-    // ============================================
-    // 渲染进程日志上报
-    // ============================================
     ipcMain.handle(IPC_CHANNELS.LOGGER_LOG, (_, params) => {
         const { level, message, data, category, filenamePrefix } = params;
         const prefix = '[Renderer]';
@@ -402,8 +387,8 @@ function formatArchiveDate(date) {
     const day = String(date.getDate()).padStart(2, '0');
     return `${year}${month}${day}`;
 }
-/** 设置页上传日志的总超时（含取预签名地址），与反馈日志队列一致。 */
-const UPLOAD_LOG_TIMEOUT_MS = 15 * 60000;
+/** 设置页上传日志的总超时（含取预签名地址），与反馈日志队列一致（45 分钟）。 */
+const UPLOAD_LOG_TIMEOUT_MS = 45 * 60000;
 /**
  * 到点请求还没结束（取消没生效）时再多等这么久就直接按失败返回，不让设置页一直转圈。
  * 被放手的请求可能还在后台跑，它的结果不再使用。
@@ -417,7 +402,6 @@ export async function uploadLog(extraFiles) {
     try {
         logger.info('[UploadLog] Starting log upload...');
         await flushDiagnosticsForUpload();
-        // 获取日志目录
         const logDir = getLogDir();
         if (!fs.existsSync(logDir)) {
             if (extraFiles && extraFiles.length > 0) {
@@ -427,7 +411,6 @@ export async function uploadLog(extraFiles) {
                 return { success: false, error: 'Log directory not found' };
             }
         }
-        // 获取最近 2 天的所有类别日志文件
         const now = new Date();
         const twoDaysAgo = new Date(now.getTime() - 2 * 24 * 60 * 60 * 1000);
         const logFiles = [];
@@ -444,7 +427,6 @@ export async function uploadLog(extraFiles) {
                     // A rotated or unreadable log must not prevent uploading Session evidence.
                     continue;
                 }
-                // 检查文件修改时间是否在最近 2 天内
                 if (stat.mtime >= twoDaysAgo) {
                     logFiles.push({
                         name: file,
@@ -477,21 +459,16 @@ export async function uploadLog(extraFiles) {
         if (bundle.artifacts.length === 0) {
             return { success: false, error: 'No diagnostic artifacts found in the last 2 days' };
         }
-        // 按日期排序
         logFiles.sort((a, b) => a.date.getTime() - b.date.getTime());
         const fromDate = formatArchiveDate(logFiles[0]?.date ?? twoDaysAgo);
         const toDate = formatArchiveDate(logFiles[logFiles.length - 1]?.date ?? now);
-        // 获取设备标识（使用 userID 或生成随机 ID）
         const userInfo = getUserInfo();
         const deviceId = userInfo.realUserID || userInfo.userID || `anonymous_${Date.now()}`;
-        // 生成 zip 文件名: logs_YYYYMMDD-YYYYMMDD_timestamp.zip
         const timestamp = Date.now();
         const zipFileName = `logs_${fromDate}-${toDate}_${timestamp}.zip`;
         const zipFilePath = path.join(logDir, zipFileName);
         logger.info(`[UploadLog] Creating zip file: ${zipFileName} with ${bundle.artifacts.length} diagnostic artifacts`);
-        // 创建 zip 文件
         await writeDiagnosticArchive(zipFilePath, bundle);
-        // 上传到 OSS
         logger.info(`[UploadLog] Uploading to OSS: ${zipFilePath}`);
         const controller = new AbortController();
         const uploadResult = await settleWithin(uploadToOSS({ file_path: zipFilePath }, true, {
@@ -502,7 +479,6 @@ export async function uploadLog(extraFiles) {
             logger.warn(`[UploadLog] Upload did not finish within ${UPLOAD_LOG_WATCHDOG_MS / 60000} minutes`);
             return { success: 0, err_msg: 'Upload timed out' };
         });
-        // 删除本地 zip 文件
         try {
             await fs.promises.unlink(zipFilePath);
             logger.info(`[UploadLog] Deleted local zip file: ${zipFilePath}`);
@@ -510,7 +486,6 @@ export async function uploadLog(extraFiles) {
         catch (deleteError) {
             logger.warn(`[UploadLog] Failed to delete local zip file: ${deleteError}`);
         }
-        // 检查上传结果
         if (uploadResult.success === 1) {
             const resultPath = `${deviceId}/${zipFileName}`;
             logger.info(`[UploadLog] Upload successful: ${resultPath}`);
@@ -650,10 +625,14 @@ function formatUploadMetaTime(date) {
  * Bunny 反馈（scope = bunny）另按 writeBunnyFeedbackArchive 装包。
  */
 export async function writeFeedbackDiagnosticArchive(request, outputDir,
-/** nowMs：反馈时间。重启后补装包时传建单时间，日志范围仍按反馈当时算；不传用当前时间。 */
+/**
+ * nowMs：反馈时间。重启后补装包时传建单时间，日志范围仍按反馈当时算；不传用当前时间。
+ * maxArchiveBytes：最终打包后 `.zip` 的体积上限（默认 4GiB），超限时若带工作区快照则丢弃快照重打日志包。
+ */
 options = {}) {
     await flushDiagnosticsForUpload();
     const nowMs = options.nowMs ?? Date.now();
+    const maxArchiveBytes = options.maxArchiveBytes ?? UPLOAD_LOG_MAX_BYTES;
     if (request.scope === 'bunny')
         return writeBunnyFeedbackArchive(request, outputDir, nowMs);
     const sessionId = feedbackSessionId(request);
@@ -676,11 +655,11 @@ options = {}) {
     };
     await fs.promises.mkdir(outputDir, { recursive: true });
     // 只拍明确属于本机 runtime 的会话：SSH 会话的 ID 不该拿去本机按 ID 找工作区。
-    // 消息点踩只收集会话；安审拦截反馈只核对对话是否误拦，弹窗也只告知上传会话和日志，都不带代码快照。
+    // 内测版的消息点踩和会话问题一样带工作区（点踩弹窗在内测版写明了）；安审拦截反馈只核对
+    // 对话是否误拦，弹窗也只告知上传会话和日志，不带代码快照。
     const wantsSnapshot = isInternalBuild &&
         !!localSessionId &&
         request.conversationSource === LOCAL_DESKTOP_RUNTIME_ID &&
-        request.category !== FEEDBACK_ISSUE_CATEGORY.MESSAGE_DISLIKE &&
         request.category !== FEEDBACK_ISSUE_CATEGORY.SAFETY_REVIEW;
     // 日志是反馈的基础：磁盘快满时主动不拍快照。查不到可用空间时照常拍，装包失败还有下面的兜底。
     const freeBytes = wantsSnapshot
@@ -712,7 +691,11 @@ options = {}) {
             ...(workspaceSnapshot ? { workspaceSnapshot } : {}),
         });
         try {
-            await writeDiagnosticArchive(partialPath, bundle);
+            await writeDiagnosticArchive(partialPath, bundle, { maxArchiveBytes });
+            const archiveStat = await fs.promises.stat(partialPath);
+            if (archiveStat.size > maxArchiveBytes) {
+                throw Object.assign(new Error(`Diagnostic archive ${archiveStat.size} exceeds ${maxArchiveBytes} bytes`), { code: 'diagnostic_bundle_too_large' });
+            }
             await fs.promises.rename(partialPath, zipPath);
         }
         catch (error) {
@@ -754,6 +737,8 @@ options = {}) {
 }
 /**
  * 内测版反馈附带的工作区快照：runtime 按加速索引同一套扫描、过滤和打包规则写进 dir，不看索引开关。
+ * 会话有逐轮评测快照链时，带整条链（建会话时的基线、每轮结束、反馈这一刻各一份）和 captures.jsonl，
+ * 放在 workspace/ 下；老会话没有链时退回一份全量快照。
  * 不是用户选择的工作区、超出快照上限或失败时只记原因，不影响日志包，也不触发重试。
  */
 async function collectWorkspaceSnapshotBestEffort(sessionId, dir) {
@@ -767,11 +752,7 @@ async function collectWorkspaceSnapshotBestEffort(sessionId, dir) {
         logger.warn(`[UploadFeedbackLog] Workspace snapshot failed: ${message}`);
         return { skipped: `workspace_snapshot_failed:${message}`.slice(0, 256) };
     }
-    const { status, reason, archivePath, manifestPath } = snapshot;
-    if (status !== 'captured') {
-        const detail = typeof reason === 'string' ? `${String(status)}:${reason}` : String(status);
-        return { skipped: `workspace_snapshot_${detail}`.slice(0, 256) };
-    }
+    const { status, reason, archivePath, manifestPath, files } = snapshot;
     // 路径来自 runtime，只收 dir 里的文件：装完包会整个删掉 dir。
     const inside = (value) => {
         if (typeof value !== 'string')
@@ -779,6 +760,22 @@ async function collectWorkspaceSnapshotBestEffort(sessionId, dir) {
         const relative = path.relative(dir, value);
         return !!relative && !relative.startsWith('..') && !path.isAbsolute(relative);
     };
+    if (status === 'captured_chain') {
+        const artifacts = [];
+        for (const file of Array.isArray(files) ? files : []) {
+            const { name, path: filePath } = (file ?? {});
+            // 包内名字必须就是文件在 dir 里的相对路径，避免 runtime 返回的名字跳出 workspace/。
+            if (!inside(filePath) || name !== path.relative(dir, filePath).split(path.sep).join('/')) {
+                return { skipped: 'workspace_snapshot_invalid_result' };
+            }
+            artifacts.push({ name: `workspace/${name}`, path: filePath });
+        }
+        return artifacts.length > 0 ? { artifacts } : { skipped: 'workspace_snapshot_invalid_result' };
+    }
+    if (status !== 'captured') {
+        const detail = typeof reason === 'string' ? `${String(status)}:${reason}` : String(status);
+        return { skipped: `workspace_snapshot_${detail}`.slice(0, 256) };
+    }
     if (!inside(archivePath) || !inside(manifestPath)) {
         return { skipped: 'workspace_snapshot_invalid_result' };
     }
@@ -832,7 +829,7 @@ async function writeBunnyFeedbackArchive(request, outputDir, nowMs) {
         error,
         limits: {
             maxFiles: BUNNY_FEEDBACK_MAX_FILES - 1 - BUNNY_FEEDBACK_RESERVED_FILES,
-            maxBytes: UPLOAD_LOG_MAX_BYTES -
+            maxBytes: BUNNY_FEEDBACK_MAX_BYTES -
                 Buffer.byteLength(uploadMeta, 'utf8') -
                 BUNNY_FEEDBACK_RESERVED_BYTES,
         },
@@ -848,6 +845,7 @@ async function writeBunnyFeedbackArchive(request, outputDir, nowMs) {
         ],
         sessionId: packed.sessionIds,
         maxFiles: BUNNY_FEEDBACK_MAX_FILES,
+        maxBytes: BUNNY_FEEDBACK_MAX_BYTES,
         sessionLogsFirst: true,
     });
     await fs.promises.mkdir(outputDir, { recursive: true });

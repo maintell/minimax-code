@@ -10,9 +10,6 @@ import { setupLoginMenu } from "../modules/menu";
 import { waitForServer } from "../utils";
 import { getTitleBarStyle, getBackgroundColor, DEFAULT_SECURE_WEB_PREFERENCES } from "./utils";
 import { createDesktopRendererWindow } from "./desktopRendererWindow";
-/**
- * 创建引导窗口
- */
 export async function createOnboardingWindow(context) {
     const isMac = process.platform === 'darwin';
     const window = createDesktopRendererWindow('onboarding', {
@@ -33,14 +30,13 @@ export async function createOnboardingWindow(context) {
     });
     context.setWindow(window);
     context.setWindowType('onboarding');
-    // 窗口准备好后显示（打包冒烟模式下保持后台静默）
+    // 打包冒烟测试中隐藏窗口，避免抢占宿主机焦点。
     window.once('ready-to-show', () => {
         if (isPackagedLaunchSmokeEnabled())
             return;
         window?.show();
         window?.focus();
     });
-    // 加载引导页
     if (isDev) {
         const serverReady = await waitForServer(PAGE_URLS.ONBOARDING);
         if (serverReady) {

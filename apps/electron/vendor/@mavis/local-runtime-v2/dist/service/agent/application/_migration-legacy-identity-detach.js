@@ -74,6 +74,7 @@ export async function convergeLegacyPrimaryProfile(input) {
         legacyConfig,
         seedIdentity: input.definitions.find((definition) => definition.name === input.primaryAgentName)
             ?.identity ?? {},
+        seedDefaultDescriptions: input.definitions.find((definition) => definition.name === input.primaryAgentName)?.defaultDescriptions,
         primaryDisplayNameLocked: displayNameLocked,
     });
     if (!plan) {

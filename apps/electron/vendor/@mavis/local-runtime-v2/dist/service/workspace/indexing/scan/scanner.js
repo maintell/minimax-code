@@ -2,10 +2,10 @@ import { createHash } from 'node:crypto';
 import { lstat, realpath } from 'node:fs/promises';
 import path from 'node:path';
 import { setImmediate as yieldToEventLoop } from 'node:timers/promises';
-import { buildGlobArgs, isDefaultBroadFileExcluded, isDefaultScanNoisePath, isSensitiveSearchPath, runRg, } from '@mavis/agent-tools/desktop';
+import { buildGlobArgs, isDefaultBroadFileExcluded, isDefaultScanNoisePath, isSensitiveSearchPath, isSensitiveSearchRoot, runRg, } from '@mavis/agent-tools/desktop';
 import { resolveWorkspaceCollectionPolicy, } from '../capture/collection-policy.js';
 import { appendGitWorkspacePaths, INVENTORY_FILTER_SLICE_MS } from './git-inventory.js';
-import { fingerprintWorkspaceFiles, scanWorkspaceFiles, } from './workspace-scan-files.js';
+import { fingerprintWorkspaceFiles, scanWorkspaceFiles, WorkspaceFileHashCache, keepsBinaryArtifact, } from './workspace-scan-files.js';
 const DEFAULT_WORKSPACE_MAX_FILES = 10_000;
 const DEFAULT_WORKSPACE_MAX_TOTAL_BYTES = 100 * 1024 * 1024;
 const DEFAULT_WORKSPACE_MAX_FILE_BYTES = 10 * 1024 * 1024;
@@ -32,6 +32,7 @@ const WORKSPACE_CAPTURE_SENSITIVE_EXTENSIONS = [
     '.tfstate',
     '.tfstate.backup',
 ];
+export { WorkspaceFileHashCache } from './workspace-scan-files.js';
 export async function scanWorkspace(workspaceDir, options = {}) {
     const workspaceRealPath = await realpath(workspaceDir);
     const rootStat = await lstat(workspaceRealPath);
@@ -70,6 +71,7 @@ export async function scanWorkspace(workspaceDir, options = {}) {
         // 候选集放行了二进制,内容阶段也必须放行:否则 PDF / 压缩包会在哈希后
         // 按样本内容被再次丢弃,Handoff 仍旧拿不到用户交给 Agent 的产物。
         includeBinaryArtifacts: options.includeBinaryArtifacts,
+        ...(options.hashCache ? { hashCache: options.hashCache } : {}),
         ...(options.signal ? { signal: options.signal } : {}),
     });
     if (fileScan.status === 'skipped_limit') {
@@ -196,15 +198,6 @@ function validateExcludedDirectoryNames(excludedDirectoryNames) {
 }
 async function collectWorkspacePaths(input, isIncludedPath, policy, onWarning) {
     const { workspaceRealPath, maxFiles, args, signal } = input;
-    const result = await runRg(args, workspaceRealPath, {
-        ...(signal ? { signal } : {}),
-        maxStdoutBytes: RG_INVENTORY_MAX_BYTES,
-        stdoutRecordSeparator: '\0',
-        maxStdoutRecords: maxFiles + 1,
-        timeoutMs: 60_000,
-    });
-    if (result.timedOut)
-        throw new Error('workspace_scan_timed_out');
     let rawCount = 0;
     let excludedCount = 0;
     const acceptPath = (value) => {
@@ -219,12 +212,21 @@ async function collectWorkspacePaths(input, isIncludedPath, policy, onWarning) {
         }
         return true;
     };
+    const result = await runRg(args, workspaceRealPath, {
+        ...(signal ? { signal } : {}),
+        maxStdoutBytes: RG_INVENTORY_MAX_BYTES,
+        stdoutRecordSeparator: '\0',
+        stdoutRecordFilter: (record) => acceptPath(record.replaceAll('\\', '/')),
+        maxStdoutRecords: maxFiles + 1,
+        timeoutMs: 60_000,
+    });
+    if (result.timedOut)
+        throw new Error('workspace_scan_timed_out');
     const rgPaths = [];
     let sliceStartedMs = performance.now();
     for (const record of result.stdout.split('\0')) {
-        const value = record.replaceAll('\\', '/');
-        if (acceptPath(value))
-            rgPaths.push(value);
+        if (record.length > 0)
+            rgPaths.push(record.replaceAll('\\', '/'));
         if (performance.now() - sliceStartedMs >= INVENTORY_FILTER_SLICE_MS) {
             await yieldToEventLoop();
             signal?.throwIfAborted();
@@ -277,7 +279,7 @@ function isCapturableInventoryPath(value, includeBinaryArtifacts = false) {
         !isDefaultScanNoisePath(value) &&
         !isSensitiveSearchPath(value) &&
         !isWorkspaceCaptureSensitivePath(value) &&
-        (includeBinaryArtifacts || !isDefaultBroadFileExcluded(value)));
+        (keepsBinaryArtifact(includeBinaryArtifacts, value) || !isDefaultBroadFileExcluded(value)));
 }
 function isWorkspaceCaptureSensitivePath(value) {
     const normalized = value.replaceAll('\\', '/').toLowerCase();
@@ -291,6 +293,26 @@ function isWorkspaceCaptureSensitivePath(value) {
         return true;
     }
     return WORKSPACE_CAPTURE_SENSITIVE_EXTENSIONS.some((extension) => leaf.endsWith(extension));
+}
+/**
+ * Workspace-relative filters cannot see the root directory's own name (e.g.
+ * `config.json` inside `~/.docker`), so both automatic eval captures and
+ * feedback snapshots reject sensitive root trees and their symlink aliases.
+ */
+export async function isSensitiveWorkspaceCaptureRoot(workspaceDir) {
+    if (await isSensitiveSearchRoot(workspaceDir))
+        return true;
+    if (hasDockerDirectorySegment(workspaceDir))
+        return true;
+    try {
+        return hasDockerDirectorySegment(await realpath(workspaceDir));
+    }
+    catch {
+        return false;
+    }
+}
+function hasDockerDirectorySegment(targetPath) {
+    return targetPath.replaceAll('\\', '/').toLowerCase().split('/').includes('.docker');
 }
 function isSafeRelativePath(value) {
     if (!value || path.posix.isAbsolute(value))

@@ -294,7 +294,14 @@ function bufferedSteeringMessage(input) {
                             ? { quotedMessage: member.message.quotedMessage }
                             : {}),
                     },
-                    genuineUserQueryText: member.message.displayContent ?? member.message.content,
+                    genuineUserQueryText: resolveGenuineUserQueryText({
+                        input: { text: member.message.content },
+                        provenance: member.provenance,
+                        delivery: {
+                            hideUserMessage: member.message.hideUserMessage,
+                            displayContent: member.message.displayContent,
+                        },
+                    }),
                     provenance: member.provenance,
                     delivery: {
                         hideUserMessage: member.message.hideUserMessage,

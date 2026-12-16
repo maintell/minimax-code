@@ -50,6 +50,9 @@ class SchedulerBackedCronService {
     targetsMainConversation(agentName) {
         return this.deps.lifecycle.targetsMainConversation(agentName);
     }
+    deliverHandedOffRun(runId) {
+        return this.deps.executor.deliverHandedOff(runId);
+    }
     recordScheduleOrigin(command) {
         const store = this.deps.scheduleOrigins;
         if (!store)

@@ -1,5 +1,5 @@
 import { describeDispatchAttachmentRefusals, refusedDispatchAttachments, refusalsAreOnlyUnreadable, turnUserAttachmentPaths, } from '../../../infra/conversation/dispatch-attachments.js';
-import { ASSIGNMENT_ERROR, assignmentTakenOver, NESTED_TASK_REFUSAL, } from '../../coordinator-text/index.js';
+import { ASSIGNMENT_ERROR, assignmentTakenOver, resolveNestedTaskRefusal, } from '../../coordinator-text/index.js';
 /**
  * The refusals the assignment service raises instead of an effect, and the error shape they
  * carry. Each one decides from its arguments alone, so the service that orchestrates a
@@ -22,7 +22,7 @@ export function assertBunnyAssigner(caller, isTaskSession, bunnyAgentName) {
             code: 'ASSIGNMENT_NOT_BUNNY',
         });
     if (isTaskSession)
-        throw Object.assign(new Error(NESTED_TASK_REFUSAL), { code: 'ASSIGNMENT_NESTED_TASK' });
+        throw Object.assign(new Error(resolveNestedTaskRefusal()), { code: 'ASSIGNMENT_NESTED_TASK' });
 }
 /** A queued task waits for its start; a cancelled or taken-over one is over. */
 export function refuseSend(current) {

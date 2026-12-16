@@ -1,4 +1,5 @@
 import { MsgType } from '@mavis/agent-core/protocol/agent-message';
+import { formatSourceQualifiedModel, sourceQualifiedModel, } from '@mavis/shared/subagent-model-rules';
 import { logger } from '../../../infra/logging/logger.js';
 import { isSubagentExecutionChild } from '../conversation/session-policy.js';
 import { parseSubagentExecutionFact, } from '../stream/subagent-execution-fact.js';
@@ -108,6 +109,7 @@ export function createSubagentExecutionEvents(options) {
             const session = await options.sessions.get(sessionId);
             if (!isDispatchedChild(session, sessionId))
                 return;
+            const modelFields = await resolveChildModelFactFields(options.sessions, sessionId, session);
             await write({
                 eventType: 'subagent.execution',
                 parent_session_id: session.parentSessionId,
@@ -115,6 +117,7 @@ export function createSubagentExecutionEvents(options) {
                 turn_id: turnId,
                 agent_name: session.agentName,
                 status,
+                ...modelFields,
             });
         },
         recover: async (sessionId) => {
@@ -146,6 +149,37 @@ export function createSubagentExecutionEvents(options) {
             }
         },
     };
+}
+function definitionModelKey(def) {
+    const model = def?.definition.definitionVersion === 2 ? def.definition.model : undefined;
+    const modelKey = formatSourceQualifiedModel(model?.providerId, model?.modelId);
+    const modelSource = model?.modelSource === 'subagent_model_rule' ? 'subagent_model_rule' : undefined;
+    return { ...(modelKey ? { modelKey } : {}), ...(modelSource ? { modelSource } : {}) };
+}
+function fallbackSessionModelKey(effectiveModel) {
+    return sourceQualifiedModel(effectiveModel) ?? (effectiveModel?.trim() || undefined);
+}
+async function resolveChildModelFactFields(sessions, sessionId, session) {
+    try {
+        const [childDef, parentSession, parentDef] = await Promise.all([
+            sessions.getSessionAgentDefinition?.(sessionId),
+            sessions.get(session.parentSessionId),
+            sessions.getSessionAgentDefinition?.(session.parentSessionId),
+        ]);
+        const child = definitionModelKey(childDef);
+        const parent = definitionModelKey(parentDef);
+        const subModel = child.modelKey ?? fallbackSessionModelKey(session.effectiveModel);
+        const parentModel = parent.modelKey ?? fallbackSessionModelKey(parentSession?.effectiveModel);
+        return {
+            ...(subModel ? { sub_model: subModel } : {}),
+            ...(parentModel ? { parent_model: parentModel } : {}),
+            ...(child.modelSource ? { sub_model_source: child.modelSource } : {}),
+        };
+    }
+    catch {
+        // Model display fields are observational and must never block execution facts.
+        return {};
+    }
 }
 function markerFact(message) {
     if (typeof message.msg_content !== 'string')

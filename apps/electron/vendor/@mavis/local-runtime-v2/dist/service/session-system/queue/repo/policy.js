@@ -1,4 +1,3 @@
-import { queueRoutingFingerprint } from '../routing.js';
 import { isQueueMessageInput, isQueueMessageSource, isQueueImmediateSendBatch } from './codec.js';
 export function validEnqueue(input) {
     return (input.session.sessionId.length > 0 &&
@@ -42,9 +41,6 @@ export function completePermutation(items, ids) {
         items.length === ids.length &&
         new Set(ids).size === ids.length &&
         ids.every((id) => items.some((item) => item.itemId === id)));
-}
-export function routingFingerprint(item) {
-    return queueRoutingFingerprint(item);
 }
 function emptyMessage(message) {
     return message.content.length === 0 && message.attachments.length === 0;

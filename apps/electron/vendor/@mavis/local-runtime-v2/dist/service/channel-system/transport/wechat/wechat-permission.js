@@ -1,4 +1,32 @@
 /**
+ * Migration copy (MR1) of v1 `channels/adapters/wechat/wechat-permission.ts`.
+ */
+/**
+ * WeChat permission-card helpers — split out from `wechat-adapter.ts` so the
+ * adapter file stays within the layout budget (mirrors `wechat-questionnaire.ts`).
+ *
+ * WeChat has no rich card / inline-keyboard SDK, so the permission surface is
+ * plain text: render the ask as a text card and let the user reply with one of
+ * three slash commands. Unlike Telegram (`callback_data` codec) or Feishu
+ * (card-action value), WeChat's reply is an ordinary text message, so the
+ * inbound side matches on an exact command token.
+ *
+ * Slash-command design (user decision 2026-07-03): `/allow` (仅本次) /
+ * `/always` (始终允许) / `/deny` (拒绝). Chosen over numbered-text (1/2/3) to
+ * remove the parse ambiguity + short time-window risk of the numbered scheme
+ * (a bare `1` could be "answer the previous question" or "allow"). Because the
+ * command is unambiguous, the permission bridge's per-chat pending map is the
+ * sole gate: `parsePermissionCommand` only ever runs when the bridge already
+ * has a pending ask for the conversation.
+ *
+ * NOTE: These three commands are intentionally NOT added to
+ * `LOCAL_CHANNEL_SLASH_COMMANDS` (`channel-inbound-utils.ts`). They are
+ * consumed exclusively by the runner's permission interception via the bridge;
+ * with no pending ask, `parseLocalChannelSlashCommand` returns undefined and
+ * the text flows on as an ordinary message (parity with retired `/pin` / `/btw`).
+ */
+import { isChannelEnglishLocale } from '../../delivery/receipt-locale.js';
+/**
  * Render a pending permission ask as a plain-text WeChat message body:
  *   - `【权限请求】` header line.
  *   - `工具：<toolName>` and (when distinct) the tool description.
@@ -11,7 +39,10 @@
  * with `formatQuestionnaireText`).
  */
 export function formatPermissionText(renderable) {
-    const lines = ['【权限请求】', `工具：${renderable.toolName}`];
+    const en = isChannelEnglishLocale();
+    const lines = en
+        ? ['[Permission request]', `Tool: ${renderable.toolName}`]
+        : ['【权限请求】', `工具：${renderable.toolName}`];
     if (renderable.toolDescription && renderable.toolDescription !== renderable.toolName) {
         lines.push(renderable.toolDescription);
     }
@@ -26,7 +57,9 @@ export function formatPermissionText(renderable) {
         }
     }
     lines.push('');
-    lines.push('回复 /allow 允许本次 · /always 始终允许 · /deny 拒绝');
+    lines.push(en
+        ? 'Reply /allow allow once · /always always allow · /deny deny'
+        : '回复 /allow 允许本次 · /always 始终允许 · /deny 拒绝');
     return lines.join('\n');
 }
 /**

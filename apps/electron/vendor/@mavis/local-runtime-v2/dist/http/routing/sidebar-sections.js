@@ -1,3 +1,5 @@
+import { AppError, toErrorBody } from '../errors.js';
+import { ProjectServiceError, } from '../../service/session-system/index.js';
 import { SidebarSectionError, } from '../../service/sidebar-sections/index.js';
 const UNAVAILABLE = {
     code: 503,
@@ -37,6 +39,9 @@ export function mountSidebarSectionsRoutes(app, deps) {
                 section: readString(body.section) ?? '',
                 ...(typeof body.name === 'string' ? { name: body.name } : {}),
                 ...(typeof body.collapsed === 'boolean' ? { collapsed: body.collapsed } : {}),
+                ...(Array.isArray(body.projectOrder)
+                    ? { projectOrder: readStringArray(body.projectOrder) }
+                    : {}),
             });
         });
     });
@@ -132,11 +137,41 @@ async function handle(c, run) {
     }
     catch (error) {
         if (error instanceof SidebarSectionError) {
-            return c.json({ code: statusFor(error.code), key: error.code, message: error.message }, statusFor(error.code));
+            const status = statusFor(error.code);
+            return c.json({ code: status, key: error.code, message: error.message }, status);
+        }
+        if (error instanceof AppError && error.status >= 400 && error.status < 500) {
+            return c.json(toErrorBody(error), error.status);
+        }
+        if (error instanceof ProjectServiceError) {
+            const mapped = PROJECT_CLIENT_ERRORS[error.reason];
+            if (mapped) {
+                return c.json({ code: mapped.status, key: mapped.key, message: error.message }, mapped.status);
+            }
         }
         throw error;
     }
 }
+const PROJECT_CLIENT_ERRORS = {
+    'invalid-project-icon': { status: 400, key: 'INVALID_PROJECT_ICON' },
+    'invalid-project-miniapp': { status: 400, key: 'INVALID_PROJECT_MINIAPP' },
+    'default-project-miniapp': { status: 400, key: 'DEFAULT_PROJECT_MINIAPP_FORBIDDEN' },
+    'invalid-project-name': { status: 400, key: 'INVALID_PROJECT_NAME' },
+    'default-project-name': { status: 400, key: 'DEFAULT_PROJECT_NAME_IMMUTABLE' },
+    'default-project-hidden': { status: 400, key: 'DEFAULT_PROJECT_HIDE_FORBIDDEN' },
+    'invalid-project-id': { status: 400, key: 'INVALID_PROJECT_ID' },
+    'project-required': { status: 400, key: 'PROJECT_REQUIRED' },
+    'invalid-workspace-dir': { status: 400, key: 'INVALID_WORKSPACE_DIR' },
+    'invalid-workspace-roots': { status: 400, key: 'INVALID_WORKSPACE_ROOTS' },
+    'forbidden-workspace-root': { status: 400, key: 'FORBIDDEN_WORKSPACE_ROOT' },
+    'overlapping-workspace-roots': { status: 400, key: 'OVERLAPPING_WORKSPACE_ROOTS' },
+    'project-conflict': { status: 409, key: 'PROJECT_CONFLICT' },
+    'project-not-found': { status: 404, key: 'PROJECT_NOT_FOUND' },
+    'duplicate-project': { status: 400, key: 'DUPLICATE_PROJECT' },
+    'invalid-project-move': { status: 400, key: 'INVALID_PROJECT_MOVE' },
+    'invalid-project-row': undefined,
+    'session-cursor-missing': undefined,
+};
 function statusFor(code) {
     switch (code) {
         case 'NOT_FOUND':

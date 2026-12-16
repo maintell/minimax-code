@@ -14,9 +14,9 @@ export function createDeliveryTaskPreview(task) {
         createdAt: task.createdAt,
         updatedAt: task.updatedAt,
         ...(task.endedAt === undefined ? {} : { endedAt: task.endedAt }),
-        // `metadata` and `parentTaskId` stay out of the notification budget: a round
-        // the user resumed never reaches this notice, because its terminal write
-        // schedules no delivery and leaves it for the next turn's background reminder.
+        // Keep only the short turn-origin ids needed to attribute the wake Turn to the
+        // original round; other metadata stays out of the notification budget.
+        ...originTurnMetadata(task.metadata),
         ...(task.description
             ? { description: truncateUtf8(task.description, MAX_DESCRIPTION_BYTES) }
             : {}),
@@ -44,6 +44,18 @@ export function selectDeliveryBatch(pending) {
             return 0;
         return left.taskId < right.taskId ? -1 : 1;
     });
+}
+function originTurnMetadata(metadata) {
+    if (!metadata)
+        return {};
+    const continued = metadata['continuedFromTurnId'];
+    const parent = metadata['parentTurnId'];
+    const kept = {};
+    if (typeof continued === 'string' && continued.length > 0)
+        kept['continuedFromTurnId'] = continued;
+    if (typeof parent === 'string' && parent.length > 0)
+        kept['parentTurnId'] = parent;
+    return Object.keys(kept).length > 0 ? { metadata: kept } : {};
 }
 function deliveryInputBytes(tasks) {
     const ownerSessionId = tasks[0]?.ownerSessionId ?? '';

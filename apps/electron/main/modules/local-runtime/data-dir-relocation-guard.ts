@@ -291,7 +291,6 @@ export function takeDataDirRollbackNotice(config, saveConfig) {
     saveConfig({ localRuntimeDataDirRollbackNotice: undefined });
     return readRollbackNotice(config.localRuntimeDataDirRollbackNotice);
 }
-/** Test-only. */
 export function resetDataDirRelocationGuardForTests() {
     deps = null;
     watchedMarker = null;

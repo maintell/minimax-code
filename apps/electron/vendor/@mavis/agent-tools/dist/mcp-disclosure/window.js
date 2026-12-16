@@ -34,6 +34,9 @@ export function startToolSearchWindow(plan, input) {
         inline: new Map(inline),
         deferred: new Map(plan.deferred ? plan.deferredEntries.map(freeze) : []),
         gateways: input.gatewaysExposed || plan.deferred,
+        ...(input.disabledSkillNames?.length
+            ? { disabledSkillNames: [...input.disabledSkillNames] }
+            : {}),
     };
     return {
         window,
@@ -199,7 +202,10 @@ export function continueToolSearchWindow(window, session, input) {
     if (registry.size === 0) {
         return { plan: { deferred: false, inlineTools: inline, ...extras } };
     }
-    const index = buildOrReuseIndex(deferred, { maxSchemaTextLen: input.maxSchemaTextLen });
+    const index = buildOrReuseIndex(deferred, {
+        maxSchemaTextLen: input.maxSchemaTextLen,
+        ...(input.disabledSkillNames ? { disabledSkillNames: input.disabledSkillNames } : {}),
+    });
     return {
         plan: {
             deferred: true,

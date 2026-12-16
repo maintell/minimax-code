@@ -16,7 +16,6 @@ const modelMenuPopupAPI = {
 };
 contextBridge.exposeInMainWorld('modelMenuPopupAPI', modelMenuPopupAPI);
 const IPC_CHANNELS = {
-    // 主题
     SYSTEM_GET_THEME: 'system:get-theme',
     SYSTEM_THEME_CHANGED: 'system:theme-changed',
     SYSTEM_SET_THEME_SOURCE: 'system:set-theme-source',
@@ -29,7 +28,6 @@ const IPC_CHANNELS = {
     SYSTEM_GET_APP_INSTALL_DIR: 'system:get-app-install-dir',
     SYSTEM_GET_HARDWARE_INFO: 'system:get-hardware-info',
     SYSTEM_GET_APP_VERSION_SYNC: 'system:get-app-version-sync',
-    // 窗口控制
     WINDOW_MINIMIZE: 'window:minimize',
     WINDOW_RESTORE: 'window:restore',
     WINDOW_MAXIMIZE: 'window:maximize',
@@ -51,11 +49,9 @@ const IPC_CHANNELS = {
     GOAL_DIAGNOSTICS_EXPORT: 'goal-diagnostics:export',
     GOAL_DIAGNOSTICS_REVEAL: 'goal-diagnostics:reveal',
     ASR_PUSH_TO_TALK_KEY_UP: 'asr:push-to-talk-key-up',
-    // 菜单事件
     MENU_NEW_CHAT: 'menu:new-chat',
     MENU_OPEN_SETTINGS: 'menu:open-settings',
     MENU_OPEN_FEEDBACK: 'menu:open-feedback',
-    // 认证
     AUTH_CHECK_STATUS: 'auth:check-status',
     AUTH_LOGIN: 'auth:login',
     AUTH_CANCEL_LOGIN: 'auth:cancel-login',
@@ -65,22 +61,20 @@ const IPC_CHANNELS = {
     AUTH_NAVIGATE_TO_LOGIN: 'auth:navigate-to-login',
     AUTH_LOGIN_COMPLETE: 'auth:login-complete',
     AUTH_LOGGED_OUT: 'auth:logged-out',
-    // 代理请求
     PROXY_FETCH: 'proxy:fetch',
+    WEB_LINK_PREVIEW: 'web:link-preview',
     PROXY_STREAM_START: 'proxy:stream:start',
     PROXY_STREAM_ABORT: 'proxy:stream:abort',
     PROXY_STREAM_EVENT: 'proxy:stream:event',
     PROXY_FETCH_DEBUG_SUBSCRIBE: 'proxy:fetch-debug:subscribe',
     PROXY_FETCH_DEBUG_UNSUBSCRIBE: 'proxy:fetch-debug:unsubscribe',
     PROXY_FETCH_DEBUG_EVENT: 'proxy:fetch-debug:event',
-    // 对话框
     DIALOG_SELECT_DIRECTORY: 'dialog:select-directory',
     DIALOG_SELECT_FILE: 'dialog:select-file',
     DIALOG_SELECT_HANDOFF_PATHS: 'dialog:select-handoff-paths',
     DIALOG_INSPECT_HANDOFF_PATHS: 'dialog:inspect-handoff-paths',
     DIALOG_SAVE_FILE: 'dialog:save-file',
     DIALOG_GET_PATH_FOR_FILE: 'dialog:get-path-for-file',
-    // 存储
     STORAGE_GET_TOKENS: 'storage:get-tokens',
     STORAGE_SET_TOKENS: 'storage:set-tokens',
     STORAGE_CLEAR_TOKENS: 'storage:clear-tokens',
@@ -120,20 +114,17 @@ const IPC_CHANNELS = {
     RC_RESOLVE_UNBIND: 'rc:resolve-unbind',
     RC_PUBLISH_SESSION_COMPOSER_MODE: 'rc:publish-session-composer-mode',
     RC_SESSION_COMPOSER_MODE_CHANGED: 'rc:session-composer-mode-changed',
-    // 外部链接
     OPEN_EXTERNAL: 'open-external',
     OPEN_URL_IN_BROWSER: 'open-url-in-browser',
     // mcode-browser 插件的 Chrome 扩展（设置 → 浏览器 → 浏览器扩展）
     MCODE_BROWSER_EXTENSION_STATUS: 'mcode-browser:extension-status',
     MCODE_BROWSER_REVEAL_MANUAL_EXTENSION: 'mcode-browser:reveal-manual-extension',
     MCODE_BROWSER_OPEN_CHROME_EXTENSIONS: 'mcode-browser:open-chrome-extensions',
-    // 系统
     SYSTEM_OPEN_LOG_FILE: 'system:open-log-file',
     SYSTEM_GET_LOG_FILE_PATH: 'system:get-log-file-path',
     SYSTEM_UPLOAD_LOG: 'system:upload-log',
     SYSTEM_ENQUEUE_FEEDBACK_LOG: 'system:enqueue-feedback-log',
     SYSTEM_RELAUNCH: 'system:relaunch',
-    // 桌面设置
     DESKTOP_RELAUNCH: 'desktop:relaunch',
     DESKTOP_SET_TRAY_VISIBLE: 'desktop:set-tray-visible',
     DESKTOP_GET_TRAY_VISIBLE: 'desktop:get-tray-visible',
@@ -160,13 +151,13 @@ const IPC_CHANNELS = {
     PLUGIN_APPEARANCE_PET_SESSIONS_WANTED_CHANGED: 'plugin-appearance:pet-sessions-wanted-changed',
     PLUGIN_APPEARANCE_OPEN_SETTINGS: 'plugin-appearance:open-settings',
     PLUGIN_APPEARANCE_FILL_DRAFT: 'plugin-appearance:fill-draft',
-    // 全局快捷键
     DESKTOP_SET_GLOBAL_ACCESS_SHORTCUT: 'desktop:set-global-access-shortcut',
     DESKTOP_GET_GLOBAL_ACCESS_SHORTCUT: 'desktop:get-global-access-shortcut',
     DESKTOP_SET_SHORTCUT_OVERRIDES: 'desktop:set-shortcut-overrides',
     DESKTOP_SHORTCUTS_CHANGED: 'desktop:shortcuts-changed',
     DESKTOP_OPEN_NOTIFICATION_SETTINGS: 'desktop:open-notification-settings',
     DESKTOP_SET_LANGUAGE: 'desktop:set-language',
+    DESKTOP_LANGUAGE_CHANGED: 'desktop:language-changed',
     DESKTOP_GET_LOCAL_RUNTIME_DATA_DIR_INFO: 'desktop:get-local-runtime-data-dir-info',
     DESKTOP_RELOCATE_LOCAL_RUNTIME_DATA_DIR: 'desktop:relocate-local-runtime-data-dir',
     DESKTOP_STORAGE_USAGE_GET_DATA_DIR: 'desktop:storage-usage:get-data-dir',
@@ -240,6 +231,10 @@ const IPC_CHANNELS = {
     MINIAPP_APPLY_UPDATE: 'miniapp:apply-update',
     MINIAPP_PERMISSIONS_LIST: 'miniapp:permissions-list',
     MINIAPP_PERMISSIONS_SET: 'miniapp:permissions-set',
+    MINIAPP_AUTOSTART_GET: 'miniapp:autostart-get',
+    MINIAPP_AUTOSTART_SET: 'miniapp:autostart-set',
+    MINIAPP_PERMISSIONS_SUBMIT: 'miniapp:permissions-submit',
+    MINIAPP_PERMISSIONS_CHANGED: 'miniapp:permissions-changed',
     MINIAPP_HOST_HANDSHAKE: 'miniapp:host-handshake',
     MINIAPP_HOST_PUBLISH: 'miniapp:host-publish',
     MINIAPP_HOST_OPEN_REQUEST: 'miniapp:host-open-request',
@@ -258,7 +253,20 @@ const IPC_CHANNELS = {
     BROWSER_PROFILE_IMPORT_START: 'browser-profile-import:start',
     BROWSER_PROFILE_IMPORT_CANCEL: 'browser-profile-import:cancel',
     BROWSER_PROFILE_IMPORT_PROGRESS: 'browser-profile-import:progress',
-    // 更新器
+    // Browser history and bookmarks (trusted host renderer only)
+    BROWSER_HISTORY_QUERY_VISITS: 'browser-history:query-visits',
+    BROWSER_HISTORY_QUERY_URLS: 'browser-history:query-urls',
+    BROWSER_HISTORY_DELETE_VISITS: 'browser-history:delete-visits',
+    BROWSER_HISTORY_RESTORE_VISITS: 'browser-history:restore-visits',
+    BROWSER_HISTORY_CLEAR: 'browser-history:clear',
+    BROWSER_HISTORY_GET_RETENTION: 'browser-history:get-retention',
+    BROWSER_HISTORY_PREVIEW_RETENTION: 'browser-history:preview-retention',
+    BROWSER_HISTORY_SET_RETENTION: 'browser-history:set-retention',
+    BROWSER_BOOKMARKS_LIST: 'browser-bookmarks:list',
+    BROWSER_BOOKMARKS_ADD: 'browser-bookmarks:add',
+    BROWSER_BOOKMARKS_REMOVE: 'browser-bookmarks:remove',
+    // Main -> renderers: history or bookmarks changed; carries only which one
+    BROWSER_HISTORY_CHANGED: 'browser-history:changed',
     UPDATER_CHECK: 'updater:check',
     UPDATER_BRANCH_INFO: 'updater:branch-info',
     UPDATER_BRANCH_QUERY: 'updater:branch-query',
@@ -269,15 +277,13 @@ const IPC_CHANNELS = {
     UPDATER_STATUS: 'updater:status',
     UPDATER_SET_AUTO_UPDATE: 'updater:set-auto-update',
     UPDATER_OPEN_MODAL: 'updater:open-modal',
-    // Deep Link
     DEEPLINK_RECEIVED: 'deeplink:received',
     DEEPLINK_CONSUME_PENDING_SHARE: 'deeplink:consume-pending-share',
     SHARE_LINK_DETECTED: 'share:link-detected',
     SHARE_LINK_CONSUME_PENDING_DETECTION: 'share:consume-pending-detection',
     DEEPLINK_TAKE_WORKSPACE_OPEN: 'deeplink:take-workspace-open',
     DEEPLINK_TAKE_PLUGIN_TRY: 'deeplink:take-plugin-try',
-    // file api
-    // file tools
+    DEEPLINK_TAKE_PLUGIN_MARKETPLACE: 'deeplink:take-plugin-marketplace',
     FILE_READ: 'file:read',
     FILE_STAGE_ATTACHMENT: 'file:stage-attachment',
     FILE_WRITE: 'file:write',
@@ -306,11 +312,11 @@ const IPC_CHANNELS = {
     TERMINAL_INPUT: 'terminal:input',
     TERMINAL_RESIZE: 'terminal:resize',
     TERMINAL_DISPOSE: 'terminal:dispose',
+    TERMINAL_ACTIVE_PROCESS: 'terminal:active-process',
     TERMINAL_REASSIGN: 'terminal:reassign',
     TERMINAL_OUTPUT: 'terminal:output',
     TERMINAL_EXIT: 'terminal:exit',
     TERMINAL_TITLE: 'terminal:title',
-    // 日志
     LOGGER_LOG: 'logger:log',
     // Observability outbox (main → preload → renderer)
     OBSERVABILITY_GET_APP_INSTANCE_ID: 'observability:get-app-instance-id',
@@ -341,6 +347,7 @@ const IPC_CHANNELS = {
     DOCUMENT_PREVIEW_PPTX_CORE_PORT: 'document-preview:pptx-core-port',
     PREVIEW_CLIPBOARD_WRITE: 'preview-clipboard:write',
     PREVIEW_CLIPBOARD_WRITE_FILES: 'preview-clipboard:write-files',
+    PREVIEW_CLIPBOARD_READ_FILES: 'preview-clipboard:read-files',
     HTML_THUMBNAIL_CAPTURE: 'html-thumbnail:capture',
     HTML_THUMBNAIL_CANCEL: 'html-thumbnail:cancel',
     // Manual Space upload (the Space core runs in main; channel names are historical)
@@ -363,11 +370,11 @@ const IPC_CHANNELS = {
     PPT_PREVIEW_SELECTION_EVENT: 'ppt-preview:selection-event',
     PPT_PREVIEW_SELECTION_INTENT_EVENT: 'ppt-preview:selection-intent-event',
     PPT_PREVIEW_DESTROY: 'ppt-preview:destroy',
-    // Runtime lifecycle.
     RUNTIME_READY: 'runtime:ready',
     RUNTIME_FAILED: 'runtime:failed',
     RUNTIME_CHECK_READY: 'runtime:check-ready',
     RUNTIME_SET_RUNAWAY_GUARD_CONFIG: 'runtime:set-runaway-guard-config',
+    RUNTIME_SET_ACCOUNT_HOLD_POLICY: 'runtime:set-account-hold-policy',
     RUNTIME_SET_PROMPT_SUGGESTION_POLICY: 'runtime:set-prompt-suggestion-policy',
     RUNTIME_SET_ADVISOR_POLICY: 'runtime:set-advisor-policy',
     RUNTIME_SET_BUNNY_POLICY: 'runtime:set-bunny-policy',
@@ -395,6 +402,7 @@ const IPC_CHANNELS = {
     SSH_CONNECTIONS_SETUP_CLI: 'ssh-connections:setup-cli',
     SSH_CONNECTIONS_RESTART_SERVICE: 'ssh-connections:restart-service',
     SSH_CONNECTIONS_LIST_DIRECTORIES: 'ssh-connections:list-directories',
+    SSH_CONNECTIONS_CREATE_DIRECTORY: 'ssh-connections:create-directory',
     SSH_PROJECTS_LIST: 'ssh-projects:list',
     SSH_PROJECTS_CREATE: 'ssh-projects:create',
     SSH_PROJECTS_UPDATE: 'ssh-projects:update',
@@ -429,9 +437,7 @@ const IPC_CHANNELS = {
     LOCAL_ASR_SESSION_CLOSE: 'local-asr:session-close',
     LOCAL_ASR_SESSION_EVENT: 'local-asr:session-event',
     LOCAL_ASR_SESSION_CLOSED: 'local-asr:session-closed',
-    // Archon Chat Window
     ARCHON_CHAT_OPEN: 'archon-chat:open',
-    // Mini Chat Window
     MINI_CHAT_CREATE: 'mini-chat:create',
     MINI_CHAT_CLOSE: 'mini-chat:close',
     MINI_CHAT_SHOW: 'mini-chat:show',
@@ -443,7 +449,12 @@ const IPC_CHANNELS = {
     MINI_CHAT_FOCUS: 'mini-chat:focus',
     // Main Window Actions (从主进程发送到主窗口渲染进程)
     MAIN_WINDOW_SELECT_CHAT: 'main-window:select-chat',
-    // Screenshot
+    // Independent Session windows
+    SESSION_WINDOW_OPEN: 'session-window:open',
+    SESSION_WINDOW_OPEN_IN_MAIN: 'session-window:open-in-main',
+    SESSION_WINDOW_OPEN_SETTINGS_IN_MAIN: 'session-window:open-settings-in-main',
+    SESSION_WINDOW_GET_PRESENCE: 'session-window:get-presence',
+    SESSION_WINDOW_PRESENCE_CHANGED: 'session-window:presence-changed',
     SCREENSHOT_START: 'screenshot:start',
     SCREENSHOT_MANAGE_STORAGE: 'screenshot:manage-storage',
     SCREENSHOT_CAPTURE_PAGE_REGION: 'screenshot:capture-page-region',
@@ -459,17 +470,14 @@ const IPC_CHANNELS = {
     LOG_VIEWER_OPEN: 'log-viewer:open',
     LOG_VIEWER_GET_FILES: 'log-viewer:get-files',
     LOG_VIEWER_GET_CONTENT: 'log-viewer:get-content',
-    // 系统通知
     NOTIFICATION_SHOW: 'notification:show',
     NOTIFICATION_CLICK: 'notification:click',
-    // 热更新
     HOT_UPDATE_CHECK: 'hot-update:check',
     HOT_UPDATE_DOWNLOAD: 'hot-update:download',
     HOT_UPDATE_CLEAR_CACHE: 'hot-update:clear-cache',
     HOT_UPDATE_RELOAD: 'hot-update:reload',
     HOT_UPDATE_GET_VERSION: 'hot-update:get-version',
     HOT_UPDATE_GET_VERSION_SYNC: 'hot-update:get-version-sync',
-    // 应用生命周期
     APP_BEFORE_QUIT: 'app:before-quit',
     APP_QUIT_CONFIRMATION_REQUEST: 'app:quit-confirmation-request',
     APP_QUIT_CONFIRMATION_RESULT: 'app:quit-confirmation-result',
@@ -492,7 +500,6 @@ ipcRenderer.on(IPC_CHANNELS.NOTIFICATION_CLICK, (_event, data) => {
     for (const listener of notificationClickListeners)
         listener(data);
 });
-// 直接从 process.env 读取环境变量
 const isDev = process.env.NODE_ENV === 'development';
 const trackingRecorderEnabled = process.env.__MAVIS_BUILD_INSIDE !== 'true' &&
     (process.env.NEXT_PUBLIC_BUILD_ENV !== 'prod' || process.env.__MAVIS_BUILD_INTERNAL === 'true');
@@ -546,7 +553,7 @@ let desktopAppearanceSnapshot = {
         },
     },
     wallpaperProfile: null,
-    typography: { uiBaseFontSize: 14, codeFontSize: 12 },
+    typography: { uiBaseFontSize: 14, codeFontSize: 13 },
 };
 function readDesktopAppearanceSnapshot(value) {
     if (!value || typeof value !== 'object')
@@ -605,6 +612,7 @@ function retainDesktopAppearanceSnapshot(snapshot) {
 // 同步获取用户设置的语言（从主进程存储中读取）
 // 使用 sendSync 确保在 preload 执行时就能获取到语言设置
 let userLocale = DEFAULT_LOCALE;
+const desktopLanguageListeners = new Set();
 try {
     const storedLanguage = ipcRenderer.sendSync(IPC_CHANNELS.STORAGE_GET_LANGUAGE_SYNC);
     if (storedLanguage === 'en' || storedLanguage === 'zh') {
@@ -614,6 +622,19 @@ try {
 catch (e) {
     //
 }
+ipcRenderer.on(IPC_CHANNELS.DESKTOP_LANGUAGE_CHANGED, (_, nextLanguage) => {
+    if (nextLanguage !== 'en' && nextLanguage !== 'zh')
+        return;
+    userLocale = nextLanguage;
+    for (const listener of desktopLanguageListeners) {
+        try {
+            listener(nextLanguage);
+        }
+        catch (error) {
+            console.error('[preload] desktop language listener failed:', error);
+        }
+    }
+});
 // ============================================
 // 同步获取平台信息（在 preload 执行时立即可用）
 // 这些信息在渲染进程启动时就能获取，无需异步等待
@@ -697,6 +718,7 @@ const terminalAPI = {
     input: (params) => ipcRenderer.invoke(IPC_CHANNELS.TERMINAL_INPUT, params),
     resize: (params) => ipcRenderer.invoke(IPC_CHANNELS.TERMINAL_RESIZE, params),
     dispose: (params) => ipcRenderer.invoke(IPC_CHANNELS.TERMINAL_DISPOSE, params),
+    getActiveProcess: (params) => ipcRenderer.invoke(IPC_CHANNELS.TERMINAL_ACTIVE_PROCESS, params),
     reassign: (params) => ipcRenderer.invoke(IPC_CHANNELS.TERMINAL_REASSIGN, params),
     onOutput: (cb) => {
         const handler = (_, e) => cb(e);
@@ -725,11 +747,19 @@ const trackingRecorderAPI = {
 function createLocalAsrSessionId() {
     return `asr-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
 }
-// 暴露安全的 API 到渲染进程
 const electronAPI = {
-    ...(process.isMainFrame && desktopWindowKind === 'main' && bunnyIslandFrameName && {
+    ...(process.isMainFrame &&
+        desktopWindowKind === 'main' &&
+        bunnyIslandFrameName && {
         bunnyIslandFrameName,
         setBunnyIslandDisplay: (mode) => ipcRenderer.send('bunny-island:display', mode),
+        onBunnyIslandHide: (callback) => {
+            const listener = () => callback();
+            ipcRenderer.on('bunny-island:hide', listener);
+            return () => {
+                ipcRenderer.removeListener('bunny-island:hide', listener);
+            };
+        },
     }),
     // 系统相关
     getSystemTheme: () => ipcRenderer.invoke(IPC_CHANNELS.SYSTEM_GET_THEME),
@@ -746,8 +776,8 @@ const electronAPI = {
     showImageContextMenu: (params) => ipcRenderer.invoke(IPC_CHANNELS.SYSTEM_SHOW_IMAGE_CONTEXT_MENU, params),
     getHomePath: () => ipcRenderer.invoke(IPC_CHANNELS.SYSTEM_GET_HOME_PATH),
     getAppInstallDir: () => ipcRenderer.invoke(IPC_CHANNELS.SYSTEM_GET_APP_INSTALL_DIR),
-    // 窗口控制
-    ...(process.platform === 'win32' && desktopWindowKind === 'main'
+    ...(process.platform === 'win32' &&
+        (desktopWindowKind === 'main' || desktopWindowKind === 'session')
         ? {
             windowsTitlebar: {
                 setAppearance: (value) => ipcRenderer.invoke('titlebar:appearance', value),
@@ -798,14 +828,13 @@ const electronAPI = {
         return () => ipcRenderer.removeListener(IPC_CHANNELS.ASR_PUSH_TO_TALK_KEY_UP, handler);
     },
     getHostZoomFactor: () => webFrame.getZoomFactor(),
-    // 菜单事件
     onMenuNewChat: (callback) => {
         const handler = () => callback();
         ipcRenderer.on(IPC_CHANNELS.MENU_NEW_CHAT, handler);
         return () => ipcRenderer.removeListener(IPC_CHANNELS.MENU_NEW_CHAT, handler);
     },
     onMenuOpenSettings: (callback) => {
-        const handler = (_, tab) => callback(tab);
+        const handler = (_, request) => callback(request);
         ipcRenderer.on(IPC_CHANNELS.MENU_OPEN_SETTINGS, handler);
         return () => ipcRenderer.removeListener(IPC_CHANNELS.MENU_OPEN_SETTINGS, handler);
     },
@@ -814,7 +843,6 @@ const electronAPI = {
         ipcRenderer.on(IPC_CHANNELS.MENU_OPEN_FEEDBACK, handler);
         return () => ipcRenderer.removeListener(IPC_CHANNELS.MENU_OPEN_FEEDBACK, handler);
     },
-    // 检查登录状态
     checkAuthStatus: () => ipcRenderer.invoke(IPC_CHANNELS.AUTH_CHECK_STATUS),
     startAuthLogin: () => ipcRenderer.invoke(IPC_CHANNELS.AUTH_LOGIN),
     cancelAuthLogin: () => ipcRenderer.invoke(IPC_CHANNELS.AUTH_CANCEL_LOGIN),
@@ -825,6 +853,7 @@ const electronAPI = {
         return () => ipcRenderer.removeListener(IPC_CHANNELS.AUTH_DEVICE_AUTHORIZATION, handler);
     },
     // 代理请求 - 通过主进程发起请求，绕过 CORS
+    getWebLinkPreview: (url) => ipcRenderer.invoke(IPC_CHANNELS.WEB_LINK_PREVIEW, url),
     proxyFetch: (options) => ipcRenderer.invoke(IPC_CHANNELS.PROXY_FETCH, options),
     proxyStreamStart: (options) => ipcRenderer.send(IPC_CHANNELS.PROXY_STREAM_START, options),
     proxyStreamAbort: (requestId) => ipcRenderer.send(IPC_CHANNELS.PROXY_STREAM_ABORT, requestId),
@@ -881,7 +910,6 @@ const electronAPI = {
             },
         }
         : {}),
-    // 对话框
     selectDirectory: (options) => ipcRenderer.invoke(IPC_CHANNELS.DIALOG_SELECT_DIRECTORY, options),
     selectFile: (options) => ipcRenderer.invoke(IPC_CHANNELS.DIALOG_SELECT_FILE, options),
     selectSessionHandoffPaths: (options) => ipcRenderer.invoke(IPC_CHANNELS.DIALOG_SELECT_HANDOFF_PATHS, options),
@@ -912,7 +940,6 @@ const electronAPI = {
     setLocalStorageConfig: (config) => ipcRenderer.invoke(IPC_CHANNELS.STORAGE_SET_LOCAL_STORAGE_CONFIG, config),
     clearLocalStorageConfig: () => ipcRenderer.invoke(IPC_CHANNELS.STORAGE_CLEAR_LOCAL_STORAGE_CONFIG),
     syncDaemonAuth: (data) => ipcRenderer.invoke(IPC_CHANNELS.STORAGE_SYNC_DAEMON_AUTH, data),
-    // 存储 - 用户信息
     getUser: () => ipcRenderer.invoke(IPC_CHANNELS.STORAGE_GET_USER),
     onAccountChanged: (callback) => {
         const listener = (_event, account) => callback(account);
@@ -921,7 +948,6 @@ const electronAPI = {
     },
     setUser: (user) => ipcRenderer.invoke(IPC_CHANNELS.STORAGE_SET_USER, user),
     clearUser: () => ipcRenderer.invoke(IPC_CHANNELS.STORAGE_CLEAR_USER),
-    // 存储 - 应用配置
     getDesktopConfig: () => ipcRenderer.invoke(IPC_CHANNELS.STORAGE_GET_DESKTOP_CONFIG),
     setDesktopConfig: async (config) => {
         const result = await ipcRenderer.invoke(IPC_CHANNELS.STORAGE_SET_DESKTOP_CONFIG, config);
@@ -932,7 +958,6 @@ const electronAPI = {
     },
     // 存储 - 清除所有数据（登出）
     clearAllStorage: () => ipcRenderer.invoke(IPC_CHANNELS.STORAGE_CLEAR_ALL),
-    // 打开外部链接
     openExternal: (url) => ipcRenderer.invoke(IPC_CHANNELS.OPEN_EXTERNAL, url),
     // 用指定浏览器打开链接；浏览器未安装时返回 browser_not_installed
     openUrlInBrowser: (url, browser) => ipcRenderer.invoke(IPC_CHANNELS.OPEN_URL_IN_BROWSER, url, browser),
@@ -940,9 +965,8 @@ const electronAPI = {
     getMcodeBrowserExtensionStatus: () => ipcRenderer.invoke(IPC_CHANNELS.MCODE_BROWSER_EXTENSION_STATUS),
     // mcode-browser：把扩展复制到固定文件夹并在文件管理器里选中
     revealMcodeBrowserManualExtension: () => ipcRenderer.invoke(IPC_CHANNELS.MCODE_BROWSER_REVEAL_MANUAL_EXTENSION),
-    // mcode-browser：复制 chrome://extensions 到剪贴板并启动 Chrome
-    openChromeExtensionsPage: () => ipcRenderer.invoke(IPC_CHANNELS.MCODE_BROWSER_OPEN_CHROME_EXTENSIONS),
-    // 认证
+    // mcode-browser：复制 chrome://extensions 或 edge://extensions 到剪贴板并启动对应浏览器
+    openChromeExtensionsPage: (browser) => ipcRenderer.invoke(IPC_CHANNELS.MCODE_BROWSER_OPEN_CHROME_EXTENSIONS, browser),
     logout: () => ipcRenderer.invoke(IPC_CHANNELS.AUTH_LOGOUT),
     // 切换到登录窗口（销毁当前窗口，创建登录窗口）
     // source: 触发来源，用于日志追踪异常退出
@@ -955,29 +979,21 @@ const electronAPI = {
         ipcRenderer.on(IPC_CHANNELS.AUTH_LOGGED_OUT, handler);
         return () => ipcRenderer.removeListener(IPC_CHANNELS.AUTH_LOGGED_OUT, handler);
     },
-    // 日志相关
     openLogFile: () => ipcRenderer.invoke(IPC_CHANNELS.SYSTEM_OPEN_LOG_FILE),
     getLogFilePath: () => ipcRenderer.invoke(IPC_CHANNELS.SYSTEM_GET_LOG_FILE_PATH),
     uploadLog: () => ipcRenderer.invoke(IPC_CHANNELS.SYSTEM_UPLOAD_LOG),
     enqueueFeedbackLogUpload: (task) => ipcRenderer.invoke(IPC_CHANNELS.SYSTEM_ENQUEUE_FEEDBACK_LOG, task),
     // 重启应用（支持指定启动后跳转的页面）
     relaunch: (options) => ipcRenderer.invoke(IPC_CHANNELS.DESKTOP_RELAUNCH, options),
-    // ============================================
-    // 桌面设置 API
-    // ============================================
-    // 托盘设置
     setTrayVisible: (visible) => ipcRenderer.invoke(IPC_CHANNELS.DESKTOP_SET_TRAY_VISIBLE, visible),
     getTrayVisible: () => ipcRenderer.invoke(IPC_CHANNELS.DESKTOP_GET_TRAY_VISIBLE),
-    // 开机自启动
     setRunOnStartup: (enabled) => ipcRenderer.invoke(IPC_CHANNELS.DESKTOP_SET_RUN_ON_STARTUP, enabled),
     getRunOnStartup: () => ipcRenderer.invoke(IPC_CHANNELS.DESKTOP_GET_RUN_ON_STARTUP),
-    // 保持唤醒
     setKeepAwake: (enabled) => ipcRenderer.invoke(IPC_CHANNELS.DESKTOP_SET_KEEP_AWAKE, enabled),
     // Windows 文本类型“打开方式”增强登记
     setFileOpenWithEnhanced: (enabled) => ipcRenderer.invoke(IPC_CHANNELS.DESKTOP_SET_FILE_OPEN_WITH_ENHANCED, enabled),
     getFileOpenWithEnhanced: () => ipcRenderer.invoke(IPC_CHANNELS.DESKTOP_GET_FILE_OPEN_WITH_ENHANCED),
     startComputerUseRuntime: () => ipcRenderer.invoke(IPC_CHANNELS.DESKTOP_START_COMPUTER_USE_RUNTIME),
-    // 快捷键
     setGlobalAccessShortcut: (globalAccessShortcut) => ipcRenderer.invoke(IPC_CHANNELS.DESKTOP_SET_GLOBAL_ACCESS_SHORTCUT, globalAccessShortcut),
     getGlobalAccessShortcut: () => ipcRenderer.invoke(IPC_CHANNELS.DESKTOP_GET_GLOBAL_ACCESS_SHORTCUT),
     setShortcutOverrides: (overrides, enabled) => ipcRenderer.invoke(IPC_CHANNELS.DESKTOP_SET_SHORTCUT_OVERRIDES, overrides, enabled),
@@ -986,19 +1002,24 @@ const electronAPI = {
         ipcRenderer.on(IPC_CHANNELS.DESKTOP_SHORTCUTS_CHANGED, handler);
         return () => ipcRenderer.removeListener(IPC_CHANNELS.DESKTOP_SHORTCUTS_CHANGED, handler);
     },
-    // 通知设置
     openNotificationSettings: () => ipcRenderer.invoke(IPC_CHANNELS.DESKTOP_OPEN_NOTIFICATION_SETTINGS),
-    // 语言设置（需要重启）
+    getLanguage: () => userLocale,
     setLanguage: (language) => ipcRenderer.invoke(IPC_CHANNELS.DESKTOP_SET_LANGUAGE, language),
+    onLanguageChanged: (callback) => {
+        desktopLanguageListeners.add(callback);
+        return () => {
+            desktopLanguageListeners.delete(callback);
+        };
+    },
     getLocalRuntimeDataDirInfo: () => ipcRenderer.invoke(IPC_CHANNELS.DESKTOP_GET_LOCAL_RUNTIME_DATA_DIR_INFO),
     relocateLocalRuntimeDataDir: (parentDir, options) => ipcRenderer.invoke(IPC_CHANNELS.DESKTOP_RELOCATE_LOCAL_RUNTIME_DATA_DIR, parentDir, options),
     // 存储空间：统计在主进程异步执行，渲染进程只拿结果
     getStorageDataDir: () => ipcRenderer.invoke(IPC_CHANNELS.DESKTOP_STORAGE_USAGE_GET_DATA_DIR),
     scanStorageUsage: (options) => ipcRenderer.invoke(IPC_CHANNELS.DESKTOP_STORAGE_USAGE_SCAN, options),
     measureStoragePaths: (paths) => ipcRenderer.invoke(IPC_CHANNELS.DESKTOP_STORAGE_USAGE_MEASURE_PATHS, paths),
-    // Runtime lifecycle
     checkRuntimeReady: () => ipcRenderer.invoke(IPC_CHANNELS.RUNTIME_CHECK_READY),
     setRunawayGuardConfig: (config) => ipcRenderer.invoke(IPC_CHANNELS.RUNTIME_SET_RUNAWAY_GUARD_CONFIG, config),
+    setAccountHoldPolicy: (config) => ipcRenderer.invoke(IPC_CHANNELS.RUNTIME_SET_ACCOUNT_HOLD_POLICY, config),
     setPromptSuggestionPolicy: (config) => ipcRenderer.invoke(IPC_CHANNELS.RUNTIME_SET_PROMPT_SUGGESTION_POLICY, config),
     setAdvisorPolicy: (config) => ipcRenderer.invoke(IPC_CHANNELS.RUNTIME_SET_ADVISOR_POLICY, config),
     setBunnyPolicy: (config) => ipcRenderer.invoke(IPC_CHANNELS.RUNTIME_SET_BUNNY_POLICY, config),
@@ -1073,9 +1094,7 @@ const electronAPI = {
         ipcRenderer.on(IPC_CHANNELS.RUNTIME_FAILED, handler);
         return () => ipcRenderer.removeListener(IPC_CHANNELS.RUNTIME_FAILED, handler);
     },
-    // Archon Chat Window
     openArchonChat: () => ipcRenderer.invoke(IPC_CHANNELS.ARCHON_CHAT_OPEN),
-    // Mini Chat Window
     miniChatCreate: (chatId) => ipcRenderer.invoke(IPC_CHANNELS.MINI_CHAT_CREATE, chatId),
     miniChatClose: () => ipcRenderer.invoke(IPC_CHANNELS.MINI_CHAT_CLOSE),
     miniChatShow: () => ipcRenderer.invoke(IPC_CHANNELS.MINI_CHAT_SHOW),
@@ -1083,13 +1102,22 @@ const electronAPI = {
     miniChatResize: (height) => ipcRenderer.invoke(IPC_CHANNELS.MINI_CHAT_RESIZE, height),
     miniChatSetIgnoreMouseEvents: (ignore) => ipcRenderer.invoke(IPC_CHANNELS.MINI_CHAT_SET_IGNORE_MOUSE_EVENTS, ignore),
     miniChatMaximize: (params) => ipcRenderer.invoke(IPC_CHANNELS.MINI_CHAT_MAXIMIZE, params),
+    // Independent Session windows
+    sessionWindowOpen: (target) => ipcRenderer.invoke(IPC_CHANNELS.SESSION_WINDOW_OPEN, target),
+    sessionWindowOpenInMain: (target) => ipcRenderer.invoke(IPC_CHANNELS.SESSION_WINDOW_OPEN_IN_MAIN, target),
+    sessionWindowOpenSettingsInMain: (request) => ipcRenderer.invoke(IPC_CHANNELS.SESSION_WINDOW_OPEN_SETTINGS_IN_MAIN, request),
+    sessionWindowGetPresence: () => ipcRenderer.invoke(IPC_CHANNELS.SESSION_WINDOW_GET_PRESENCE),
+    onSessionWindowPresenceChanged: (callback) => {
+        const handler = (_, presence) => callback(presence);
+        ipcRenderer.on(IPC_CHANNELS.SESSION_WINDOW_PRESENCE_CHANGED, handler);
+        return () => ipcRenderer.removeListener(IPC_CHANNELS.SESSION_WINDOW_PRESENCE_CHANGED, handler);
+    },
     // Main Window Actions (主窗口监听来自主进程的消息)
     onSelectChat: (callback) => {
         const handler = (_, params) => callback(params);
         ipcRenderer.on(IPC_CHANNELS.MAIN_WINDOW_SELECT_CHAT, handler);
         return () => ipcRenderer.removeListener(IPC_CHANNELS.MAIN_WINDOW_SELECT_CHAT, handler);
     },
-    // Mini Chat Window Events
     onMiniChatBlur: (callback) => {
         const handler = () => callback();
         ipcRenderer.on(IPC_CHANNELS.MINI_CHAT_BLUR, handler);
@@ -1100,7 +1128,6 @@ const electronAPI = {
         ipcRenderer.on(IPC_CHANNELS.MINI_CHAT_FOCUS, handler);
         return () => ipcRenderer.removeListener(IPC_CHANNELS.MINI_CHAT_FOCUS, handler);
     },
-    // Screenshot
     onScreenshotRequested: (callback) => {
         const handler = () => callback();
         ipcRenderer.on('screenshot:requested', handler);
@@ -1120,9 +1147,6 @@ const electronAPI = {
             callback(pending);
         return () => notificationClickListeners.delete(callback);
     },
-    // ============================================
-    // 应用生命周期 API
-    // ============================================
     /**
      * 监听应用退出前事件
      * 当用户关闭应用时，主进程会先发送此事件，渲染进程可以执行清理操作
@@ -1221,7 +1245,6 @@ const electronAPI = {
     // Sidebar terminal panel (interactive PTY)
     terminal: terminalAPI,
 };
-// 通过 contextBridge 安全地暴露 API
 contextBridge.exposeInMainWorld('electronAPI', electronAPI);
 contextBridge.exposeInMainWorld('electronObservability', electronObservability);
 // Plugin appearance (plugin settings area, appearance settings). Main window only; Main also
@@ -1442,6 +1465,7 @@ const sshConnectionsAPI = {
     setupCli: (alias) => ipcRenderer.invoke(IPC_CHANNELS.SSH_CONNECTIONS_SETUP_CLI, alias),
     restartService: (alias, force) => ipcRenderer.invoke(IPC_CHANNELS.SSH_CONNECTIONS_RESTART_SERVICE, alias, force === true),
     listDirectories: (alias, path) => ipcRenderer.invoke(IPC_CHANNELS.SSH_CONNECTIONS_LIST_DIRECTORIES, alias, path),
+    createDirectory: (alias, path) => ipcRenderer.invoke(IPC_CHANNELS.SSH_CONNECTIONS_CREATE_DIRECTORY, alias, path),
 };
 contextBridge.exposeInMainWorld('sshConnectionsAPI', sshConnectionsAPI);
 /** How long a finished data read waits for its last chunks to arrive. */
@@ -2257,6 +2281,15 @@ const miniAppAPI = {
     applyUpdate: (params) => ipcRenderer.invoke(IPC_CHANNELS.MINIAPP_APPLY_UPDATE, params),
     listPermissions: (params) => ipcRenderer.invoke(IPC_CHANNELS.MINIAPP_PERMISSIONS_LIST, params),
     setPermission: (params) => ipcRenderer.invoke(IPC_CHANNELS.MINIAPP_PERMISSIONS_SET, params),
+    submitPermissions: (params) => ipcRenderer.invoke(IPC_CHANNELS.MINIAPP_PERMISSIONS_SUBMIT, params),
+    /** `{ pluginId }` when one Mini App's grants changed, `{}` when every Mini App's may have. */
+    onPermissionsChanged: (listener) => {
+        const forward = (_event, change) => listener(change);
+        ipcRenderer.on(IPC_CHANNELS.MINIAPP_PERMISSIONS_CHANGED, forward);
+        return () => ipcRenderer.removeListener(IPC_CHANNELS.MINIAPP_PERMISSIONS_CHANGED, forward);
+    },
+    getAutostart: (params) => ipcRenderer.invoke(IPC_CHANNELS.MINIAPP_AUTOSTART_GET, params),
+    setAutostart: (params) => ipcRenderer.invoke(IPC_CHANNELS.MINIAPP_AUTOSTART_SET, params),
     onSlept: onMiniAppSlept,
 };
 contextBridge.exposeInMainWorld('miniAppAPI', miniAppAPI);
@@ -2271,10 +2304,25 @@ const browserProfileImportAPI = {
     },
 };
 contextBridge.exposeInMainWorld('browserProfileImportAPI', browserProfileImportAPI);
-// ============================================
-// Updater API
-// 用于应用自动更新
-// ============================================
+const browserHistoryAPI = {
+    queryVisits: (params) => ipcRenderer.invoke(IPC_CHANNELS.BROWSER_HISTORY_QUERY_VISITS, params),
+    queryUrls: (params) => ipcRenderer.invoke(IPC_CHANNELS.BROWSER_HISTORY_QUERY_URLS, params),
+    deleteVisits: (params) => ipcRenderer.invoke(IPC_CHANNELS.BROWSER_HISTORY_DELETE_VISITS, params),
+    restoreVisits: (snapshot) => ipcRenderer.invoke(IPC_CHANNELS.BROWSER_HISTORY_RESTORE_VISITS, snapshot),
+    clear: (params) => ipcRenderer.invoke(IPC_CHANNELS.BROWSER_HISTORY_CLEAR, params),
+    getRetention: () => ipcRenderer.invoke(IPC_CHANNELS.BROWSER_HISTORY_GET_RETENTION),
+    previewRetention: (params) => ipcRenderer.invoke(IPC_CHANNELS.BROWSER_HISTORY_PREVIEW_RETENTION, params),
+    setRetention: (params) => ipcRenderer.invoke(IPC_CHANNELS.BROWSER_HISTORY_SET_RETENTION, params),
+    listBookmarks: () => ipcRenderer.invoke(IPC_CHANNELS.BROWSER_BOOKMARKS_LIST),
+    addBookmark: (params) => ipcRenderer.invoke(IPC_CHANNELS.BROWSER_BOOKMARKS_ADD, params),
+    removeBookmark: (params) => ipcRenderer.invoke(IPC_CHANNELS.BROWSER_BOOKMARKS_REMOVE, params),
+    onChanged: (callback) => {
+        const listener = (_event, change) => callback(change);
+        ipcRenderer.on(IPC_CHANNELS.BROWSER_HISTORY_CHANGED, listener);
+        return () => ipcRenderer.removeListener(IPC_CHANNELS.BROWSER_HISTORY_CHANGED, listener);
+    },
+};
+contextBridge.exposeInMainWorld('browserHistoryAPI', browserHistoryAPI);
 const updaterOpenModalCallbacks = new Set();
 let updaterOpenModalPending = false;
 // 登录页和首次引导页会异步加载更新 UI。preload 先接住菜单事件，
@@ -2291,17 +2339,13 @@ const updaterAPI = {
     getTestBranchInfo: () => ipcRenderer.invoke(IPC_CHANNELS.UPDATER_BRANCH_INFO),
     queryTestBranch: (branch) => ipcRenderer.invoke(IPC_CHANNELS.UPDATER_BRANCH_QUERY, branch),
     switchTestBranch: (branch) => ipcRenderer.invoke(IPC_CHANNELS.UPDATER_BRANCH_SWITCH, branch),
-    // 检查更新
     checkForUpdates: (options) => ipcRenderer.invoke(IPC_CHANNELS.UPDATER_CHECK, options),
     // 用户确认后下载更新
     downloadUpdate: () => ipcRenderer.invoke(IPC_CHANNELS.UPDATER_DOWNLOAD),
-    // 安装更新并重启
     quitAndInstall: () => ipcRenderer.invoke(IPC_CHANNELS.UPDATER_INSTALL),
     // 设置是否自动安装更新（由 Apollo agentConfig.autoUpdateDesktopVersion 推送）
     setAutoUpdate: (enabled) => ipcRenderer.invoke(IPC_CHANNELS.UPDATER_SET_AUTO_UPDATE, enabled),
-    // 获取当前版本
     getVersion: () => ipcRenderer.invoke(IPC_CHANNELS.UPDATER_GET_VERSION),
-    // 监听更新状态变化
     onStatusChange: (callback) => {
         const handler = (_, event) => callback(event);
         ipcRenderer.on(IPC_CHANNELS.UPDATER_STATUS, handler);
@@ -2325,7 +2369,6 @@ contextBridge.exposeInMainWorld('updaterAPI', updaterAPI);
 // 用于接收从网页唤起时传递的参数
 // ============================================
 const deepLinkAPI = {
-    // 监听 deep link 事件
     onDeepLink: (callback) => {
         const handler = (_, action) => callback(action);
         ipcRenderer.on(IPC_CHANNELS.DEEPLINK_RECEIVED, handler);
@@ -2345,12 +2388,10 @@ const deepLinkAPI = {
     takePendingWorkspaceOpen: () => ipcRenderer.invoke(IPC_CHANNELS.DEEPLINK_TAKE_WORKSPACE_OPEN),
     // Claim the plugin name from the latest `plugin/try` link; null once taken.
     takePendingPluginTry: () => ipcRenderer.invoke(IPC_CHANNELS.DEEPLINK_TAKE_PLUGIN_TRY),
+    // Claim the plugin name from the latest `plugin/marketplace` link; null once taken.
+    takePendingPluginMarketplace: () => ipcRenderer.invoke(IPC_CHANNELS.DEEPLINK_TAKE_PLUGIN_MARKETPLACE),
 };
 contextBridge.exposeInMainWorld('deepLinkAPI', deepLinkAPI);
-// ============================================
-// File Tool API
-// 用于执行 File 工具
-// ============================================
 const fileToolAPI = {
     stageAttachment: (fileName, bytes) => ipcRenderer.invoke(IPC_CHANNELS.FILE_STAGE_ATTACHMENT, fileName, bytes),
     saveWorkbook: (params) => ipcRenderer.invoke(IPC_CHANNELS.FILE_SAVE_WORKBOOK, params),
@@ -2542,6 +2583,7 @@ const documentPreviewAPI = {
 };
 contextBridge.exposeInMainWorld('documentPreviewAPI', documentPreviewAPI);
 const previewClipboardAPI = {
+    readFiles: () => ipcRenderer.invoke(IPC_CHANNELS.PREVIEW_CLIPBOARD_READ_FILES),
     writeFiles: (sessionId, paths) => ipcRenderer.invoke(IPC_CHANNELS.PREVIEW_CLIPBOARD_WRITE_FILES, sessionId, paths),
     write: (payload) => ipcRenderer.invoke(IPC_CHANNELS.PREVIEW_CLIPBOARD_WRITE, payload),
 };
@@ -2767,8 +2809,12 @@ catch {
 }
 contextBridge.exposeInMainWorld('cuPreviewAPI', {
     inspect: (sessionId, capture) => ipcRenderer.invoke('cu:preview:inspect', sessionId, capture),
-    frame: (sessionId) => ipcRenderer.invoke('cu:preview:frame', sessionId),
-    shadow: (sessionId, refresh) => ipcRenderer.invoke('cu:preview:shadow', sessionId, refresh),
+    frame: (sessionId, highRes) => highRes === undefined
+        ? ipcRenderer.invoke('cu:preview:frame', sessionId)
+        : ipcRenderer.invoke('cu:preview:frame', sessionId, highRes),
+    shadow: (sessionId, refresh, highRes) => highRes === undefined
+        ? ipcRenderer.invoke('cu:preview:shadow', sessionId, refresh)
+        : ipcRenderer.invoke('cu:preview:shadow', sessionId, refresh, highRes),
     onShadowPhase: (callback) => {
         const handler = (_event, sessionId, phase) => callback(sessionId, phase);
         ipcRenderer.on('cu:preview:shadow-phase', handler);
@@ -2779,6 +2825,10 @@ contextBridge.exposeInMainWorld('cuPreviewAPI', {
     desktopPermission: () => ipcRenderer.invoke('cu:preview:desktopPermission'),
     openDesktopPermissionSettings: () => ipcRenderer.invoke('cu:preview:openDesktopPermissionSettings'),
     shadowSupport: () => ipcRenderer.invoke('cu:preview:shadowSupport'),
+    shadowFallbackReason: () => ipcRenderer.invoke('cu:preview:shadowFallbackReason'),
+    shadowAccount: () => ipcRenderer.invoke('cu:preview:shadowAccount'),
+    saveShadowCredentials: (input) => ipcRenderer.invoke('cu:preview:saveShadowCredentials', input),
+    clearShadowCredentials: () => ipcRenderer.invoke('cu:preview:clearShadowCredentials'),
     enableShadowDesktop: () => ipcRenderer.invoke('cu:preview:enableShadowDesktop'),
     signOutForShadowDesktop: () => ipcRenderer.invoke('cu:preview:signOutForShadowDesktop'),
     useHostDesktop: () => ipcRenderer.invoke('cu:preview:useHostDesktop'),

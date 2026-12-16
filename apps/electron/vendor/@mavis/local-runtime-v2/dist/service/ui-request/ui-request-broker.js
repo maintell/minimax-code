@@ -14,8 +14,10 @@ import { randomUUID } from 'node:crypto';
  * Only the first reply settles a request: a second window, or a UI that
  * retries, cannot overwrite the answer the tool already returned. The global
  * event stream is live and never replayed, so a request raised while no
- * window is open simply times out; every one of these operations is
- * idempotent, so the model retrying is harmless.
+ * window is open simply times out. A notification may already have been shown,
+ * and a canvas edit may already have been saved, by the time its request times
+ * out. Repeating the notification can display it twice. Read the canvas back
+ * before retrying an edit.
  */
 /** Interactive operations; the UI answers these within a few hundred ms. */
 const DEFAULT_TIMEOUT_MS = 10_000;
@@ -25,8 +27,21 @@ const SLOW_OPERATIONS = new Set([
     'usage.get',
     'app.update_check',
 ]);
+const CANVAS_TIMEOUTS = {
+    open: SLOW_OPERATION_TIMEOUT_MS,
+    enhance_image: 130_000,
+    remove_background: 130_000,
+    pick_files: 300_000,
+    export_png: 180_000,
+    apply_batch: 180_000,
+};
 /** @internal Exported only for focused tests. */
-export function defaultUiRequestTimeoutMs(operation) {
+export function defaultUiRequestTimeoutMs(operation, target) {
+    if (operation === 'canvas.edit' && target && 'action' in target) {
+        if (target.action === 'read' && target.image)
+            return 180_000;
+        return CANVAS_TIMEOUTS[target.action] ?? DEFAULT_TIMEOUT_MS;
+    }
     return SLOW_OPERATIONS.has(operation) ? SLOW_OPERATION_TIMEOUT_MS : DEFAULT_TIMEOUT_MS;
 }
 /**
@@ -41,6 +56,8 @@ const OPERATION_METRIC_LABELS = {
     'app.update_check': 'app_update_check',
     'panel.open_file': 'panel_open_file',
     'panel.open_review': 'panel_open_review',
+    'notification.show': 'notification_show',
+    'canvas.edit': 'canvas_edit',
 };
 /** The bounded `status` label the request metrics count by. */
 function outcomeStatus(outcome) {
@@ -91,9 +108,16 @@ export function createUiRequestBroker(options) {
         },
         request(input, signal) {
             const requestId = newRequestId();
-            const timeoutMs = timeoutMsFor(input.operation);
+            const timeoutMs = timeoutMsFor(input.operation, input.target);
             return new Promise((resolve) => {
+                let published = false;
                 const onAbort = () => {
+                    if (published && input.operation === 'canvas.edit') {
+                        options.publishGlobalEvent({
+                            type: 'ui.request.cancelled',
+                            payload: { requestId, sessionId: input.sessionId },
+                        });
+                    }
                     finish(requestId, {
                         ok: false,
                         code: 'UI_UNAVAILABLE',
@@ -109,7 +133,9 @@ export function createUiRequestBroker(options) {
                         finish(requestId, {
                             ok: false,
                             code: 'UI_UNAVAILABLE',
-                            message: `The desktop window did not answer ${input.operation} within ${timeoutMs}ms.`,
+                            message: input.operation === 'canvas.edit'
+                                ? 'The canvas did not reply in time. Read the current canvas before repeating a change that may already have been saved.'
+                                : `The desktop window did not answer ${input.operation} within ${timeoutMs}ms.`,
                         });
                     }, timeoutMs),
                     detachAbort: () => signal?.removeEventListener('abort', onAbort),
@@ -123,9 +149,17 @@ export function createUiRequestBroker(options) {
                 // Spreading the input keeps `operation` and `target` correlated, which
                 // rebuilding them field by field would not.
                 const { sessionId, ...target } = input;
+                published = true;
                 options.publishGlobalEvent({
                     type: 'ui.request',
-                    payload: { requestId, sessionId, ...target },
+                    payload: {
+                        requestId,
+                        sessionId,
+                        ...target,
+                        ...(input.operation === 'canvas.edit'
+                            ? { expiresAtMs: entry.startedAt + timeoutMs }
+                            : {}),
+                    },
                 });
             });
         },
@@ -160,6 +194,7 @@ function toOutcome(reply) {
         ok: false,
         code: isDesktopToolErrorCode(reply.code) ? reply.code : 'UI_REQUEST_FAILED',
         message: reply.message ?? 'The desktop window could not run the request.',
+        ...(reply.canvasError ? { canvasError: reply.canvasError } : {}),
     };
 }
 //# sourceMappingURL=ui-request-broker.js.map

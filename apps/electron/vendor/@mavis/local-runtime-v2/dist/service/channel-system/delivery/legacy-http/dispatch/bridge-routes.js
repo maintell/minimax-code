@@ -32,11 +32,15 @@ export async function routeLocalChannelBridgeInfraApi(input) {
     // "authorization failed"). Inbound dispatch threads the runner when one is
     // wired so `/telegram/inbound` exercises the same `runner.dispatchInbound`
     // flow legacy webhooks use.
+    const telegramApi = input.telegram;
     const adapterResponse = await dispatchTelegramAdapterRoute({
         method: input.method,
         path: joined,
         request: input.request,
         registry: input.infra.adapterRegistry,
+        // `/telegram/inbound` must not be able to skip the owner-claim gate by
+        // entering through the registry adapter route instead of the webhook.
+        ...(telegramApi ? { ownerClaimGate: (body) => telegramApi.claimGate(body) } : {}),
         dispatcher: input.runner
             ? { dispatchInbound: (dispatchInput) => input.runner.dispatchInbound(dispatchInput) }
             : undefined,

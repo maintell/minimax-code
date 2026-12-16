@@ -1,3 +1,4 @@
+export { CANVAS_PLUGIN_NAME, CANVAS_HOST_OPERATIONS, CANVAS_LAYER_ACTIONS, isCanvasLayerCommand, isCanvasHostCapability, isCanvasDocumentCapability, isCanvasDocumentAction, } from './canvas-plugin.js';
 /** Durable plugin identity shared by Composer history and Runtime selection. */
 export function buildPluginId(name, source) {
     return `${name.trim()}@${source}`;

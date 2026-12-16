@@ -1,7 +1,10 @@
 import { CONTEXT_USAGE_PROMPT_KINDS, } from '../preparation/contracts.js';
 import { isLightweightRootSession } from '../preparation/session-read.js';
 import { readPromptOverrideTurnFacts } from '../preparation/prompt-override-turn-fields.js';
+import { RESUMED_TASKS_REMINDER_TAG } from '../history/background/resumed-task-reminder.js';
+import { hasTrackedStaticWindow, isStaticWindowLockedWithDifferentPtc, } from './model-hooks/static-first-user-message.js';
 import { isCompleteSystemReminderBlock } from './model-hooks/system-reminder-tags.js';
+import { readPtcTurnReminder } from './ptc/catalog.js';
 /** @internal Exported for the provider-context regression test. */
 export const LIGHTWEIGHT_SYSTEM_PROMPT = [
     'You are MiniMax Code in lightweight mode, optimized for conversation and general knowledge questions.',
@@ -106,9 +109,61 @@ function isValidPromptRange(startOffset, endOffset, promptLength) {
         endOffset > startOffset &&
         endOffset <= promptLength);
 }
-/** The current user message prefix: assembly prefix, Runtime reminders, reminder blocks, plugin hook context and the skill-availability update. */
-export function turnUserPromptPrefix(input, reminderBlocks) {
-    return joinUserPrompt(input.assembly.userPromptPrefix, renderAgentRuntimeReminders(input.assembly.reminders.filter(({ reminder }) => !reminder.requestOnly)), joinPrompt(joinPrompt(reminderBlocks.join('\n\n'), input.pluginHookContext
+function stripStaticPtcReminder(userPromptPrefix, ptcReminder) {
+    const target = ptcReminder?.trim();
+    if (!target || !userPromptPrefix)
+        return userPromptPrefix;
+    if (userPromptPrefix === target)
+        return '';
+    if (userPromptPrefix.startsWith(`${target}\n\n`)) {
+        return userPromptPrefix.slice(target.length + 2);
+    }
+    if (userPromptPrefix.endsWith(`\n\n${target}`)) {
+        return userPromptPrefix.slice(0, -(target.length + 2));
+    }
+    const middle = `\n\n${target}\n\n`;
+    const idx = userPromptPrefix.indexOf(middle);
+    if (idx >= 0) {
+        return `${userPromptPrefix.slice(0, idx)}\n\n${userPromptPrefix.slice(idx + middle.length)}`;
+    }
+    return userPromptPrefix;
+}
+function shouldRoutePtcToStaticFirstMessage(input, staticReminderBlocks, lightweightMode) {
+    if (lightweightMode)
+        return false;
+    if (staticReminderBlocks.length > 0)
+        return true;
+    const historyMessages = (input.runnerHistory ?? input.history)?.messages ?? [];
+    return hasTrackedStaticWindow(input.lease.sessionId, historyMessages);
+}
+export function resolveTurnUserPrefixFacts(input, preparedExecution, lightweightMode) {
+    const staticReminderBlocks = lightweightMode
+        ? []
+        : (preparedExecution.staticReminderBlocks ?? []);
+    const staticPtcReminder = shouldRoutePtcToStaticFirstMessage(input, staticReminderBlocks, lightweightMode)
+        ? readPtcTurnReminder(input.assembly.tools)
+        : undefined;
+    const keepDynamicPtcOverride = isStaticWindowLockedWithDifferentPtc({
+        sessionId: input.lease.sessionId,
+        messages: (input.runnerHistory ?? input.history)?.messages,
+        currentPtcReminder: staticPtcReminder,
+    });
+    const userPromptPrefix = turnUserPromptPrefix(input, preparedExecution.reminderBlocks, {
+        ...(staticPtcReminder && !keepDynamicPtcOverride ? { omitPtcReminder: staticPtcReminder } : {}),
+    });
+    // A round may only be marked announced once its block really reached this
+    // Turn's user message, so an unplaced block yields no confirmation candidates.
+    const resumedTaskReminderIds = userPromptPrefix.includes(RESUMED_TASKS_REMINDER_TAG)
+        ? (preparedExecution.resumedTaskReminderIds ?? [])
+        : [];
+    return { staticReminderBlocks, staticPtcReminder, userPromptPrefix, resumedTaskReminderIds };
+}
+/**
+ * The current user message prefix: assembly prefix, Runtime reminders, reminder blocks, plugin hook context and the skill-availability update.
+ * @internal Exported for focused tests.
+ */
+export function turnUserPromptPrefix(input, reminderBlocks, options) {
+    return joinUserPrompt(stripStaticPtcReminder(input.assembly.userPromptPrefix, options?.omitPtcReminder), renderAgentRuntimeReminders(input.assembly.reminders.filter(({ reminder }) => !reminder.requestOnly)), joinPrompt(joinPrompt(reminderBlocks.join('\n\n'), input.pluginHookContext
         ? `<plugin-hook-context>\n${input.pluginHookContext}\n</plugin-hook-context>`
         : ''), 
     // A lightweight root sends no <available_skills>, so an update about it has nothing to amend.

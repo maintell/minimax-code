@@ -16,10 +16,12 @@ import { isAssignedByBunny } from '../../service/session-system/index.js';
  */
 export function createBunnyClosedTaskFiles(ports) {
     return async ({ taskIds, since }) => {
-        const files = [];
-        for (const taskId of taskIds)
-            files.push(...(await closedTaskFiles(ports, taskId, since)));
-        return [...new Set(files)];
+        const files = new Map();
+        for (const taskId of taskIds) {
+            for (const file of await closedTaskFiles(ports, taskId, since))
+                files.set(file.path, file);
+        }
+        return [...files.values()];
     };
 }
 /** The production reader over the session system's stores and the delivered-file index. */
@@ -48,7 +50,7 @@ async function closedTaskFiles(ports, taskId, since) {
     return completion.deliverables.flatMap((entry) => {
         const path = indexed.find((candidate) => sameArtifactPath(candidate, entry));
         const file = path === undefined ? undefined : insideWorkspace(path, workspaceDir);
-        return file ? [file] : [];
+        return file ? [{ path: file, workspaceDir }] : [];
     });
 }
 /**

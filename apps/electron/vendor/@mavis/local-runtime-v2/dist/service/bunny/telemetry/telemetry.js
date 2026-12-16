@@ -1,9 +1,15 @@
+import { DESKTOP_STREAM_OUTLET, IM_FINAL_REPLY_OUTLET } from '../../bunny-outbox/index.js';
 import { BUNNY_TRACE_EVENTS, METRIC_DEFINITIONS, } from '@mavis/shared/local-runtime-logging/metric-registry';
 import { incrementMetric, observeMetric, } from '@mavis/shared/local-runtime-logging/metrics';
 import { logger as runtimeLogger } from '../../../infra/logging/logger.js';
 import { countAssignment } from './assignment-metrics.js';
 import { failureCode, failureDetail, failureMetricCode } from './sanitize.js';
 import { BunnyStateTrace } from './state-trace.js';
+/** The outbox's outlets by name (event-driven spec 6.3); any other is `other`. */
+const DISPATCH_OUTLETS = new Map([
+    [IM_FINAL_REPLY_OUTLET, 'im_final_reply'],
+    [DESKTOP_STREAM_OUTLET, 'desktop_stream'],
+]);
 /** Trace event labels the registry lists; any other event is `other`. */
 const TRACE_EVENTS = new Set(BUNNY_TRACE_EVENTS);
 /** Wake reasons in the order the primary one is picked: what the user did comes first. */
@@ -30,6 +36,13 @@ const TERMINAL_COMPACTIONS = new Set([
  * only at boundaries — a Turn's end, a compaction's result, a write, a failure — never from a
  * streaming loop, and nothing it does can fail the caller.
  */
+/** The failure scopes spec 8.2 gives a closed error code, shared with their metrics. */
+const CLOSED_CODE_SCOPES = new Set([
+    'inbox',
+    'outbox',
+    'dispatch',
+    'user_input',
+]);
 export class BunnyTelemetry {
     options;
     stateTrace;
@@ -116,7 +129,11 @@ export class BunnyTelemetry {
      */
     failure(input) {
         this.guard(() => {
-            this.logFailure(input, failureCode(input.error));
+            // The scopes spec 8.2 names log a closed code, the same one the metric counts; the raw code,
+            // which tells an extended SQLite failure from its primary one, is kept beside it. A scope
+            // that names its own domain code (memory, search, ...) keeps logging it, as it always has.
+            const closed = CLOSED_CODE_SCOPES.has(input.scope);
+            this.logFailure(input, closed ? failureMetricCode(input.error) : failureCode(input.error), closed ? failureCode(input.error) : undefined);
             incrementMetric(this.options.metrics, 'bunny_failure_total', 1, {
                 scope: input.scope,
                 code: failureMetricCode(input.error),
@@ -131,6 +148,87 @@ export class BunnyTelemetry {
         incrementMetric(this.options.metrics, 'bunny_memory_write_total', 1, {
             op: input.op,
             outcome: input.outcome,
+        });
+    }
+    /**
+     * An inbox event reached its terminal state (event-driven spec 8.2): counted and timed by type
+     * and outcome, and one `bunny.inbox_event` trace event with its sequence, attempts and wait;
+     * never its payload. A type or outcome the registry does not list is not counted.
+     */
+    inboxSettled(event, waitedMs) {
+        this.guard(() => {
+            const labels = METRIC_DEFINITIONS.bunny_inbox_event_total.labels;
+            const type = registeredValue(labels.type, event.type);
+            const outcome = registeredValue(labels.outcome, event.status);
+            if (type && outcome) {
+                incrementMetric(this.options.metrics, 'bunny_inbox_event_total', 1, { type, outcome });
+                observeMetric(this.options.metrics, 'bunny_inbox_event_ms', waitedMs, { type, outcome });
+            }
+        });
+        this.traceSink().reportRuntimeEvent(event.targetSessionId, {
+            eventType: 'bunny.inbox_event',
+            payload: {
+                seq: event.seq,
+                type: event.type,
+                outcome: event.status,
+                attempts: event.attempts,
+                waited_ms: waitedMs,
+            },
+        });
+    }
+    /** A delivery of an inbox event failed and is tried again. */
+    inboxRetried(type) {
+        this.guard(() => {
+            const known = registeredValue(METRIC_DEFINITIONS.bunny_inbox_retry_total.labels.type, type);
+            if (known)
+                incrementMetric(this.options.metrics, 'bunny_inbox_retry_total', 1, { type: known });
+        });
+    }
+    /** How the wait for the Worker ended on one of the user's inputs, and how long it lasted. */
+    userInputTaken(kind, take, waitedMs) {
+        this.guard(() => {
+            const known = registeredValue(METRIC_DEFINITIONS.bunny_user_input_take_total.labels.kind, kind);
+            if (!known)
+                return;
+            incrementMetric(this.options.metrics, 'bunny_user_input_take_total', 1, {
+                kind: known,
+                take,
+            });
+            observeMetric(this.options.metrics, 'bunny_user_input_wait_ms', waitedMs, {
+                kind: known,
+                take,
+            });
+        });
+    }
+    /**
+     * From an entry receiving the user's input to the first word of the Turn it started, or was
+     * queued to run as, handed to the desktop.
+     */
+    userInputFirstWord(ms) {
+        observeMetric(this.options.metrics, 'bunny_user_input_first_word_ms', Math.max(0, ms), {});
+    }
+    /** An outbox record was written. */
+    outboxRecorded(kind) {
+        this.guard(() => {
+            const known = registeredValue(METRIC_DEFINITIONS.bunny_outbox_record_total.labels.kind, kind);
+            if (known)
+                incrementMetric(this.options.metrics, 'bunny_outbox_record_total', 1, { kind: known });
+        });
+    }
+    /** An outbox write gave up after its retries; its frame or event went on without it. */
+    outboxFallback(op, kind) {
+        this.guard(() => {
+            const labels = METRIC_DEFINITIONS.bunny_outbox_fallback_total.labels;
+            incrementMetric(this.options.metrics, 'bunny_outbox_fallback_total', 1, {
+                op,
+                kind: registeredValue(labels.kind, kind) ?? 'unknown',
+            });
+        });
+    }
+    /** An outlet of the outbox failed to hand a record over. */
+    dispatchFailed(outlet) {
+        incrementMetric(this.options.metrics, 'bunny_dispatch_failure_total', 1, {
+            outlet: DISPATCH_OUTLETS.get(outlet) ?? 'other',
         });
     }
     /**
@@ -172,10 +270,11 @@ export class BunnyTelemetry {
         }
     }
     /** The failure's one warn line; a log that fails still lets it be counted and reported. */
-    logFailure(input, code) {
+    logFailure(input, code, rawCode) {
         this.guard(() => this.logger.warn?.({
             scope: input.scope,
             code,
+            ...(rawCode !== undefined && rawCode !== code ? { code_raw: rawCode } : {}),
             ...(input.sessionId ? { session_id: input.sessionId } : {}),
             ...(input.turnId ? { turn_id: input.turnId } : {}),
             ...(input.taskId ? { task_id: input.taskId } : {}),

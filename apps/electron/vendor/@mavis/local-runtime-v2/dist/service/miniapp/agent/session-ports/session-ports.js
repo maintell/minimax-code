@@ -124,14 +124,7 @@ async function resolveRequestedModel(options, requested) {
  * variant, thinking and context window apply (`variant: ''` is thinking off and is kept).
  */
 async function resolveDefaultSessionModel(options) {
-    const config = options.modelConfig();
-    return resolveSelection(options, {
-        ...(config.defaultModelVariant === undefined ? {} : { variant: config.defaultModelVariant }),
-        ...(config.defaultModelThinking === undefined ? {} : { thinking: config.defaultModelThinking }),
-        ...(config.defaultModelContextWindow === undefined
-            ? {}
-            : { contextLimit: config.defaultModelContextWindow }),
-    });
+    return resolveSelection(options, {});
 }
 async function resolveSelection(options, requested) {
     try {

@@ -3,7 +3,7 @@ import path from 'node:path';
 import { createModelAccessFailoverPort } from './failover/pool-lease.js';
 import { FailoverPoolState } from './failover/pool-state.js';
 import { FailoverFileStateStore } from './failover/state-store.js';
-import { compareAndSetLocalModelContext, getConfig, removeLocalProviderConfig, updateLocalAdvisorSelection, updateLocalByokConfig, updateLocalModelSelection, } from '@mavis/config';
+import { compareAndSetLocalModelContext, getConfig, isBackgroundTelemetryDisabled, removeLocalProviderConfig, updateLocalAdvisorSelection, updateLocalByokConfig, updateLocalModelSelection, } from '@mavis/config';
 import { LocalModelCache } from './catalog/model-cache.js';
 import { isModelAccessProvider } from './model-access/projection.js';
 import { ProviderPresetCatalog } from './catalog/provider-presets/provider-presets.service.js';
@@ -42,6 +42,7 @@ export function initializeModelSystem(options) {
         dataDir: options.config.read().dataDir,
         previewSecret: process.env.PREVIEW_SECRET,
         lane: process.env.MAVIS_PLUGIN_CLOUD_LANE,
+        remoteRefreshEnabled: () => !isBackgroundTelemetryDisabled(options.config.read()),
     });
     const resolverAccess = options.resolverOptions?.modelAccess;
     // Only committed model-access entries contribute metadata; ordinary BYOK never does.

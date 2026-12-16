@@ -8,7 +8,7 @@ import { MINIAPP_LOOPBACK_HEALTH_PATH, MINIAPP_LOOPBACK_TOKEN_HEADER, hasMiniApp
 import { MINIAPP_AGENT_MAX_CONCURRENCY } from '../../agent/contracts.js';
 import { boundMiniAppRuntimeErrorText } from '../../errors.js';
 import { createMiniAppDeprecationReporter, createMiniAppHostConnectorRuntimeClient, } from '../host-connector/host-connector.js';
-import { agentClientError } from '../host-connector/host-connector-agent.js';
+import { agentClientError } from '../host-connector/agent/agent-codec.js';
 import { connectorNotGrantedClientError } from '../host-connector/host-connector-errors.js';
 import { toolClientError } from '../host-connector/host-connector-tool.js';
 const MAX_LOG_MESSAGE_LENGTH = 4 * 1024;

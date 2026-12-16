@@ -218,6 +218,11 @@ export class LocalFeishuChannelApi {
             mode: requestedMode === 'webhook' ? 'webhook' : 'websocket',
             registrationCreatorOpenId,
         });
+        // The binding is the only place an owner can be established: without one
+        // every inbound from this client is denied.
+        await this.claimOwner(record.clientId, registrationCreatorOpenId?.startsWith('ou_')
+            ? registrationCreatorOpenId
+            : readFirstString(body, ['ownerOpenId', 'owner_open_id']));
         // Plan §5.2: bind no longer starts its own transport unconditionally. A
         // staged / non-winner record (primary-family loser, or a candidate the
         // reconciler left disabled) must reach neither registry nor the WS start.
@@ -228,6 +233,20 @@ export class LocalFeishuChannelApi {
         this.registerClient(record);
         await this.onBindingChanged?.(record);
         return { record };
+    }
+    /**
+     * Record `ownerOpenId` as the channel owner of `clientName`. Returns false
+     * when there is no owner store or the id is not a Feishu `open_id`, in which
+     * case the client stays unclaimed and inbound fails closed.
+     */
+    async claimOwner(clientName, ownerOpenId) {
+        if (!this.ownerStore || !ownerOpenId?.startsWith('ou_')) {
+            logger.info({ scope: 'channel.owner', op: 'feishu_bind_owner', clientName, recorded: false }, 'Feishu bind recorded no channel owner; inbound stays denied until one is bound');
+            return false;
+        }
+        await this.ownerStore.setOwner(clientName, ownerOpenId, { source: 'feishu_registration' });
+        logger.info({ scope: 'channel.owner', op: 'feishu_bind_owner', clientName, recorded: true }, 'Feishu bind recorded the channel owner');
+        return true;
     }
     /**
      * The stored record that already owns `appId` for a different Agent, or

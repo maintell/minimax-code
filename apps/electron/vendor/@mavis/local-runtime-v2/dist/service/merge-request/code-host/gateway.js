@@ -1,10 +1,11 @@
 import { incrementMetric, observeMetric, } from '@mavis/shared/local-runtime-logging/metrics';
 import { emptyHostQueryResult, mergeHostQueryResults, } from './adapter.js';
-import { classifyCliFailure, CodeHostRequestError, parseIncludedResponse, } from './cli-runner.js';
+import { classifyCliFailure, CodeHostRequestError, parseBinaryIncludedResponse, parseIncludedResponse, } from './cli-runner.js';
 import { createGitHubAdapter } from './github.js';
 import { createGitLabAdapter } from './gitlab.js';
+import { parseGitLabUploadApiPath } from './review/gitlab-upload.js';
 import { CodeHostScheduler, ageMs } from './host-scheduler.js';
-import { classifyWellKnownHost, loginCommand } from './urls.js';
+import { classifyWellKnownHost, loginCommand, mergeRequestKey } from './urls.js';
 import { settleInBackground } from '../../../infra/async/settle.js';
 const REQUEST_TIMEOUT_MS = 15_000;
 /**
@@ -78,6 +79,34 @@ export class CodeHostGateway {
     async jobLog(ref, jobId, options = {}) {
         const full = options.full === true;
         return this.act(ref, `log:${ref.projectPath}:${jobId}:${full ? 'full' : 'tail'}`, (adapter, call) => adapter.jobLog(ref, jobId, call, full ? { full } : undefined), { cacheTtlMs: JOB_LOG_TTL_MS });
+    }
+    /**
+     * Automatic attachment read: runs on the background lane so slow images never
+     * delay manual comments or merges, respects the host's hourly budget and
+     * rate-limit backoff, shares concurrent reads of the same URL, and keeps no
+     * base64 payload in the runtime cache once answered (the UI holds its own
+     * byte-bounded Blob cache).
+     */
+    async upload(ref, url) {
+        const { platform, host } = ref;
+        if (platform === 'gitlab' && !parseGitLabUploadApiPath(ref, url)) {
+            throw new CodeHostRequestError('invalid', 'URL is not a GitLab Markdown upload on this host');
+        }
+        if (!(await this.readableWithoutAsking(host, platform))) {
+            incrementMetric(this.options.metrics, 'merge_request_cli_request_total', 1, {
+                platform,
+                purpose: 'refresh',
+                outcome: 'not_authenticated',
+            });
+            throw new CodeHostRequestError('not_authenticated', 'No CLI is logged in to this host');
+        }
+        const adapter = this.adapters[platform];
+        try {
+            return await this.scheduler.run(host, `upload:${mergeRequestKey(ref)}:${url}`, () => adapter.upload(ref, url, this.call(platform, 'refresh', host)), { cacheTtlMs: 0, priority: 'background' });
+        }
+        catch (error) {
+            throw this.observeFailure(platform, host, error);
+        }
     }
     /**
      * A user action on one host: a write, or a read the user asked for. It waits
@@ -348,10 +377,11 @@ export class CodeHostGateway {
             const result = await this.options.exec(cli, args, {
                 timeoutMs,
                 ...(callOptions.stdin !== undefined ? { stdin: callOptions.stdin } : {}),
+                ...(callOptions.binary ? { binary: true } : {}),
             });
             if (callOptions.raw)
                 return { result };
-            const response = callOptions.include ? parseIncludedResponse(result.stdout) : undefined;
+            const response = parseCallResponse(result, callOptions);
             const failure = classifyCliFailure(result, response, this.options.nowMs());
             this.recordRequest(platform, purpose, failure?.kind ?? 'ok', startedAtMs);
             if (failure)
@@ -369,5 +399,13 @@ export class CodeHostGateway {
             outcome,
         });
     }
+}
+function parseCallResponse(result, options) {
+    if (!options.include)
+        return undefined;
+    if (options.binary) {
+        return parseBinaryIncludedResponse(result.stdoutBytes ?? new Uint8Array(Buffer.from(result.stdout, 'latin1')));
+    }
+    return parseIncludedResponse(result.stdout);
 }
 //# sourceMappingURL=gateway.js.map

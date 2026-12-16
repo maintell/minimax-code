@@ -13,7 +13,6 @@ export function initializeBunnyWriteReview(options) {
     return createWriteReviewGate({
         ...(options.review ? { review: options.review } : {}),
         ...(options.scene === undefined ? {} : { scene: options.scene }),
-        ...(options.maxProbes === undefined ? {} : { maxProbes: options.maxProbes }),
         warn: options.warn ?? logReviewError,
         onDegraded: options.onDegraded ?? logDegradedWrite,
         onLateRefusal: options.onLateRefusal ?? logLateRefusal,
@@ -36,8 +35,8 @@ function logDegradedWrite(info) {
     logger.warn({ reason: info.reason, scene: info.scene, length: info.length }, 'bunny.write_review.degraded');
 }
 /**
- * A review port or the narrowing threw. The write still goes on (or stays refused) as the gate
- * decides, but the error itself must not vanish. Only its class name is logged: an error from
+ * A review port threw. The write still goes on (or stays refused) as the gate decides,
+ * but the error itself must not vanish. Only its class name is logged: an error from
  * a transport could in principle quote the request, and the request is the reviewed text.
  */
 function logReviewError(error) {

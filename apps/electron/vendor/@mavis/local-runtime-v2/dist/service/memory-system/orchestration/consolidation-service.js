@@ -466,9 +466,6 @@ export class MemoryConsolidationService {
         return (this.deps.nowMs ?? Date.now)();
     }
 }
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
 /** 整理 Agent 的输入；续跑时附上续跑标志，模型从草稿接着做。 */
 function consolidationInput(round, workDir, resumed, signal) {
     const { job, changes } = round;

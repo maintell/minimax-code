@@ -22,6 +22,7 @@ export function createExtensionTesting(driver) {
     /** The renderer/host stand-ins a test chose to supply. */
     const optionalFakes = (options) => ({
         ...(options.mcp ? { mcp: options.mcp } : {}),
+        ...(options.http ? { http: options.http } : {}),
         ...(options.agent ? { agent: options.agent } : {}),
         ...(options.model ? { model: options.model } : {}),
         ...(options.composer ? { composer: options.composer } : {}),

@@ -1,6 +1,5 @@
 import { Buffer } from 'node:buffer';
-import { and, asc, eq, inArray, sql } from 'drizzle-orm';
-import { messageRows, sessionAssets } from '../../../../infra/db/schema/messages.js';
+import { readInputNavigationLatestAssistantHead, readInputNavigationUserCandidateRows, readInputNavigationWindowAssets, readInputNavigationWindowDiffRowIds, } from '../repo/input-navigation/reader.js';
 import { SessionInputSummaryServiceError } from './errors.js';
 import { isNavigableUserInput, projectNavigationText, takeUnicodeCodePoints } from './text.js';
 const DEFAULT_LIMIT = 100;
@@ -26,170 +25,164 @@ export class SessionInputSummaryService {
             this.options.diffs.listSessionDiffs(input.sessionId),
         ]);
         return this.options.db.transaction((tx) => {
-            const snapshot = readSnapshot(tx, input.sessionId);
-            const summaries = buildSummaries(snapshot.messages, snapshot.assets, diffs);
-            const page = toPage(input.sessionId, summaries, pagination.limit, beforeRowId);
-            return withContentHeads(tx, input.sessionId, page);
+            const intervals = buildUserIntervals(readInputNavigationUserCandidateRows(tx, input.sessionId));
+            const anchors = intervals.flatMap((interval) => [interval.userInput, ...interval.steeredInputs].map((userInput) => ({ interval, userInput })));
+            const total = anchors.length;
+            const end = exclusiveEndIndex(anchors, beforeRowId);
+            const start = Math.max(0, end - pagination.limit);
+            const selected = anchors.slice(start, end);
+            const hasMore = start > 0;
+            if (selected.length === 0) {
+                return { summaries: [], total, hasMore };
+            }
+            const selectedIntervals = uniqueOrderedIntervals(selected);
+            const hydrated = hydrateIntervals(tx, input.sessionId, selectedIntervals, diffs);
+            return {
+                summaries: selected.map((anchor) => {
+                    const result = hydrated.get(anchor.interval);
+                    return {
+                        userInput: withoutRowId(anchor.userInput),
+                        ...(result?.assistantResponse ? { assistantResponse: result.assistantResponse } : {}),
+                        artifacts: result?.artifacts ?? [],
+                        fileChangeCount: result?.fileChangeCount ?? 0,
+                    };
+                }),
+                total,
+                hasMore,
+                ...(hasMore && selected[0]
+                    ? { nextCursor: encodeCursor(input.sessionId, selected[0].userInput.messageRowId) }
+                    : {}),
+            };
         });
     }
 }
-function readSnapshot(db, sessionId) {
-    return {
-        messages: db
-            .select({
-            id: messageRows.id,
-            messageId: messageRows.messageId,
-            role: messageRows.role,
-            source: messageRows.source,
-            createdAtMs: messageRows.createdAtMs,
-            // Interval boundaries need user text, but never tool payloads or assistant bodies.
-            dataJson: sql `CASE WHEN json_valid(${messageRows.dataJson}) THEN
-          CASE WHEN json_type(${messageRows.dataJson}) = 'object' THEN json_object(
-            'role', json_extract(${messageRows.dataJson}, '$.role'),
-            'source', json_extract(${messageRows.dataJson}, '$.source'),
-            'kind', json_extract(${messageRows.dataJson}, '$.kind'),
-            'displayKind', json_extract(${messageRows.dataJson}, '$.displayKind'),
-            'msg_content', CASE WHEN coalesce(nullif(${messageRows.role}, ''),
-              json_extract(${messageRows.dataJson}, '$.role')) = 'user'
-              THEN json_extract(${messageRows.dataJson}, '$.msg_content') END,
-            'msgContent', CASE WHEN coalesce(nullif(${messageRows.role}, ''),
-              json_extract(${messageRows.dataJson}, '$.role')) = 'user'
-              THEN json_extract(${messageRows.dataJson}, '$.msgContent') END
-          ) END END`,
-        })
-            .from(messageRows)
-            .where(eq(messageRows.sessionId, sessionId))
-            .orderBy(asc(messageRows.id))
-            .all(),
-        assets: db
-            .select({
-            messageRowId: messageRows.id,
-            messageId: sessionAssets.messageId,
-            messageCreatedAtMs: sessionAssets.messageCreatedAtMs,
-            assetIndex: sessionAssets.assetIndex,
-            assetKey: sessionAssets.assetKey,
-            sourceTag: sessionAssets.sourceTag,
-            path: sessionAssets.path,
-            name: sessionAssets.name,
-            assetType: sessionAssets.assetType,
-            dataJson: sessionAssets.dataJson,
-        })
-            .from(sessionAssets)
-            .innerJoin(messageRows, and(eq(messageRows.sessionId, sessionAssets.sessionId), eq(messageRows.messageId, sessionAssets.messageId)))
-            .where(eq(sessionAssets.sessionId, sessionId))
-            .orderBy(asc(messageRows.id), asc(sessionAssets.assetIndex), asc(sessionAssets.id))
-            .all(),
-    };
-}
-function withContentHeads(db, sessionId, page) {
-    const messageIds = page.summaries.flatMap((summary) => [
-        summary.userInput.msgId,
-        ...(summary.assistantResponse ? [summary.assistantResponse.msgId] : []),
-    ]);
-    if (messageIds.length === 0)
-        return page;
-    const rows = db
-        .select({
-        messageId: messageRows.messageId,
-        contentJson: sql `json_extract(${messageRows.dataJson}, '$.msg_content', '$.msgContent')`,
-    })
-        .from(messageRows)
-        .where(and(eq(messageRows.sessionId, sessionId), inArray(messageRows.messageId, messageIds)))
-        .all();
-    const contentHeads = new Map(rows.map((row) => {
-        const [snakeContent, camelContent] = JSON.parse(row.contentJson);
-        const content = snakeContent ?? camelContent;
-        const contentHead = takeUnicodeCodePoints(projectNavigationText({ msg_content: typeof content === 'string' ? content : '' }), CONTENT_HEAD_CODE_POINTS);
-        return [row.messageId, contentHead];
-    }));
-    const withHead = (head) => {
-        const contentHead = contentHeads.get(head.msgId);
-        return { ...head, ...(contentHead ? { contentHead } : {}) };
-    };
-    return {
-        ...page,
-        summaries: page.summaries.map((summary) => ({
-            ...summary,
-            userInput: withHead(summary.userInput),
-            ...(summary.assistantResponse
-                ? { assistantResponse: withHead(summary.assistantResponse) }
-                : {}),
-        })),
-    };
-}
-function buildSummaries(rows, assets, diffs) {
-    const assetsByRowId = groupByMessageRow(assets);
-    const filesByRowId = groupDiffFiles(rows, diffs);
-    const state = rows.reduce((currentState, row) => reduceMessageRow(currentState, row, assetsByRowId, filesByRowId), {
-        completed: [],
-    });
-    const all = state.current ? [...state.completed, state.current] : state.completed;
-    return all.flatMap(finishSummary);
-}
-function reduceMessageRow(state, row, assetsByRowId, filesByRowId) {
-    const message = parseMessage(row);
-    if (!message)
-        return state;
-    const navigable = isNavigableUserInput(message);
-    const continuesQuery = navigable && message.kind === 'steered_user' && state.current !== undefined;
-    if (continuesQuery)
-        state.current?.steeredInputs.push(messageHead(row));
-    const next = navigable && !continuesQuery
-        ? {
-            completed: state.current ? [...state.completed, state.current] : state.completed,
-            current: newMutableSummary(messageHead(row)),
+function buildUserIntervals(rows) {
+    const completed = [];
+    let current;
+    for (const row of rows) {
+        const message = parseMessage(row);
+        if (!message || !isNavigableUserInput(message))
+            continue;
+        const head = userMessageHead(row, message);
+        if (message.kind === 'steered_user' && current !== undefined) {
+            current.steeredInputs.push(head);
+            continue;
         }
-        : state;
-    if (!next.current)
-        return next;
-    if (message.role === 'assistant') {
-        updateAssistantBoundary(next.current, row, message);
+        if (current) {
+            current.endRowId = row.id;
+            completed.push(current);
+        }
+        current = {
+            startRowId: row.id,
+            userInput: head,
+            steeredInputs: [],
+        };
     }
-    assetsByRowId
-        .get(row.id)
-        ?.forEach((asset) => next.current?.artifactsByKey.set(asset.assetKey, asset));
-    filesByRowId.get(row.id)?.forEach((file) => next.current?.fileChangePaths.add(file));
-    return next;
+    if (current)
+        completed.push(current);
+    return completed;
 }
-function updateAssistantBoundary(summary, row, message) {
-    if (message.kind != null || message.displayKind != null)
-        return;
-    summary.assistantResponse = messageHead(row);
+function uniqueOrderedIntervals(selected) {
+    const result = [];
+    let previous;
+    for (const anchor of selected) {
+        if (anchor.interval !== previous) {
+            result.push(anchor.interval);
+            previous = anchor.interval;
+        }
+    }
+    return result;
 }
-function newMutableSummary(userInput) {
-    return {
-        userInput,
-        steeredInputs: [],
-        artifactsByKey: new Map(),
-        fileChangePaths: new Set(),
+function hydrateIntervals(db, sessionId, intervals, diffs) {
+    const firstInterval = intervals[0];
+    const lastInterval = intervals.at(-1);
+    if (!firstInterval || !lastInterval)
+        return new Map();
+    const window = {
+        startRowId: firstInterval.startRowId,
+        ...(lastInterval.endRowId !== undefined ? { endRowId: lastInterval.endRowId } : {}),
     };
+    const artifactsByInterval = groupWindowAssets(db, sessionId, intervals, window);
+    const diffMessageIds = [
+        ...new Set(diffs.flatMap((diff) => (diff.assistantMessageId ? [diff.assistantMessageId] : []))),
+    ];
+    const fileChangesByInterval = accumulateIntervalDiffs(intervals, diffs, readInputNavigationWindowDiffRowIds(db, sessionId, diffMessageIds, window));
+    const hydrated = new Map();
+    for (const interval of intervals) {
+        const assistantResponse = findLatestAssistantHead(db, sessionId, interval.startRowId, interval.endRowId);
+        const artifacts = [...(artifactsByInterval.get(interval)?.values() ?? [])]
+            .sort((left, right) => left.messageRowId - right.messageRowId || left.assetIndex - right.assetIndex)
+            .map(withoutAssetRowId);
+        hydrated.set(interval, {
+            ...(assistantResponse ? { assistantResponse } : {}),
+            artifacts,
+            fileChangeCount: fileChangesByInterval.get(interval)?.size ?? 0,
+        });
+    }
+    return hydrated;
 }
-function groupByMessageRow(assets) {
-    return assets.reduce((grouped, asset) => {
-        const existing = grouped.get(asset.messageRowId);
+function groupWindowAssets(db, sessionId, intervals, window) {
+    const grouped = new Map();
+    for (const asset of readInputNavigationWindowAssets(db, sessionId, window)) {
+        const interval = findIntervalForRowId(intervals, asset.messageRowId);
+        if (!interval)
+            continue;
+        const existing = grouped.get(interval);
         if (existing)
-            existing.push(asset);
+            existing.set(asset.assetKey, asset);
         else
-            grouped.set(asset.messageRowId, [asset]);
-        return grouped;
-    }, new Map());
+            grouped.set(interval, new Map([[asset.assetKey, asset]]));
+    }
+    return grouped;
 }
-function groupDiffFiles(rows, diffs) {
-    const rowIdByMessageId = new Map(rows.map((row) => [row.messageId, row.id]));
-    return diffs.reduce((grouped, diff) => {
+function accumulateIntervalDiffs(intervals, diffs, rowIdByMessageId) {
+    const grouped = new Map();
+    for (const diff of diffs) {
         const rowId = diff.assistantMessageId
             ? rowIdByMessageId.get(diff.assistantMessageId)
             : undefined;
-        if (rowId === undefined)
-            return grouped;
-        const paths = diff.filePaths.map((file) => file.trim()).filter(Boolean);
-        const existing = grouped.get(rowId);
-        if (existing)
-            existing.push(...paths);
-        else if (paths.length > 0)
-            grouped.set(rowId, paths);
-        return grouped;
-    }, new Map());
+        const interval = rowId === undefined ? undefined : findIntervalForRowId(intervals, rowId);
+        const paths = interval ? diff.filePaths.map((file) => file.trim()).filter(Boolean) : [];
+        if (!interval || paths.length === 0)
+            continue;
+        const set = grouped.get(interval) ?? new Set();
+        for (const path of paths)
+            set.add(path);
+        grouped.set(interval, set);
+    }
+    return grouped;
+}
+function findLatestAssistantHead(db, sessionId, startRowId, endRowId) {
+    const row = readInputNavigationLatestAssistantHead(db, sessionId, startRowId, endRowId);
+    if (!row)
+        return undefined;
+    const [snakeContent, camelContent] = JSON.parse(row.contentJson);
+    const contentHead = toContentHead(snakeContent ?? camelContent);
+    return {
+        msgId: row.messageId,
+        timestamp: row.createdAtMs,
+        ...(contentHead ? { contentHead } : {}),
+    };
+}
+function findIntervalForRowId(intervals, rowId) {
+    let low = 0;
+    let high = intervals.length - 1;
+    while (low <= high) {
+        const mid = (low + high) >> 1;
+        const interval = intervals[mid];
+        if (!interval)
+            return undefined;
+        if (rowId < interval.startRowId) {
+            high = mid - 1;
+        }
+        else if (interval.endRowId !== undefined && rowId >= interval.endRowId) {
+            low = mid + 1;
+        }
+        else {
+            return interval;
+        }
+    }
+    return undefined;
 }
 function parseMessage(row) {
     try {
@@ -211,54 +204,23 @@ function parseMessage(row) {
         return undefined;
     }
 }
-function messageHead(row) {
+function userMessageHead(row, message) {
+    const contentHead = toContentHead(message.msg_content ?? message.msgContent);
     return {
         messageRowId: row.id,
         msgId: row.messageId,
         timestamp: row.createdAtMs,
+        ...(contentHead ? { contentHead } : {}),
     };
 }
-function finishSummary(summary) {
-    // Every steer keeps its own navigation anchor and shares the query result.
-    const result = {
-        ...(summary.assistantResponse ? { assistantResponse: summary.assistantResponse } : {}),
-        artifacts: [...summary.artifactsByKey.values()].sort((left, right) => left.messageRowId - right.messageRowId || left.assetIndex - right.assetIndex),
-        fileChangeCount: summary.fileChangePaths.size,
-    };
-    return [summary.userInput, ...summary.steeredInputs].map((userInput) => ({
-        userInput,
-        ...result,
-    }));
+function toContentHead(content) {
+    return takeUnicodeCodePoints(projectNavigationText({ msg_content: typeof content === 'string' ? content : '' }), CONTENT_HEAD_CODE_POINTS);
 }
-function toPage(sessionId, summaries, limit, beforeRowId) {
-    const end = exclusiveEndIndex(summaries, beforeRowId);
-    const start = Math.max(0, end - limit);
-    const selected = summaries.slice(start, end);
-    const hasMore = start > 0;
-    return {
-        summaries: selected.map(toPublicSummary),
-        total: summaries.length,
-        hasMore,
-        ...(hasMore && selected[0]
-            ? { nextCursor: encodeCursor(sessionId, selected[0].userInput.messageRowId) }
-            : {}),
-    };
-}
-function exclusiveEndIndex(summaries, beforeRowId) {
+function exclusiveEndIndex(anchors, beforeRowId) {
     if (beforeRowId === undefined)
-        return summaries.length;
-    const found = summaries.findIndex((summary) => summary.userInput.messageRowId >= beforeRowId);
-    return found < 0 ? summaries.length : found;
-}
-function toPublicSummary(summary) {
-    return {
-        userInput: withoutRowId(summary.userInput),
-        ...(summary.assistantResponse
-            ? { assistantResponse: withoutRowId(summary.assistantResponse) }
-            : {}),
-        artifacts: summary.artifacts.map(withoutAssetRowId),
-        fileChangeCount: summary.fileChangeCount,
-    };
+        return anchors.length;
+    const found = anchors.findIndex((anchor) => anchor.userInput.messageRowId >= beforeRowId);
+    return found < 0 ? anchors.length : found;
 }
 function withoutAssetRowId(asset) {
     return {

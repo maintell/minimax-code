@@ -134,6 +134,7 @@ export async function runAdvisorConsultation(dependencies, request) {
         scope,
         material,
         systemPrompt: request.systemPrompt ?? toolSystemPrompt,
+        ...(request.closingNote ? { closingNote: request.closingNote } : {}),
     };
     const settlement = await withCallLimit(signal, dependencies.timeoutMs ?? ADVISOR_CALL_TIMEOUT_MS, (callSignal) => settleConsultation(dependencies, consultation, callSignal));
     const durationMs = Math.max(0, nowMs() - startedAtMs);
@@ -223,6 +224,7 @@ async function consultAdvisor(dependencies, consultation, signal) {
     const transcript = serializeAdvisorTranscript(material, {
         supportsImages: resolved.llm.model.input.includes('image'),
         budget: transcriptBudget(resolved.llm.model, systemPrompt),
+        ...(consultation.closingNote ? { closingNote: consultation.closingNote } : {}),
     });
     const settlement = await adviseOn({ dependencies, ctx, resolved, signal, systemPrompt }, transcript.content);
     return transcript.omittedMessages > 0
@@ -279,6 +281,7 @@ async function requestAdvice(input) {
     const stream = withLLMRetry(composeStreamFn(llm), {
         ...turn,
         scope: 'advisor',
+        ...(llm.callLifecycle ? { lifecycle: llm.callLifecycle } : {}),
         ...(usageRecorder ? { usageRecorder } : {}),
     });
     const thinkingLevel = llm.thinkingLevel;
@@ -371,6 +374,7 @@ export function consultationDetails(settlement, facts) {
             : {}),
         durationMs: facts.durationMs,
         inputTokens: usage ? count(usage.input) + count(usage.cacheRead) + count(usage.cacheWrite) : 0,
+        cacheReadTokens: usage ? count(usage.cacheRead) : 0,
         outputTokens: usage ? count(usage.output) : 0,
         outcome: settlement.outcome,
         ...(settlement.omittedMessages ? { omittedMessages: settlement.omittedMessages } : {}),

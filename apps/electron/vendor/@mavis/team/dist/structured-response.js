@@ -5,7 +5,6 @@
  * and provides retry prompt generation for validation failures.
  */
 import { z } from 'zod';
-// ─── JSON Extraction ────────────────────────────────────────────────
 /**
  * Extract the first valid JSON object/array from freeform LLM text.
  * Tries in order:
@@ -14,7 +13,6 @@ import { z } from 'zod';
  * 3. Raw trim + JSON.parse
  */
 export function extractJsonFromText(text) {
-    // Strategy 1: Markdown fenced code block
     const fenceMatch = text.match(/```(?:json)?\s*\n?([\s\S]*?)```/);
     if (fenceMatch) {
         try {
@@ -24,11 +22,9 @@ export function extractJsonFromText(text) {
             // Fenced content wasn't valid JSON — fall through
         }
     }
-    // Strategy 2: Bracket-matching scanner
     const bracketResult = scanForBalancedJson(text);
     if (bracketResult !== null)
         return bracketResult;
-    // Strategy 3: Raw trim + JSON.parse (entire text might be JSON)
     try {
         return JSON.parse(text.trim());
     }
@@ -89,7 +85,6 @@ function scanForBalancedJson(text) {
     }
     return null;
 }
-// ─── Structured Response Parsing ────────────────────────────────────
 /**
  * Parse and validate structured response from LLM output.
  * Returns validated data or an error description.
@@ -108,7 +103,6 @@ export function parseStructuredResponse(content, schema) {
         .join('\n');
     return { error: `Schema validation failed:\n${issues}`, raw: extracted };
 }
-// ─── Retry Prompt ───────────────────────────────────────────────────
 /**
  * Build a retry prompt when validation fails.
  * Includes the validation errors and asks the LLM to respond with JSON only.
@@ -133,7 +127,6 @@ export function buildRetryPrompt(originalPrompt, validationError, rawResponse) {
         'Just the raw JSON that matches the required schema.',
     ].join('\n');
 }
-// ─── Verifier-Specific Schema & Parser ──────────────────────────────
 export const VerifierVerdictSchema = z.object({
     passed: z.boolean(),
     reason: z.string().min(1),
@@ -158,7 +151,6 @@ export function parseVerifierResponse(content) {
     if (keywordResult.summary !== 'No explicit VERDICT found') {
         return keywordResult;
     }
-    // 2. No keyword found — try structured JSON extraction
     const result = parseStructuredResponse(content, VerifierVerdictSchema);
     if ('data' in result) {
         return {

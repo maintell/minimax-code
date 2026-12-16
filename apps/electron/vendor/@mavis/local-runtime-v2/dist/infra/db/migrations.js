@@ -11,6 +11,7 @@ import { migration as m0036 } from './migrations/cron/migration-0036-repair-cron
 import { migration as m0005 } from './migrations/plugin/migration-0005-adopt-plugin-state.js';
 import { migration as m0050 } from './migrations/plugin/migration-0050-create-plugin-miniapp-permission.js';
 import { migration as m0068 } from './migrations/plugin/migration-0068-create-extension-preview-consents.js';
+import { migration as m0076 } from './migrations/plugin/migration-0076-create-plugin-miniapp-grant.js';
 import { migration as m0051 } from './migrations/goal/migration-0051-add-goal-cache-write-unreported.js';
 import { migration as m0075 } from './migrations/share/migration-0075-create-share-installation.js';
 import { migration as m0023 } from './migrations/miniapp/migration-0023-create-miniapp-state.js';
@@ -135,5 +136,6 @@ export const ALL_MIGRATIONS = [
     m0073,
     m0074,
     m0075,
+    m0076,
 ];
 //# sourceMappingURL=migrations.js.map

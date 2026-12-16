@@ -1,0 +1,408 @@
+/**
+ * Report batches out of Bunny's inbox (event-driven spec 2.12, 3.5): a report written as a
+ * `turn_ended` event joins the batch collecting for its coordinator, and the inbox processor
+ * hands every waiting report for one coordinator over as a Turn of its own.
+ */
+import { ConversationTurnRejectedError } from '@mavis/conversation-contract';
+import { stoppedByRestart, } from '../../session-system/index.js';
+import { sameOrigin } from '../state/origin-routing.js';
+import { canReport, holdOf, newestPerTask, readReportPayload, sameAssignment, } from './report-events.js';
+/** Reports collect this long before they go out (2.12). */
+const REPORT_BEAT_MS = 2000;
+/** A coordinator gets at most this many report Turns within {@link REPORT_RATE_WINDOW_MS}. */
+const MAX_REPORT_TURNS_PER_WINDOW = 3;
+const REPORT_RATE_WINDOW_MS = 60_000;
+/**
+ * Report events remembered as handed to a Turn while the inbox still reads them open: how many at
+ * most, and for how long. The memo only bridges the window between the Turn taking the batch and
+ * the inbox recording its outcome, so it must expire: an inbox row whose outcome it could not
+ * record stays open, and a memo that never expired would keep it out of every later batch for the
+ * rest of the process, which is a report the user never sees.
+ */
+const MAX_HANDED = 256;
+const HANDED_TTL_MS = 120_000;
+export class ReportBatchDelivery {
+    deps;
+    /**
+     * When each coordinator last got report Turns, for the three-a-minute limit. Process memory,
+     * like the batches it replaced.
+     */
+    deliveries = new Map();
+    /**
+     * Events whose batch a Turn already took, and when. The inbox ends them only once their batch
+     * returns, so until then they still read open, though they no longer wait to reach the
+     * coordinator. Each entry expires ({@link HANDED_TTL_MS}): the memo is about one window, not a
+     * permanent verdict on the row.
+     */
+    handed = new Map();
+    constructor(deps) {
+        this.deps = deps;
+    }
+    /**
+     * Writes a report event; true when a new one was written. One still open is read again; the
+     * backstop's retry (4.2) also takes it up again when it waits for its assigner to go idle.
+     */
+    write(written, dedupeKey, backstop = false) {
+        // A report joins the batch collecting for its coordinator and goes out with it: the beat runs
+        // from the batch's first report, as the in-memory batch's one timer did; with none collecting
+        // it starts one. A retry goes not before its refusal cool-down ends (4.2).
+        const collecting = this.deps.options.inbox.collectingUntil({
+            type: 'turn_ended',
+            targetSessionId: written.targetSessionId,
+        });
+        const notBeforeMs = Math.max(collecting ?? this.deps.options.nowMs() + REPORT_BEAT_MS, holdOf(written.payload));
+        const event = { ...written, notBeforeMs };
+        if (this.deps.options.inbox.append({ ...event, dedupeKey }))
+            return true;
+        const existing = this.deps.options.inbox.find(dedupeKey);
+        if (existing && (existing.status === 'pending' || existing.status === 'claimed')) {
+            // The same round reported again while its row waits (a later Turn failing with the same
+            // first line): the row now says what this Turn says, so the delivery that goes out is this
+            // Turn's, not the one written first. Its due time stays: it is the same batch.
+            this.deps.options.inbox.replaceOpenPayload(dedupeKey, event.payload);
+            if (backstop)
+                this.deps.options.inbox.retryWaiting({ dedupeKey });
+            else
+                this.deps.options.inbox.recheck(existing.targetSessionId);
+            return false;
+        }
+        // Its earlier report ended and the task reports it again (a review retried after a
+        // restart): that is a delivery of its own.
+        return Boolean(this.deps.options.inbox.append({
+            ...event,
+            dedupeKey: `${dedupeKey}:${this.deps.options.nowMs()}`,
+        }));
+    }
+    /** The open events still waiting to reach the coordinator: none a Turn already took. */
+    waiting(events) {
+        this.expireHanded();
+        return events.filter((event) => !this.handed.has(event.seq));
+    }
+    /**
+     * The event as the inbox holds it now: a later round under the same key may have replaced its
+     * payload after the Worker read and claimed the row.
+     */
+    currentEvent(event) {
+        try {
+            const latest = this.deps.options.inbox.find(event.dedupeKey);
+            return latest?.seq === event.seq ? latest : event;
+        }
+        catch {
+            return event;
+        }
+    }
+    /**
+     * Startup recovery for a report batch whose receiving coordinator Turn was interrupted (e.g. app
+     * restart or error) after the original inbox row had already been marked done (arch doc 4.1).
+     * Writes one replacement `turn_ended` event with `deliveryInterrupted: true` under a
+     * deterministic dedupe key so the coordinator hears the report once without re-running the
+     * original event or looping across repeated restarts.
+     */
+    async recoverInterruptedDelivery(session, assignment) {
+        if (!assignment.lastReportedKey || assignment.completion || assignment.reviewError) {
+            return false;
+        }
+        const candidate = this.interruptedDeliveryCandidate(session.sessionId, assignment.lastReportedKey);
+        if (!candidate)
+            return false;
+        const taskLast = await this.deps.options.facts.lastTurn(session.sessionId);
+        if (taskLast && taskLast.turnId !== candidate.taskTurnId)
+            return false;
+        if (!(await this.wasCoordinatorTurnInterrupted(candidate.coordinatorId, candidate.turnId))) {
+            return false;
+        }
+        const basePayload = Object.fromEntries(Object.entries(candidate.event.payload).filter(([key]) => key !== 'deliveredToSessionId' && key !== 'deliveredToTurnId' && key !== 'holdUntilMs'));
+        const dedupeKey = `delivery_interrupted:${candidate.coordinatorId}:${candidate.turnId}:${candidate.reportKey}`;
+        this.deps.options.inbox.append({
+            type: 'turn_ended',
+            producer: 'worker',
+            targetSessionId: candidate.event.targetSessionId,
+            taskSessionId: session.sessionId,
+            dedupeKey,
+            payload: { ...basePayload, interrupted: true, deliveryInterrupted: true },
+            notBeforeMs: this.deps.options.nowMs(),
+        });
+        return true;
+    }
+    interruptedDeliveryCandidate(sessionId, lastReportedKey) {
+        const event = this.deps.options.inbox.latestDoneForTask?.({
+            type: 'turn_ended',
+            taskSessionId: sessionId,
+            dedupeKeyPrefix: `turn_ended:${sessionId}`,
+        });
+        const payload = event ? readReportPayload(event.payload) : undefined;
+        if (!event || !payload || payload.key !== lastReportedKey)
+            return undefined;
+        if (payload.deliveryInterrupted || !payload.deliveredToSessionId || !payload.deliveredToTurnId)
+            return undefined;
+        return {
+            event,
+            coordinatorId: payload.deliveredToSessionId,
+            turnId: payload.deliveredToTurnId,
+            taskTurnId: payload.turnId,
+            reportKey: payload.key,
+        };
+    }
+    async wasCoordinatorTurnInterrupted(coordinatorId, turnId) {
+        const coordinator = await this.deps.options.sessions.get(coordinatorId);
+        if (!coordinator || coordinator.status === 'started')
+            return false;
+        const coordLast = await this.deps.options.facts.lastTurn(coordinator.sessionId);
+        if (coordLast?.turnId !== turnId)
+            return false;
+        return stoppedByRestart(coordinator) || coordLast.state === 'failed';
+    }
+    /**
+     * Whether `payload` still speaks for the task's current unreported round, without recording an
+     * audit event: shared by off-chain review deferral and batch delivery so both decide alike.
+     */
+    async stillCurrent(sessionId, payload) {
+        return (await this.checkCurrent(sessionId, payload)).kind === 'current';
+    }
+    /** Drops the memos older than the window: the inbox either recorded those outcomes by now or
+     * the row is due again. */
+    expireHanded() {
+        const nowMs = this.deps.options.nowMs();
+        for (const [seq, handedAtMs] of this.handed)
+            if (nowMs - handedAtMs >= HANDED_TTL_MS)
+                this.handed.delete(seq);
+    }
+    /** Where the batch belongs now: the assigner's current main conversation when it moved. */
+    async redirectTarget(target, reports, session) {
+        const rootAssignment = reports.find((pending) => pending.assignment.assignerWasRoot)?.assignment;
+        const currentTarget = rootAssignment
+            ? await this.deps.options.agents.currentRoot(rootAssignment.assignerAgentName)
+            : await this.deps.currentTarget(session);
+        return currentTarget === target ? undefined : currentTarget;
+    }
+    /**
+     * The inbox processor of `turn_ended`: every waiting report for one coordinator, once the
+     * first of them is due. The rules of 2.12 hold here: a batch collects for two seconds, a
+     * coordinator gets at most three report Turns a minute, a busy coordinator is never interrupted
+     * (its reports wait for its Turn to end), and one Turn answers one IM chat.
+     */
+    async deliverReports(rawEvents) {
+        const events = rawEvents.map((event) => this.currentEvent(event));
+        const outcomes = new Map();
+        const answer = () => events.map((event) => outcomes.get(event.seq) ?? { kind: 'wait' });
+        const every = (outcome) => events.map(() => outcome);
+        const nowMs = this.deps.options.nowMs();
+        const target = events[0].targetSessionId;
+        const notYet = this.reportsNotYet(events, target, nowMs);
+        if (notYet)
+            return every(notYet);
+        const targetSession = await this.deps.options.sessions.get(target);
+        if (!targetSession)
+            return every({ kind: 'wait' });
+        const { current, stale } = await this.currentReports(events);
+        for (const event of stale)
+            outcomes.set(event.seq, this.staleOutcome(event, nowMs));
+        if (!current.length)
+            return answer();
+        const moved = await this.redirectTarget(target, current, targetSession);
+        if (moved) {
+            this.carryDeliveries(target, moved);
+            return events.map((event) => outcomes.get(event.seq) ?? { kind: 'retarget', sessionId: moved });
+        }
+        // A busy assigner is never interrupted: its reports wait for that Turn to end and
+        // go out on its terminal event or settlement (3.3).
+        if (targetSession.status === 'started')
+            return answer();
+        const items = sameOrigin(current);
+        // Reports from other chats go out once this Turn has ended, after the next beat.
+        for (const pending of current)
+            if (!items.includes(pending))
+                outcomes.set(pending.seq, { kind: 'later', atMs: nowMs + REPORT_BEAT_MS });
+        for (const [seq, outcome] of await this.sendReports(target, items, nowMs))
+            outcomes.set(seq, outcome);
+        return answer();
+    }
+    /** The batch keeps its delivery history where the coordinator moved, as before. */
+    carryDeliveries(target, moved) {
+        if (!this.deliveries.has(moved))
+            this.deliveries.set(moved, this.deliveries.get(target) ?? []);
+    }
+    /**
+     * Why a batch cannot go now, or undefined: a review retry holds it until its refusal
+     * cool-down ran out, and a coordinator gets at most three report Turns a minute.
+     */
+    reportsNotYet(events, target, nowMs) {
+        const holdUntil = Math.max(0, ...events.map((event) => holdOf(event.payload)));
+        if (holdUntil > nowMs)
+            return { kind: 'later', atMs: holdUntil };
+        const recent = (this.deliveries.get(target) ?? []).filter((atMs) => atMs > nowMs - REPORT_RATE_WINDOW_MS);
+        this.deliveries.set(target, recent);
+        const oldest = recent[0];
+        if (recent.length < MAX_REPORT_TURNS_PER_WINDOW || oldest === undefined)
+            return undefined;
+        return {
+            kind: 'later',
+            atMs: Math.max(nowMs + REPORT_BEAT_MS, oldest + REPORT_RATE_WINDOW_MS),
+        };
+    }
+    /**
+     * The reports are a Turn of their own, never sent through the visible Session queue. An
+     * assigner that cannot take them now keeps them until its next terminal event; one compacting
+     * is tried again after the beat. A batch is done as soon as its submit names its Turn: the
+     * delivery never waits for that Turn to start or end (spec 3.5).
+     */
+    async sendReports(target, items, nowMs) {
+        const outcomes = new Map();
+        const delivery = await this.deliver(target, items);
+        if (delivery.kind === 'compacting')
+            for (const pending of items)
+                outcomes.set(pending.seq, { kind: 'later', atMs: nowMs + REPORT_BEAT_MS });
+        if (delivery.kind !== 'delivered')
+            return outcomes;
+        this.deliveries.set(target, [...(this.deliveries.get(target) ?? []), nowMs]);
+        for (const pending of items)
+            await this.handedOver(pending, target, delivery.turnId, outcomes);
+        return outcomes;
+    }
+    async handedOver(pending, target, turnId, outcomes) {
+        this.expireHanded();
+        this.handed.delete(pending.seq);
+        this.handed.set(pending.seq, this.deps.options.nowMs());
+        const oldest = this.handed.keys().next().value;
+        if (this.handed.size > MAX_HANDED && oldest !== undefined)
+            this.handed.delete(oldest);
+        // Record which coordinator Turn accepted this report before the row ends done, so startup
+        // recovery can detect if that Turn was interrupted and redeliver once (arch doc 4.1).
+        try {
+            this.deps.options.inbox.replaceOpenPayload(pending.dedupeKey, {
+                ...pending.rawPayload,
+                deliveredToSessionId: target,
+                deliveredToTurnId: turnId,
+            });
+        }
+        catch {
+            // Best-effort metadata; never block acknowledgement on a store write failure.
+        }
+        // The batch is already delivered: one failed acknowledgement must not hold the rest.
+        try {
+            await this.deps.acknowledge(pending, target, turnId);
+        }
+        catch (error) {
+            this.deps.options.logger.warn({ error: error instanceof Error ? error.message : String(error), target }, 'Assignment report acknowledgement failed');
+        }
+        outcomes.set(pending.seq, { kind: 'done' });
+    }
+    async deliver(target, items) {
+        try {
+            const result = await this.deps.options.conversation.ingress.submit({
+                sessionId: target,
+                source: 'communication',
+                allowQueue: false,
+                message: this.deps.message(items),
+            });
+            if ('accepted' in result && result.accepted === false)
+                return { kind: 'held' };
+            return 'turnId' in result ? { kind: 'delivered', turnId: result.turnId } : { kind: 'held' };
+        }
+        catch (error) {
+            if (!(error instanceof ConversationTurnRejectedError))
+                throw error;
+            return { kind: error.reason === 'compaction-active' ? 'compacting' : 'held' };
+        }
+    }
+    /** A row rewritten while this pass ran carries a newer Turn's report and is tried again. */
+    staleOutcome(event, nowMs) {
+        return this.currentEvent(event).payload['turnId'] !== event.payload['turnId']
+            ? { kind: 'later', atMs: nowMs }
+            : { kind: 'skipped', reason: 'superseded' };
+    }
+    /**
+     * The reports still current, read back from their events: one per task, its newest; a task
+     * that moved on (cancelled, taken over, sent again, already reported) makes its event stale.
+     */
+    async currentReports(events) {
+        const current = [];
+        const { newest, stale } = newestPerTask(events);
+        for (const [sessionId, rawEvent] of newest) {
+            const resolved = await this.resolveCurrentReport(sessionId, this.currentEvent(rawEvent));
+            if (resolved.report)
+                current.push(resolved.report);
+            else
+                stale.push(resolved.checked);
+        }
+        current.sort((left, right) => left.seq - right.seq);
+        return { current, stale };
+    }
+    /** The report an event still stands for, refreshing once if a newer round rewrote it mid-flight. */
+    async resolveCurrentReport(sessionId, initial) {
+        const first = await this.evaluateEvent(sessionId, initial);
+        const refreshed = first.status.kind === 'superseded' ? this.currentEvent(initial) : initial;
+        const outcome = refreshed.payload['turnId'] !== initial.payload['turnId']
+            ? await this.evaluateEvent(sessionId, refreshed)
+            : first;
+        if (outcome.payload && outcome.status.kind === 'superseded') {
+            await this.recordReportDropped(sessionId, outcome.payload, outcome.status.latestTurnId);
+        }
+        if (!outcome.payload || outcome.status.kind !== 'current')
+            return { checked: outcome.event };
+        return {
+            report: await this.buildQueuedReport(sessionId, outcome.event, outcome.status.task, outcome.payload),
+            checked: outcome.event,
+        };
+    }
+    async evaluateEvent(sessionId, event) {
+        const payload = this.readablePayload(sessionId, event);
+        if (!payload)
+            return { event, payload: undefined, status: { kind: 'stale' } };
+        return { event, payload, status: await this.checkCurrent(sessionId, payload) };
+    }
+    readablePayload(sessionId, event) {
+        const payload = readReportPayload(event.payload);
+        if (payload)
+            return payload;
+        // A payload this version cannot read is a report the coordinator would never hear about.
+        this.deps.options.logger.warn({ seq: event.seq, taskSessionId: sessionId }, 'Report event payload is unreadable; the report stays out of this batch');
+        return undefined;
+    }
+    async buildQueuedReport(sessionId, event, task, payload) {
+        const pending = await this.deps.makePending(task.session, task.assignment, {
+            sessionId,
+            turnId: payload.turnId,
+            state: payload.state,
+            key: payload.key,
+            ...(payload.detail ? { detail: payload.detail } : {}),
+            ...(payload.interrupted ? { interrupted: payload.interrupted } : {}),
+        }, payload.initiator);
+        return { ...pending, seq: event.seq, dedupeKey: event.dedupeKey, rawPayload: event.payload };
+    }
+    async checkCurrent(sessionId, payload) {
+        if (payload.turnId) {
+            const latest = await this.deps.options.facts.latestTurn?.(sessionId);
+            if (latest && latest.turnId !== payload.turnId) {
+                return { kind: 'superseded', latestTurnId: latest.turnId };
+            }
+        }
+        const task = await this.deps.reportable(sessionId);
+        const active = canReport(task, {
+            key: payload.key,
+            reported: this.deps.reported,
+            initiator: payload.initiator,
+            state: payload.state,
+            alreadyPending: true,
+            ...(payload.deliveryInterrupted ? { deliveryInterrupted: true } : {}),
+        }) && sameAssignment(task.assignment, payload);
+        return active ? { kind: 'current', task } : { kind: 'stale' };
+    }
+    async recordReportDropped(sessionId, payload, latestTurnId) {
+        try {
+            await this.deps.options.tasks.appendEvent(sessionId, {
+                type: 'task.report_dropped',
+                payload: {
+                    turnId: payload.turnId,
+                    latestTurnId,
+                    state: payload.state,
+                },
+                dedupeKey: `report_dropped:${payload.key}:${latestTurnId}`,
+            });
+        }
+        catch {
+            // Best-effort history audit; never block report delivery on event write.
+        }
+    }
+}
+//# sourceMappingURL=report-delivery.js.map

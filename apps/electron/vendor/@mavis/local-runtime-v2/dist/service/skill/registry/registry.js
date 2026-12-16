@@ -79,7 +79,11 @@ export function createLocalSkillRegistryProvider(configGetter, rootsGetter, diag
     }
     async function resolveSkillHandle(input) {
         if (input.locationUri && !input.excludeAgentResources && !input.expectedAgentInstanceId) {
-            return getHandleForLocationUri(input.locationUri);
+            const cached = await getHandleForLocationUri(input.locationUri);
+            if (cached)
+                return cached;
+            if (!input.workspaceDir)
+                return undefined;
         }
         const handle = await getHandleForAgent(input);
         if (input.locationUri &&

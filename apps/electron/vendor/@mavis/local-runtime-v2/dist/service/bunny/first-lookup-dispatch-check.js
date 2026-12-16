@@ -1,3 +1,4 @@
+import { isBunnyEnglishLocale } from '@mavis/shared/bunny-task-report';
 import { BUNNY_AGENT_NAME } from './contracts.js';
 import { isBunnyRoundCountedCall } from './round-budget.js';
 /**
@@ -74,6 +75,20 @@ function isSurveyScript(script) {
  * @internal Exported only for focused tests.
  */
 export function bunnyFirstLookupRefusal(kind, skillName) {
+    if (isBunnyEnglishLocale()) {
+        if (kind === 'deliverable') {
+            return [
+                `This call was not executed: the first step of this turn attempted to load a deliverable-producing skill${skillName ? ` (${skillName})` : ''}.`,
+                'Per <dispatch>, dispatch a task directly with assignment_create to produce deliverables: put the user requirements, constraints, and completion criteria in the brief so the task loads this skill and completes the deliverable.',
+                'If the user is only asking what this skill can do without requesting an actual deliverable, proceed directly: this check blocks at most once per turn, and subsequent calls will go through.',
+            ].join('\n');
+        }
+        return [
+            'This call was not executed: the first step of this turn is a multi-source check across time windows or historical states (querying by dates, merged records, tags, or releases).',
+            'Per <dispatch>, dispatch a task directly with assignment_create for this kind of check: put the scope, sources, time window, and expected output format in the brief instead of surveying first yourself.',
+            'If the user only needs a single ready fact answerable in one or two reads, proceed directly: this check blocks at most once per turn, and subsequent calls will go through.',
+        ].join('\n');
+    }
     if (kind === 'deliverable') {
         return [
             `这次调用没有执行：本轮第一步是加载制作交付物的 skill${skillName ? `（${skillName}）` : ''}。`,

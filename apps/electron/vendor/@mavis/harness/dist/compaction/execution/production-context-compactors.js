@@ -1,7 +1,6 @@
 import { isValidCompactionTriggerSetting } from '@mavis/context-manager';
 import { AutomaticContextCompactor } from '../automatic-context-compactor.js';
 import { LocalContextCompactor } from '../local-context-compactor.js';
-/** Builds the automatic and manual context compactors of one run. */
 export function createContextCompactors(input) {
     return {
         automatic: new AutomaticContextCompactor(input.contextUsageAnchor, input.checkpointState, input.logger, {

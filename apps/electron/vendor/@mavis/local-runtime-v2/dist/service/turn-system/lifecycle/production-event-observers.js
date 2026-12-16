@@ -6,7 +6,21 @@ export function createSessionLLMRetryEventObserver(publish) {
             return;
         publish({
             type: 'session.llm_retry',
-            payload: { schemaVersion: 1, ...event, scope: event.scope },
+            payload: {
+                schemaVersion: 1,
+                sessionId: event.sessionId,
+                turnId: event.turnId,
+                callId: event.callId,
+                scope: event.scope,
+                status: event.status,
+                retryAttempt: event.retryAttempt,
+                maxRetries: event.maxRetries,
+                requestAttempt: event.requestAttempt,
+                ...(event.delayMs === undefined ? {} : { delayMs: event.delayMs }),
+                ...(event.nextRetryAtMs === undefined ? {} : { nextRetryAtMs: event.nextRetryAtMs }),
+                ...(event.waitingFor ? { waitingFor: event.waitingFor } : {}),
+                ...(event.error ? { error: event.error } : {}),
+            },
         });
     };
 }

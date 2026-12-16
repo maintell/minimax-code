@@ -345,7 +345,7 @@ export class WorkingStateService {
             cancel = this.timer(COMPACTOR_REVIEW_DEADLINE_MS, resolve);
         });
         try {
-            return await gate.checkAll(texts, { locate: false, until, onLateRefusal });
+            return await gate.checkAll(texts, { until, onLateRefusal });
         }
         finally {
             cancel();

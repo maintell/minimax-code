@@ -1,7 +1,7 @@
 import { LocalImConnectionError, } from '../im-connection-types.js';
 export function readBindingData(document, nowMs) {
-    const rawConnections = requireNewEntityMap(document, 'connections');
-    const rawBindings = requireNewEntityMap(document, 'physicalBindings');
+    const rawConnections = readImEntityMap(document, 'connections');
+    const rawBindings = readImEntityMap(document, 'physicalBindings');
     const connections = new Map();
     for (const [key, value] of Object.entries(rawConnections)) {
         const connection = normalizeConnection(key, value, nowMs);
@@ -21,24 +21,53 @@ export function readBindingData(document, nowMs) {
 }
 export function writeBindingData(document, data) {
     document.schemaVersion = Math.max(numberValue(document.schemaVersion) ?? 0, 3);
-    const rawConnections = requireNewEntityMap(document, 'connections');
-    const rawBindings = requireNewEntityMap(document, 'physicalBindings');
-    document.connections = Object.fromEntries([...data.connections.values()]
+    const rawConnections = readImEntityMap(document, 'connections');
+    const rawBindings = readImEntityMap(document, 'physicalBindings');
+    const connections = Object.fromEntries([...data.connections.values()]
         .sort((left, right) => left.connectionId.localeCompare(right.connectionId))
         .map((connection) => {
         const previous = { ...asRecord(rawConnections[connection.connectionId]) };
         delete previous.pendingLegacyRouteKeys;
         return [connection.connectionId, { ...previous, ...serializeConnection(connection) }];
     }));
-    document.physicalBindings = Object.fromEntries([...data.physicalBindings.values()]
+    const bindings = Object.fromEntries([...data.physicalBindings.values()]
         .sort((left, right) => left.bindingId.localeCompare(right.bindingId))
         .map((binding) => [
         binding.bindingId,
         { ...asRecord(rawBindings[binding.bindingId]), ...serializeBinding(binding) },
     ]));
+    writeImEntityMap(document, 'connections', connections);
+    writeImEntityMap(document, 'physicalBindings', bindings);
+}
+// Older runtimes decode every row in the shared maps before filtering by
+// platform. Keep QQ in an extension they can preserve without decoding it.
+export function readImEntityMap(document, section) {
+    const base = requireNewEntityMap(document, section);
+    return { ...base, ...requireNewEntityMap(requireNewEntityMap(document, 'qqIm'), section) };
+}
+export function writeImEntityMap(document, section, values) {
+    const entries = Object.entries(values);
+    const qq = requireNewEntityMap(document, 'qqIm');
+    const isQQ = ([, value]) => asRecord(value).channel === 'qq';
+    const shared = entries.filter((entry) => !isQQ(entry));
+    const qqEntries = entries.filter(isQQ);
+    if (shared.length || section !== 'legacyImMigrationTombstones') {
+        document[section] = Object.fromEntries(shared);
+    }
+    else {
+        delete document[section];
+    }
+    if (qqEntries.length)
+        qq[section] = Object.fromEntries(qqEntries);
+    else
+        delete qq[section];
+    if (Object.keys(qq).length)
+        document.qqIm = qq;
+    else
+        delete document.qqIm;
 }
 export function isChannel(value) {
-    return value === 'feishu' || value === 'telegram' || value === 'wechat';
+    return value === 'feishu' || value === 'telegram' || value === 'wechat' || value === 'qq';
 }
 export function invalidImStorage(section, key) {
     return new LocalImConnectionError(409, 'CHANNEL_IM_STORAGE_INVALID', `Channel IM storage contains an invalid ${section}${key ? ` entry: ${key}` : ' section'}.`);

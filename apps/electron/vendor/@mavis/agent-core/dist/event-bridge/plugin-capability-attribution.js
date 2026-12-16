@@ -13,7 +13,8 @@ export function attachPluginCapabilityAttribution(tools, index) {
     return tools.map((tool) => {
         const name = tool.def.name;
         const relevant = index.directTools.has(name) ||
-            (name === 'mcp_invoke' && index.deferredTools.size > 0) ||
+            (name === 'mcp_invoke' &&
+                (index.deferredTools.size > 0 || (index.hostReferences?.size ?? 0) > 0)) ||
             (name === 'skill' && index.skills.size > 0) ||
             (name === 'bash' && (index.appProviders?.size ?? 0) > 0);
         return relevant ? { ...tool, toolCallProvenanceResolver: resolver } : tool;
@@ -46,7 +47,10 @@ function resolvePluginCapabilityAttribution(index, input) {
     }
     if (input.toolName === 'mcp_invoke') {
         const target = optionalString(input.args?.tool_name);
-        return target ? copy(index.deferredTools.get(target)) : undefined;
+        if (target)
+            return copy(index.deferredTools.get(target));
+        const reference = optionalString(input.args?.tool_ref);
+        return reference ? copy(index.hostReferences?.get(reference)) : undefined;
     }
     if (input.toolName === 'skill') {
         if (input.phase !== 'end' || input.isError === true || !isSuccessfulPluginSkill(input.result)) {

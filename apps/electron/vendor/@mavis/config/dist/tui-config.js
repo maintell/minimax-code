@@ -1,4 +1,3 @@
-// ── TUI presentation ─────────────────────────────────────────────
 // ── TUI config parsing ──────────────────────────────────────────
 /**
  * Parses TUI presentation settings.

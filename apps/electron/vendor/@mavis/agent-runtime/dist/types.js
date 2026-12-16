@@ -14,7 +14,6 @@
  * `onTurnEndHook`，但 agent-runtime 单一写入语义明确的新字段——见 `registry.ts`
  * 的 `HOOK_MAPPINGS`。
  */
-// ─────────────────────────── Hook / event names ───────────────────────
 export const HOOK_NAMES = [
     'turn_start',
     'turn_end',

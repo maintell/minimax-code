@@ -44,8 +44,8 @@ const ABANDON_AFTER_MS = 7 * 24 * 60 * 60000;
 const PERMANENT_REJECTION_CODES = new Set([400, 404, 1406010011]);
 /** 回填请求的总超时；超时按网络错误重试。 */
 const REPORT_TIMEOUT_MS = 30000;
-/** 上传日志包的总超时（含取预签名地址），放得比较宽，超时按失败重试。 */
-const UPLOAD_TIMEOUT_MS = 15 * 60000;
+/** 上传日志包的总超时（含取预签名地址）；最大 4GiB 诊断包留足 45 分钟，超时按失败重试。 */
+const UPLOAD_TIMEOUT_MS = 45 * 60000;
 /**
  * 看门狗比请求自己的超时多等这么久。到点请求还没结束，说明取消没生效（曾经出现过上传卡住 3 小时、
  * 处理锁一直不放），就不再等，按这次失败处理。
@@ -67,11 +67,10 @@ function currentUserId() {
     const userId = userInfo.realUserID || userInfo.userID;
     return typeof userId === 'string' && userId ? userId : undefined;
 }
-/** 上传成功时的 upload_id，否则为空串。 */
 function uploadIdOf(result) {
     if (result.success !== 1 || !result.upload_id)
         return '';
-    return String(result.upload_id).trim();
+    return result.upload_id.trim();
 }
 /** 第 n 次失败后多久再试：1 分钟、5 分钟、30 分钟，之后每 2 小时。 */
 export function feedbackLogRetryDelayMs(attempts) {
@@ -646,7 +645,18 @@ export function setupFeedbackLogQueue(options) {
             ? { accepted: true }
             : { accepted: false, error: result };
     });
-    const onResume = () => void queue.kick({ force: true });
+    // 唤醒瞬间网卡/DNS 仍在重建，延迟 8s 再触发补传，避免立即拉起共享认证刷新。
+    const RESUME_KICK_DELAY_MS = 8000;
+    let resumeKickTimer;
+    const onResume = () => {
+        if (resumeKickTimer)
+            clearTimeout(resumeKickTimer);
+        resumeKickTimer = setTimeout(() => {
+            resumeKickTimer = undefined;
+            void queue.kick({ force: true });
+        }, RESUME_KICK_DELAY_MS);
+        resumeKickTimer.unref?.();
+    };
     powerMonitor.on('resume', onResume);
     // 资料编辑也会触发这个事件，只在登录账号真正变化（登录、换回原账号）时处理。
     let lastUserId = currentUserId();
@@ -664,6 +674,10 @@ export function setupFeedbackLogQueue(options) {
         .then((status) => void queue.kick({ force: status.status === 'authenticated' }))
         .catch(() => void queue.kick());
     return () => {
+        if (resumeKickTimer) {
+            clearTimeout(resumeKickTimer);
+            resumeKickTimer = undefined;
+        }
         queue.stop();
         ipcMain.removeHandler(IPC_CHANNELS.SYSTEM_ENQUEUE_FEEDBACK_LOG);
         powerMonitor.removeListener('resume', onResume);

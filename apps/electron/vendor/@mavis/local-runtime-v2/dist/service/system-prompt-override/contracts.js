@@ -39,7 +39,6 @@ export const SYSTEM_PROMPT_REMINDER_SOURCES = [
     { id: 'evolutionReminder', group: 'context' },
     { id: 'skillEvolutionChannels', group: 'context', tag: '<skill-evolution-channels>' },
     { id: 'browserTurnReminder', group: 'context' },
-    { id: 'taskSuggestionChanges', group: 'context' },
     { id: 'mcodeToolsMasterReminder', group: 'context', tag: '<mcode-tools-master-reminder>' },
     { id: 'memorySkillReminder', group: 'memory', tag: '<memory-skill-reminder>' },
     { id: 'proactiveMemory', group: 'memory', tag: '<proactive-memory>' },

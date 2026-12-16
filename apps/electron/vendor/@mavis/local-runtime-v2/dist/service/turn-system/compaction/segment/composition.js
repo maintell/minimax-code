@@ -1,4 +1,4 @@
-import { SEGMENT_NONE } from '../../../coordinator-text/index.js';
+import { resolveSegmentNone } from '../../../coordinator-text/index.js';
 import { SegmentCompactionCoordinator } from './coordinator/coordinator.js';
 import { defaultSegmentRecordFacts } from './algorithm/transcript.js';
 import { exceedsToolResultWatermark } from './segment-checks.js';
@@ -78,6 +78,9 @@ function recoveryPorts(input) {
         ...(input.emergency ? { emergency: input.emergency } : {}),
         ...(input.emergencyFiles ? { emergencyFiles: input.emergencyFiles } : {}),
         ...(input.classifyFailure ? { classifyFailure: input.classifyFailure } : {}),
+        ...(input.isUnrepairablePreparationFailure
+            ? { isUnrepairablePreparationFailure: input.isUnrepairablePreparationFailure }
+            : {}),
         ...(input.historyRepair ? { historyRepair: input.historyRepair } : {}),
         ...(input.configRepair ? { configRepair: input.configRepair } : {}),
         ...(input.contextReset ? { contextReset: input.contextReset } : {}),
@@ -128,7 +131,7 @@ const EMPTY_LEDGER = {
     markInHeader: async () => undefined,
     // The empty section, like the status and space stand-ins: the heading the
     // header puts above it already names what would be listed there.
-    renderHeader: async () => ({ text: SEGMENT_NONE, entryIds: [], truncated: 0 }),
+    renderHeader: async () => ({ text: resolveSegmentNone(), entryIds: [], truncated: 0 }),
 };
 /** The delta block test on the record alone, the same custom type. */
 const RECORD_DELTA_BLOCKS = {

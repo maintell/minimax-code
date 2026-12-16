@@ -1,9 +1,9 @@
 import path from 'node:path';
 import { isAssignedByBunny } from '../../session-system/index.js';
 import { createProtectedRootDecisions } from '../../permission/index.js';
-import { PERMISSION_UNKNOWN_OWNER } from '../../coordinator-text/index.js';
+import { resolvePermissionUnknownOwner } from '../../coordinator-text/index.js';
 import { assignmentProtectedRoots, isProtectedSpacePath, } from './protected-paths.js';
-import { isDefaultWorkspaceAssignment, isProjectApprovedAssignmentTool, } from './tool-input.js';
+import { isDefaultWorkspaceAssignment, isProjectApprovedAssignmentTool } from './tool-input.js';
 /**
  * Bunny's permission decisions on top of the ordinary MCode policy.
  *
@@ -100,7 +100,7 @@ function ownedDecision(decision, owned) {
     if (owned.unknownOwner && decision.behavior === 'allow')
         return {
             behavior: 'ask',
-            reason: PERMISSION_UNKNOWN_OWNER,
+            reason: resolvePermissionUnknownOwner(),
             ...(decision.executionPlan ? { executionPlan: decision.executionPlan } : {}),
         };
     if (owned.defaultAssignment && decision.behavior !== 'deny')

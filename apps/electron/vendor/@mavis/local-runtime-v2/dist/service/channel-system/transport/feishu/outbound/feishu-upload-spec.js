@@ -141,6 +141,23 @@ export function resolveFeishuUploadMimeType(ref, uploadFileName) {
         ref.mimeType?.trim().toLowerCase() ??
         'application/octet-stream');
 }
+/**
+ * The document upload spec: always `/im/v1/files` with `msg_type: file`,
+ * whatever the extension says.
+ *
+ * A notification downgrades an image that is over the image ceiling to a file,
+ * and `/im/v1/images` refuses it on size alone, so that path has to reach the
+ * document endpoint. The reply path keeps the extension-driven resolver.
+ */
+export function resolveFeishuFileUploadSpec(uploadFileName) {
+    return {
+        endpoint: 'files',
+        fileTypeField: 'file_type',
+        fileType: FEISHU_FILE_TYPE_BY_EXTENSION[extensionOf(uploadFileName)] ?? 'stream',
+        msgType: 'file',
+        contentKey: 'file_key',
+    };
+}
 /** Resolve the exact Feishu upload endpoint/file type/message type whitelist. */
 /** @public exercised directly by the colocated unit suite (v1 twin). */
 export function resolveFeishuUploadSpec(uploadFileName) {

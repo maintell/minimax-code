@@ -209,7 +209,7 @@ function buildChannelAgentResolution(host) {
         : {};
 }
 function requireChannelSource(source) {
-    if (source === 'channel:wechat' || source === 'channel:feishu' || source === 'channel:telegram')
+    if (source === 'channel:wechat' || source === 'channel:feishu' || source === 'channel:telegram' || source === 'channel:qq')
         return source;
     throw new Error(`Channel enqueue requires a channel source: ${String(source)}`);
 }
@@ -251,6 +251,7 @@ function channelFollowDeps(host, ingress) {
         ...(host.composerSendBehavior ? { composerSendBehavior: host.composerSendBehavior } : {}),
         ...(host.activeTurnChannelProbe ? { activeTurnChannelProbe: host.activeTurnChannelProbe } : {}),
         ...(host.findMergedChannelEvent ? { findMergedChannelEvent: host.findMergedChannelEvent } : {}),
+        ...(host.userInputInbox ? { userInputInbox: host.userInputInbox } : {}),
     };
 }
 function buildChannelFamilyCapabilities(host, requireConversation) {

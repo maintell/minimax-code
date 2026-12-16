@@ -1081,7 +1081,18 @@ export const PROGRAM_PAGE_SOURCE = String.raw `function (request, selectMutation
             return { error: 'invalid', message: 'Field ' + names[at] + ': ' + String(error && error.message) };
           }
         }
-        const value = target ? readValue(target, field.what) : null;
+        let what = field.what;
+        if (target && field.sel && what === 'text') {
+          const tag = target.localName;
+          if (tag === 'select') what = 'selectedText';
+          else if (tag === 'textarea') what = 'value';
+          else if (tag === 'input') {
+            const type = String(target.type || '').toLowerCase();
+            if (type === 'checkbox' || type === 'radio') what = 'checked';
+            else if (!NON_FIELD_INPUTS[type] && type !== 'file') what = 'value';
+          }
+        }
+        const value = target ? readValue(target, what) : null;
         if (typeof value === 'string') chars += value.length;
         else if (value && typeof value === 'object') chars += JSON.stringify(value).length;
         row[names[at]] = value;
@@ -1206,7 +1217,6 @@ export const PROGRAM_PAGE_SOURCE = String.raw `function (request, selectMutation
   if (request.kind === 'near') return answer({ ok: true, candidates: nearCandidates(request.chain) });
   return run().then(answer, (error) => answer({ error: 'invalid', message: String((error && error.message) || error) }));
 }`;
-/** The evaluate expression of one request. */
 export function programPageExpression(request, selectMutationSource) {
     return `(${PROGRAM_PAGE_SOURCE}).call(null, ${JSON.stringify(request)}, ${selectMutationSource ?? 'undefined'})`;
 }

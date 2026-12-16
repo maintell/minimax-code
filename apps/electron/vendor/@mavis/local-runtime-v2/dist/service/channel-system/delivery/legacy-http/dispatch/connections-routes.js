@@ -33,6 +33,9 @@ export async function routeLocalChannelConnectionsApi(input) {
             const body = await readJsonBody(input.request);
             const channel = readChannel(body.channel);
             const requestedAgentName = readFirstString(body, ['agentName', 'agent_name']);
+            if (channel === 'qq' && !input.qq) {
+                return json({ error: 'QQ pairing is unavailable.', code: 'QQ_UNAVAILABLE' }, { status: 503 });
+            }
             if (!channel || !requestedAgentName) {
                 logConnectionMutationFailure(operation, undefined, 400, 'VALIDATION_ERROR');
                 return json({ error: 'channel and agent_name are required', code: 'VALIDATION_ERROR' }, { status: 400 });
@@ -73,7 +76,7 @@ export async function routeLocalChannelConnectionsApi(input) {
                     state: connectionSnapshotState(snapshot),
                     ...(snapshot.binding ? { binding: snapshot.binding } : {}),
                 };
-                if (snapshot.binding) {
+                if (snapshot.binding || snapshot.connection.channel === 'qq') {
                     await disconnectPlatformBinding(input, view);
                 }
                 else if (snapshot.authorization) {
@@ -154,7 +157,7 @@ export async function routeLocalChannelConnectionsApi(input) {
     }
 }
 function readChannel(value) {
-    return value === 'feishu' || value === 'telegram' || value === 'wechat' ? value : undefined;
+    return value === 'feishu' || value === 'telegram' || value === 'wechat' || value === 'qq' ? value : undefined;
 }
 /** Undefined means malformed; null means explicit no-project selection. */
 function readProjectKey(body) {
@@ -201,12 +204,47 @@ async function serializeConnectionViews(input, views) {
     return views.map((view) => serializeConnectionView(view, snapshots));
 }
 async function transportSnapshots(input, views) {
-    const [feishu, telegram, wechat] = await Promise.all([
+    const [feishu, telegram, wechat, qq, telegramOwnerClaimCodes] = await Promise.all([
         feishuStatusSnapshot(input, views),
         polledTransportSnapshot(input.telegram, 'telegram', views),
         polledTransportSnapshot(input.wechat, 'wechat', views),
+        polledTransportSnapshot(input.qq, 'qq', views),
+        telegramOwnerClaimCodeSnapshot(input, views),
     ]);
-    return { feishu, feishuWsRuns: input.feishu?.runsWsTransport() ?? false, telegram, wechat };
+    return {
+        feishu,
+        feishuWsRuns: input.feishu?.runsWsTransport() ?? false,
+        telegram,
+        wechat,
+        qq,
+        ...(telegramOwnerClaimCodes ? { telegramOwnerClaimCodes } : {}),
+    };
+}
+/**
+ * One-time owner-claim codes of the Telegram bindings in this response. A
+ * binding that already has an owner contributes nothing, so the field
+ * disappears from the list the moment the claim lands.
+ */
+async function telegramOwnerClaimCodeSnapshot(input, views) {
+    const api = input.telegram;
+    if (!api || !views.some((view) => view.binding?.channel === 'telegram'))
+        return undefined;
+    try {
+        const codes = {};
+        for (const view of views) {
+            if (view.binding?.channel !== 'telegram')
+                continue;
+            const code = await api.ownerClaimCodeFor(view.connection.agentName);
+            if (code)
+                codes[view.binding.clientName] = code;
+        }
+        return codes;
+    }
+    catch (error) {
+        // The Connection list must still render; only the code line goes missing.
+        logger.warn({ operation: 'telegram_owner_claim_code_snapshot', errorName: safeErrorName(error) }, 'Telegram owner claim code snapshot failed');
+        return undefined;
+    }
 }
 async function feishuStatusSnapshot(input, views) {
     if (!input.feishu || !views.some((view) => view.binding?.channel === 'feishu'))
@@ -217,13 +255,14 @@ async function feishuStatusSnapshot(input, views) {
         subject: 'Feishu Connection status snapshot',
     });
 }
-/** `transportClients()` of the WeChat / Telegram Api, read only when a binding needs it. */
+const TRANSPORT_LABELS = { telegram: 'Telegram', wechat: 'WeChat', qq: 'QQ' };
+/** `transportClients()` of the platform API, read only when a binding needs it. */
 async function polledTransportSnapshot(api, channel, views) {
     if (!api || !views.some((view) => view.binding?.channel === channel))
         return undefined;
-    return readSnapshot(() => api.transportClients(), {
+    return readSnapshot(async () => api.transportClients(), {
         operation: `${channel}_transport_snapshot`,
-        subject: `${channel === 'wechat' ? 'WeChat' : 'Telegram'} Connection transport snapshot`,
+        subject: `${TRANSPORT_LABELS[channel]} Connection transport snapshot`,
     });
 }
 /**
@@ -291,6 +330,7 @@ function serializeConnectionView(view, snapshots) {
             // Each helper answers only for its own channel(s).
             ...feishuBindingTransport(connection.connectionId, view.binding, snapshots.feishu, snapshots.feishuWsRuns),
             ...polledBindingTransport(connection.connectionId, view.binding, snapshots),
+            ...telegramOwnerClaimCode(view.binding, snapshots.telegramOwnerClaimCodes),
         }
         : undefined;
     return {
@@ -304,6 +344,13 @@ function serializeConnectionView(view, snapshots) {
         createdAt: connection.createdAt,
         updatedAt: connection.updatedAt,
     };
+}
+/** The binding's unconsumed claim code; absent once claimed or on other channels. */
+function telegramOwnerClaimCode(binding, codes) {
+    if (binding.channel !== 'telegram')
+        return {};
+    const ownerClaimCode = codes?.[binding.clientName];
+    return ownerClaimCode ? { ownerClaimCode } : {};
 }
 function feishuBindingLabel(binding, clients) {
     if (binding?.channel !== 'feishu' || !clients || !Object.hasOwn(clients, binding.clientName)) {
@@ -321,6 +368,8 @@ function projectRef(projectKey) {
 }
 async function disconnectPlatformBinding(input, view) {
     const { channel, agentName } = view.connection;
+    if (channel === 'qq' && input.qq)
+        return input.qq.disconnect(view.connection.connectionId);
     const api = platformApiFor(input, channel);
     if (!api) {
         throw new LocalImConnectionError(503, 'CHANNEL_PLATFORM_UNBIND_UNAVAILABLE', 'The platform binding cannot be disconnected because its adapter is unavailable.');
@@ -331,6 +380,10 @@ async function disconnectPlatformBinding(input, view) {
     }
 }
 async function cancelPlatformAuthorization(input, view, channel) {
+    if (channel === 'qq' && input.qq) {
+        input.qq.cancelPairing(view.connection.connectionId);
+        return;
+    }
     if (channel === 'feishu') {
         if (!input.cancelFeishuAuthorization) {
             throw new LocalImConnectionError(503, 'CHANNEL_PLATFORM_CANCEL_UNAVAILABLE', 'Feishu authorization cancellation is unavailable.');
@@ -372,6 +425,6 @@ function platformApiFor(input, channel) {
         return input.telegram;
     if (channel === 'wechat')
         return input.wechat;
-    return input.feishu;
+    return channel === 'feishu' ? input.feishu : undefined;
 }
 //# sourceMappingURL=connections-routes.js.map

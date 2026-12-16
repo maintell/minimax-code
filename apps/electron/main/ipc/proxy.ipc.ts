@@ -1,15 +1,15 @@
 /**
- * HTTP 代理 IPC 处理
  * 通过主进程代理 HTTP 请求，绕过 CORS 限制
  *
  * 重要：使用 Electron 的 net.fetch 而不是 Node.js 的 fetch
  * net.fetch 会使用 Chromium 的网络栈，自动遵循系统代理设置
  * 这对于使用 VPN 的用户非常重要，确保请求能正确路由到海外服务器
  */
-import { isOffline, neutralProxyResult } from "../modules/connectivity/offline-mode";
 import { ipcMain, net } from "electron";
 import { CERT_RELOAD_MAX_RETRIES, isChromiumCertReloadError, delayBeforeCertReloadRetry, CERT_RELOAD_RETRY_BASE_MS } from "../modules/local-runtime/electron-net-fetch";
 import { getCategoryLogger } from "../utils/logger";
+import { readWebLinkPreview } from "../modules/web-link-preview.js";
+import { isOffline, neutralProxyResult } from "../modules/connectivity/offline-mode";
 import { getStandardUserAgent } from "../utils/tool";
 import { DOMAIN_URL, OPEN_PLATFORM_API_ORIGIN, IPC_CHANNELS } from "../config/constants";
 import { isProd, isEn, isTest, isStaging, isDev } from "../config/env";
@@ -752,9 +752,6 @@ export async function handleCloudProtocolJsonRequest(request) {
     });
 }
 /**
- * 处理代理请求
- */
-/**
  * Account/bootstrap/config endpoints that useInitFetch calls during startup.
  * These are safe to answer with a neutral success while offline so the init
  * chain completes instead of setting authInitFailed. Model/chat/streaming
@@ -1054,11 +1051,9 @@ async function handleProxyStream(sender, options, setupOptions = {}, debugEmitte
         releaseOwner();
     }
 }
-/**
- * 设置代理请求 IPC 处理器
- */
 export function setupProxyIPC(setupOptions = {}) {
     activeProxySetupOptions = setupOptions;
+    ipcMain.handle(IPC_CHANNELS.WEB_LINK_PREVIEW, (_event, url) => readWebLinkPreview(url));
     const debugEmitter = setupProxyFetchDebugEmitter(setupOptions.fetchDebug);
     ipcMain.handle(IPC_CHANNELS.PROXY_FETCH, (event, options) => {
         return handleProxyFetch(event.sender, options, setupOptions, debugEmitter);

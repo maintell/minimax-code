@@ -42,16 +42,13 @@ export let MAIN_WINDOW_MIN_HEIGHT = 600;
 // 登录窗口尺寸（CN/EN 统一 SSO 登录）
 export let LOGIN_WINDOW_WIDTH = 600;
 export let LOGIN_WINDOW_HEIGHT = 660;
-// 引导窗口尺寸
 export let ONBOARDING_WINDOW_WIDTH = 1024;
 export let ONBOARDING_WINDOW_HEIGHT = 614;
 // 允许 OAuth 相关导航的域名（用于安全模块和窗口处理）
 export let ALLOWED_OAUTH_DOMAINS = [
-    // Google/Firebase OAuth
     'accounts.google.com',
     'firebaseapp.com',
     'googleapis.com',
-    // Supabase OAuth
     'supabase.com',
     'supabase.io',
     'auth.supabase.io',
@@ -65,7 +62,6 @@ export let ALLOWED_OAUTH_DOMAINS = [
     'login.microsoftonline.com',
 ];
 export let DEV_SERVER_URL = resolveDevelopmentServerUrl(process.env.MAVIS_ELECTRON_DEV_PORT);
-// 生产环境协议
 export let PROD_PROTOCOL = 'app://./';
 const configuredDomainUrl = process.env.NEXT_PUBLIC_DOMAIN_URL;
 export let DOMAIN_URL = configuredDomainUrl ||
@@ -99,7 +95,6 @@ export let OPEN_PLATFORM_API_ORIGIN = isEn
             ? 'https://open-platform-for-online-test.xaminim.com'
             : 'https://openplatform-test.xaminim.com';
 export let IPC_CHANNELS = {
-    // 系统相关
     SYSTEM_GET_THEME: 'system:get-theme',
     SYSTEM_THEME_CHANGED: 'system:theme-changed',
     SYSTEM_SET_THEME_SOURCE: 'system:set-theme-source',
@@ -112,7 +107,6 @@ export let IPC_CHANNELS = {
     SYSTEM_GET_APP_INSTALL_DIR: 'system:get-app-install-dir',
     SYSTEM_GET_HARDWARE_INFO: 'system:get-hardware-info',
     SYSTEM_GET_APP_VERSION_SYNC: 'system:get-app-version-sync',
-    // 窗口控制
     WINDOW_MINIMIZE: 'window:minimize',
     WINDOW_RESTORE: 'window:restore',
     WINDOW_MAXIMIZE: 'window:maximize',
@@ -134,11 +128,9 @@ export let IPC_CHANNELS = {
     GOAL_DIAGNOSTICS_EXPORT: 'goal-diagnostics:export',
     GOAL_DIAGNOSTICS_REVEAL: 'goal-diagnostics:reveal',
     ASR_PUSH_TO_TALK_KEY_UP: 'asr:push-to-talk-key-up',
-    // 菜单事件
     MENU_NEW_CHAT: 'menu:new-chat',
     MENU_OPEN_SETTINGS: 'menu:open-settings',
     MENU_OPEN_FEEDBACK: 'menu:open-feedback',
-    // 认证
     AUTH_CHECK_STATUS: 'auth:check-status',
     AUTH_LOGIN: 'auth:login',
     AUTH_CANCEL_LOGIN: 'auth:cancel-login',
@@ -148,21 +140,19 @@ export let IPC_CHANNELS = {
     AUTH_NAVIGATE_TO_LOGIN: 'auth:navigate-to-login',
     AUTH_LOGIN_COMPLETE: 'auth:login-complete',
     AUTH_LOGGED_OUT: 'auth:logged-out',
-    // 代理请求
     PROXY_FETCH: 'proxy:fetch',
+    WEB_LINK_PREVIEW: 'web:link-preview',
     PROXY_STREAM_START: 'proxy:stream:start',
     PROXY_STREAM_ABORT: 'proxy:stream:abort',
     PROXY_STREAM_EVENT: 'proxy:stream:event',
     PROXY_FETCH_DEBUG_SUBSCRIBE: 'proxy:fetch-debug:subscribe',
     PROXY_FETCH_DEBUG_UNSUBSCRIBE: 'proxy:fetch-debug:unsubscribe',
     PROXY_FETCH_DEBUG_EVENT: 'proxy:fetch-debug:event',
-    // 对话框
     DIALOG_SELECT_DIRECTORY: 'dialog:select-directory',
     DIALOG_SELECT_FILE: 'dialog:select-file',
     DIALOG_SELECT_HANDOFF_PATHS: 'dialog:select-handoff-paths',
     DIALOG_INSPECT_HANDOFF_PATHS: 'dialog:inspect-handoff-paths',
     DIALOG_SAVE_FILE: 'dialog:save-file',
-    // 存储
     STORAGE_GET_TOKENS: 'storage:get-tokens',
     STORAGE_SET_TOKENS: 'storage:set-tokens',
     STORAGE_CLEAR_TOKENS: 'storage:clear-tokens',
@@ -180,21 +170,18 @@ export let IPC_CHANNELS = {
     STORAGE_SET_LOCAL_STORAGE_CONFIG: 'storage:set-local-storage-config',
     STORAGE_CLEAR_LOCAL_STORAGE_CONFIG: 'storage:clear-local-storage-config',
     STORAGE_SYNC_DAEMON_AUTH: 'storage:sync-daemon-auth',
-    // 外部链接
     OPEN_EXTERNAL: 'open-external',
     OPEN_URL_IN_BROWSER: 'open-url-in-browser',
     // mcode-browser 插件的 Chrome 扩展（设置 → 浏览器 → 浏览器扩展）
     MCODE_BROWSER_EXTENSION_STATUS: 'mcode-browser:extension-status',
     MCODE_BROWSER_REVEAL_MANUAL_EXTENSION: 'mcode-browser:reveal-manual-extension',
     MCODE_BROWSER_OPEN_CHROME_EXTENSIONS: 'mcode-browser:open-chrome-extensions',
-    // 系统
     SYSTEM_OPEN_LOG_FILE: 'system:open-log-file',
     SYSTEM_GET_LOG_FILE_PATH: 'system:get-log-file-path',
     SYSTEM_UPLOAD_LOG: 'system:upload-log',
     // 反馈日志交给主进程后台上传（先建单、后传日志）
     SYSTEM_ENQUEUE_FEEDBACK_LOG: 'system:enqueue-feedback-log',
     SYSTEM_RELAUNCH: 'system:relaunch',
-    // 桌面设置
     DESKTOP_RELAUNCH: 'desktop:relaunch',
     DESKTOP_SET_TRAY_VISIBLE: 'desktop:set-tray-visible',
     DESKTOP_GET_TRAY_VISIBLE: 'desktop:get-tray-visible',
@@ -224,20 +211,19 @@ export let IPC_CHANNELS = {
     // 主进程 → 主窗口渲染进程：桌宠请求打开插件设置区 / 往当前会话输入框填草稿
     PLUGIN_APPEARANCE_OPEN_SETTINGS: 'plugin-appearance:open-settings',
     PLUGIN_APPEARANCE_FILL_DRAFT: 'plugin-appearance:fill-draft',
-    // 全局快捷键设置
     DESKTOP_SET_GLOBAL_ACCESS_SHORTCUT: 'desktop:set-global-access-shortcut',
     DESKTOP_GET_GLOBAL_ACCESS_SHORTCUT: 'desktop:get-global-access-shortcut',
     DESKTOP_SET_SHORTCUT_OVERRIDES: 'desktop:set-shortcut-overrides',
     DESKTOP_SHORTCUTS_CHANGED: 'desktop:shortcuts-changed',
     DESKTOP_OPEN_NOTIFICATION_SETTINGS: 'desktop:open-notification-settings',
     DESKTOP_SET_LANGUAGE: 'desktop:set-language',
+    DESKTOP_LANGUAGE_CHANGED: 'desktop:language-changed',
     DESKTOP_GET_LOCAL_RUNTIME_DATA_DIR_INFO: 'desktop:get-local-runtime-data-dir-info',
     DESKTOP_RELOCATE_LOCAL_RUNTIME_DATA_DIR: 'desktop:relocate-local-runtime-data-dir',
     // 存储空间（设置 > 存储空间）
     DESKTOP_STORAGE_USAGE_GET_DATA_DIR: 'desktop:storage-usage:get-data-dir',
     DESKTOP_STORAGE_USAGE_SCAN: 'desktop:storage-usage:scan',
     DESKTOP_STORAGE_USAGE_MEASURE_PATHS: 'desktop:storage-usage:measure-paths',
-    // 系统通知
     NOTIFICATION_SHOW: 'notification:show',
     NOTIFICATION_CLICK: 'notification:click',
     // FilePanel embedded browser
@@ -277,6 +263,8 @@ export let IPC_CHANNELS = {
     EMBEDDED_BROWSER_ACK_COMMENT_EVENTS: 'embedded-browser:ack-comment-events',
     EMBEDDED_BROWSER_COMMENT_BRIDGE_EVENT: 'embedded-browser:comment-bridge-event',
     EMBEDDED_BROWSER_AGENT_CURSOR_EVENT: 'embedded-browser:agent-cursor-event',
+    /** Page preload -> Main: a Ctrl/Cmd key the page left unhandled (page-first host shortcuts). */
+    EMBEDDED_BROWSER_PAGE_SHORTCUT_KEY: 'embedded-browser:page-shortcut-key',
     EMBEDDED_BROWSER_OPEN_EXTERNAL: 'embedded-browser:open-external',
     EMBEDDED_BROWSER_LIST_LOCAL_SERVERS: 'embedded-browser:list-local-servers',
     EMBEDDED_BROWSER_AGENT_ACTION: 'embedded-browser:agent-action',
@@ -313,9 +301,20 @@ export let IPC_CHANNELS = {
     MINIAPP_DETACH: 'miniapp:detach',
     MINIAPP_ATTACH: 'miniapp:attach',
     MINIAPP_APPLY_UPDATE: 'miniapp:apply-update',
-    // Host renderer -> Main: list / switch the permissions a Mini App declares (plugin detail).
+    // Host renderer -> Main: list / set the permissions a Mini App declares (plugin detail), and
+    // submit a whole checklist. Only the Host renderer itself is answered.
     MINIAPP_PERMISSIONS_LIST: 'miniapp:permissions-list',
     MINIAPP_PERMISSIONS_SET: 'miniapp:permissions-set',
+    MINIAPP_AUTOSTART_GET: 'miniapp:autostart-get',
+    MINIAPP_AUTOSTART_SET: 'miniapp:autostart-set',
+    MINIAPP_PERMISSIONS_SUBMIT: 'miniapp:permissions-submit',
+    // Main -> Host renderer: `{ pluginId }` changed, or `{}` when every Mini App may have (account).
+    MINIAPP_PERMISSIONS_CHANGED: 'miniapp:permissions-changed',
+    // Pop-out window host document <-> Main: the checklist over a popped-out Mini App page. The
+    // Mini App is resolved from the sender window; `CHANGED` (no payload) means read again.
+    MINIAPP_POPOUT_CHECKLIST_READ: 'miniapp:popout-checklist-read',
+    MINIAPP_POPOUT_CHECKLIST_SUBMIT: 'miniapp:popout-checklist-submit',
+    MINIAPP_POPOUT_CHECKLIST_CHANGED: 'miniapp:popout-checklist-changed',
     // Main -> Host renderer: the Host put Mini App pages (and maybe the backend) to sleep.
     MINIAPP_SLEPT: 'miniapp:slept',
     MINIAPP_COMPOSER_APPEND: 'miniapp:composer-append',
@@ -373,7 +372,20 @@ export let IPC_CHANNELS = {
     BROWSER_PROFILE_IMPORT_START: 'browser-profile-import:start',
     BROWSER_PROFILE_IMPORT_CANCEL: 'browser-profile-import:cancel',
     BROWSER_PROFILE_IMPORT_PROGRESS: 'browser-profile-import:progress',
-    // 更新器
+    // Browser history and bookmarks (trusted host renderer only)
+    BROWSER_HISTORY_QUERY_VISITS: 'browser-history:query-visits',
+    BROWSER_HISTORY_QUERY_URLS: 'browser-history:query-urls',
+    BROWSER_HISTORY_DELETE_VISITS: 'browser-history:delete-visits',
+    BROWSER_HISTORY_RESTORE_VISITS: 'browser-history:restore-visits',
+    BROWSER_HISTORY_CLEAR: 'browser-history:clear',
+    BROWSER_HISTORY_GET_RETENTION: 'browser-history:get-retention',
+    BROWSER_HISTORY_PREVIEW_RETENTION: 'browser-history:preview-retention',
+    BROWSER_HISTORY_SET_RETENTION: 'browser-history:set-retention',
+    BROWSER_BOOKMARKS_LIST: 'browser-bookmarks:list',
+    BROWSER_BOOKMARKS_ADD: 'browser-bookmarks:add',
+    BROWSER_BOOKMARKS_REMOVE: 'browser-bookmarks:remove',
+    // Main -> renderers: history or bookmarks changed; carries only which one
+    BROWSER_HISTORY_CHANGED: 'browser-history:changed',
     UPDATER_CHECK: 'updater:check',
     UPDATER_BRANCH_INFO: 'updater:branch-info',
     UPDATER_BRANCH_QUERY: 'updater:branch-query',
@@ -383,8 +395,7 @@ export let IPC_CHANNELS = {
     UPDATER_GET_VERSION: 'updater:get-version',
     UPDATER_STATUS: 'updater:status',
     UPDATER_SET_AUTO_UPDATE: 'updater:set-auto-update',
-    UPDATER_OPEN_MODAL: 'updater:open-modal', // 通知渲染进程打开更新弹窗
-    // Deep Link
+    UPDATER_OPEN_MODAL: 'updater:open-modal',
     DEEPLINK_RECEIVED: 'deeplink:received',
     DEEPLINK_CONSUME_PENDING_SHARE: 'deeplink:consume-pending-share',
     // Main -> main window: share link found in the clipboard on focus
@@ -393,7 +404,7 @@ export let IPC_CHANNELS = {
     SHARE_LINK_CONSUME_PENDING_DETECTION: 'share:consume-pending-detection',
     DEEPLINK_TAKE_WORKSPACE_OPEN: 'deeplink:take-workspace-open',
     DEEPLINK_TAKE_PLUGIN_TRY: 'deeplink:take-plugin-try',
-    // file tools
+    DEEPLINK_TAKE_PLUGIN_MARKETPLACE: 'deeplink:take-plugin-marketplace',
     FILE_READ: 'file:read',
     FILE_STAGE_ATTACHMENT: 'file:stage-attachment',
     FILE_WRITE: 'file:write',
@@ -422,11 +433,11 @@ export let IPC_CHANNELS = {
     TERMINAL_INPUT: 'terminal:input',
     TERMINAL_RESIZE: 'terminal:resize',
     TERMINAL_DISPOSE: 'terminal:dispose',
+    TERMINAL_ACTIVE_PROCESS: 'terminal:active-process',
     TERMINAL_REASSIGN: 'terminal:reassign',
     TERMINAL_OUTPUT: 'terminal:output',
     TERMINAL_EXIT: 'terminal:exit',
     TERMINAL_TITLE: 'terminal:title',
-    // 日志
     LOGGER_LOG: 'logger:log',
     // Observability outbox (main → preload → renderer)
     OBSERVABILITY_GET_APP_INSTANCE_ID: 'observability:get-app-instance-id',
@@ -457,6 +468,7 @@ export let IPC_CHANNELS = {
     DOCUMENT_PREVIEW_PPTX_CORE_PORT: 'document-preview:pptx-core-port',
     PREVIEW_CLIPBOARD_WRITE: 'preview-clipboard:write',
     PREVIEW_CLIPBOARD_WRITE_FILES: 'preview-clipboard:write-files',
+    PREVIEW_CLIPBOARD_READ_FILES: 'preview-clipboard:read-files',
     HTML_THUMBNAIL_CAPTURE: 'html-thumbnail:capture',
     HTML_THUMBNAIL_CANCEL: 'html-thumbnail:cancel',
     // Manual Space upload (channel names are historical)
@@ -479,11 +491,11 @@ export let IPC_CHANNELS = {
     PPT_PREVIEW_SELECTION_EVENT: 'ppt-preview:selection-event',
     PPT_PREVIEW_SELECTION_INTENT_EVENT: 'ppt-preview:selection-intent-event',
     PPT_PREVIEW_DESTROY: 'ppt-preview:destroy',
-    // Runtime lifecycle.
     RUNTIME_READY: 'runtime:ready',
     RUNTIME_FAILED: 'runtime:failed',
     RUNTIME_CHECK_READY: 'runtime:check-ready',
     RUNTIME_SET_RUNAWAY_GUARD_CONFIG: 'runtime:set-runaway-guard-config',
+    RUNTIME_SET_ACCOUNT_HOLD_POLICY: 'runtime:set-account-hold-policy',
     RUNTIME_SET_PROMPT_SUGGESTION_POLICY: 'runtime:set-prompt-suggestion-policy',
     RUNTIME_SET_ADVISOR_POLICY: 'runtime:set-advisor-policy',
     RUNTIME_SET_BUNNY_POLICY: 'runtime:set-bunny-policy',
@@ -511,6 +523,7 @@ export let IPC_CHANNELS = {
     SSH_CONNECTIONS_SETUP_CLI: 'ssh-connections:setup-cli',
     SSH_CONNECTIONS_RESTART_SERVICE: 'ssh-connections:restart-service',
     SSH_CONNECTIONS_LIST_DIRECTORIES: 'ssh-connections:list-directories',
+    SSH_CONNECTIONS_CREATE_DIRECTORY: 'ssh-connections:create-directory',
     SSH_PROJECTS_LIST: 'ssh-projects:list',
     SSH_PROJECTS_CREATE: 'ssh-projects:create',
     SSH_PROJECTS_UPDATE: 'ssh-projects:update',
@@ -545,9 +558,7 @@ export let IPC_CHANNELS = {
     LOCAL_ASR_SESSION_CLOSE: 'local-asr:session-close',
     LOCAL_ASR_SESSION_EVENT: 'local-asr:session-event',
     LOCAL_ASR_SESSION_CLOSED: 'local-asr:session-closed',
-    // Archon Chat Window
     ARCHON_CHAT_OPEN: 'archon-chat:open',
-    // Mini Chat Window
     MINI_CHAT_CREATE: 'mini-chat:create',
     MINI_CHAT_CLOSE: 'mini-chat:close',
     MINI_CHAT_SHOW: 'mini-chat:show',
@@ -559,7 +570,12 @@ export let IPC_CHANNELS = {
     MINI_CHAT_FOCUS: 'mini-chat:focus',
     // Main Window Actions (从主进程发送到主窗口渲染进程)
     MAIN_WINDOW_SELECT_CHAT: 'main-window:select-chat',
-    // Screenshot
+    // Independent Session windows
+    SESSION_WINDOW_OPEN: 'session-window:open',
+    SESSION_WINDOW_OPEN_IN_MAIN: 'session-window:open-in-main',
+    SESSION_WINDOW_OPEN_SETTINGS_IN_MAIN: 'session-window:open-settings-in-main',
+    SESSION_WINDOW_GET_PRESENCE: 'session-window:get-presence',
+    SESSION_WINDOW_PRESENCE_CHANGED: 'session-window:presence-changed',
     SCREENSHOT_START: 'screenshot:start',
     SCREENSHOT_MANAGE_STORAGE: 'screenshot:manage-storage',
     SCREENSHOT_CAPTURE_PAGE_REGION: 'screenshot:capture-page-region',
@@ -575,7 +591,6 @@ export let IPC_CHANNELS = {
     LOG_VIEWER_OPEN: 'log-viewer:open',
     LOG_VIEWER_GET_FILES: 'log-viewer:get-files',
     LOG_VIEWER_GET_CONTENT: 'log-viewer:get-content',
-    // 热更新
     HOT_UPDATE_CHECK: 'hot-update:check',
     HOT_UPDATE_CLEAR_CACHE: 'hot-update:clear-cache',
     HOT_UPDATE_RELOAD: 'hot-update:reload',
@@ -622,7 +637,6 @@ export let IPC_CHANNELS = {
     RC_RESOLVE_UNBIND: 'rc:resolve-unbind',
     RC_PUBLISH_SESSION_COMPOSER_MODE: 'rc:publish-session-composer-mode',
     RC_SESSION_COMPOSER_MODE_CHANGED: 'rc:session-composer-mode-changed',
-    // 应用生命周期
     APP_BEFORE_QUIT: 'app:before-quit',
     APP_QUIT_CONFIRMATION_REQUEST: 'app:quit-confirmation-request',
     APP_QUIT_CONFIRMATION_RESULT: 'app:quit-confirmation-result',
@@ -633,7 +647,6 @@ export let IPC_CHANNELS = {
     DOCK_FILE_OPENED: 'dock:file-opened',
     DOCK_FILE_RECEIVER_READY: 'dock:file-receiver-ready',
 };
-/** 全局快捷键键值 */
 export let SHORTCUT_KEYS = {
     MINI_CHAT_CREATE: 'miniChatCreate',
     MINI_CHAT_TOGGLE: 'miniChat.toggle',

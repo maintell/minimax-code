@@ -19,7 +19,6 @@ export class NudgeRegistry {
     set(sessionId, info) {
         this.pending.set(sessionId, info);
     }
-    /** Get the pending nudge for a session (undefined if none). */
     get(sessionId) {
         return this.pending.get(sessionId);
     }

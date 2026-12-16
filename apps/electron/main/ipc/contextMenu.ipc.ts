@@ -1,10 +1,7 @@
-/**
- * 右键菜单 IPC 处理器
- * 为渲染进程提供文字选中后的右键复制功能，以及图片右键菜单
- */
 import { shell, nativeImage, net, Menu, clipboard, ipcMain, BrowserWindow, MenuItem, app } from "electron";
 import { fileURLToPath } from "node:url";
 import { getIsEn } from "../utils/tool";
+import { bunnyIslandHideActions } from "../windows/menu-target";
 import { IPC_CHANNELS } from "../config/constants";
 function getLocalImagePath(params) {
     const filePath = params.filePath?.trim();
@@ -174,12 +171,14 @@ function setupImageContextMenuIPC() {
         });
     });
 }
-/**
- * 为 WebContents 设置右键菜单
- */
 function setupContextMenuForWebContents(webContents) {
     webContents.on('context-menu', (event, params) => {
         const isEn = getIsEn();
+        const hideBunnyIsland = params.isEditable ? undefined : bunnyIslandHideActions.get(webContents);
+        const hideIslandItem = hideBunnyIsland && {
+            label: isEn ? 'Hide Bunny Island' : '隐藏 Bunny 灵动岛',
+            click: hideBunnyIsland,
+        };
         // Image right-click: use Electron's built-in copyImageAt for reliable copying.
         if (params.mediaType === 'image') {
             const imagePath = getRevealableImagePath({ imageSrc: params.srcURL });
@@ -194,19 +193,19 @@ function setupContextMenuForWebContents(webContents) {
             if (imagePath) {
                 template.push({ type: 'separator' }, createShowImageInFolderMenuItem(imagePath, isEn));
             }
+            if (hideIslandItem)
+                template.push({ type: 'separator' }, hideIslandItem);
             const menu = Menu.buildFromTemplate(template);
             menu.popup();
             return;
         }
         const menu = new Menu();
-        // 如果有选中的文字，显示复制选项
         if (params.selectionText) {
             menu.append(new MenuItem({
                 label: isEn ? 'Copy' : '复制',
                 role: 'copy',
             }));
         }
-        // 如果是可编辑区域，显示粘贴选项
         if (params.isEditable) {
             menu.append(new MenuItem({
                 label: isEn ? 'Paste' : '粘贴',
@@ -220,18 +219,21 @@ function setupContextMenuForWebContents(webContents) {
                     role: 'pasteAndMatchStyle',
                 }));
             }
-            // 如果有选中文字，显示剪切选项
             if (params.selectionText) {
                 menu.insert(0, new MenuItem({
                     label: isEn ? 'Cut' : '剪切',
                     role: 'cut',
                 }));
             }
-            // 全选
             menu.append(new MenuItem({
                 label: isEn ? 'Select All' : '全选',
                 role: 'selectAll',
             }));
+        }
+        if (hideIslandItem) {
+            if (menu.items.length > 0)
+                menu.append(new MenuItem({ type: 'separator' }));
+            menu.append(new MenuItem(hideIslandItem));
         }
         // 只有当菜单有项目时才显示
         if (menu.items.length > 0) {
@@ -245,11 +247,9 @@ function setupContextMenuForWebContents(webContents) {
  */
 export function setupContextMenuIPC() {
     setupImageContextMenuIPC();
-    // 监听所有新创建的 WebContents
     app.on('web-contents-created', (_, webContents) => {
         setupContextMenuForWebContents(webContents);
     });
-    // 为已存在的窗口设置右键菜单
     BrowserWindow.getAllWindows().forEach((window) => {
         setupContextMenuForWebContents(window.webContents);
     });

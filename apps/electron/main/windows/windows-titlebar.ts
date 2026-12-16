@@ -154,7 +154,7 @@ export function holdWindowsTitlebarForBootOverlay(window) {
         },
     };
 }
-/** Only the Windows main product window opts into integrated chrome. */
+/** Windows product windows (main and Session windows) opt into integrated chrome. */
 export function installWindowsTitlebar(window) {
     if (process.platform !== 'win32')
         return;
@@ -175,7 +175,7 @@ export function installWindowsTitlebar(window) {
     ipcMain.handle('titlebar:appearance', (event, value) => {
         const target = owners.get(event.sender);
         if (!target || target.window.isDestroyed() || event.senderFrame !== event.sender.mainFrame) {
-            throw new Error('Title bar is only available to the main window');
+            throw new Error('Title bar is only available to integrated product windows');
         }
         const appearance = value;
         if (!appearance ||

@@ -5,6 +5,8 @@ import { publishedView } from './supervisor-generation.js';
 import { persistExplicitStartFence } from './supervisor-transition.js';
 export class SupervisorCutoverCoordinator {
     options;
+    /** Cutovers before their point of no return: each can still fail because its backend is gone. */
+    undecided = new Map();
     constructor(options) {
         this.options = options;
     }
@@ -17,6 +19,7 @@ export class SupervisorCutoverCoordinator {
         const runtime = input.generation.runtime;
         if (!runtime)
             return;
+        const assertCurrent = () => this.assertGenerationCurrent(input.pluginId, input.generation, runtime);
         return prepareDestructiveCutover({
             runtime,
             generation: input.generation,
@@ -26,13 +29,38 @@ export class SupervisorCutoverCoordinator {
             endQuiescing: () => this.endQuiescing(input.pluginId, input.preparation),
             restorePrePonr: (accepting) => this.restorePrePonr(input, runtime, accepting),
             validate: input.validate,
-            assertCurrent: () => this.assertGenerationCurrent(input.pluginId, input.generation, runtime),
+            assertCurrent,
             onPonr: input.onPonr,
+            abandonStart: input.abandonStart,
+            watchOwnership: () => this.watchOwnership(input.pluginId, assertCurrent, input.abandonStart),
             persistExplicitStartFence: () => persistExplicitStartFence(this.options.stateStore, input.pluginId, this.options.nowMs()),
             markExplicitlyStopped: () => this.options.explicitlyStopped.add(input.pluginId),
             markCold: () => this.markCold(input.generation, runtime),
             quarantine: (error) => this.options.quarantineCleanupFailure(input.pluginId, error),
         });
+    }
+    /** Call after a generation lost its runtime or its owner, before anyone is told. */
+    ownershipChanged(pluginId) {
+        for (const recheck of this.undecided.get(pluginId) ?? [])
+            recheck();
+    }
+    watchOwnership(pluginId, assertCurrent, abandonStart) {
+        const recheck = () => {
+            try {
+                assertCurrent();
+            }
+            catch {
+                // The cutover itself raises this failure at its next check.
+                abandonStart();
+            }
+        };
+        const rechecks = this.undecided.get(pluginId) ?? new Set();
+        this.undecided.set(pluginId, rechecks.add(recheck));
+        return () => {
+            rechecks.delete(recheck);
+            if (rechecks.size === 0)
+                this.undecided.delete(pluginId);
+        };
     }
     runtimeOwners(pluginId) {
         const active = this.options.active.get(pluginId);
@@ -75,6 +103,7 @@ async function prepareDestructiveCutover(input) {
     input.beginQuiescing();
     let connectorAttempt;
     let forced = false;
+    const unwatchOwnership = input.watchOwnership();
     try {
         connectorAttempt = input.runtime.hostConnectorSession?.beginQuiesce({
             deadlineMs: input.deadlineMs,
@@ -95,12 +124,19 @@ async function prepareDestructiveCutover(input) {
         input.persistExplicitStartFence();
     }
     catch (error) {
+        input.abandonStart();
         failPrePonr(input, connectorAttempt, previousAccepting, error);
+    }
+    finally {
+        unwatchOwnership();
     }
     input.markExplicitlyStopped();
     input.onPonr();
     const connectorCommit = await cleanup.captureOperation(connectorAttempt ? () => connectorAttempt.commit({ force: forced }) : () => undefined);
+    // The start cannot happen any more, but the root is still cleaned up.
+    abandonIfRejected(connectorCommit, input.abandonStart);
     const rootCleanup = await cleanup.captureOperation(() => cleanup.cleanupRuntime(input.runtime));
+    abandonIfRejected(rootCleanup, input.abandonStart);
     input.endQuiescing();
     if (rootCleanup.status === 'rejected' && errors.isMiniAppCleanupUnproven(rootCleanup.reason)) {
         input.quarantine(rootCleanup.reason);
@@ -111,6 +147,10 @@ async function prepareDestructiveCutover(input) {
         throw connectorCommit.reason;
     if (rootCleanup.status === 'rejected')
         throw rootCleanup.reason;
+}
+function abandonIfRejected(result, abandonStart) {
+    if (result.status === 'rejected')
+        abandonStart();
 }
 function failPrePonr(input, connectorAttempt, previousAccepting, error) {
     if (connectorAttempt?.resume() ?? true) {

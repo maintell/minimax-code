@@ -310,7 +310,6 @@ async function enrichResponse(response, cache, archonServer, signal) {
         const out = {};
         for (const [key, value] of Object.entries(obj)) {
             if (key === 'agent_id' && typeof value === 'string') {
-                // Check if this is an Agent object (has display_name sibling)
                 if ('display_name' in obj) {
                     out['agent_name'] = obj['display_name'] ?? value;
                     // display_name will be skipped in this loop iteration below

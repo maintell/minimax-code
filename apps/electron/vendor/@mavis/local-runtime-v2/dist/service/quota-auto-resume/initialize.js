@@ -27,6 +27,9 @@ export function initializeQuotaAutoResume(input) {
             cancelOpening: (sessionId) => {
                 runtime?.continuation.cancelOpening?.(sessionId);
             },
+            abortRunning: async (sessionId, turnId) => {
+                await runtime?.continuation.abortRunning(sessionId, turnId);
+            },
         },
     };
     const service = new QuotaAutoResumeServiceImpl(ports, new QuotaAutoResumePlanStore(input.db));

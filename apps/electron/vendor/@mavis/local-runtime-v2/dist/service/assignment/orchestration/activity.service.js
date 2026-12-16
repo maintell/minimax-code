@@ -1,7 +1,7 @@
 import path from 'node:path';
 import { ToolCallStatus } from '@mavis/agent-core/protocol';
 import { MsgType, RespDataType } from '@mavis/agent-core/protocol/agent-message';
-import { STALL_NO_PROGRESS, stallHungWork, stallRepeatedError, } from '../../coordinator-text/index.js';
+import { resolveStallNoProgress, stallHungWork, stallRepeatedError, } from '../../coordinator-text/index.js';
 const IDLE_TIMEOUT_MS = 10 * 60_000;
 const REPEATED_ERROR_LIMIT = 3;
 /** Opt-in bound for a round with outstanding work that no longer reports progress. */
@@ -238,7 +238,7 @@ export class AssignmentActivityService {
         if (limit !== undefined && hung)
             this.stall(id, run, 'hung_work', stallHungWork(Math.max(1, Math.round(limit / 60_000))));
         else
-            this.stall(id, run, 'no_progress', STALL_NO_PROGRESS);
+            this.stall(id, run, 'no_progress', resolveStallNoProgress());
     }
     /**
      * Whether the round still has work running: a tool call dispatched and not returned, or a

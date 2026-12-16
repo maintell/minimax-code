@@ -316,6 +316,37 @@ export function getLocalRuntimeDataDirInfo(config) {
         previousParentDirs: uniqueDirs(previousParentDirs, process.platform),
     };
 }
+const WINDOWS_TRANSIENT_RENAME_CODES = new Set(['EPERM', 'EACCES', 'EBUSY']);
+const WINDOWS_RENAME_INITIAL_DELAY_MS = 20;
+const WINDOWS_RENAME_MAX_STEP_MS = 320;
+const WINDOWS_RENAME_MAX_WAIT_MS = 1600;
+/**
+ * Windows antivirus and search indexers briefly hold handles on freshly copied binaries inside
+ * `.minimax.tmp-*`, causing directory rename to fail with EPERM/EACCES/EBUSY right after copy.
+ */
+async function renameStagingDataDir(tmpDataDir, targetDataDir, platform) {
+    let waitedMs = 0;
+    let delayMs = WINDOWS_RENAME_INITIAL_DELAY_MS;
+    for (;;) {
+        try {
+            await dataDirFs.rename(tmpDataDir, targetDataDir);
+            return;
+        }
+        catch (error) {
+            const code = error?.code ?? '';
+            if (platform !== 'win32' ||
+                !WINDOWS_TRANSIENT_RENAME_CODES.has(code) ||
+                waitedMs >= WINDOWS_RENAME_MAX_WAIT_MS ||
+                (await directoryExists(targetDataDir))) {
+                throw error;
+            }
+            const sleepMs = Math.min(delayMs, WINDOWS_RENAME_MAX_WAIT_MS - waitedMs);
+            await new Promise((resolve) => setTimeout(resolve, sleepMs));
+            waitedMs += sleepMs;
+            delayMs = Math.min(delayMs * 2, WINDOWS_RENAME_MAX_STEP_MS);
+        }
+    }
+}
 export async function relocateLocalRuntimeDataDir(options) {
     const platform = options.platform ?? process.platform;
     const previousConfiguredLocalRuntimeDataParentDir = getConfiguredLocalRuntimeDataParentDir();
@@ -431,7 +462,7 @@ export async function relocateLocalRuntimeDataDir(options) {
                 await dataDirFs.rm(targetDataDir, { recursive: true, force: false });
             }
             stage = 'rename';
-            await dataDirFs.rename(tmpDataDir, targetDataDir);
+            await renameStagingDataDir(tmpDataDir, targetDataDir, platform);
             createdTargetByCopy = true;
             stage = 'rebuild-links';
             for (const pending of pendingSymlinks) {
@@ -488,6 +519,7 @@ export async function relocateLocalRuntimeDataDir(options) {
         }
         if (error instanceof LocalRuntimeDataDirRelocationError)
             throw error;
-        throw new LocalRuntimeDataDirRelocationError('MIGRATION_FAILED', `Failed to relocate local runtime data directory: stage=${stage}; ${describeMigrationError(error)}; cleanup=${cleanupFailures.length ? cleanupFailures.join(', ') : 'ok'}`, error);
+        const targetDetail = stage === 'rename' ? `; target=${describeMigrationPath(targetDataDir)}` : '';
+        throw new LocalRuntimeDataDirRelocationError('MIGRATION_FAILED', `Failed to relocate local runtime data directory: stage=${stage}; ${describeMigrationError(error)}; cleanup=${cleanupFailures.length ? cleanupFailures.join(', ') : 'ok'}${targetDetail}`, error);
     }
 }

@@ -1,9 +1,10 @@
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { isBunnyEnglishLocale } from '@mavis/shared/bunny-task-report';
 import { Type } from '@sinclair/typebox';
 import { createConsolidationWorkdirTools, } from '../memory-system/index.js';
-import { SPACE_CONTEXT_LOCKED_SECTIONS, SPACE_CONTEXT_SUMMARY_SOFT_LIMIT, parseSpaceContext, spaceContextLockedSection, spaceContextNeedsTidy, spaceContextSections, validateSpaceContextSummary, } from '../session-system/index.js';
+import { ALL_SPACE_CONTEXT_LOCKED_SECTIONS, SPACE_CONTEXT_LOCKED_SECTIONS, SPACE_CONTEXT_LOCKED_SECTIONS_EN, SPACE_CONTEXT_SUMMARY_SOFT_LIMIT, parseSpaceContext, spaceContextLockedSection, spaceContextNeedsTidy, spaceContextSections, validateSpaceContextSummary, } from '../session-system/index.js';
 import { WriteReviewBlockedError } from '../write-review/index.js';
 /** The first retry waits a minute, doubling per failure up to an hour (in memory, per process). */
 const BACKOFF_BASE_MS = 60_000;
@@ -172,14 +173,26 @@ function accepted(target, summary) {
     catch {
         return false;
     }
-    return SPACE_CONTEXT_LOCKED_SECTIONS.every((heading) => spaceContextLockedSection(summary, heading) ===
+    return ALL_SPACE_CONTEXT_LOCKED_SECTIONS.every((heading) => spaceContextLockedSection(summary, heading) ===
         spaceContextLockedSection(target.summary, heading));
 }
 function lockedLength(summary) {
-    return SPACE_CONTEXT_LOCKED_SECTIONS.reduce((total, heading) => total + spaceContextLockedSection(summary, heading).length, 0);
+    return ALL_SPACE_CONTEXT_LOCKED_SECTIONS.reduce((total, heading) => total + spaceContextLockedSection(summary, heading).length, 0);
 }
 /** What the model is told about this space and what it may do. */
 function briefing(target) {
+    if (isBunnyEnglishLocale()) {
+        const sections = spaceContextSections(target.summary).map((section) => section.heading || '(opening)');
+        const presentLocked = ALL_SPACE_CONTEXT_LOCKED_SECTIONS.filter((heading) => sections.includes(heading));
+        const lockedToName = presentLocked.length > 0 ? presentLocked : SPACE_CONTEXT_LOCKED_SECTIONS_EN;
+        return [
+            `Item: ${target.name}`,
+            `Current summary: ${target.summary.length} characters, soft limit ${SPACE_CONTEXT_SUMMARY_SOFT_LIMIT}.`,
+            `Sections: ${sections.join(', ')}`,
+            `Only modify ${SUMMARY_FILE}; the tidied result must be shorter than now and at most ${SPACE_CONTEXT_SUMMARY_SOFT_LIMIT} characters.`,
+            `Keep verbatim: ${lockedToName.map((heading) => `"${heading}"`).join(', ')}.`,
+        ].join('\n');
+    }
     const sections = spaceContextSections(target.summary).map((section) => section.heading || '(开头)');
     return [
         `事项：${target.name}`,

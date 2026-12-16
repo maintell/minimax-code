@@ -2,7 +2,8 @@
 export const REQUEST_MAX_BYTES = 256 * 1024;
 export const RESPONSE_MAX_BYTES = 8 * 1024 * 1024;
 const MAX_IDENTIFIER_BYTES = 256;
-const MAX_PENDING = 16;
+/** The ordinary request lane; the grant waiting area takes the same bound per Mini App. */
+export const MAX_PENDING = 16;
 /** Permission replies must still enter when Agent turns fill the ordinary request budget. */
 const MAX_PENDING_AGENT_REPLIES = 16;
 /** Observers live until cancelled, so they get a lane of their own (the Gateway allows 4). */
@@ -31,13 +32,17 @@ function pendingLane(method) {
 /**
  * Both endpoints retain one pending map, with separately bounded lanes for permission replies
  * and observers so neither starves, or is starved by, ordinary requests.
+ *
+ * A request waiting for the user's grant leaves its lane for good, on both ends: the Host marks
+ * it `waiting` before it writes the `waiting` receipt, the child once it reads that receipt, so
+ * the Host never counts a request the child no longer counts.
  */
 export function hasHostConnectorRequestCapacity(method, pending) {
     const lane = pendingLane(method);
     const limit = LANE_LIMITS[lane];
     let count = 0;
     for (const request of pending) {
-        if (pendingLane(request.method) === lane && ++count >= limit)
+        if (!request.waiting && pendingLane(request.method) === lane && ++count >= limit)
             return false;
     }
     return true;

@@ -41,7 +41,7 @@ export const SSH_FAILURE_CATALOG = {
     cli_version_mismatch: entry('mcode_outdated', ['update'], true),
     protocol_mismatch: entry('mcode_outdated', ['update'], true),
     app_server_protocol_mismatch: entry('mcode_outdated', ['update'], true),
-    remote_protocol_newer: entry('desktop_outdated', ['update_desktop'], true),
+    remote_protocol_newer: entry('desktop_outdated', ['show_details'], true),
     remote_mcode_profile_mismatch: entry('mcode_profile', ['restart_service', 'update'], true),
     profile_mismatch: entry('mcode_profile', ['restart_service', 'update'], true),
     remote_mcode_start_failed: entry('mcode_start', ['update', 'restart_service', 'show_details'], true),

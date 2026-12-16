@@ -1,4 +1,5 @@
-import { isBuiltInPluginMarketplace, isValidPluginMarketplaceName, LOCAL_PLUGIN_MARKETPLACE, OFFICIAL_PLUGIN_MARKETPLACE, } from '@mavis/shared';
+import { isPluginMarketplaceId } from '@mavis/shared/plugin-id';
+import { isBuiltInPluginMarketplace, LOCAL_PLUGIN_MARKETPLACE, OFFICIAL_PLUGIN_MARKETPLACE, } from '@mavis/shared';
 import { PluginSystemError } from '../../errors.js';
 const MAX_PLUGIN_NAME_LENGTH = 128;
 // Path separators, NUL, other C0 controls, and characters Windows rejects in a
@@ -15,7 +16,7 @@ export function pluginIdFromInstallDirectory(directoryName, manifestName) {
         const name = directoryName.slice(0, at);
         const marketplace = directoryName.slice(at + 1);
         if (isInstallablePluginName(name) &&
-            isValidPluginMarketplaceName(marketplace) &&
+            isPluginMarketplaceId(marketplace) &&
             !isBuiltInPluginMarketplace(marketplace)) {
             return { name, marketplace };
         }
@@ -40,7 +41,7 @@ export function isInstallablePluginName(name) {
 export function isInstallablePluginId(id) {
     const marketplaceValid = id.marketplace === LOCAL_PLUGIN_MARKETPLACE ||
         (id.marketplace !== OFFICIAL_PLUGIN_MARKETPLACE &&
-            isValidPluginMarketplaceName(id.marketplace));
+            isPluginMarketplaceId(id.marketplace));
     return marketplaceValid && isInstallablePluginName(id.name);
 }
 export function assertInstallablePluginId(id) {

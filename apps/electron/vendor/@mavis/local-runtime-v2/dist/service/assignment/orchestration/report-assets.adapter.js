@@ -37,4 +37,28 @@ export function readAssignmentAssets(db, sessionId, turnId) {
     }
     return [...roles].map(([path, role]) => (role ? { path, role } : { path }));
 }
+export async function enrichSummaryItem(options, entry) {
+    const { sessionId, reportKey, deliverables: namedDeliverables } = entry.result;
+    const latest = await options.tasks.get(sessionId);
+    const deliverables = latest?.completion?.deliverables
+        ? [...latest.completion.deliverables]
+        : undefined;
+    let unlabeledWarning;
+    if (namedDeliverables === undefined) {
+        const parts = reportKey.split(':');
+        const turnId = parts.length >= 3 ? parts.slice(1, -1).join(':') : undefined;
+        const roundAssets = turnId ? await options.assets(sessionId, turnId) : [];
+        if (roundAssets.length > 0 && roundAssets.every((asset) => asset.role === undefined)) {
+            const paths = [...new Set(roundAssets.map((asset) => asset.path))];
+            unlabeledWarning =
+                `本轮新增文件均未标 role（${paths.join('、')}），默认不会自动作为交付物卡片展示给用户；` +
+                    '如需展示给用户，请在接下来的 send_to_user 中直接附带 <deliver-assets> 卡片。';
+        }
+    }
+    return {
+        ...entry.summaryItem,
+        ...(deliverables !== undefined ? { deliverables } : {}),
+        ...(unlabeledWarning !== undefined ? { unlabeledWarning } : {}),
+    };
+}
 //# sourceMappingURL=report-assets.adapter.js.map

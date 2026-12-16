@@ -26,6 +26,13 @@ export async function hasShadowRegistryBackup(backupDirs) {
     const found = await Promise.all(backups.map((file) => access(file).then(() => true, () => false)));
     return found.includes(true);
 }
+export function shadowAuthError(auth) {
+    if (auth === 'required')
+        return new ShadowHostError('shadow_credentials_required', 'Windows requires account credentials to sign in to the background desktop.');
+    if (auth === 'rejected')
+        return new ShadowHostError('shadow_credentials_rejected', 'Windows rejected the saved background desktop credentials; they have been cleared.');
+    return undefined;
+}
 export class ShadowHostError extends Error {
     code;
     name = 'ShadowHostError';
@@ -58,6 +65,7 @@ export async function startShadowHost(options) {
         '--height',
         String(options.height ?? 800),
         ...(options.title ? ['--title', options.title] : []),
+        ...(options.credTarget ? ['--cred-target', options.credTarget] : []),
     ];
     const child = (options.spawnHost ?? spawnHidden)(options.executable, args);
     let exitCode;
@@ -117,6 +125,7 @@ export async function restoreShadowRegistry(executable, stateDir, spawnHost = sp
     return 'restored';
 }
 const CHECK_SUPPORT_TIMEOUT_MS = 10_000;
+const CREDENTIALS_TIMEOUT_MS = 10_000;
 // Covers the user reading and answering the UAC prompt.
 const ENABLE_TIMEOUT_MS = 5 * 60_000;
 /** Read-only: never touches the registry, RDP or any session. */
@@ -182,6 +191,128 @@ function runHostOnce(spawnHost, executable, args, timeoutMs) {
             resolve(code);
         });
     });
+}
+/**
+ * Reads the current Windows session's account kind/username and whether a shadow-desktop
+ * credential is stored in Windows Credential Manager. Never reads or returns a password.
+ * Returns `null` when the installed host predates credential support.
+ */
+export async function readShadowAccountInfo(executable, options = {}) {
+    const args = [
+        ...(options.credTarget ? ['--cred-target', options.credTarget] : []),
+        '--account-info',
+    ];
+    const spawnChild = options.spawnPipe ??
+        ((exe, argv) => spawn(exe, argv, { stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true }));
+    return new Promise((resolve) => {
+        let child;
+        try {
+            child = spawnChild(executable, args);
+        }
+        catch {
+            resolve(null);
+            return;
+        }
+        let stdout = '';
+        let settled = false;
+        const finish = (value) => {
+            if (settled)
+                return;
+            settled = true;
+            clearTimeout(timer);
+            resolve(value);
+        };
+        child.stdout?.setEncoding('utf8');
+        child.stdout?.on('data', (chunk) => {
+            if (stdout.length < 4096)
+                stdout += chunk;
+        });
+        const timer = setTimeout(() => {
+            child.kill();
+            finish(null);
+        }, CREDENTIALS_TIMEOUT_MS);
+        child.once('error', () => finish(null));
+        // Wait for `close` rather than `exit` so buffered stdout chunks emitted after process exit
+        // have been delivered before parsing.
+        child.once('close', (code) => {
+            if (code !== 0) {
+                finish(null);
+                return;
+            }
+            const fields = {};
+            for (const part of stdout.replace(/\r?\n.*$/s, '').split('\t')) {
+                const eq = part.indexOf('=');
+                if (eq > 0)
+                    fields[part.slice(0, eq)] = part.slice(eq + 1);
+            }
+            if (fields.kind !== 'microsoft' && fields.kind !== 'local') {
+                finish(null);
+                return;
+            }
+            const saved = fields.saved === '1';
+            finish({
+                kind: fields.kind,
+                username: fields.username ?? '',
+                saved,
+                ...(saved && fields.savedUser ? { savedUser: fields.savedUser } : {}),
+            });
+        });
+    });
+}
+/**
+ * Saves the user's Windows sign-in credentials to Windows Credential Manager through the host's
+ * stdin pipe so the password never appears in command-line arguments, environment variables, files
+ * or logs.
+ */
+export async function saveShadowCredentials(executable, input) {
+    const username = (input.username ?? '').trim();
+    const password = input.password;
+    if (!password ||
+        password.length > 512 ||
+        /[\r\n\0]/.test(password) ||
+        username.length > 512 ||
+        /[\t\r\n\0]/.test(username))
+        return 'failed';
+    const args = [
+        ...(input.credTarget ? ['--cred-target', input.credTarget] : []),
+        '--save-credentials',
+    ];
+    const spawnChild = input.spawnStdin ??
+        ((exe, argv) => spawn(exe, argv, { stdio: ['pipe', 'ignore', 'ignore'], windowsHide: true }));
+    return new Promise((resolve) => {
+        let child;
+        try {
+            child = spawnChild(executable, args);
+        }
+        catch {
+            resolve('failed');
+            return;
+        }
+        const timer = setTimeout(() => {
+            child.kill();
+            resolve('failed');
+        }, CREDENTIALS_TIMEOUT_MS);
+        child.once('error', () => {
+            clearTimeout(timer);
+            resolve('failed');
+        });
+        child.once('exit', (code) => {
+            clearTimeout(timer);
+            if (code === 0)
+                resolve('saved');
+            else if (code === 2)
+                resolve('unsupported_host');
+            else
+                resolve('failed');
+        });
+        child.stdin?.on('error', () => undefined);
+        child.stdin?.end(`${username}\n${password}\n`, 'utf8');
+    });
+}
+/** Deletes any saved background-desktop credential from Windows Credential Manager. */
+export async function clearShadowCredentials(executable, options = {}) {
+    const code = await runHostOnce(options.spawnHost ?? spawnHidden, executable, [...(options.credTarget ? ['--cred-target', options.credTarget] : []), '--clear-credentials'], CREDENTIALS_TIMEOUT_MS);
+    return code === 0;
 }
 function spawnHidden(executable, args) {
     return spawn(executable, args, { stdio: 'ignore', windowsHide: true });
@@ -290,6 +421,9 @@ function createHost(child, socket, exited, exitCode) {
             const deadline = Date.now() + timeoutMs;
             let state = await host.status();
             while (!(state.connected === 1 && state.child > 0)) {
+                const authError = shadowAuthError(state.auth);
+                if (authError)
+                    throw authError;
                 if (Date.now() > deadline)
                     throw new ShadowHostError('shadow_connect_timeout', `Child session did not connect (connected=${state.connected}, reason=${state.reason}).`);
                 await delay(250);
@@ -385,6 +519,7 @@ function parseState(fields) {
         child: number(fields.child),
         reason: number(fields.reason),
         takeover: fields.takeover === '1',
+        ...(fields.auth === 'required' || fields.auth === 'rejected' ? { auth: fields.auth } : {}),
     };
 }
 //# sourceMappingURL=host.js.map

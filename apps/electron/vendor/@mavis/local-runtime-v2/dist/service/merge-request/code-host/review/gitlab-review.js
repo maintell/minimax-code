@@ -41,7 +41,6 @@ function numericId(id, what) {
         throw new CodeHostRequestError('not_found', `GitLab has no such ${what}`);
     return id;
 }
-// ---- Notes ----
 async function updateNote(ref, edit, context) {
     if (edit.pending)
         return updatePendingComment(ref, edit, context.call);

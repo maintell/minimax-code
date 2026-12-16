@@ -1,5 +1,7 @@
 import { KeyedOperationLane } from '@mavis/shared/keyed-operation-lane';
-import { applySessionClioEvent, classifySessionClioSource, createSessionClioState, EvalQueryTrigger, isSessionClioSealed, SessionClioContradictionError, } from '@mavis/shared/session-clio';
+import { applySessionClioEvent, classifySessionClioSource, createSessionClioState, EvalQueryTrigger, EvalTurnStatus, isSessionClioSealed, SessionClioContradictionError, } from '@mavis/shared/session-clio';
+import { SESSION_CLIO_OUTBOX_RETIRED_AT_MS, } from './contracts.js';
+import { deriveBunnyBatchMetadata, isBunnySpaceSessionId, parseBunnySpaceSessionId, } from './bunny/space-id.js';
 const DUE_SCAN_LIMIT = 64;
 const OUTBOX_CLAIM_LIMIT = 64;
 const OUTBOX_BATCH_STEPS = 16;
@@ -12,26 +14,14 @@ const MAX_FLUSH_ROUND_DURATION_MS = 120_000;
 const RETRY_BASE_MS = 30_000;
 const RETRY_MAX_MS = 30 * 60_000;
 /**
- * Delivery budget for a batch the transport classified as non-retryable.
+ * Attempts one record gets against a server that refuses it before it is discarded.
  *
- * The transport already decided the server will keep rejecting this exact
- * request; honoring that verdict on the first response would make one
- * transiently misclassifying middlebox (a gateway 400 mid-deploy) permanent,
- * so the batch gets this many total delivery attempts before it is retired.
- * Attempts are counted across all failures, so a batch that burned its budget
- * on network errors retires on its first permanent rejection — by then the
- * classification is not the flaky part.
+ * Only a refusal spends budget: the server read these bytes and answered that it will
+ * not take them, so keeping the record would hold a flush round and everything behind it
+ * forever. Three attempts leave room for a gateway that misjudged one request without
+ * turning one bad record into a retry drone.
  */
-const NON_RETRYABLE_ATTEMPT_LIMIT = 3;
-/**
- * `next_attempt_at_ms` for retired records: 9999-12-31T23:59:59.999Z.
- *
- * A retired row keeps its bytes and `last_error` on disk for inspection and
- * resubmission by a future migration, but is never claimed again: `claimReady`
- * filters on `next_attempt_at_ms <= now`, and this value is unreachable while
- * staying a plain readable timestamp rather than a magic flag column.
- */
-const SESSION_CLIO_OUTBOX_RETIRED_AT_MS = 253_402_300_799_999;
+const DELIVERY_ATTEMPT_LIMIT = 3;
 /**
  * Drives the shared Session Clio lifecycle engine from the real desktop runtime
  * paths.
@@ -44,33 +34,25 @@ const SESSION_CLIO_OUTBOX_RETIRED_AT_MS = 253_402_300_799_999;
 export function createSessionClioCapture(options) {
     const lane = new KeyedOperationLane();
     let flushing;
-    let deferredFlushPending = false;
-    const detachedIdleFlushes = new WeakSet();
     // Every flush path funnels through this one single-flight promise. The tick
     // used to call the flush routine directly on its own lane, so a timer flush
     // and an explicit flush could claim the same rows concurrently: both would
     // send, both would defer, and one real failure burned two attempts of the
     // per-record delivery budget.
     const flushShared = () => {
-        deferredFlushPending = false;
         flushing ??= flushPendingOutbox();
         return flushing;
     };
-    options.registerIdleFlush?.(() => {
-        if (!deferredFlushPending || options.shouldDeferFlush?.())
-            return;
-        detachedIdleFlushes.add(flushShared());
-    });
     const capture = {
         admitQuery: (input) => run(input.sessionId, () => admitQuery(options, lane, input)),
         bindTurn: (input) => run(input.sessionId, () => bindTurn(options, lane, input)),
         finalizeTurn: (input) => run(input.sessionId, () => finalizeTurn(options, lane, input)),
         tick: async () => {
             await run('tick', () => tick(options, lane));
-            if (options.shouldDeferFlush?.()) {
-                deferredFlushPending = true;
-                return;
-            }
+            // Capture and upload are decoupled: a durable record must never wait for a Turn to
+            // finish. The removed gate skipped the whole flush whenever any Turn was active,
+            // and Bunny's main conversation always is — so its records were never uploaded and
+            // nothing said why. Which records may ship is now decided per Session in the store.
             await flushShared();
         },
         flushOutbox: flushShared,
@@ -212,14 +194,18 @@ async function finalizeTurn(options, lane, input) {
         if (!row.state.turns.some((turn) => turn.turn_id === input.turnId))
             return;
         const answer = await options.finalAnswer.read(input);
+        const hasVisibleResponse = answer.text.trim().length > 0;
+        const effectiveStatus = input.status === EvalTurnStatus.Completed && !hasVisibleResponse
+            ? EvalTurnStatus.Unfinished
+            : input.status;
         const now = options.nowMs();
         const emitted = advance(row.state, [
             { kind: 'tick', now_ms: now },
             {
                 kind: 'terminal',
                 turn_id: input.turnId,
-                turn_status: input.status,
-                ...(answer.text.length > 0 ? { final_response: answer.text } : {}),
+                turn_status: effectiveStatus,
+                ...(hasVisibleResponse ? { final_response: answer.text } : {}),
                 ...(answer.messageIds.length > 0 ? { final_message_ids: [...answer.messageIds] } : {}),
                 occurred_at_ms: now,
             },
@@ -235,8 +221,10 @@ async function finalizeTurn(options, lane, input) {
     });
 }
 async function tick(options, lane) {
-    const due = options.store.listDue(options.nowMs(), DUE_SCAN_LIMIT);
+    const due = options.store.listDue(options.nowMs(), DUE_SCAN_LIMIT, { filter: 'standard' });
     for (const candidate of due) {
+        if (isBunnySpaceSessionId(candidate.sessionId))
+            continue;
         await lane.run(laneKey({ identityKey: candidate.identityKey }, candidate.sessionId), () => {
             const row = options.store.read(candidate.identityKey, candidate.sessionId);
             if (!row || row.eligibility !== 'enrolled' || !row.state)
@@ -265,66 +253,143 @@ async function tick(options, lane) {
 }
 async function flushOutbox(options) {
     const identity = options.identity.current();
-    if (!identity || !options.transport.ready())
+    if (!identity) {
+        diagnose(options, { event: 'flush_skipped', reason: 'no-identity' });
         return;
+    }
+    if (!options.transport.ready()) {
+        diagnose(options, {
+            event: 'flush_skipped',
+            reason: 'transport-not-ready',
+            detail: { identityKey: identity.identityKey },
+        });
+        return;
+    }
     const claimed = options.store.claimReady({
         identityKey: identity.identityKey,
         nowMs: options.nowMs(),
         limit: OUTBOX_CLAIM_LIMIT,
     });
-    const roundStartedAtMs = options.nowMs();
-    let attemptedBatch = false;
-    let failedSessionId;
+    // Nothing claimable is the normal steady state — unsealed Bunny spaces are parked by
+    // design and their waits are reported by the coordinator — so it is not logged here.
+    if (claimed.length === 0)
+        return;
+    await deliverClaimedBatches(options, identity.identityKey, claimed);
+}
+/**
+ * Uploads the claimed batches of one flush round, in claim order.
+ *
+ * A Session whose batch just failed must not have its later batches sent in the same round:
+ * records travel in seq order, and delivering past a failure would create exactly the hole
+ * the claim gate exists to prevent.
+ */
+async function deliverClaimedBatches(options, identityKey, claimed) {
+    const round = {
+        startedAtMs: options.nowMs(),
+        attempted: false,
+        sentBatches: 0,
+        failedSessionId: undefined,
+    };
     for (const batch of batchBySession(claimed)) {
-        if (attemptedBatch && options.nowMs() - roundStartedAtMs >= MAX_FLUSH_ROUND_DURATION_MS)
-            return;
         const first = batch[0];
-        if (!first || first.sessionId === failedSessionId)
+        if (!first || first.sessionId === round.failedSessionId)
             continue;
-        attemptedBatch = true;
-        const stepOutcome = await deliverClaimedBatch(options, identity.identityKey, first, batch);
+        if (round.attempted && options.nowMs() - round.startedAtMs >= MAX_FLUSH_ROUND_DURATION_MS) {
+            diagnose(options, {
+                event: 'flush_stopped',
+                reason: 'round-budget-exhausted',
+                detail: { ...roundDetail(claimed, round), roundMs: options.nowMs() - round.startedAtMs },
+            });
+            return;
+        }
+        round.attempted = true;
+        const stepOutcome = await deliverClaimedBatch(options, identityKey, first, batch);
         if (stepOutcome === 'stop')
             return;
         if (stepOutcome === 'session_failed')
-            failedSessionId = first.sessionId;
+            round.failedSessionId = first.sessionId;
+        else
+            round.sentBatches += 1;
     }
+    diagnose(options, { event: 'flush_round', detail: roundDetail(claimed, round) });
+}
+function roundDetail(claimed, round) {
+    return {
+        claimedRecords: claimed.length,
+        sentBatches: round.sentBatches,
+        ...(round.failedSessionId ? { failedSessionId: round.failedSessionId } : {}),
+    };
 }
 async function deliverClaimedBatch(options, identityKey, first, batch) {
     // Re-check before every request: signing in as someone else mid-flush must
     // not ship one identity's records under another's credentials.
-    if (options.identity.current()?.identityKey !== identityKey)
+    if (options.identity.current()?.identityKey !== identityKey) {
+        diagnose(options, {
+            event: 'flush_stopped',
+            reason: 'identity-changed',
+            sessionId: first.sessionId,
+            detail: { identityKey, records: batch.length },
+        });
         return 'stop';
+    }
     const seqs = batch.map((record) => record.seq);
-    const result = await options.transport.send({
-        trajectoryId: first.trajectoryId,
-        captureOrigin: first.captureOrigin,
-        sessionId: first.sessionId,
-        records: batch,
-    });
-    if (result.status === 'skipped')
+    const result = await sendOutboxBatch(options, first, batch);
+    if (result.status === 'skipped') {
+        diagnose(options, {
+            event: 'flush_send_skipped',
+            sessionId: first.sessionId,
+            reason: result.reason,
+            detail: batchDetail(batch),
+        });
         return 'stop';
+    }
     if (result.status === 'sent') {
         options.store.deleteSent({ identityKey, sessionId: first.sessionId, seqs });
         return 'ok';
     }
-    deferFailedBatch(options, { identityKey, batch, result });
+    diagnose(options, {
+        event: 'flush_send_failed',
+        sessionId: first.sessionId,
+        reason: result.reason,
+        detail: {
+            ...batchDetail(batch),
+            retryable: result.retryable,
+            serverRejected: result.serverRejected,
+            ...(result.httpStatus !== undefined ? { httpStatus: result.httpStatus } : {}),
+            ...(result.responseBody ? { responseBody: result.responseBody } : {}),
+        },
+    });
+    settleFailedBatch(options, { identityKey, batch, result });
     return result.retryable ? 'session_failed' : 'stop';
 }
+/** Counts that make one upload decision reproducible from a log line. */
+function batchDetail(batch) {
+    return {
+        records: batch.length,
+        firstSeq: batch[0]?.seq,
+        lastSeq: batch.at(-1)?.seq,
+        attempts: batch.reduce((max, record) => Math.max(max, record.attempts), 0),
+    };
+}
 /**
- * Defers a failed batch to its next attempt, or retires spent records for good.
+ * Settles a failed batch: defers what may still be delivered, discards what the server refused.
  *
- * A non-retryable rejection consumes delivery budget instead of deferring
- * forever: the transport's classification means the server will keep rejecting
- * these exact bytes, and an immortal poisoned batch both hides the real defect
- * behind a 30-minute retry drone and wastes the flush round that claims it
- * ahead of healthy sessions.
+ * A record the server refused in `DELIVERY_ATTEMPT_LIMIT` attempts is deleted from
+ * the outbox. Parking it instead — retired on an unreachable timestamp — left it inside the
+ * claim gate, and the gate refuses to claim a record while an earlier record of the same
+ * Session is still waiting: one undeliverable record then blocked its Session's healthy
+ * records forever, and nothing in the queue said why. The records behind a poisoned one are
+ * worth more than the poisoned one.
  *
- * The budget is spent per record, not per batch: a claim round can put a
- * fresh record in the same batch as one that already burned two attempts, and
- * retiring the newcomer on its batch-mate's history would permanently park a
- * record that never got a delivery attempt of its own.
+ * Only a refusal spends budget. A transport error, a timeout, a rate limit, an auth failure
+ * or a server-side error says nothing about these bytes, so such a failure defers the record
+ * however many attempts it already burned: an offline hour must not delete a queue.
+ *
+ * The budget is spent per record, not per batch: a claim round can put a fresh record in the
+ * same batch as one that already burned two attempts, and discarding the newcomer on its
+ * batch-mate's history would drop a record that never got a delivery attempt of its own.
  */
-function deferFailedBatch(options, input) {
+function settleFailedBatch(options, input) {
     const { identityKey, batch, result } = input;
     const first = batch[0];
     if (!first)
@@ -333,22 +398,12 @@ function deferFailedBatch(options, input) {
     const deferred = [];
     let deferredAttempts = 0;
     for (const record of batch) {
-        if (!result.retryable && record.attempts + 1 >= NON_RETRYABLE_ATTEMPT_LIMIT) {
-            retired.push(record.seq);
+        if (result.serverRejected && record.attempts + 1 >= DELIVERY_ATTEMPT_LIMIT) {
+            retired.push(record);
+            continue;
         }
-        else {
-            deferred.push(record.seq);
-            deferredAttempts = Math.max(deferredAttempts, record.attempts);
-        }
-    }
-    if (retired.length > 0) {
-        options.store.deferSent({
-            identityKey,
-            sessionId: first.sessionId,
-            seqs: retired,
-            nextAttemptAtMs: SESSION_CLIO_OUTBOX_RETIRED_AT_MS,
-            reason: `retired: ${result.reason}`,
-        });
+        deferred.push(record.seq);
+        deferredAttempts = Math.max(deferredAttempts, record.attempts);
     }
     if (deferred.length > 0) {
         options.store.deferSent({
@@ -360,6 +415,31 @@ function deferFailedBatch(options, input) {
             nextAttemptAtMs: options.nowMs() + backoffMs(deferredAttempts),
             reason: result.reason,
         });
+    }
+    if (retired.length > 0) {
+        options.store.deferSent({
+            identityKey,
+            sessionId: first.sessionId,
+            seqs: retired.map((record) => record.seq),
+            nextAttemptAtMs: SESSION_CLIO_OUTBOX_RETIRED_AT_MS,
+            reason: result.reason,
+        });
+        // Retain the row in the outbox (never delete) while parking it on the retired sentinel
+        // so the per-session sequence gate ignores it and later records keep shipping.
+        for (const record of retired) {
+            diagnose(options, {
+                event: 'outbox_record_retired',
+                sessionId: first.sessionId,
+                reason: result.reason,
+                detail: {
+                    seq: record.seq,
+                    stepType: record.stepType,
+                    attempts: record.attempts + 1,
+                    ...(result.httpStatus !== undefined ? { httpStatus: result.httpStatus } : {}),
+                    ...(result.responseBody ? { responseBody: result.responseBody } : {}),
+                },
+            });
+        }
     }
     report(options, first.sessionId, new Error(`clio upload failed: ${result.reason}`));
 }
@@ -452,8 +532,31 @@ function batchBySession(records) {
 function backoffMs(attempts) {
     return Math.min(RETRY_MAX_MS, RETRY_BASE_MS * 2 ** Math.min(attempts, 8));
 }
+function sendOutboxBatch(options, first, batch) {
+    const sessionMetadata = deriveBunnyBatchMetadata(first.sessionId, batch);
+    return options.transport.send({
+        trajectoryId: first.trajectoryId,
+        captureOrigin: first.captureOrigin,
+        sessionId: first.sessionId,
+        records: batch,
+        ...(sessionMetadata ? { sessionMetadata } : {}),
+    });
+}
 function laneKey(identity, sessionId) {
     return `${identity.identityKey}\u0000${sessionId}`;
+}
+/**
+ * Reports a non-failure decision. A Bunny space epoch id also yields its space id, so a
+ * log line names the 事项 without the reader having to parse the session id.
+ */
+function diagnose(options, input) {
+    try {
+        const parsed = input.sessionId ? parseBunnySpaceSessionId(input.sessionId) : undefined;
+        options.diagnose?.(parsed ? { ...input, spaceId: input.spaceId ?? parsed.spaceId } : input);
+    }
+    catch {
+        // Diagnostics must never become the failure they are reporting.
+    }
 }
 function report(options, sessionId, error) {
     const prefix = error instanceof SessionClioContradictionError

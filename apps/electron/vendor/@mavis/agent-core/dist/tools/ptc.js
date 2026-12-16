@@ -62,6 +62,9 @@ export function readPtcExecutionDetails(message) {
     // entry this build does not know, must not cost the caller its child calls
     // and retained facts as well.
     const sources = readPtcScriptSources(ptc.sources);
+    // Same best-effort rule as `sources`: an unreadable list, or one entry this
+    // build does not know, must not cost the caller its child calls and facts.
+    const taskOutputReads = readPtcTaskOutputReads(ptc.task_output_reads);
     if (childCalls.length !== ptc.child_calls.length ||
         retainedFacts.length !== ptc.retained_facts.length) {
         return undefined;
@@ -70,6 +73,9 @@ export function readPtcExecutionDetails(message) {
         version: 1,
         child_calls: childCalls,
         retained_facts: retainedFacts,
+        ...(taskOutputReads && taskOutputReads.length > 0
+            ? { task_output_reads: taskOutputReads }
+            : {}),
         ...(sources && sources.length > 0 ? { sources } : {}),
         ...(typeof ptc.host_forced_content === 'string'
             ? { host_forced_content: ptc.host_forced_content }
@@ -86,6 +92,25 @@ function readPtcScriptSources(value) {
     if (!Array.isArray(value))
         return undefined;
     return value.filter(isPtcScriptSourceRecord);
+}
+/**
+ * The `task_output` observations this build understands, or undefined when
+ * there is no list to read. An entry this build cannot read is dropped instead
+ * of failing the whole envelope, for the same reason `sources` is best effort.
+ */
+function readPtcTaskOutputReads(value) {
+    if (!Array.isArray(value))
+        return undefined;
+    return value.filter(isPtcTaskOutputReadRecord);
+}
+function isPtcTaskOutputReadRecord(value) {
+    return (isRecord(value) &&
+        isNonEmptyString(value.child_tool_call_id) &&
+        isNonEmptyString(value.task_id) &&
+        (value.status === undefined || isNonEmptyString(value.status)) &&
+        (value.next_offset === undefined ||
+            (isSafeInteger(value.next_offset) && value.next_offset >= 0)) &&
+        (value.is_error === undefined || value.is_error === true));
 }
 function isPtcScriptSourceRecord(value) {
     return (isRecord(value) &&
@@ -117,6 +142,7 @@ export function readPtcChildExecutionDetails(value) {
         return undefined;
     }
     const retainedFacts = ptcChild.retained_facts.filter(isPtcRetainedFact);
+    const taskOutputReads = readPtcTaskOutputReads(ptcChild.task_output_reads);
     if (retainedFacts.length !== ptcChild.retained_facts.length ||
         ptcChild.record.child_tool_call_id !== value.tool_call_id ||
         ptcChild.record.parent_tool_call_id !== value.parent_tool_call_id) {
@@ -126,6 +152,9 @@ export function readPtcChildExecutionDetails(value) {
         version: 1,
         record: ptcChild.record,
         retained_facts: retainedFacts,
+        ...(taskOutputReads && taskOutputReads.length > 0
+            ? { task_output_reads: taskOutputReads }
+            : {}),
     };
 }
 function isPtcToolCallRecord(value) {

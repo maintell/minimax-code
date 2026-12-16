@@ -1,0 +1,19 @@
+{
+  "schemaVersion": 1,
+  "name": "mac-maps",
+  "displayName": "地点",
+  "version": "1.0.0",
+  "description": "查找指定地点周边的商家和地址。搜索当前位置附近的地点时，在 Apple 地图里查看结果。",
+  "author": "MiniMax",
+  "icon": "icon.png",
+  "category": "Other",
+  "exampleQueries": [
+    "查找上海人民广场附近的咖啡馆",
+    "在 Apple 地图查看我附近的药店"
+  ],
+  "apps": [],
+  "mcpServers": [],
+  "skills": [
+    "skills/mac-maps/SKILL.md"
+  ]
+}

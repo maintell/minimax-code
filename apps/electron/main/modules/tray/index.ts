@@ -1,7 +1,3 @@
-/**
- * 系统托盘模块
- * 在系统托盘区域显示图标，支持点击唤起应用
- */
 import { getTrayIcon } from "./icon";
 import { Menu, app, Tray, nativeImage } from "electron";
 import { DISPLAY_NAME } from "../../config/constants";
@@ -40,9 +36,6 @@ export function createContextMenu() {
         },
     ]);
 }
-/**
- * 创建系统托盘
- */
 export function createTray(options = {}) {
     trayQuitHandler = options.onQuit;
     if (tray) {
@@ -82,18 +75,12 @@ function applyTrayBehavior(t) {
         t.popUpContextMenu(createContextMenu());
     });
 }
-/**
- * 销毁托盘
- */
 export function destroyTray() {
     if (tray) {
         tray.destroy();
         tray = null;
     }
 }
-/**
- * 获取托盘实例
- */
 export function getTray() {
     return tray;
 }
@@ -105,9 +92,6 @@ export function refreshTrayMenu() {
         applyTrayBehavior(tray);
     }
 }
-/**
- * 设置托盘图标
- */
 export function setTrayIcon(iconPath) {
     if (tray) {
         const icon = nativeImage.createFromPath(iconPath);
@@ -117,9 +101,6 @@ export function setTrayIcon(iconPath) {
         tray.setImage(icon);
     }
 }
-/**
- * 设置托盘提示文字
- */
 export function setTrayTooltip(tooltip) {
     if (tray) {
         tray.setToolTip(tooltip);

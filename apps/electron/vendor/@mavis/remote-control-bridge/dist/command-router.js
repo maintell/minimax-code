@@ -869,7 +869,6 @@ async function sessionResume(deps, cmd, payload) {
     deps.logger.info(`[rc.router] ${cmd.type} id=${cmd.id} route=${resume.route} status=${response.status}`);
     return { kind: 'ack', payload: {}, stream: { sessionId, response } };
 }
-// ─── 6. cmd.session.stop ────────────────────────────────────────────────
 async function sessionStop(deps, cmd, payload, context) {
     const sessionId = readString(payload.session_id);
     if (!sessionId)
@@ -891,7 +890,6 @@ async function sessionStop(deps, cmd, payload, context) {
         reason: 'user_stop',
     }), 'session');
 }
-// ─── 7. cmd.session.pin ─────────────────────────────────────────────────
 async function sessionPin(deps, cmd, payload) {
     const sessionId = readString(payload.session_id);
     if (!sessionId)
@@ -900,7 +898,6 @@ async function sessionPin(deps, cmd, payload) {
         return missingField('pinned');
     return oneShot(deps, cmd, postJson(`${DESKTOP_API}/pin/session`, { session_id: sessionId, pinned: payload.pinned }), 'session');
 }
-// ─── 8. cmd.permission.respond ──────────────────────────────────────────
 async function permissionRespond(deps, cmd, payload) {
     const groups = normalizePermissionResponses(payload);
     if (groups === undefined) {
@@ -1462,7 +1459,6 @@ async function materializeGenericAttachments(deps, method, payload, field = 'att
     }
     return { ok: true, payload: { ...payload, [field]: result } };
 }
-// ─── shared plumbing ────────────────────────────────────────────────────
 /** Invoke + verbatim-body ack (the §4 one-shot rule). */
 async function oneShot(deps, cmd, request, domain) {
     const response = await invokeLocal(deps, cmd, request);

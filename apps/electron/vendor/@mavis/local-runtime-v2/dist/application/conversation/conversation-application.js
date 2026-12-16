@@ -1,11 +1,13 @@
 import { toUserModelSelection } from './model-selection.js';
 import { TurnContinuationState as TurnContinuationStateView } from '@mavis/thrift-gen/generated/desktop-service/types';
 import { isServerOwnedTurnId } from '@mavis/shared/turn-identity';
-import { isSameSessionAgentName, QueueServiceError, } from '../../service/session-system/index.js';
+import { isSameSessionAgentName, QueueServiceError, reportStartedTurn, stopUserInput, } from '../../service/session-system/index.js';
 import { BunnyContextResetError, DEFAULT_RETRY_CONTINUATION_PROMPT, } from '../../service/turn-system/index.js';
 import { AttachmentRegistrationError, attachmentRegistrationResponse, materializeLocalAttachmentInputs, } from './attachment-registration.js';
 import { buildSessionAbortInput, prepareAbortSession, } from './turn-continuation-delivery.js';
-import { ApplicationError, turnAdmissionError } from './errors.js';
+import { ApplicationError } from './errors.js';
+import { compactionRejectionError, sessionNotFound, submissionApplicationError, } from './turn-rejection-errors.js';
+import { queuedDedupeKey, queuedSendDedupeKey, runUserMessage, userMessageDedupeKey, } from './user-input-relay.js';
 import { outputContractField } from './output-contract.js';
 import { queueServiceApplicationError } from './queue-service-error.js';
 import { countApplicationMetric } from '../session/metrics.js';
@@ -22,16 +24,35 @@ export class ConversationApplication {
         return this.options.turnInspection?.activeTurn(sessionId) ?? Promise.resolve(undefined);
     }
     steer(input) {
-        return this.options.steer(input);
-    }
-    async steerSession(_ctx, req) {
-        const result = await this.options.queueSteer.execute({
-            sessionId: req.id,
-            ...(req.queueItemId ? { queueItemId: req.queueItemId } : {}),
+        // Typing into a running Turn from the command line or an editor is the user's own input too
+        // (spec 5.1): the same hand-over as the desktop send, keyed by the steer's own identity. The
+        // Runtime's own producers steer through the ingress, never through this entry.
+        return this.userMessage(input.sessionId, `user_message:${input.sessionId}:steer:${input.idempotencyKey}`, input, async () => {
+            const result = await this.options.steer(input);
+            // Started a Turn with the message, or queued it to run as one; joining one is neither.
+            if (result.mode === 'activated' || result.mode === 'queued')
+                reportStartedTurn(input.sessionId, result.turnId);
+            return result;
         });
-        return { success: true, queueItemId: result.queueItemId, turnId: result.turnId };
     }
-    async sendMessage(ctx, req, options = {}) {
+    steerSession(_ctx, req) {
+        // Sending a queued message now is the user's own input reaching the Session (spec 5.1).
+        return this.userMessage(req.id, queuedSendDedupeKey(req), req, async () => {
+            const result = await this.options.queueSteer.execute({
+                sessionId: req.id,
+                ...(req.queueItemId ? { queueItemId: req.queueItemId } : {}),
+            });
+            return { success: true, queueItemId: result.queueItemId, turnId: result.turnId };
+        });
+    }
+    sendMessage(ctx, req, options = {}) {
+        const send = () => this.sendMessageNow(ctx, req, options);
+        // Discarding an undelivered message sends nothing: a control action, not input.
+        if (requireNonEmpty(req.discardMessageId))
+            return send();
+        return this.userMessage(req.id, userMessageDedupeKey(req), req, send);
+    }
+    async sendMessageNow(ctx, req, options) {
         const gateError = await this.sendMessageGateError(req, options);
         if (gateError)
             return gateError;
@@ -156,11 +177,11 @@ export class ConversationApplication {
         const result = await this.options.turn.inspectContinuation(req.id);
         return { state: turnContinuationStateView(result.state) };
     }
-    async continueTurn(_ctx, req) {
+    async continueTurn(ctx, req) {
         if (!(await this.options.sessionReader.find(req.id))) {
             return streamOpenError(404, 'local_session_not_found', `Session not found: ${req.id}`);
         }
-        return mapV2TurnStreamResult(await this.options.continuation.open(req.id), streamWireOptions(req));
+        return mapV2TurnStreamResult(await this.options.continuation.open(req.id, ...(fromRemoteControl(ctx) ? [{ remoteControl: true }] : [])), streamWireOptions(req));
     }
     /**
      * Cancels the optional next-message suggestion for one exact settled Turn.
@@ -226,6 +247,10 @@ export class ConversationApplication {
                     return { status: 'not-running' };
                 throw turnOwnedByOtherRuntimeError();
             }
+            // A stop of the Session that names no Turn also reaches the user's input still waiting for the
+            // inbox Worker: it never starts, as with a Turn submission stopped before it begins (spec 5).
+            if (!req.turnId)
+                stopUserInput(this.options.userInputInbox?.(), req.id);
             return this.options.turn.abort(buildSessionAbortInput({
                 req,
                 prepared,
@@ -278,7 +303,18 @@ export class ConversationApplication {
             // The submission stands; dropping a pending plan is a side effect.
         }
     }
-    async enqueueMessage(ctx, req) {
+    /**
+     * The rest of an entry for the user's message (event-driven spec 5): a coordinator's main
+     * conversation has its inbox's Worker run it in that Session's order; every other Session, or a
+     * host without an inbox, runs it at once. Its answer or error comes back unchanged.
+     */
+    userMessage(sessionId, dedupeKey, request, entry) {
+        return runUserMessage(this.options.userInputInbox?.(), { sessionId, dedupeKey, request }, entry);
+    }
+    enqueueMessage(ctx, req) {
+        return this.userMessage(req.id, queuedDedupeKey(req), req, () => this.enqueueMessageNow(ctx, req));
+    }
+    async enqueueMessageNow(ctx, req) {
         const reviewError = reviewAdmissionError(req);
         if (reviewError)
             throw reviewError;
@@ -306,6 +342,8 @@ export class ConversationApplication {
         if (result.mode !== 'queued') {
             throw new Error('Queue-enabled submit returned a non-queued result');
         }
+        if (!result.queue.replayed)
+            reportStartedTurn(req.id, result.turnId);
         // A Queue entry starts no Turn, so nothing else tells the Runtime the user
         // is attending this Session again.
         await this.noteUserMessageAccepted(req.id);
@@ -494,9 +532,11 @@ function messageProvenance(req) {
  * Marks a message a paired phone sent over Remote Control (the bridge sets this header, see
  * http/app.ts): nobody at this computer answers questions such as the background desktop card.
  */
+function fromRemoteControl(ctx) {
+    return ctx.fromRemoteControl === true;
+}
 function remoteControlProvenance(ctx, provenance) {
-    const headers = ctx.requestHeaders;
-    if (headers?.get('X-MCode-Request-Source') !== 'remote-control')
+    if (!fromRemoteControl(ctx))
         return provenance;
     return {
         ...provenance,
@@ -628,9 +668,6 @@ function lifecycleSucceeded(result) {
         return result.status === 'aborted' || result.status === 'released';
     return true;
 }
-function sessionNotFound(sessionId) {
-    return new ApplicationError(404, 'local_session_not_found', `Session not found: ${sessionId}`);
-}
 /** Reuses the existing busy key so every client already recognizes it. */
 function turnOwnedByOtherRuntimeError() {
     return new ApplicationError(409, 'local_session_busy', 'Session is running in another MCode process. Stop it from that process.');
@@ -654,65 +691,6 @@ function sendMessagePreparationError(error) {
 }
 function streamOpenError(status, key, message) {
     return { ok: false, status, body: { sseErrorCode: 0, code: status, key, message } };
-}
-function submissionApplicationError(reason, sessionId) {
-    if (reason === 'invalid-input') {
-        return new ApplicationError(400, 'local_queue_invalid', 'Queue message is invalid');
-    }
-    return compactionRejectionError(reason, sessionId);
-}
-function compactionRejectionError(...args) {
-    const admissionError = turnAdmissionError(args[0]);
-    return admissionError
-        ? new ApplicationError(admissionError.status, admissionError.key, admissionError.message)
-        : genericRejectionError(...args);
-}
-function genericRejectionError(reason, sessionId) {
-    if (reason === 'invalid-session')
-        return sessionNotFound(sessionId);
-    if (reason === 'invalid-input') {
-        return new ApplicationError(400, 'local_turn_invalid_input', 'Turn input is invalid');
-    }
-    if (reason === 'priority-blocked') {
-        return new ApplicationError(409, 'local_session_has_queued_messages', 'An earlier queued message has priority');
-    }
-    if (reason === 'ingress-conflict') {
-        return new ApplicationError(409, 'local_turn_ingress_conflict', 'Turn ingress conflicts');
-    }
-    const policyError = policyRejectionError(reason);
-    if (policyError)
-        return policyError;
-    if (reason === 'duplicate') {
-        return new ApplicationError(409, 'local_turn_duplicate', 'Turn was already accepted');
-    }
-    if (reason === 'session-deleting') {
-        return new ApplicationError(409, 'local_session_deleting', 'Session is being deleted');
-    }
-    if (reason === 'session-mutating') {
-        return new ApplicationError(409, 'local_session_mutating', 'Session conversation is being changed');
-    }
-    if (reason === 'compaction-active') {
-        return new ApplicationError(409, 'local_session_compacting', 'Session compaction is active');
-    }
-    return new ApplicationError(409, 'local_session_busy', 'Session already has an active Turn. Retry with queueing enabled to deliver it later.');
-}
-function policyRejectionError(reason) {
-    if (reason === 'policy:runtime:draining') {
-        return new ApplicationError(503, 'local_runtime_draining', 'MCode is preparing to restart. Retry after reconnecting.');
-    }
-    if (reason === 'policy:plan:lifecycle-active') {
-        return new ApplicationError(409, 'local_plan_lifecycle_active', 'Plan review processing must finish before this request can run');
-    }
-    if (reason === 'policy:plan:questionnaire-active') {
-        return new ApplicationError(409, 'local_plan_questionnaire_active', 'Resolve the pending questionnaire before entering Plan Mode');
-    }
-    if (reason === 'policy:plan:entry-disabled') {
-        return new ApplicationError(409, 'local_plan_entry_disabled', 'New Plan Mode entry is temporarily disabled');
-    }
-    if (reason === 'policy:plan:mode-conflict') {
-        return new ApplicationError(409, 'local_plan_mode_conflict', 'Session mode changed before Plan Mode entry');
-    }
-    return undefined;
 }
 /** Wire options of a stream opened by this request; each stream keeps its own budget. */
 function streamWireOptions(req) {

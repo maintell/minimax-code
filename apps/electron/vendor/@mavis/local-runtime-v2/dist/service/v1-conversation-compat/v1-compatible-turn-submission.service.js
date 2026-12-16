@@ -127,9 +127,13 @@ function questionnaireProvenance(input) {
 }
 function turnProvenance(input) {
     const review = input.source === 'code_review' ? reviewOrigin(input.message.origin) : undefined;
+    const continuedFromTurnId = input.source === 'background-task' || input.source === 'questionnaire'
+        ? originContinuedFromTurnId(input.message.origin)
+        : undefined;
     const sourceContext = {
         ...(input.message.origin !== undefined ? { origin: input.message.origin } : {}),
         ...(review ? { review } : {}),
+        ...(continuedFromTurnId ? { continuedFromTurnId } : {}),
         ...(input.message.channelContext ? { channelContext: input.message.channelContext } : {}),
     };
     return {
@@ -163,6 +167,12 @@ function reviewOrigin(value) {
     if (scope !== 'local_changes' || !isReviewTrigger(trigger))
         return undefined;
     return { trigger, scope };
+}
+function originContinuedFromTurnId(value) {
+    if (!isRecord(value))
+        return undefined;
+    const originTurnId = Reflect.get(value, 'continuedFromTurnId');
+    return typeof originTurnId === 'string' && originTurnId.length > 0 ? originTurnId : undefined;
 }
 function isRecord(value) {
     return typeof value === 'object' && value !== null && !Array.isArray(value);

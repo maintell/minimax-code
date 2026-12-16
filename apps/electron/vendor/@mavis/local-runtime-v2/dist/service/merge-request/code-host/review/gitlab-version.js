@@ -9,6 +9,8 @@ import { asRecord, asString, callApi, jsonBody } from '../adapter.js';
 import { CodeHostRequestError } from '../cli-runner.js';
 /** The first GitLab release whose draft_notes/bulk_publish takes reviewer_state. */
 const REVIEWER_STATE_SINCE = { major: 19, minor: 2 };
+/** The first GitLab release with GET /projects/:id/uploads/:secret/:filename. */
+const UPLOADS_API_SINCE = { major: 17, minor: 4 };
 /** A host upgrades rarely; a day-old answer only delays a new feature showing up. */
 const VERSION_TTL_MS = 6 * 3_600_000;
 /** A failed read counts as an old release, and is tried again sooner. */
@@ -29,6 +31,17 @@ export class GitLabVersions {
     async canRequestChanges(host, call) {
         const release = await this.release(host, call);
         return release !== undefined && atLeast(release, REVIEWER_STATE_SINCE);
+    }
+    /**
+     * Whether the host exposes the Markdown uploads download API (GitLab 17.4+).
+     * `'unknown'` means `GET /version` failed, so callers keep retryable failure
+     * semantics instead of mistaking a transient outage for an older release.
+     */
+    async uploadSupport(host, call) {
+        const release = await this.release(host, call);
+        if (!release)
+            return 'unknown';
+        return atLeast(release, UPLOADS_API_SINCE) ? 'supported' : 'unsupported';
     }
     async release(host, call) {
         const known = this.known.get(host);

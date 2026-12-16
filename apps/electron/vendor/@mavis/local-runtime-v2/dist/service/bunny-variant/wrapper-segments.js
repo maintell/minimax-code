@@ -1,10 +1,21 @@
 import { countOccurrences, forEachString } from './request-edit.js';
-const REMINDER_OPEN = '<system-reminder>\n这是 Bunny 安排的任务。';
+const REMINDER_OPENS = [
+    '<system-reminder>\n这是 Bunny 安排的任务。',
+    '<system-reminder>\nThis is a task assigned by Bunny.',
+];
 const REMINDER_CLOSE = '</system-reminder>';
 const REVIEW_OPEN = '<review-target>';
 const REVIEW_CLOSE = '</review-target>';
-const VERDICT_CONTRACT_OPEN = '核对结论的输出格式（这一轮的结案依据，必须遵守）：';
-const VERDICT_CONTRACT_CLOSE = '不要把没看过的写成看过。';
+const VERDICT_CONTRACTS = [
+    {
+        open: '核对结论的输出格式（这一轮的结案依据，必须遵守）：',
+        close: '不要把没看过的写成看过。',
+    },
+    {
+        open: 'Verification verdict output format (authoritative basis for closing this round; must be followed):',
+        close: 'do not claim to have inspected anything you did not actually inspect.',
+    },
+];
 /** `[open, close)` ranges of every `open…close` block, close included. */
 function blocks(text, open, close) {
     const found = [];
@@ -20,15 +31,18 @@ function blocks(text, open, close) {
         from = closeAt + close.length;
     }
 }
-/** From `heading` (inside `[from, to)`) up to the first of `stops` after it, or `to`. */
-function section(text, kind, heading, { range, stops }) {
-    const start = text.indexOf(heading, range[0]);
-    if (start < 0 || start >= range[1])
-        return undefined;
-    const ends = stops
-        .map((stop) => text.indexOf(stop, start + heading.length))
-        .filter((index) => index >= 0 && index <= range[1]);
-    return { kind, start, end: ends.length ? Math.min(...ends) : range[1] };
+/** From any of `headings` (inside `[from, to)`) up to the first of `stops` after it, or `to`. */
+function section(text, kind, headings, { range, stops }) {
+    for (const heading of headings) {
+        const start = text.indexOf(heading, range[0]);
+        if (start < 0 || start >= range[1])
+            continue;
+        const ends = stops
+            .map((stop) => text.indexOf(stop, start + heading.length))
+            .filter((index) => index >= 0 && index <= range[1]);
+        return { kind, start, end: ends.length ? Math.min(...ends) : range[1] };
+    }
+    return undefined;
 }
 /** A heading followed by its `prefix` lines, as the first message writes a list. */
 function listAfter(text, kind, pattern, excluded) {
@@ -38,19 +52,37 @@ function listAfter(text, kind, pattern, excluded) {
 }
 function reminderSpans(text, range) {
     const inner = [
-        section(text, 'execution-brief', '事项简报（context.md 摘录）：', {
+        section(text, 'execution-brief', ['事项简报（context.md 摘录）：', 'Item brief (context.md excerpt):'], {
             range,
-            stops: ['\n\n用户的现行约束', '\n事项目录：', '\n\n本任务的目标和用户的原话'],
+            stops: [
+                '\n\n用户的现行约束',
+                "\n\nUser's active constraints",
+                '\n事项目录：',
+                '\nItem directory: ',
+                '\n\n本任务的目标和用户的原话',
+                "\n\nThis task's goal and the user's exact words",
+            ],
         }),
-        section(text, 'execution-constraints', '用户的现行约束（Bunny 的近期约定）：', {
+        section(text, 'execution-constraints', [
+            '用户的现行约束（Bunny 的近期约定）：',
+            "User's active constraints (Bunny's recent agreements):",
+        ], {
             range,
-            stops: ['\n事项目录：', '\n\n本任务的目标和用户的原话'],
+            stops: [
+                '\n事项目录：',
+                '\nItem directory: ',
+                '\n\n本任务的目标和用户的原话',
+                "\n\nThis task's goal and the user's exact words",
+            ],
         }),
-        section(text, 'execution-criteria', '完成标准（以此为准，逐条核对）：', {
+        section(text, 'execution-criteria', [
+            '完成标准（以此为准，逐条核对）：',
+            'Completion criteria (authoritative, check item by item):',
+        ], {
             range,
-            stops: ['\n\n执行约定：'],
+            stops: ['\n\n执行约定：', '\n\nExecution conventions:'],
         }),
-        section(text, 'execution-conventions', '执行约定：', {
+        section(text, 'execution-conventions', ['执行约定：', 'Execution conventions:'], {
             range,
             stops: [`\n${REMINDER_CLOSE}`],
         }),
@@ -61,7 +93,16 @@ function reminderSpans(text, range) {
     ];
 }
 /** The file headings of a review target: the single list, or the lists grouped by role. */
-const REVIEW_FILE_HEADINGS = ['交付的文件：', '交付物：', '证据：', '未标角色：'];
+const REVIEW_FILE_HEADINGS = [
+    '交付的文件：',
+    '交付物：',
+    '证据：',
+    '未标角色：',
+    'Delivered files:',
+    'Deliverables:',
+    'Evidence:',
+    'Unlabelled role:',
+];
 /** The first file heading inside the block, whichever form the block was written in. */
 function firstFileHeading(text, range) {
     return REVIEW_FILE_HEADINGS.map((heading) => ({
@@ -74,21 +115,27 @@ function firstFileHeading(text, range) {
 function reviewSpans(text, range) {
     const labels = [
         '\n完成标准：',
+        '\nCompletion criteria:',
         '\n最终回复：',
+        '\nFinal reply:',
         ...REVIEW_FILE_HEADINGS.map((heading) => `\n${heading}`),
         '\n用户引用与选区',
+        '\nUser references and selections',
         `\n${REVIEW_CLOSE}`,
     ];
     const files = firstFileHeading(text, range);
     const inner = [
-        section(text, 'review-goal', '目标：', { range, stops: ['\n'] }),
-        section(text, 'review-criteria', '完成标准：', { range, stops: labels }),
-        section(text, 'review-final-reply', '最终回复：', { range, stops: labels }),
+        section(text, 'review-goal', ['目标：', 'Goal: '], { range, stops: ['\n'] }),
+        section(text, 'review-criteria', ['完成标准：', 'Completion criteria:'], {
+            range,
+            stops: labels,
+        }),
+        section(text, 'review-final-reply', ['最终回复：', 'Final reply:'], { range, stops: labels }),
         // The grouped lists form one span: they are one piece of the block, as the single list was.
         files
-            ? section(text, 'review-files', files, {
+            ? section(text, 'review-files', [files], {
                 range,
-                stops: ['\n用户引用与选区', `\n${REVIEW_CLOSE}`],
+                stops: ['\n用户引用与选区', '\nUser references and selections', `\n${REVIEW_CLOSE}`],
             })
             : undefined,
     ];
@@ -102,13 +149,13 @@ function reviewSpans(text, range) {
  * @internal Exported only for focused tests.
  */
 export function stringSpans(text) {
-    const reminders = blocks(text, REMINDER_OPEN, REMINDER_CLOSE);
+    const reminders = REMINDER_OPENS.flatMap((open) => blocks(text, open, REMINDER_CLOSE)).sort((a, b) => a[0] - b[0]);
     const reviews = blocks(text, REVIEW_OPEN, REVIEW_CLOSE);
-    const contracts = blocks(text, VERDICT_CONTRACT_OPEN, VERDICT_CONTRACT_CLOSE);
+    const contracts = VERDICT_CONTRACTS.flatMap(({ open, close }) => blocks(text, open, close)).sort((a, b) => a[0] - b[0]);
     const fenced = [...reminders, ...reviews];
     return [
-        ...listAfter(text, 'task-criteria', /完成标准：\n(?:- [^\n]*(?:\n|$))+/gu, fenced),
-        ...listAfter(text, 'task-user-words', /用户原话：\n(?:>[^\n]*(?:\n|$))+/gu, fenced),
+        ...listAfter(text, 'task-criteria', /(?:完成标准：|Completion criteria:)\n(?:- [^\n]*(?:\n|$))+/gu, fenced),
+        ...listAfter(text, 'task-user-words', /(?:用户原话：|User's words:)\n(?:>[^\n]*(?:\n|$))+/gu, fenced),
         ...reminders.flatMap((range) => reminderSpans(text, range)),
         ...reviews.flatMap((range) => reviewSpans(text, range)),
         ...contracts.map(([start, end]) => ({ kind: 'review-verdict-contract', start, end })),

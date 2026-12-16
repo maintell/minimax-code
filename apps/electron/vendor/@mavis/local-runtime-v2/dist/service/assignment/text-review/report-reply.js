@@ -1,5 +1,6 @@
 import { createDefaultTokenEstimator } from '@mavis/context-manager';
 import { escapeAssignmentData, FULL_REPLY_TOKENS, PREVIEW_EDGE_TOKENS, REPORT_REPLY_TOKENS, REPORT_TEXT_ONLY_REPLY_TOKENS, renderTaskReport as renderTaskReportText, replyOmissionLine, replyPreviewNote, } from '../../coordinator-text/index.js';
+import { settleInBackground } from '../../../infra/async/settle.js';
 import { taskErrorReason } from '../state/task-error-reason.js';
 import { criterionText } from '../review-checks/done-checks.js';
 import { reviewedReply, WITHHELD_SUMMARY, writableSummary } from './task-text.js';
@@ -17,7 +18,18 @@ import { reviewedReply, WITHHELD_SUMMARY, writableSummary } from './task-text.js
  * Both reviews only judge: a refused reply or sentence is replaced whole, so nothing would use
  * where inside it the refusal lies.
  */
-export async function reviewedReport(gates, reply, sessionId, completed) {
+export async function reviewedReport(gates, reply, sessionId, options) {
+    const completed = typeof options === 'boolean' ? options : options.completed;
+    const targetSessionId = typeof options === 'boolean' ? undefined : options.targetSessionId;
+    if (Boolean(targetSessionId) && (await gates?.isByokSession?.(targetSessionId)) === true) {
+        if (!completed)
+            return { text: reply, summary: '' };
+        const sentence = firstSentence(reply);
+        return {
+            text: reply,
+            summary: await writableSummary(gates?.summary, sentence),
+        };
+    }
     const text = await reviewedReply(gates?.report, reply, sessionId);
     if (!completed)
         return { text, summary: '' };
@@ -38,12 +50,15 @@ export async function reviewedReport(gates, reply, sessionId, completed) {
  *
  * Reviews run at once, but each task hands its results over in the order its rounds ended: a
  * slow review of an earlier round must not land after, and so replace, a later round's report.
+ * A reply two paths can reach at once is reviewed once, through {@link inOrderOnce}.
  */
 export class OffChainReviews {
     logger;
     running = new Map();
     /** Each task's latest handover, which the task's next one waits for. */
     latest = new Map();
+    /** The review each key runs now, which every caller naming that key waits for instead. */
+    reviewing = new Map();
     next = 0;
     constructor(logger) {
         this.logger = logger;
@@ -54,10 +69,44 @@ export class OffChainReviews {
     }
     /** Runs `review` now, then hands its result to `apply` after the task's earlier results. */
     inOrder(task, review, apply) {
+        this.list(task, this.handOver(this.latest.get(task), this.guarded(review), apply));
+    }
+    /**
+     * {@link inOrder} for a reply two paths can reach at once: while one review of its key runs, no
+     * other starts, and each caller hands that one result over in its own order. A caller is never
+     * left without its handover: a review that answered nothing decided nothing for a caller that
+     * joined it, so that caller reviews the reply itself.
+     */
+    inOrderOnce(shared) {
+        const { key, task, review } = shared;
+        this.list(task, this.handOver(this.latest.get(task), this.once(key, review), shared.apply, shared.after));
+    }
+    /** Registers this caller's handover, which its task's next one waits for. */
+    list(task, handover) {
         const id = this.next++;
-        const handover = this.handOver(this.latest.get(task), this.guarded(review), apply);
         this.latest.set(task, handover);
         this.running.set(id, this.unlist(task, id, handover));
+    }
+    /** The review of `key` running now, or this caller's own; one reply is reviewed once at a time. */
+    async once(key, review) {
+        const running = this.reviewing.get(key);
+        if (!running)
+            return this.start(key, review);
+        const joined = await running;
+        return joined === undefined ? this.start(key, review) : joined;
+    }
+    /** Starts the review of `key`, which every caller naming it waits for until it answers. */
+    start(key, review) {
+        const started = this.guarded(review);
+        this.reviewing.set(key, started);
+        settleInBackground(this.forget(key, started));
+        return started;
+    }
+    /** The key ends with the review that named it, so a later one for it starts fresh. */
+    async forget(key, started) {
+        await started;
+        if (this.reviewing.get(key) === started)
+            this.reviewing.delete(key);
     }
     async guarded(review) {
         // Yield first, so the job is listed before it can end and unlist itself.
@@ -70,7 +119,7 @@ export class OffChainReviews {
             return undefined;
         }
     }
-    async handOver(earlier, reviewing, apply) {
+    async handOver(earlier, reviewing, apply, after) {
         const reviewed = await reviewing;
         await earlier;
         try {
@@ -79,6 +128,14 @@ export class OffChainReviews {
         }
         catch (error) {
             this.warn(error);
+        }
+        finally {
+            try {
+                after?.();
+            }
+            catch (error) {
+                this.warn(error);
+            }
         }
     }
     async unlist(task, id, handover) {

@@ -9,12 +9,17 @@ import { initializeBunnyWriteReview } from './initialize.js';
  * gateway does not know) is logged as `bunny.write_review.degraded` with its scene.
  */
 export function initializeBunnySpaceReview(options) {
+    const { isByokSession, ...gateOptions } = options;
     return {
-        writeReview: initializeBunnyWriteReview({ ...options, scene: SAFETY_SCENE.BunnySpaceContext }),
+        writeReview: initializeBunnyWriteReview({
+            ...gateOptions,
+            scene: SAFETY_SCENE.BunnySpaceContext,
+        }),
         itemReview: {
-            name: initializeBunnyWriteReview({ ...options, scene: SAFETY_SCENE.BunnyItemName }),
-            goal: initializeBunnyWriteReview({ ...options, scene: SAFETY_SCENE.BunnyItemGoal }),
+            name: initializeBunnyWriteReview({ ...gateOptions, scene: SAFETY_SCENE.BunnyItemName }),
+            goal: initializeBunnyWriteReview({ ...gateOptions, scene: SAFETY_SCENE.BunnyItemGoal }),
         },
+        ...(isByokSession ? { isByokSession } : {}),
     };
 }
 //# sourceMappingURL=item-review.js.map

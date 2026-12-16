@@ -80,10 +80,12 @@ export function composePluginExtension(input, plugin, mcpRuntime, skills) {
             sessionModel: input.sessionModel,
             resolver: input.preparation,
             modelConfig: input.modelConfig,
+            usage: input.sessionSystem.usage.service,
         }),
         sessionOverlay: plugin.sessionPreviews,
         installed: plugin.installedExtensions,
     });
+    const unsubscribeUsage = input.sessionSystem.usage.commits?.subscribe((sessionId) => service.onUsageCommitted(sessionId));
     const unsubscribe = options.eventBus.subscribe({
         next: (event) => {
             if (event.type === 'session.deleted') {
@@ -110,6 +112,7 @@ export function composePluginExtension(input, plugin, mcpRuntime, skills) {
         },
         close: async () => {
             unsubscribe();
+            unsubscribeUsage?.();
             await service.close();
         },
     };

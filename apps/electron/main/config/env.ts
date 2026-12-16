@@ -1,5 +1,4 @@
 /**
- * 加载环境变量
  * 必须在所有其他模块之前导入
  */
 import * as path from "path";
@@ -15,7 +14,6 @@ import { isElectronDevelopmentMode, clearInheritedPackagedBuildFlags, parseEnvFi
 if (process.platform === 'win32' && process.defaultApp) {
     applyDevProtocolLaunchArgs();
 }
-// 判断是否为开发环境（Node.js 层面）
 const isNodeDevMode = isElectronDevelopmentMode(process.env.NODE_ENV, app.isPackaged);
 /**
  * 获取 .env 文件路径
@@ -25,7 +23,6 @@ const isNodeDevMode = isElectronDevelopmentMode(process.env.NODE_ENV, app.isPack
 function getEnvFilePath() {
     const baseDir = isNodeDevMode ? path.join(__dirname, '..', '..', '..') : app.getAppPath();
     if (isNodeDevMode) {
-        // 开发环境：根据环境变量选择对应的 .env 文件
         const locale = process.env.NEXT_PUBLIC_LOCALE || 'en';
         const buildEnv = process.env.NEXT_PUBLIC_BUILD_ENV || 'dev';
         const envTypeMap = {
@@ -63,9 +60,6 @@ function setDefaultZhProdEnv() {
     // eslint-disable-next-line no-console
     console.log('[Electron] Using default zh production environment');
 }
-/**
- * 加载环境变量
- */
 export function loadEnv() {
     // Packaged build flags are trusted only when restored from the bundled .env.local below.
     // Do this before every fallback so a missing or unreadable file fails closed to the formal package.
@@ -75,7 +69,6 @@ export function loadEnv() {
     const envFilePath = getEnvFilePath();
     if (!envFilePath) {
         console.warn('[Electron] No env file path determined');
-        // 非开发环境下，使用默认的国内线上环境
         if (!isNodeDevMode) {
             setDefaultZhProdEnv();
         }
@@ -83,7 +76,6 @@ export function loadEnv() {
     }
     if (!fs.existsSync(envFilePath)) {
         console.warn(`[Electron] Env file not found: ${envFilePath}`);
-        // 非开发环境下，使用默认的国内线上环境
         if (!isNodeDevMode) {
             setDefaultZhProdEnv();
         }
@@ -102,24 +94,20 @@ export function loadEnv() {
     }
     catch (error) {
         console.error(`[Electron] Failed to load env file: ${envFilePath}`, error);
-        // 非开发环境下，加载失败时使用默认的国内线上环境
         if (!isNodeDevMode) {
             setDefaultZhProdEnv();
         }
     }
 }
-// 立即执行加载
 loadEnv();
 // ============================================
 // 在 Electron 主进程中使用这些导出，而不是从 packages 导入
 // ============================================
-// 设备类型
 export let isElectron = true;
 export let isWeb = false;
 export let isH5 = false;
 export let isNative = false;
 export let isMobile = false;
-// 构建环境
 export let buildEnv = process.env.NEXT_PUBLIC_BUILD_ENV;
 const productBuildIdentity = resolveProductBuildIdentity({
     buildEnv: buildEnv,
@@ -130,7 +118,6 @@ export let isProd = productBuildIdentity.isProd;
 export let isStaging = productBuildIdentity.isStaging;
 export let isTest = productBuildIdentity.isTest;
 export let isDev = productBuildIdentity.isDev;
-// 语言环境
 export let LOCALE = (process.env.NEXT_PUBLIC_LOCALE || 'en');
 export let isEn = LOCALE === 'en';
 export let isZh = LOCALE === 'zh';

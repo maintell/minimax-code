@@ -1,4 +1,5 @@
-import { formatPluginId, isBuiltInPluginMarketplace, LOCAL_PLUGIN_MARKETPLACE, OFFICIAL_PLUGIN_MARKETPLACE, pluginIdKey, } from '@mavis/shared';
+import { isUserManagedPluginMarketplace } from '@mavis/shared/plugin-id';
+import { formatPluginId, LOCAL_PLUGIN_MARKETPLACE, OFFICIAL_PLUGIN_MARKETPLACE, pluginIdKey, } from '@mavis/shared';
 import { PluginMarketplaceSourceKind, PluginInstallationPolicy, } from '@mavis/thrift-gen/generated/desktop-service/types';
 import { categoryId, optionalPluginIcon, pluginPackageDetail, pluginPackageSummary, } from './package-views.js';
 /** official and local come first: not removable, not user-upgradable, no catalog count. */
@@ -63,7 +64,7 @@ export function installedIdentityFields(plugin, state) {
         marketplace: plugin.id.marketplace,
         ...nameOwnerField(plugin.id, plugin.nameOwner),
         ...(unavailableReason ? { unavailableReason } : {}),
-        ...(isBuiltInPluginMarketplace(plugin.id.marketplace)
+        ...(!isUserManagedPluginMarketplace(plugin.id.marketplace)
             ? {}
             : {
                 updateAvailable: state?.updateAvailable ?? false,
@@ -143,7 +144,7 @@ export function localMarketplaceSummary(plugin, state) {
     };
 }
 /** Summary fields of an installed LOCAL Plugin; `has_local_changes` is installed-list only. */
-function installedSummaryFields(installed, state) {
+export function installedSummaryFields(installed, state) {
     const fields = installedIdentityFields(installed, state);
     return {
         marketplace: fields.marketplace,

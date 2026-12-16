@@ -5,20 +5,23 @@ import { isCoordinatorFeishuChannel, resolveFeishuCardBotName, } from '../cards/
 import { errorMessage } from '../feishu-adapter-utils.js';
 import { markFeishuReactionQueued, removeAckReaction, } from './feishu-reactions.js';
 import { imLogger as logger } from '@mavis/shared/local-runtime-logging/im-logger';
+import { isChannelEnglishLocale } from '../../../delivery/receipt-locale.js';
 /** Written over a superseded placeholder card once its reply went out below. */
-const SUPERSEDED_CARD_TEXT = '✅ 已回复，见下方';
+function supersededCardText() {
+    return isChannelEnglishLocale() ? '✅ Replied below' : '✅ 已回复，见下方';
+}
 /** Written over a placeholder card whose message never got any reply at all. */
-const UNANSWERED_CARD_TEXT = '已结束，本轮没有回复内容';
-/**
- * Written over the placeholder card of a message that was consumed as an
- * ANSWER (a permission or questionnaire reply intercepted before the bridge).
- * Nothing will be sent for it, but the user's input WAS accepted and the turn
- * it answers keeps running — "已结束，本轮没有回复内容" would read as if the
- * answer had been dropped.
- */
-const ANSWER_RECEIVED_CARD_TEXT = '✅ 已收到你的回答';
+function unansweredCardText() {
+    return isChannelEnglishLocale() ? 'Finished with no reply content' : '已结束，本轮没有回复内容';
+}
+/** Written over the placeholder card of a message consumed as a permission/questionnaire answer. */
+function answerReceivedCardText() {
+    return isChannelEnglishLocale() ? '✅ Answer received' : '✅ 已收到你的回答';
+}
 /** Reply card body for a turn that answered with media and no text. */
-const MEDIA_ONLY_REPLY_TEXT = '[已发送媒体]';
+function mediaOnlyReplyText() {
+    return isChannelEnglishLocale() ? '[Media sent]' : '[已发送媒体]';
+}
 /**
  * Elapsed threshold (3 min) after which an in-place placeholder PATCH sends a
  * follow-up text reminder.
@@ -146,7 +149,7 @@ export async function deliverFeishuReply(deps, input) {
     // A media-only reply still has to close out its placeholder card, or the grey
     // "🤔 思考中…" bubble stays in the chat forever. Only when at least one media
     // actually went out: an all-failed send leaves the card and the reaction alone.
-    const cardText = input.text.trim() || (mediaDelivered ? MEDIA_ONLY_REPLY_TEXT : '');
+    const cardText = input.text.trim() || (mediaDelivered ? mediaOnlyReplyText() : '');
     if (cardText && !input.questionnaire) {
         result.replyCardDelivered = await deliverCardPart({
             deps,
@@ -306,7 +309,7 @@ async function settleSupersededCard(deps, plan) {
     if (!settleMessageId)
         return;
     try {
-        await deps.sender.patchCard(settleMessageId, buildReplyCard(SUPERSEDED_CARD_TEXT, { botName: deliveryCardBotName(deps) }));
+        await deps.sender.patchCard(settleMessageId, buildReplyCard(supersededCardText(), { botName: deliveryCardBotName(deps) }));
         logger.info({
             decision: 'settled_superseded_card',
             clientName: deps.clientName,
@@ -356,7 +359,7 @@ export async function settleUnansweredFeishuCard(deps, ctx, kind = 'unanswered')
     if (!card)
         return;
     store.deleteCard(deps.clientName, inboundMessageId);
-    const cardText = kind === 'answered' ? ANSWER_RECEIVED_CARD_TEXT : UNANSWERED_CARD_TEXT;
+    const cardText = kind === 'answered' ? answerReceivedCardText() : unansweredCardText();
     try {
         await deps.sender.patchCard(card.messageId, buildReplyCard(cardText, { botName: deliveryCardBotName(deps) }));
         logger.info({
@@ -486,11 +489,11 @@ async function maybeSendLongTurnPatchReminder(scope) {
     }
     const enabled = typeof explicit === 'boolean'
         ? explicit
-        : !(isCoordinatorFeishuChannel({
+        : !isCoordinatorFeishuChannel({
             botName: deps.botName,
             clientName: deps.clientName,
             agentName: input.questionnaire?.requester?.agentName,
-        }));
+        });
     if (!enabled) {
         logger.info({
             clientName: deps.clientName,

@@ -3,6 +3,9 @@ import { readGenuineUserQueryText } from './genuine-user-query.js';
 const TOOL_RESULT_REMOVED_TEXT = '[Tool result removed by context compaction.]';
 const PTC_RETURN_REMOVED_TEXT = '[run_code return removed by context compaction.]';
 const MEDIA_REMOVED_TEXT = '[Media removed by context compaction.]';
+const CROSS_MODEL_MEDIA_OMITTED_TEXT = '[Earlier media omitted after model switch.]';
+const CROSS_MODEL_TOOL_OMITTED_SUFFIX = '\n...[Earlier tool output omitted after model switch; re-read if needed.]';
+const DEFAULT_REQUEST_TOOL_PREVIEW_CHARS = 512;
 /** Hall: every tool result body is replaced; ToolRound pairing stays intact. */
 export function buildAllToolResultsCandidate(messages) {
     const replacements = new Map();
@@ -41,6 +44,89 @@ export function buildAllToolResultsCandidate(messages) {
         trimmedResultCount: replacements.size,
         trimmedRoundCount,
     };
+}
+/**
+ * Request-only media omission for one message prior to a model switch.
+ * Keeps message roles and toolCallId pairing intact while collapsing consecutive placeholders.
+ */
+export function omitMessageMediaForRequest(message) {
+    if (!canCarryRequestMedia(message))
+        return { message, omittedCount: 0 };
+    const content = Reflect.get(message, 'content');
+    if (!Array.isArray(content))
+        return { message, omittedCount: 0 };
+    let omittedCount = 0;
+    const nextContent = [];
+    for (const block of content) {
+        if (!isStructuredMediaBlock(block)) {
+            nextContent.push(block);
+            continue;
+        }
+        omittedCount += 1;
+        if (!isCrossModelMediaPlaceholder(nextContent.at(-1))) {
+            nextContent.push({ type: 'text', text: CROSS_MODEL_MEDIA_OMITTED_TEXT });
+        }
+    }
+    if (omittedCount === 0)
+        return { message, omittedCount: 0 };
+    const replacement = { ...message };
+    Reflect.set(replacement, 'content', nextContent);
+    return { message: replacement, omittedCount };
+}
+function canCarryRequestMedia(message) {
+    return message.role === 'user' || message.role === 'toolResult' || message.role === 'custom';
+}
+function isCrossModelMediaPlaceholder(block) {
+    return (!!block &&
+        typeof block === 'object' &&
+        Reflect.get(block, 'type') === 'text' &&
+        Reflect.get(block, 'text') === CROSS_MODEL_MEDIA_OMITTED_TEXT);
+}
+/**
+ * Request-only truncation of an oversized toolResult prior to a model switch.
+ * Preserves PTC host_forced_content and non-return retained facts via trimPtcToolReturn.
+ */
+export function trimToolResultBodyForRequest(message, maxPreviewChars = DEFAULT_REQUEST_TOOL_PREVIEW_CHARS) {
+    if (message.role !== 'toolResult' || isRemovedToolResult(message))
+        return undefined;
+    const ptcDetails = readPtcExecutionDetails(message);
+    if (ptcDetails)
+        return trimPtcToolReturn(message, ptcDetails);
+    const text = extractToolResultText(message);
+    if (text === undefined)
+        return undefined;
+    if (text.length <= maxPreviewChars + CROSS_MODEL_TOOL_OMITTED_SUFFIX.length)
+        return undefined;
+    const preview = sliceValidUtf16Prefix(text, maxPreviewChars);
+    return {
+        ...message,
+        content: [{ type: 'text', text: `${preview}${CROSS_MODEL_TOOL_OMITTED_SUFFIX}` }],
+    };
+}
+function extractToolResultText(message) {
+    const raw = Reflect.get(message, 'content');
+    if (typeof raw === 'string')
+        return raw;
+    if (!Array.isArray(raw))
+        return undefined;
+    if (raw.some((block) => isStructuredMediaBlock(block)))
+        return undefined;
+    const parts = [];
+    for (const block of raw) {
+        if (block && typeof block === 'object' && Reflect.get(block, 'type') === 'text') {
+            const value = Reflect.get(block, 'text');
+            if (typeof value === 'string')
+                parts.push(value);
+        }
+    }
+    return parts.length > 0 ? parts.join('\n') : undefined;
+}
+function sliceValidUtf16Prefix(text, maxChars) {
+    if (maxChars <= 0 || text.length <= maxChars)
+        return text.slice(0, Math.max(0, maxChars));
+    const lastCode = text.charCodeAt(maxChars - 1);
+    const end = lastCode >= 0xd800 && lastCode <= 0xdbff ? maxChars - 1 : maxChars;
+    return text.slice(0, end);
 }
 export function buildAttachmentFreeCandidate(messages) {
     const replacements = new Map();

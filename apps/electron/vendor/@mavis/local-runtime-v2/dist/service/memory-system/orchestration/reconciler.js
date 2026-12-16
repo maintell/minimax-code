@@ -133,7 +133,6 @@ export class MemoryReconciler {
             await this.cleanCheckpoints(() => this.deps.consolidation.discardCheckpoints());
             return;
         }
-        // Step 1: 读取本轮状态侧工作集。
         const work = await this.deps.repository.listReconciliationWork(this.deps.nowMs());
         // Step 2: 清理临时文件、孤儿目录，并把镜像补物化到与 DB 一致(§6.4)。
         await this.cleanupOrphanScopeDirs();
@@ -151,13 +150,11 @@ export class MemoryReconciler {
         if (await this.modelTasksAllowed('consolidation', config)) {
             await this.consolidateScopes(work, capturedScopeKeys);
         }
-        // Step 6: Apply retention
         await this.deps.governance.applyRetention({
             nowMs: this.deps.nowMs(),
             retentionDays: config.retentionDays,
             limit: 100,
         });
-        // Step 7: Retry Reset file cleanup
         await this.cleanupResetFiles(work);
         // Step 8 由 runLoop 检查执行期间收到的新 wake。
     }

@@ -20,7 +20,7 @@ import { stat } from '../shared/physical-fs.js';
 import { DEFAULT_GREP_OUTPUT_MODE, grepModeFlags, MAX_TOTAL_BYTES, parseCountOutput, parseFilesOutput, parseGrepOutput, splitGlobFilters, } from '../shared/grep-parse.js';
 import { withCompatibleGrepToolResponse } from '../plugin-hooks/vendor-tool-response.js';
 import { defaultScanExcludeArgs } from '../shared/rg-scan-policy.js';
-import { isSensitiveSearchRoot, sensitiveExcludeArgs } from '../desktop/local-sensitive.js';
+import { isSensitiveSearchRoot, privateRuntimeExcludeArgs, sensitiveExcludeArgs, } from '../desktop/local-sensitive.js';
 import { withDesktopCompletenessReport } from '../desktop/ptc-result-projection.js';
 import { applyDesktopTextLimit, createDesktopOutputContinuation, DESKTOP_GREP_CONTENT_MAX_BYTES, isPtcChildCall, limitDesktopPrefixLines, withDesktopOutputContinuation, } from '../desktop/output-limit.js';
 import { LocalGrepToolDef } from './defs.js';
@@ -63,6 +63,9 @@ export function buildGrepArgs(input, effectiveLimit, searchPath = '.') {
     // MUST come after any user glob: rg glob rules are last-match-wins, so the
     // deny-list only reliably excludes secrets when it is appended last.
     args.push(...sensitiveExcludeArgs());
+    // Private runtime directories stay last of all: nothing a caller passes may
+    // re-include them.
+    args.push(...(input.privateRuntimeExcludeArgs ?? []));
     args.push('--', input.pattern, searchPath);
     return args;
 }
@@ -88,11 +91,15 @@ export class CoreGrepTool {
     host;
     rgOptions;
     sortMode;
+    privateRuntimeRoots;
     constructor(workspaceRoot, host, options = {}) {
         this.workspaceRoot = workspaceRoot;
         this.host = host;
         this.rgOptions = options.rgOptions ?? {};
         this.sortMode = options.sortMode;
+        this.privateRuntimeRoots = options.privateRuntimeRoots
+            ? [...new Set(options.privateRuntimeRoots)]
+            : [];
     }
     async execute(ctx, input, signal) {
         if (!input.pattern)
@@ -113,7 +120,10 @@ export class CoreGrepTool {
                 appliedOffset: offset,
             }), emptyGrepData(mode));
         }
-        const args = buildGrepArgs(input, effectiveLimit, target.searchPath);
+        const args = buildGrepArgs({
+            ...input,
+            privateRuntimeExcludeArgs: await privateRuntimeExcludeArgs(resolve(target.cwd, target.searchPath), this.privateRuntimeRoots, this.host.fs.realpath),
+        }, effectiveLimit, target.searchPath);
         const result = await this.host.runRg(args, target.cwd, {
             ...this.rgOptions,
             ...(signal ? { signal } : {}),

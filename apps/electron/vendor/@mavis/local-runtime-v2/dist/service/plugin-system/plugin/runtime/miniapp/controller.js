@@ -7,7 +7,7 @@ import { PluginNameReservation } from '../../import/plugin-name-reservation.js';
 import { buildPluginSnapshotFromInputs } from '../snapshot-inputs.js';
 import { withholdsMiniAppForHost } from '../snapshot-builder.js';
 import { activateAvailableMiniApp } from './activation.js';
-import { findMiniAppPermissionTarget, miniAppPermissionList, PluginMiniAppPermissionSwitches, } from './permissions.js';
+import { findMiniAppPermissionTarget, PluginMiniAppGrants, } from './permissions.js';
 import { listEnabledMiniAppDefinitions, listAcceptedMiniApps, miniAppCandidateFromPackage, sameMiniAppCandidate, } from './candidate.js';
 import { attachSupervisedMiniAppPublication, isSupervisedBusyError, miniAppStopTargetReplacedError, normalizeSupervisedPreparationError, SupervisedMiniAppPublicationParticipant, } from './publication.js';
 import { projectColdMiniAppPublication } from './projection.js';
@@ -18,6 +18,7 @@ export class PluginMiniAppPublicationController {
     participantValue;
     buildContexts = new WeakMap();
     startups = new Map();
+    inFlightTransitions = new Map();
     runtimeExitSubscription;
     constructor(options) {
         this.options = options;
@@ -26,13 +27,13 @@ export class PluginMiniAppPublicationController {
             readLocalPackages: () => options.packageStorage.scanLocalPackages(),
             isLocalEnabled: options.isLocalEnabled,
         });
-        this.permissionSwitches = new PluginMiniAppPermissionSwitches({
-            store: options.miniAppPermissions,
+        this.grants = new PluginMiniAppGrants({
+            store: options.miniAppGrants,
+            accountId: options.accountId,
             snapshots: () => [options.host.currentSnapshot, options.getDesiredSnapshot()],
         });
     }
-    /** What the Mini App gateways read at every call; see `setPermission`. */
-    permissionSwitches;
+    grants;
     nameReservation;
     /** Admits backends that are not running yet; absent outside the desktop Host. */
     memoryValue;
@@ -62,37 +63,41 @@ export class PluginMiniAppPublicationController {
     async restart(input) {
         this.requireParticipant();
         throwIfAborted(input.signal);
-        const cancelledStart = await this.cancelStartup(input.pluginId);
-        if (cancelledStart &&
-            !this.listAcceptedMiniApps().some(({ candidate }) => candidate.pluginId === input.pluginId)) {
-            return this.ensureStarted(input);
-        }
-        const host = this.options.host;
-        // Restarting a stopped App starts a backend, so it needs a slot; replacing a running one not.
-        await this.withAdmission(input, 'agent', () => restartSupervisedMiniAppPublication(input, {
-            initialize: () => host.initialize(),
-            assertUsable: () => host.assertUsable(),
-            runExclusive: (operation) => host.runExclusive(operation),
-            currentSnapshot: () => host.currentSnapshot,
-            setDesiredSnapshot: this.options.setDesiredSnapshot,
-            prepare: (snapshot, options) => this.prepareSnapshotPublication(snapshot, options),
-        }));
+        return this.trackTransition(input.pluginId, 'activations', async () => {
+            const cancelledStart = await this.cancelStartup(input.pluginId);
+            if (cancelledStart &&
+                !this.listAcceptedMiniApps().some(({ candidate }) => candidate.pluginId === input.pluginId)) {
+                return this.ensureStarted(input);
+            }
+            const host = this.options.host;
+            // Restarting a stopped App starts a backend, so it needs a slot; replacing a running one not.
+            await this.withAdmission(input, 'agent', () => restartSupervisedMiniAppPublication(input, {
+                initialize: () => host.initialize(),
+                assertUsable: () => host.assertUsable(),
+                runExclusive: (operation) => host.runExclusive(operation),
+                currentSnapshot: () => host.currentSnapshot,
+                setDesiredSnapshot: this.options.setDesiredSnapshot,
+                prepare: (snapshot, options) => this.prepareSnapshotPublication(snapshot, options),
+            }));
+        });
     }
     /** Restarts an accepted official Mini App on the newest available package. */
     async applyUpdate(input) {
         this.requireParticipant();
         throwIfAborted(input.signal);
-        const accepted = this.listAcceptedMiniApps().find(({ candidate }) => candidate.pluginId === input.pluginId);
-        const available = (await this.listAvailableDefinitions()).find(({ candidate }) => candidate.pluginId === input.pluginId);
-        if (!available) {
-            throw new PluginSystemError('MINIAPP_NOT_AVAILABLE', 'Enabled MiniApp definition is not available');
-        }
-        if (!accepted || sameMiniAppCandidate(accepted.candidate, available.candidate)) {
-            throw new PluginSystemError('MINIAPP_NO_UPDATE', 'Mini App has no pending update');
-        }
-        await this.activate({
-            pluginId: input.pluginId,
-            ...(input.signal ? { signal: input.signal } : {}),
+        return this.trackTransition(input.pluginId, 'activations', async () => {
+            const accepted = this.listAcceptedMiniApps().find(({ candidate }) => candidate.pluginId === input.pluginId);
+            const available = (await this.listAvailableDefinitions()).find(({ candidate }) => candidate.pluginId === input.pluginId);
+            if (!available) {
+                throw new PluginSystemError('MINIAPP_NOT_AVAILABLE', 'Enabled MiniApp definition is not available');
+            }
+            if (!accepted || sameMiniAppCandidate(accepted.candidate, available.candidate)) {
+                throw new PluginSystemError('MINIAPP_NO_UPDATE', 'Mini App has no pending update');
+            }
+            await this.activate({
+                pluginId: input.pluginId,
+                ...(input.signal ? { signal: input.signal } : {}),
+            });
         });
     }
     listAcceptedMiniApps() {
@@ -124,13 +129,16 @@ export class PluginMiniAppPublicationController {
         });
     }
     async publishWorkspace(input) {
-        const host = this.options.host;
-        await host.initialize();
-        host.assertUsable();
         throwIfAborted(input.signal);
-        await this.cancelStartup(input.pluginId);
-        // A board that is not running yet needs a slot; replacing a running one does not.
-        return this.withAdmission(input, 'agent', () => this.publishWorkspaceExclusive(input));
+        return this.trackTransition(input.pluginId, 'activations', async () => {
+            const host = this.options.host;
+            await host.initialize();
+            host.assertUsable();
+            throwIfAborted(input.signal);
+            await this.cancelStartup(input.pluginId);
+            // A board that is not running yet needs a slot; replacing a running one does not.
+            return this.withAdmission(input, 'agent', () => this.publishWorkspaceExclusive(input));
+        });
     }
     publishWorkspaceExclusive(input) {
         const host = this.options.host;
@@ -186,17 +194,25 @@ export class PluginMiniAppPublicationController {
     }
     async stop(input) {
         this.requireParticipant();
-        const host = this.options.host;
-        await host.initialize();
-        host.assertUsable();
         throwIfAborted(input.signal);
         // A memory stop aimed at one root never cancels a start (or replacement) still in flight.
-        if (input.expectedProcessGeneration !== undefined && this.startups.has(input.pluginId)) {
+        if (input.expectedProcessGeneration !== undefined &&
+            this.hasInFlightActivation(input.pluginId)) {
             throw miniAppStopTargetReplacedError();
         }
-        const cancelledStart = await this.cancelStartup(input.pluginId);
-        await this.runStopPublication(input, cancelledStart);
-        this.adoptPendingUpdate(input.pluginId);
+        return this.trackTransition(input.pluginId, 'stops', async () => {
+            const host = this.options.host;
+            await host.initialize();
+            host.assertUsable();
+            throwIfAborted(input.signal);
+            if (input.expectedProcessGeneration !== undefined &&
+                this.hasInFlightActivation(input.pluginId)) {
+                throw miniAppStopTargetReplacedError();
+            }
+            const cancelledStart = await this.cancelStartup(input.pluginId);
+            await this.runStopPublication(input, cancelledStart);
+            this.adoptPendingUpdate(input.pluginId);
+        });
     }
     async runStopPublication(input, cancelledStart) {
         const participant = this.requireParticipant();
@@ -270,48 +286,43 @@ export class PluginMiniAppPublicationController {
         return listEnabledMiniAppDefinitions(await this.options.readAvailableSnapshot());
     }
     async listPermissions(pluginId) {
-        await this.options.host.initialize();
-        this.options.host.assertUsable();
-        const target = findMiniAppPermissionTarget(await this.options.readAvailableSnapshot(), pluginId);
-        if (!target)
-            throw miniAppNotFound();
-        return this.permissionList(pluginId, target);
+        return this.grants.list(pluginId, await this.permissionTarget(pluginId));
     }
     /**
-     * Stores one switch. The Mini App keeps running: its gateways read the switch at every call,
-     * so an off permission refuses new calls at once and an on one admits them again. Listeners
-     * hear the change after it is stored (the Agent gateway aborts runs of a revoked
-     * `agent:run`). Writing the stored value again changes nothing.
+     * The Mini App keeps running: its gateways judge at every call, so a deny
+     * refuses new calls at once and an allow admits them again. Listeners hear the change after it
+     * is stored (the Agent gateway aborts runs of a denied `agent:run`). Setting what a call
+     * already meets changes nothing.
      */
     async setPermission(input) {
+        const target = await this.permissionTarget(input.pluginId);
+        this.grants.set(target, input);
+        return this.grants.list(input.pluginId, target);
+    }
+    /**
+     * Stores the prompt's answers in one write. Only a permission still undecided takes an answer;
+     * an invalid batch, including one naming a decided permission, changes nothing.
+     */
+    async submitPermissions(input) {
+        const target = await this.permissionTarget(input.pluginId);
+        this.grants.submit(target, input);
+        return this.grants.list(input.pluginId, target);
+    }
+    /** Called after an explicit uninstall; a reinstalled package starts from the defaults. */
+    forgetPermissions(pluginId, source) {
+        this.options.miniAppGrants.deleteMiniAppGrants(pluginId, source);
+        this.grants.ledger.endRun(pluginId);
+    }
+    /** The package that is running decides; the available one only when the Mini App is not running. */
+    async permissionTarget(pluginId) {
         const host = this.options.host;
         await host.initialize();
         host.assertUsable();
-        const { pluginId, permission, enabled } = input;
-        const target = findMiniAppPermissionTarget(await this.options.readAvailableSnapshot(), pluginId);
+        const target = findMiniAppPermissionTarget(host.currentSnapshot, pluginId) ??
+            findMiniAppPermissionTarget(await this.options.readAvailableSnapshot(), pluginId);
         if (!target)
             throw miniAppNotFound();
-        if (!target.declared.includes(permission)) {
-            throw new PluginSystemError('MINIAPP_PERMISSION_UNKNOWN', 'Mini App does not declare this permission');
-        }
-        const states = this.options.miniAppPermissions;
-        const stored = !states.listDisabledMiniAppPermissions(pluginId, target.source).has(permission);
-        if (stored !== enabled) {
-            states.setMiniAppPermissionEnabled(pluginId, target.source, permission, enabled);
-            this.permissionSwitches.publish({ pluginId, permission, enabled });
-        }
-        return this.permissionList(pluginId, target);
-    }
-    /** Called after an explicit uninstall; a reinstalled package starts with every item enabled. */
-    forgetPermissions(pluginId, source) {
-        this.options.miniAppPermissions.deleteMiniAppPermissions(pluginId, source);
-    }
-    permissionList(pluginId, target) {
-        return miniAppPermissionList({
-            pluginId,
-            ...target,
-            disabled: this.options.miniAppPermissions.listDisabledMiniAppPermissions(pluginId, target.source),
-        });
+        return target;
     }
     /**
      * One admission per shared startup: the first caller's `initiator` (default `agent`, which
@@ -319,16 +330,67 @@ export class PluginMiniAppPublicationController {
      */
     async ensureStarted(input) {
         throwIfAborted(input.signal);
-        let startup = this.startups.get(input.pluginId);
-        if (!startup) {
-            const controller = new AbortController();
-            startup = {
-                controller,
-                promise: this.ensureAcceptedRuntime(input.pluginId, input.initiator ?? 'agent', controller.signal),
-            };
-            this.startups.set(input.pluginId, startup);
-        }
+        const existing = this.startups.get(input.pluginId);
+        if (existing)
+            existing.autostartOnly = false;
+        const startup = existing ?? this.beginStartup(input.pluginId, input.initiator ?? 'agent');
         await waitForStartup(startup.promise, input.signal);
+    }
+    /**
+     * Starts an idle Mini App as `agent` (it never puts another Mini App to sleep). Answers false
+     * without joining when it already runs or any lifecycle transition is in flight, or when an
+     * explicit lifecycle action supersedes the start before it finishes.
+     */
+    async startIfIdle(input) {
+        throwIfAborted(input.signal);
+        if (this.isAcceptedMiniAppRunning(input.pluginId) ||
+            this.hasInFlightTransition(input.pluginId)) {
+            return false;
+        }
+        const startup = this.beginStartup(input.pluginId, 'agent', true);
+        try {
+            await waitForStartup(startup.promise, input.signal);
+            return true;
+        }
+        catch (error) {
+            if (!input.signal?.aborted && isCancelledStartup(error, startup.controller.signal.reason)) {
+                return false;
+            }
+            throw error;
+        }
+    }
+    hasInFlightActivation(pluginId) {
+        return (this.startups.has(pluginId) || (this.inFlightTransitions.get(pluginId)?.activations ?? 0) > 0);
+    }
+    hasInFlightTransition(pluginId) {
+        const current = this.inFlightTransitions.get(pluginId);
+        return (this.startups.has(pluginId) ||
+            (current !== undefined && (current.activations > 0 || current.stops > 0)));
+    }
+    async trackTransition(pluginId, kind, operation) {
+        const current = this.inFlightTransitions.get(pluginId) ?? { activations: 0, stops: 0 };
+        current[kind] += 1;
+        this.inFlightTransitions.set(pluginId, current);
+        try {
+            return await operation();
+        }
+        finally {
+            current[kind] -= 1;
+            if (current.activations === 0 && current.stops === 0) {
+                this.inFlightTransitions.delete(pluginId);
+            }
+        }
+    }
+    /** Registers the shared startup synchronously so later callers in the same tick see it. */
+    beginStartup(pluginId, initiator, autostartOnly = false) {
+        const controller = new AbortController();
+        const startup = {
+            controller,
+            autostartOnly,
+            promise: this.ensureAcceptedRuntime(pluginId, initiator, controller.signal),
+        };
+        this.startups.set(pluginId, startup);
+        return startup;
     }
     async ensureAcceptedRuntime(pluginId, initiator, signal) {
         try {
@@ -397,8 +459,13 @@ export class PluginMiniAppPublicationController {
      * to `agent` (agent tool and update paths), which never puts another Mini App to sleep.
      */
     async activate(input) {
-        const { initiator = 'agent', ...activation } = input;
-        await this.withAdmission(activation, initiator, () => this.activatePublication(activation));
+        return this.trackTransition(input.pluginId, 'activations', async () => {
+            if (!input.startOnly && this.startups.get(input.pluginId)?.autostartOnly) {
+                await this.cancelStartup(input.pluginId);
+            }
+            const { initiator = 'agent', ...activation } = input;
+            await this.withAdmission(activation, initiator, () => this.activatePublication(activation));
+        });
     }
     async activatePublication(input) {
         const participant = this.requireParticipant();

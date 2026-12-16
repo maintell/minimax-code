@@ -147,7 +147,7 @@ export function decideAskUserReminders(input) {
         policyReason === 'restore-auto';
     const guidanceReason = !input.managedProvider
         ? 'unmanaged-provider'
-        : hasAskUserGuidance(input.historyTexts)
+        : input.guidanceInStaticPrefix || hasAskUserGuidance(input.historyTexts)
             ? 'already-in-history'
             : 'missing-from-history';
     const injectGuidance = guidanceReason === 'missing-from-history';

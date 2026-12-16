@@ -31,7 +31,7 @@ const COMPUTER_DATA_TYPES = {
     computer_type: computerType('ComputerTypeData', 'type ComputerTypeData = ComputerActionData & { deliveredChars?: number; requestedChars?: number; retryFromCharacter?: number };'),
     computer_app_activate: computerType('ComputerActivateData', 'type ComputerActivateData = ComputerActionData & { processActivated?: boolean; focusedWindowId?: number | null; frontProcessMatchesTarget?: boolean };'),
     computer_key: computerType('ComputerKeyData', 'type ComputerKeyData = ComputerActionData & { pressed?: number; requested?: number; failedPressCompletion?: "not_started" | "completed" | "unknown" }; // with repeat > 1: pressed, requested on success; a press failing after earlier presses took effect does not throw but returns isError with pressed (presses that took effect), requested and failedPressCompletion (the failed press) instead of completion; do not repeat the pressed ones'),
-    computer_app_state: computerType('AppStateData', 'type AppStateData = { pid?: number; windowId?: number; shadowDesktop?: true; note?: string; degradedReason?: string; elementCount?: number; filteredElementCount?: number; menuOmitted: boolean; treeTruncated: boolean; geometryConflict: boolean; backgroundRoutes?: Array<{ route: string; status: string; reason?: string }>; screenshot: ComputerScreenshot; elements: Array<{ index: number; role?: string; label?: string; value?: string | number | boolean; ref?: string; token?: string; depth?: number; enabled?: boolean; selected?: boolean; expanded?: boolean }> }; // only elements whose row is in output; token equals ref, a short id like e12 that stays valid across reads of this window; on failure { pid?, windowId?, degradedReason?, screenshot: { included: false } }', true),
+    computer_app_state: computerType('AppStateData', 'type AppStateData = { pid?: number; windowId?: number; shadowDesktop?: true; note?: string; degradedReason?: string; elementCount?: number; filteredElementCount?: number; menuOmitted: boolean; treeTruncated: boolean; geometryConflict: boolean; backgroundRoutes?: Array<{ route: string; status: string; reason?: string }>; screenshot: ComputerScreenshot; elements: Array<{ index: number; role?: string; label?: string; text?: string; value?: string | number | boolean; actions?: string[]; ref?: string; token?: string; depth?: number; enabled?: boolean; selected?: boolean; expanded?: boolean }> }; // only elements whose row is in output; text aggregates visible child static text on actionable controls; token equals ref, a short id like e12 that stays valid across reads of this window; on failure { pid?, windowId?, degradedReason?, screenshot: { included: false } }', true),
     computer_window_list: computerType('WindowListData', 'type WindowListData = { pid?: number; note?: string; windows: Array<{ windowRef: string; windowId: number; title?: string; isOnScreen?: boolean; onCurrentSpace?: boolean | null; bounds?: { x: number; y: number; width: number; height: number } }> }; // windowRef is a short ref like w1, pass it as window_ref; bounds in desktop coordinates; note: macOS, running app with no window: how to open one in the background'),
     computer_app_list: computerType('AppListData', 'type AppListData = { apps: Array<{ name: string; pid?: number; bundleId?: string; launchPath?: string; running?: boolean; active?: boolean }> } | { counts: { total: number; running: number; installedNotRunning: number }; running: Array<{ name: string; pid?: number; bundleId?: string }>; activeApps: Array<{ name: string; pid?: number; bundleId?: string }> } | { counts: { total: number; running: number; installedNotRunning: number }; page: { offset: number; limit: number; returned: number }; apps: Array<{ name: string; pid?: number; bundleId?: string; running: boolean }> }; // apps with name; running without it; page with scope installed or all'),
     computer_app_launch: computerType('AppLaunchData', 'type AppLaunchData = { pid?: number; shadowDesktop?: true; note?: string; processRunning?: boolean; windowReadiness?: string; observedWindowIds?: number[]; observationComplete?: boolean; windows?: Array<{ windowRef?: string; windowId: number; title?: string }> };'),
@@ -147,6 +147,36 @@ export function renderPtcToolSdk(tools, nativeTools = new Set()) {
 }
 function declarations(type) {
     return type ? [...(type.requires ?? []).flatMap(declarations), type.declaration] : [];
+}
+/**
+ * Compact `r.data` declarations for trusted native on-demand tools discovered
+ * via `tool_search` on a PTC Turn, omitting inline comments and unreferenced
+ * helper aliases so discovery payloads stay within the single-page byte budget.
+ */
+export function ptcToolSearchDataTypes(trustedTools) {
+    const entries = [];
+    for (const tool of trustedTools) {
+        const type = NATIVE_DATA_TYPES[tool.def.name];
+        if (!type)
+            continue;
+        let body = type.declaration
+            .replace(/\s*\/\/.*$/u, '')
+            .replace(/^type\s+\w+\s*=\s*/u, '')
+            .replace(/;$/u, '')
+            .trim();
+        for (const req of type.requires ?? []) {
+            if (!body.includes(req.name))
+                continue;
+            const reqBody = req.declaration
+                .replace(/\s*\/\/.*$/u, '')
+                .replace(/^type\s+\w+\s*=\s*/u, '')
+                .replace(/;$/u, '')
+                .trim();
+            body = body.replaceAll(req.name, reqBody);
+        }
+        entries.push([tool.def.name, body]);
+    }
+    return Object.fromEntries(entries);
 }
 /**
  * Multi-line when the schema renders as an object with members (the same

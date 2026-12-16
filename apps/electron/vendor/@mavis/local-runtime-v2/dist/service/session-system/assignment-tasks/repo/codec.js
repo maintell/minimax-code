@@ -1,4 +1,4 @@
-import { REVIEW_STOPPED, VERDICT_REVIEW_GAVE_UP } from '../../../coordinator-text/index.js';
+import { REVIEW_STOPPED, REVIEW_STOPPED_EN, VERDICT_REVIEW_GAVE_UP_STOPPED_EN, VERDICT_REVIEW_GAVE_UP_STOPPED_ZH, } from '../../../coordinator-text/index.js';
 import { readVerdictFacts, verdictFactsOf, } from './verdict-storage.js';
 const VIA = ['create', 'send'];
 const COMPLETION_STATES = ['completed', 'cancelled', 'taken_over'];
@@ -41,11 +41,12 @@ export function decodeAssignmentTask(row, facts = {}) {
         ...present('originChannel', readOriginChannel(row.originChannel)),
         ...present('review', decodeReview(row, where)),
         ...present('completion', decodeCompletion(row, where, facts.details)),
-        ...present('pendingStart', decodePendingStart(row, where)),
+        ...present('pendingStart', decodePendingStart(row, where, facts.details)),
         ...present('requestId', row.requestId),
         ...present('requestAssignerSessionId', row.requestAssignerSessionId),
         ...present('lastReportedKey', row.lastReportedKey),
         ...present('reviewRetries', facts.reviewRetries),
+        ...present('restartRetries', facts.details?.restartRetries),
         ...present('reviewError', facts.details?.reviewError),
         ...present('assignerWasRoot', row.assignerWasRoot),
         ...present('reviewTask', facts.details?.reviewTask),
@@ -97,13 +98,14 @@ function completionRoles(details) {
         ...(details.completionDeliverablesNamed ? { deliverablesNamed: true } : {}),
     };
 }
-function decodePendingStart(row, where) {
+function decodePendingStart(row, where, details) {
     if (row.pendingStartContent === null)
         return undefined;
     const attachments = readPaths(row.pendingStartAttachments);
     return {
         content: row.pendingStartContent,
         queuedAt: required(row.pendingStartQueuedAtMs, `${where}.pending_start_queued_at_ms`),
+        ...(details?.pendingStartMode === 'continuation' ? { mode: 'continuation' } : {}),
         ...(attachments.length ? { attachments } : {}),
     };
 }
@@ -194,6 +196,8 @@ export function taskDetails(assignment) {
     const artifacts = assignment?.completion?.artifacts;
     const successor = assignment?.completion?.successorSessionId;
     const reviewError = assignment?.reviewError;
+    const restartRetries = assignment?.restartRetries;
+    const pendingStartMode = assignment?.pendingStart?.mode;
     return {
         ...(reason ? { completionReason: reason } : {}),
         ...(automatic ? { completionAutomatic: true } : {}),
@@ -211,6 +215,10 @@ export function taskDetails(assignment) {
                 },
             }
             : {}),
+        ...(restartRetries
+            ? { restartRetries: { assignedAt: restartRetries.assignedAt, count: restartRetries.count } }
+            : {}),
+        ...(pendingStartMode === 'continuation' ? { pendingStartMode: 'continuation' } : {}),
         ...verdictFactsOf(assignment),
     };
 }
@@ -246,7 +254,18 @@ function readDetails(value) {
         ...readRoleDetails(value),
         ...(typeof successor === 'string' && successor ? { successorSessionId: successor } : {}),
         ...(reviewError === undefined ? {} : { reviewError: readReviewError(reviewError) }),
+        ...readRestartDetails(value),
         ...readVerdictFacts(value),
+    };
+}
+function readRestartDetails(value) {
+    const restartRetries = Reflect.get(value, 'restartRetries');
+    const pendingStartMode = Reflect.get(value, 'pendingStartMode');
+    return {
+        ...(restartRetries === undefined
+            ? {}
+            : { restartRetries: readRestartRetries(restartRetries) }),
+        ...(pendingStartMode === 'continuation' ? { pendingStartMode: 'continuation' } : {}),
     };
 }
 function readRoleDetails(value) {
@@ -274,6 +293,18 @@ function readArtifacts(value) {
     if (!Array.isArray(value) || value.some((item) => typeof item !== 'string' || !item))
         throw new Error('task.details_set.completionArtifacts is malformed');
     return value;
+}
+function readRestartRetries(value) {
+    const field = (key) => typeof value === 'object' && value !== null ? Reflect.get(value, key) : undefined;
+    const assignedAt = field('assignedAt');
+    const count = field('count');
+    if (typeof assignedAt !== 'number' ||
+        !Number.isFinite(assignedAt) ||
+        typeof count !== 'number' ||
+        !Number.isInteger(count) ||
+        count < 0)
+        throw new Error('task.details_set.restartRetries is malformed');
+    return { assignedAt, count };
 }
 function readReviewError(value) {
     const field = (key) => typeof value === 'object' && value !== null ? Reflect.get(value, key) : undefined;
@@ -307,7 +338,10 @@ function readReviewError(value) {
  */
 function stoppedHeadline(reason) {
     const headline = reason.split('\n', 1)[0] ?? '';
-    return headline.startsWith(REVIEW_STOPPED) || headline.startsWith(VERDICT_REVIEW_GAVE_UP.stopped);
+    return (headline.startsWith(REVIEW_STOPPED) ||
+        headline.startsWith(REVIEW_STOPPED_EN) ||
+        headline.startsWith(VERDICT_REVIEW_GAVE_UP_STOPPED_ZH) ||
+        headline.startsWith(VERDICT_REVIEW_GAVE_UP_STOPPED_EN));
 }
 export function sameReviewRetries(left, right) {
     return left?.reportKey === right?.reportKey && left?.count === right?.count;

@@ -1,12 +1,12 @@
 import { randomUUID } from 'node:crypto';
-import { miniAppPermissionId, miniAppPermissionVerdict, } from '@mavis/shared/miniapp-surface';
 import { ConnectorGatewayError, } from '../../../host-connector-system/index.js';
 import { bindMiniAppIpcChannel, encodeMiniAppIpcMessage, sendMiniAppIpcMessage, } from '../node-runtime/ipc-transport.js';
 import { raceWithSignal } from './host-connector-abort.js';
-import { createHostAgentSession } from './host-connector-agent.js';
+import { createHostAgentSession } from './agent/agent-session.js';
+import { connectorGrantRefusal, createConnectorGrantView, } from './host-connector-grants.js';
 import { createHostToolSession } from './host-connector-tool.js';
 import { createHostConnectorGatewayRelease, HostConnectorSessionLifecycle, } from './host-connector-quiesce.js';
-import { HostConnectorCancelledError, HostConnectorProtocolError, HostConnectorRequestTimeoutError, normalizeGatewayError, permissionWireError, providerWireError, serviceRestartedWireError, staleToolWireError, unavailableWireError, } from './host-connector-errors.js';
+import { HostConnectorCancelledError, HostConnectorProtocolError, HostConnectorRequestTimeoutError, normalizeGatewayError, providerWireError, serviceRestartedWireError, staleToolWireError, unavailableWireError, } from './host-connector-errors.js';
 import { hasExactKeys, hasHostConnectorRequestCapacity, isAgentMethod, isAgentSessionReadMethod, isAgentStreamMethod, isBoundedIdentifier, isCancelMethod, isRecord, isRequestId, isToolMethod, REQUEST_MAX_BYTES, RESPONSE_MAX_BYTES, } from './host-connector-wire.js';
 export { createMiniAppHostConnectorRuntimeClient, } from './host-connector-client.js';
 export { createMiniAppDeprecationReporter, } from './host-connector-deprecation.js';
@@ -37,13 +37,20 @@ function registerActiveHostRequest(requests, id, method, activity) {
     const completion = new Promise((resolve) => {
         resolveCompletion = resolve;
     });
-    const endActivity = activity.start(method);
+    let endActivity = activity.start(method);
     const request = {
         method,
         controller,
         completion,
         endsOnCutover: isAgentStreamMethod(method) || isAgentSessionReadMethod(method),
         dispatched: false,
+        waiting: false,
+        activity: {
+            pause: () => endActivity(),
+            resume: () => {
+                endActivity = activity.start(method);
+            },
+        },
         complete: () => {
             requests.delete(id);
             resolveCompletion();
@@ -52,6 +59,60 @@ function registerActiveHostRequest(requests, id, method, activity) {
     };
     requests.set(id, request);
     return request;
+}
+/**
+ * What the Host does when one request starts or stops waiting for the user's grant. Waiting:
+ * it leaves its lane (marked before the receipt is written, so the child, which only drops it on
+ * reading the receipt, never counts less than the Host), a quiesce no longer waits for it, its
+ * deadline stops and it is no longer activity. Released: a full new deadline and activity again;
+ * it does not take a lane slot again.
+ */
+function hostRequestWaiting(id, request, deadline, postResponse) {
+    return (waiting) => {
+        if (!waiting) {
+            deadline.start();
+            request.activity.resume();
+            return;
+        }
+        if (!request.waiting) {
+            request.waiting = true;
+            postResponse({ v: 1, id, receipt: 'waiting' });
+        }
+        request.dispatched = false;
+        deadline.stop();
+        request.activity.pause();
+    };
+}
+/** Runs one admitted request under its deadline, telling the Host when it waits for the user. */
+function startHostRequest(input) {
+    const { request, frame } = input;
+    const deadline = createHostRequestDeadline(request.controller, input.timeoutMs);
+    // The child keeps counting the request until it reads the receipt: a lost receipt must end
+    // the channel like any failed response write, or the child's lane stays occupied for good.
+    const postResponse = (value) => input.postResponse(value, input.fail);
+    const onWaiting = hostRequestWaiting(frame.id, request, deadline, postResponse);
+    request.execution = runTimedHostRequest({
+        frame,
+        deadline,
+        dispatch: (next, signal) => input.dispatch(next, signal, onWaiting),
+        signal: request.controller.signal,
+        fail: input.fail,
+        complete: request.complete,
+    });
+}
+/**
+ * Retirement aborts Agent work, then gives the rest a grace period to answer; past it, nothing
+ * more is published and everything still running is aborted.
+ */
+async function drainRetiringRequests(requests, writer, timeouts, stopPublishing) {
+    abortAgentRequests(requests);
+    const pending = requestCompletions(requests);
+    if (!(await settleWithin(Promise.allSettled(pending), timeouts.graceMs))) {
+        stopPublishing();
+        for (const request of requests.values())
+            request.controller.abort();
+    }
+    await settleWithin(Promise.allSettled([...requestCompletions(requests), writer.idle()]), timeouts.settleMs);
 }
 /**
  * Agent turns, observers and session reads never hold a cutover open: once it commits they are
@@ -117,7 +178,7 @@ function createHostConnectorSession(options, input) {
     let refs = new Map();
     let refsByHandle = new Map();
     const lifecycle = new HostConnectorSessionLifecycle();
-    const connectorSwitches = createConnectorSwitchView(options.permissionSwitches, input);
+    const connectorSwitches = createConnectorGrantView(options.grants, input);
     let handshakeStarted = false;
     let fatalReported = false;
     let publishResponses = true;
@@ -153,23 +214,21 @@ function createHostConnectorSession(options, input) {
             return;
         }
         highestRequestId = requireHostRequestAdmission(frame.id, frame.method, highestRequestId, requests);
-        const request = registerActiveHostRequest(requests, frame.id, frame.method, activity);
-        request.execution = runTimedHostRequest({
+        startHostRequest({
+            request: registerActiveHostRequest(requests, frame.id, frame.method, activity),
             frame,
-            controller: request.controller,
-            timeoutMs: isAgentStreamMethod(frame.method) ? undefined : requestTimeoutMs(frame, timeouts),
+            timeoutMs: requestTimeoutMs(frame, timeouts),
+            postResponse: writer.post,
             dispatch,
             fail,
-            complete: request.complete,
         });
     }
-    async function dispatch(frame, signal) {
+    async function dispatch(frame, signal, onWaiting) {
+        const markDispatched = () => markHostRequestDispatched(requests, frame.id);
         if (isAgentMethod(frame.method)) {
-            const markDispatched = () => markHostRequestDispatched(requests, frame.id);
-            return agent.handle({ ...frame, method: frame.method }, signal, markDispatched);
+            return agent.handle({ ...frame, method: frame.method }, signal, markDispatched, onWaiting);
         }
         if (isToolMethod(frame.method)) {
-            const markDispatched = () => markHostRequestDispatched(requests, frame.id);
             return tool.handle({ ...frame, method: frame.method }, signal, markDispatched);
         }
         const gate = lifecycle.gate();
@@ -194,13 +253,14 @@ function createHostConnectorSession(options, input) {
             arguments: callParams.arguments,
             signal,
             refs,
-            verdict: connectorSwitches.verdict,
+            grants: connectorSwitches,
+            grantWaits: options.grantWaits,
+            onWaiting,
             gateway: options.gateway,
-            pluginId: input.pluginId,
-            processGeneration: input.processGeneration,
+            identity: input,
             makeInvocationId,
             admissionGate: () => lifecycle.gate(),
-            markDispatched: () => markHostRequestDispatched(requests, frame.id),
+            markDispatched,
             enqueueResponse,
             respond,
             respondError,
@@ -226,17 +286,15 @@ function createHostConnectorSession(options, input) {
     }
     const respond = (id, result) => enqueueResponse({ v: 1, id, ok: true, result });
     const respondError = (id, error) => enqueueResponse({ v: 1, id, ok: false, error });
+    /** Calls of this generation still waiting for the user end unanswered, page calls included. */
+    const endGrantWaits = () => options.grantWaits?.endGeneration(input.pluginId, input.processGeneration);
     async function retire() {
+        endGrantWaits();
         if (!lifecycle.beginRetirement())
             return;
-        abortAgentRequests(requests);
-        const pending = requestCompletions(requests);
-        if (!(await settleWithin(Promise.allSettled(pending), timeouts.graceMs))) {
+        await drainRetiringRequests(requests, writer, timeouts, () => {
             publishResponses = false;
-            for (const request of requests.values())
-                request.controller.abort();
-        }
-        await settleWithin(Promise.allSettled([...requestCompletions(requests), writer.idle()]), timeouts.settleMs);
+        });
         lifecycle.markRetired();
         activity.endAll();
         refs.clear();
@@ -245,6 +303,7 @@ function createHostConnectorSession(options, input) {
         releaseBindings();
     }
     function teardown() {
+        endGrantWaits();
         publishResponses = false;
         for (const request of requests.values())
             request.controller.abort();
@@ -273,13 +332,14 @@ function createHostConnectorSession(options, input) {
             agent.activate();
         },
         beginQuiesce(quiesceInput) {
-            const attempt = lifecycle.beginQuiesce({
+            return lifecycle.beginQuiesce({
                 pending: dispatchedRequestCompletions(requests),
                 deadlineMs: quiesceInput.deadlineMs,
                 signal: quiesceInput.signal,
                 // Agent turns are aborted only once the switch is final: a `busy` or resumed quiesce
                 // leaves the old generation running, and its in-flight turns must survive that.
                 commit: (forced) => {
+                    endGrantWaits();
                     abortAgentRequests(requests);
                     if (forced)
                         abortDispatchedRequests(requests);
@@ -288,7 +348,6 @@ function createHostConnectorSession(options, input) {
                     releaseBindings();
                 },
             });
-            return attempt;
         },
         retire() {
             retirePromise ??= retire();
@@ -301,36 +360,13 @@ function createHostConnectorSession(options, input) {
         },
     };
 }
-/**
- * The `connector:<provider>` switches as one session applies them. A switched-off provider is
- * hidden from `list` but its refs stay valid: calls with them are refused until it is back on.
- */
-function createConnectorSwitchView(switches, { pluginId, providers }) {
-    let providersByRef = new Map();
-    const isOn = (provider) => switches?.isEnabled(pluginId, miniAppPermissionId('connector', provider)) ?? true;
-    return {
-        /** Records which provider each listed ref belongs to; returns the tools the user allows. */
-        visible(tools) {
-            providersByRef = new Map(tools.map(({ toolRef, provider }) => [toolRef, provider]));
-            return tools.filter(({ provider }) => isOn(provider));
-        },
-        verdict(toolRef) {
-            const provider = providersByRef.get(toolRef);
-            return provider === undefined
-                ? null
-                : miniAppPermissionVerdict({
-                    declared: providers.includes(provider),
-                    enabled: isOn(provider),
-                });
-        },
-    };
-}
 /** Agent and tool handlers sharing the session's lifecycle, identity and response queue. */
 function createHostSessionBindings(binding) {
     const { options, input, lifecycle, makeInvocationId, enqueueResponse } = binding;
     const releaseGateway = createHostConnectorGatewayRelease(options.gateway, input);
     const agent = createHostAgentSession({
         gateway: options.agentGateway,
+        ...(options.grantWaits ? { grantWaits: options.grantWaits } : {}),
         identity: input,
         lifecycle,
         makeInvocationId,
@@ -362,9 +398,9 @@ async function dispatchHostConnectorCall(input) {
         await input.respondError(input.id, staleToolWireError());
         return;
     }
-    const verdict = input.verdict(input.toolRef);
-    if (verdict) {
-        await input.respondError(input.id, permissionWireError(verdict));
+    const refusal = await connectorGrantRefusal(input);
+    if (refusal) {
+        await input.respondError(input.id, refusal);
         return;
     }
     let invocationId;
@@ -383,8 +419,8 @@ async function dispatchHostConnectorCall(input) {
             gateway: input.gateway,
             handle,
             arguments: input.arguments,
-            pluginId: input.pluginId,
-            processGeneration: input.processGeneration,
+            pluginId: input.identity.pluginId,
+            processGeneration: input.identity.processGeneration,
             clientRequestId: input.id,
             invocationId,
             signal: input.signal,
@@ -412,26 +448,49 @@ function hostSessionTimeouts(options) {
 }
 /**
  * `tool.call` / `tool.request` wait for the user's approval, so the tool gateway bounds each of
- * their phases itself; `tool.list` discovers MCP servers and gets the MCP bound.
+ * their phases itself; `tool.list` discovers MCP servers and gets the MCP bound. `agent.run` /
+ * `agent.answer` / `agent.observe` have none: the stream owns completion.
  */
 function requestTimeoutMs(frame, timeouts) {
+    if (isAgentStreamMethod(frame.method))
+        return undefined;
     if (frame.method === 'tool.call' || frame.method === 'tool.request')
         return undefined;
     return frame.method === 'tool.list' ? timeouts.mcpToolMs : timeouts.requestMs;
 }
+/**
+ * Aborts the request once a period passes without it settling. Stopped while the request waits
+ * for the user, then started again for a full period: waiting never counts against it.
+ */
+function createHostRequestDeadline(controller, 
+/** Absent: the request has no deadline. */
+timeoutMs) {
+    let timer;
+    const stop = () => {
+        clearTimeout(timer);
+        timer = undefined;
+    };
+    return {
+        start() {
+            if (timeoutMs === undefined)
+                return;
+            stop();
+            timer = setTimeout(() => controller.abort(new HostConnectorRequestTimeoutError('Host Connector request timed out')), timeoutMs);
+            timer.unref();
+        },
+        stop,
+    };
+}
 async function runTimedHostRequest(input) {
-    const timer = input.timeoutMs === undefined
-        ? undefined
-        : setTimeout(() => input.controller.abort(new HostConnectorRequestTimeoutError('Host Connector request timed out')), input.timeoutMs);
-    timer?.unref();
+    input.deadline.start();
     try {
-        await input.dispatch(input.frame, input.controller.signal);
+        await input.dispatch(input.frame, input.signal);
     }
     catch (error) {
         input.fail(error);
     }
     finally {
-        clearTimeout(timer);
+        input.deadline.stop();
         input.complete();
     }
 }
@@ -549,6 +608,13 @@ function createHostResponseWriter(transport, shouldPublish) {
             tail = ignoreFailure(operation);
             return operation;
         },
+        /**
+         * Queues a frame nobody waits for. A failed write goes to `onFailure`, as an awaited
+         * response's would: the transport can fail a send without a channel event.
+         */
+        post(value, onFailure) {
+            tail = reportFailure(writeHostResponse(tail, shouldPublish, transport, value), onFailure);
+        },
         idle: () => tail,
     };
 }
@@ -557,6 +623,14 @@ async function writeHostResponse(previous, shouldPublish, transport, value) {
     if (!shouldPublish())
         return;
     await sendMiniAppIpcMessage(transport, encodeMiniAppIpcMessage('miniapp:connector', value, RESPONSE_MAX_BYTES));
+}
+async function reportFailure(operation, onFailure) {
+    try {
+        await operation;
+    }
+    catch (error) {
+        onFailure(error);
+    }
 }
 async function ignoreFailure(operation) {
     try {

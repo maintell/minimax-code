@@ -265,9 +265,6 @@ function isValidSedNArg(arg) {
         return isNum(parts[0]) && isNum(parts[1]);
     return false;
 }
-// ───────────────────────────────────────────────────────────────────────────
-// git
-// ───────────────────────────────────────────────────────────────────────────
 const GIT_READ_ONLY_SUBCOMMANDS = ['status', 'log', 'diff', 'show', 'branch'];
 const UNSAFE_GIT_GLOBAL_OPTIONS = [
     { kind: 'exact', option: '-C' },

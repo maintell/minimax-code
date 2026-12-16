@@ -34,7 +34,6 @@ export function browserJsDialogActiveResult(dialog, trigger) {
         retryable: false,
     };
 }
-/** The page is blocked by a dialog the user must answer in the desktop browser panel. */
 export function browserJsDialogAwaitingUserResult(trigger) {
     const message = 'A JavaScript dialog in this tab is waiting for the user in the desktop browser panel. Browser actions cannot run until the user answers it.';
     return {

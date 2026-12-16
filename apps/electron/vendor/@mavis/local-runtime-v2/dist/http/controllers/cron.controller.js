@@ -183,7 +183,6 @@ class CronController extends CronControllerBase {
         this.service = service;
         this.disabledLegacyCronCount = options.disabledLegacyCronCount ?? 0;
     }
-    // Cron v2 定义与运行接口.
     async listCronDefinitions(_ctx, req) {
         const limit = normalizeLimit(req.limit);
         return mapDomainErrors(() => {

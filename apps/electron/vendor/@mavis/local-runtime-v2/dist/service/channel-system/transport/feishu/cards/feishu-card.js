@@ -29,16 +29,10 @@ export { buildReplyCard, buildThinkingCard } from './feishu-reply-card.js';
  * This file is the Local Runtime port — the IM Gateway / daemon are NOT
  * brought back, only the card-shape + decode helpers are reused.
  */
-// ---------------------------------------------------------------------------
-// Constants + types
-// ---------------------------------------------------------------------------
 // The submit-value constant/type live in `feishu-card-form.ts` (cycle-free
 // host, since that file cannot import back from here); re-exported so
 // existing callers keep importing them from this encoder module.
 export {} from './feishu-card-form.js';
-// ---------------------------------------------------------------------------
-// String helpers
-// ---------------------------------------------------------------------------
 function normalizeText(s) {
     return s.replace(/\n/g, ' ').trim();
 }
@@ -65,9 +59,6 @@ function clampRecommendedOptionLabel(label, recommended, language) {
     const marker = recommendedOptionMarker(language);
     return `${clampOptionLabel(label, FEISHU_OPTION_LABEL_MAX - marker.length)}${marker}`;
 }
-// ---------------------------------------------------------------------------
-// Card encoders
-// ---------------------------------------------------------------------------
 /**
  * Build a Feishu Card 2.0 form card from an AskQuestionnaireRequest.
  *

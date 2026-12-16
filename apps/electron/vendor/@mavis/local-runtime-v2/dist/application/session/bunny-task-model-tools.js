@@ -1,54 +1,96 @@
+import { modelConfigForRef, normalizeModelThinkingEffortOptions, selectableEfforts, } from '../../service/model-system/index.js';
 const modelRef = (model) => `${model.providerId}/${model.modelId}`;
 const describeModel = (model) => `${model.displayName}（${modelRef(model)}）`;
-function taskModelError(code, message) {
-    return Object.assign(new Error(message), { status: 409, code });
+export function taskModelError(code, message, candidates) {
+    return Object.assign(new Error(message), {
+        status: 409,
+        code,
+        ...(candidates ? { candidates } : {}),
+    });
+}
+/** Selectable thinking efforts for a task model entry, matching runtime dispatch validation. */
+export function taskModelEfforts(model, config) {
+    const modelCfg = config ? modelConfigForRef(config, model.providerId, model.modelId) : undefined;
+    if (modelCfg?.parameterErrors?.effortOptions ||
+        modelCfg?.thinking_config?.mode === 'forced_off' ||
+        model.thinkingConfig?.mode === 'forced_off') {
+        return undefined;
+    }
+    const raw = (config ? selectableEfforts(config, model, modelCfg) : undefined) ??
+        normalizeModelThinkingEffortOptions(model.effortOptions) ??
+        (model.thinkingConfig?.mode === 'switchable' ? ['on', 'off'] : undefined);
+    const filtered = raw?.filter((effort) => effort !== 'default');
+    return filtered?.length ? filtered : undefined;
+}
+function toTaskModelCandidate(entry, config) {
+    const efforts = taskModelEfforts(entry, config);
+    return {
+        name: entry.displayName,
+        providerId: entry.providerId,
+        modelId: entry.modelId,
+        ...(efforts ? { efforts } : {}),
+    };
+}
+export async function readEnabledTaskModelCatalog(listModels, logger) {
+    try {
+        return ((await listModels?.()) ?? []).filter((model) => model.enabled);
+    }
+    catch (error) {
+        logger.warn({ error }, 'Bunny task model catalog read failed');
+        return [];
+    }
 }
 /**
- * Bunny's read and write of the task model. The user decides the model
- * (MCT-202611-KWIJTTR0): a name is saved only when it is exactly a catalog model's name, id or
- * provider/model, never the nearest one, and anything else leaves the setting as it was.
+ * Exact match against enabled catalog models by `providerId/modelId`, `displayName`, or `modelId`.
+ * Never picks a nearby model on Bunny's behalf; unfound or ambiguous names throw with candidates.
+ */
+export async function matchTaskModelCatalog(input) {
+    const wanted = input.model.trim();
+    const models = await readEnabledTaskModelCatalog(input.listModels, input.logger);
+    const config = input.modelConfig?.();
+    if (!models.length)
+        throw taskModelError('BUNNY_TASK_MODEL_CATALOG_UNAVAILABLE', `现在读不到可选模型，无法核对“${wanted}”，${input.unchangedNotice}。`);
+    const byRef = models.filter((entry) => modelRef(entry) === wanted);
+    const matches = byRef.length
+        ? byRef
+        : models.filter((entry) => entry.displayName === wanted || entry.modelId === wanted);
+    const [match] = matches;
+    if (!match)
+        throw taskModelError('BUNNY_TASK_MODEL_NOT_FOUND', `没找到模型“${wanted}”，${input.unchangedNotice}。可选的模型：${models.map(describeModel).join('、')}`, models.map((entry) => toTaskModelCandidate(entry, config)));
+    if (matches.length > 1)
+        throw taskModelError('BUNNY_TASK_MODEL_AMBIGUOUS', `“${wanted}”对应多个模型，${input.unchangedNotice}。请用户选一个：${matches.map(describeModel).join('、')}`, matches.map((entry) => toTaskModelCandidate(entry, config)));
+    return match;
+}
+/**
+ * Bunny's read and write of the global task model. A name is saved only when it is
+ * exactly an enabled catalog model's name, id or provider/model, never the nearest one.
  */
 export function taskModelTools(options) {
-    const { bunny, listModels, requireCaller, logger } = options;
-    const catalog = async () => {
-        try {
-            return ((await listModels?.()) ?? []).filter((model) => model.enabled);
-        }
-        catch (error) {
-            logger.warn({ error }, 'Bunny task model catalog read failed');
-            return [];
-        }
-    };
+    const { bunny, listModels, modelConfig, requireCaller, logger } = options;
     return {
         listTaskModels: async ({ callerSessionId }) => {
             await requireCaller(callerSessionId);
-            const [current, models] = await Promise.all([bunny.taskModel(), catalog()]);
+            const [current, models] = await Promise.all([
+                bunny.taskModel(),
+                readEnabledTaskModelCatalog(listModels, logger),
+            ]);
+            const config = modelConfig?.();
             return {
                 ...(current
                     ? { current: { providerId: current.providerId, modelId: current.modelId } }
                     : {}),
-                models: models.map(({ displayName, providerId, modelId }) => ({
-                    name: displayName,
-                    providerId,
-                    modelId,
-                })),
+                models: models.map((entry) => toTaskModelCandidate(entry, config)),
             };
         },
         setTaskModel: async ({ callerSessionId, model }) => {
             await requireCaller(callerSessionId);
-            const wanted = model.trim();
-            const models = await catalog();
-            if (!models.length)
-                throw taskModelError('BUNNY_TASK_MODEL_CATALOG_UNAVAILABLE', `现在读不到可选模型，无法核对“${wanted}”，任务模型没有改。`);
-            const byRef = models.filter((entry) => modelRef(entry) === wanted);
-            const matches = byRef.length
-                ? byRef
-                : models.filter((entry) => entry.displayName === wanted || entry.modelId === wanted);
-            const [match] = matches;
-            if (!match)
-                throw taskModelError('BUNNY_TASK_MODEL_NOT_FOUND', `没找到模型“${wanted}”，任务模型没有改。可选的模型：${models.map(describeModel).join('、')}`);
-            if (matches.length > 1)
-                throw taskModelError('BUNNY_TASK_MODEL_AMBIGUOUS', `“${wanted}”对应多个模型，任务模型没有改。请用户选一个：${matches.map(describeModel).join('、')}`);
+            const match = await matchTaskModelCatalog({
+                model,
+                listModels,
+                modelConfig,
+                logger,
+                unchangedNotice: '任务模型没有改',
+            });
             const { providerId, modelId } = match;
             const saved = await bunny.taskModel();
             // Choosing the saved model again keeps the effort the user set for it.

@@ -155,7 +155,6 @@ class DefaultMiniAppMemoryCoordinator {
         this.stopLoop();
         this.closeController.abort();
     }
-    // ---- admission ----
     async admitNow(input) {
         input.signal?.throwIfAborted();
         if (this.closed)
@@ -220,7 +219,6 @@ class DefaultMiniAppMemoryCoordinator {
             },
         };
     }
-    // ---- pressure loop ----
     ensureLoop(observation) {
         if (this.closed || this.loop || !this.hasWork(observation ?? this.observe()))
             return;
@@ -333,7 +331,6 @@ class DefaultMiniAppMemoryCoordinator {
         }
         return unit;
     }
-    // ---- sleeping ----
     async sleepPage(page, input) {
         const surface = this.options.surface;
         if (!surface)

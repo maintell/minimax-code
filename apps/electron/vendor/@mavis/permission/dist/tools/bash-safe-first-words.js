@@ -173,9 +173,6 @@ export const SAFE_BASH_FIRST_WORDS = new Set([
     'esac',
     'in',
 ]);
-// ---------------------------------------------------------------------------
-// SIGKILL detection
-// ---------------------------------------------------------------------------
 const SIGKILL_SHORT_TOKEN = /^-(?:9|KILL|SIGKILL)$/i;
 const SIGKILL_LONG_EQ_TOKEN = /^--signal=(?:9|KILL|SIGKILL)$/i;
 const SIGKILL_NAME_TOKEN = /^(?:9|KILL|SIGKILL)$/i;

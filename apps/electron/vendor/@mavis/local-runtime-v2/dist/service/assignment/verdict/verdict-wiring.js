@@ -4,7 +4,7 @@ import { deliveredArtifacts, } from '../contracts.js';
 import { underReviewBy } from '../state/assignment-status-facts.js';
 import { claimStoredVerdict, conclusionNotRecorded, recordVerdict, startVerdictReview, verdictGateBlock, } from './verdict-gate.js';
 import { giveUpReason } from './review-give-up.js';
-import { reviewedReply } from '../text-review/task-text.js';
+import { isByokCoordinatorTarget, reviewedReply, writableSummary, } from '../text-review/task-text.js';
 /** An error carrying the code the assignment tools report it under. */
 function coded(message, code) {
     return Object.assign(new Error(message), { code });
@@ -80,15 +80,23 @@ export class AssignmentVerdictWiring {
             if (!reviewOf)
                 throw coded('Only a task dispatched as a review records a verdict', 'ASSIGNMENT_VERDICT_NOT_REVIEWER');
             await this.requireVerdictWriter(caller.sessionId, reviewOf.sessionId);
-            const stored = (await this.host.options.tasks.get(reviewOf.sessionId))?.verdict;
+            const checkedTask = await this.host.options.tasks.get(reviewOf.sessionId);
+            const stored = checkedTask?.verdict;
             const revision = stored?.reviewTaskId === caller.sessionId ? stored.revision + 1 : 1;
-            const verdict = parseVerdict({
+            const parsed = parseVerdict({
                 reviewTaskId: caller.sessionId,
                 revision,
                 source: 'runtime',
                 at: input.at,
                 text: input.text,
             });
+            const byokTarget = await isByokCoordinatorTarget(this.host.options.writeReview, checkedTask, this.host.options.agents.currentRoot);
+            const verdict = parsed.summary && byokTarget
+                ? {
+                    ...parsed,
+                    summary: await writableSummary(this.host.options.writeReview?.summary, parsed.summary),
+                }
+                : parsed;
             const result = await recordVerdict(this.verdictStore(), {
                 sessionId: reviewOf.sessionId,
                 verdict,
@@ -447,6 +455,9 @@ export class ReportVerdictWiring {
         // review cannot overwrite a later round's verdict.
         this.host.offChainInOrder(`verdict:${sessionId}`, async () => {
             const messages = await this.host.options.facts.messages(sessionId, turnId);
+            if (await isByokCoordinatorTarget(this.host.options.writeReview, assignment, this.host.options.agents.currentRoot)) {
+                return this.host.lastReply(messages);
+            }
             // A refused reply becomes a notice that parses as no verdict, so the gate still settles.
             return reviewedReply(this.host.options.writeReview?.verdict, this.host.lastReply(messages), sessionId);
         }, (text) => {
@@ -458,8 +469,7 @@ export class ReportVerdictWiring {
         if (!this.gateOn())
             return;
         const assignment = await this.host.options.tasks.get(sessionId);
-        if (assignment?.reviewOf?.sessionId !== checked ||
-            assignment.completion?.state === 'cancelled')
+        if (assignment?.reviewOf?.sessionId !== checked || assignment.completion?.state === 'cancelled')
             return;
         const latest = await this.host.options.facts.latestTurn?.(sessionId);
         if (latest && latest.turnId !== turnId)

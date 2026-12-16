@@ -5,145 +5,22 @@
  * reconciliation rules. The V2 composition owns startup admission and draining;
  * the v1 shell borrows its facade and never constructs a second transport set.
  */
+import { QQConnection } from '../transport/qq/qq-connection.js';
 import { LocalChannelBridgeInfra } from '../ingress/channel-bridge-infra.js';
 import { LocalChannelRunner } from '../ingress/runner.js';
 import { isCoordinatorAgentName } from '../ingress/coordinator-inbound.js';
 import { LocalChannelOwnerStore } from '../binding/storage/owner-store.js';
 import { LocalAccessControlStore, bindAccessControlAuditLogger, } from '../access-control/access-control-store.js';
-import { isUsableFeishuBinding } from '../transport/feishu/feishu-adapter-utils.js';
 import { LocalChannelQuestionnaireBridge, projectQuestionnaireStateToAdapters, } from '../interaction/questionnaire-bridge.js';
 import { ImQuestionnaireAnswerEntryRegistry } from '../interaction/questionnaire-answer-entry.js';
 import { LocalChannelPermissionBridge, } from '../interaction/permission-bridge.js';
 import { createFeishuCardActionHandler } from '../interaction/feishu-card-action.js';
-import { isUsableTelegramBinding, } from '../transport/telegram/telegram-store.js';
-import { isUsableWeChatBinding, } from '../transport/wechat/wechat-store.js';
-import { migrateLegacyImCredentialsOnStartup } from '../migration/legacy-im-migration-startup.js';
 import { PrimaryAgentFamilyReconciler } from '../migration/primary-family/primary-agent-family-reconciler.js';
 import { PrimaryAgentRootReconciler, } from '../migration/primary-family/primary-agent-root-reconciler.js';
-import { repairPrimaryFamilySessionModels, } from '../migration/primary-family/primary-agent-session-model-repair.js';
 import { createChannelApis, agentNameFromClientName, markHandled, } from './channel-apis.js';
 import { detach, settleQuietly } from '../settle.js';
-import { migrateLegacyImConnectionState, } from './legacy-connection-migration.js';
-import { imLogger, imLogger as logger } from '@mavis/shared/local-runtime-logging/im-logger';
-import { migrateRootlessChannelState } from '../migration/rootless-startup-migration.js';
-/** Shorthand for the infra's manual-compaction seam (see `LocalChannelBridgeInfraOptions`). */
-/** Ordered §5.3 pre-restore steps for one startup pass. */
-async function runChannelStartupSteps(scope) {
-    const { input, channelApis, channelBridgeInfra } = scope;
-    if (input.runLegacyImCredentialMigration) {
-        logChannelStartupStage('legacy_credential_migration');
-        await input.runLegacyImCredentialMigration(() => migrateLegacyImCredentialsOnStartup({
-            dataDir: input.dataDir,
-            nowMs: input.nowMs,
-            agentName: input.agentName,
-            feishuStore: channelApis.feishuStore,
-            telegramStore: channelApis.telegramStore,
-            wechatStore: channelApis.wechatStore,
-            bindingStore: channelBridgeInfra.bindingStore,
-            getSessionById: input.getSessionById,
-        }));
-    }
-    if (scope.isStopped())
-        return;
-    if (input.rootlessV2) {
-        logChannelStartupStage('rootless_state_migration');
-        await migrateRootlessChannelState({
-            dataDir: input.dataDir(),
-            defaultAgentName: input.agentName,
-            nowMs: input.nowMs,
-            bindingStore: channelBridgeInfra.bindingStore,
-            getSessionById: input.getSessionById,
-            rootless: input.rootlessV2,
-            ...(input.resolveAgentReadScope
-                ? { resolveAgentReadScope: input.resolveAgentReadScope }
-                : {}),
-        });
-        if (scope.isStopped())
-            return;
-        logChannelStartupStage('legacy_connection_migration');
-        await migrateLegacyImConnectionState({
-            dataDir: input.dataDir(),
-            bindingStore: channelBridgeInfra.bindingStore,
-            imConnectionStore: channelBridgeInfra.imConnectionStore,
-            rootless: input.rootlessV2,
-            getSessionById: input.getSessionById,
-            isUsableWeChatRoute: async (route) => {
-                const legacyAgentName = route.clientName.startsWith('wechat:')
-                    ? route.clientName.slice('wechat:'.length).trim()
-                    : '';
-                return isUsableWeChatBinding(await channelApis.wechatStore.get(legacyAgentName || route.agentName));
-            },
-            // F4: the per-agent credential stores are the single source of
-            // truth for which bot is active on a channel. Same-profile
-            // client conflicts in the legacy rows are arbitrated against
-            // this fact instead of skipping the whole group.
-            resolveActiveClient: (query) => resolveActiveChannelClient(channelApis, query),
-            ...(input.resolveAgentReadScope
-                ? { resolveAgentReadScope: input.resolveAgentReadScope }
-                : {}),
-            ...(input.legacyImCredentialAgent
-                ? { legacyImCredentialAgent: input.legacyImCredentialAgent }
-                : {}),
-        });
-    }
-    if (scope.isStopped())
-        return;
-    logChannelStartupStage('primary_family_convergence');
-    scope.installPrimaryFamilyHooks();
-    await runPrimaryFamilyConvergence(scope);
-    if (scope.isStopped())
-        return;
-    logChannelStartupStage('restore_inbound_loops');
-    await channelApis.restartInboundLoops();
-}
-/**
- * One fixed INFO per §5.3 step, so an uncoded startup rejection can be placed
- * after the last stage entered. Observation only: no ordering or error effect.
- */
-function logChannelStartupStage(stage) {
-    imLogger.info({ stage }, 'IM startup stage entered');
-}
-/**
- * Plan §5.5: startup reconcile converges persisted ownership only. Root /
- * model validation must complete before the sole restore starts live
- * inbound; concurrent family binds stay gated through those checks.
- */
-async function runPrimaryFamilyConvergence(scope) {
-    const { input, primaryFamilyReconciler, primaryRootReconciler } = scope;
-    if (!primaryFamilyReconciler)
-        return;
-    scope.setSuppressPrimaryFamilyTransportStart(true);
-    try {
-        await primaryFamilyReconciler.reconcileAll();
-        if (scope.isStopped())
-            return;
-        if (input.conversation && !input.rootlessV2) {
-            if (!primaryRootReconciler || !input.primaryFamilySessionModels || !input.configGetter) {
-                throw new Error('PRIMARY_AGENT_STARTUP_PORT_UNWIRED');
-            }
-            const { scopedSessionIds } = await primaryRootReconciler.reconcile();
-            if (scope.isStopped())
-                return;
-            await repairPrimaryFamilySessionModels({ config: input.configGetter, sessions: input.primaryFamilySessionModels }, scopedSessionIds);
-        }
-    }
-    finally {
-        scope.setSuppressPrimaryFamilyTransportStart(scope.isStopped());
-    }
-}
-/** F4 arbiter: which clientId currently owns this agent's channel profile. */
-async function resolveActiveChannelClient(channelApis, query) {
-    if (query.channel === 'telegram') {
-        const record = await channelApis.telegramStore.get(query.agentName);
-        return isUsableTelegramBinding(record) ? record.clientId : undefined;
-    }
-    if (query.channel === 'wechat') {
-        const record = await channelApis.wechatStore.get(query.agentName);
-        return isUsableWeChatBinding(record) ? record.clientId : undefined;
-    }
-    const record = await channelApis.feishuStore.get(query.agentName);
-    return isUsableFeishuBinding(record) ? record.clientId : undefined;
-}
+import { runChannelStartupSteps } from './restore.js';
+import { imLogger as logger } from '@mavis/shared/local-runtime-logging/im-logger';
 /**
  * Idempotent startup entrypoint + readiness promise. Concurrent and repeat
  * calls share the first execution; a disabled capability policy settles
@@ -187,6 +64,7 @@ function buildChannelStartup(scope) {
         // Released first: a state event must not reach adapters that are about to
         // be swept, and the subscription outlives nothing.
         scope.stopQuestionnaireStateSync();
+        scope.qqConnection?.shutdown();
         // Already admitted migrations/restore must finish before the adapter sweep
         // and before the runtime closes their stores. No later startup step enters.
         if (startup) {
@@ -228,7 +106,7 @@ const ACCESS_CONTROL_DENY_REPLY_EN = [
     `Configuration guide: ${ACCESS_CONTROL_GUIDE_URL}`,
 ].join('\n');
 function resolveAccessControlDenyLocale() {
-    const locale = (process.env.NEXT_PUBLIC_LOCALE ?? process.env.MAVIS_ELECTRON_LOCALE)
+    const locale = (process.env.MAVIS_ELECTRON_LOCALE ?? process.env.NEXT_PUBLIC_LOCALE)
         ?.trim()
         .toLowerCase();
     return /^en(?:[-_]|$)/u.test(locale ?? '') ? 'en' : 'zh';
@@ -272,12 +150,11 @@ function createChannelBridgeInfra(input) {
         enqueueMessage: input.enqueueMessage,
         abortSession: input.abortSession,
         ownerStore: input.ownerStore,
-        requiresOwnerGate: input.requiresOwnerGate ?? ((p) => p !== 'wechat'),
+        requiresOwnerGate: (p) => p !== 'qq' && (input.requiresOwnerGate?.(p) ?? p !== 'wechat'),
         ...optionalSessionInfraOptions(input),
         ...optionalRuntimeInfraOptions(input),
     });
 }
-/** Optional session/agent-facing wiring, spread only when supplied. */
 function optionalSessionInfraOptions(input) {
     return {
         ...(input.resolveAgentReadScope ? { resolveAgentReadScope: input.resolveAgentReadScope } : {}),
@@ -485,7 +362,6 @@ function coordinatorMainSessionOption(input) {
         ? { resolveCoordinatorMainSession: input.resolveCoordinatorMainSession }
         : {};
 }
-/** Infra construction with the wire's owner/AC stores threaded in. */
 function buildWireBridgeInfra(input, channelOwnerStore, channelAccessControlStore) {
     return createChannelBridgeInfra({
         dataDir: input.dataDir,
@@ -510,7 +386,7 @@ function buildWireBridgeInfra(input, channelOwnerStore, channelAccessControlStor
         ...(input.metricsReporter ? { metrics: input.metricsReporter } : {}),
         ...(input.requestCompaction ? { requestCompaction: input.requestCompaction } : {}),
         ownerStore: channelOwnerStore,
-        requiresOwnerGate: input.requiresOwnerGate ?? ((p) => p !== 'wechat'),
+        requiresOwnerGate: (p) => p !== 'qq' && (input.requiresOwnerGate?.(p) ?? p !== 'wechat'),
         accessControlStore: channelAccessControlStore,
         ...(input.bridgeInfraOverride ? { override: input.bridgeInfraOverride } : {}),
     });
@@ -581,7 +457,7 @@ function buildChannelRunner(scope) {
 }
 export function wireChannelSubsystem(input) {
     const channelOwnerStore = resolveChannelOwnerStore(input.dataDir, input.nowMs, input.ownerStoreOverride);
-    const channelAccessControlStore = resolveChannelAccessControlStore(input.dataDir, input.nowMs, input.accessControlStoreOverride, bindAccessControlAuditLogger(imLogger));
+    const channelAccessControlStore = resolveChannelAccessControlStore(input.dataDir, input.nowMs, input.accessControlStoreOverride, bindAccessControlAuditLogger(logger));
     const channelBridgeInfra = buildWireBridgeInfra(input, channelOwnerStore, channelAccessControlStore);
     // One answer-entry view for the whole subsystem: which questionnaire a reply
     // target may answer, and which released entries still owe a one-time notice.
@@ -653,17 +529,33 @@ export function wireChannelSubsystem(input) {
     // `feishuCardActionHandler` decodes Feishu card callbacks into a structured
     // reply payload before handing them to the bridge's submit hook (which the
     // host wires later when the questionnaire store is plumbed in).
+    const connections = channelBridgeInfra.imConnectionStore;
+    const qqConnection = connections && input.channelCapabilityPolicy !== 'disabled' &&
+        input.restoreInboundLoops !== false
+        ? new QQConnection({
+            connections,
+            dataDir: input.dataDir,
+            nowMs: input.nowMs,
+            runner: channelRunner,
+            adapters: channelBridgeInfra.adapterRegistry,
+            answerEntries,
+            ...(input.questionnaireStatePort ? { questionnaireStatePort: input.questionnaireStatePort } : {}),
+        })
+        : undefined;
+    const hasActiveBinding = channelRunner.hasActiveChannelBinding;
+    channelRunner.hasActiveChannelBinding = async (ctx) => ctx.platform === 'qq'
+        ? qqConnection?.checkPeer(ctx, 'inbound') === true
+        : (await hasActiveBinding?.(ctx)) ?? true;
     channelBridgeInfra.checkCoordinatorCreator = async (ctx, mode) => {
         switch (ctx.platform) {
+            case 'qq':
+                return mode !== 'grant' && qqConnection?.checkPeer(ctx, mode === 'inbound' ? 'inbound' : 'outbound') === true;
             case 'wechat':
                 return channelApis.wechatStore.checkCreator(ctx, mode);
             case 'feishu':
                 return channelApis.feishuStore.checkCreator(ctx, mode);
             case 'telegram':
-                // Telegram bindings store no creator proof. Telegram Bunny routes use
-                // the ordinary Agent gates and never reach this check
-                // (`coordinatorRequiresCreatorProof`); fail closed if one ever does.
-                return false;
+                return channelApis.telegramStore.checkCreator(ctx, mode);
         }
     };
     const feishuPlatformAdapter = channelApis.feishuAdapter;
@@ -713,6 +605,7 @@ export function wireChannelSubsystem(input) {
     const primaryRootReconciler = buildPrimaryRootReconciler(input, primaryFamilyReconciler);
     const { startChannelSubsystem, stopChannelStartup, channelRestoreReady } = buildChannelStartup({
         input,
+        ...(qqConnection ? { qqConnection } : {}),
         channelApis,
         channelBridgeInfra,
         installPrimaryFamilyHooks,
@@ -744,6 +637,7 @@ export function wireChannelSubsystem(input) {
         feishuChannelApi: channelApis.feishu,
         telegramChannelApi: channelApis.telegram,
         wechatChannelApi: channelApis.wechat,
+        ...(qqConnection ? { qqConnection } : {}),
         feishuCardActionHandler,
         startChannelSubsystem,
         stopChannelStartup,

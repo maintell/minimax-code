@@ -19,16 +19,32 @@ const MAX_OUTPUT_BYTES = 16 * 1024 * 1024;
  */
 export function createCliExec(baseEnv = process.env) {
     return (file, args, options) => new Promise((resolve) => {
-        const child = execFile(file, [...args], {
-            env: { ...baseEnv, ...CLI_ENV },
-            timeout: options.timeoutMs,
-            maxBuffer: MAX_OUTPUT_BYTES,
-            windowsHide: true,
-            encoding: 'utf8',
-            killSignal: 'SIGKILL',
-        }, (error, stdout, stderr) => {
-            resolve(toResult(error, String(stdout ?? ''), String(stderr ?? '')));
-        });
+        const child = options.binary
+            ? execFile(file, [...args], {
+                env: { ...baseEnv, ...CLI_ENV },
+                timeout: options.timeoutMs,
+                maxBuffer: MAX_OUTPUT_BYTES,
+                windowsHide: true,
+                encoding: 'buffer',
+                killSignal: 'SIGKILL',
+            }, (error, stdout, stderr) => {
+                const rawOut = Buffer.isBuffer(stdout) ? stdout : Buffer.from(stdout ?? '');
+                const rawErr = Buffer.isBuffer(stderr) ? stderr : Buffer.from(stderr ?? '');
+                resolve({
+                    ...toResult(error, rawOut.toString('latin1'), rawErr.toString('utf8')),
+                    stdoutBytes: new Uint8Array(rawOut),
+                });
+            })
+            : execFile(file, [...args], {
+                env: { ...baseEnv, ...CLI_ENV },
+                timeout: options.timeoutMs,
+                maxBuffer: MAX_OUTPUT_BYTES,
+                windowsHide: true,
+                encoding: 'utf8',
+                killSignal: 'SIGKILL',
+            }, (error, stdout, stderr) => {
+                resolve(toResult(error, String(stdout ?? ''), String(stderr ?? '')));
+            });
         if (options.stdin === undefined)
             return;
         // A CLI that exits before reading it all reports why through its exit status.
@@ -48,6 +64,42 @@ function toResult(error, stdout, stderr) {
         timedOut: !missing && failure.killed === true,
         missing,
     };
+}
+/**
+ * Binary counterpart of `parseIncludedResponse`: reads ASCII status and header
+ * lines without corrupting non-UTF8 bytes in the response body.
+ */
+function isRedirectWithNextHop(status, bodyBytes) {
+    return (status >= 300 &&
+        status < 400 &&
+        bodyBytes.byteLength >= 5 &&
+        Buffer.from(bodyBytes.subarray(0, 5)).toString('latin1') === 'HTTP/');
+}
+function decodeErrorText(status, bodyBytes) {
+    if (!Number.isInteger(status) || status < 400)
+        return '';
+    return Buffer.from(bodyBytes.buffer, bodyBytes.byteOffset, bodyBytes.byteLength).toString('utf8');
+}
+export function parseBinaryIncludedResponse(raw) {
+    const buf = Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength);
+    const latin1 = buf.toString('latin1');
+    const start = statusLineStart(latin1);
+    if (start === undefined)
+        return { headers: {}, body: buf.toString('utf8'), bodyBytes: raw };
+    if (start > 0)
+        return parseBinaryIncludedResponse(raw.subarray(start));
+    const separator = /\r?\n\r?\n/u.exec(latin1);
+    const head = separator ? latin1.slice(0, separator.index) : latin1;
+    const bodyBytes = separator
+        ? raw.subarray(separator.index + separator[0].length)
+        : new Uint8Array(0);
+    const [statusLine = '', ...headerLines] = head.split(/\r?\n/u);
+    const status = Number(/^HTTP\/\S+\s+(\d{3})/u.exec(statusLine)?.[1]);
+    if (isRedirectWithNextHop(status, bodyBytes))
+        return parseBinaryIncludedResponse(bodyBytes);
+    const headers = readHeaders(headerLines);
+    const body = decodeErrorText(status, bodyBytes);
+    return { ...(Number.isInteger(status) ? { status } : {}), headers, body, bodyBytes };
 }
 /**
  * Splits "api --include" output into status line, headers and body. Output

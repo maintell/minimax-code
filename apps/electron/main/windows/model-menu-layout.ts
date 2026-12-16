@@ -210,9 +210,26 @@ export function withRenderableModelMenu(data) {
         delete renderable.card;
     return renderable;
 }
+/** 只放行当前菜单数据里真实下发过的上下文窗口标签外链，不允许弹窗请求任意 URL。 */
+function hasBadgeLink(badges, url) {
+    return Boolean(badges && Object.values(badges).some((badge) => badge?.link === url));
+}
+function isAllowedContextBadgeLink(data, url) {
+    if (data.kind !== undefined || typeof url !== 'string' || url.length === 0)
+        return false;
+    const inRows = data.rows.some((row) => !row.disabled && hasBadgeLink(row.context?.badges, url));
+    if (inRows)
+        return true;
+    const advisor = data.advisor;
+    return Boolean(advisor &&
+        !advisor.disabled &&
+        advisor.models.some((model) => !model.disabled && model.access !== 'upgrade' && hasBadgeLink(model.context?.badges, url)));
+}
 export function isModelMenuActionAllowed(data, action) {
     if (!action || typeof action !== 'object')
         return false;
+    if (action.type === 'open-link')
+        return isAllowedContextBadgeLink(data, action.url);
     if (isAdvisorAction(action))
         return isAdvisorActionAllowed(data, action);
     if (action.type === 'upgrade' && isAdvisorUpgradeAllowed(data, action.key))

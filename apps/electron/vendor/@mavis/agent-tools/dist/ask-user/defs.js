@@ -10,10 +10,10 @@ const LocalAskUserImageSchema = Type.Object({
 const LocalAskUserOptionSchema = Type.Object({
     id: Type.Optional(Type.String({ description: 'Stable option id; generated when omitted.' })),
     label: Type.String({
-        description: "Short, self-contained choice or action and its outcome, written in the user's language. This field is guaranteed to be visible; do not rely on the optional description for essential meaning. Do not write a recommendation marker such as (Recommended) or （推荐） in the label; use `recommended` instead.",
+        description: "Short, self-contained choice or action and its outcome, written in the user's language (match the current conversation language, or `appLocale` from Environment when no conversation language is established yet — never infer language from workspace filenames or document contents). This field is guaranteed to be visible; do not rely on the optional description for essential meaning. Do not write a recommendation marker such as (Recommended) or （推荐） in the label; use `recommended` instead.",
     }),
     description: Type.Optional(Type.String({
-        description: 'Optional explanation of the outcome or tradeoff. May be hidden in some question UIs.',
+        description: "Optional explanation of the outcome or tradeoff, in the same language as `label`. May be hidden in some question UIs.",
     })),
     image: Type.Optional(LocalAskUserImageSchema),
     recommended: Type.Optional(Type.Boolean({
@@ -32,10 +32,12 @@ const LocalAskUserOptionSchema = Type.Object({
  */
 const LocalAskUserStepSchema = Type.Object({
     id: Type.Optional(Type.String({ description: 'Stable step id; generated when omitted.' })),
-    header: Type.Optional(Type.String({ description: 'Short plain-text section label for this question.' })),
+    header: Type.Optional(Type.String({
+        description: "Short plain-text section label for this question, in the same language as `question`.",
+    })),
     question: Type.String({
         description: [
-            "A specific, directly answerable question in the user's language.",
+            "A specific, directly answerable question in the user's language (match the current conversation language, or `appLocale` from Environment when no conversation language is established yet — never infer language from workspace filenames or document contents).",
             '',
             '- Ask about one concrete decision; avoid compound or vague questions.',
             '- Use plain text only, without Markdown or HTML formatting. This question is displayed directly as the panel heading.',
@@ -45,7 +47,7 @@ const LocalAskUserStepSchema = Type.Object({
         ].join('\n'),
     }),
     description: Type.Optional(Type.String({
-        description: 'Optional supporting context. May be hidden in some question UIs.',
+        description: "Optional supporting context, in the same language as `question`. May be hidden in some question UIs.",
     })),
     image: Type.Optional(LocalAskUserImageSchema),
     options: Type.Array(LocalAskUserOptionSchema, {
@@ -110,11 +112,16 @@ export const LocalAskUserToolDef = {
     ].join('\n'),
     schema: Type.Object({
         mode: Type.Optional(Type.Literal('questionnaire')),
+        browserHandoffId: Type.Optional(Type.String({
+            minLength: 1,
+            maxLength: 64,
+            description: 'For a user-only step on a visible Desktop Browser page, copy the ID returned by release_tab. Ask one question with single-choice options done and cancel. Keep async false.',
+        })),
         async: Type.Optional(Type.Boolean({
             description: "Set on every call. false: wait for the user's reply and receive it as the tool result; use it when your next step depends on the answer. true: show the questions and return immediately, and any answer arrives later as a new message; use it when independent work remains. Omitted behaves like false. User settings may override this value; the tool result is authoritative.",
         })),
         title: Type.Optional(Type.String({
-            description: 'Optional plain-text questionnaire title; do not use Markdown or HTML formatting.',
+            description: "Optional plain-text questionnaire title in the user's language (or `appLocale` when no conversation language is established yet); do not use Markdown or HTML formatting.",
         })),
         steps: Type.Array(LocalAskUserStepSchema, {
             minItems: 1,

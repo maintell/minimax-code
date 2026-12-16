@@ -49,7 +49,6 @@ export function gitLabActions(nowMs) {
         search: (scope, words, call) => search(scope, words, call),
     };
 }
-// ---- Threads ----
 /**
  * Threads from comments read oldest first with \`notes(filter: ONLY_COMMENTS)\`,
  * each carrying its discussion: system notes never take a page slot, and a
@@ -157,7 +156,6 @@ export async function readGitLabMergeRequest(ref, fields, context) {
         throw new CodeHostRequestError('not_found', 'GitLab has no such merge request');
     return node;
 }
-// ---- Changes ----
 async function readChanges(ref, context) {
     // The diff head is the version the diffs endpoint lists, which the source branch can be ahead of.
     const [head, { items, overflow }] = await Promise.all([
@@ -258,7 +256,6 @@ function diffOf(item, kind) {
     const { patch, additions, deletions } = readPatch(diff);
     return { additions, deletions, ...(patch ? { patch } : {}) };
 }
-// ---- Merge ----
 const MERGE_REFUSALS = [
     { statuses: [409], pattern: /SHA does not match HEAD/iu, kind: 'head_changed' },
     { statuses: [401, 403], kind: 'forbidden' },
@@ -304,7 +301,6 @@ async function explainRefusal(ref, input, failure, context) {
     }
     return failure;
 }
-// ---- Retry ----
 const RETRY_REFUSALS = [
     { statuses: [400, 403, 422], pattern: /retr(?:y|ied)/iu, kind: 'cannot_retry' },
     { statuses: [403], kind: 'forbidden' },
@@ -391,7 +387,6 @@ async function readNoteableId(ref, context) {
         throw new CodeHostRequestError('not_found', 'GitLab has no such merge request');
     return id;
 }
-// ---- Update ----
 /**
  * Title, description and state in one REST update, then the draft flag and
  * reviewers through their mutations. GitLab reads "draft" from the title, so a
@@ -513,7 +508,6 @@ function projectDefaults(project) {
         deleteSourceBranch: project.removeSourceBranch,
     });
 }
-// ---- Create ----
 const CREATE_REFUSALS = [
     { statuses: [409, 422], pattern: /already exists/iu, kind: 'already_exists' },
 ];

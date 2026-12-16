@@ -310,9 +310,6 @@ class PPTPreviewViewController {
             return null;
         return this.parentWindow.contentView ?? null;
     }
-    /**
-     * Check whether the current view is still valid (not destroyed).
-     */
     isViewValid() {
         if (!this.webContentsView)
             return false;
@@ -671,7 +668,6 @@ class PPTPreviewViewController {
                 this.destroy();
             }
             this.parentWindow = window;
-            // Idempotent: already created and valid
             if (this.isViewValid() && this.webContentsView) {
                 const view = this.webContentsView;
                 this.lastRequestedBounds = bounds;
@@ -681,7 +677,6 @@ class PPTPreviewViewController {
                 view.setBounds(normalizedBounds);
                 return { success: true };
             }
-            // Clean up stale view if exists but invalid
             if (this.webContentsView) {
                 this.safeRemoveFromContentView(this.webContentsView);
                 this.webContentsView = null;
@@ -1014,9 +1009,6 @@ class PPTPreviewViewController {
         this.safeRemoveFromContentView(this.webContentsView);
         this.safeAddToContentView(this.webContentsView);
     }
-    /**
-     * Destroy the view and clean up.
-     */
     destroy() {
         try {
             if (this.webContentsView) {
@@ -1050,7 +1042,6 @@ class PPTPreviewViewController {
         }
     }
 }
-// Module-level singleton
 let controllerInstance = null;
 export function getPPTPreviewViewController() {
     if (!controllerInstance) {

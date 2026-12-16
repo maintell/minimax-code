@@ -33,7 +33,6 @@ export class PluginAppearanceCacheError extends Error {
     }
 }
 
-// ─── Paths and URLs ─────────────────────────────────────────────────────────
 export function unitDirectory(cacheRoot, ref) {
     return path.join(cacheRoot, ref.keyHash, ref.digestKey, ref.unit);
 }
@@ -182,7 +181,6 @@ export async function materializeDirectoryUnit(cacheRoot, ref, packageRoot, pack
         return files;
     });
 }
-// ─── Verification ───────────────────────────────────────────────────────────
 function readManifestSync(unitDir) {
     try {
         const parsed = JSON.parse(fs.readFileSync(path.join(unitDir, UNIT_MANIFEST_FILE), 'utf8'));
@@ -244,7 +242,6 @@ export async function verifyUnit(cacheRoot, ref, required = []) {
     }
     return true;
 }
-// ─── Index ──────────────────────────────────────────────────────────────────
 function isRecord(value) {
     return typeof value === 'object' && value !== null && !Array.isArray(value);
 }

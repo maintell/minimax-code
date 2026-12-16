@@ -1,6 +1,3 @@
-/**
- * 窗口管理模块入口
- */
 export { getMainWindow } from "./mainWindow";
 
 export { windowManager } from "./manager";

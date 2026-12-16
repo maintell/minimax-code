@@ -1,4 +1,5 @@
 import { resolveAgentCapabilities, } from '@mavis/config';
+import { resolveRuntimeProcessLocale } from '@mavis/shared/runtime-i18n';
 export const PRIMARY_AGENT_NAME = 'mavis';
 const LEGACY_PRIMARY_AGENT_NAME = 'main';
 /**
@@ -64,7 +65,7 @@ export function toSurfaceRenderInput(input) {
     };
 }
 export function defaultLocale() {
-    return Intl.DateTimeFormat().resolvedOptions().locale || 'en';
+    return resolveRuntimeProcessLocale();
 }
 export function canonicalBuiltinName(name) {
     const normalized = name.trim().toLowerCase();

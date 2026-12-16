@@ -145,5 +145,10 @@ export class MergeRequestControllerBase {
         void req;
         throw new NotImplementedError('addGitHubStar');
     }
+    async getMergeRequestUpload(ctx, req) {
+        void ctx;
+        void req;
+        throw new NotImplementedError('getMergeRequestUpload');
+    }
 }
 //# sourceMappingURL=merge-request-controller-base.gen.js.map

@@ -110,4 +110,34 @@ export function findLatestExecutionTurn(db, sessionId) {
         ...(completedAtMs !== undefined ? { completedAtMs } : {}),
     };
 }
+const CONTINUATION_CHAIN_SOURCES = new Set([
+    'turn-continuation',
+    'background-task',
+    'questionnaire',
+    'api',
+]);
+export function findTurnContinuedFrom(db, sessionId, turnId) {
+    const row = db
+        .select({ inputMetadataJson: turnIngress.inputMetadataJson })
+        .from(turnIngress)
+        .where(and(eq(turnIngress.sessionId, sessionId), eq(turnIngress.turnId, turnId)))
+        .limit(1)
+        .get();
+    if (!row)
+        return undefined;
+    try {
+        const metadata = JSON.parse(row.inputMetadataJson);
+        if (!metadata || typeof metadata !== 'object' || Array.isArray(metadata))
+            return undefined;
+        const record = metadata;
+        if (typeof record['source'] !== 'string' || !CONTINUATION_CHAIN_SOURCES.has(record['source'])) {
+            return undefined;
+        }
+        const origin = record['continuedFromTurnId'];
+        return typeof origin === 'string' && origin.length > 0 ? origin : undefined;
+    }
+    catch {
+        return undefined;
+    }
+}
 //# sourceMappingURL=turn-ingress-persistence.js.map

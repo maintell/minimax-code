@@ -1,4 +1,3 @@
-/** Small shared readers behind the probe's tolerant tool-call parsing. */
 export function isRecord(value) {
     return typeof value === 'object' && value !== null && !Array.isArray(value);
 }

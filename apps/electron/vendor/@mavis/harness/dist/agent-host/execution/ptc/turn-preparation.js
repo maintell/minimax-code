@@ -16,6 +16,7 @@ export function createPtcTurnCompactionReminder(input, options) {
         ...(options.logger ? { logger: options.logger } : {}),
         // Read once per compaction generation, at restore time.
         ...(store ? { storedValues: () => readStoredValues(store, input.lease.sessionId) } : {}),
+        ...(options.reminderInStaticFirstMessage ? { reminderInStaticFirstMessage: true } : {}),
     });
 }
 /**

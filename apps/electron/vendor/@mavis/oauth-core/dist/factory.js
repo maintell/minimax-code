@@ -26,6 +26,7 @@ function createCore(options) {
         initialize: () => migrateLegacyAuthNamespace(namespace),
         onDiagnostic: options.onDiagnostic,
         onRefreshDiagnostic: options.onRefreshDiagnostic,
+        refreshGuard: options.refreshGuard,
     });
 }
 //# sourceMappingURL=factory.js.map

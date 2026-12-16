@@ -57,7 +57,9 @@ export async function rebuildLegacyCompactionCatalog(input) {
         }
         knownReplacementIds.add(parsed.replacementId);
         try {
-            const messages = await store.readCompactionSnapshot(sessionId, key);
+            const messages = store.readCompactionSnapshotBounds
+                ? await store.readCompactionSnapshotBounds(sessionId, key)
+                : await store.readCompactionSnapshot(sessionId, key);
             const first = messages?.[0];
             const last = messages?.at(-1);
             if (!messages || !first || !last) {

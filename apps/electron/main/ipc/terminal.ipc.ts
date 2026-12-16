@@ -113,6 +113,10 @@ export function setupTerminalIPC(options = {}) {
         requireString(params?.terminalId, 'terminalId');
         getTerminalManager().dispose(params.terminalId, requireRuntimeId(params.runtimeId));
     });
+    ipcMain.handle(IPC_CHANNELS.TERMINAL_ACTIVE_PROCESS, async (_evt, params) => {
+        requireString(params?.terminalId, 'terminalId');
+        return getTerminalManager().getActiveProcess(params.terminalId, requireRuntimeId(params.runtimeId));
+    });
     ipcMain.handle(IPC_CHANNELS.TERMINAL_REASSIGN, async (_evt, params) => {
         requireString(params?.fromSessionId, 'fromSessionId');
         requireString(params?.toSessionId, 'toSessionId');
@@ -120,9 +124,6 @@ export function setupTerminalIPC(options = {}) {
     });
     logger.info('[TerminalIPC] handlers registered');
 }
-// ---------------------------------------------------------------------------
-// Validation helpers
-// ---------------------------------------------------------------------------
 function requireString(value, name) {
     if (typeof value !== 'string' || value.length === 0) {
         throw new Error(`terminal:* IPC: '${name}' must be a non-empty string`);
@@ -161,9 +162,6 @@ function requireSshTarget(runtimeId, options) {
         throw new Error('terminal:* IPC: SSH project runtime is unavailable');
     return target;
 }
-// ---------------------------------------------------------------------------
-// WebContents adapter
-// ---------------------------------------------------------------------------
 /**
  * Wrap an Electron `WebContents` so it conforms to `TerminalSubscriber`.
  * Exported for tests; production callers should rely on `setupTerminalIPC`.

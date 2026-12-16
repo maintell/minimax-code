@@ -17,6 +17,7 @@
  */
 export { LLM_REQUEST_TIMEOUT_MS, PiTurnRunner, _computeFailureTerminationReasonForTest, wrapStreamFnWithTimeout, } from './pi-turn-runner.js';
 export { composeStreamFn, withSessionIdentity } from './llm.js';
+export { createRequestBodyByteLimitFetch, createRequestBodyTooLargeError, formatRequestBodyTooLargeMessage, isFetchAdmittedRequestPayload, measureRequestInitBodyUtf8Bytes, withStreamSimpleBodyAdmission, } from './request-body-byte-admission.js';
 export { abortLLMCallWithFailure, withLLMStreamCleanup } from './llm-call-lifecycle.js';
 export { CONTENT_REVIEW_REGENERATE_ATTEMPT_HEADER, CONTENT_REVIEW_REGENERATE_OF_HEADER, DEFAULT_CONTENT_REVIEW_MAX_REGENERATIONS, parseContentReviewError, } from './content-review.js';
 export { LLM_FIRST_EVENT_TIMEOUT_ENV, LLM_FIRST_EVENT_TIMEOUT_MS, LLM_STREAM_IDLE_TIMEOUT_ENV, LLM_STREAM_IDLE_TIMEOUT_MS, } from './defaults.js';
@@ -39,5 +40,6 @@ export { isLLMContextOverflowMessage, isLLMImageLimitMessage, isLLMMediaContentR
 export { toPiUserMessage } from './agent.js';
 export { agentKindField, wakeField } from './types.js';
 export { PTC_BATCH_WALL_CLOCK_MS } from './ptc-tool-executor.js';
+export { capturePlainJsonSnapshot, isDensePlainJsonArray, matchesPlainJsonSnapshot, } from './assembly-fingerprint.js';
 export { createToolContextHistogramBucketsByName, measureToolArguments, measureToolContext, measureToolResult, } from './tool-context-size.js';
 //# sourceMappingURL=index.js.map

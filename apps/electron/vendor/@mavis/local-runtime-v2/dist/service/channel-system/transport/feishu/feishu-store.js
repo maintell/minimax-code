@@ -132,6 +132,19 @@ export class LocalFeishuChannelStore {
         return record ? { ...record } : undefined;
     }
     /**
+     * The preconditions a creator proof needs, none of them session-specific: a
+     * stored record, an active app-registration creator on it, and no
+     * creator-chat write in flight for that record. {@link checkCreator} adds the
+     * chat and sender checks on top; {@link getVerifiedCreator} needs nothing more.
+     */
+    verifiedCreatorRecord(clientName) {
+        const record = this.bindings.get(clientName);
+        const creator = activeRegistrationCreator(record);
+        if (!record || !creator || this.pendingCreatorChats.has(record.clientId))
+            return undefined;
+        return { record, creator };
+    }
+    /**
      * No bootstrap: old owner YAML, manual credentials and other ID namespaces are not proof.
      * `grant` checks an address kept from an already admitted inbound message (a Computer Use grant):
      * the live WS source fields are gone by then, so the confirmed creator chat and the creator's
@@ -139,12 +152,12 @@ export class LocalFeishuChannelStore {
      */
     async checkCreator(ctx, mode) {
         await this.load();
-        const record = this.bindings.get(ctx.clientName);
         if (!isCreatorChatContext(ctx))
             return false;
-        const creator = activeRegistrationCreator(record);
-        if (!record || !creator || this.pendingCreatorChats.has(record.clientId))
+        const verified = this.verifiedCreatorRecord(ctx.clientName);
+        if (!verified)
             return false;
+        const { record, creator } = verified;
         if (mode === 'grant')
             return record.creatorChatId === ctx.chatId && ctx.senderId === creator.openId;
         if (mode === 'delivery')
@@ -154,6 +167,25 @@ export class LocalFeishuChannelStore {
         if (record.creatorChatId === ctx.chatId)
             return true;
         return this.confirmCreatorChat(record, ctx.chatId);
+    }
+    /**
+     * The verified registration creator for one client, or `undefined` when this
+     * binding carries no app-registration proof.
+     *
+     * Exactly the identity {@link checkCreator} admits, read without any I/O
+     * beyond the store and without consulting the owner store — a coordinator
+     * route never bootstraps a first-DM owner row, so that row is not proof.
+     */
+    async getVerifiedCreator(clientName) {
+        await this.load();
+        const verified = this.verifiedCreatorRecord(clientName);
+        if (!verified)
+            return undefined;
+        const { record, creator } = verified;
+        return {
+            openId: creator.openId,
+            ...(record.creatorChatId ? { chatId: record.creatorChatId } : {}),
+        };
     }
     async confirmCreatorChat(record, chatId) {
         const candidate = { ...record, creatorChatId: chatId };

@@ -33,7 +33,9 @@ import path from 'node:path';
 import { readFileSync, statSync } from 'node:fs';
 import { betaResolutionContextFor, getConfig, getRuntimeRegion, getRuntimeBuildEnv, resolveBetaFeature, } from '@mavis/config';
 import { configurePermissionHost, AUTO_CLASSIFIER_TIMEOUT_MS_DEFAULT, } from '@mavis/permission';
+import { managedBackendRoutingHeaders } from '../../infra/config/routing-headers.js';
 import { logger as runtimeLogger } from '../../infra/logging/logger.js';
+import { accountHoldOf } from '../account-hold/index.js';
 import { readLocalPermissionMode } from './request-contracts.js';
 import { LocalPermissionFacade } from './decision/facade.js';
 function createPermissionHostLogger(bindings = {}) {
@@ -71,9 +73,15 @@ export function createLocalPermissionService(deps) {
             getConfig: () => toRuntimeConfig(deps.configGetter()),
             getRuntimeRegion: () => resolveRegion(deps),
             getRuntimeBuildEnv: () => resolveBuildEnv(deps),
-            isManagedRuntime: () => Boolean(readManagedToken(deps)),
+            // 有封控标记时按未登录处理：不走云端判定，直接弹普通的询问卡。
+            isManagedRuntime: () => Boolean(readManagedToken(deps)) && !isAccountOnHold(deps),
         },
         managedAuthTokenGetter: () => readManagedToken(deps),
+        // 托管请求统一带泳道头：开发版连测试泳道时 permission/check 才不会落到 MAIN。
+        managedBackendRoutingHeadersGetter: () => managedBackendRoutingHeaders(deps.routingContextGetter?.()),
+        // permission/check 被服务端以 40321 拒绝时，把包体交给封控状态服务：
+        // 接下来 60 秒内的同类判定在本地完成，不再发一次注定被拒的请求。
+        ...(deps.accountHoldReporter ? { accountHoldReporter: deps.accountHoldReporter } : {}),
         promptProvider: {
             resolvePrompt: (name) => resolvePermissionPrompt(deps.configGetter(), name),
         },
@@ -81,13 +89,17 @@ export function createLocalPermissionService(deps) {
         // No stage-2 local LLM injection — the cloud gateway is the only LLM path.
     });
     const service = new LocalPermissionFacade({
+        accountOnHold: () => isAccountOnHold(deps),
         ruleStore: deps.ruleStore,
         pluginHookPermissionStore: deps.pluginHookPermissionStore,
         configGetter: deps.configGetter,
         getSessionById: deps.getSessionById,
         getLocalAgent: deps.getLocalAgent,
         messageStore: deps.messageStore,
-        shellFamily: deps.shellFamily,
+        get shellFamily() {
+            return deps.shellFamily;
+        },
+        isShuttingDown: deps.isShuttingDown,
         skipWindowsHardSafetyChecks: deps.skipWindowsHardSafetyChecks,
         metricsClient: deps.metricsClient,
     });
@@ -108,6 +120,15 @@ function observeStartupAliasSeed(service) {
         }
     };
     queueMicrotask(seed);
+}
+/**
+ * 读的是登录态上已经叠加好的封控标记，不为它查状态接口。
+ * 没有标记时行为和今天完全一样。
+ *
+ * @internal Exported only for focused tests.
+ */
+export function isAccountOnHold(deps) {
+    return accountHoldOf(deps.authContextGetter?.()) !== undefined;
 }
 function readManagedToken(deps) {
     const token = deps.authContextGetter?.()?.accessToken?.trim();
@@ -187,13 +208,18 @@ export function resolveLocalPermissionService(host) {
         service = createLocalPermissionService({
             configGetter: host.configGetter,
             authContextGetter: host.authContextGetter,
+            routingContextGetter: host.routingContextGetter,
+            accountHoldReporter: host.accountHoldReporter,
             ruleStore: host.permissionRules,
             pluginHookPermissionStore: host.pluginHookPermissionStore,
             getSessionById: (sessionId) => host.getSessionById(sessionId),
             getLocalAgent: (agentName) => host.agentRoutes.getLocalAgent(agentName),
             messageStore: resolvePermissionMessageSource(host),
             configUpdater: (body) => host.configUpdater(body),
-            shellFamily: host.shellFamily,
+            get shellFamily() {
+                return host.shellFamily;
+            },
+            isShuttingDown: host.isShuttingDown,
             skipWindowsHardSafetyChecks: host.skipWindowsHardSafetyChecks,
             metricsClient: host.metricsClient,
         });

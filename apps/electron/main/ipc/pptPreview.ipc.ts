@@ -97,7 +97,6 @@ async function generateHtmlPreview(filePath, keepProcessedHtmlPaths = [], option
         filePath,
         processorVersion: HTML_PREVIEW_PROCESSOR_VERSION,
     });
-    // macOS only
     if (process.platform !== 'darwin') {
         logPreviewTiming('generate:unsupported-platform', {
             filePath,
@@ -106,7 +105,6 @@ async function generateHtmlPreview(filePath, keepProcessedHtmlPaths = [], option
         });
         return { success: false, error: 'qlmanage is only available on macOS' };
     }
-    // ---- Cache check ----
     const cacheStartMs = Date.now();
     let sourceStat = null;
     try {
@@ -168,7 +166,6 @@ async function generateHtmlPreview(filePath, keepProcessedHtmlPaths = [], option
             cacheCheckMs: elapsedMs(cacheStartMs),
         });
     }
-    // ---- Generate ----
     const tmpDir = path.join(os.tmpdir(), `ql_preview_${Date.now()}_${Math.random().toString(36).slice(2)}`);
     const tmpStartMs = Date.now();
     await promises.mkdir(tmpDir, { recursive: true });
@@ -192,7 +189,6 @@ async function generateHtmlPreview(filePath, keepProcessedHtmlPaths = [], option
             // NOTE: qlmanage often exits with non-zero even on success.
             // Ignore the exit code — check for output directory instead.
             try {
-                // Find the .qlpreview directory
                 const resolveOutputStartMs = Date.now();
                 const entries = await promises.readdir(tmpDir);
                 let qlDirPath;
@@ -344,7 +340,6 @@ async function generateHtmlPreview(filePath, keepProcessedHtmlPaths = [], option
     background-clip: padding-box !important;
   }
 </style>`;
-                // Inject before closing </body> or append to end
                 const processHtmlStartMs = Date.now();
                 if (htmlContent.includes('</body>')) {
                     htmlContent = htmlContent.replace('</body>', responsiveSnippet + '\n</body>');
@@ -352,7 +347,6 @@ async function generateHtmlPreview(filePath, keepProcessedHtmlPaths = [], option
                 else {
                     htmlContent += responsiveSnippet;
                 }
-                // Write processed HTML
                 const processedPath = path.join(qlDirPath, PROCESSED_HTML_FILE);
                 await promises.writeFile(processedPath, htmlContent);
                 logPreviewTiming('generate:process-html', {
@@ -361,7 +355,6 @@ async function generateHtmlPreview(filePath, keepProcessedHtmlPaths = [], option
                     processedHtmlBytes: Buffer.byteLength(htmlContent, 'utf-8'),
                     ms: elapsedMs(processHtmlStartMs),
                 });
-                // Update the process-local preview cache
                 const cacheUpdateStartMs = Date.now();
                 try {
                     const stat = sourceStat ?? (await promises.stat(filePath));
@@ -535,9 +528,6 @@ async function removeSlideImagePaths(result) {
     }));
     return { ...result, slideImages };
 }
-// ---------------------------------------------------------------------------
-// IPC setup
-// ---------------------------------------------------------------------------
 export function setupPPTPreviewIPC(options = {}) {
     const registry = options.registry ?? documentPreviewSourceRegistry;
     const loadPreview = options.loadPreview ?? loadPreviewFromPath;
@@ -614,7 +604,6 @@ export function setupPPTPreviewIPC(options = {}) {
                 controller.destroy();
         });
     };
-    // ---- PPT Preview WebContentsView IPC ----
     ipcMain.handle(IPC_CHANNELS.PPT_PREVIEW_CREATE, async (event, bounds, viewport) => {
         const mainWindow = BrowserWindow.fromWebContents(event.sender);
         if (!mainWindow)

@@ -1,6 +1,6 @@
 import { hasThinkingPrefixBinding, } from '@mavis/agent-core/pi-turn-runner';
 import { createDefaultTokenEstimator, } from '@mavis/context-manager';
-import { HANDOFF_LEDGER_UNREAD } from '../../../coordinator-text/index.js';
+import { resolveHandoffLedgerUnread } from '../../../coordinator-text/index.js';
 import { rejectedAnswerOf, rejectedWith, requestSegmentCheckpoint, } from './checkpoint-request.js';
 import { renderSpacesSection, renderStatusSection } from './algorithm/handoff-header.js';
 import { SegmentCheckpointFormatError, parseSegmentCheckpoint } from './algorithm/output-parser.js';
@@ -116,7 +116,9 @@ export async function resolveSegmentFacts(ports, sessionId, records) {
  * stay on the written-not-in-header list and the next header lists them.
  */
 const LEDGER_UNREAD = {
-    text: HANDOFF_LEDGER_UNREAD,
+    get text() {
+        return resolveHandoffLedgerUnread();
+    },
     entryIds: [],
     truncated: 0,
 };
@@ -267,7 +269,6 @@ export function routeFromHook(input, sharedPrefixAllowed) {
     };
 }
 /** Archived tool results can be read back only when the Turn has the `read` tool. */
-/** Trace fields of a generated rebuild. */
 export function generatedFields(generated) {
     return {
         trigger: generated.trigger,

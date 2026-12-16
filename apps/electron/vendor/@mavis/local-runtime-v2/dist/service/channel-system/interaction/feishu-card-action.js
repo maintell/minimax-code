@@ -1,4 +1,5 @@
 import { json } from '../delivery/legacy-http/http-helpers.js';
+import { isChannelEnglishLocale } from '../delivery/receipt-locale.js';
 import { feishuClientId } from '../transport/feishu/feishu-store.js';
 import { buildQuestionnaireAnsweredCard, buildQuestionnaireExpiredCard, buildQuestionnaireRejectionCard, buildQuestionnaireSubmittedCard, decodeCardAction, extractFormValue, extractQuestionnaireSubmitValue, mapFormValueToAnswers, } from '../transport/feishu/cards/feishu-card.js';
 import { acceptedReplyKeepsAnswerEntry, } from './questionnaire-contracts.js';
@@ -433,7 +434,10 @@ async function handlePermissionAction(input) {
     return json({
         ok: true,
         requestId,
-        toast: { type: behavior === 'deny' ? 'info' : 'success', content: '已处理' },
+        toast: {
+            type: behavior === 'deny' ? 'info' : 'success',
+            content: isChannelEnglishLocale() ? 'Processed' : '已处理',
+        },
         card: { type: 'raw', data: resolvedCard },
     });
 }
@@ -550,12 +554,17 @@ function buildSubmitReply(input, pending, requestId) {
     }
 }
 /** The shared v1 failure body for a construction or submission failure. */
+function submissionFailedToastText() {
+    return isChannelEnglishLocale()
+        ? 'Submission failed, please try again later'
+        : '提交失败，请稍后再试';
+}
 function submissionFailureResponse(requestId, err) {
     return json({
         ok: false,
         requestId,
         error: err instanceof Error ? err.message : String(err),
-        toast: { type: 'error', content: '提交失败，请稍后再试' },
+        toast: { type: 'error', content: submissionFailedToastText() },
     });
 }
 /**
@@ -578,7 +587,7 @@ async function settleSubmittedReply(scope) {
             ok: false,
             requestId,
             error: outcome.code ?? 'QUESTIONNAIRE_REPLY_RETRYABLE',
-            toast: { type: 'error', content: '提交失败，请稍后再试' },
+            toast: { type: 'error', content: submissionFailedToastText() },
         });
     }
     if (!deferred && acceptedReplyKeepsAnswerEntry(outcome) && outcome.state) {
@@ -669,7 +678,9 @@ function settledSubmitPresentation(scope) {
     }
     return {
         card: buildQuestionnaireExpiredCard(scope.request, scope.botName),
-        toast: '该问卷已处理或已过期',
+        toast: isChannelEnglishLocale()
+            ? 'This questionnaire has already been handled or expired'
+            : '该问卷已处理或已过期',
     };
 }
 /**

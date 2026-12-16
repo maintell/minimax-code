@@ -256,7 +256,6 @@ function readEvidenceEntry(value, where, index) {
     }
     return detail === undefined ? { kind, ref } : { kind, ref, detail };
 }
-/** Returns the Goal status this verdict reads as. */
 export function goalStatusOf(verdict) {
     return GOAL_STATUS_BY_OUTCOME[verdict.outcome];
 }

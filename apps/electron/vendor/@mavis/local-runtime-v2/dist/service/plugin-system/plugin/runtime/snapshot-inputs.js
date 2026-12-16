@@ -1,3 +1,5 @@
+import { MAC_APPS_MARKETPLACE } from '@mavis/shared/plugin-id';
+import { supportsMacApps } from '../local/mac-app-roots.js';
 import { lstat } from 'node:fs/promises';
 import path from 'node:path';
 import { pluginMcpNameKey } from '@mavis/mcp';
@@ -43,7 +45,11 @@ export async function readPluginSnapshotInputs(input) {
             : input.packageStorage.restoreOfficialPackages(input.scope),
         input.listReservations(),
     ]);
-    return { officialPackages, localPackages, reservations };
+    return {
+        officialPackages,
+        localPackages: localPackages.filter((entry) => entry.id?.marketplace !== MAC_APPS_MARKETPLACE || supportsMacApps()),
+        reservations,
+    };
 }
 export function buildPluginSnapshotFromInputs(input) {
     return input.builder.build({
@@ -113,19 +119,19 @@ function lastGoodLocalPackage(projection) {
     };
 }
 /**
- * Clears local switches only once the plugin directory is gone. A package that exists but no
+ * Clears local grants only once the plugin directory is gone. A package that exists but no
  * longer reads (a manifest the Agent broke, a field this Host does not know) keeps them, so
  * fixing it does not silently re-enable what the user switched off.
  */
 async function pruneRemovedLocalMiniAppPermissions(input, localPackages) {
     const scannedNames = new Set(localPackages.map(({ plugin }) => plugin.name));
-    for (const pluginId of input.repository.listLocalMiniAppPermissionOwners()) {
+    for (const pluginId of input.repository.listLocalMiniAppGrantOwners()) {
         if (scannedNames.has(pluginId))
             continue;
         const root = input.packageStorage.localPluginRoot(pluginId);
         if (path.basename(root) === pluginId && (await isExistingLocalPluginDirectory(root)))
             continue;
-        input.repository.deleteMiniAppPermissions(pluginId, 'local');
+        input.repository.deleteMiniAppGrants(pluginId, 'local');
     }
 }
 async function isExistingLocalPluginDirectory(rootPath) {

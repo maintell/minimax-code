@@ -1,3 +1,12 @@
+/** Browser handoff confirms one released page with a single done-or-cancel choice. */
+export function hasBrowserHandoffConfirmation(steps = []) {
+    const [step] = steps;
+    return (steps.length === 1 &&
+        step?.selectionMode === 'single' &&
+        step.options.length === 2 &&
+        step.options.some(({ id }) => id === 'done') &&
+        step.options.some(({ id }) => id === 'cancel'));
+}
 /** Shared expiry window for pending Questionnaire requests and Plan lifecycle fences. */
 export const QUESTIONNAIRE_TTL_MS = 24 * 60 * 60 * 1000;
 /** Card reply contract: one answer `{ stepId: STEP_ID, selectedOptionIds: [READY_OPTION_ID] }`. */
@@ -42,12 +51,17 @@ export function isOrdinaryQuestionnaireResponseOrigin(value) {
     if (typeof value !== 'object' || value === null || Array.isArray(value))
         return false;
     const origin = value;
+    const keys = Object.keys(origin);
+    const validKeyCount = keys.length === 4 ||
+        (keys.length === 5 &&
+            typeof origin.continuedFromTurnId === 'string' &&
+            origin.continuedFromTurnId.length > 0);
     return (origin.kind === 'questionnaire-response' &&
         typeof origin.requestId === 'string' &&
         origin.requestId.length > 0 &&
         origin.mode === 'questionnaire' &&
         origin.purpose === 'ordinary' &&
-        Object.keys(origin).length === 4);
+        validKeyCount);
 }
 /** Match the chat attachment budget; bound decoded pixels before image preprocessing. */
 export const QUESTIONNAIRE_CONTEXT_IMAGE_LIMITS = {
@@ -55,9 +69,6 @@ export const QUESTIONNAIRE_CONTEXT_IMAGE_LIMITS = {
     bytes: 100 * 1024 * 1024,
     pixels: 40_000_000,
 };
-// ---------------------------------------------------------------------------
-// Constants
-// ---------------------------------------------------------------------------
 /** The literal placeholder enforced for every step's Others input. */
 export const ASK_OTHER_PLACEHOLDER = 'Others...';
 /**

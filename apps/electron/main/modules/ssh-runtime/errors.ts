@@ -80,6 +80,13 @@ export function classifySshFailure(stderr, ready, commandStarted = false) {
         retainedDaemonTimeouts.add(error);
         return error;
     }
+    // Another SSH client or updater currently holds the daemon/package lifecycle lock, or a
+    // drained daemon has not finished exiting yet. Treat as a bounded start timeout so recovery
+    // retries automatically instead of jumping straight to a permanent failure.
+    if (commandStarted &&
+        /Another app-server (?:daemon lifecycle operation|package installation) is in progress|The idle remote MCode service has not exited yet/i.test(stderr)) {
+        return new SshRuntimeError('app_server_initialize_timeout', 'The remote MCode service is busy with another lifecycle operation.');
+    }
     if (/administratively prohibited|not allowed (?:to connect|because)|access denied|connection denied|banned|policy (?:violation|denied|rejected)/i.test(stderr)) {
         return new SshRuntimeError('ssh_connection_rejected', 'The SSH server rejected the connection.');
     }

@@ -4,13 +4,15 @@ import path from "node:path";
 import { compareVersions } from "./version";
 /**
  * Desktop side of the mcode-browser Plugin (设置 → 浏览器 → 浏览器扩展): tells whether its Chrome
- * extension is enabled, and prepares the folder a manual install loads the extension from.
+ * or Edge extension is enabled, and prepares the folder a manual install loads the extension from.
  * Paths and rules mirror packages/mavis-browser/bridge (install.js, shared.js).
  */
 export let MCODE_BROWSER_EXTENSION_ID = 'dikdibhbmegbieeigjacifcjdockofko';
+// Microsoft Edge Add-ons Store assigns its own 32-letter CRX ID when published in Partner Center.
+export let MCODE_BROWSER_EDGE_DEFAULT_EXTENSION_ID = 'aoalhfmkmbmaclcklmfhcngoipekoiej';
 const PLUGIN_NAME = 'mcode-browser';
-// Protocol names of MiniMax Code builds (bridge/shared.js APP_SCHEME_RE).
 const APP_SCHEME_RE = /^minimax(-[a-z0-9]+){0,3}$/u;
+const EXTENSION_ID_RE = /^[a-p]{32}$/u;
 function defaultDeps() {
     return { platform: process.platform, env: process.env, homedir: os.homedir() };
 }
@@ -19,6 +21,14 @@ function pathApi(platform) {
 }
 function localAppData(deps) {
     return deps.env.LOCALAPPDATA || path.win32.join(deps.homedir, 'AppData', 'Local');
+}
+export function resolveEdgeExtensionId(deps = defaultDeps()) {
+    const candidate = (deps.env.MCODE_BROWSER_EDGE_EXTENSION_ID || MCODE_BROWSER_EDGE_DEFAULT_EXTENSION_ID).trim();
+    return EXTENSION_ID_RE.test(candidate) ? candidate : '';
+}
+function knownExtensionIds(deps) {
+    const edgeId = resolveEdgeExtensionId(deps);
+    return edgeId ? [MCODE_BROWSER_EXTENSION_ID, edgeId] : [MCODE_BROWSER_EXTENSION_ID];
 }
 /** The Plugin's state folder (bridge/shared.js BASE_DIR). */
 export function mcodeBrowserHome(deps = defaultDeps()) {
@@ -30,14 +40,21 @@ export function mcodeBrowserHome(deps = defaultDeps()) {
         ? p.join(localAppData(deps), 'mcode-browser')
         : p.join(deps.homedir, '.local', 'share', 'mcode-browser');
 }
-/** True for the extension's Chrome Web Store page. */
-export function isMcodeBrowserStoreUrl(url) {
+/** True for the extension's Chrome Web Store or Microsoft Edge Add-ons page. */
+export function isMcodeBrowserStoreUrl(url, deps = defaultDeps()) {
     if (typeof url !== 'string')
         return false;
     try {
         const { hostname, pathname } = new URL(url);
-        return (hostname === 'chromewebstore.google.com' &&
-            pathname.split('/').includes(MCODE_BROWSER_EXTENSION_ID));
+        const segments = pathname.split('/');
+        if (hostname === 'chromewebstore.google.com') {
+            return segments.includes(MCODE_BROWSER_EXTENSION_ID);
+        }
+        if (hostname === 'microsoftedge.microsoft.com') {
+            const edgeId = resolveEdgeExtensionId(deps);
+            return edgeId ? segments.includes(edgeId) : pathname.startsWith('/addons/');
+        }
+        return false;
     }
     catch {
         return false;
@@ -45,16 +62,14 @@ export function isMcodeBrowserStoreUrl(url) {
 }
 /**
  * Records that this build sent the user to install the extension. The relay that the new extension
- * starts reads it (bridge/shared.js readInstallSource), so the extension's "Back to MiniMax Code"
- * button wakes this build even when other builds are installed. scheme is this build's protocol
- * name, set at startup by modules/deeplink.
+ * starts reads it (bridge/shared.js takeInstallSource), so the extension's "Back to MiniMax Code"
+ * button wakes this build even when other builds are installed.
  */
 export async function recordMcodeBrowserInstallSource(scheme = process.env.MCODE_APP_SCHEME, now = Date.now(), deps = defaultDeps()) {
     if (!scheme || !APP_SCHEME_RE.test(scheme))
         return;
     const p = pathApi(deps.platform);
     const runDir = p.join(mcodeBrowserHome(deps), 'run');
-    // Same private mode as bridge/shared.js ensureDirs: the folder also holds the relay socket.
     await promises.mkdir(runDir, { recursive: true, mode: 0o700 });
     await promises.writeFile(p.join(runDir, 'install-source.json'), JSON.stringify({ scheme, at: now }));
 }
@@ -73,13 +88,22 @@ export function chromeUserDataRoots(deps = defaultDeps()) {
     }
     return [];
 }
-/**
- * Chrome keeps every installed extension under extensions.settings in (Secure) Preferences; a
- * disabled one carries a non-empty disable_reasons (or state 0 on older builds). An uninstalled
- * extension can leave an empty entry behind: only entries with an install location count.
- * Same rule as installedIn / enabledIn in packages/mavis-browser/bridge/install.js, so the settings
- * page and the agent agree on the extension state.
- */
+/** Microsoft Edge user data roots (Stable, Beta, Dev, Canary) for this platform. */
+export function edgeUserDataRoots(deps = defaultDeps()) {
+    const p = pathApi(deps.platform);
+    if (deps.platform === 'win32') {
+        return ['Edge', 'Edge Beta', 'Edge Dev', 'Edge SxS'].map((name) => p.join(localAppData(deps), 'Microsoft', name, 'User Data'));
+    }
+    if (deps.platform === 'darwin') {
+        return [
+            'Microsoft Edge',
+            'Microsoft Edge Beta',
+            'Microsoft Edge Dev',
+            'Microsoft Edge Canary',
+        ].map((name) => p.join(deps.homedir, 'Library', 'Application Support', name));
+    }
+    return [];
+}
 export function extensionStateIn(prefs, id) {
     const settings = prefs
         ?.extensions?.settings;
@@ -117,34 +141,31 @@ async function profileDirs(root, p) {
         return [];
     }
 }
-/** The extension over every profile of every Chrome channel: enabled anywhere wins. */
-async function stateInAnyProfile(roots, deps) {
+async function stateInAnyProfile(roots, ids, deps) {
     const p = pathApi(deps.platform);
     let installed = false;
     for (const root of roots) {
         for (const profile of await profileDirs(root, p)) {
             for (const file of ['Secure Preferences', 'Preferences']) {
-                const state = extensionStateIn(await readJson(p.join(profile, file)), MCODE_BROWSER_EXTENSION_ID);
-                if (state === 'enabled')
-                    return 'enabled';
-                if (state === 'disabled')
-                    installed = true;
+                const prefs = await readJson(p.join(profile, file));
+                for (const id of ids) {
+                    const state = extensionStateIn(prefs, id);
+                    if (state === 'enabled')
+                        return 'enabled';
+                    if (state === 'disabled')
+                        installed = true;
+                }
             }
         }
     }
     return installed ? 'disabled' : 'missing';
 }
-/**
- * installed: enabled in at least one Chrome profile. disabled: installed but switched off in every
- * profile. no_chrome: neither the Chrome app nor any Chrome profile exists. isChromeInstalled comes
- * from the named-browser lookup.
- */
 export async function readChromeExtensionStatus(isChromeInstalled, deps = defaultDeps()) {
     const roots = [];
     for (const root of chromeUserDataRoots(deps))
         if (await isDirectory(root))
             roots.push(root);
-    const state = await stateInAnyProfile(roots, deps);
+    const state = await stateInAnyProfile(roots, [MCODE_BROWSER_EXTENSION_ID], deps);
     if (state === 'enabled')
         return 'installed';
     if (state === 'disabled')
@@ -153,16 +174,36 @@ export async function readChromeExtensionStatus(isChromeInstalled, deps = defaul
         return 'no_chrome';
     return 'missing';
 }
+/**
+ * Edge accepts both the Edge Add-ons Store package (its own CRX ID) and a manually unpacked or
+ * cross-store install (MCODE_BROWSER_EXTENSION_ID), so both IDs count.
+ */
+export async function readEdgeExtensionStatus(isEdgeInstalled, deps = defaultDeps()) {
+    const roots = [];
+    for (const root of edgeUserDataRoots(deps))
+        if (await isDirectory(root))
+            roots.push(root);
+    const state = await stateInAnyProfile(roots, knownExtensionIds(deps), deps);
+    if (state === 'enabled')
+        return 'installed';
+    if (state === 'disabled')
+        return 'disabled';
+    if (roots.length === 0 && !(await isEdgeInstalled()))
+        return 'no_edge';
+    return 'missing';
+}
+export async function readMcodeBrowserExtensionsStatus(probes, deps = defaultDeps()) {
+    const [chrome, edge] = await Promise.all([
+        readChromeExtensionStatus(probes.isChromeInstalled, deps),
+        readEdgeExtensionStatus(probes.isEdgeInstalled, deps),
+    ]);
+    return { chrome, edge };
+}
 async function manifestVersion(dir) {
     const version = (await readJson(path.join(dir, 'manifest.json')))
         ?.version;
     return typeof version === 'string' ? version : undefined;
 }
-/**
- * The extension/ folder of the newest installed mcode-browser package. Marketplace packages live
- * in the Runtime's content-addressed cache (<dataDir>/v2/plugin-cache/official/<digest>), so each
- * entry's manifest is read to find the Plugin. Dot entries are the Runtime's in-progress downloads.
- */
 export async function findPluginExtensionSource(dataDir) {
     const cache = path.join(dataDir, 'v2', 'plugin-cache', 'official');
     let entries = [];
@@ -207,11 +248,6 @@ async function listFiles(dir, rel = '') {
     }
     return out;
 }
-/**
- * Mirrors source into target, copying only changed files and removing stale ones. manifest.json
- * is written last, so a running extension that reloads on a manifest change never sees a
- * half-copied folder (extension/self-update.js).
- */
 export async function syncExtensionFolder(source, target) {
     const files = (await listFiles(source)).sort((a, b) => Number(a === 'manifest.json') - Number(b === 'manifest.json'));
     for (const file of files) {
@@ -230,12 +266,6 @@ export async function syncExtensionFolder(source, target) {
             await promises.rm(path.join(target, file), { force: true });
     }
 }
-/**
- * Copies the installed Plugin's extension into the manual install folder and returns that folder.
- * Without an installed package an existing copy is still returned. Several MiniMax Code builds share
- * the folder (and bridge/install.js syncManualExtension writes it too), so a newer copy is kept:
- * the folder only ever moves to a newer version.
- */
 export async function prepareManualExtensionFolder(dataDir, deps = defaultDeps()) {
     const target = manualExtensionDir(deps);
     const source = await findPluginExtensionSource(dataDir);

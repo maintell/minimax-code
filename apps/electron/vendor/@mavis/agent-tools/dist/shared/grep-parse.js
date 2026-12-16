@@ -240,7 +240,6 @@ export function parseFilesOutput(stdout, opts) {
         facts: { filenames: page, numFiles: page.length, totalFiles: files.length },
     };
 }
-// ─── count 模式（P1-1） ─────────────────────────────────────────────────
 export function parseCountOutput(stdout, opts) {
     const offset = opts.offset && opts.offset > 0 ? Math.floor(opts.offset) : 0;
     const entries = stdout

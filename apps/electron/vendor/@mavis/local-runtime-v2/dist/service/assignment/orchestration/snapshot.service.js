@@ -2,7 +2,7 @@ import path from 'node:path';
 import { BUNNY_AGENT_NAME } from '../../bunny/index.js';
 import { stoppedByUser } from '../../session-system/index.js';
 import { renderWakeLine } from '../../turn-system/index.js';
-import { escapeAssignmentData, mcodeStateBlock, panelViewLine, recentProjectLine, spaceOverviewLine, STALE_STATE_LINE, STATE_NONE, STATE_SECTIONS, stateTimeLine, TASK_STOPPED_BY_USER_DETAIL, TASK_STOPPED_DETAIL, taskRow, taskTakenOverDetail, } from '../../coordinator-text/index.js';
+import { escapeAssignmentData, mcodeStateBlock, panelViewLine, recentProjectLine, resolveStaleStateLine, resolveStateNone, resolveTaskStoppedByUserDetail, resolveTaskStoppedDetail, spaceOverviewLine, STATE_SECTIONS, stateTimeLine, taskRow, taskTakenOverDetail, } from '../../coordinator-text/index.js';
 import { renderTaskDelta } from '../state/task-delta.js';
 import { renderContextDelta } from '../state/context-delta.js';
 import { OptionalReads, owedParts, settleOwed, } from '../state/unreadable-items.js';
@@ -174,7 +174,7 @@ export class AssignmentSnapshotService {
                 STATE_SECTIONS.projects,
                 ...(recent.length
                     ? recent.map((item) => recentProjectLine(safe(path.basename(item.dir)), safe(item.dir), now - this.shown(item.at)))
-                    : [STATE_NONE]),
+                    : [resolveStateNone()]),
             ],
             complete: spaces.ok,
         };
@@ -196,7 +196,7 @@ function spaceLines(spaces, tasks) {
                     }
                     : {}),
             }))
-            : [STATE_NONE]),
+            : [resolveStateNone()]),
     ];
 }
 // Newest conversations scanned for 近期项目: a project idle for 500 conversations is not recent.
@@ -260,14 +260,14 @@ function viewFacts(view) {
 }
 function section(title, lines, always) {
     if (!lines.length)
-        return always ? [title, STATE_NONE] : [];
+        return always ? [title, resolveStateNone()] : [];
     return [title, ...lines];
 }
 function closingLines(precheck, reads, stale) {
     return [
         ...(precheck?.text ? [precheck.text] : []),
         ...reads.lines('recall_precheck'),
-        ...(stale ? [STALE_STATE_LINE] : []),
+        ...(stale ? [resolveStaleStateLine()] : []),
     ];
 }
 function precheckTrace(precheck) {
@@ -322,7 +322,7 @@ export function renderTaskSnapshot(view, spaceNames) {
         explained: new Set(),
         render: (task, label) => renderTask(task, label, spaceNames),
     });
-    return [...tasks.lines, ...(view.stale ? [STALE_STATE_LINE] : [])];
+    return [...tasks.lines, ...(view.stale ? [resolveStaleStateLine()] : [])];
 }
 function renderTask(item, label, names) {
     const detail = taskDetail(item);
@@ -342,9 +342,9 @@ function taskDetail(item) {
     if (completion?.successorSessionId)
         return taskTakenOverDetail(completion.successorSessionId);
     if (item.state === 'stopped' && stoppedByUser(item.session))
-        return TASK_STOPPED_BY_USER_DETAIL;
+        return resolveTaskStoppedByUserDetail();
     if (item.state === 'stopped' || completion?.state === 'cancelled')
-        return TASK_STOPPED_DETAIL;
+        return resolveTaskStoppedDetail();
     return (item.waitingDetail ||
         (item.errorMessage && taskErrorReason(item.errorMessage)) ||
         item.stallReason ||

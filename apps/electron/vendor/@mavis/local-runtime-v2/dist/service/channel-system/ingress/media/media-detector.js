@@ -5,6 +5,7 @@
  * one entry below, in the exact v1 evaluation order (images → audio →
  * ISO-BMFF → webm → documents). Matching semantics are unchanged.
  */
+import { readIsoBmffBrands } from '../../../../infra/util/iso-bmff.js';
 /** Whether the buffer starts with one complete, structurally valid FileTypeBox. */
 export function hasValidIsoBmffFileTypeBox(buffer) {
     return readIsoBmffBrands(buffer) !== undefined;
@@ -133,17 +134,5 @@ function detectIsoBmff(ftypBrands) {
             return media;
     }
     return undefined;
-}
-function readIsoBmffBrands(buffer) {
-    if (buffer.length < 16 || buffer.toString('ascii', 4, 8) !== 'ftyp')
-        return undefined;
-    const boxSize = buffer.readUInt32BE(0);
-    if (boxSize < 16 || boxSize > buffer.length || (boxSize - 16) % 4 !== 0)
-        return undefined;
-    const brands = [buffer.toString('ascii', 8, 12)];
-    for (let offset = 16; offset < boxSize; offset += 4) {
-        brands.push(buffer.toString('ascii', offset, offset + 4));
-    }
-    return brands;
 }
 //# sourceMappingURL=media-detector.js.map

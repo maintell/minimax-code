@@ -8,6 +8,7 @@
  */
 import { readFile, stat } from 'node:fs/promises';
 import { basename, isAbsolute, resolve } from 'node:path';
+import { isBunnyEnglishLocale } from '@mavis/shared/bunny-task-report';
 const MARK = /\s*⟦check:(\{.*\})⟧\s*$/u;
 /**
  * The largest file a check reads, 32 MiB. Every text deliverable seen so far is far below it; a
@@ -127,7 +128,18 @@ function megabytes(bytes) {
  * Why a check could not run, in the user's language: the file was never delivered, is no longer
  * on disk, is too large to read, or failed to read. Each names its file.
  */
+function uncheckedDetailEn(file, path, result) {
+    if (path === undefined)
+        return `${file} is not among the delivered files; machine check cannot run`;
+    if (!result)
+        return `Delivered file ${path} is no longer on disk; machine check cannot run`;
+    if (result.unreadable === 'too_large')
+        return `Delivered file ${path} is ${megabytes(result.bytes ?? 0)}, exceeding the machine check limit of ${megabytes(MAX_CHECK_BYTES)}; machine check not run`;
+    return `Failed to read delivered file ${path} (${result.error ?? 'unknown error'}); machine check cannot run`;
+}
 function uncheckedDetail(file, path, result) {
+    if (isBunnyEnglishLocale())
+        return uncheckedDetailEn(file, path, result);
     if (path === undefined)
         return `交付文件里没有 ${file}，无法机器检查`;
     if (!result)
@@ -142,22 +154,23 @@ function headings(text) {
         .map((line) => /^\s{0,3}#{1,6}\s+(.+?)\s*#*\s*$/u.exec(line)?.[1])
         .filter((line) => line !== undefined);
 }
+function formatOutcomeItems(items, zhPrefix, enPrefix) {
+    if (!items.length)
+        return '';
+    const en = isBunnyEnglishLocale();
+    return `${en ? enPrefix : zhPrefix}${items.join(en ? ', ' : '、')}`;
+}
 function outcome(check, content) {
     switch (check.kind) {
         case 'file_exists':
             return '';
-        case 'contains': {
-            const missing = check.all.filter((needle) => !content.includes(needle));
-            return missing.length ? `缺少：${missing.join('、')}` : '';
-        }
-        case 'not_contains': {
-            const found = check.any.filter((needle) => content.includes(needle));
-            return found.length ? `不应出现：${found.join('、')}` : '';
-        }
+        case 'contains':
+            return formatOutcomeItems(check.all.filter((needle) => !content.includes(needle)), '缺少：', 'Missing: ');
+        case 'not_contains':
+            return formatOutcomeItems(check.any.filter((needle) => content.includes(needle)), '不应出现：', 'Must not appear: ');
         case 'heading': {
             const titles = headings(content);
-            const missing = check.all.filter((needle) => !titles.some((title) => title.includes(needle)));
-            return missing.length ? `缺少标题：${missing.join('、')}` : '';
+            return formatOutcomeItems(check.all.filter((needle) => !titles.some((title) => title.includes(needle))), '缺少标题：', 'Missing heading: ');
         }
     }
 }

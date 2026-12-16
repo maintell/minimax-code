@@ -71,6 +71,7 @@ export async function createRuntimePromptSessionSupport(input) {
                             : undefined;
                     },
                     client: options.computerUseClient,
+                    desktopHost: options.runtimeOwnerKind === 'electron',
                     readSessionTitle: async (sessionId) => (await productionSessionComposition.sessionSystem.sessions.repository.get(sessionId))
                         ?.title,
                     logger: options.logger,

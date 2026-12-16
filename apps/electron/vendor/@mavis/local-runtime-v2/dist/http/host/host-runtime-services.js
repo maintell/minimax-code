@@ -28,6 +28,7 @@ export function buildHostWebFetchRouter(host) {
         ...(host.authContextGetter ? { authContextGetter: host.authContextGetter } : {}),
         ...(host.authContextInvalidator ? { authContextInvalidator: host.authContextInvalidator } : {}),
         ...(host.routingContextGetter ? { routingContextGetter: host.routingContextGetter } : {}),
+        ...(host.accountHoldReporter ? { accountHoldReporter: host.accountHoldReporter } : {}),
         ...(host.metrics ? { metrics: host.metrics } : {}),
         ...(host.matrixLogger ? { matrixLogger: host.matrixLogger } : {}),
     });
@@ -47,6 +48,7 @@ export function createHostPermissionApprovalService(host) {
         },
         metricsClient: host.metricsClient,
         permissionModeGetter: () => readLocalPermissionMode(host.configGetter().permissionMode),
+        userInputInbox: () => host.userInputInbox,
     });
 }
 /**

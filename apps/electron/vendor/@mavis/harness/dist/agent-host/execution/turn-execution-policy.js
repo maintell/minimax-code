@@ -1,5 +1,6 @@
 import { settlesInterruptedToolCalls } from '../history/continuation-history.js';
 import { isUserTypedTurn } from '../preparation/turn-wake-reasons.js';
+import { userSteeringToolContext } from './user-input-control.js';
 export function hostOutputTokenCap(resolver, input) {
     const context = {
         ...(input.assemblyContext.turnIntent ? { turnIntent: input.assemblyContext.turnIntent } : {}),
@@ -71,9 +72,7 @@ export function attachCommittedFacts(outcome, fileChangeObservation, candidates)
     const fragments = {
         ...(fileChangeObservation ? { fileChangeObservation } : {}),
         // Saved scripts are already on disk, so a failed or aborted Turn reports them too.
-        ...listFact('savedPtcScripts', [
-            ...(candidates.savedPtcScripts ?? NO_SAVED_SCRIPTS).values(),
-        ]),
+        ...listFact('savedPtcScripts', [...(candidates.savedPtcScripts ?? NO_SAVED_SCRIPTS).values()]),
         ...listFact('backgroundTaskReadCandidates', completed ? [...candidates.backgroundTaskReadCandidates] : []),
         ...listFact('resumedTaskReminderIds', completed ? [...new Set(candidates.resumedTaskReminderIds ?? [])] : []),
     };
@@ -197,5 +196,57 @@ export function describeUnknownError(error) {
     catch {
         return 'unknown error';
     }
+}
+export function withoutInitialHistoryMessages(input) {
+    if (!input.history && !input.runnerHistory)
+        return input;
+    const copy = {
+        ...input,
+        ...(input.history
+            ? {
+                history: {
+                    revision: input.history.revision,
+                    messages: [],
+                    ...(input.history.identityVector
+                        ? { identityVector: input.history.identityVector }
+                        : {}),
+                },
+            }
+            : {}),
+    };
+    Reflect.deleteProperty(copy, 'runnerHistory');
+    return copy;
+}
+/** The Turn facts a product request hook gets (`ProductRequestTurn` without the admission). */
+export function productRequestTurn(input, isWorkClosed) {
+    return {
+        sessionId: input.lease.sessionId,
+        turnId: input.lease.turnId,
+        ...(input.preparation.advisor ? { advisor: input.preparation.advisor } : {}),
+        ...userSteeringToolContext(input.control),
+        ...(isWorkClosed ? { isWorkClosed } : {}),
+    };
+}
+export function isTurnUserMessage(message, userMessage) {
+    if (message.role !== 'user')
+        return false;
+    const [first] = Array.isArray(message.content) ? message.content : [];
+    return first?.type === 'text' && first.text === userMessage.text;
+}
+export function toRunnerLlmConfig(prepared) {
+    const { maxRequestBodyBytes, ...preparedLlm } = prepared;
+    return {
+        ...preparedLlm,
+        ...(maxRequestBodyBytes === undefined ? {} : { maxSerializedInputBytes: maxRequestBodyBytes }),
+    };
+}
+/** The Turn registry the event bridge fills for post-commit observers; absent in older callers. */
+export function toolCallContentOption(input) {
+    return input.toolCallContent ? { toolCallContent: input.toolCallContent } : {};
+}
+export function continuationLeaseOf(input) {
+    return input.request.executionMode === 'continuation' && input.isYieldStopped
+        ? { continuationLeaseId: input.lease.leaseId }
+        : {};
 }
 //# sourceMappingURL=turn-execution-policy.js.map

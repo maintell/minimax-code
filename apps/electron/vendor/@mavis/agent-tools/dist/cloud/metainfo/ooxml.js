@@ -36,9 +36,6 @@
 // Go `hasAIGCCustomProperty` short-circuit. Defense in depth on the
 // docx visible footer marker too.
 import JSZip from 'jszip';
-// ─────────────────────────────────────────────────────────────────
-// Public surface
-// ─────────────────────────────────────────────────────────────────
 /** MIME → ooxml gate. Used by inject.ts dispatcher. */
 const OOXML_MIMES = new Set([
     // docx (Word)

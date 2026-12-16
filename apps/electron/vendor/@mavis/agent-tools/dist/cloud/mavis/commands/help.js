@@ -19,7 +19,6 @@
  * file only sees the canonical `<group> help` form.
  */
 import { failure, success } from '../output.js';
-// ─── agent ──────────────────────────────────────────────────────────────
 const AGENT_GROUP = {
     group: 'agent',
     summary: 'CRUD for agent definitions you own (your roster).',
@@ -156,7 +155,6 @@ const AGENT_GROUP = {
         },
     ],
 };
-// ─── cron ───────────────────────────────────────────────────────────────
 const CRON_PROJECT_DESCRIPTION = 'Project name or ID; defaults to current session project. If the specified project cannot be found, ask the user to confirm creating it in the UI, choosing an existing project, or changing the assignment. Wait for confirmation; never silently omit or replace project and retry.';
 const CRON_GROUP = {
     group: 'cron',
@@ -423,7 +421,6 @@ const CRON_GROUP = {
         },
     ],
 };
-// ─── session ────────────────────────────────────────────────────────────
 const SESSION_GROUP = {
     group: 'session',
     summary: 'Session list, get, update, and messages moved to on-demand tools session_list, session_get, session_update, and session_messages. Search for session_* with tool_search, then call mcp_invoke.',

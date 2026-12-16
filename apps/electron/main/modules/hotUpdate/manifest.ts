@@ -19,7 +19,6 @@ function canonicalize(value) {
     }
     return value;
 }
-/** 生成被签名的 payload */
 export function canonicalManifestPayload(manifest) {
     const { signature: _signature, ...unsigned } = manifest;
     return JSON.stringify(canonicalize(unsigned));

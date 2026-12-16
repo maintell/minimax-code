@@ -7,7 +7,6 @@ import path from "node:path";
 export let EMBEDDED_PROPS_PANEL_GLOBAL = '__mavisEmbeddedPropsPanel';
 let cachedScript;
 export function embeddedPropsPanelBundlePath() {
-    // dist/main/modules/browser → dist/props-panel
     return path.join(__dirname, '..', '..', '..', 'props-panel', 'props-panel.js');
 }
 /** Returns null when the bundle has not been built; annotation keeps working without it. */

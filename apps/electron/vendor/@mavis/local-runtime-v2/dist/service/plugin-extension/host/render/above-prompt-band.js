@@ -91,12 +91,34 @@ export async function dispatchBand(band) {
     }
     const rowAnchors = rowAnchorsOf(reached);
     const rowPlugins = band.event.slot === ABOVE_PROMPT_SITE ? rowPluginsOf(tree, rowAnchors) : [];
-    const core = rowPlugins.some((plugin) => plugin !== null)
-        ? { ...band.event, props: { ...band.event.props, rowPlugins } }
-        : band.event;
     return {
-        result: { tree, layers: traces, core },
+        result: { tree, layers: traces, core: withRowProps(band, rowPlugins) },
         handles: { breakerKeys, rowAnchors },
+    };
+}
+/**
+ * The core envelope with each published root's owning plugin and the render options its row
+ * hook declared, index-aligned with the tree's roots (a list wrapper root is `null` / `false`).
+ * A plugin's multi-root row repeats its id, so its options cover every root it drew.
+ */
+function withRowProps(band, rowPlugins) {
+    if (!rowPlugins.some((plugin) => plugin !== null))
+        return band.event;
+    const pluginsWith = (option) => new Set(band.rowLayers
+        .filter((layer) => layer.hook.matcher?.[option] === 'true')
+        .map((layer) => layer.plugin));
+    const framelessPlugins = pluginsWith('frameless');
+    const overlayPlugins = pluginsWith('overlay');
+    const rowFrameless = rowPlugins.map((plugin) => plugin !== null && framelessPlugins.has(plugin));
+    const rowOverlay = rowPlugins.map((plugin) => plugin !== null && overlayPlugins.has(plugin));
+    return {
+        ...band.event,
+        props: {
+            ...band.event.props,
+            rowPlugins,
+            ...(rowFrameless.some(Boolean) ? { rowFrameless } : {}),
+            ...(rowOverlay.some(Boolean) ? { rowOverlay } : {}),
+        },
     };
 }
 /** The rows of a direct `above-prompt-list` render: each a plugin and a handle-free tree the list accepts. */
@@ -218,7 +240,9 @@ function checkedRows(received, raw) {
     const check = validateAbovePromptRows(received, raw.props.rows);
     if (check.ok)
         return { props: rowsProps(check.rows) };
-    const { message } = createExtensionDiagnostic('EXTENSION_ROWS_INVALID', { detail: check.message });
+    const { message } = createExtensionDiagnostic('EXTENSION_ROWS_INVALID', {
+        detail: check.message,
+    });
     throw new LayerError('EXTENSION_ROWS_INVALID', message);
 }
 /** Packages host-held rows as JSON `props` while associating the typed rows by identity. */

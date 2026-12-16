@@ -1,3 +1,4 @@
+import { resolveAccountOnHold, } from '../../service/account-hold/index.js';
 import { routeLocalPermissionApi, } from '../../service/permission/index.js';
 import { routeLocalContentSafetyApi } from '../../service/content-safety/index.js';
 import { routeLocalBrowserApi } from '../../service/browser-use/index.js';
@@ -71,10 +72,15 @@ async function routeConfigurationApi({ host, request, method, parts, url, }) {
             ptcDefault: host.ptcDefault,
             publishGlobalEvent: host.publishGlobalEvent,
             metricsClient: host.metricsClient,
+            accountOnHold: () => resolveAccountOnHold({
+                accountHold: host.accountHold,
+                authContextGetter: host.authContextGetter,
+            }),
             permissionSeedRunner: async (body) => {
                 if (mayHaveSetAcceptEditsMode(body))
                     await host.syncAcceptEditsSeed();
             },
+            serializePermissionModeUpdate: (task) => host.serializePermissionModeUpdate(task),
         }, request, method, parts);
         if (response)
             return response;
@@ -144,6 +150,7 @@ const resourceRoutes = new Map([
             parts,
             ...(host.authContextGetter ? { authContextGetter: host.authContextGetter } : {}),
             ...(host.routingContextGetter ? { routingContextGetter: host.routingContextGetter } : {}),
+            ...(host.accountHoldReporter ? { accountHoldReporter: host.accountHoldReporter } : {}),
             fetchImpl: host.fetchImpl,
         }),
     ],
@@ -180,6 +187,7 @@ const resourceRoutes = new Map([
             parts,
             ...(host.authContextGetter ? { authContextGetter: host.authContextGetter } : {}),
             ...(host.routingContextGetter ? { routingContextGetter: host.routingContextGetter } : {}),
+            ...(host.accountHoldReporter ? { accountHoldReporter: host.accountHoldReporter } : {}),
             ...(host.fetchImpl ? { fetchImpl: host.fetchImpl } : {}),
         }),
     ],

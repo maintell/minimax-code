@@ -1,7 +1,8 @@
 import { app, screen } from "electron";
+import { BUNNY_ISLAND_SHADOW_PADDING, bunnyIslandExpandedWidth, bunnyIslandStatusProgress } from "@mavis/shared/bunny-island";
 import { observeDisposableRendererExit } from "../lifecycle/renderer-incident-controller";
 import { isInsideBuild, isInternalBuild, isDev } from "../config/env";
-import { menuWindowOwners } from "./menu-target";
+import { menuWindowOwners, bunnyIslandHideActions } from "./menu-target";
 import { registerTransparentWindow } from "./utils";
 export let BUNNY_ISLAND_FRAME = 'mcode-bunny-island';
 export let supportsBunnyIsland = !isInsideBuild &&
@@ -18,15 +19,20 @@ function platformAdapter() {
 function bounds(owner, expandedHeight, sides = { left: 78, right: 78 }) {
     const display = screen.getDisplayMatching(owner.getBounds());
     const { area, notchWidth, compactHeight } = platformAdapter().geometry(display);
-    const compactWidth = notchWidth
+    const measuredWidth = notchWidth
         ? notchWidth + 2 * Math.max(sides.left, sides.right)
         : sides.left + sides.right;
-    const width = Math.min(area.width, expandedHeight ? 388 : compactWidth);
+    const compactWidth = Math.min(measuredWidth, Math.max(1, area.width - BUNNY_ISLAND_SHADOW_PADDING.width));
+    const width = expandedHeight
+        ? bunnyIslandExpandedWidth(compactWidth, area.width) + BUNNY_ISLAND_SHADOW_PADDING.width
+        : compactWidth;
     return {
         x: area.x + Math.round((area.width - width) / 2),
         y: area.y,
         width,
-        height: expandedHeight ? Math.min(expandedHeight, area.height) : compactHeight,
+        height: expandedHeight
+            ? Math.min(expandedHeight + BUNNY_ISLAND_SHADOW_PADDING.height, area.height)
+            : compactHeight,
     };
 }
 export function bunnyIslandOptions(owner) {
@@ -54,9 +60,49 @@ export function bunnyIslandOptions(owner) {
 }
 export function attachBunnyIsland(owner, island) {
     let expandedHeight = 0;
+    let expandedFromWidth = 0;
     let sides = { left: 78, right: 78 };
-    const place = () => island.setBounds(bounds(owner, expandedHeight, sides));
+    let compactTarget;
+    let compactFrame;
+    const stopCompactMotion = () => {
+        clearTimeout(compactFrame);
+        compactTarget = undefined;
+    };
+    const place = () => {
+        stopCompactMotion();
+        island.setBounds(bounds(owner, expandedHeight, sides));
+    };
+    const animateCompact = (target) => {
+        if (compactTarget?.x === target.x && compactTarget.width === target.width)
+            return;
+        stopCompactMotion();
+        const from = island.getBounds();
+        if (from.y !== target.y || from.height !== target.height || from.width === target.width) {
+            island.setBounds(target);
+            return;
+        }
+        compactTarget = target;
+        const started = performance.now();
+        const frame = () => {
+            const progress = bunnyIslandStatusProgress(performance.now() - started);
+            island.setBounds({
+                ...target,
+                x: Math.round(from.x + (target.x - from.x) * progress),
+                width: Math.round(from.width + (target.width - from.width) * progress),
+            });
+            if (progress < 1)
+                compactFrame = setTimeout(frame, 16);
+            else
+                stopCompactMotion();
+        };
+        compactFrame = setTimeout(frame, 16);
+    };
     menuWindowOwners.set(island, owner);
+    bunnyIslandHideActions.set(island.webContents, () => {
+        if (!owner.isDestroyed() && !owner.webContents.isDestroyed()) {
+            owner.webContents.send('bunny-island:hide');
+        }
+    });
     registerTransparentWindow(island);
     platformAdapter().configure(island);
     island.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
@@ -80,10 +126,13 @@ export function attachBunnyIsland(owner, island) {
             }
             return;
         }
+        const wasExpanded = expandedHeight > 0;
+        let animate = false;
         if (mode && typeof mode === 'object' && 'left' in mode && 'right' in mode) {
             const { left, right } = mode;
             if (![left, right].every((value) => typeof value === 'number' && Number.isFinite(value)))
                 return;
+            animate = 'animate' in mode && mode.animate === true && island.isVisible();
             sides = {
                 left: Math.min(170, Math.max(18, Number(left))),
                 right: Math.min(190, Math.max(18, Number(right))),
@@ -92,11 +141,25 @@ export function attachBunnyIsland(owner, island) {
         }
         if (mode !== 'compact' && (typeof mode !== 'number' || !Number.isFinite(mode)))
             return;
-        const wasExpanded = expandedHeight > 0;
         expandedHeight = mode === 'compact' ? 0 : Math.max(80, Math.min(400, Math.ceil(mode)));
+        if (!wasExpanded && expandedHeight)
+            expandedFromWidth = island.getBounds().width;
         if (wasExpanded && !expandedHeight)
             island.setFocusable(false);
-        place();
+        if (animate && !expandedHeight) {
+            const target = bounds(owner, 0, sides);
+            if (wasExpanded) {
+                island.setBounds({
+                    ...target,
+                    x: Math.round(target.x + (target.width - expandedFromWidth) / 2),
+                    width: expandedFromWidth,
+                });
+            }
+            animateCompact(target);
+        }
+        else {
+            place();
+        }
         if (!island.isVisible())
             island.showInactive();
     }
@@ -115,6 +178,7 @@ export function attachBunnyIsland(owner, island) {
     contents.on('did-start-navigation', ownerNavigated);
     const dispose = observeDisposableRendererExit(contents, close);
     island.once('closed', () => {
+        stopCompactMotion();
         dispose();
         contents.off('did-start-navigation', ownerNavigated);
         if (!contents.isDestroyed())

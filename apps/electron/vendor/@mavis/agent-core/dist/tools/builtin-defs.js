@@ -13,7 +13,6 @@
  */
 import { Type } from '@sinclair/typebox';
 import { prepareEditArguments } from './edit-prepare-arguments.js';
-// ─── read ───────────────────────────────────────────────────────────────
 export const ReadToolDef = {
     name: 'read',
     executionMode: 'parallel',
@@ -32,7 +31,6 @@ export const ReadToolDef = {
         })),
     }),
 };
-// ─── write ──────────────────────────────────────────────────────────────
 export const WriteToolDef = {
     name: 'write',
     executionMode: 'sequential',
@@ -51,7 +49,6 @@ export const WriteToolDef = {
         content: Type.String({ description: 'Full file content to write.' }),
     }),
 };
-// ─── edit ───────────────────────────────────────────────────────────────
 const EditToolSchema = Type.Object({
     path: Type.String({ description: 'Absolute or workspace-relative file path.' }),
     edits: Type.Array(Type.Object({
@@ -78,7 +75,6 @@ export const EditToolDef = {
     schema: EditToolSchema,
     prepareArguments: prepareEditArguments,
 };
-// ─── bash ───────────────────────────────────────────────────────────────
 export const BashToolDef = {
     name: 'bash',
     executionMode: 'sequential',
@@ -91,7 +87,6 @@ export const BashToolDef = {
         timeout: Type.Optional(Type.Number({ description: 'Timeout in seconds. Default is host-defined.' })),
     }),
 };
-// ─── grep ───────────────────────────────────────────────────────────────
 export const GrepToolDef = {
     name: 'grep',
     executionMode: 'parallel',
@@ -106,7 +101,6 @@ export const GrepToolDef = {
         limit: Type.Optional(Type.Number({ description: 'Maximum number of matches to return.' })),
     }),
 };
-// ─── glob ───────────────────────────────────────────────────────────────
 export const GlobToolDef = {
     name: 'glob',
     executionMode: 'parallel',
@@ -117,7 +111,6 @@ export const GlobToolDef = {
         limit: Type.Optional(Type.Number({ description: 'Maximum number of file paths to return.' })),
     }),
 };
-// ─── todowrite ──────────────────────────────────────────────────────────
 /**
  * `todowrite` —— session-scoped TODO list 工具,与 Pi runtime /
  * reference CLI 的 `todowrite` / `TodoWrite` 保持兼容 (status/priority
@@ -148,7 +141,6 @@ export const TodoWriteToolDef = {
         }), { description: 'The updated todo list' }),
     }),
 };
-// ─── task ───────────────────────────────────────────────────────────────
 /**
  * `task` —— Pi runtime / reference-CLI-compatible sub-agent delegation tool.
  * The local runtime supports synchronous one-shot sub-agent calls in this phase,

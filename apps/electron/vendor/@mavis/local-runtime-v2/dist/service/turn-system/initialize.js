@@ -34,6 +34,7 @@ function createTurnInspection(repository, execution, controller, sessions) {
         },
         latestTurnActivity: (sessionId) => repository.findLatestTurnActivity(sessionId),
         latestExecutionTurn: (sessionId) => repository.findLatestExecutionTurn(sessionId),
+        continuedFromTurnId: (sessionId, turnId) => repository.findTurnContinuedFrom(sessionId, turnId),
         previousTurnStartedAt: (sessionId, turnId) => repository.findPreviousTurnStartedAt(sessionId, turnId),
     };
 }
@@ -66,13 +67,14 @@ export async function initializeTurnSystem(options) {
     });
     const queue = options.sessions.queue.createDispatch(repository);
     const subagentSiblingWake = createSubagentSiblingWake(options.subagentConcurrency);
+    const onBeginSettlement = beginTurnSettlement(completions, options.onTurnSettling);
     const coordinator = createExecutionCoordinator({
         host,
         repository,
         controller,
         preparation: options.sessions.agentProjection.preparation,
         failures: options.sessions.agentProjection.failures,
-        onBeginSettlement: beginTurnSettlement(completions, options.onTurnSettling),
+        onBeginSettlement,
         released,
         ...(subagentSiblingWake.afterSettlement
             ? { afterSettlement: subagentSiblingWake.afterSettlement }
@@ -92,6 +94,7 @@ export async function initializeTurnSystem(options) {
         preparation: options.sessions.agentProjection.preparation,
         failures: options.sessions.agentProjection.failures,
         operations,
+        onBeginSettlement,
         onInterruptSendReleased: (sessionId) => released.publish(sessionId),
         sessions: {
             has: (sessionId) => options.sessions.sessions.repository.has(sessionId),
@@ -213,14 +216,16 @@ export async function initializeTurnSystem(options) {
             unsubscribeQueueFacts();
             unsubscribeSubagentQueueFacts();
             completions.close();
-            // drain() must persist the aborted Turns' steering requeues before DB close.
+            // Quiesce active Turns within a bounded window so responsive Turns finish
+            // appending their in-flight toolResult before steering teardown appends user
+            // rows, while hung Turns that ignore abort persist their steering to the
+            // queue well within the utility process drain grace window.
             closePromise = settleShutdown([
                 recovery.close(),
                 dispatcher.close(),
                 controller.close(),
-                steeringRequeue.drain(),
                 ...(readyPromise ? [readyPromise] : []),
-            ]);
+            ], steeringRequeue);
             return closePromise;
         },
     };
@@ -727,14 +732,46 @@ function createOperationGatedMaintenance(repository, operations, released, isExc
 function maintenanceLeaseKey(lease) {
     return `${lease.sessionId}\0${lease.leaseId}`;
 }
-async function settleShutdown(operations) {
-    const results = await Promise.allSettled(operations);
+const SHUTDOWN_STEERING_QUIESCE_MS = 1_500;
+async function settleShutdown(operations, steeringRequeue) {
+    const settledPromise = Promise.allSettled(operations);
+    let quiescedInTime = false;
+    if (steeringRequeue) {
+        let timer;
+        try {
+            const settledFlag = async () => {
+                await settledPromise;
+                return true;
+            };
+            quiescedInTime = await Promise.race([
+                settledFlag(),
+                new Promise((resolve) => {
+                    timer = setTimeout(() => resolve(false), SHUTDOWN_STEERING_QUIESCE_MS);
+                    timer.unref?.();
+                }),
+            ]);
+        }
+        finally {
+            if (timer)
+                clearTimeout(timer);
+        }
+        if (!quiescedInTime) {
+            await Promise.allSettled([steeringRequeue.drain({ unreleasedRoute: 'requeue' })]);
+        }
+    }
+    const results = [...(await settledPromise)];
+    if (steeringRequeue) {
+        results.push(...(await Promise.allSettled([
+            steeringRequeue.drain(quiescedInTime ? undefined : { unreleasedRoute: 'requeue' }),
+        ])));
+    }
     const failure = results.find((result) => result.status === 'rejected');
     if (failure)
         throw failure.reason;
 }
 function createProcessLifecycle(controller) {
     return {
+        counts: () => controller.counts(),
         beginDrain: () => controller.beginDrain(),
         tryBeginDrainIfIdle: () => controller.tryBeginDrainIfIdle(),
     };
@@ -745,11 +782,31 @@ function receiptReader(repository) {
         findClientRequestBindings: (input) => repository.findClientRequestBindings(input),
     };
 }
-/** Settlement first closes admission cancellation, then tells the owner (Mini App turn holds). */
+const MAX_SETTLED_TURN_KEYS = 1024;
+/**
+ * Settlement first closes admission cancellation, then releases per-Turn holds
+ * (Mini App memory, Workspace prewarm). Guarded so a force-released Turn and a
+ * later late-unwinding Host promise cannot fire onTurnSettling twice.
+ */
 function beginTurnSettlement(completions, onTurnSettling) {
+    const settledKeys = new Set();
     return (sessionId, turnId) => {
+        const key = `${sessionId}\u0000${turnId}`;
+        if (settledKeys.has(key))
+            return;
+        settledKeys.add(key);
+        if (settledKeys.size > MAX_SETTLED_TURN_KEYS) {
+            const oldest = settledKeys.values().next().value;
+            if (oldest !== undefined)
+                settledKeys.delete(oldest);
+        }
         completions.beginSettlement(sessionId, turnId);
-        onTurnSettling?.({ sessionId, turnId });
+        try {
+            onTurnSettling?.({ sessionId, turnId });
+        }
+        catch {
+            // onTurnSettling is non-throwing by contract; never block settlement.
+        }
     };
 }
 //# sourceMappingURL=initialize.js.map

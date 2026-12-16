@@ -1,4 +1,6 @@
+import { capturePlainJsonSnapshot, matchesPlainJsonSnapshot, } from './assembly-fingerprint.js';
 const UNSERIALIZABLE_PLACEHOLDER = '[unserializable]';
+const MAX_ARGUMENT_SNAPSHOT_NODES = 128;
 const TOOL_CONTEXT_TOKEN_BUCKETS = [
     16, 64, 256, 1_000, 4_000, 8_000, 16_000, 32_000, 64_000, 128_000, 256_000,
 ];
@@ -13,6 +15,10 @@ export function createToolContextHistogramBucketsByName() {
         pi_tool_context_resident_bytes: [...TOOL_CONTEXT_BYTE_BUCKETS],
     };
 }
+const argumentMeasurementCache = new WeakMap();
+const textBlockMeasurementCache = new WeakMap();
+const stringResultMeasurementCache = new WeakMap();
+const binaryBlockBytesCache = new WeakMap();
 function safeJsonStringify(value) {
     try {
         return JSON.stringify(value) ?? 'undefined';
@@ -21,27 +27,99 @@ function safeJsonStringify(value) {
         return UNSERIALIZABLE_PLACEHOLDER;
     }
 }
-function measureText(text, estimator) {
-    const measured = { bytes: Buffer.byteLength(text, 'utf8') };
-    if (!estimator)
-        return measured;
+function tryEstimateTextTokens(text, estimator) {
     try {
         const tokens = estimator.estimateTextTokens(text);
-        if (Number.isFinite(tokens) && tokens >= 0)
-            measured.tokens = tokens;
+        return Number.isFinite(tokens) && tokens >= 0 ? tokens : undefined;
     }
     catch {
         // Observability is fail-open: retain the byte count and omit tokens.
+        return undefined;
+    }
+}
+function measureText(text, estimator) {
+    const bytes = Buffer.byteLength(text, 'utf8');
+    if (!estimator)
+        return { bytes };
+    const tokens = tryEstimateTextTokens(text, estimator);
+    return tokens === undefined ? { bytes } : { bytes, tokens };
+}
+function measureOwnedText(owner, text, cache, estimator) {
+    let entry = cache.get(owner);
+    if (!entry || entry.text !== text) {
+        const measured = measureText(text, estimator);
+        entry = {
+            text,
+            bytes: measured.bytes,
+            ...(estimator && measured.tokens !== undefined
+                ? { tokensByEstimator: new WeakMap([[estimator, measured.tokens]]) }
+                : {}),
+        };
+        cache.set(owner, entry);
+        return measured;
+    }
+    if (!estimator)
+        return { bytes: entry.bytes };
+    const cachedTokens = entry.tokensByEstimator?.get(estimator);
+    if (cachedTokens !== undefined)
+        return { bytes: entry.bytes, tokens: cachedTokens };
+    const tokens = tryEstimateTextTokens(text, estimator);
+    if (tokens === undefined)
+        return { bytes: entry.bytes };
+    entry.tokensByEstimator ??= new WeakMap();
+    entry.tokensByEstimator.set(estimator, tokens);
+    return { bytes: entry.bytes, tokens };
+}
+function measureOwnedBinaryBytes(owner, data) {
+    const cached = binaryBlockBytesCache.get(owner);
+    if (cached && cached.data === data)
+        return cached.bytes;
+    const bytes = Buffer.byteLength(data, 'utf8');
+    binaryBlockBytesCache.set(owner, { data, bytes });
+    return bytes;
+}
+export function measureToolArguments(value, estimator) {
+    if (typeof value !== 'object' || value === null) {
+        return measureText(safeJsonStringify(value), estimator);
+    }
+    const cached = argumentMeasurementCache.get(value);
+    if (cached && matchesPlainJsonSnapshot(value, cached.snapshot)) {
+        if (!estimator)
+            return { bytes: cached.bytes };
+        const cachedTokens = cached.tokensByEstimator?.get(estimator);
+        if (cachedTokens !== undefined)
+            return { bytes: cached.bytes, tokens: cachedTokens };
+        const tokens = tryEstimateTextTokens(safeJsonStringify(value), estimator);
+        if (tokens === undefined)
+            return { bytes: cached.bytes };
+        cached.tokensByEstimator ??= new WeakMap();
+        cached.tokensByEstimator.set(estimator, tokens);
+        return { bytes: cached.bytes, tokens };
+    }
+    const measured = measureText(safeJsonStringify(value), estimator);
+    const snapshot = capturePlainJsonSnapshot(value, MAX_ARGUMENT_SNAPSHOT_NODES);
+    if (snapshot) {
+        argumentMeasurementCache.set(value, {
+            snapshot,
+            bytes: measured.bytes,
+            ...(estimator && measured.tokens !== undefined
+                ? { tokensByEstimator: new WeakMap([[estimator, measured.tokens]]) }
+                : {}),
+        });
+    }
+    else {
+        argumentMeasurementCache.delete(value);
     }
     return measured;
 }
-export function measureToolArguments(value, estimator) {
-    return measureText(safeJsonStringify(value), estimator);
-}
 export function measureToolResult(value, estimator) {
     const content = extractResultContent(value);
-    if (typeof content === 'string')
+    if (typeof content === 'string') {
+        if (typeof value === 'object' && value !== null) {
+            return measureOwnedText(value, content, stringResultMeasurementCache, estimator);
+        }
         return measureText(content, estimator);
+    }
     if (!Array.isArray(content))
         return measureText('', estimator);
     let bytes = 0;
@@ -51,13 +129,13 @@ export function measureToolResult(value, estimator) {
             continue;
         const block = rawBlock;
         if (block.type === 'text' && typeof block.text === 'string') {
-            const measured = measureText(block.text, estimator);
+            const measured = measureOwnedText(rawBlock, block.text, textBlockMeasurementCache, estimator);
             bytes += measured.bytes;
             tokens = mergeTokens(tokens, measured.tokens);
         }
         else if (block.type === 'image' || block.type === 'video') {
             if (typeof block.data === 'string')
-                bytes += Buffer.byteLength(block.data, 'utf8');
+                bytes += measureOwnedBinaryBytes(rawBlock, block.data);
             if (tokens !== undefined && estimator) {
                 try {
                     const visualTokens = estimator.estimateVisualTokens();

@@ -18,9 +18,10 @@ function ruleMatches(rule, toolName, input) {
     const matcher = rule.ruleValue.matcher;
     if (matcher)
         return structuredMatcherMatches(matcher, toolName, input);
-    const content = rule.ruleValue.ruleContent;
-    if (!content)
+    const rawContent = rule.ruleValue.ruleContent;
+    if (!rawContent)
         return true;
+    const content = normalizeRulePatternForInput(input, rawContent);
     const target = permissionInputTarget(toolName, input);
     if (!target)
         return false;
@@ -42,18 +43,19 @@ function structuredMatcherMatches(matcher, toolName, input) {
     const target = permissionInputTarget(toolName, input);
     if (!target)
         return false;
+    const pattern = normalizeRulePatternForInput(input, matcher.pattern);
     if (matcher.kind === 'path') {
         if (!matchesPathAction(matcher.actions, toolName))
             return false;
-        return target === matcher.pattern || matchesPathGlob(target, matcher.pattern);
+        return target === pattern || matchesPathGlob(target, pattern);
     }
-    if (target === matcher.pattern)
+    if (target === pattern)
         return true;
-    if (matcher.pattern.endsWith(':*')) {
-        return matchesCommandPrefix(target, matcher.pattern.slice(0, -2));
+    if (pattern.endsWith(':*')) {
+        return matchesCommandPrefix(target, pattern.slice(0, -2));
     }
-    if (matcher.pattern.endsWith('*')) {
-        return matchesPlainWildcard(target, matcher.pattern.slice(0, -1), toolName);
+    if (pattern.endsWith('*')) {
+        return matchesPlainWildcard(target, pattern.slice(0, -1), toolName);
     }
     return false;
 }
@@ -81,18 +83,44 @@ function permissionInputTarget(toolName, input) {
     const direct = input.command ?? input.path ?? input.filePath ?? input.file_path ?? input.pattern;
     if (typeof direct === 'string')
         return direct;
-    // URL field: extract host for matching against domain-level rules.
-    if (typeof input.url === 'string') {
-        try {
-            return new URL(input.url).host;
-        }
-        catch {
-            return input.url;
-        }
-    }
+    if (typeof input.url === 'string')
+        return extractUrlTarget(input.url);
     if (toolName === 'bash' && typeof input.cmd === 'string')
         return input.cmd;
     return safeJsonStringify(input);
+}
+/** Extract host (preserving non-default port, stripping FQDN trailing dot) for domain rules. */
+function extractUrlTarget(url) {
+    try {
+        const parsed = new URL(url);
+        return normalizeHostAuthority(parsed.host);
+    }
+    catch {
+        return url;
+    }
+}
+function normalizeRulePatternForInput(input, pattern) {
+    if (!hasParseableUrlInput(input))
+        return pattern;
+    return normalizeHostAuthority(pattern.trim());
+}
+function hasParseableUrlInput(input) {
+    const direct = input.command ?? input.path ?? input.filePath ?? input.file_path ?? input.pattern;
+    if (typeof direct === 'string' || typeof input.url !== 'string')
+        return false;
+    try {
+        return Boolean(new URL(input.url));
+    }
+    catch {
+        return false;
+    }
+}
+function normalizeHostAuthority(authority) {
+    const withPort = /^(.*?)(:\d+)$/u.exec(authority);
+    if (withPort?.[1] && withPort[2]) {
+        return `${withPort[1].replace(/\.$/u, '').toLowerCase()}${withPort[2]}`;
+    }
+    return authority.replace(/\.$/u, '').toLowerCase();
 }
 function safeJsonStringify(value) {
     try {

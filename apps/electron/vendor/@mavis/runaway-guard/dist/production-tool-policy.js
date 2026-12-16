@@ -44,13 +44,21 @@ function projectRunCodeChildSteps(step) {
     if (!ptc)
         return [];
     const errors = new Map();
+    const taskOutputs = new Map();
     for (const fact of ptc.retained_facts) {
-        if (fact.kind !== 'child_error' || errors.has(fact.child_tool_call_id))
-            continue;
-        errors.set(fact.child_tool_call_id, {
-            code: fact.code,
-            ...(fact.tool_error_code === undefined ? {} : { toolErrorCode: fact.tool_error_code }),
-        });
+        if (fact.kind === 'child_error' && !errors.has(fact.child_tool_call_id)) {
+            errors.set(fact.child_tool_call_id, {
+                code: fact.code,
+                ...(fact.tool_error_code === undefined ? {} : { toolErrorCode: fact.tool_error_code }),
+            });
+        }
+    }
+    // Polling observations travel beside `retained_facts`, so an older reader
+    // that drops an unknown fact still keeps the whole envelope.
+    for (const read of ptc.task_output_reads ?? []) {
+        if (!taskOutputs.has(read.child_tool_call_id)) {
+            taskOutputs.set(read.child_tool_call_id, read);
+        }
     }
     return ptc.child_calls
         .filter((call) => call.parent_tool_call_id === step.toolCallId)
@@ -60,14 +68,37 @@ function projectRunCodeChildSteps(step) {
         // The envelope keeps arguments only for a few builtin tools and writes an
         // empty object for the rest, so empty means "not kept", never "no arguments".
         const kept = call.input && Object.keys(call.input).length > 0 ? call.input : undefined;
+        const taskOutputFact = call.tool_name === 'task_output' ? taskOutputs.get(call.child_tool_call_id) : undefined;
+        const progress = taskOutputFact ? projectPtcTaskOutputFact(kept, taskOutputFact) : undefined;
         return {
             toolName: call.tool_name,
             ...(kept ? { arguments: kept } : {}),
             isError,
             ...(error ? { errorCode: error.code } : {}),
             ...(error?.toolErrorCode === undefined ? {} : { toolErrorCode: error.toolErrorCode }),
+            ...(progress ? { progress } : {}),
         };
     });
+}
+function projectPtcTaskOutputFact(input, fact) {
+    const argTaskId = taskIdFromArguments(input);
+    if (argTaskId !== undefined && argTaskId !== fact.task_id)
+        return undefined;
+    const taskId = fact.task_id;
+    if (fact.is_error === true ||
+        (fact.status !== 'queued' && fact.status !== 'running') ||
+        fact.next_offset === undefined) {
+        return taskOutputReset(taskId);
+    }
+    return {
+        loopKey: { taskId },
+        progressKey: { status: fact.status, nextOffset: fact.next_offset },
+        polling: {
+            mode: 'continuous',
+            reminderEligible: true,
+            cursor: fact.next_offset,
+        },
+    };
 }
 function isExpectedShellSearchNoMatch(step) {
     if (step.result?.isError !== true || !isRecord(step.arguments))

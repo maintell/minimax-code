@@ -1,16 +1,13 @@
 import path from 'node:path';
-import { and, asc, eq, or } from 'drizzle-orm';
+import { and, asc, eq, inArray } from 'drizzle-orm';
 import { currentMiniAppPermissionId, parseMiniAppPermissionId, storedMiniAppPermissionKey, } from '@mavis/shared/miniapp-surface';
 import { PluginInstallationPolicy, } from '@mavis/thrift-gen/generated/desktop-service/types';
-import { pluginDisabledLocalRoots, pluginMiniAppPermissions, pluginOfficialStates, } from '../../../../infra/db/schema/plugin.js';
+import { pluginDisabledLocalRoots, pluginMiniAppGrants, pluginMiniAppPermissions, pluginOfficialStates, } from '../../../../infra/db/schema/plugin.js';
 const CONTENT_DIGEST = /^sha256-tree-v1:[0-9a-f]{64}$/u;
 const ARCHIVE_DIGEST = /^[0-9a-f]{64}$/u;
 const CACHE_KEY = /^sha256-tree-v1-[0-9a-f]{64}$/u;
-/**
- * Every spelling this switch may have in the table: the key an older Host reads, plus the public
- * id an intermediate build of this branch briefly wrote instead.
- */
-function storedPermissionKeys(permission) {
+/** Every key a legacy switch may be stored under: the public id or the key older Hosts wrote. */
+function legacyPermissionKeys(permission) {
     return [...new Set([storedMiniAppPermissionKey(permission), permission])];
 }
 export function effectiveInstallationPolicy(installation) {
@@ -32,10 +29,10 @@ export class SqlitePluginRepository {
     db;
     nowMs;
     /**
-     * Disabled Mini App permissions per `source\0pluginId`, filled on first read. Gateways read
-     * them at every call; this repository is the table's only writer, so writes keep it exact.
+     * Mini App grants per `source\0pluginId`, filled on first read. The judge reads them at every
+     * call; this repository is the table's only writer, so writes keep it exact.
      */
-    disabledMiniAppPermissions = new Map();
+    miniAppGrants = new Map();
     constructor(db, nowMs = Date.now) {
         this.db = db;
         this.nowMs = nowMs;
@@ -165,80 +162,157 @@ export class SqlitePluginRepository {
             }
         }
     }
-    listDisabledMiniAppPermissions(pluginName, source) {
-        return new Set(this.disabledMiniAppPermissionSet(assertPermissionPluginId(pluginName), source));
+    /**
+     * The account's own record wins. Without one, a legacy switch turned off reads as a deny for
+     * every account; legacy switches carry no resource.
+     */
+    readMiniAppGrant(owner, permission, resource) {
+        const grants = this.miniAppGrantsOf(assertPermissionPluginId(owner.pluginId), owner.source);
+        const own = grants.accounts
+            .get(owner.accountId)
+            ?.get(miniAppGrantKey(permission, resource ?? ''));
+        if (own)
+            return own.decision;
+        return resource === undefined && grants.legacyDenied.has(permission) ? 'deny' : undefined;
     }
-    /** Only a disabled permission keeps a row; enabling one restores the declared default. */
-    setMiniAppPermissionEnabled(pluginName, source, permission, enabled) {
-        const pluginId = assertPermissionPluginId(pluginName);
-        const parsed = parseMiniAppPermissionId(permission);
-        if (!parsed) {
-            fail('MINIAPP_PERMISSION_IDENTITY_INVALID', 'Mini App permission is invalid');
-        }
-        const publicId = parsed.id;
-        const disabled = this.disabledMiniAppPermissionSet(pluginId, source);
-        const storedKeys = storedPermissionKeys(publicId);
-        const ownedBy = (value) => and(eq(pluginMiniAppPermissions.pluginId, pluginId), eq(pluginMiniAppPermissions.pluginSource, source), eq(pluginMiniAppPermissions.permission, value));
-        // Deleting every spelling of this switch keeps one switch from having two rows that disagree;
-        // the extra spelling only exists from an intermediate build of this branch (never released).
-        const identity = or(...storedKeys.map(ownedBy));
-        if (enabled) {
-            this.db.delete(pluginMiniAppPermissions).where(identity).run();
-            disabled.delete(publicId);
-            return;
-        }
+    /**
+     * Stores a batch in one transaction, or nothing when any change is invalid. A change without a
+     * resource also deletes the permission's legacy switch, so the other accounts fall back to the
+     * default.
+     */
+    writeMiniAppGrants(owner, changes) {
+        const pluginId = assertPermissionPluginId(owner.pluginId);
+        const { accountId, source } = owner;
+        const validated = changes.map(({ permission, resource = '', decision }) => {
+            const parsed = parseMiniAppPermissionId(permission);
+            if (!parsed)
+                fail('MINIAPP_PERMISSION_IDENTITY_INVALID', 'Mini App permission is invalid');
+            return { permission: parsed.id, resource, decision };
+        });
+        const grants = this.miniAppGrantsOf(pluginId, source);
         const updatedAtMs = this.nowMs();
-        this.db
-            .insert(pluginMiniAppPermissions)
-            .values({
-            pluginId,
-            pluginSource: source,
-            permission: storedMiniAppPermissionKey(publicId),
-            enabled: 0,
-            updatedAtMs,
-        })
-            .onConflictDoUpdate({
-            target: [
-                pluginMiniAppPermissions.pluginId,
-                pluginMiniAppPermissions.pluginSource,
-                pluginMiniAppPermissions.permission,
-            ],
-            set: { enabled: 0, updatedAtMs },
-        })
-            .run();
-        disabled.add(publicId);
+        const rowOf = (account, permission, resource) => and(eq(pluginMiniAppGrants.accountId, account), eq(pluginMiniAppGrants.pluginId, pluginId), eq(pluginMiniAppGrants.pluginSource, source), eq(pluginMiniAppGrants.permission, permission), eq(pluginMiniAppGrants.resource, resource));
+        this.db.transaction((tx) => {
+            for (const { permission, resource, decision } of validated) {
+                if (!resource) {
+                    tx.delete(pluginMiniAppPermissions)
+                        .where(and(eq(pluginMiniAppPermissions.pluginId, pluginId), eq(pluginMiniAppPermissions.pluginSource, source), inArray(pluginMiniAppPermissions.permission, legacyPermissionKeys(permission))))
+                        .run();
+                }
+                if (decision === null) {
+                    tx.delete(pluginMiniAppGrants)
+                        .where(rowOf(accountId, permission, resource))
+                        .run();
+                    continue;
+                }
+                tx.insert(pluginMiniAppGrants)
+                    .values({
+                    accountId,
+                    pluginId,
+                    pluginSource: source,
+                    permission,
+                    resource,
+                    decision,
+                    updatedAtMs,
+                })
+                    .onConflictDoUpdate({
+                    target: [
+                        pluginMiniAppGrants.accountId,
+                        pluginMiniAppGrants.pluginId,
+                        pluginMiniAppGrants.pluginSource,
+                        pluginMiniAppGrants.permission,
+                        pluginMiniAppGrants.resource,
+                    ],
+                    set: { decision, updatedAtMs },
+                })
+                    .run();
+            }
+        });
+        for (const { permission, resource, decision } of validated) {
+            const key = miniAppGrantKey(permission, resource);
+            if (!resource)
+                grants.legacyDenied.delete(permission);
+            if (decision === null) {
+                grants.accounts.get(accountId)?.delete(key);
+                continue;
+            }
+            let own = grants.accounts.get(accountId);
+            if (!own)
+                grants.accounts.set(accountId, (own = new Map()));
+            own.set(key, { decision, updatedAtMs });
+        }
     }
-    deleteMiniAppPermissions(pluginName, source) {
+    /** The tools this account always allows for the Mini App, oldest first. */
+    listMiniAppToolGrants(owner) {
+        const own = this.miniAppGrantsOf(assertPermissionPluginId(owner.pluginId), owner.source).accounts.get(owner.accountId);
+        const prefix = miniAppGrantKey('tool:call', '');
+        return [...(own ?? [])]
+            .filter(([key, grant]) => key.startsWith(prefix) && key !== prefix && grant.decision === 'allow')
+            .sort(([, a], [, b]) => a.updatedAtMs - b.updatedAtMs)
+            .map(([key]) => key.slice(prefix.length));
+    }
+    /**
+     * Forgets the grants of every account and the legacy switches; called on uninstall and when a
+     * local package is gone.
+     */
+    deleteMiniAppGrants(pluginName, source) {
         const pluginId = assertPermissionPluginId(pluginName);
-        this.db
-            .delete(pluginMiniAppPermissions)
-            .where(and(eq(pluginMiniAppPermissions.pluginId, pluginId), eq(pluginMiniAppPermissions.pluginSource, source)))
-            .run();
-        this.disabledMiniAppPermissions.delete(miniAppPermissionKey(pluginId, source));
+        this.db.transaction((tx) => {
+            tx.delete(pluginMiniAppGrants)
+                .where(and(eq(pluginMiniAppGrants.pluginId, pluginId), eq(pluginMiniAppGrants.pluginSource, source)))
+                .run();
+            tx.delete(pluginMiniAppPermissions)
+                .where(and(eq(pluginMiniAppPermissions.pluginId, pluginId), eq(pluginMiniAppPermissions.pluginSource, source)))
+                .run();
+        });
+        this.miniAppGrants.delete(miniAppPermissionKey(pluginId, source));
     }
-    /** Local plugin ids with stored switches; official ones are kept across accounts and reinstalls. */
-    listLocalMiniAppPermissionOwners() {
-        return this.db
-            .selectDistinct({ pluginId: pluginMiniAppPermissions.pluginId })
-            .from(pluginMiniAppPermissions)
-            .where(eq(pluginMiniAppPermissions.pluginSource, 'local'))
-            .orderBy(asc(pluginMiniAppPermissions.pluginId))
+    /** Local plugin ids with stored grants or legacy switches; official ones are kept. */
+    listLocalMiniAppGrantOwners() {
+        const owners = (table) => this.db
+            .selectDistinct({ pluginId: table.pluginId })
+            .from(table)
+            .where(eq(table.pluginSource, 'local'))
             .all()
             .map(({ pluginId }) => pluginId);
+        return [
+            ...new Set([...owners(pluginMiniAppGrants), ...owners(pluginMiniAppPermissions)]),
+        ].sort();
     }
-    disabledMiniAppPermissionSet(pluginId, source) {
+    miniAppGrantsOf(pluginId, source) {
         const key = miniAppPermissionKey(pluginId, source);
-        let disabled = this.disabledMiniAppPermissions.get(key);
-        if (!disabled) {
+        let grants = this.miniAppGrants.get(key);
+        if (!grants) {
+            grants = { accounts: new Map(), legacyDenied: new Set() };
             const rows = this.db
+                .select({
+                accountId: pluginMiniAppGrants.accountId,
+                permission: pluginMiniAppGrants.permission,
+                resource: pluginMiniAppGrants.resource,
+                decision: pluginMiniAppGrants.decision,
+                updatedAtMs: pluginMiniAppGrants.updatedAtMs,
+            })
+                .from(pluginMiniAppGrants)
+                .where(and(eq(pluginMiniAppGrants.pluginId, pluginId), eq(pluginMiniAppGrants.pluginSource, source)))
+                .orderBy(asc(pluginMiniAppGrants.updatedAtMs))
+                .all();
+            for (const { accountId, permission, resource, decision, updatedAtMs } of rows) {
+                let own = grants.accounts.get(accountId);
+                if (!own)
+                    grants.accounts.set(accountId, (own = new Map()));
+                own.set(miniAppGrantKey(permission, resource), { decision, updatedAtMs });
+            }
+            const legacy = this.db
                 .select({ permission: pluginMiniAppPermissions.permission })
                 .from(pluginMiniAppPermissions)
                 .where(and(eq(pluginMiniAppPermissions.pluginId, pluginId), eq(pluginMiniAppPermissions.pluginSource, source), eq(pluginMiniAppPermissions.enabled, 0)))
                 .all();
-            disabled = new Set(rows.map(({ permission }) => currentMiniAppPermissionId(permission)));
-            this.disabledMiniAppPermissions.set(key, disabled);
+            for (const { permission } of legacy) {
+                grants.legacyDenied.add(currentMiniAppPermissionId(permission));
+            }
+            this.miniAppGrants.set(key, grants);
         }
-        return disabled;
+        return grants;
     }
 }
 function assertScope(scope) {
@@ -355,6 +429,9 @@ function assertSnapshot(value) {
 }
 function miniAppPermissionKey(pluginId, source) {
     return `${source}\0${pluginId}`;
+}
+function miniAppGrantKey(permission, resource) {
+    return `${permission}\0${resource}`;
 }
 function assertPermissionPluginId(value) {
     if (!value.trim() || value.length > 256) {

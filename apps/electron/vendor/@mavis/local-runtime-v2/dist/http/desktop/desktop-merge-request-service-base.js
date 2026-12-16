@@ -33,5 +33,6 @@ export class DesktopMergeRequestServiceBase extends DesktopPendingContractsBase 
     revokeMergeRequestApproval = () => this.unimplementedGeneratedMethod('revokeMergeRequestApproval');
     getGitHubStar = () => this.unimplementedGeneratedMethod('getGitHubStar');
     addGitHubStar = () => this.unimplementedGeneratedMethod('addGitHubStar');
+    getMergeRequestUpload = () => this.unimplementedGeneratedMethod('getMergeRequestUpload');
 }
 //# sourceMappingURL=desktop-merge-request-service-base.js.map

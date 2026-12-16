@@ -124,6 +124,7 @@ export class HttpOAuthClient {
         throw new OAuthProtocolError('expired_token', 'The OAuth device authorization expired.');
     }
     async refreshToken(refreshToken) {
+        // A caller may stop waiting, but aborting here can discard the only copy of a rotated RT.
         const body = await this.postForm(this.options.tokenEndpoint, {
             grant_type: 'refresh_token',
             refresh_token: refreshToken,

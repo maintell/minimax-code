@@ -1,4 +1,4 @@
-import { isComputerUseOsSupported, createComputerUseClient, discoverComponent } from "@mavis/computer-use";
+import { isComputerUseOsSupported, sanitizeComponentDiagnosticEntry, createComputerUseClient, discoverComponent } from "@mavis/computer-use";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { shell } from "electron";
@@ -28,11 +28,36 @@ function failureCode(error) {
     }
     return 'unknown';
 }
-function logUnavailable(operation, errorCode, causeCode) {
+const DIAGNOSTIC_STAGES = new Set(['packaged_source', 'staging_copy', 'installed_copy']);
+function failureDetails(error) {
+    const syscall = error?.syscall;
+    const rawDetails = error?.details;
+    const details = rawDetails && typeof rawDetails === 'object'
+        ? rawDetails
+        : undefined;
+    const stage = typeof details?.stage === 'string' && DIAGNOSTIC_STAGES.has(details.stage)
+        ? details.stage
+        : undefined;
+    const reason = typeof details?.reason === 'string' && /^[a-z][a-z0-9_]{0,63}$/.test(details.reason)
+        ? details.reason
+        : undefined;
+    const entry = sanitizeComponentDiagnosticEntry(details?.entry);
+    return {
+        ...(typeof syscall === 'string' && /^[A-Za-z0-9_]{1,64}$/.test(syscall) ? { syscall } : {}),
+        ...(stage ? { stage } : {}),
+        ...(reason ? { reason } : {}),
+        ...(entry ? { entry } : {}),
+    };
+}
+function logUnavailable(operation, errorCode, details = {}) {
     logger.warn('computer_use_permission_unavailable', {
         operation,
         errorCode,
-        ...(causeCode ? { causeCode } : {}),
+        ...(details.causeCode ? { causeCode: details.causeCode } : {}),
+        ...(details.syscall ? { syscall: details.syscall } : {}),
+        ...(details.stage ? { stage: details.stage } : {}),
+        ...(details.reason ? { reason: details.reason } : {}),
+        ...(details.entry ? { entry: details.entry } : {}),
     });
 }
 function dataDir() {
@@ -59,7 +84,7 @@ function snapshot(status, operation) {
         const causeCode = typeof status.causeCode === 'string' && /^[A-Za-z0-9_]{1,64}$/.test(status.causeCode)
             ? status.causeCode
             : undefined;
-        logUnavailable(operation, failureCode({ code: status.code ?? fallback }), causeCode);
+        logUnavailable(operation, failureCode({ code: status.code ?? fallback }), { causeCode });
         return unavailable();
     }
     if (process.platform === 'win32') {
@@ -79,12 +104,28 @@ function snapshot(status, operation) {
         captureReady: status.granted,
     };
 }
+function logRepaired(operation, record) {
+    const entry = sanitizeComponentDiagnosticEntry(record.entry);
+    logger.warn('computer_use_component_repaired', {
+        operation,
+        stage: record.stage,
+        errorCode: failureCode({ code: record.errorCode }),
+        ...(record.reason && /^[a-z][a-z0-9_]{0,63}$/.test(record.reason)
+            ? { reason: record.reason }
+            : {}),
+        ...(entry ? { entry } : {}),
+        durationMs: typeof record.durationMs === 'number' && Number.isFinite(record.durationMs)
+            ? Math.max(0, Math.round(record.durationMs))
+            : 0,
+    });
+}
 /** User-initiated setup only. These clients never acquire a control session. */
 async function inspect(request) {
     const profileDataDir = dataDir();
+    const operation = request ? 'request' : 'status';
     const client = createComputerUseClient({
         dataDir: profileDataDir,
-        ...(await prepareDesktopComputerUseComponent(profileDataDir)),
+        ...(await prepareDesktopComputerUseComponent(profileDataDir, (record) => logRepaired(operation, record))),
         ownerId: `desktop-permission-${randomUUID()}`,
         sdkRuntimeDirectory: __dirname,
     });
@@ -104,7 +145,7 @@ export async function getComputerUsePermissionStatus() {
         return snapshot(await inspect(false), 'status');
     }
     catch (error) {
-        logUnavailable('status', failureCode(error));
+        logUnavailable('status', failureCode(error), failureDetails(error));
         return unavailable();
     }
 }
@@ -124,7 +165,7 @@ export async function requestComputerUsePermission(kind) {
         };
     }
     catch (error) {
-        logUnavailable('request', failureCode(error));
+        logUnavailable('request', failureCode(error), failureDetails(error));
         return {
             status: 'unavailable',
             message: 'MiniMax Computer Use is unavailable. Install a trusted matching component and try again.',
@@ -135,7 +176,7 @@ export async function getVerifiedComputerUseAppBundle() {
     if (process.platform !== 'darwin')
         return undefined;
     const profileDataDir = dataDir();
-    const options = await prepareDesktopComputerUseComponent(profileDataDir);
+    const options = await prepareDesktopComputerUseComponent(profileDataDir, (record) => logRepaired('bundle', record));
     const component = options.resolveComponent
         ? await options.resolveComponent()
         : await discoverComponent({ dataDir: profileDataDir, ...options });

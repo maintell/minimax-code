@@ -83,8 +83,15 @@ export function shadowHostExitReason(code) {
     }
 }
 /** Host `launch` error codes mapped to fallback reasons. */
-export function shadowLaunchFailureReason(code) {
+export function shadowLaunchFailureReason(code, message) {
     // The host's signer did not sign the driver: a packaging fact, not something a retry fixes.
-    return code === 'untrusted_target' ? 'shadow_driver_untrusted' : 'shadow_launch_failed';
+    if (code === 'untrusted_target')
+        return 'shadow_driver_untrusted';
+    // Exhausted launch retries while the child session still had no signed-in user (LogonUI prompt).
+    if (code === 'session_not_ready' &&
+        typeof message === 'string' &&
+        message.includes('unauthenticated'))
+        return 'shadow_credentials_required';
+    return 'shadow_launch_failed';
 }
 //# sourceMappingURL=protocol.js.map

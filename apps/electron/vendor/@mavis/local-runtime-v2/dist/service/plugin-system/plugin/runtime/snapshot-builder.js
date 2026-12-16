@@ -4,6 +4,7 @@ import { McpNameRegistry, configuredMcpNameKey, pluginMcpNameKey } from '@mavis/
 import { buildPluginSkillRuntimeName, LOCAL_PLUGIN_MARKETPLACE, OFFICIAL_PLUGIN_MARKETPLACE, pluginIdKey, samePluginId, } from '@mavis/shared';
 import { hostWithholdsMiniApp } from '../package/miniapp/engines.js';
 import { hasSupportedCapability } from '../package/package-readers.js';
+import { defaultBuiltinHostSkillResolver, isBuiltinOwnedOfficialHostBinding, isComputerUseHostCapability, } from './wire/builtin-host-skills.js';
 /** Plugin manifest names as config deny-lists match them: trimmed, NFKC, lowercased. */
 export function normalizedPluginNames(names) {
     return new Set((names ?? []).map(normalizePluginName));
@@ -14,6 +15,12 @@ export function snapshotBuilderPolicy(forbiddenPluginNames, options) {
         forbiddenPluginNames,
         ...(options.onlyOfficialPlugins ? { onlyOfficialPlugins: true } : {}),
         ...(options.miniAppHostVersion ? { hostVersion: options.miniAppHostVersion } : {}),
+        ...(options.computerUseSupported === undefined
+            ? {}
+            : { computerUseSupported: options.computerUseSupported }),
+        ...(options.resolveBuiltinHostSkill
+            ? { resolveBuiltinHostSkill: options.resolveBuiltinHostSkill }
+            : {}),
     };
 }
 /**
@@ -278,6 +285,72 @@ export function withholdsMiniAppForHost(plugin, hostVersion) {
  * Withholds the Mini App and the MCP servers it would have served when the Host is too old.
  * The package stays installed and listed; the diagnostic is the only trace.
  */
+/**
+ * Applies host platform support gates and replaces OFFICIAL Host Capability Skills
+ * (browser.use@1, computer.use@1) with the Host's built-in Skill assets. Missing
+ * built-in assets fail closed by withholding the Skill and its Host Binding.
+ */
+function prepareOfficialHostCapabilities(plugin, options, diagnostics) {
+    const gated = options.computerUseSupported === false ? withholdOfficialComputerUse(plugin) : plugin;
+    return overrideOfficialHostSkills(gated, options, diagnostics);
+}
+function isComputerUseV1Binding(binding) {
+    return isComputerUseHostCapability(binding.hostCapability);
+}
+function withholdOfficialComputerUse(plugin) {
+    const cuBindings = (plugin.hostBindings ?? []).filter(isComputerUseV1Binding);
+    const withheldSkills = new Set(cuBindings.flatMap((binding) => binding.requiredSkills));
+    return {
+        ...plugin,
+        ...(plugin.hostCapabilities
+            ? {
+                hostCapabilities: plugin.hostCapabilities.filter((capability) => capability !== 'computer-use'),
+            }
+            : {}),
+        ...(plugin.hostBindings
+            ? {
+                hostBindings: plugin.hostBindings.filter((binding) => !isComputerUseV1Binding(binding)),
+            }
+            : {}),
+        skills: plugin.skills.filter((skill) => !withheldSkills.has(skill.name)),
+    };
+}
+function overrideOfficialHostSkills(plugin, options, diagnostics) {
+    const bindings = (plugin.hostBindings ?? []).filter((binding) => isBuiltinOwnedOfficialHostBinding(plugin.name, binding.hostCapability));
+    if (bindings.length === 0)
+        return plugin;
+    const resolver = options.resolveBuiltinHostSkill ?? defaultBuiltinHostSkillResolver;
+    const capabilityBySkill = new Map();
+    for (const binding of bindings) {
+        for (const required of binding.requiredSkills) {
+            if (!capabilityBySkill.has(required))
+                capabilityBySkill.set(required, binding.hostCapability);
+        }
+    }
+    const skills = plugin.skills.flatMap((skill) => {
+        const capability = capabilityBySkill.get(skill.name);
+        if (!capability)
+            return [skill];
+        const override = resolver(capability, skill.name, plugin.name);
+        if (!override) {
+            diagnostics.push(freeze({
+                code: 'BUILTIN_HOST_SKILL_UNAVAILABLE',
+                pluginName: plugin.name,
+                capabilityName: skill.name,
+            }));
+            return [];
+        }
+        return [
+            {
+                ...skill,
+                description: override.description,
+                content: override.content,
+                skillFilePath: override.location,
+            },
+        ];
+    });
+    return { ...plugin, skills };
+}
 function gateMiniAppEngines(plugin, options, diagnostics) {
     if (!withholdsMiniAppForHost(plugin, options.hostVersion))
         return plugin;
@@ -295,7 +368,7 @@ function appendOfficialPackages(packages, state, options) {
             state.diagnostics.push({ code: 'FORBIDDEN_BY_CONFIG', pluginName: entry.plugin.name });
             continue;
         }
-        const plugin = gateMiniAppEngines(entry.plugin, options, state.diagnostics);
+        const plugin = prepareOfficialHostCapabilities(gateMiniAppEngines(entry.plugin, options, state.diagnostics), options, state.diagnostics);
         const accepted = acceptPackageCapabilities({
             plugin,
             packageContentDigest: entry.contentDigest,

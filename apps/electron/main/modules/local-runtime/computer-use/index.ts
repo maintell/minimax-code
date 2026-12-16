@@ -18,7 +18,7 @@ import { getCategoryLogger } from "../../../utils/logger";
 const logger = getCategoryLogger('main', 'computer-use');
 import { setComputerUseActive } from "../../power";
 import { readCuaDisplays } from "./cua-displays";
-import { CUA_LANGUAGE_ENV, cuaUtilityReadyTimeoutMs } from "./shadow-desktop-policy";
+import { CUA_LANGUAGE_ENV, cuaUtilityReadyTimeoutMs, resolveShadowDesktopSize } from "./shadow-desktop-policy";
 import { restoreShadowDesktopRegistry, announceShadowDesktopSetup } from "./shadow-desktop-setup";
 let cuaStartPromise = null;
 let cuaRuntimePort = null;
@@ -26,6 +26,7 @@ let cuaControlPort = null;
 let cuaChild = null;
 let cuaGeneration = 0;
 let cuaActiveRequestCount = 0;
+let shadowTelemetrySink;
 const CUA_SHADOW_REQUEST_TIMEOUT_MS = 5000;
 const shadowRequests = new Map();
 function settleShadowRequests(generation) {
@@ -77,6 +78,7 @@ if (process.platform === 'win32')
         release: (sessionId) => requestCuaShadow('release', sessionId),
         rearm: () => requestCuaShadow('rearm'),
         hold: (sessionId) => requestCuaShadow('hold', sessionId),
+        fallbackReason: () => requestCuaShadow('fallback-reason'),
     });
 const windowHandoff = new CuaWindowHandoff(async () => {
     const { getMainWindow } = await import('../../../windows/mainWindow');
@@ -94,10 +96,15 @@ const desktopOverlay = new CuaDesktopOverlay((turn) => windowHandoff.stop(turn, 
     if (!response.ok || (await response.json()).success !== true)
         throw new Error('computer_conversation_abort_failed');
 }));
+const drainingCuaChildren = new Set();
+let forceKilledCuaChildren = new WeakSet();
 export function resetComputerUseRuntimeForTests() {
     clearCuaUtilityState();
+    drainingCuaChildren.clear();
+    forceKilledCuaChildren = new WeakSet();
     cuaStartPromise = null;
     cuaGeneration = 0;
+    shadowTelemetrySink = undefined;
 }
 export function releaseComputerUseLease(sessionId) {
     cuaChild?.postMessage({ type: 'cua-release', ...(sessionId ? { sessionId } : {}) });
@@ -133,6 +140,8 @@ export function attachPendingComputerUseChannel(host) {
 }
 /** Lazily starts the sibling CUA utility after an explicit Computer Use opt-in. */
 export async function ensureComputerUseUtilityStarted(host) {
+    if (host.onShadowTelemetry)
+        shadowTelemetrySink = host.onShadowTelemetry;
     try {
         await ensureCuaUtilityStarted(host.isEnglishLocale?.() ?? true);
         if (cuaRuntimePort &&
@@ -150,24 +159,91 @@ export async function ensureComputerUseUtilityStarted(host) {
 }
 /** Upper bound for a quit/stop to let the bridge release its desktop lock. */
 const CUA_SHUTDOWN_WAIT_MS = 5000;
+/** Bounded wait after force-killing a stuck CUA utility so app.asar handles release before NSIS handoff. */
+const CUA_KILL_CONFIRM_TIMEOUT_MS = 1500;
 /**
  * Asks the bridge to drain and waits a bounded time for it to exit, so a normal quit
- * releases the desktop lock before the host process ends. A slower drain keeps running;
- * a later Computer Use owner reclaims the lock once this host has exited.
+ * releases the desktop lock before the host process ends. Non-quit stops keep a slow
+ * drain running; app-quit stops opt into `forceKillOnTimeout` so an update installer
+ * does not hit a locked app.asar.
  */
-export async function stopComputerUseUtility() {
-    const child = clearCuaUtilityState();
-    if (!child)
-        return;
-    const exited = await new Promise((resolve) => {
-        const timer = setTimeout(() => resolve(false), CUA_SHUTDOWN_WAIT_MS);
-        child.once('exit', () => {
+function waitForDrainingCuaChildren(targets, timeoutMs) {
+    const alive = targets.filter((candidate) => drainingCuaChildren.has(candidate));
+    if (alive.length === 0)
+        return Promise.resolve(true);
+    return new Promise((resolve) => {
+        let settled = false;
+        const listeners = new Map();
+        const cleanup = (outcome) => {
+            if (settled)
+                return;
+            settled = true;
             clearTimeout(timer);
-            resolve(true);
-        });
+            for (const [candidate, onExit] of listeners) {
+                candidate.removeListener('exit', onExit);
+                candidate.removeListener('error', onExit);
+            }
+            listeners.clear();
+            resolve(outcome);
+        };
+        const timer = setTimeout(() => cleanup(false), timeoutMs);
+        const checkDone = () => {
+            if (alive.every((candidate) => !drainingCuaChildren.has(candidate))) {
+                cleanup(true);
+            }
+        };
+        for (const candidate of alive) {
+            const onExit = () => {
+                drainingCuaChildren.delete(candidate);
+                checkDone();
+            };
+            listeners.set(candidate, onExit);
+            candidate.once('exit', onExit);
+            candidate.once('error', onExit);
+        }
+        checkDone();
     });
-    if (!exited)
+}
+export async function stopComputerUseUtility(options) {
+    const detachedNow = clearCuaUtilityState();
+    const candidates = options?.forceKillOnTimeout
+        ? [...drainingCuaChildren].filter((candidate) => !forceKilledCuaChildren.has(candidate))
+        : detachedNow
+            ? [detachedNow]
+            : [];
+    if (candidates.length === 0)
+        return;
+    // Give newly detached children their graceful drain window; children already
+    // left draining by an earlier non-quit stop (logout / data-dir relocation)
+    // have already consumed their graceful window and can be killed immediately on quit.
+    const needsGracefulWait = detachedNow !== null || !options?.forceKillOnTimeout;
+    if (needsGracefulWait) {
+        const exited = await waitForDrainingCuaChildren(candidates, CUA_SHUTDOWN_WAIT_MS);
+        if (exited)
+            return;
+    }
+    if (!options?.forceKillOnTimeout) {
         logger.warn(`[CuaUtility] shutdown still draining after ${CUA_SHUTDOWN_WAIT_MS}ms; continuing host stop`);
+        return;
+    }
+    const remaining = candidates.filter((candidate) => drainingCuaChildren.has(candidate));
+    if (remaining.length === 0)
+        return;
+    logger.warn(`[CuaUtility] shutdown still draining; force-killing ${remaining.length} utility process(es)`);
+    const killedExit = waitForDrainingCuaChildren(remaining, CUA_KILL_CONFIRM_TIMEOUT_MS);
+    for (const candidate of remaining) {
+        forceKilledCuaChildren.add(candidate);
+        try {
+            candidate.kill?.();
+        }
+        catch {
+            logger.warn('[CuaUtility] kill of utility process failed');
+        }
+    }
+    const confirmed = await killedExit;
+    if (!confirmed) {
+        logger.warn(`[CuaUtility] utility process exit still unconfirmed ${CUA_KILL_CONFIRM_TIMEOUT_MS}ms after kill`);
+    }
 }
 /** Keeps startup reclaim off the first-window critical path. */
 const CUA_STARTUP_RECLAIM_DELAY_MS = 5000;
@@ -213,6 +289,8 @@ function clearCuaUtilityState() {
     cuaRuntimePort = null;
     const child = cuaChild;
     cuaChild = null;
+    if (child)
+        drainingCuaChildren.add(child);
     try {
         // The bridge retains its owned daemon and desktop lock until native work drains.
         cuaControlPort?.postMessage({ type: 'cua-shutdown' });
@@ -338,6 +416,7 @@ async function ensureCuaUtilityStarted(english) {
                 exitCode: typeof detail === 'number' ? detail : undefined,
                 error: detail instanceof Error ? detail.message : undefined,
             });
+            drainingCuaChildren.delete(child);
             flushOutput();
             if (cuaChild !== child)
                 return;
@@ -368,7 +447,18 @@ async function ensureCuaUtilityStarted(english) {
             });
             child.on('message', (message) => {
                 const controlMessage = message;
-                if (!controlMessage || controlMessage.generation !== generation || cuaChild !== child)
+                if (!controlMessage || controlMessage.generation !== generation)
+                    return;
+                if (controlMessage.type === 'cua-shadow-telemetry') {
+                    try {
+                        shadowTelemetrySink?.(controlMessage.telemetry);
+                    }
+                    catch {
+                        /* Telemetry must never disrupt CUA control messages. */
+                    }
+                    return;
+                }
+                if (cuaChild !== child)
                     return;
                 if ((controlMessage.type === 'cua-operation' ||
                     controlMessage.type === 'cua-operation-finished') &&
@@ -417,8 +507,17 @@ async function ensureCuaUtilityStarted(english) {
                 }
             });
         });
+        let shadowSize;
+        if (process.platform === 'win32') {
+            try {
+                shadowSize = resolveShadowDesktopSize(electron.screen.getPrimaryDisplay());
+            }
+            catch {
+                shadowSize = undefined;
+            }
+        }
         try {
-            child.postMessage({ type: 'cua-connect', generation }, [channel.port1]);
+            child.postMessage({ type: 'cua-connect', generation, ...(shadowSize ? { shadowSize } : {}) }, [channel.port1]);
         }
         catch (error) {
             flushOutput();

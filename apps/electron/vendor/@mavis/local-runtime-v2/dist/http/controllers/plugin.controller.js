@@ -2,7 +2,7 @@
 // Regeneration never overwrites an existing controller file.
 import {} from '@mavis/thrift-gen/generated/desktop-service/types';
 import { PluginControllerBase } from '../generated/plugin-controller-base.gen.js';
-import { AppError, NotImplementedError, toErrorBody } from '../errors.js';
+import { ACCOUNT_ON_HOLD_ERROR_KEY, AppError, NotImplementedError, toErrorBody, } from '../errors.js';
 import { PluginDesktopFacadeError, PluginSystemCloudTransportError, PluginSystemError, } from '../../service/plugin-system/index.js';
 export class PluginController extends PluginControllerBase {
     pluginSystem;
@@ -100,7 +100,8 @@ const unimplementedPluginSystem = {
     removePluginMarketplace: () => Promise.reject(new NotImplementedError('removePluginMarketplace')),
 };
 export const pluginController = new PluginController();
-async function mapPluginFacadeError(operation) {
+/** @internal Exported only for focused tests. */
+export async function mapPluginFacadeError(operation) {
     try {
         return await operation();
     }
@@ -109,19 +110,31 @@ async function mapPluginFacadeError(operation) {
             const mapped = FACADE_ERRORS.get(error.code);
             throw new AppError(mapped?.status ?? 400, error.code, mapped?.message ?? 'Invalid Plugin request');
         }
-        if (error instanceof PluginSystemCloudTransportError) {
-            if (error.code === 'AUTH_REQUIRED') {
-                throw new AppError(401, error.code, 'Login is required');
-            }
-            if (error.code === 'REQUEST_INVALID') {
-                throw new AppError(400, error.code, 'Invalid Plugin request');
-            }
-            throw new AppError(502, 'PLUGIN_CLOUD_UNAVAILABLE', 'Plugin Cloud service is unavailable');
-        }
+        if (error instanceof PluginSystemCloudTransportError)
+            throw cloudTransportAppError(error);
         if (!(error instanceof PluginSystemError))
             throw error;
         throwPluginSystemError(error);
     }
+}
+function cloudTransportAppError(error) {
+    if (error.code === 'AUTH_REQUIRED')
+        return new AppError(401, error.code, 'Login is required');
+    if (error.code === 'REQUEST_INVALID') {
+        return new AppError(400, error.code, 'Invalid Plugin request');
+    }
+    if (error.code === ACCOUNT_ON_HOLD_ERROR_KEY) {
+        // 账号封控不是云端不可用：重新登录解决不了，重试也会被拒。
+        // 落到 502 会让界面显示「Plugin Cloud service is unavailable」。
+        return new AppError(400, ACCOUNT_ON_HOLD_ERROR_KEY, error.message);
+    }
+    // archon_biz answers an official Plugin this client cannot get (unknown,
+    // delisted, or below its Desktop version minimum) with a business 404.
+    // Keep it distinct from an unreachable Cloud so the UI can explain it.
+    if (error.code === 'BUSINESS_ERROR' && error.business?.statusCode === 404) {
+        return new AppError(404, 'PLUGIN_NOT_FOUND', 'Plugin not found');
+    }
+    return new AppError(502, 'PLUGIN_CLOUD_UNAVAILABLE', 'Plugin Cloud service is unavailable');
 }
 const FACADE_ERRORS = new Map([
     ['PLUGIN_NOT_FOUND', { status: 404, message: 'Plugin not found' }],

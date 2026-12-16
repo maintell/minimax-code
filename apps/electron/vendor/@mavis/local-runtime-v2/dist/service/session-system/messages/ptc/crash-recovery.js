@@ -223,12 +223,14 @@ function collectPtcDetails(messages, parentIds) {
         const children = [...(childrenByParent.get(parentId)?.values() ?? [])].map(toRecoveredPtcChild);
         const childCalls = children.map((child) => child.record);
         const retainedFacts = children.flatMap((child) => child.retainedFacts);
+        const taskOutputReads = children.flatMap((child) => child.taskOutputReads);
         return [
             parentId,
             {
                 version: 1,
                 child_calls: childCalls,
                 retained_facts: retainedFacts,
+                ...(taskOutputReads.length > 0 ? { task_output_reads: taskOutputReads } : {}),
             },
         ];
     }));
@@ -337,6 +339,7 @@ function toRecoveredPtcChild(call) {
                     { kind: 'outcome_unknown', child_tool_call_id: record.child_tool_call_id },
                 ]
                 : retainedFacts,
+            taskOutputReads: (terminal.task_output_reads ?? []).map((read) => ({ ...read })),
         };
     }
     const record = fallbackPtcChildRecord(call);
@@ -345,6 +348,7 @@ function toRecoveredPtcChild(call) {
         retainedFacts: record.status === 'unknown'
             ? [{ kind: 'outcome_unknown', child_tool_call_id: record.child_tool_call_id }]
             : [],
+        taskOutputReads: [],
     };
 }
 function trustedPtcChildDetails(call) {

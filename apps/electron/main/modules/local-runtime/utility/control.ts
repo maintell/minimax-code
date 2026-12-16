@@ -120,6 +120,13 @@ function hasMessageKeys(value, required, optional = []) {
     return (hasOnlyKeys(value, [...required, ...optional]) &&
         required.every((key) => Object.prototype.hasOwnProperty.call(value, key)));
 }
+export function isSafeMiniAppPluginId(value) {
+    return (typeof value === 'string' &&
+        value.length > 0 &&
+        value.length <= 256 &&
+        value.trim() === value &&
+        !/[\u0000-\u001f\u007f]/u.test(value));
+}
 export function isSafeBrokerRequestId(value) {
     return typeof value === 'string' && SAFE_REQUEST_ID.test(value);
 }
@@ -313,6 +320,10 @@ function isUtilityAdvisorPolicy(value) {
 function isUtilityBunnyPolicy(value) {
     return isRecord(value) && !Array.isArray(value);
 }
+/** Same lenient envelope check as the Bunny policy; Main parses fields. */
+function isUtilityAccountHoldPolicy(value) {
+    return isRecord(value) && !Array.isArray(value);
+}
 function isUtilityToolResultCompactionConfig(value) {
     if (value === undefined)
         return true;
@@ -351,15 +362,18 @@ export function isUtilityControlMessage(value) {
                 'routingContext',
                 'evalCapture',
                 'contextWindowUsageEnabled',
+                'locale',
                 'toolResultCompactionConfig',
                 'bunnyContextConfig',
                 'runawayGuardConfig',
+                'accountHoldPolicy',
                 'promptSuggestionPolicy',
                 'advisorPolicy',
                 'bunnyPolicy',
                 'startupExecutionPolicy',
                 'collectionPolicy',
                 'computerUseGeneration',
+                'workspaceEvalTurnCaptures',
             ]) &&
                 typeof value.dataDir === 'string' &&
                 value.dataDir.length > 0 &&
@@ -384,6 +398,8 @@ export function isUtilityControlMessage(value) {
                 isUtilityBunnyContextConfig(value.bunnyContextConfig) &&
                 (value.runawayGuardConfig === undefined ||
                     isUtilityRunawayGuardConfig(value.runawayGuardConfig)) &&
+                (value.accountHoldPolicy === undefined ||
+                    isUtilityAccountHoldPolicy(value.accountHoldPolicy)) &&
                 (value.promptSuggestionPolicy === undefined ||
                     isUtilityPromptSuggestionPolicy(value.promptSuggestionPolicy)) &&
                 (value.advisorPolicy === undefined || isUtilityAdvisorPolicy(value.advisorPolicy)) &&
@@ -391,8 +407,11 @@ export function isUtilityControlMessage(value) {
                 (value.collectionPolicy === undefined || isCollectionPolicy(value.collectionPolicy)) &&
                 (value.contextWindowUsageEnabled === undefined ||
                     typeof value.contextWindowUsageEnabled === 'boolean') &&
+                (value.locale === undefined || value.locale === 'en' || value.locale === 'zh') &&
                 (value.computerUseGeneration === undefined ||
-                    isPositiveSafeInteger(value.computerUseGeneration)));
+                    isPositiveSafeInteger(value.computerUseGeneration)) &&
+                (value.workspaceEvalTurnCaptures === undefined ||
+                    typeof value.workspaceEvalTurnCaptures === 'boolean'));
         case 'runtime-auth-context':
             return (hasMessageKeys(value, ['type', 'requestId'], ['authContext']) &&
                 isSafeBrokerRequestId(value.requestId) &&
@@ -405,10 +424,15 @@ export function isUtilityControlMessage(value) {
                 (value.app_instance_id === undefined || isSafeAppInstanceId(value.app_instance_id)));
         case 'runtime-context-window-usage':
             return hasMessageKeys(value, ['type', 'enabled']) && typeof value.enabled === 'boolean';
+        case 'runtime-locale':
+            return (hasMessageKeys(value, ['type', 'locale']) &&
+                (value.locale === 'en' || value.locale === 'zh'));
         case 'runtime-computer-use-connect':
             return (hasMessageKeys(value, ['type', 'generation']) && isPositiveSafeInteger(value.generation));
         case 'runtime-runaway-guard-config':
             return hasMessageKeys(value, ['type', 'config']) && isUtilityRunawayGuardConfig(value.config);
+        case 'runtime-account-hold-policy':
+            return hasMessageKeys(value, ['type', 'policy']) && isUtilityAccountHoldPolicy(value.policy);
         case 'runtime-prompt-suggestion-policy':
             return (hasMessageKeys(value, ['type', 'policy']) && isUtilityPromptSuggestionPolicy(value.policy));
         case 'runtime-advisor-policy':
@@ -484,6 +508,7 @@ export function isUtilityStatusMessage(value) {
         return false;
     switch (value.type) {
         case 'runtime-ready':
+        case 'runtime-dev-reload-ready':
         case 'runtime-drained':
             return hasMessageKeys(value, ['type']);
         case 'runtime-health':
@@ -505,6 +530,9 @@ export function isUtilityStatusMessage(value) {
             return isWorkspaceIndexingObservationMessage(value);
         case 'runtime-miniapp-creation-observation':
             return isMiniAppCreationObservationMessage(value);
+        case 'runtime-miniapp-permissions-changed':
+            return (hasMessageKeys(value, ['type'], ['pluginId']) &&
+                (value.pluginId === undefined || isSafeMiniAppPluginId(value.pluginId)));
         case 'runtime-power-demand':
         case 'runtime-agent-shell-discovery':
             return hasMessageKeys(value, ['type', 'active']) && typeof value.active === 'boolean';
@@ -565,6 +593,8 @@ export let BROWSER_BROKER_ACTIONS = [
     'inspect_editable_targets',
     /** One page op of a Browser program (internal, never a model action). */
     'program_op',
+    'bind_handoff',
+    'finish_handoff',
 ];
 const BROWSER_ACTIONS = new Set(BROWSER_BROKER_ACTIONS);
 export function isBrowserBrokerAction(value) {
@@ -579,11 +609,14 @@ export function isBrowserBrokerRequestMessage(value) {
         return false;
     if (!isRecord(value.context) || Array.isArray(value.context))
         return false;
-    if (!hasMessageKeys(value.context, ['sessionId', 'turnId'], ['toolCallId', 'browserAssets', 'ephemeral'])) {
+    if (!hasMessageKeys(value.context, ['sessionId', 'turnId'], ['toolCallId', 'browserAssets', 'ephemeral', 'bunnyBrowserHandoff'])) {
         return false;
     }
     if (value.context.ephemeral !== undefined && value.context.ephemeral !== true)
         return false;
+    if (value.context.bunnyBrowserHandoff !== undefined && value.context.bunnyBrowserHandoff !== true) {
+        return false;
+    }
     if (typeof value.context.sessionId !== 'string' || value.context.sessionId.length === 0) {
         return false;
     }

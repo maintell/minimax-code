@@ -45,7 +45,6 @@ export class LocalEvalReporterFactory {
     inFlightStepsChars = 0;
     snapshotFailures = 0;
     snapshotCooldownUntilMs = 0;
-    clioDeferUntilMs = 0;
     /** Set when a bounded flush ran out: the process is exiting and retries stop. */
     retriesStopped = false;
     runtimeEvents;
@@ -152,10 +151,6 @@ export class LocalEvalReporterFactory {
     isSnapshotCoolingDown() {
         return this.nowMs() < this.snapshotCooldownUntilMs;
     }
-    shouldDeferClioFlush() {
-        const now = this.nowMs();
-        return now < this.snapshotCooldownUntilMs || now < this.clioDeferUntilMs;
-    }
     reportRuntimeEvent(sessionId, input) {
         if (!this.isEnabled())
             return 'skipped_disabled';
@@ -243,18 +238,13 @@ export class LocalEvalReporterFactory {
                 trajectoryId: input.trajectoryId,
                 captureOrigin: input.captureOrigin,
                 steps: input.steps,
+                sessionMetadata: input.sessionMetadata,
             }),
             sessionId: input.sessionId,
             options: this.options,
             fetchImpl: this.fetchImpl,
             accessToken,
         });
-        if (outcome.status === 'reported') {
-            this.clioDeferUntilMs = 0;
-        }
-        else if (isRetryableTransportClioFailure(outcome)) {
-            this.clioDeferUntilMs = Math.max(this.clioDeferUntilMs, this.nowMs() + SNAPSHOT_COOLDOWN_INITIAL_MS);
-        }
         return outcome;
     }
     drainRuntimeEvents(sessionId, reporter) {
@@ -550,9 +540,6 @@ export class LocalEvalReporterFactory {
  * a while (a refreshed token whose profile is still being fetched), so compare what both
  * know: the account, else the sign-in, else the token.
  */
-function isRetryableTransportClioFailure(outcome) {
-    return (outcome.status === 'failed' && outcome.retryable && outcome.reason.startsWith('transport:'));
-}
 function sameAccount(a, b) {
     if (a.account && b.account)
         return a.account === b.account;

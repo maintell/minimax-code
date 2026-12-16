@@ -19,6 +19,10 @@ export function createLocalModelResolver(input) {
             return { minimax_api, custom_provider, minimaxModelSource };
         },
         authContextGetter: input.authContextGetter,
+        ...(input.accountHold ? { accountHold: input.accountHold } : {}),
+        ...(input.registerAccountHoldSender
+            ? { registerAccountHoldSender: input.registerAccountHoldSender }
+            : {}),
         routingContextGetter: input.routingContextGetter,
         providerAuthGetter: (provider) => {
             const authStorage = AuthStorage.create(join(input.configGetter().dataDir, 'codex-auth.json'));
@@ -27,7 +31,6 @@ export function createLocalModelResolver(input) {
         fetchImpl: input.fetchImpl,
     });
 }
-/** Build the `LocalGreetingSystemReminderSender` from host closures. */
 export function createLocalGreetingSystemReminderSender(host, runtimeConversation) {
     return new LocalGreetingSystemReminderSender({
         getSessionById: (sessionId) => host.getSessionById(sessionId),

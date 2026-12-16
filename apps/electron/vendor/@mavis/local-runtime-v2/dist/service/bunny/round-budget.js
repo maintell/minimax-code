@@ -1,6 +1,6 @@
 import { isTurnClosedByTerminatingTools } from '@mavis/agent-core/tools';
 import { readSendToUserDelivery } from '@mavis/agent-tools/send-to-user';
-import { REVIEW_CONCLUDED_WITHOUT_DELIVERY_FOLLOW_UP, reviewRoundBudgetReminder, roundBudgetRefusal, roundBudgetReminder, } from '../coordinator-text/index.js';
+import { resolveReviewConcludedWithoutDeliveryFollowUp, reviewRoundBudgetReminder, roundBudgetRefusal, roundBudgetReminder, } from '../coordinator-text/index.js';
 import { BUNNY_AGENT_NAME } from './contracts.js';
 /**
  * Bunny turn round budget.
@@ -368,7 +368,7 @@ async function maybeAskConcludedDelivery(state, event, reviewRound, ctx) {
         return;
     event.agent.followUp({
         role: 'user',
-        content: [{ type: 'text', text: REVIEW_CONCLUDED_WITHOUT_DELIVERY_FOLLOW_UP }],
+        content: [{ type: 'text', text: resolveReviewConcludedWithoutDeliveryFollowUp() }],
         timestamp: Date.now(),
     });
     // Marked only once the ask is queued: a throw leaves the next exiting step free to ask again.

@@ -1,5 +1,6 @@
 import { ConversationTurnRejectedError, } from '@mavis/conversation-contract';
 import { isOwnedQuestionnaireRequest } from './owned-action-lifecycle.js';
+import { reportStartedTurn } from '../../session-system/index.js';
 /**
  * Only ordinary ask_user replies degrade when the Turn resumed without
  * consuming the questionnaire (post-steer race). Goal, plan and consent modes
@@ -20,7 +21,7 @@ export function canQueueReplyBehindActiveTurn(record, err) {
  */
 export async function queueReplyBehindActiveTurn(conversation, record, message) {
     try {
-        await conversation.ingress.submit({
+        const accepted = await conversation.ingress.submit({
             sessionId: record.sessionId,
             source: 'questionnaire',
             allowQueue: true,
@@ -29,6 +30,7 @@ export async function queueReplyBehindActiveTurn(conversation, record, message) 
             dedupeKey: `questionnaire-reply:${record.requestId}`,
             message,
         });
+        reportStartedTurn(record.sessionId, accepted?.turnId);
     }
     catch (err) {
         if (err instanceof ConversationTurnRejectedError && err.reason === 'duplicate') {

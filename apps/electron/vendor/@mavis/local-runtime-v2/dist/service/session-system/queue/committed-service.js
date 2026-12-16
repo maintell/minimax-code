@@ -24,8 +24,17 @@ export class CommittedQueueService {
     get(sessionId, itemId) {
         return this.consume(this.options.queue.get(sessionId, itemId));
     }
-    enqueue(input) {
-        return this.consume(this.options.queue.enqueue(input));
+    async enqueue(input, decided) {
+        const result = await this.options.queue.enqueue(input);
+        this.options.facts.handle(result.facts);
+        const value = result.value;
+        // The repository records an item's enqueue only in the commit that wrote it; replaying an
+        // item already queued under the same clientRequestId records none (queue README).
+        if (value)
+            decided?.({
+                replayed: !result.facts.some((fact) => fact.kind === 'enqueued' && fact.itemId === value.item.itemId),
+            });
+        return value;
     }
     enqueueBatch(input) {
         return this.consume(this.options.queue.enqueueBatch(input));

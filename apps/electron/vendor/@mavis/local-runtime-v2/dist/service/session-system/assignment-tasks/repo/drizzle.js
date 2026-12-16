@@ -155,6 +155,10 @@ class DrizzleAssignmentTaskRepository {
     async clearPendingStart(sessionId, note) {
         return this.transition(sessionId, 'clearPendingStart', T.clearPendingStart(), { note });
     }
+    async recordRestartRetry(sessionId, expected, input) {
+        return (this.transition(sessionId, 'recordRestartRetry', T.recordRestartRetry(expected, input)) !==
+            undefined);
+    }
     async recordReport(sessionId, expected, input) {
         const { round, ...report } = input;
         return this.applied(sessionId, 'recordReport', T.recordReport(expected, report), round ? { round } : {});

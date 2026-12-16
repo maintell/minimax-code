@@ -300,10 +300,10 @@ export function isBunnyMemoryEnabledInConfig(config) {
     return isBunnyEnabledInConfig(config) && config?.bunny?.memory?.enabled === true;
 }
 /**
- * Whether Bunny's main conversation gets the read-only helper sub-agents (`explore` / `verifier`
+ * Whether Bunny's main conversation gets the read-only verification helper sub-agent (`verifier`
  * via foreground `task`).
  *
- * On unless config.yaml sets `bunny.helperAgents: false`, so Bunny verifies through a sub-agent by
+ * On unless config.yaml sets `bunny.helperAgents: false`, so Bunny verifies through `verifier` by
  * default instead of dispatching a separate review assignment.
  */
 export function isBunnyHelperAgentsEnabledInConfig(config) {

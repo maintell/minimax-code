@@ -1,3 +1,4 @@
+import { nonNegativeCount } from '../../sdk/model-usage.js';
 /** Why a model call did not answer: its own deadline, the caller's abort, else the provider. */
 export function reasonOf(timedOut, aborted) {
     if (timedOut)
@@ -5,7 +6,14 @@ export function reasonOf(timedOut, aborted) {
     return aborted ? 'aborted' : 'provider-error';
 }
 export function usageOf(usage) {
-    return usage ? { inputTokens: usage.input, outputTokens: usage.output } : undefined;
+    return usage
+        ? {
+            inputTokens: nonNegativeCount(usage.input),
+            outputTokens: nonNegativeCount(usage.output),
+            cacheReadTokens: nonNegativeCount(usage.cacheRead),
+            cacheWriteTokens: nonNegativeCount(usage.cacheWrite),
+        }
+        : undefined;
 }
 export function classify(result, timedOut, aborted) {
     const reason = reasonOf(timedOut, aborted || result.stopReason === 'aborted');

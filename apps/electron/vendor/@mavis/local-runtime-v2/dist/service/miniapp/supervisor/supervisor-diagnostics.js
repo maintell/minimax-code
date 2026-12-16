@@ -58,7 +58,8 @@ export class MiniAppSupervisorDiagnostics {
             ? Math.max(1, Math.min(200, Math.floor(requested)))
             : 200;
     }
-    async prepare(input, miniAppGeneration) {
+    /** Records one run around `start`; observes the runtime only after `start` has handed it over. */
+    async prepare(input, miniAppGeneration, start) {
         const record = {
             run: { runId: input.processGeneration, preparationStartedAtMs: this.options.nowMs() },
             logs: [],
@@ -69,7 +70,7 @@ export class MiniAppSupervisorDiagnostics {
         this.records.set(pluginId, [...(this.records.get(pluginId) ?? []).slice(-1), record]);
         this.appendHostLog(record, 'runtime.start_requested');
         try {
-            const runtime = await this.options.nodeRuntime.prepare({
+            const runtime = await start({
                 ...input,
                 onProcessGeneration: (processGeneration) => {
                     record.run = { ...record.run, runId: processGeneration };

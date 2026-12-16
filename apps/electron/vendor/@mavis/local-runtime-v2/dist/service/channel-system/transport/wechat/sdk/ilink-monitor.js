@@ -11,17 +11,11 @@
  *   - get_updates_buf state management
  */
 import { EventEmitter } from 'node:events';
-// ---------------------------------------------------------------------------
-// Constants
-// ---------------------------------------------------------------------------
 const MAX_CONSECUTIVE_FAILURES = 3;
 const BACKOFF_DELAY_MS = 30_000;
 const RETRY_DELAY_MS = 2_000;
 /** Session expired error code from the server. */
 const SESSION_EXPIRED_ERRCODE = -14;
-// ---------------------------------------------------------------------------
-// ILinkMonitor
-// ---------------------------------------------------------------------------
 export class ILinkMonitor extends EventEmitter {
     client;
     getUpdatesBuf;
@@ -51,7 +45,6 @@ export class ILinkMonitor extends EventEmitter {
     getState() {
         return this.getUpdatesBuf;
     }
-    /** Whether the monitor loop is currently running. */
     isRunning() {
         return this.running;
     }
@@ -62,7 +55,6 @@ export class ILinkMonitor extends EventEmitter {
         this.running = true;
         // Create a fresh AbortController so stop() → start() works correctly.
         this.abortController = new AbortController();
-        // Listen for external abort
         const onExternalAbort = () => this.stop();
         this.externalAbortSignal?.addEventListener('abort', onExternalAbort, { once: true });
         this.emitStatus('polling');
@@ -187,7 +179,6 @@ export class ILinkMonitor extends EventEmitter {
             this.emit('message', msg);
         }
     }
-    /** Stop the monitor loop. */
     stop() {
         this.running = false;
         this.abortController.abort();
@@ -204,9 +195,6 @@ export class ILinkMonitor extends EventEmitter {
     setBotId(botId) {
         this.botId = botId;
     }
-    // -------------------------------------------------------------------------
-    // Internal
-    // -------------------------------------------------------------------------
     emitStatus(status) {
         this.lastStatus = status;
         this.emit('status', status);

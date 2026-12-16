@@ -1,6 +1,6 @@
-import { isCoordinatorAgent } from '@mavis/shared/agent-coordination';
-import { TASK_SUGGESTION_TOOL_NAME } from '@mavis/shared/task-suggestions';
-import { coordinatorToolDefinition } from '@mavis/agent-tools/tool-policy';
+import { isCoordinatorAgent, isOperatorToolName, } from '@mavis/shared/agent-coordination';
+import { SUBAGENT_ROLES, isCanonicalSubagentRole } from '@mavis/shared/subagent-roles';
+import { COORDINATOR_TASK_REACH_SESSION_SENTENCE, coordinatorToolDefinition, } from '@mavis/agent-tools/tool-policy';
 import { BUNNY_SPACE_TOOL_NAMES, coordinatorHiddenToolNames, } from '@mavis/agent-tools/namespaced-tools';
 const SEND_TO_USER_TOOL = 'send_to_user';
 const REMEMBER_TOOL = 'remember';
@@ -25,15 +25,12 @@ const COORDINATOR_ONLY_TOOL_NAMES = new Set([
  * Tools a coordinator never needs, whatever its declaration says. Deploying a site,
  * authoring a model access extension and keeping an in-turn todo list are execution
  * work: the coordinator dispatches them like any other task instead of running them
- * itself, so the definitions only cost it context. A task suggestion card would start such
- * work in a new session of the coordinator's own Agent, which could only dispatch it again.
- * Every other Agent keeps all four.
+ * itself, so the definitions only cost it context. Every other Agent keeps all three.
  */
 const COORDINATOR_DROPPED_TOOL_NAMES = new Set([
     'website_deploy',
     'model_access_extension',
     'todowrite',
-    TASK_SUGGESTION_TOOL_NAME,
 ]);
 const COORDINATOR_INLINE_CRON_TOOL_NAMES = new Set([
     'cron_create',
@@ -162,8 +159,8 @@ options = {}) {
             return { ...tool, def: { ...def, loading: 'default' } };
         return def === tool.def ? tool : { ...tool, def };
     };
-    // `task` gets both: the coordinator definition rewrites its description, then
-    // the helper restriction wraps the executor.
+    // When helperAgents is declared, the helper restriction replaces `task`'s
+    // description and wraps its executor.
     const shapeCoordinatorTool = (tool) => {
         const shaped = inlineCoordinatorCron(tool);
         return helperAgents && tool.def.name === 'task'
@@ -172,22 +169,34 @@ options = {}) {
     };
     return {
         nativeTools: inventory.nativeTools
-            .filter((tool) => !(blocksOperatorTools && isOperatorTool(tool.def.name)))
+            .filter((tool) => !(blocksOperatorTools && isOperatorToolName(tool.def.name)))
             .filter((tool) => options.hostMavisSplit === true || tool.def.name !== 'mavis')
             .map(shapeCoordinatorTool),
         mcpEntries: inventory.mcpEntries
-            .filter((entry) => !(blocksOperatorTools && isOperatorTool(entry.tool.def.name)))
+            .filter((entry) => !(blocksOperatorTools && isOperatorToolName(entry.tool.def.name)))
             .map((entry) => ({ ...entry, tool: shapeCoordinatorTool(entry.tool) })),
     };
 }
-/** Browser, phone and Computer Use operation belongs to a coordinator's delegated work. */
-function isOperatorTool(name) {
-    return (name === 'browser' ||
-        name === 'mcp_browser' ||
-        name === 'phone' ||
-        name.startsWith('computer_') ||
-        name.startsWith('mcp__iphone_use__') ||
-        name.startsWith('mcp__android_use__'));
+function coordinatorHelperTaskDescription(helperAgents) {
+    const normalized = helperAgents
+        .map((name) => name.trim().toLowerCase())
+        .filter((name) => name.length > 0);
+    const roleLines = normalized.map((role) => isCanonicalSubagentRole(role) ? `- ${role} — ${SUBAGENT_ROLES[role].whenToUse}` : `- ${role}`);
+    const allowedList = normalized.map((role) => `\`${role}\``).join(', ');
+    return [
+        'Launch a read-only verification child Agent in the foreground of the current turn.',
+        '',
+        '## When to use',
+        `Use only to audit or verify an existing task deliverable against acceptance criteria when direct read-only inspection is not enough. Allowed agent_name: ${allowedList}. Never use task for investigation, evidence collection, or production work; dispatch a visible task with assignment_create instead.`,
+        '',
+        '## Agent types',
+        ...roleLines,
+        '',
+        '## Context and execution',
+        '- The child has no parent conversation history. Provide a self-contained prompt with the deliverable, acceptance criteria, and files or artifacts to check. Never say "continue the work above".',
+        '- The child always runs in the foreground of this turn (run_in_background is forced to false) and cannot modify project files.',
+        `- ${COORDINATOR_TASK_REACH_SESSION_SENTENCE}`,
+    ].join('\n');
 }
 /**
  * A coordinator's sub-agents are its declared helpers; anything else becomes delegated work.
@@ -195,9 +204,13 @@ function isOperatorTool(name) {
  * closes a task while a helper it started is still checking (spec 3.8).
  */
 function restrictTaskToHelperAgents(tool, helperAgents) {
-    const allowed = new Set(helperAgents);
+    const allowed = new Set(helperAgents.map((name) => name.trim().toLowerCase()));
     return {
         ...tool,
+        def: {
+            ...tool.def,
+            description: coordinatorHelperTaskDescription(helperAgents),
+        },
         impl: {
             execute: (ctx, input, signal, onUpdate) => {
                 const agent = input.agent_name;
@@ -217,6 +230,6 @@ function restrictTaskToHelperAgents(tool, helperAgents) {
     };
 }
 function helperAgentRefusal(helperAgents) {
-    return `子 Agent 只能用 ${helperAgents.join(' 或 ')}。要产出东西，请用 assignment_create 调度任务。`;
+    return `子 Agent 只能用 ${helperAgents.join(' 或 ')} 做核对。要查资料、排查问题或产出东西，请用 assignment_create 调度任务。`;
 }
 //# sourceMappingURL=local-turn-tool-authority.js.map

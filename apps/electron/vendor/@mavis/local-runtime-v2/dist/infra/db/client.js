@@ -13,13 +13,22 @@ const RECLAIM_STEP_BYTES = 16 * 1024 * 1024;
  */
 const NEW_DATABASE_PRAGMAS = 'PRAGMA auto_vacuum = INCREMENTAL;';
 /**
+ * Applied to runtime SQLite connections (writable and read-only) so temporary B-trees and
+ * statement subjournals stay in process memory instead of opening `etilqs_*` files under the
+ * host OS `%TMP%` / `%TEMP%` / `TMPDIR` directory. `hasValidIntegrity` keeps its isolated
+ * verification connection on the default setting with a bounded 32 MiB page cache.
+ */
+const CONNECTION_PRAGMAS = `
+  PRAGMA busy_timeout = 5000;
+  PRAGMA temp_store = MEMORY;
+`;
+/**
  * Connection PRAGMAs shared by the v2 client and the v1 compatibility connection.
  * journal_size_limit truncates the WAL after a checkpoint so one large transaction does not keep
  * its WAL size on disk.
  */
 const WRITABLE_CONNECTION_PRAGMAS = `
   PRAGMA journal_mode = WAL;
-  PRAGMA busy_timeout = 5000;
   PRAGMA foreign_keys = ON;
   PRAGMA journal_size_limit = 67108864;
 `;
@@ -108,7 +117,6 @@ export class DatabaseClient {
             freedBytes: freedPages * pageSize,
         };
     }
-    /** 关闭连接并释放资源 */
     close() {
         if (this.rawDb_) {
             this.rawDb_.close();
@@ -123,6 +131,7 @@ export class DatabaseClient {
         const Database = loadSqlite3Constructor(this.options.sqlite3ModulePath);
         const sqlite = new Database(this.dbPath, this.options.readonly ? { readonly: true, fileMustExist: true } : undefined);
         try {
+            sqlite.exec(CONNECTION_PRAGMAS);
             // v1 和 v2 暂时通过独立 connection 访问同一数据库文件，PRAGMA 必须保持一致。
             if (!this.options.readonly) {
                 if (isNewDatabaseFile)

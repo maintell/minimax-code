@@ -122,7 +122,6 @@ export class EventBridge {
     captureToolTiming;
     /** Resolved context-window size for this turn, captured at construction time. */
     contextWindow;
-    /** Active assistant `message_id` for the message currently being streamed. */
     activeAssistantMessageId;
     /** Per-message chunk index counter. Resets on each new assistant message. */
     chunkIndex = 0;
@@ -222,6 +221,17 @@ export class EventBridge {
         this.toolStartMs = new Map();
         this.preparingToolCalls = new Map();
         this.pendingToolCount = 0;
+    }
+    /**
+     * Drop an abandoned streaming attempt whose partial output failed content
+     * review, without materialising its closing frames, and ask the host for a
+     * fresh `msg_id` for the resent attempt that follows. `beginAssistantMessage`
+     * clears `activeAssistantMessageId` so subsequent deltas cannot reuse the
+     * withdrawn message's id.
+     */
+    resetWithdrawnStreamAttempt() {
+        this.beginAssistantMessage();
+        return { events: [], requestAssistantMessageId: true };
     }
     /**
      * Feed a single pi `AgentEvent` and produce zero-or-more `RuntimeEvent`s.
@@ -1025,6 +1035,7 @@ export class EventBridge {
                     child_tool_call_id: record.child_tool_call_id,
                 });
             }
+            const taskOutputReads = (ptc.task_output_reads ?? []).filter((read) => read.child_tool_call_id === record.child_tool_call_id);
             const closed = {
                 ...started,
                 status: 'failed',
@@ -1035,6 +1046,7 @@ export class EventBridge {
                             version: 1,
                             record: { ...record, is_error: true, outcome_unknown: true },
                             retained_facts: retainedFacts,
+                            ...(taskOutputReads.length > 0 ? { task_output_reads: taskOutputReads } : {}),
                         },
                     },
                 },
@@ -1160,7 +1172,6 @@ export class EventBridge {
     // whatever tool_call state is known so far, instead of being silently
     // dropped. Subsequent debug/terminal events are appended after the
     // flushed completed message.
-    /** Emit the terminal `session.status completed` frame. */
     async emitCompleted() {
         const pending = await this.flushPendingCompletedMessage();
         const events = [];
@@ -1179,7 +1190,6 @@ export class EventBridge {
         }));
         return { events };
     }
-    /** Emit the terminal `session.status aborted` frame. */
     async emitAborted() {
         const pending = await this.flushPendingCompletedMessage();
         const events = [];
@@ -1250,7 +1260,6 @@ export class EventBridge {
             }
         }
     }
-    // ─── Internals ────────────────────────────────────────────────────────
     nextChunkIndex() {
         const idx = this.chunkIndex;
         this.chunkIndex = idx + 1;

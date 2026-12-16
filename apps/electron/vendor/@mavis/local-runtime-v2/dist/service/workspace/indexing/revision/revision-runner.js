@@ -1,8 +1,12 @@
 import { resolveWorkspaceIndexingObservationSink } from '../scan/metrics.js';
-import { isRecoverableServerExecutionError, normalizeWorkspaceRemoteErrorCode, } from '../capture/remote-error.js';
+import { isRecoverableServerExecutionError, normalizeWorkspaceRemoteErrorCode, WORKSPACE_ACCOUNT_ON_HOLD_CODE, } from '../capture/remote-error.js';
 import { entryStage, observeRevision, } from './revision-context.js';
 import { WorkspacePolicyHoldError } from './revision-policy-gate.js';
 import { advanceRevision } from './revision-stages.js';
+/** 服务端的封控拒绝：和策略暂停一样是可恢复的配置状态，不计失败次数。 */
+function isAccountOnHoldError(error) {
+    return normalizeWorkspaceRemoteErrorCode(error) === WORKSPACE_ACCOUNT_ON_HOLD_CODE;
+}
 /**
  * Runs one Revision to its next resting state and records how it got there.
  *
@@ -52,7 +56,8 @@ export class WorkspaceRevisionRunner {
                 return;
             }
             try {
-                if (error instanceof WorkspacePolicyHoldError) {
+                // 封控拒绝和策略暂停一样：低频复查、不计失败次数，解封后原样恢复。
+                if (error instanceof WorkspacePolicyHoldError || isAccountOnHoldError(error)) {
                     await this.holdForPolicy(record, attempt);
                     return;
                 }

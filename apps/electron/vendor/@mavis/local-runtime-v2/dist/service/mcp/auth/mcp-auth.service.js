@@ -65,7 +65,17 @@ export class McpAuthService {
         return this.options.oauth.complete(attemptId, callbackUrl);
     }
     async clear(target) {
-        return this.options.oauth.clear(await this.requireBinding(target));
+        const result = await this.options.oauth.clear(await this.requireBinding(target));
+        // When `clear` cancels an in-flight attempt while removing credentials,
+        // `handleStateChanged` skips reconnect because `lastAttemptOutcome` is `cancelled`.
+        if (!shouldReconnectAfterStateChange(result.state) &&
+            (result.revoked || result.state.authState === 'needs_auth')) {
+            if (target.kind === 'plugin')
+                this.schedulePluginRediscovery(target);
+            else
+                await this.reconnectTarget(target);
+        }
+        return result;
     }
     async setUserClientSecret(serverName, secret) {
         const binding = await this.options.runtime.resolveUserAuthBinding(serverName);
@@ -127,25 +137,35 @@ export class McpAuthService {
         return this.plugins?.resolveBinding(target);
     }
     /**
-     * User and project servers reconnect before the event so the host refreshes
-     * against the new credentials. Plugin rediscovery runs a full discovery, so
-     * the completion event goes first and rediscovery continues in the background.
+     * Committed credential changes reconnect user and project servers before the
+     * event so the host refreshes against the new credentials; starting or
+     * aborting an attempt leaves existing connections and announcements intact.
+     * Plugin rediscovery runs a full discovery in the background after the event.
      */
     async handleStateChanged(view, binding) {
         const target = binding.target;
+        const reconnect = shouldReconnectAfterStateChange(view);
         if (target.kind === 'plugin') {
             this.publishUpdated(view, target);
-            const key = Symbol('mcp-plugin-rediscovery');
-            this.rediscoveries.set(key, this.rediscoverInBackground(key, target));
+            if (reconnect)
+                this.schedulePluginRediscovery(target);
             return;
         }
+        if (reconnect)
+            await this.reconnectTarget(target);
+        this.publishUpdated(view, target);
+    }
+    schedulePluginRediscovery(target) {
+        const key = Symbol('mcp-plugin-rediscovery');
+        this.rediscoveries.set(key, this.rediscoverInBackground(key, target));
+    }
+    async reconnectTarget(target) {
         try {
             await this.options.runtime.reconnectAuthTarget(target);
         }
         catch {
             this.options.logger?.warn('mcp.oauth.reconnect_failed', { kind: target.kind });
         }
-        this.publishUpdated(view, target);
     }
     /** Never rejects; failures are logged and the next discovery retries. */
     async rediscoverInBackground(key, target) {
@@ -177,5 +197,12 @@ export class McpAuthService {
             this.options.logger?.warn('mcp.oauth.publish_failed', { kind: target.kind });
         }
     }
+}
+function shouldReconnectAfterStateChange(view) {
+    if (view.authState === 'authorizing')
+        return false;
+    return (view.lastAttemptOutcome !== 'cancelled' &&
+        view.lastAttemptOutcome !== 'expired' &&
+        view.lastAttemptOutcome !== 'failed');
 }
 //# sourceMappingURL=mcp-auth.service.js.map

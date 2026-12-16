@@ -76,20 +76,30 @@ export async function setupRemoteMcodeCli(connection, runCommand, options = {}, 
             });
         }
         const environment = resolveSshRuntimeEnvironment();
-        const testInstaller = usesSshTestInstaller(environment.buildEnv)
-            ? readSshTestInstaller(environment.buildEnv)
+        // Preserve an existing official prod dedicated server installation so cross-env
+        // internal/test clients update it on its own channel instead of overwriting it.
+        const preserveOfficialChannel = probe.remoteInstallChannel === 'official';
+        const installEnvironment = preserveOfficialChannel
+            ? { ...environment, buildEnv: 'prod' }
+            : environment;
+        const testInstaller = usesSshTestInstaller(installEnvironment.buildEnv)
+            ? readSshTestInstaller(installEnvironment.buildEnv)
             : null;
-        const target = testInstaller ? null : await dependencies.resolveTarget();
+        const resolvedTarget = testInstaller ? null : await dependencies.resolveTarget();
+        // Never let an internal pinned release (@minimax/code) overwrite an existing official prod install.
+        const target = preserveOfficialChannel && resolvedTarget?.packageName === '@minimax/code'
+            ? null
+            : resolvedTarget;
         const expectedVersion = target?.version;
         diagnostics.record('installer.selected', {
-            buildEnv: environment.buildEnv,
-            region: environment.region,
+            buildEnv: installEnvironment.buildEnv,
+            region: installEnvironment.region,
             source: testInstaller ? 'bundled-test' : target ? 'pinned-release' : 'official',
             expectedVersion,
             packageTag: testInstaller?.packageTag,
             remoteLogPath: testInstaller ? '$HOME/.minimax-code-test-logs/latest.log' : undefined,
         });
-        const makeSpec = (ready) => buildSshCliSetupSpawnSpec(connection.endpoint, target, environment, diagnostics.id, ready);
+        const makeSpec = (ready) => buildSshCliSetupSpawnSpec(connection.endpoint, target, installEnvironment, diagnostics.id, ready);
         const spec = makeSpec();
         stage = 'install';
         diagnostics.record('install.started');
@@ -107,6 +117,7 @@ export async function setupRemoteMcodeCli(connection, runCommand, options = {}, 
         stage = 'verify';
         diagnostics.record('verify.started');
         options.onVerifying?.();
+        await options.beforeVerify?.();
         const customLauncherRelativePath = target && target.launcherRelativePath !== SSH_DEDICATED_SERVER_LAUNCHER_RELATIVE_PATH
             ? target.launcherRelativePath
             : undefined;
@@ -173,6 +184,14 @@ export async function setupRemoteMcodeCli(connection, runCommand, options = {}, 
             return finish({ success: false, error: 'ssh_not_found', stage, probe });
         if (code === 'app_server_protocol_mismatch')
             return finish({ success: false, error: 'protocol_mismatch', stage, probe, details });
+        if (code === 'remote_mcode_profile_mismatch')
+            return finish({ success: false, error: 'profile_mismatch', stage, probe, details });
+        if (code === 'remote_protocol_newer')
+            return finish({ success: false, error: 'remote_protocol_newer', stage, probe, details });
+        if (code === 'ssh_auth_failed')
+            return finish({ success: false, error: 'auth_failed', stage, probe, details });
+        if (code === 'ssh_host_unreachable')
+            return finish({ success: false, error: 'host_unreachable', stage, probe, details });
         const commandStarted = error &&
             typeof error === 'object' &&
             'commandStarted' in error &&
@@ -185,12 +204,13 @@ export async function setupRemoteMcodeCli(connection, runCommand, options = {}, 
                 : classified.code === 'ssh_host_unreachable'
                     ? 'host_unreachable'
                     : 'install_failed';
+        const finalError = stage === 'verify' && error instanceof SshRuntimeError ? 'cli_start_failed' : mapped;
         return finish({
             success: false,
-            error: stage === 'verify' && error instanceof SshRuntimeError ? 'cli_start_failed' : mapped,
+            error: finalError,
             stage,
             probe,
-            ...(mapped === 'install_failed' ? { details } : {}),
+            ...(finalError === 'install_failed' || finalError === 'cli_start_failed' ? { details } : {}),
         });
     }
 }

@@ -195,7 +195,6 @@ function acceleratorKey(key, code) {
         return key.toLowerCase();
     return null;
 }
-/** Translates one CDP `Input.dispatchKeyEvent` into Electron input events. */
 export function cdpKeyEventToElectron(params) {
     const type = typeof params.type === 'string' ? params.type : '';
     const key = typeof params.key === 'string' ? params.key : '';

@@ -31,6 +31,69 @@ import { isCascadeDisabledByPolicy, logUserStopPolicy, openUserStopWindow, readU
  */
 /** Whole-cascade budget. Past this the window closes and targets stay suppressed. */
 const CASCADE_TIMEOUT_MS = 15_000;
+/**
+ * Stops in-flight background work owned by a Session that just committed `archived: true`.
+ * Runs detached with the same serialized per-Session cascade and delivery-suppression window
+ * as a user stop, using `reason: 'owner_close'` so archiving never blocks on hung child work.
+ */
+export function stopArchivedSessionBackgroundWork(deps, sessionId) {
+    const { host } = deps;
+    let window;
+    try {
+        const boundaryMs = host.nowMs();
+        const policy = readUserStopPolicy(deps.readStopPolicy ?? readConversationStopConfig, sessionId);
+        if (!isCascadeDisabledByPolicy(policy)) {
+            window = openUserStopWindow(host, sessionId, boundaryMs);
+        }
+        const scope = settleScope(resolveUserStopScope(host, sessionId), {
+            sessionId,
+            policy,
+            window,
+        });
+        if (!window) {
+            settleInBackground((async () => {
+                const resolved = await scope;
+                log('user_stop_cascade_completed', {
+                    sessionId,
+                    targetCount: 0,
+                    abortStatus: 'not-running',
+                    reason: 'owner_close',
+                    disabledByConfig: true,
+                    ...(resolved === 'root' ? {} : { scope: resolved }),
+                });
+            })());
+            return;
+        }
+        const openedWindow = window;
+        const { settled, queued } = runSerializedUserStop(host, sessionId, () => completeScopedCascade({
+            deps,
+            sessionId,
+            boundaryMs,
+            window: openedWindow,
+            result: { status: 'not-running' },
+            policy,
+            scope,
+            reason: 'owner_close',
+        }));
+        if (queued)
+            log('user_stop_cascade_queued', { sessionId, boundaryMs, reason: 'owner_close' });
+        settleInBackground((async () => {
+            try {
+                await settled;
+            }
+            catch (error) {
+                log('user_stop_cascade_flight_failed', { sessionId, error: errorMessage(error) });
+            }
+            finally {
+                openedWindow.close();
+            }
+        })());
+    }
+    catch (error) {
+        window?.close('cancelled');
+        log('user_stop_cascade_begin_failed', { sessionId, error: errorMessage(error) });
+    }
+}
 export function createUserStopCascade(deps) {
     const { host } = deps;
     return {
@@ -244,6 +307,7 @@ async function completeScopedCascade(input) {
             sessionId: input.sessionId,
             targetCount: 0,
             abortStatus: input.result.status,
+            ...(input.reason ? { reason: input.reason } : {}),
             scope,
             ...(input.result.turnId ? { turnId: input.result.turnId } : {}),
         });
@@ -264,19 +328,20 @@ async function pauseGoal(deps, sessionId) {
     }
 }
 async function completeCascade(input) {
-    const { deps, sessionId, boundaryMs, window, result, policy } = input;
+    const { deps, sessionId, boundaryMs, window, result, policy, reason = 'owner_abort' } = input;
     let targets = [];
     log('user_stop_cascade_started', {
         sessionId,
         boundaryMs,
         abortStatus: result.status,
+        reason,
         ...(result.turnId ? { turnId: result.turnId } : {}),
     });
     try {
         const completed = await withTimeout(stopSessionBackgroundWork({
             host: deps.host,
             sessionId,
-            reason: 'owner_abort',
+            reason,
             boundaryMs,
             rootPolicy: policy,
             ctx: {

@@ -1,18 +1,9 @@
-/**
- * 热更新 IPC 处理模块
- *
- * 提供渲染进程与热更新模块的通信接口
- */
-
 import { ipcMain } from "electron";
 import { IPC_CHANNELS } from "../config";
 import { checkForHotUpdate, clearHotUpdateCache, hotUpdateManager, startHotUpdateAutoCheck as hotUpdateStartHotUpdateAutoCheck, stopHotUpdateAutoCheck as hotUpdateStopHotUpdateAutoCheck } from "../modules/hotUpdate";
 import { getCategoryLogger } from "../utils/logger";
 import { getMainWindow } from "../windows/mainWindow";
 const logger = getCategoryLogger('update');
-/**
- * 设置热更新 IPC 处理器
- */
 export function setupHotUpdateIPC() {
     // 检查热更新（有新版本时自动下载安装，下次启动生效）
     ipcMain.handle(IPC_CHANNELS.HOT_UPDATE_CHECK, async (_event, force) => {
@@ -50,7 +41,6 @@ export function setupHotUpdateIPC() {
         }
         return { success: false, error: 'No main window' };
     });
-    // 获取当前热更新版本（异步）
     ipcMain.handle(IPC_CHANNELS.HOT_UPDATE_GET_VERSION, () => {
         return hotUpdateManager.getCurrentVersion();
     });
@@ -62,12 +52,9 @@ export function setupHotUpdateIPC() {
 /**
  * 启动热更新自动检查（由 lifecycle hot-update-auto-check 模块调用）
  */
-export function startHotUpdateAutoCheck() {
-    hotUpdateStartHotUpdateAutoCheck();
+export function startHotUpdateAutoCheck(options) {
+    hotUpdateStartHotUpdateAutoCheck(options);
 }
-/**
- * 停止热更新自动检查
- */
 export function stopHotUpdateAutoCheck() {
     hotUpdateStopHotUpdateAutoCheck();
 }

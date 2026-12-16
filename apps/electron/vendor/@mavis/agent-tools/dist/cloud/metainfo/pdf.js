@@ -24,9 +24,6 @@
 // version so cross-language parity is the producer-side contract
 // (Python / Go each pin their own version's output).
 import { PDFDocument, PDFDict, PDFHexString, PDFName } from 'pdf-lib';
-// ─────────────────────────────────────────────────────────────────
-// Public surface
-// ─────────────────────────────────────────────────────────────────
 const PDF_MIME = 'application/pdf';
 /**
  * Return true when MIME is `application/pdf`. Pre-normalised MIME
@@ -69,9 +66,6 @@ export async function injectPdf(data, info) {
     const bytes = await pdfDoc.save({ useObjectStreams: false });
     return Buffer.from(bytes);
 }
-// ─────────────────────────────────────────────────────────────────
-// Internal helpers
-// ─────────────────────────────────────────────────────────────────
 /**
  * Resolve or create the Info dictionary on the PDF trailer. Mirrors
  * pdf-lib's private `getInfoDict` logic so we don't depend on the

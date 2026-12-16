@@ -39,12 +39,15 @@ export function agentLoopContinue(context, config, signal, streamFn) {
     });
     return stream;
 }
-export async function runAgentLoop(prompts, context, config, emit, signal, streamFn) {
-    const newMessages = [...prompts];
+export function runAgentLoop(prompts, context, config, emit, signal, streamFn) {
     const currentContext = {
         ...context,
         messages: [...context.messages, ...prompts],
     };
+    return executeAgentLoop(prompts, currentContext, config, emit, signal, streamFn);
+}
+async function executeAgentLoop(prompts, currentContext, config, emit, signal, streamFn) {
+    const newMessages = [...prompts];
     await emit({ type: "agent_start" });
     await emit({ type: "turn_start" });
     for (const prompt of prompts) {

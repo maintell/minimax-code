@@ -1,4 +1,6 @@
-import { initializeSidebarSections, isSshOwnedKey, } from '../sidebar-sections/index.js';
+import { and, eq } from 'drizzle-orm';
+import { projects } from '../../infra/db/schema/projects.js';
+import { initializeSidebarSections, isSshOwnedKey, projectKey, } from '../sidebar-sections/index.js';
 import { SidebarToolsService } from './sidebar-tools-service.js';
 /**
  * One sidebar owner shared by the Runtime; the Electron host asks it for a tool
@@ -41,23 +43,20 @@ function sectionPinPort(options) {
                 const pinned = await options.applications.getPinnedItemsOrder();
                 return pinned.items?.some((item) => item.session?.sessionId === target.sessionId) === true;
             }
-            if (isSshOwnedKey(target.projectKey))
-                return false;
-            return (await options.projects.resolve({ workspaceDir: target.projectKey }, false)).pinned;
+            return (await pinnedProjectIds(options, target.projectKey)).length > 0;
         },
         releasePin: async (target) => {
-            if ('projectKey' in target && isSshOwnedKey(target.projectKey))
-                return true;
             try {
                 if ('sessionId' in target) {
                     await options.applications.pinSession({ sessionId: target.sessionId, pinned: false });
                 }
                 else {
-                    const record = await options.projects.resolve({ workspaceDir: target.projectKey }, false);
-                    await options.applications.setProjectPinned({
-                        project: { projectId: record.projectId },
-                        pinned: false,
-                    });
+                    for (const projectId of await pinnedProjectIds(options, target.projectKey)) {
+                        await options.applications.setProjectPinned({
+                            project: { projectId },
+                            pinned: false,
+                        });
+                    }
                 }
                 return true;
             }
@@ -66,6 +65,38 @@ function sectionPinPort(options) {
             }
         },
     };
+}
+/**
+ * `target.projectKey` is case-folded on Windows (`desktopProjectWorkspaceGroupKey`),
+ * while `local_runtime_projects.workspace_dir` keeps disk casing; match pinned rows
+ * through `projectKey` instead of passing the folded key to `projects.resolve`.
+ */
+async function pinnedProjectIds(options, targetProjectKey) {
+    if (isSshOwnedKey(targetProjectKey))
+        return [];
+    const ids = new Set();
+    const pinned = await options.applications.getPinnedItemsOrder();
+    for (const item of pinned.items ?? []) {
+        const id = matchingOrderProjectId(item.desktopProject, targetProjectKey);
+        if (id !== undefined)
+            ids.add(id);
+    }
+    const rows = options.db
+        .select({ projectId: projects.projectId, workspaceDir: projects.workspaceDir })
+        .from(projects)
+        .where(and(eq(projects.projectKind, 'workspace'), eq(projects.hidden, 0), eq(projects.pinned, 1)))
+        .all();
+    for (const row of rows) {
+        if (row.workspaceDir && projectKey(row.workspaceDir) === targetProjectKey) {
+            ids.add(row.projectId);
+        }
+    }
+    return [...ids];
+}
+function matchingOrderProjectId(desktop, targetProjectKey) {
+    if (!desktop?.workspaceDir || desktop.state?.hidden === true)
+        return undefined;
+    return projectKey(desktop.workspaceDir) === targetProjectKey ? desktop.projectId : undefined;
 }
 /**
  * The owner the Runtime composes: the sidebar UI and the Agent's `sidebar.*`

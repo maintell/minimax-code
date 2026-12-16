@@ -5,9 +5,9 @@
   "platform": "win32",
   "arch": "x64",
   "executablePath": "minimax-background-desktop.exe",
-  "sha256": "c1c2a8da7cb0ad0c9341a95ebb6385018663871c6125446ac1b15650db21e044",
+  "sha256": "b928891538ca2f7b1c22798513adad5217037af2ae41d85ad171aff9353a324d",
   "files": {
-    "minimax-background-desktop.exe": "c1c2a8da7cb0ad0c9341a95ebb6385018663871c6125446ac1b15650db21e044"
+    "minimax-background-desktop.exe": "b928891538ca2f7b1c22798513adad5217037af2ae41d85ad171aff9353a324d"
   },
-  "sourceSha256": "27b672ae1c849a9f63a5aca0e767929c28c7b90cc9849a1ac7902c25ac3bc771"
+  "sourceSha256": "04d31ff4c838f863b8a64623a4baebb75607a6f1e77790529218f1d0a7fbc6f7"
 }

@@ -104,6 +104,8 @@ export function buildCreateAssignmentRequest(input) {
         userWords: input.userWords,
         ...(input.doneWhen !== undefined ? { doneWhen: input.doneWhen } : {}),
         ...(input.agent ? { agent: input.agent } : {}),
+        ...(input.model ? { model: input.model } : {}),
+        ...(input.effort ? { effort: input.effort } : {}),
         ...(input.reportBack !== undefined ? { reportBack: input.reportBack } : {}),
         ...(input.requestId ? { requestId: input.requestId } : {}),
         ...(input.reviewOf ? { reviewOf: input.reviewOf } : {}),

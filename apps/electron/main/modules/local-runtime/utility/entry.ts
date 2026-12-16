@@ -40,11 +40,13 @@ import { UtilityRemoteSessionBrokerClient } from "./remote-session-broker";
 import { UtilityMiniAppBrokerServer } from "./miniapp-broker";
 import { UtilityMiniAppSurfaceClient } from "./miniapp-surface-broker";
 import { UtilityMiniAppToolBroker } from "./miniapp-tool-broker";
+import { watchDevRuntimeRevision } from "./dev-runtime-reload.js";
 import { createUtilityProxyFetch } from "./proxy-fetch";
 import { resolveElectronNetFetch } from "../electron-net-fetch";
 import { resolveElectronDeviceOnline } from "./device-online";
 import { createNetworkServiceAwareFetch, isRuntimeNetworkServiceGoneMessage } from "./network-service-fetch";
 import { UtilityRuntimeMemoryMonitor } from "./runtime-memory-monitor";
+import { importBundledEsm } from "./bundled-esm-imports";
 import { createReconnectingComputerUseClient, UtilityComputerUseBrokerClient } from "./computer-use-broker";
 /**
  * Reports a bootstrap milestone to main's stall watchdog.
@@ -116,6 +118,9 @@ function electronDeviceOnlineOption() {
     return { isDeviceOnline };
 }
 function importEsm(specifier) {
+    const bundled = importBundledEsm(specifier);
+    if (bundled)
+        return bundled;
     if (useVitestImport) {
         return import(specifier);
     }
@@ -191,6 +196,9 @@ function handleNetworkServiceGone(message) {
     return true;
 }
 async function prepareRuntimeWithProxyFetch(init, brokers, proxyFetch, transferredPorts) {
+    if (init.locale === 'en' || init.locale === 'zh') {
+        process.env.MAVIS_ELECTRON_LOCALE = init.locale;
+    }
     // The dominant cold-start cost: two dynamic ESM graphs plus the native
     // better-sqlite3 binding they pull in (slow disks and Windows AV scanning
     // land here). A single 'modules-loaded' ping made this whole segment a black
@@ -244,6 +252,7 @@ async function prepareRuntimeWithProxyFetch(init, brokers, proxyFetch, transferr
     let routingContext = init.routingContext;
     let contextWindowUsageEnabled = init.contextWindowUsageEnabled !== false;
     let runawayGuardConfig = init.runawayGuardConfig ?? {};
+    let accountHoldPolicy = init.accountHoldPolicy ?? {};
     let promptSuggestionPolicy = init.promptSuggestionPolicy ?? {};
     let advisorPolicy = init.advisorPolicy ?? {};
     // No policy from main yet: Runtime's config boundary holds the missing policy of the package it
@@ -295,6 +304,7 @@ async function prepareRuntimeWithProxyFetch(init, brokers, proxyFetch, transferr
         capabilities: { electronHost: true, asr: true },
         runtimeOwnerKind: 'electron',
         appVersion: init.appVersion,
+        workspaceEvalTurnCaptures: init.workspaceEvalTurnCaptures === true,
         runtimeStartupToken: init.runtimeStartupToken,
         startupExecutionPolicy: init.startupExecutionPolicy ?? 'enabled',
         computerUseClient,
@@ -321,6 +331,7 @@ async function prepareRuntimeWithProxyFetch(init, brokers, proxyFetch, transferr
         skillRegistryDiagnostics: brokers.reportSkillRegistryDiagnostic,
         isContextWindowUsageEnabled: () => contextWindowUsageEnabled,
         getRunawayGuardConfig: () => runawayGuardConfig,
+        getAccountHoldPolicy: () => accountHoldPolicy,
         getPromptSuggestionPolicy: () => promptSuggestionPolicy,
         getAdvisorPolicy: () => advisorPolicy,
         ...electronDeviceOnlineOption(),
@@ -445,7 +456,16 @@ async function prepareRuntimeWithProxyFetch(init, brokers, proxyFetch, transferr
     brokers.pluginAppearance.bind(host.application?.pluginAppearance);
     brokers.miniApp.bind(host.application?.miniApps, host.application?.miniAppAgent);
     brokers.miniAppTool.bind(host.application?.miniAppTools);
+    // Released with this host at shutdown, so a closing runtime posts no stale change.
+    const unsubscribeMiniAppPermissions = host.application?.miniApps?.subscribePermissions((change) => brokers.reportMiniAppPermissionsChanged({
+        type: 'runtime-miniapp-permissions-changed',
+        ...(change.pluginId !== undefined ? { pluginId: change.pluginId } : {}),
+    }));
+    let stopReloadWatch;
     return {
+        startDevReloadWatch: () => {
+            stopReloadWatch = watchDevRuntimeRevision(() => host.cliService?.tryBeginProcessDrainIfIdle().accepted === true, brokers.requestDevReload, (code) => warn('[dev-runtime] Cannot read the build revision. Retrying.', { code }));
+        },
         handleRequest: (request) => host.apiHost.handleRequest(request),
         createTransportHost: runtime.createRuntimeTransportHost,
         createStreamCoordinator: runtime.createRuntimeTransportStreamCoordinator,
@@ -487,6 +507,9 @@ async function prepareRuntimeWithProxyFetch(init, brokers, proxyFetch, transferr
         setContextWindowUsageEnabled: (enabled) => {
             contextWindowUsageEnabled = enabled;
         },
+        setLocale: (locale) => {
+            process.env.MAVIS_ELECTRON_LOCALE = locale;
+        },
         setComputerUsePort: (port, generation) => {
             common.logger.info({ generation, source: 'runtime-computer-use-connect' }, 'Computer Use channel attached to ready runtime');
             activeComputerUseClient = runtime.createComputerUsePortClient({
@@ -499,6 +522,9 @@ async function prepareRuntimeWithProxyFetch(init, brokers, proxyFetch, transferr
         },
         setRunawayGuardConfig: (config) => {
             runawayGuardConfig = config;
+        },
+        setAccountHoldPolicy: (policy) => {
+            accountHoldPolicy = policy;
         },
         setPromptSuggestionPolicy: (policy) => {
             promptSuggestionPolicy = policy;
@@ -520,6 +546,7 @@ async function prepareRuntimeWithProxyFetch(init, brokers, proxyFetch, transferr
             host.apiHost.workspaceIndexingRemoteWorker.notifyCollectionPolicyChanged();
         },
         shutdown: async () => {
+            stopReloadWatch?.();
             brokers.auth.close();
             brokers.networkProbe?.close();
             brokers.browser.close();
@@ -531,6 +558,7 @@ async function prepareRuntimeWithProxyFetch(init, brokers, proxyFetch, transferr
             brokers.miniApp.close();
             brokers.miniAppSurface.close();
             brokers.miniAppTool.close();
+            unsubscribeMiniAppPermissions?.();
             let shutdownFailure;
             try {
                 try {
@@ -670,6 +698,15 @@ if (parentPort) {
                         // Product observation must not affect creation records.
                     }
                 },
+                reportMiniAppPermissionsChanged: (message) => {
+                    try {
+                        parentPort.postMessage(message);
+                    }
+                    catch {
+                        // A lost notice only delays the Host's next read of the list.
+                    }
+                },
+                requestDevReload: () => parentPort.postMessage({ type: 'runtime-dev-reload-ready' }),
                 reportPowerDemand: (active) => {
                     try {
                         const message = { type: 'runtime-power-demand', active };

@@ -4,6 +4,7 @@
 var import_electron = require("electron");
 var EMBEDDED_BROWSER_COMMENT_BRIDGE_EVENT = "embedded-browser:comment-bridge-event";
 var EMBEDDED_BROWSER_AGENT_CURSOR_EVENT = "embedded-browser:agent-cursor-event";
+var EMBEDDED_BROWSER_PAGE_SHORTCUT_KEY = "embedded-browser:page-shortcut-key";
 var EMBEDDED_COMMENT_WORLD_ID = 1004;
 var EMBEDDED_AGENT_CURSOR_WORLD_ID = 1005;
 var EMBEDDED_COMMENT_BRIDGE_API_KEY = "mavisEmbeddedBrowserBridge";
@@ -77,6 +78,25 @@ import_electron.contextBridge.exposeInIsolatedWorld(
     }
   }
 );
+var pageWindow = globalThis;
+function reportUnhandledShortcutKey(event) {
+  if (!event.isTrusted || event.repeat || event.isComposing) return;
+  if (!event.ctrlKey && !event.metaKey) return;
+  const report = {
+    key: event.key,
+    code: event.code,
+    ctrlKey: event.ctrlKey,
+    metaKey: event.metaKey,
+    altKey: event.altKey,
+    shiftKey: event.shiftKey,
+    altGraph: event.getModifierState("AltGraph")
+  };
+  setTimeout(() => {
+    if (event.defaultPrevented) return;
+    import_electron.ipcRenderer.send(EMBEDDED_BROWSER_PAGE_SHORTCUT_KEY, report);
+  }, 0);
+}
+pageWindow.addEventListener?.("keydown", reportUnhandledShortcutKey);
 
 // main/modules/browser/miniapp-preload.ts
 var import_electron4 = require("electron");
@@ -182,6 +202,146 @@ function parseMiniAppHostOpenResponse(value) {
   return result ? { success: true, result } : parseFailure(value);
 }
 
+// ../../packages/shared/dist/miniapp-window.js
+var MINIAPP_SURFACE_ID_ARGUMENT_PREFIX = "--mavis-miniapp-surface-id=";
+var MINIAPP_SURFACE_WINDOW_DIMENSION_FIELDS = [
+  "width",
+  "height",
+  "minWidth",
+  "minHeight"
+];
+var MINIAPP_SURFACE_WINDOW_BOOLEAN_FIELDS = [
+  "resizable",
+  "frame",
+  "transparent",
+  "alwaysOnTop",
+  "skipTaskbar",
+  "clickThrough"
+];
+var MINIAPP_SURFACE_WINDOW_FIELDS = [
+  ...MINIAPP_SURFACE_WINDOW_DIMENSION_FIELDS,
+  ...MINIAPP_SURFACE_WINDOW_BOOLEAN_FIELDS
+];
+var MINIAPP_SURFACE_WINDOW_DIMENSION_MAX = 1e4;
+var MINIAPP_SURFACE_WINDOW_FIELD_SET = new Set(MINIAPP_SURFACE_WINDOW_FIELDS);
+var MINIAPP_WINDOW_ERROR_CODES = [
+  "inline_mode",
+  "not_permitted",
+  "busy",
+  "result_unknown",
+  "invalid_request"
+];
+var MINIAPP_WINDOW_PATCH_DIMENSIONS = ["width", "height"];
+var MINIAPP_WINDOW_PATCH_COORDINATES = ["x", "y"];
+var MINIAPP_WINDOW_COORDINATE_MAX = 1e5;
+var MINIAPP_WINDOW_PATCH_BOOLEANS = [
+  "visible",
+  "resizable",
+  "alwaysOnTop",
+  "clickThrough",
+  "skipTaskbar"
+];
+var MINIAPP_WINDOW_CONSTRUCTION_ONLY_KEYS = /* @__PURE__ */ new Set([
+  "frame",
+  "transparent",
+  "minWidth",
+  "minHeight"
+]);
+var MINIAPP_WINDOW_PATCH_KEYS = /* @__PURE__ */ new Set([
+  "mode",
+  ...MINIAPP_WINDOW_PATCH_DIMENSIONS,
+  ...MINIAPP_WINDOW_PATCH_COORDINATES,
+  ...MINIAPP_WINDOW_PATCH_BOOLEANS
+]);
+function isPlainRecord(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value))
+    return false;
+  const prototype = Object.getPrototypeOf(value);
+  return prototype === Object.prototype || prototype === null;
+}
+function readPatchValue(key, value) {
+  if (key === "mode")
+    return value === "inline" || value === "window";
+  if (MINIAPP_WINDOW_PATCH_DIMENSIONS.includes(key)) {
+    return typeof value === "number" && Number.isFinite(value) && value > 0 && value <= MINIAPP_SURFACE_WINDOW_DIMENSION_MAX;
+  }
+  if (MINIAPP_WINDOW_PATCH_COORDINATES.includes(key)) {
+    return typeof value === "number" && Number.isFinite(value) && Math.abs(value) <= MINIAPP_WINDOW_COORDINATE_MAX;
+  }
+  return typeof value === "boolean";
+}
+function parseMiniAppWindowPatch(value) {
+  if (!isPlainRecord(value))
+    return { ok: false, code: "invalid_request" };
+  const entries = Object.entries(value).filter(([, entry]) => entry !== void 0);
+  if (entries.some(([key]) => !MINIAPP_WINDOW_PATCH_KEYS.has(key) && !MINIAPP_WINDOW_CONSTRUCTION_ONLY_KEYS.has(key))) {
+    return { ok: false, code: "invalid_request" };
+  }
+  if (entries.some(([key]) => MINIAPP_WINDOW_CONSTRUCTION_ONLY_KEYS.has(key))) {
+    return { ok: false, code: "not_permitted" };
+  }
+  if (entries.some(([key, entry]) => !readPatchValue(key, entry))) {
+    return { ok: false, code: "invalid_request" };
+  }
+  return { ok: true, patch: Object.fromEntries(entries) };
+}
+var MINIAPP_WINDOW_OPTION_NUMBERS = [
+  "width",
+  "height",
+  "minWidth",
+  "minHeight",
+  "x",
+  "y"
+];
+var MINIAPP_WINDOW_OPTION_BOOLEANS = [
+  "visible",
+  "resizable",
+  "frame",
+  "transparent",
+  "alwaysOnTop",
+  "clickThrough",
+  "skipTaskbar"
+];
+function parseMiniAppWindowOptions(value) {
+  if (!isPlainRecord(value))
+    return null;
+  const options = {};
+  for (const key of MINIAPP_WINDOW_OPTION_NUMBERS) {
+    const entry = value[key];
+    if (typeof entry !== "number" || !Number.isFinite(entry))
+      return null;
+    options[key] = entry;
+  }
+  for (const key of MINIAPP_WINDOW_OPTION_BOOLEANS) {
+    const entry = value[key];
+    if (typeof entry !== "boolean")
+      return null;
+    options[key] = entry;
+  }
+  return options;
+}
+function parseMiniAppWindowState(value) {
+  if (!isPlainRecord(value))
+    return null;
+  const behavior = value.modeChangeReloadsPage === true ? { modeChangeReloadsPage: true } : {};
+  if (value.mode === "inline")
+    return { mode: "inline", ...behavior };
+  if (value.mode !== "window")
+    return null;
+  const window = parseMiniAppWindowOptions(value.window);
+  return window ? { mode: "window", window, ...behavior } : null;
+}
+function parseMiniAppWindowResult(value) {
+  if (!isPlainRecord(value))
+    return null;
+  if (value.success === true) {
+    const state = parseMiniAppWindowState(value.state);
+    return state ? { success: true, state } : null;
+  }
+  const code = MINIAPP_WINDOW_ERROR_CODES.find((candidate) => candidate === value.code);
+  return value.success === false && code ? { success: false, code } : null;
+}
+
 // ../../packages/shared/dist/miniapp-permissions.js
 var MINIAPP_SWITCH_BY_CAPABILITY = Object.freeze({
   "agent.run": "agent:run",
@@ -208,6 +368,14 @@ var MINIAPP_PERMISSION_DOMAINS = Object.freeze([
   "host",
   "connector"
 ]);
+var MINIAPP_PERMISSION_DESCRIPTOR_BY_DOMAIN = Object.freeze({
+  agent: { fallback: "ask", prompt: "checklist" },
+  session: { fallback: "ask", prompt: "checklist" },
+  connector: { fallback: "ask", prompt: "checklist" },
+  tool: { fallback: "ask", prompt: "call" },
+  device: { fallback: "allow", prompt: "none" },
+  host: { fallback: "allow", prompt: "none" }
+});
 var MINIAPP_STORED_PERMISSION_KEY = Object.freeze({
   "agent:run": "agent:session.run",
   "session:read": "agent:session.read"
@@ -288,7 +456,7 @@ function isMiniAppSpeechFailureCode(value) {
   return MINIAPP_SPEECH_FAILURE_CODES.includes(value);
 }
 function isMiniAppSpeechAudioFormat(value) {
-  if (!isPlainRecord(value))
+  if (!isPlainRecord2(value))
     return false;
   const keys = Object.keys(value);
   const expected = Object.keys(MINIAPP_SPEECH_AUDIO_FORMAT);
@@ -326,16 +494,16 @@ function readMiniAppSpeechAudio(value) {
   return container ? { ok: false, code: "invalid_request" } : { ok: true, audio };
 }
 function parseMiniAppSpeechTranscribeResponse(value) {
-  if (!isPlainRecord(value))
+  if (!isPlainRecord2(value))
     return null;
   if (value.ok === true) {
-    const text = isPlainRecord(value.result) ? value.result.text : void 0;
+    const text = isPlainRecord2(value.result) ? value.result.text : void 0;
     return typeof text === "string" ? { ok: true, result: { text } } : null;
   }
   return value.ok === false && isMiniAppSpeechFailureCode(value.code) ? { ok: false, code: value.code } : null;
 }
 function readMiniAppSpeechPartialMessage(value) {
-  if (!isPlainRecord(value))
+  if (!isPlainRecord2(value))
     return null;
   const { requestId, text } = value;
   return typeof requestId === "string" && requestId && typeof text === "string" ? { requestId, text } : null;
@@ -409,6 +577,7 @@ var MINIAPP_PAGE_ERROR_CODES = Object.freeze({
   INVALID_ARGUMENTS: "invalid_request",
   NOT_PERMITTED: "not_permitted",
   PERMISSION_DENIED: "permission_denied",
+  APPROVAL_REQUIRED: "approval_required",
   BUSY: "busy",
   SESSION_NOT_FOUND: "session_not_found",
   REQUEST_NOT_FOUND: "request_not_found",
@@ -476,7 +645,8 @@ var MINIAPP_AGENT_FAILURE_CODES = [
   "runtime_unavailable",
   "cancelled",
   "result_unknown",
-  "request_not_found"
+  "request_not_found",
+  "approval_required"
 ];
 function isMiniAppAgentBusyReason(value) {
   return value === "session_busy" || value === "queue_full";
@@ -595,7 +765,7 @@ function readOptionalModel(value) {
   return value === void 0 ? void 0 : readMiniAppAgentModelSelection(value);
 }
 function readMiniAppAgentModelSelection(value) {
-  if (!isPlainRecord(value))
+  if (!isPlainRecord2(value))
     return null;
   const { providerId, modelId, variant } = value;
   if (!isNonEmptyString(providerId) || !isNonEmptyString(modelId))
@@ -615,7 +785,7 @@ function readMiniAppAgentModelSelection(value) {
 function readSelectionThinking(value) {
   if (value === void 0)
     return void 0;
-  return isPlainRecord(value) && typeof value.effort === "string" ? { effort: value.effort } : null;
+  return isPlainRecord2(value) && typeof value.effort === "string" ? { effort: value.effort } : null;
 }
 function readStringList(value) {
   return Array.isArray(value) && value.every((entry) => typeof entry === "string") ? [...value] : null;
@@ -623,7 +793,7 @@ function readStringList(value) {
 function readOptionThinking(value) {
   if (value === void 0)
     return void 0;
-  if (!isPlainRecord(value))
+  if (!isPlainRecord2(value))
     return null;
   const efforts = readStringList(value.efforts);
   const defaultEffort = value.default;
@@ -632,7 +802,7 @@ function readOptionThinking(value) {
   return { efforts, ...defaultEffort !== void 0 ? { default: defaultEffort } : {} };
 }
 function readModelOption(value) {
-  if (!isPlainRecord(value))
+  if (!isPlainRecord2(value))
     return null;
   const { providerId, modelId, displayName } = value;
   if (!isNonEmptyString(providerId) || !isNonEmptyString(modelId))
@@ -652,7 +822,7 @@ function readModelOption(value) {
   };
 }
 function readMiniAppAgentModels(value) {
-  if (!isPlainRecord(value) || !Array.isArray(value.models))
+  if (!isPlainRecord2(value) || !Array.isArray(value.models))
     return null;
   const models = [];
   for (const entry of value.models) {
@@ -668,13 +838,13 @@ function readMiniAppAgentModels(value) {
   return { models, default: fallback, ...host ? { host } : {} };
 }
 function readAgentOption(value) {
-  if (!isPlainRecord(value))
+  if (!isPlainRecord2(value))
     return null;
   const { name, displayName, primary } = value;
   return isNonEmptyString(name) && typeof displayName === "string" && typeof primary === "boolean" ? { name, displayName, primary } : null;
 }
 function readMiniAppAgentAgents(value) {
-  if (!isPlainRecord(value) || !Array.isArray(value.agents))
+  if (!isPlainRecord2(value) || !Array.isArray(value.agents))
     return null;
   const agents = [];
   for (const entry of value.agents) {
@@ -686,12 +856,12 @@ function readMiniAppAgentAgents(value) {
   return { agents };
 }
 function readMiniAppAgentCreateRequest(value) {
-  if (!isPlainRecord(value) || !isOptionalNonEmptyString(value.agent))
+  if (!isPlainRecord2(value) || !isOptionalNonEmptyString(value.agent))
     return null;
   return value.agent !== void 0 ? { agent: value.agent } : {};
 }
 function readMiniAppAgentCreateResponse(value) {
-  return isPlainRecord(value) && isNonEmptyString(value.sessionId) ? { sessionId: value.sessionId } : null;
+  return isPlainRecord2(value) && isNonEmptyString(value.sessionId) ? { sessionId: value.sessionId } : null;
 }
 function readMiniAppAgentOpenRequest(value) {
   if (!value || typeof value !== "object")
@@ -765,7 +935,7 @@ function readMiniAppAgentSessionDetail(value) {
 function readSessionError(value) {
   if (value === void 0)
     return void 0;
-  return isPlainRecord(value) && isNonEmptyString(value.message) ? { message: value.message } : null;
+  return isPlainRecord2(value) && isNonEmptyString(value.message) ? { message: value.message } : null;
 }
 function readMiniAppAgentObserveTarget(value) {
   if (!value || typeof value !== "object" || Array.isArray(value))
@@ -1029,143 +1199,11 @@ function parseMiniAppAgentSessionResult(value) {
   const session = readMiniAppAgentSessionDetail(response.session);
   return session ? { ok: true, session } : { ok: false, code: "runtime_unavailable" };
 }
-var MINIAPP_SURFACE_ID_ARGUMENT_PREFIX = "--mavis-miniapp-surface-id=";
-var MINIAPP_SURFACE_WINDOW_DIMENSION_FIELDS = [
-  "width",
-  "height",
-  "minWidth",
-  "minHeight"
-];
-var MINIAPP_SURFACE_WINDOW_BOOLEAN_FIELDS = [
-  "resizable",
-  "frame",
-  "transparent",
-  "alwaysOnTop",
-  "skipTaskbar",
-  "clickThrough"
-];
-var MINIAPP_SURFACE_WINDOW_FIELDS = [
-  ...MINIAPP_SURFACE_WINDOW_DIMENSION_FIELDS,
-  ...MINIAPP_SURFACE_WINDOW_BOOLEAN_FIELDS
-];
-var MINIAPP_SURFACE_WINDOW_DIMENSION_MAX = 1e4;
-var MINIAPP_SURFACE_WINDOW_FIELD_SET = new Set(MINIAPP_SURFACE_WINDOW_FIELDS);
-var MINIAPP_WINDOW_ERROR_CODES = [
-  "inline_mode",
-  "not_permitted",
-  "busy",
-  "result_unknown",
-  "invalid_request"
-];
-var MINIAPP_WINDOW_PATCH_DIMENSIONS = ["width", "height"];
-var MINIAPP_WINDOW_PATCH_COORDINATES = ["x", "y"];
-var MINIAPP_WINDOW_COORDINATE_MAX = 1e5;
-var MINIAPP_WINDOW_PATCH_BOOLEANS = [
-  "visible",
-  "resizable",
-  "alwaysOnTop",
-  "clickThrough",
-  "skipTaskbar"
-];
-var MINIAPP_WINDOW_CONSTRUCTION_ONLY_KEYS = /* @__PURE__ */ new Set([
-  "frame",
-  "transparent",
-  "minWidth",
-  "minHeight"
-]);
-var MINIAPP_WINDOW_PATCH_KEYS = /* @__PURE__ */ new Set([
-  "mode",
-  ...MINIAPP_WINDOW_PATCH_DIMENSIONS,
-  ...MINIAPP_WINDOW_PATCH_COORDINATES,
-  ...MINIAPP_WINDOW_PATCH_BOOLEANS
-]);
-function isPlainRecord(value) {
+function isPlainRecord2(value) {
   if (!value || typeof value !== "object" || Array.isArray(value))
     return false;
   const prototype = Object.getPrototypeOf(value);
   return prototype === Object.prototype || prototype === null;
-}
-function readPatchValue(key, value) {
-  if (key === "mode")
-    return value === "inline" || value === "window";
-  if (MINIAPP_WINDOW_PATCH_DIMENSIONS.includes(key)) {
-    return typeof value === "number" && Number.isFinite(value) && value > 0 && value <= MINIAPP_SURFACE_WINDOW_DIMENSION_MAX;
-  }
-  if (MINIAPP_WINDOW_PATCH_COORDINATES.includes(key)) {
-    return typeof value === "number" && Number.isFinite(value) && Math.abs(value) <= MINIAPP_WINDOW_COORDINATE_MAX;
-  }
-  return typeof value === "boolean";
-}
-function parseMiniAppWindowPatch(value) {
-  if (!isPlainRecord(value))
-    return { ok: false, code: "invalid_request" };
-  const entries = Object.entries(value).filter(([, entry]) => entry !== void 0);
-  if (entries.some(([key]) => !MINIAPP_WINDOW_PATCH_KEYS.has(key) && !MINIAPP_WINDOW_CONSTRUCTION_ONLY_KEYS.has(key))) {
-    return { ok: false, code: "invalid_request" };
-  }
-  if (entries.some(([key]) => MINIAPP_WINDOW_CONSTRUCTION_ONLY_KEYS.has(key))) {
-    return { ok: false, code: "not_permitted" };
-  }
-  if (entries.some(([key, entry]) => !readPatchValue(key, entry))) {
-    return { ok: false, code: "invalid_request" };
-  }
-  return { ok: true, patch: Object.fromEntries(entries) };
-}
-var MINIAPP_WINDOW_OPTION_NUMBERS = [
-  "width",
-  "height",
-  "minWidth",
-  "minHeight",
-  "x",
-  "y"
-];
-var MINIAPP_WINDOW_OPTION_BOOLEANS = [
-  "visible",
-  "resizable",
-  "frame",
-  "transparent",
-  "alwaysOnTop",
-  "clickThrough",
-  "skipTaskbar"
-];
-function parseMiniAppWindowOptions(value) {
-  if (!isPlainRecord(value))
-    return null;
-  const options = {};
-  for (const key of MINIAPP_WINDOW_OPTION_NUMBERS) {
-    const entry = value[key];
-    if (typeof entry !== "number" || !Number.isFinite(entry))
-      return null;
-    options[key] = entry;
-  }
-  for (const key of MINIAPP_WINDOW_OPTION_BOOLEANS) {
-    const entry = value[key];
-    if (typeof entry !== "boolean")
-      return null;
-    options[key] = entry;
-  }
-  return options;
-}
-function parseMiniAppWindowState(value) {
-  if (!isPlainRecord(value))
-    return null;
-  const behavior = value.modeChangeReloadsPage === true ? { modeChangeReloadsPage: true } : {};
-  if (value.mode === "inline")
-    return { mode: "inline", ...behavior };
-  if (value.mode !== "window")
-    return null;
-  const window = parseMiniAppWindowOptions(value.window);
-  return window ? { mode: "window", window, ...behavior } : null;
-}
-function parseMiniAppWindowResult(value) {
-  if (!isPlainRecord(value))
-    return null;
-  if (value.success === true) {
-    const state = parseMiniAppWindowState(value.state);
-    return state ? { success: true, state } : null;
-  }
-  const code = MINIAPP_WINDOW_ERROR_CODES.find((candidate) => candidate === value.code);
-  return value.success === false && code ? { success: false, code } : null;
 }
 
 // main/modules/browser/miniapp-files-preload.ts

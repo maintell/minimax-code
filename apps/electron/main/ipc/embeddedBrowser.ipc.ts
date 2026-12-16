@@ -9,6 +9,8 @@ import { getEmbeddedBrowserManager, openEmbeddedBrowserExternally } from "../mod
 import { normalizeCommentKeys, normalizeCommentRevisions, validateCommentKey } from "../modules/browser/embedded-browser-manager-helpers";
 import { createNewEmbeddedBrowserTab } from "../modules/browser/embedded-browser-new-tab";
 import { normalizeFindInPageRequest, normalizeFindInPageStopAction } from "../modules/browser/embedded-browser-find";
+import { isDesktopRuntimeId } from "@mavis/shared/desktop-runtime";
+import { MAX_LOCAL_SERVER_HINTS } from "@mavis/shared/local-server-origins";
 import { getLocalServerRegistry } from "../modules/local-servers/registry";
 import { getTerminalManager } from "../modules/terminal";
 import { getCategoryLogger } from "../utils/logger";
@@ -113,11 +115,13 @@ function normalizeExecuteToolParams(value) {
 }
 function normalizeNavigateParams(value) {
     if (typeof value === 'string')
-        return { url: value, target: {} };
+        return { url: value, target: {}, typed: false };
     const raw = value && typeof value === 'object' ? value : {};
     return {
         url: typeof raw.url === 'string' ? raw.url : '',
         target: normalizeBrowserTarget(value),
+        // Only address bar input counts as typed in history, not retries or opened links.
+        typed: raw.source === 'address-bar',
     };
 }
 function finiteNumber(value) {
@@ -215,6 +219,9 @@ export function setupEmbeddedBrowserIPC() {
     }
     ipcMain.handle(IPC_CHANNELS.EMBEDDED_BROWSER_COMMENT_BRIDGE_EVENT, (event, envelope) => manager.handleCommentBridgeEvent(event.sender, envelope));
     ipcMain.handle(IPC_CHANNELS.EMBEDDED_BROWSER_AGENT_CURSOR_EVENT, (event, envelope) => manager.handleAgentCursorBridgeEvent(event.sender, envelope));
+    ipcMain.on(IPC_CHANNELS.EMBEDDED_BROWSER_PAGE_SHORTCUT_KEY, (event, report) => {
+        manager.handlePageShortcutKey(event.sender, report);
+    });
     ipcMain.handle(IPC_CHANNELS.EMBEDDED_BROWSER_CREATE, async (event, params) => {
         const createDiagnosticId = nextBrowserCreateDiagnosticId++;
         logIpcReceipt('create', event, {
@@ -237,6 +244,7 @@ export function setupEmbeddedBrowserIPC() {
             visible: params?.visible !== false,
             ...(params?.restoreOnly === true ? { restoreOnly: true } : {}),
             ...(typeof params?.initialUrl === 'string' ? { initialUrl: params.initialUrl } : {}),
+            ...(params?.initialUrlSource === 'address-bar' ? { initialUrlTyped: true } : {}),
             layoutContext: getBrowserLayoutContext(event),
             ...(viewport ? { viewport } : {}),
         };
@@ -383,7 +391,9 @@ export function setupEmbeddedBrowserIPC() {
             tabId: normalized.target.tabId ?? null,
             ...pageIdentity(normalized.url),
         });
-        void Promise.resolve(manager.navigate(normalized.url, normalized.target)).catch(() => { });
+        void Promise.resolve(normalized.typed
+            ? manager.navigate(normalized.url, normalized.target, { typed: true })
+            : manager.navigate(normalized.url, normalized.target)).catch(() => { });
         return { success: true };
     });
     ipcMain.handle(IPC_CHANNELS.EMBEDDED_BROWSER_SCREENSHOT, async (_event, params) => {
@@ -594,8 +604,33 @@ export function setupEmbeddedBrowserIPC() {
             : {}),
     }));
     ipcMain.handle(IPC_CHANNELS.EMBEDDED_BROWSER_OPEN_EXTERNAL, async (_event, params) => openEmbeddedBrowserExternally(normalizeBrowserTarget(params)));
-    ipcMain.handle(IPC_CHANNELS.EMBEDDED_BROWSER_LIST_LOCAL_SERVERS, async (_event, params) => ({
-        success: true,
-        servers: await getLocalServerRegistry().list(typeof params?.sessionId === 'string' ? params.sessionId : null),
-    }));
+    ipcMain.handle(IPC_CHANNELS.EMBEDDED_BROWSER_LIST_LOCAL_SERVERS, async (event, params) => {
+        if (params?.hints !== undefined && !trustedPreviewHost(event)) {
+            return { success: false, error: 'untrusted_sender', servers: [] };
+        }
+        const sessionId = typeof params?.sessionId === 'string' ? params.sessionId : null;
+        const runtimeId = isDesktopRuntimeId(params?.runtimeId) ? params.runtimeId : undefined;
+        const registry = getLocalServerRegistry();
+        if (sessionId && runtimeId && Array.isArray(params?.hints) && params.hints.length > 0) {
+            const hints = [];
+            for (const raw of params.hints.slice(0, MAX_LOCAL_SERVER_HINTS)) {
+                if (!raw || typeof raw !== 'object')
+                    continue;
+                const item = raw;
+                if (typeof item.origin !== 'string')
+                    continue;
+                hints.push({
+                    origin: item.origin.slice(0, 128),
+                    seenAtMs: typeof item.seenAtMs === 'number' ? item.seenAtMs : 0,
+                });
+            }
+            if (hints.length > 0) {
+                registry.ingestHints?.({ sessionId, runtimeId, hints });
+            }
+        }
+        return {
+            success: true,
+            servers: await registry.list(sessionId, runtimeId),
+        };
+    });
 }

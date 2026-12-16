@@ -90,8 +90,8 @@ export async function resolveAgentProfileRenderContext(input, dependencies) {
         ...builtinCoordination(definition, input.bunnyHelperAgents === true),
     };
 }
-/** The read-only sub-agents Bunny's main conversation gets when `bunny.helperAgents` is on. */
-const BUNNY_HELPER_AGENTS = Object.freeze(['explore', 'verifier']);
+/** The read-only sub-agent Bunny's main conversation gets when `bunny.helperAgents` is on. */
+const BUNNY_HELPER_AGENTS = Object.freeze(['verifier']);
 /**
  * Coordination is a bundled built-in declaration; every other owner renders without it.
  * Bunny's bundled declaration has no helpers; the local `bunny.helperAgents` switch adds them.

@@ -1,6 +1,4 @@
 /**
- * 自动更新 IPC 处理
- *
  * 具体实现请参考 modules/updater/
  */
 import { ipcMain } from "electron";
@@ -122,11 +120,8 @@ export async function resolveExplicitInstallPlan() {
         },
     };
 }
-/** 设置 IPC 处理器。 */
 function setupUpdaterIPCHandlers(options) {
-    // 检查更新
-    // options.userTriggered: 是否为用户主动触发
-    ipcMain.handle(IPC_CHANNELS.UPDATER_CHECK, async (_event, options) => {
+    ipcMain.handle(IPC_CHANNELS.UPDATER_CHECK, async (_event, checkOptions) => {
         if (isDev) {
             return { success: true, status: 'not-available' };
         }
@@ -134,7 +129,7 @@ function setupUpdaterIPCHandlers(options) {
         // `checkPendingUpdate` reads the remote feed with autoDownload off and
         // restores it afterwards, so nothing is fetched or installed and the
         // updater's own state machine is left exactly as it was.
-        if (options?.metadataOnly === true) {
+        if (checkOptions?.metadataOnly === true) {
             // A probe must not race whatever already owns the updater: the test
             // branch switch, a check in progress, or a download. Report what the
             // updater already knows instead of starting a second `checkForUpdates`,
@@ -173,10 +168,18 @@ function setupUpdaterIPCHandlers(options) {
                 updateInfo: getCachedUpdateInfo() || undefined,
             };
         }
-        const userTriggered = options?.userTriggered ?? true;
+        const userTriggered = checkOptions?.userTriggered ?? true;
+        if (!userTriggered && options.isAutoUpdateCheckDisabled?.()) {
+            const current = getUpdateStatus();
+            logger.info(`[Updater] 已开启不自动检查更新，跳过后台更新检查 (status: ${current})`);
+            return {
+                success: true,
+                status: hasUpdateReady() ? 'downloaded' : current === 'idle' ? 'not-available' : current,
+                updateInfo: getCachedUpdateInfo() || undefined,
+            };
+        }
         logger.info(`[Updater] 收到检查更新请求 (userTriggered: ${userTriggered}, ` +
             `status: ${getUpdateStatus()}, cachedVersion: ${getCachedUpdateInfo()?.version})`);
-        // 统一设置用户触发标记
         setUserTriggeredCheck(userTriggered);
         // 元数据检查不发布临时状态，所以并发请求不能靠它判断有没有包；只有真的
         // 下载好了才直接返回待安装版本，否则照常走下面的状态机。
@@ -221,7 +224,6 @@ function setupUpdaterIPCHandlers(options) {
                 status: 'checking',
             };
         }
-        // 2. 如果发现新版本（即将开始下载），直接返回
         if (currentStatus === 'available') {
             logger.info('[Updater] 已发现新版本，即将开始下载');
             return {
@@ -281,7 +283,6 @@ function setupUpdaterIPCHandlers(options) {
             };
         }
         if (userTriggered) {
-            // 4.2 其他状态，去服务端检查
             try {
                 logger.info('[Updater] 用户主动触发，检查服务端最新版本');
                 setUpdateStatus('checking');
@@ -411,14 +412,10 @@ function setupUpdaterIPCHandlers(options) {
         logger.info(`[Updater] setAutoUpdateEnabled: ${enabled}`);
         setAutoUpdateEnabled(enabled === true);
     });
-    // 获取当前版本
     ipcMain.handle(IPC_CHANNELS.UPDATER_GET_VERSION, () => {
         return autoUpdater.currentVersion.version;
     });
 }
-/**
- * 设置自动更新 IPC 处理器
- */
 export function setupUpdaterIPC(options = {}) {
     // 开发环境不启用自动更新，但仍需注册 IPC handlers
     if (isDev) {
@@ -428,6 +425,5 @@ export function setupUpdaterIPC(options = {}) {
     }
     // 初始化更新模块（配置、事件监听、启动检查）
     initUpdater();
-    // 设置 IPC 处理器
     setupUpdaterIPCHandlers(options);
 }

@@ -2,13 +2,14 @@ import { restoreManagedSkillReceiptsFromHistory, } from '@mavis/shared/local-run
 import { MAVIS_CAPABILITY_TOOL_NAMES } from '@mavis/agent-tools/cron';
 // The host-neutral entry, not the package root: the root carries Node IO and
 // product runtimes, which the architecture gate keeps out of Turn assembly.
-import { BUILTIN_NAMESPACED_TOOL_NAMES } from '@mavis/agent-tools/namespaced-tools';
+import { BUILTIN_NAMESPACED_TOOL_NAMES, isNamespacedOnDemandToolDisabledBySkills, } from '@mavis/agent-tools/namespaced-tools';
 import { createMcpInvokeTool, readToolSearchTurnFacts, renderMcpToolSearchHintBlock, resolveMcpDisclosureOptions, toolSearchTurnWiring, } from '@mavis/agent-tools/mcp-disclosure';
 import { filterCanonicalNativeToolCeiling, getSuppressedToolNamesForModelCapabilities, isCanonicalBuiltinTurn, } from '@mavis/agent-tools/tool-policy';
 import { AGENT_BUILTIN_MCP_TOOL_IDS, AGENT_BUILTIN_TOOL_IDS } from '@mavis/config';
 import { isManagedTool, managedSkillToolsDeps, withManagedSkillTools, } from './local-turn-tool-managed-skills.js';
 import { mergeAgentHostTurnCapabilities } from './local-turn-plugin-capabilities.js';
 import { DELEGATION_TOOL_NAMES, isAgentAuthorityToolAllowed, isTrustedCoordinator, keepsCoordinatorCliTool, shapeCoordinatorTools, } from './local-turn-tool-authority.js';
+import { ptcToolSearchDataTypes } from '../runner/ptc/tool-sdk.js';
 import { isPtcTurnEnabled, resolvedTurnCatalog } from './local-turn-tool-ptc/index.js';
 /** The zero-parameter tool that forwards the conversation to the Session's advisor model. */
 export const ADVISOR_TOOL_NAME = 'advisor';
@@ -146,24 +147,30 @@ function restoreTurnSkillReceipts(input, nativeTools) {
         ...(input.logger ? { logger: input.logger } : {}),
     });
 }
-export function buildLocalTurnToolCatalog(input) {
+export function buildLocalTurnToolCatalog(rawInput) {
+    const inventory = filterLocalTurnCapabilityInventory(rawInput);
+    logAgentToolSelectorSummary(rawInput, inventory.selectorSummary);
+    const shaped = shapeCoordinatorTools(rawInput.agentProfile, inventory, {
+        hostMavisSplit: typeof rawInput.sources.catalog?.ptcMavisTools === 'function',
+    });
+    const coordinator = isTrustedCoordinator(rawInput.agentProfile);
+    const disabledSkillNames = rawInput.sources.disabledBuiltinSkillNames;
+    const enabledNativeTools = withoutDisabledSkillTools(shaped.nativeTools, coordinator, disabledSkillNames);
+    // Before the gate reads the store, which a restart emptied while the
+    // conversation still holds the Skill bodies that justify these receipts.
+    restoreTurnSkillReceipts(rawInput, enabledNativeTools);
+    return assembleTurnToolCatalog(rawInput.history ? { ...rawInput, history: [] } : rawInput, inventory, { mcpEntries: shaped.mcpEntries, coordinator, disabledSkillNames, enabledNativeTools });
+}
+function assembleTurnToolCatalog(input, inventory, shaped) {
     const options = withoutOverriddenCatalog(resolveMcpDisclosureOptions(input.config, input.env), input.remindersOff);
     // Decided before disclosure: it picks the call wording and the deferral threshold
     // (PTC Turns keep `thresholdPct`; non-PTC Turns use `deferBudgetTokens`).
     const ptc = isPtcTurnEnabled(input.ptcEnabled === true);
     const excludedNames = getSuppressedToolNamesForModelCapabilities(input.modelCapabilities);
-    const inventory = filterLocalTurnCapabilityInventory(input);
-    logAgentToolSelectorSummary(input, inventory.selectorSummary);
-    const shaped = shapeCoordinatorTools(input.agentProfile, inventory, {
-        hostMavisSplit: typeof input.sources.catalog?.ptcMavisTools === 'function',
-    });
-    const { mcpEntries } = shaped;
-    // Before the gate reads the store, which a restart emptied while the
-    // conversation still holds the Skill bodies that justify these receipts.
-    restoreTurnSkillReceipts(input, shaped.nativeTools);
+    const { mcpEntries, coordinator, disabledSkillNames, enabledNativeTools } = shaped;
     // Gated before disclosure, so run_code's trusted set and the mcp_invoke
     // registry both hold the wrapped objects and no path reaches the raw impl.
-    const nativeTools = withManagedSkillTools(withoutUnboundAdvisor(shaped.nativeTools, input.advisorBound === true), managedSkillToolsDeps({ ...input, coordinator: isTrustedCoordinator(input.agentProfile) }, ptc));
+    const nativeTools = withManagedSkillTools(withoutUnboundAdvisor(enabledNativeTools, input.advisorBound === true), managedSkillToolsDeps({ ...input, coordinator, disabledSkillNames }, ptc));
     const { threadGoalTools } = inventory;
     const model = input.llmModel;
     const tools = [
@@ -195,9 +202,11 @@ export function buildLocalTurnToolCatalog(input) {
         ...(input.userText !== undefined ? { userText: input.userText } : {}),
         hostCapabilityNeedsTools: input.hostCapabilityNeedsTools === true,
         computerUseGrantable: input.computerUseGrantable === true,
+        operatorToolsBlocked: input.operatorToolsBlocked === true,
         ...(desktopCapabilities ? { capabilities: desktopCapabilities } : {}),
-        ...(ptc ? { ptc: true } : {}),
+        ...(ptc ? { ptc: true, ptcDataTypes: ptcToolSearchDataTypes(nativeTools) } : {}),
         ...pluginAgentRosterField(input.remindersOff),
+        disabledSkillNames,
         metricsClient: input.metricsClient,
         ...toolSearch.mergeInput,
     });
@@ -212,7 +221,7 @@ export function buildLocalTurnToolCatalog(input) {
     const catalog = resolvedTurnCatalog(merged.tools, ptc, {
         trustedNativeTools,
         input,
-        coordinator: isTrustedCoordinator(input.agentProfile),
+        coordinator,
         rules,
         gates: {
             isSaveScriptAllowedByTurn: (candidate) => isReadyTurnToolAllowed({
@@ -532,6 +541,14 @@ const BUILTIN_MCP_TOOL_NAMES = new Set(AGENT_BUILTIN_MCP_TOOL_IDS);
 function selectsToolExplicitly(selection, name) {
     const target = normalizedSelectorName(name);
     return selection?.tools?.some((entry) => normalizedSelectorName(entry) === target) === true;
+}
+function withoutDisabledSkillTools(tools, coordinator, disabledSkillNames) {
+    if (!disabledSkillNames?.length)
+        return tools;
+    return tools.filter((tool) => !isNamespacedOnDemandToolDisabledBySkills(tool.def, {
+        coordinator,
+        disabledSkillNames,
+    }));
 }
 /**
  * The advisor tool is in the raw inventory of every Turn so Task capture can freeze it, but a

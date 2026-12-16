@@ -6,12 +6,50 @@
 import path from 'node:path';
 import { parseWindowsNativeDelete, windowsTrashLauncherPath } from '@mavis/permission';
 import { inspectTrashRuntime, isGitBashTrashLauncherTrusted, } from '../../../infra/process/ensure-trash-script.js';
-import { inspectAndRepairWindowsTrashRuntime } from '../../../infra/process/repair-windows-trash-runtime.js';
+import { inspectAndRepairWindowsTrashRuntimeAsync } from '../../../infra/process/repair-windows-trash-runtime.js';
 import { evaluateLocalPermissionCheck, evaluateWindowsPathSafetyCheck } from './checkers.js';
 import { findWindowsDeleteReason, resolveWindowsShellFamily, isRecoverableDeleteInsideWorkspace, isDeleteLikeCommand, commandContainsRmSegment, hasPosixSubstitutionDelete, hasUntrustedMavisTrashExecutable, everyDeleteSegmentIsSafelyRewritable, needsWindowsPathSafetyCheck, } from './windows/delete-policy.js';
-/** Shell facts every local checker call of one permission request shares. */
-export function runtimeCheckerShell(hostShellFamily, params, nativeDelete) {
+/**
+ * Remembers the last resolved `trustedShellFamily` per Session so non-Bash
+ * tools keep a stable `permission.context` without probing host fallback shells.
+ */
+export function createSessionShellMemory(maxEntries = 256) {
+    const bySession = new Map();
+    return {
+        remember(sessionId, family) {
+            if (!family)
+                return;
+            bySession.delete(sessionId);
+            bySession.set(sessionId, family);
+            if (bySession.size > maxEntries) {
+                const oldest = bySession.keys().next().value;
+                if (oldest !== undefined)
+                    bySession.delete(oldest);
+            }
+        },
+        forget(sessionId) {
+            bySession.delete(sessionId);
+        },
+        resolve(params, hasShellResolver, readHostShellFamily, platform = process.platform) {
+            if (params.trustedShellFamily !== undefined)
+                return params.trustedShellFamily;
+            const remembered = params.sessionId ? bySession.get(params.sessionId) : undefined;
+            if (remembered !== undefined)
+                return remembered;
+            if (platform === 'win32' && hasShellResolver && params.toolName !== 'bash')
+                return 'unknown';
+            return readHostShellFamily() ?? 'unknown';
+        },
+    };
+}
+/**
+ * Shell facts every local checker call of one permission request shares.
+ * Evaluate `readHostShellFamily` lazily so bound sessions with
+ * `trustedShellFamily` never trigger fallback host shell detection.
+ */
+export function runtimeCheckerShell(readHostShellFamily, params, nativeDelete) {
     const bash = params.toolName === 'bash';
+    const hostShellFamily = !bash || params.trustedShellFamily !== undefined ? undefined : readHostShellFamily();
     return {
         shellFamily: params.trustedShellFamily ?? hostShellFamily ?? (nativeDelete ? 'unknown' : undefined),
         recoverableRm: !nativeDelete && bash,
@@ -48,9 +86,11 @@ function safetyDenial(reason) {
  * an allowed delete recoverable. A Git Bash session additionally requires its
  * own launcher to hold the exact bundled bytes.
  */
-function evaluateWindowsTrashDelete(deps, command, shell) {
+async function evaluateWindowsTrashDelete(deps, command, shell) {
     const dataDir = deps.configGetter().dataDir;
-    const trash = inspectAndRepairWindowsTrashRuntime(dataDir, deps.trashRuntimeProbe);
+    const trash = await inspectAndRepairWindowsTrashRuntimeAsync(dataDir, deps.trashRuntimeProbe, {
+        isShuttingDown: deps.isShuttingDown,
+    });
     if (!trash.available || (shell.posix && !isGitBashTrashLauncherTrusted(dataDir))) {
         const unavailableReason = trash.available
             ? 'Git Bash launcher missing or changed'
@@ -81,7 +121,7 @@ function hostDeleteShell(deps, params) {
  * The startup opt-out skips broad command/path checks. While native deletion
  * is disabled, trash health/trust checks and recoverable-delete metadata remain.
  */
-function evaluateWindowsDeleteSafety(deps, request) {
+async function evaluateWindowsDeleteSafety(deps, request) {
     const { command, params, nativeDelete, skipWindowsHardSafetyChecks } = request;
     // Path safety parses targets independently; only recoverable mode needs a rewrite.
     if (!command || nativeDelete)
@@ -99,7 +139,10 @@ function evaluateWindowsDeleteSafety(deps, request) {
         return safetyDenial(`Local hard safety policy blocked ${params.toolName}: ${permanentDeleteReason}. Use mavis-trash for recoverable removal; permanent Windows delete commands are not allowed. ${RECOVERABLE_DELETE_INSTRUCTION}`);
     }
     if (isDeleteLikeCommand(command, posix)) {
-        const trashDenial = evaluateWindowsTrashDelete(deps, command, { family: shellFamily, posix });
+        const trashDenial = await evaluateWindowsTrashDelete(deps, command, {
+            family: shellFamily,
+            posix,
+        });
         if (trashDenial)
             return trashDenial;
     }
@@ -113,13 +156,13 @@ function skipsWindowsPathPolicy(deps, request) {
     const { params, command } = request;
     if (command !== undefined && params.trustedShellFamily === 'posix')
         return false;
-    return !needsWindowsPathSafetyCheck(params.toolName, params.input, command, params.trustedShellFamily ?? deps.shellFamily);
+    return !needsWindowsPathSafetyCheck(params.toolName, params.input, command, command === undefined ? undefined : (params.trustedShellFamily ?? deps.shellFamily));
 }
 export async function evaluateWindowsHardSafety(deps, request) {
     const { params, platform, skipWindowsHardSafetyChecks } = request;
     if (platform !== 'win32')
         return {};
-    const deleteSafety = evaluateWindowsDeleteSafety(deps, request);
+    const deleteSafety = await evaluateWindowsDeleteSafety(deps, request);
     if (deleteSafety.denial)
         return deleteSafety;
     const { recoverableNativeDelete } = deleteSafety;
@@ -134,7 +177,7 @@ export async function evaluateWindowsHardSafety(deps, request) {
         workspaceDir: workingDirectory,
         additionalWorkspaceDirs: params.trustedAdditionalWorkingPaths,
         platform,
-        ...runtimeCheckerShell(deps.shellFamily, params, request.nativeDelete),
+        ...runtimeCheckerShell(() => deps.shellFamily, params, request.nativeDelete),
     });
     const recoverableInsideWorkspace = recoverableNativeDelete !== undefined &&
         workingDirectory !== undefined &&
@@ -162,7 +205,7 @@ export async function evaluateNativeDeleteSafety(deps, request, windowsHardSafet
         additionalWorkspaceDirs: params.trustedAdditionalWorkingPaths,
         platform,
         skipWindowsHardSafetyChecks,
-        ...runtimeCheckerShell(deps.shellFamily, params, true),
+        ...runtimeCheckerShell(() => deps.shellFamily, params, true),
     });
     if (nativeHardCheck?.behavior === 'deny' && nativeHardCheck.denyKind === 'bypass-immune') {
         return safetyDenial(nativeHardCheck.reason);

@@ -1,6 +1,3 @@
-/**
- * Tool-level permission checkers barrel export.
- */
 import { BashToolPermissionChecker } from './bash-checker.js';
 import { ExtensionToolPermissionChecker } from './extension-checker.js';
 import { FsToolPermissionChecker } from './fs-checker.js';

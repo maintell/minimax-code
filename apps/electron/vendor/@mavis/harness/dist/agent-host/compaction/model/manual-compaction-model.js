@@ -1,12 +1,13 @@
 import { composeStreamFn, recordPiLLMCallMetrics, withLLMRetry, withTurnRequestPhase, } from '@mavis/agent-core/pi-turn-runner';
 import { lastModelRequestFacts } from '../../execution/turn-state-layer/turn-state.js';
-import { resolveCompactionModelBinding, selectCompactionModelPlan } from './compaction-model-plan.js';
+import { resolveCompactionModelBinding, selectCompactionModelPlan, } from './compaction-model-plan.js';
 /**
  * The Turn's route stream for one manual compaction. Like automatic compaction, every request
  * carries the compaction phase; the host names the header for the managed route only.
  */
 export function manualCompactionStreamFn(input) {
     return withTurnRequestPhase(withLLMRetry(composeStreamFn(input.llm), {
+        ...input.llmRetry,
         sessionId: input.sessionId,
         turnId: input.turnId,
         scope: 'compaction',

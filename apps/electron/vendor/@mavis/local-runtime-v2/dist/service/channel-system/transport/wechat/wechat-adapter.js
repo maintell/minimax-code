@@ -21,15 +21,15 @@
  * live in `wechat-attachments.ts` / `wechat-questionnaire.ts` so this file
  * stays within the 500-line layout budget.
  */
-import { extname } from 'node:path';
 import { detach } from '../../settle.js';
 import { prepareChannelOutboundMessage } from '../../delivery/outbound-message.js';
+import { isChannelEnglishLocale } from '../../delivery/receipt-locale.js';
 import { LocalChannelClientUnavailableError, } from '../../ingress/runner.js';
 import { isUsableWeChatBinding, LocalWeChatChannelStore } from './wechat-store.js';
 import { parseLocalWeChatEvent } from './inbound/wechat-events.js';
 import { decodeWeChatAttachmentKey, resolveWeChatAttachments, writeWeChatAttachmentFile, } from './inbound/wechat-attachment-support.js';
 import { decodeAttachmentKey, extractFileName, extractWeChatAttachmentRefs, guessMimeFromKind, readMediaBuffer, } from './inbound/wechat-attachments.js';
-import { buildDownloadResolveContext, downloadScope, readString, WeChatContextTokenCache, WECHAT_CDN_BASE_URL, } from './wechat-adapter-helpers.js';
+import { buildDownloadResolveContext, downloadScope, readString, weChatDeliveryFileName, WeChatNotifyState, WeChatContextTokenCache, uploadWeChatMediaByKind, WECHAT_CDN_BASE_URL, } from './wechat-adapter-helpers.js';
 import { LocalWeChatMonitorWire } from './inbound/wechat-monitor-wire.js';
 import { IDLE_CHANNEL_TRANSPORT, } from '../../ingress/channel-transport-status.js';
 import { formatPermissionText, parsePermissionCommand } from './wechat-permission.js';
@@ -62,6 +62,29 @@ export class LocalWeChatChannelAdapter {
      * See {@link WeChatContextTokenCache}.
      */
     contextTokens = new WeChatContextTokenCache();
+    notifyState = new WeChatNotifyState(this.contextTokens);
+    /**
+     * Whether a recent inbound user message established a reply context for
+     * `chatId`. Read-only: a proactive notification asks this before sending,
+     * because iLink refuses an outbound message without a context token.
+     */
+    hasContextToken(chatId) {
+        return Boolean(this.contextTokens.cached(chatId));
+    }
+    contextBlockFor(chatId) {
+        return this.notifyState.blockFor(chatId) ?? undefined;
+    }
+    notifyFailureFor(chatId) {
+        return this.notifyState.failureFor(chatId);
+    }
+    /**
+     * The verified registration creator recorded when this Bot was authorized,
+     * or `undefined`. Read through the store so the proof rules stay in one
+     * place; a coordinator route accepts nobody else.
+     */
+    getVerifiedCreator() {
+        return this.store.getVerifiedCreator(this.clientName);
+    }
     /**
      * Typing refresh plus the chats a waiting sync questionnaire holds silent.
      * iLink typing auto-clears after ~4s, so a turn-long indicator re-sends on a
@@ -308,6 +331,9 @@ export class LocalWeChatChannelAdapter {
     }
     async sendMessage(input) {
         const outbound = prepareChannelOutboundMessage(input);
+        // Only the proactive notification edge sets this; the final-reply path
+        // leaves uploads untimed, as it always has.
+        const { uploadTimeoutMs } = input;
         const record = await this.store.get(this.agentName);
         if (!isUsableWeChatBinding(record)) {
             return this.appendOutboundError(outbound, 'WeChat binding not configured');
@@ -332,6 +358,7 @@ export class LocalWeChatChannelAdapter {
                     contextToken,
                     text: bodyText,
                 });
+                this.contextTokens.recordSent(outbound.ctx.chatId, contextToken);
                 messageId = sent.messageId;
             }
             for (const media of outbound.media ?? []) {
@@ -342,6 +369,7 @@ export class LocalWeChatChannelAdapter {
                     cdnBaseUrl,
                     media,
                     mediaErrors,
+                    uploadTimeoutMs,
                 });
                 if (sentId)
                     messageId = sentId;
@@ -355,6 +383,7 @@ export class LocalWeChatChannelAdapter {
             });
         }
         catch (err) {
+            this.notifyState.noteFailure(outbound.ctx.chatId, contextToken, err);
             return this.appendOutboundError(outbound, err instanceof Error ? err.message : String(err));
         }
     }
@@ -374,11 +403,15 @@ export class LocalWeChatChannelAdapter {
     async settleSentOutbound(settle) {
         const { outbound, mediaErrors } = settle;
         let messageId = settle.messageId;
-        if (mediaErrors.length > 0) {
+        // A token iLink refused (ret=-2) is gone from the cache, and a notice on it
+        // would only fail again. A token merely replaced by a newer user message is
+        // still sendable, so the notice goes out on whatever is cached now.
+        const tokenRefused = this.contextTokens.invalidationFor(outbound.ctx.chatId) !== undefined;
+        if (mediaErrors.length > 0 && !tokenRefused) {
             const sent = await this.sdk.sendText({
                 client: settle.client,
                 to: outbound.ctx.chatId,
-                contextToken: settle.contextToken,
+                contextToken: this.contextTokens.cached(outbound.ctx.chatId) || settle.contextToken,
                 text: mediaErrors.join('\n\n'),
             });
             messageId = sent.messageId;
@@ -397,16 +430,6 @@ export class LocalWeChatChannelAdapter {
             ...(mediaErrors.length > 0 ? { error: mediaErrors.join('\n') } : {}),
         };
     }
-    deliveryFileName(media) {
-        const originalName = extractFileName(media.path);
-        const extension = media.path.startsWith('data:') ? '' : extname(originalName);
-        const title = media.name?.trim() || originalName;
-        // A delivery title is not necessarily a filename. Keep its wording while preserving
-        // the source file type so WeChat can select a viewer.
-        return extension && !title.toLowerCase().endsWith(extension.toLowerCase())
-            ? `${title}${extension}`
-            : title;
-    }
     /**
      * Send one outbound media item; a failure records a user-visible marker in
      * `mediaErrors` and never aborts the remaining items. Uses the
@@ -419,17 +442,18 @@ export class LocalWeChatChannelAdapter {
      */
     async sendOneMedia(send) {
         const { media } = send;
-        const fileName = this.deliveryFileName(media);
+        const fileName = weChatDeliveryFileName(media);
         try {
             const buf = await readMediaBuffer(media.path);
             const mimeType = (media.mimeType && media.mimeType.includes('/') ? media.mimeType : undefined) ??
                 guessMimeFromKind(media.kind);
-            const upload = await this.uploadByKind({
+            const upload = await uploadWeChatMediaByKind(this.sdk, {
                 client: send.client,
                 buf,
                 toUserId: send.chatId,
                 cdnBaseUrl: send.cdnBaseUrl,
                 kind: media.kind,
+                uploadTimeoutMs: send.uploadTimeoutMs,
             });
             const sent = await this.sdk.sendMediaFile({
                 client: send.client,
@@ -439,6 +463,7 @@ export class LocalWeChatChannelAdapter {
                 fileName,
                 mimeType,
             });
+            this.contextTokens.recordSent(send.chatId, send.contextToken);
             logger.info({ kind: media.kind, name: media.name ?? extractFileName(media.path), mimeType }, 'WeChat outbound media sent');
             return sent.messageId;
         }
@@ -446,7 +471,10 @@ export class LocalWeChatChannelAdapter {
             const name = media.name ?? extractFileName(media.path) ?? media.kind;
             const msg = err instanceof Error ? err.message : String(err);
             logger.error({ err, kind: media.kind, name }, 'WeChat outbound media failed');
-            send.mediaErrors.push(`[媒体发送失败: ${name} — ${msg}]`);
+            this.notifyState.noteFailure(send.chatId, send.contextToken, err);
+            send.mediaErrors.push(isChannelEnglishLocale()
+                ? `[Media send failed: ${name} — ${msg}]`
+                : `[媒体发送失败: ${name} — ${msg}]`);
             return undefined;
         }
     }
@@ -488,9 +516,6 @@ export class LocalWeChatChannelAdapter {
             ...(resolved.error ? { error: resolved.error } : {}),
         };
     }
-    // -------------------------------------------------------------------------
-    // Questionnaire
-    // -------------------------------------------------------------------------
     async renderQuestionnaire(input) {
         const text = appendLostEntryNotice(formatQuestionnaireText(input.renderable), input.notice);
         const record = await this.store.get(this.agentName);
@@ -666,9 +691,6 @@ export class LocalWeChatChannelAdapter {
         }
         return undefined;
     }
-    // -------------------------------------------------------------------------
-    // Permission
-    // -------------------------------------------------------------------------
     /**
      * Render a pending permission ask as a plain-text WeChat card. The core
      * {@link LocalChannelPermissionBridge} owns the pending map (keyed by
@@ -733,22 +755,6 @@ export class LocalWeChatChannelAdapter {
         if (!behavior)
             return null;
         return { behavior };
-    }
-    // -------------------------------------------------------------------------
-    // Internal helpers
-    // -------------------------------------------------------------------------
-    async uploadByKind(params) {
-        const { client, buf, toUserId, cdnBaseUrl, kind } = params;
-        if (kind === 'image') {
-            return this.sdk.uploadImage({ client, buf, toUserId, cdnBaseUrl });
-        }
-        if (kind === 'video') {
-            return this.sdk.uploadVideo({ client, buf, toUserId, cdnBaseUrl });
-        }
-        // audio + file → uploadFile (WeChat has no voice primitive; audio rides
-        // as a file). Matches historical `imGateway/platforms/wechat.ts` which
-        // collapsed audio onto sendFileMessage as well.
-        return this.sdk.uploadFile({ client, buf, toUserId, cdnBaseUrl });
     }
     async downloadAttachmentBytes(input) {
         const record = await this.store.get(this.agentName);

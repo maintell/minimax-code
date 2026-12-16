@@ -1,0 +1,19 @@
+{
+  "schemaVersion": 1,
+  "name": "mac-calendar",
+  "displayName": "日历",
+  "version": "1.0.0",
+  "description": "按时间段查看 Mac 日历，或向指定日历添加活动。查询可能遗漏重复活动。",
+  "author": "MiniMax",
+  "icon": "icon.png",
+  "category": "Other",
+  "exampleQueries": [
+    "查看我今天的日程",
+    "在「工作」日历里添加明天上午十点到十点半的周会"
+  ],
+  "apps": [],
+  "mcpServers": [],
+  "skills": [
+    "skills/mac-calendar/SKILL.md"
+  ]
+}

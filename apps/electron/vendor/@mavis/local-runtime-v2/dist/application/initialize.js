@@ -22,6 +22,9 @@ function sessionEndOptions(options) {
         ...(options.pauseActiveGoalForArchive
             ? { pauseActiveGoalForArchive: options.pauseActiveGoalForArchive }
             : {}),
+        ...(options.stopArchivedSessionBackgroundTasks
+            ? { stopArchivedSessionBackgroundTasks: options.stopArchivedSessionBackgroundTasks }
+            : {}),
     };
 }
 /** Constructs named feature applications without adding an aggregate forwarding facade. */

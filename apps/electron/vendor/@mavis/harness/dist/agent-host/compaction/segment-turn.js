@@ -161,9 +161,11 @@ async function commitSegment(input, commit) {
 export function segmentCompactionRoute(input) {
     const { llm } = input;
     const streamFn = withTurnRequestPhase(withLLMRetry(composeStreamFn(llm), {
+        ...input.compaction?.llmRetry,
         sessionId: input.sessionId,
         turnId: `${input.turnId}:segment-compaction`,
         scope: 'compaction',
+        ...(llm.callLifecycle ? { lifecycle: llm.callLifecycle } : {}),
         onCallSettled: (event) => recordPiLLMCallMetrics(input.compaction?.metricsClient, 'compact', event, llm.route),
     }), () => 'compaction', llm.turnPhaseHeader);
     return {

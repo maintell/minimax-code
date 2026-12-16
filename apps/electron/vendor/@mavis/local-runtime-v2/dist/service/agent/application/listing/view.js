@@ -62,11 +62,19 @@ export async function readAgentViewReferences(repository, meta, canonical, exact
         : undefined;
     return { identity, config, canonicalOwner };
 }
+function resolveAgentViewDescription(builtin, identity, definition) {
+    const stored = identity?.description;
+    const builtinDefault = definition?.identity.description;
+    if (builtin && (!stored || definition?.defaultDescriptions?.includes(stored))) {
+        return builtinDefault ?? stored;
+    }
+    return stored ?? builtinDefault;
+}
 function toAgentViewOptionalFields(input) {
     const { meta, canonical, exactOwnerName, identity, config, definition, builtin } = input;
     return {
         ...(meta.rootSessionId ? { rootSessionId: meta.rootSessionId } : {}),
-        ...toOptionalTextField('description', identity?.description ?? definition?.identity.description),
+        ...toOptionalTextField('description', resolveAgentViewDescription(builtin, identity, definition)),
         ...toOptionalTextField('avatar', identity?.avatar ?? definition?.identity.avatar),
         ...(config?.defaultWorkspaceDir ? { defaultWorkspaceDir: config.defaultWorkspaceDir } : {}),
         ...(builtin && exactOwnerName !== canonical ? { legacySourceName: exactOwnerName } : {}),

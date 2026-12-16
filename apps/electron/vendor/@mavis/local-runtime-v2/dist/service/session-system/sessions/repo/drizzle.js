@@ -149,7 +149,7 @@ class DrizzleSessionRepository {
                         agentInternalWorkspaceDir: this.options.agentInternalWorkspaceDir,
                     });
                 }
-            });
+            }, { behavior: 'immediate' });
         }
         catch (error) {
             if (isUniqueViolation(error))
@@ -314,7 +314,7 @@ class DrizzleSessionRepository {
             deleteSessionSearchDocument(tx, sessionId);
             tx.delete(sessionAgentState).where(eq(sessionAgentState.sessionId, sessionId)).run();
             tx.delete(sessions).where(eq(sessions.sessionId, sessionId)).run();
-        });
+        }, { behavior: 'immediate' });
     }
     async touch(sessionId, updatedAtMs) {
         this.options.db
@@ -406,7 +406,7 @@ class DrizzleSessionRepository {
             for (const row of rows) {
                 writeRow(tx, row, applySessionUpdate(decodeSessionRow(row), { parentSessionId: nextParentSessionId }, nowMs));
             }
-        });
+        }, { behavior: 'immediate' });
     }
     async applyAgentState(input) {
         assertAgentStateMutation(input);
@@ -730,7 +730,7 @@ class DrizzleSessionRepository {
                     historyRelativeDir: current.historyRelativeDir,
                 };
             writeRow(tx, existing, next);
-        });
+        }, { behavior: 'immediate' });
     }
 }
 function scanLimitPredicate(db, value) {

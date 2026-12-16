@@ -230,7 +230,6 @@ function resolveChannelEnqueueRejectionReceipt(input) {
         ...(imReceipt ? { imReceipt } : {}),
     };
 }
-/** Builds the existing inbound result for a mapped pre-admission rejection. */
 export function resolveChannelEnqueueRejectionInboundResult(input) {
     if (input.error instanceof LocalChannelRootlessError &&
         (input.error.code === 'CHANNEL_IM_AGENT_UNAVAILABLE' ||

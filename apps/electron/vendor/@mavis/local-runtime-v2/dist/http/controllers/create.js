@@ -1,6 +1,6 @@
 import { MiniAppLaunchpadController } from './mini-app-launchpad.controller.js';
 import { BunnyController, } from './bunny.controller.js';
-import { TaskSuggestionController } from './task-suggestion.controller.js';
+import { TaskSuggestionControllerBase } from '../generated/task-suggestion-controller-base.gen.js';
 import { AgentShellController } from './agent-shell.controller.js';
 import { MergeRequestController } from './merge-request.controller.js';
 import { MergeRequestControllerBase } from '../generated/merge-request-controller-base.gen.js';
@@ -87,7 +87,7 @@ export function createControllers(services) {
         workspaceIndexing: createWorkspaceIndexingAdapter(services),
         cron: createCronAdapter(services),
         goal: services.goal ? new GoalController(services.goal) : goalController,
-        taskSuggestion: new TaskSuggestionController(services.taskSuggestions),
+        taskSuggestion: new TaskSuggestionControllerBase(),
         channel: services.channelSystem
             ? createChannelController(services.channelSystem.legacyHttp)
             : channelController,
@@ -131,7 +131,6 @@ function createPreferenceAdapter(services) {
         workspaceIndexing: services.workspace?.indexing,
         composerSendBehavior: services.composerSendBehavior,
         composerEnterBehavior: services.composerEnterBehavior,
-        computerUseDefaultPreference: services.computerUseDefaultPreference,
     });
 }
 function createWorkspaceIndexingAdapter(services) {

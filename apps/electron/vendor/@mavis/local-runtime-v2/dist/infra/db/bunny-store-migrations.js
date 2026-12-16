@@ -494,6 +494,91 @@ const hideRefusedWorkingStateEntries = {
             database.exec('ALTER TABLE local_runtime_working_state_entries ADD COLUMN review_hidden_at_ms INTEGER');
     },
 };
+/**
+ * Bunny 独立库 v21：事件驱动一期的三张表。`local_runtime_bunny_inbox` 每个唤起主对话的事件（含用户的输入）和
+ * Worker 自己用的信号一行，处理状态只由 Worker 改；`local_runtime_bunny_outbox` 主对话给用户看的输出一条一行
+ * （Bunny 的话、一轮结束）；`local_runtime_bunny_outbox_cursors` 记每个异步出口读到哪一行。
+ * 只建表建索引，不改已有表：撤销这一版本的代码后，旧版本不读这三张表，也不在打开时检查它们。
+ */
+const createInboxOutbox = {
+    version: 21,
+    name: 'create_bunny_inbox_outbox',
+    up: `
+    CREATE TABLE IF NOT EXISTS local_runtime_bunny_inbox (
+      seq INTEGER PRIMARY KEY AUTOINCREMENT,
+      type TEXT NOT NULL,
+      producer TEXT NOT NULL,
+      target_session_id TEXT NOT NULL,
+      task_session_id TEXT,
+      payload_json TEXT NOT NULL,
+      dedupe_key TEXT NOT NULL,
+      not_before_ms INTEGER NOT NULL,
+      status TEXT NOT NULL,
+      awaiting_idle INTEGER NOT NULL DEFAULT 0,
+      attempts INTEGER NOT NULL DEFAULT 0,
+      last_error TEXT,
+      claimed_until_ms INTEGER,
+      created_at_ms INTEGER NOT NULL,
+      updated_at_ms INTEGER NOT NULL,
+      finished_at_ms INTEGER,
+      CONSTRAINT bunny_inbox_identity CHECK (
+        length(trim(type)) > 0 AND length(trim(producer)) > 0
+        AND length(trim(target_session_id)) > 0 AND length(trim(dedupe_key)) > 0
+      ),
+      CONSTRAINT bunny_inbox_payload CHECK (
+        json_valid(payload_json) AND json_type(payload_json) = 'object'
+      ),
+      CONSTRAINT bunny_inbox_status CHECK (
+        status IN ('pending', 'claimed', 'done', 'skipped', 'abandoned', 'expired', 'bypassed')
+      ),
+      CONSTRAINT bunny_inbox_flags CHECK (awaiting_idle IN (0, 1) AND attempts >= 0),
+      CONSTRAINT bunny_inbox_timestamps CHECK (
+        created_at_ms >= 0 AND updated_at_ms >= created_at_ms AND not_before_ms >= 0
+      )
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_bunny_inbox_dedupe
+      ON local_runtime_bunny_inbox(dedupe_key);
+    CREATE INDEX IF NOT EXISTS idx_bunny_inbox_open
+      ON local_runtime_bunny_inbox(target_session_id, seq)
+      WHERE status IN ('pending', 'claimed');
+    CREATE INDEX IF NOT EXISTS idx_bunny_inbox_task
+      ON local_runtime_bunny_inbox(task_session_id, type)
+      WHERE task_session_id IS NOT NULL AND status IN ('pending', 'claimed');
+    CREATE TABLE IF NOT EXISTS local_runtime_bunny_outbox (
+      seq INTEGER PRIMARY KEY AUTOINCREMENT,
+      kind TEXT NOT NULL,
+      session_id TEXT NOT NULL,
+      turn_id TEXT,
+      origin_channel_json TEXT,
+      payload_json TEXT NOT NULL,
+      dedupe_key TEXT NOT NULL,
+      created_at_ms INTEGER NOT NULL,
+      updated_at_ms INTEGER NOT NULL,
+      CONSTRAINT bunny_outbox_identity CHECK (
+        length(trim(kind)) > 0 AND length(trim(session_id)) > 0 AND length(trim(dedupe_key)) > 0
+      ),
+      CONSTRAINT bunny_outbox_kind CHECK (
+        kind IN ('message', 'main_turn_ended')
+      ),
+      CONSTRAINT bunny_outbox_payload CHECK (
+        json_valid(payload_json) AND json_type(payload_json) = 'object'
+      ),
+      CONSTRAINT bunny_outbox_timestamps CHECK (
+        created_at_ms >= 0 AND updated_at_ms >= created_at_ms
+      )
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_bunny_outbox_dedupe
+      ON local_runtime_bunny_outbox(dedupe_key);
+    CREATE INDEX IF NOT EXISTS idx_bunny_outbox_turn
+      ON local_runtime_bunny_outbox(session_id, turn_id)
+      WHERE turn_id IS NOT NULL;
+    CREATE TABLE IF NOT EXISTS local_runtime_bunny_outbox_cursors (
+      outlet TEXT PRIMARY KEY NOT NULL,
+      through_seq INTEGER NOT NULL,
+      updated_at_ms INTEGER NOT NULL
+    );
+  `,
+};
 /** Bunny 独立库的迁移链，版本从 1 开始，与大库版本号无关。 */
 export const BUNNY_STORE_MIGRATIONS = [
     createBunnyStore,
@@ -516,5 +601,6 @@ export const BUNNY_STORE_MIGRATIONS = [
     createReadStates,
     createWriteReviewBlocklist,
     hideRefusedWorkingStateEntries,
+    createInboxOutbox,
 ];
 //# sourceMappingURL=bunny-store-migrations.js.map

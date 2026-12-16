@@ -46,10 +46,8 @@
  */
 import { detach, settleOr } from '../../settle.js';
 import { EventEmitter } from 'node:events';
+import { imLogger as logger } from '@mavis/shared/local-runtime-logging/im-logger';
 import { isNetworkTimeoutError } from '../../ingress/channel-transport-status.js';
-// ---------------------------------------------------------------------------
-// Constants
-// ---------------------------------------------------------------------------
 const LONG_POLL_TIMEOUT_SECONDS = 25;
 const MAX_CONSECUTIVE_FAILURES = 5;
 const BACKOFF_MIN_MS = 2_000;
@@ -66,9 +64,6 @@ class TelegramPollerError extends Error {
         this.retryable = retryable;
     }
 }
-// ---------------------------------------------------------------------------
-// TelegramPoller
-// ---------------------------------------------------------------------------
 export class TelegramPoller extends EventEmitter {
     options;
     offset;
@@ -96,6 +91,7 @@ export class TelegramPoller extends EventEmitter {
             fetcher: options.fetcher ?? fetch,
             sleep: options.sleep ?? defaultSleep,
             apiHost: options.apiHost ?? TELEGRAM_API_HOST,
+            dropPendingOnStart: options.dropPendingOnStart === true,
         };
         this.offset = this.options.initialOffset;
     }
@@ -138,10 +134,9 @@ export class TelegramPoller extends EventEmitter {
         this.abortController.abort();
         this.emit('status', 'stopped');
     }
-    // -------------------------------------------------------------------------
-    // Loop
-    // -------------------------------------------------------------------------
     async loop() {
+        if (this.options.dropPendingOnStart)
+            await this.drainPendingUpdates();
         while (this.running) {
             const url = this.buildGetUpdatesUrl();
             let response;
@@ -280,13 +275,69 @@ export class TelegramPoller extends EventEmitter {
      * next getUpdates. Never throws — failure is surfaced by the subsequent
      * retry hitting 409 again and backing off further.
      */
-    async tryDeleteWebhook() {
+    async tryDeleteWebhook(dropPendingUpdates = false) {
+        const query = dropPendingUpdates ? '?drop_pending_updates=true' : '';
         try {
-            await this.options.fetcher(`${this.options.apiHost}/bot${this.options.botToken}/deleteWebhook`, { method: 'GET', signal: this.abortController.signal });
+            await this.options.fetcher(`${this.options.apiHost}/bot${this.options.botToken}/deleteWebhook${query}`, { method: 'GET', signal: this.abortController.signal });
         }
         catch {
             // Swallow: the loop will retry getUpdates and back off if still blocked.
         }
+    }
+    /**
+     * Advance the cursor past everything already queued, so the first real poll
+     * only sees messages that arrive after this start. `offset=-1` returns just
+     * the newest queued update; a webhook blocking long polling is cleared with
+     * its own backlog dropped. Best-effort: a failure leaves the cursor alone.
+     *
+     * A well-formed answer here already proves the token and counts as the
+     * first successful round, so the loop long-polls right away instead of
+     * repeating a short poll. A 409 / non-2xx / malformed body / network error
+     * proves nothing and leaves `firstSuccessPending` set, so the loop still
+     * short-polls until Telegram answers.
+     */
+    async drainPendingUpdates() {
+        try {
+            const response = await this.options.fetcher(`${this.options.apiHost}/bot${this.options.botToken}/getUpdates?offset=-1&timeout=0`, { method: 'GET', signal: this.abortController.signal });
+            if (response.status === 409) {
+                await this.tryDeleteWebhook(true);
+                logger.info({ op: 'telegram_pending_updates_drained', outcome: 'webhook_cleared' }, 'Telegram poller cleared a blocking webhook before its first poll');
+                return;
+            }
+            if (!response.ok)
+                return;
+            const body = (await settleOr(response.json(), null));
+            // A malformed body proves nothing about the token: leave
+            // `firstSuccessPending` set so the loop still short-polls first.
+            const queued = body?.ok === true && Array.isArray(body.result) ? body.result : undefined;
+            if (queued)
+                this.applyDrainedBatch(queued);
+        }
+        catch {
+            // Swallow: the regular loop still starts from the current offset.
+        }
+    }
+    /**
+     * A drained batch came back well-formed, so this round answered with a
+     * valid token: move the cursor past it (no `update` events — the backlog
+     * is dropped on purpose) and report it like any other successful round,
+     * which lets the loop long-poll immediately.
+     */
+    applyDrainedBatch(queued) {
+        if (!this.running)
+            return;
+        const newest = queued[queued.length - 1];
+        const updateId = isRecord(newest) && typeof newest.update_id === 'number' ? newest.update_id : undefined;
+        if (updateId !== undefined && updateId + 1 > this.offset)
+            this.offset = updateId + 1;
+        this.consecutiveFailures = 0;
+        this.firstSuccessPending = false;
+        this.emit('poll', { outcome: 'ok' });
+        logger.info({
+            op: 'telegram_pending_updates_drained',
+            outcome: 'offset_advanced',
+            dropped: queued.length,
+        }, 'Telegram poller skipped updates queued before this start');
     }
 }
 function isRecord(value) {

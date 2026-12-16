@@ -1,3 +1,4 @@
+import { parseProjectBoundMiniApp } from '@mavis/shared/project-bound-miniapp';
 import { parseProjectIcon } from '@mavis/shared/project-icon';
 import { canonicalProjectWorkspaceDir } from '../shared/workspace.js';
 import { projectPrimarySessionAgentName } from '../sessions/agent-name.js';
@@ -68,19 +69,13 @@ export class ProjectService {
     /** Validates every requested field before one atomic write; absent fields stay unchanged. */
     async updateMetadata(reference, input) {
         const displayName = input.displayName === undefined ? undefined : normalizeProjectDisplayName(input.displayName);
-        const iconJson = input.extraDataJson === undefined ? undefined : parseIconPatch(input.extraDataJson);
+        const extraData = input.extraDataJson === undefined ? undefined : parseExtraDataPatch(input.extraDataJson);
         const project = await this.resolve(reference, true);
-        if (displayName !== undefined && project.projectKind === 'default') {
-            throw new ProjectServiceError('default-project-name', 'The default project name cannot be changed');
-        }
+        assertDefaultProjectFieldsAllowed(project, displayName, extraData);
         const workspaceRoots = input.workspaceRoots === undefined
             ? undefined
             : await replacementWorkspaceRoots(project, input.workspaceRoots);
-        return requireProject(await this.options.projects.setMetadata(project.projectId, {
-            ...(displayName !== undefined ? { displayName } : {}),
-            ...(iconJson !== undefined ? { iconJson } : {}),
-            ...(workspaceRoots !== undefined ? { workspaceRoots } : {}),
-        }, this.nowMs()));
+        return requireProject(await this.options.projects.setMetadata(project.projectId, metadataUpdate(displayName, extraData, workspaceRoots), this.nowMs()));
     }
     /**
      * Creates a workspace Project keyed by its primary folder. A row that only
@@ -91,18 +86,27 @@ export class ProjectService {
     async create(input) {
         const workspaceDir = createWorkspaceDir(input);
         const displayName = normalizeProjectDisplayName(input.displayName);
-        const iconJson = input.extraDataJson ? parseIconPatch(input.extraDataJson) : undefined;
+        // An empty string is a supplied patch, not an absent one: it must be rejected, not skipped.
+        const extraData = input.extraDataJson === undefined ? undefined : parseExtraDataPatch(input.extraDataJson);
         const requestedRoots = input.workspaceRoots?.length ? input.workspaceRoots : [workspaceDir];
         const workspaceRoots = await validateWorkspaceRoots(withCanonicalPrimary(requestedRoots, workspaceDir), workspaceDir);
         const existing = await this.options.projects.getByWorkspaceDir(workspaceDir);
         assertCreatable(existing, workspaceDir);
         const project = existing ??
             requireProject(await this.options.projects.ensureByWorkspaceDir(workspaceDir, this.nowMs()));
+        // An Agent private workspace resolves to the default row, which owns no folder or binding.
+        assertDefaultProjectFieldsAllowed(project, undefined, extraData);
+        if (project.projectKind !== 'workspace') {
+            throw new ProjectServiceError('invalid-workspace-roots', 'The default project has no folders');
+        }
         return requireProject(await this.options.projects.setMetadata(project.projectId, {
             // An empty name keeps the name a taken-over row already had.
             displayName: displayName ?? project.displayName,
             workspaceRoots,
-            ...(iconJson !== undefined ? { iconJson } : {}),
+            ...(extraData?.iconJson !== undefined ? { iconJson: extraData.iconJson } : {}),
+            ...(extraData?.boundMiniAppJson !== undefined
+                ? { boundMiniAppJson: extraData.boundMiniAppJson }
+                : {}),
             ...(project.hidden ? { unhide: true } : {}),
             relist: true,
         }, this.nowMs()));
@@ -330,29 +334,75 @@ function normalizeProjectDisplayName(raw) {
     }
     return trimmed;
 }
-function parseIconPatch(extraDataJson) {
+/** Both metadata keys validate before anything is written, so one patch is one atomic write. */
+function parseExtraDataPatch(extraDataJson) {
     let patch;
     try {
-        if (extraDataJson.length > 1024)
+        if (extraDataJson.length > 2048)
             throw new Error('oversized');
         patch = JSON.parse(extraDataJson);
     }
     catch {
         throw new ProjectServiceError('invalid-project-icon', 'Invalid project icon metadata');
     }
-    if (!patch ||
-        typeof patch !== 'object' ||
-        Array.isArray(patch) ||
-        Object.keys(patch).length !== 1 ||
-        !Object.hasOwn(patch, 'projectIcon')) {
-        throw new ProjectServiceError('invalid-project-icon', 'Only projectIcon metadata may be updated');
+    if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
+        throw new ProjectServiceError('invalid-project-icon', 'Invalid project icon metadata');
     }
+    const keys = Object.keys(patch);
+    if (keys.length === 0) {
+        throw new ProjectServiceError('invalid-project-icon', 'Invalid project icon metadata');
+    }
+    if (keys.some((key) => key !== 'projectIcon' && key !== 'boundMiniApp')) {
+        throw new ProjectServiceError('invalid-project-icon', 'Only projectIcon and boundMiniApp metadata may be updated');
+    }
+    const iconJson = parseIconPatchValue(patch);
+    const boundMiniAppJson = parseBoundMiniAppPatchValue(patch);
+    return {
+        ...(iconJson !== undefined ? { iconJson } : {}),
+        ...(boundMiniAppJson !== undefined ? { boundMiniAppJson } : {}),
+    };
+}
+function parseIconPatchValue(patch) {
+    if (!Object.hasOwn(patch, 'projectIcon'))
+        return undefined;
     const raw = patch.projectIcon;
     const icon = parseProjectIcon(raw);
     if (raw !== null && !icon) {
         throw new ProjectServiceError('invalid-project-icon', 'Invalid project icon');
     }
     return JSON.stringify(icon);
+}
+function parseBoundMiniAppPatchValue(patch) {
+    if (!Object.hasOwn(patch, 'boundMiniApp'))
+        return undefined;
+    const raw = patch.boundMiniApp;
+    const value = parseProjectBoundMiniApp(raw);
+    if (raw !== null && !value) {
+        throw new ProjectServiceError('invalid-project-miniapp', 'Invalid project bound Mini App');
+    }
+    // Stored under `$.boundMiniApp`, so this is the value the parser reads back, not the patch.
+    return JSON.stringify(value);
+}
+function metadataUpdate(displayName, extraData, workspaceRoots) {
+    return {
+        ...(displayName !== undefined ? { displayName } : {}),
+        ...(extraData?.iconJson !== undefined ? { iconJson: extraData.iconJson } : {}),
+        ...(extraData?.boundMiniAppJson !== undefined
+            ? { boundMiniAppJson: extraData.boundMiniAppJson }
+            : {}),
+        ...(workspaceRoots !== undefined ? { workspaceRoots } : {}),
+    };
+}
+/** The default Project owns no folder, so a Mini App bound to it opens outside every workspace. */
+function assertDefaultProjectFieldsAllowed(project, displayName, extraData) {
+    if (project.projectKind !== 'default')
+        return;
+    if (displayName !== undefined) {
+        throw new ProjectServiceError('default-project-name', 'The default project name cannot be changed');
+    }
+    if (extraData?.boundMiniAppJson !== undefined) {
+        throw new ProjectServiceError('default-project-miniapp', 'The default project cannot bind a Mini App');
+    }
 }
 function requireProject(project) {
     if (!project)

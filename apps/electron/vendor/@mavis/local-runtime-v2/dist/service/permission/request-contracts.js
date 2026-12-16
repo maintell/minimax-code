@@ -1,3 +1,4 @@
+import { resolveRuntimeProcessLocale, translateRuntimeText } from '@mavis/shared/runtime-i18n';
 export function readPermissionDecision(data) {
     const value = data.decision;
     if (typeof value !== 'string')
@@ -45,7 +46,9 @@ export function serializePermissionRequest(item) {
 function permissionToolDescription(item) {
     return item.parentToolDescription ? `PTC: ${item.parentToolDescription}` : item.toolDescription;
 }
-function permissionReason(item) {
-    return item.parentToolCallId ? `来自 PTC：${item.reason}` : item.reason;
+export function permissionReason(item, locale = resolveRuntimeProcessLocale()) {
+    return item.parentToolCallId
+        ? `${translateRuntimeText(locale, 'permission.reason.fromPtcPrefix')}${item.reason}`
+        : item.reason;
 }
 //# sourceMappingURL=request-contracts.js.map

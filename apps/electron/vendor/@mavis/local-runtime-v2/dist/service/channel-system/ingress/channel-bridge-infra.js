@@ -7,7 +7,7 @@ import { LocalChannelAdapterRegistry } from './adapter-registry.js';
 import { LocalChannelLaneQueue } from './channel-lane-queue.js';
 import { buildLocalChannelInboundRequestId, buildLocalChannelInboundRequestKey, hashLocalChannelRequestId, parseLocalChannelSlashCommand, } from './channel-inbound-utils.js';
 import { normalizeLocalInboundAttachments } from './media/inbound-media-normalizer.js';
-import { checkChannelAccess, isP2pChat } from '../access-control/access.js';
+import { checkChannelAccess } from '../access-control/access.js';
 import { buildAccessControlKey, } from '../access-control/access-control-store.js';
 import { buildAgentChannelConfig, buildAgentChannelConfigForAgents, } from '../binding/storage/agent-channel-config.js';
 import { serializeChannelBinding } from '../binding/channel-binding-codec.js';
@@ -15,7 +15,7 @@ import { validateImBindingTargetSession } from '../binding/im-binding-target-val
 import { channelRouteBrokenReceiptText, imReceiptForRoute, imReceiptFromRouteError, isMissingEnqueueSessionError, keepImReceiptInternal, logImReceipt, resolveChannelEnqueueRejectionInboundResult, } from '../delivery/channel-im-receipts.js';
 import { imLogger as logger } from '@mavis/shared/local-runtime-logging/im-logger';
 import { authorizeChannelInteractiveAction, buildEnqueueChannelContext, handleChannelCompactCommand, enqueueOutcomeFields, mapAccessDenial, rootlessNewErrorReceipt, settleRootlessNewSuccess, } from './channel-inbound-helpers.js';
-import { coordinatorNewCommandReply, coordinatorRequiresCreatorProof, gateCoordinatorInbound, isCoordinatorAgentName, withCoordinatorOrigin, } from './coordinator-inbound.js';
+import { coordinatorHasPlatformCreatorIdentity, coordinatorNewCommandReply, coordinatorRequiresCreatorProof, gateCoordinatorInbound, isCoordinatorAgentName, withCoordinatorOrigin, } from './coordinator-inbound.js';
 export class LocalChannelBridgeInfra {
     options;
     bindingStore;
@@ -111,25 +111,27 @@ export class LocalChannelBridgeInfra {
             return true;
         return isCoordinatorAgentName((await this.routeResolver.preview(ctx)).agentId);
     }
-    /** Creator-proof coordinator route; a Telegram Bunny route keeps the ordinary first-DM owner path. */
-    async isCreatorGatedCoordinatorContext(ctx) {
-        return coordinatorRequiresCreatorProof(ctx.platform) && (await this.isCoordinatorContext(ctx));
+    /** These chats use a verified transport owner instead of a stored legacy owner. */
+    async usesVerifiedOwner(ctx) {
+        return (ctx.platform === 'qq' ||
+            (coordinatorRequiresCreatorProof(ctx.platform) && (await this.isCoordinatorContext(ctx))));
     }
     /** Also used before questionnaire/permission interception, not just text enqueue. */
     async denyCoordinatorAccess(ctx, lane = ctx.lane ?? 'interactive') {
-        if (!(await this.isCoordinatorContext(ctx)))
+        if (ctx.platform !== 'qq' && !(await this.isCoordinatorContext(ctx)))
             return undefined;
         return gateCoordinatorInbound(ctx, lane, this.checkCoordinatorCreator);
     }
     /** Revalidate old persisted reply targets; no verified creator DM means no outbound. */
     async canDeliverToChannel(ctx, sessionId) {
+        if (ctx.platform === 'qq' && (await this.checkCoordinatorCreator?.(ctx, 'delivery')) !== true)
+            return false;
         const coordinatorRoute = await this.isCoordinatorContext(ctx);
         const session = sessionId ? await this.options.getSessionById(sessionId) : undefined;
         if (!coordinatorRoute && !isCoordinatorAgentName(session?.agentName))
             return true;
         if (!coordinatorRoute)
             return false;
-        // No creator proof on Telegram: a live Bunny route delivers like an ordinary Agent's.
         if (!coordinatorRequiresCreatorProof(ctx.platform))
             return true;
         return (await this.checkCoordinatorCreator?.(ctx, 'delivery')) === true;
@@ -146,7 +148,7 @@ export class LocalChannelBridgeInfra {
             ...(input.targetSessionId ? { targetSessionId: input.targetSessionId } : {}),
             canDeliverToChannel: (c, s) => this.canDeliverToChannel(c, s),
             denyCoordinatorAccess: (c) => this.denyCoordinatorAccess(c),
-            isCreatorGatedCoordinator: (c) => this.isCreatorGatedCoordinatorContext(c),
+            isCreatorGatedCoordinator: (c) => this.usesVerifiedOwner(c),
             bindingStore: this.bindingStore,
             ...(this.options.accessControlStore
                 ? { accessControlStore: this.options.accessControlStore }
@@ -159,11 +161,12 @@ export class LocalChannelBridgeInfra {
     }
     /**
      * An IM Computer Use grant: this chat belongs to a coordinator (Bunny) Bot and its sender is that
-     * Bot's verified registration creator. First-DM owners and allow-lists (ordinary Agents, and
-     * Bunny on Telegram) are not identity proof, so their chats never qualify.
+     * Bot's verified creator. First-DM owners and allow-lists are never identity proof, and Telegram's
+     * claim code does not lift that bar either (see `coordinatorHasPlatformCreatorIdentity`), so their
+     * chats never qualify.
      */
     async isVerifiedCoordinatorCreator(ctx) {
-        if (!coordinatorRequiresCreatorProof(ctx.platform))
+        if (!coordinatorHasPlatformCreatorIdentity(ctx.platform))
             return false;
         if (!(await this.isCoordinatorContext(ctx)))
             return false;
@@ -177,7 +180,7 @@ export class LocalChannelBridgeInfra {
     async preflightInbound(input) {
         const command = parseLocalChannelSlashCommand(input.text);
         const lane = input.ctx.lane ?? (command ? 'control' : 'interactive');
-        const coordinator = await this.isCreatorGatedCoordinatorContext(input.ctx);
+        const coordinator = await this.usesVerifiedOwner(input.ctx);
         const creatorDenied = await this.denyCoordinatorAccess(input.ctx, lane);
         if (creatorDenied)
             return { allowed: false, inbound: creatorDenied };
@@ -228,32 +231,35 @@ export class LocalChannelBridgeInfra {
     }
     /**
      * Access-control policy gate (proposal: dev-im-access-control-yaml
-     * 接入点 1). Bootstraps the owner for restrictive p2p policies, evaluates
-     * the policy, and on deny sends + logs the best-effort deny notice.
+     * 接入点 1). Reads the already-bound owner, evaluates the policy, and on
+     * deny sends + logs the best-effort deny notice.
      * Returns undefined when the policy allows the inbound.
      */
     async evaluateAccessControlGate(acStore, ctx, lane, coordinator) {
-        const acPolicy = await acStore.get(ctx.platform, ctx.clientName);
-        if (!coordinator &&
-            acPolicy.allowedUsers !== 'ALL' &&
-            this.options.ownerStore &&
-            isP2pChat(ctx.chatType)) {
-            await this.options.ownerStore.checkAndBootstrap(ctx.clientName, ctx.senderId, undefined);
-        }
+        // Read-only: the owner is recorded by the bind flow, never claimed by an
+        // inbound message, so an unclaimed clientName is denied instead of
+        // bootstrapped. An explicit Access Control allow-list still admits a
+        // sender without making it the owner.
+        const ownerSenderId = coordinator
+            ? ctx.senderId // Already verified above by the QQ or coordinator gate.
+            : (await this.options.ownerStore?.getOwner(ctx.clientName))?.ownerSenderId;
         const decision = await acStore.evaluate({
             ctx,
-            resolveOwnerSenderId: async (clientName) => {
-                if (coordinator)
-                    return ctx.senderId; // Already verified above, not the legacy owner.
-                if (!this.options.ownerStore)
-                    return undefined;
-                const owner = await this.options.ownerStore.getOwner(clientName);
-                return owner?.ownerSenderId;
-            },
+            resolveOwnerSenderId: async () => ownerSenderId,
         });
         if (decision.decision === 'allow')
             return undefined;
         const reason = decision.reason ?? 'owner_only';
+        if (!coordinator && ownerSenderId === undefined) {
+            logger.warn({
+                scope: 'channel.owner',
+                op: 'owner_unclaimed_deny',
+                platform: ctx.platform,
+                clientName: ctx.clientName,
+                chatType: ctx.chatType,
+                lane,
+            }, 'Channel inbound denied: this client has no bound owner yet');
+        }
         const key = buildAccessControlKey(ctx.platform, ctx.clientName);
         await this.deliverAccessDenyNotice(acStore, ctx, reason, key);
         return {
@@ -317,10 +323,11 @@ export class LocalChannelBridgeInfra {
                     lane,
                 };
             }
+            const conversationInput = { ...input, text: input.conversationText ?? input.text };
             if (isCoordinatorAgentName(route.agentName)) {
-                return this.enqueueCoordinatorInbound(input, { ...route, sessionId }, lane);
+                return this.enqueueCoordinatorInbound(conversationInput, { ...route, sessionId }, lane);
             }
-            return this.enqueueRoutedInbound(input, { ...route, sessionId }, lane);
+            return this.enqueueRoutedInbound(conversationInput, { ...route, sessionId }, lane);
         });
     }
     /**

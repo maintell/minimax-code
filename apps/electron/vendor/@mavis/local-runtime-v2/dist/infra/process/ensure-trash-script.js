@@ -29,6 +29,8 @@ import path from 'node:path';
 import { isRuntimeMavisTrashProgramName } from '@mavis/permission';
 import { TRASH_SCRIPT_CONTENT } from './trash-script.js';
 import { buildTrashBashLauncherContent, buildTrashCmdLauncherContent, buildWindowsTrashRuntimeFiles, TRASH_SCRIPT_WIN_CONTENT, WINDOWS_TRASH_RUNTIME_FILES, } from './trash-script-win.js';
+import { abortPendingTrashRuntimeProbesSync, cancelPendingTrashRuntimeProbes, classifyTrashProbeFailure, normalizeTrashDataDirKey, probeOutputDiagnostics, readErrorString, readNodeErrorDiagnostics, runSingleFlightWindowsTrashProbe, runWithTrashShutdownTracking, scheduleWindowsStartupTrashProbe, } from './windows-trash-probe-worker.js';
+export { abortPendingTrashRuntimeProbesSync, cancelPendingTrashRuntimeProbes, runWithTrashShutdownTracking, };
 export function ensureTrashScript(dataDir, platform = process.platform, runtimeExecutable = process.execPath) {
     const binDir = path.join(dataDir, 'bin');
     mkdirSync(binDir, { recursive: true });
@@ -49,7 +51,9 @@ export function ensureTrashScript(dataDir, platform = process.platform, runtimeE
     clearTrashRuntimeCache();
 }
 const trashRuntimeCache = new Map();
+let trashRuntimeCacheGeneration = 0;
 export function clearTrashRuntimeCache(dataDir, platform = process.platform) {
+    trashRuntimeCacheGeneration += 1;
     if (dataDir === undefined)
         trashRuntimeCache.clear();
     else
@@ -164,6 +168,29 @@ export function inspectTrashRuntime(dataDir, platform = process.platform, probe)
         return { available: true };
     return inspectWindowsTrashRuntime(dataDir, probe);
 }
+export async function inspectTrashRuntimeAsync(dataDir, platform = process.platform, probe, options) {
+    if (platform === 'darwin' || platform === 'linux') {
+        return inspectPosixTrashRuntime(dataDir, platform);
+    }
+    if (platform !== 'win32')
+        return { available: true };
+    const outcome = await inspectWindowsTrashRuntimeAsync(dataDir, probe, options);
+    return outcome.status;
+}
+/**
+ * Non-blocking startup health check. On Windows, runs the launcher probe on a
+ * worker thread so slow AV / CreateProcessW hooks cannot stall Host startup;
+ * cancelled probes during host teardown stay silent.
+ */
+export function observeStartupTrashRuntimeHealth(dataDir, onUnavailable, platform = process.platform) {
+    if (platform !== 'win32') {
+        const status = inspectTrashRuntime(dataDir, platform);
+        if (!status.available)
+            onUnavailable(status);
+        return;
+    }
+    scheduleWindowsStartupTrashProbe(dataDir, () => inspectWindowsTrashRuntimeAsync(dataDir, undefined, { unref: true }), onUnavailable);
+}
 function inspectPosixTrashRuntime(dataDir, platform) {
     const scriptPath = path.join(dataDir, 'bin', 'mavis-trash');
     const cacheKey = `${platform}:${dataDir}`;
@@ -194,7 +221,7 @@ function inspectPosixTrashRuntime(dataDir, platform) {
         };
     }
 }
-function inspectWindowsTrashRuntime(dataDir, probe) {
+function verifyWindowsTrashFiles(dataDir) {
     const { script, cmdLauncher } = WINDOWS_TRASH_RUNTIME_FILES;
     const scriptPath = path.join(dataDir, 'bin', script.name);
     const launcherPath = path.join(dataDir, 'bin', cmdLauncher.name);
@@ -212,7 +239,7 @@ function inspectWindowsTrashRuntime(dataDir, probe) {
         const launcherHash = sha256(launcherContent);
         const cached = trashRuntimeCache.get(cacheKey);
         if (cached && cached.scriptHash === scriptHash && cached.launcherHash === launcherHash) {
-            return cached.verdict;
+            return { kind: 'decided', verdict: cached.verdict };
         }
         const scriptMatchesBundled = scriptContent === script.content;
         const launcherMatchesBundled = launcherContent === cmdLauncher.content;
@@ -230,34 +257,119 @@ function inspectWindowsTrashRuntime(dataDir, probe) {
                 },
             };
             trashRuntimeCache.set(cacheKey, { scriptHash, launcherHash, verdict });
-            return verdict;
+            return { kind: 'decided', verdict };
         }
-        phase = 'probe';
-        const probeResult = resolveTrashProbe(probe, scriptPath, launcherPath);
-        const verdict = probeResult.callable
-            ? { available: true }
-            : {
-                available: false,
-                reason: 'mavis-trash is not callable',
-                diagnostics: probeResult.diagnostics,
-            };
-        trashRuntimeCache.set(cacheKey, { scriptHash, launcherHash, verdict });
-        return verdict;
+        return { kind: 'needs-probe', cacheKey, scriptPath, launcherPath, scriptHash, launcherHash };
     }
     catch (error) {
         // Never cache a filesystem-error verdict — the missing file may reappear
         // on the next tick after ensureTrashScript re-seeds.
         return {
-            available: false,
-            reason: error instanceof Error ? error.message : String(error),
-            diagnostics: {
-                phase,
-                failure: 'read-failed',
-                component: phase === 'read-script' ? 'script' : 'launcher',
-                ...readNodeErrorDiagnostics(error),
+            kind: 'decided',
+            verdict: {
+                available: false,
+                reason: error instanceof Error ? error.message : String(error),
+                diagnostics: {
+                    phase,
+                    failure: 'read-failed',
+                    component: phase === 'read-script' ? 'script' : 'launcher',
+                    ...readNodeErrorDiagnostics(error),
+                },
             },
         };
     }
+}
+function inspectWindowsTrashRuntime(dataDir, probe) {
+    const verified = verifyWindowsTrashFiles(dataDir);
+    if (verified.kind === 'decided')
+        return verified.verdict;
+    const probeResult = resolveTrashProbe(probe, verified.scriptPath, verified.launcherPath);
+    return finalizeWindowsTrashProbeVerdict({
+        cacheKey: verified.cacheKey,
+        scriptHash: verified.scriptHash,
+        launcherHash: verified.launcherHash,
+        probeResult,
+    });
+}
+function finalizeWindowsTrashProbeVerdict(input) {
+    const expectedGeneration = input.expectedGeneration ?? trashRuntimeCacheGeneration;
+    if (input.probeResult.callable) {
+        const verdict = { available: true };
+        if (expectedGeneration === trashRuntimeCacheGeneration) {
+            trashRuntimeCache.set(input.cacheKey, {
+                scriptHash: input.scriptHash,
+                launcherHash: input.launcherHash,
+                verdict,
+            });
+        }
+        return verdict;
+    }
+    // Transient probe failures (AV scan stall, ComSpec contention) do not alter
+    // launcher hashes; caching them would permanently disable recoverable
+    // deletion for the rest of the runtime's lifetime.
+    if (expectedGeneration === trashRuntimeCacheGeneration) {
+        trashRuntimeCache.delete(input.cacheKey);
+    }
+    return {
+        available: false,
+        reason: 'mavis-trash is not callable',
+        diagnostics: input.probeResult.diagnostics,
+    };
+}
+function toUnavailableTrashStatus(result) {
+    return result.callable
+        ? { available: true }
+        : {
+            available: false,
+            reason: 'mavis-trash is not callable',
+            diagnostics: result.diagnostics,
+        };
+}
+async function inspectWindowsTrashRuntimeAsync(dataDir, probe, options) {
+    if (options?.isCancelled?.()) {
+        return {
+            cancelled: true,
+            status: { available: false, reason: 'mavis-trash probe cancelled during shutdown' },
+        };
+    }
+    const verified = verifyWindowsTrashFiles(dataDir);
+    if (verified.kind === 'decided')
+        return { cancelled: false, status: verified.verdict };
+    const generation = trashRuntimeCacheGeneration;
+    if (probe) {
+        const probeResult = resolveTrashProbe(probe, verified.scriptPath, verified.launcherPath);
+        return {
+            cancelled: false,
+            status: finalizeWindowsTrashProbeVerdict({
+                cacheKey: verified.cacheKey,
+                scriptHash: verified.scriptHash,
+                launcherHash: verified.launcherHash,
+                probeResult,
+                expectedGeneration: generation,
+            }),
+        };
+    }
+    if (options?.isCancelled?.()) {
+        return {
+            cancelled: true,
+            status: { available: false, reason: 'mavis-trash probe cancelled during shutdown' },
+        };
+    }
+    const flightKey = `${normalizeTrashDataDirKey(dataDir)}\u0000${verified.scriptHash}\u0000${verified.launcherHash}`;
+    const outcome = await runSingleFlightWindowsTrashProbe({ dataDir, flightKey, launcherPath: verified.launcherPath }, options);
+    if (outcome.cancelled) {
+        return { cancelled: true, status: toUnavailableTrashStatus(outcome.result) };
+    }
+    return {
+        cancelled: false,
+        status: finalizeWindowsTrashProbeVerdict({
+            cacheKey: verified.cacheKey,
+            scriptHash: verified.scriptHash,
+            launcherHash: verified.launcherHash,
+            probeResult: outcome.result,
+            expectedGeneration: generation,
+        }),
+    };
 }
 function resolveTrashProbe(probe, scriptPath, launcherPath) {
     if (!probe)
@@ -265,16 +377,6 @@ function resolveTrashProbe(probe, scriptPath, launcherPath) {
     if (probe(scriptPath, launcherPath))
         return { callable: true };
     return { callable: false, diagnostics: { phase: 'probe', failure: 'probe-rejected' } };
-}
-function classifyTrashProbeFailure(error, errorCode, status) {
-    if (error) {
-        if (errorCode === 'ETIMEDOUT')
-            return 'timed-out';
-        return 'spawn-failed';
-    }
-    if (status !== 1)
-        return 'unexpected-exit';
-    return 'unexpected-output';
 }
 function probeTrashScript(launcherPath) {
     const commandInterpreter = process.env.ComSpec || 'cmd.exe';
@@ -312,34 +414,6 @@ function probeTrashScript(launcherPath) {
             ...readNodeErrorDiagnostics(result.error),
             ...probeOutputDiagnostics(stderr, launcherPath),
         },
-    };
-}
-function readNodeErrorDiagnostics(error) {
-    return {
-        ...(readErrorString(error, 'code') ? { error_code: readErrorString(error, 'code') } : {}),
-        ...(readErrorString(error, 'syscall') ? { syscall: readErrorString(error, 'syscall') } : {}),
-    };
-}
-function readErrorString(error, key) {
-    if (!error || typeof error !== 'object')
-        return undefined;
-    const value = Reflect.get(error, key);
-    return typeof value === 'string' && value ? value : undefined;
-}
-function probeOutputDiagnostics(stderr, launcherPath) {
-    const sanitize = (value) => {
-        const preview = value
-            .replaceAll(launcherPath, '<launcher>')
-            .replaceAll(path.dirname(launcherPath), '<runtime-bin>')
-            .replaceAll(process.execPath, '<runtime-executable>')
-            .replace(/\s+/g, ' ')
-            .trim()
-            .slice(0, 512);
-        return preview || undefined;
-    };
-    const stderrPreview = sanitize(stderr);
-    return {
-        ...(stderrPreview ? { stderr_preview: stderrPreview } : {}),
     };
 }
 /** Write `content` to `filePath` only when the file is missing or stale. */

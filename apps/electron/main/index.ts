@@ -1,13 +1,3 @@
-/**
- * Electron 主进程入口文件
- *
- * 职责：
- * - 初始化环境变量
- * - 注册协议 scheme
- * - 应用生命周期管理
- * - 整合各模块
- */
-
 // 必须最先导入，加载环境变量
 // SIGTRAP 守卫必须排在所有 import 之前：编译后 require 顺序即源码顺序，
 // 任何先加载的依赖都可能把 signal-exit 拉进来注册 SIGTRAP（见 sigtrap-guard.ts）。

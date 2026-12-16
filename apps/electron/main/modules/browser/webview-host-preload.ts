@@ -14,3 +14,14 @@ const api = {
     },
 };
 contextBridge.exposeInMainWorld('browserWebviewHostAPI', api);
+// Channel names are literal: this sandboxed preload cannot load Main's constants module.
+const popoutChecklist = {
+    read: () => ipcRenderer.invoke('miniapp:popout-checklist-read'),
+    submit: (choices) => ipcRenderer.invoke('miniapp:popout-checklist-submit', choices),
+    onChanged: (listener) => {
+        const receive = () => listener();
+        ipcRenderer.on('miniapp:popout-checklist-changed', receive);
+        return () => ipcRenderer.removeListener('miniapp:popout-checklist-changed', receive);
+    },
+};
+contextBridge.exposeInMainWorld('miniAppPopoutChecklistAPI', popoutChecklist);

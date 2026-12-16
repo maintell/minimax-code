@@ -25,6 +25,9 @@ export class WorkspacePrewarmCoordinator {
     metrics;
     operations = new KeyedOperationQueue();
     states = new Map();
+    turnTokens = new Map();
+    turnWorkspaces = new Map();
+    heldTurnsByWorkspace = new Map();
     activeWorkspace;
     abortController = new AbortController();
     constructor(options) {
@@ -103,9 +106,63 @@ export class WorkspacePrewarmCoordinator {
             }
         }
     }
+    /**
+     * Suspends background watcher-triggered ZIP rebuilds while an Agent Turn is
+     * actively mutating the Workspace; dirty state is preserved and coalesced
+     * into one debounced refresh once the last active Turn settles.
+     */
+    async holdTurn(workspaceDir, turnKey) {
+        const token = Symbol(turnKey);
+        this.turnTokens.set(turnKey, token);
+        let workspaceRealPath;
+        try {
+            workspaceRealPath = path.resolve(await realpath(workspaceDir));
+        }
+        catch {
+            if (this.turnTokens.get(turnKey) === token) {
+                this.turnTokens.delete(turnKey);
+            }
+            return;
+        }
+        if (this.turnTokens.get(turnKey) !== token)
+            return;
+        this.turnWorkspaces.set(turnKey, workspaceRealPath);
+        let held = this.heldTurnsByWorkspace.get(workspaceRealPath);
+        if (!held) {
+            held = new Set();
+            this.heldTurnsByWorkspace.set(workspaceRealPath, held);
+        }
+        held.add(turnKey);
+        const state = this.states.get(workspaceRealPath);
+        if (state?.refreshTimer) {
+            clearTimeout(state.refreshTimer);
+            state.refreshTimer = undefined;
+        }
+    }
+    releaseTurn(turnKey) {
+        this.turnTokens.delete(turnKey);
+        const workspaceRealPath = this.turnWorkspaces.get(turnKey);
+        if (!workspaceRealPath)
+            return;
+        this.turnWorkspaces.delete(turnKey);
+        const held = this.heldTurnsByWorkspace.get(workspaceRealPath);
+        if (!held)
+            return;
+        held.delete(turnKey);
+        if (held.size > 0)
+            return;
+        this.heldTurnsByWorkspace.delete(workspaceRealPath);
+        const state = this.states.get(workspaceRealPath);
+        if (state && state.dirty && this.activeWorkspace === workspaceRealPath) {
+            this.scheduleRefresh(state);
+        }
+    }
     close() {
         this.abortController.abort();
         this.abortController = new AbortController();
+        this.turnTokens.clear();
+        this.turnWorkspaces.clear();
+        this.heldTurnsByWorkspace.clear();
         for (const state of this.states.values()) {
             state.watcher?.close();
             if (state.refreshTimer)
@@ -173,9 +230,16 @@ export class WorkspacePrewarmCoordinator {
                 .some((segment) => this.scanOptions.excludedDirectoryNames?.some((name) => name.toLowerCase() === segment.toLowerCase())) ||
             resolveWorkspaceCollectionPolicy(this.scanOptions.getCollectionPolicy).excludesWorkspacePath(normalized));
     }
+    isWorkspaceHeld(workspaceRealPath) {
+        return (this.heldTurnsByWorkspace.get(workspaceRealPath)?.size ?? 0) > 0;
+    }
     scheduleRefresh(state) {
         if (state.refreshTimer)
             clearTimeout(state.refreshTimer);
+        if (this.isWorkspaceHeld(state.workspaceRealPath)) {
+            state.refreshTimer = undefined;
+            return;
+        }
         state.refreshTimer = setTimeout(() => {
             state.refreshTimer = undefined;
             if (this.activeWorkspace !== state.workspaceRealPath)

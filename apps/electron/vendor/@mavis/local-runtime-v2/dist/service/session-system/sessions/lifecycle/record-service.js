@@ -4,6 +4,7 @@ import { isCurrentSessionAgentDefinition, withCurrentSessionAgentDefinitionProje
 import { isTaskSession } from '../repo/drizzle/normalization.js';
 import { isAgentNotFoundError, reportDeletedAgentBackfillSkip, } from './backfill-diagnostics.js';
 import { SessionServiceError } from '../errors.js';
+import { normalizeAbsolutePath } from '../../shared/path-normalization.js';
 import { isDefaultProjectWorkspace } from '../../shared/project-workspace.js';
 import { decideToolCallMode } from '../support/tool-call-mode.js';
 import { assertNativeMutation, assertPluginAgentTaskSession, assertTaskParent, createDefaultWorkspaceIdentity, errorMessage, internalDefaultWorkspaceIdentity, internalExplicitWorkspaceDir, resolveRequestedRunLocation, modelKey, nonEmpty, normalizeAppMode, normalizeSessionMutation, optionalModelVariant, sessionCaptureCandidate, sessionNotFound, taskAdvisorFor, taskMemoryPolicyFor, taskProjectWorkspaceFor, taskWorkspaceFor, toInternalMetadataCreateInput, toMetadataCreateInput, visibilityForInternalKind, visibilityForKind, whenPresent, } from './record-service-fields.js';
@@ -349,10 +350,16 @@ export class SessionRecordService {
     }
     async resolveWorkspace(sessionId, explicitWorkspaceDir, agent) {
         if (explicitWorkspaceDir) {
+            if (this.isRuntimeDefaultWorkspace(explicitWorkspaceDir)) {
+                await this.deps.workspace?.initialize(explicitWorkspaceDir);
+            }
             return { workspaceDir: explicitWorkspaceDir, implicitDefaultWorkspace: false };
         }
         const agentDefaultWorkspaceDir = nonEmpty(agent.defaultWorkspaceDir);
         if (agentDefaultWorkspaceDir) {
+            if (this.isRuntimeDefaultWorkspace(agentDefaultWorkspaceDir)) {
+                await this.deps.workspace?.initialize(agentDefaultWorkspaceDir);
+            }
             return {
                 workspaceDir: agentDefaultWorkspaceDir,
                 implicitDefaultWorkspace: true,
@@ -365,6 +372,10 @@ export class SessionRecordService {
         }
         await this.deps.workspace?.initialize(sessionDefaultWorkspaceDir);
         return { workspaceDir: sessionDefaultWorkspaceDir, implicitDefaultWorkspace: true };
+    }
+    isRuntimeDefaultWorkspace(workspaceDir) {
+        const runtimeDefault = normalizeAbsolutePath(this.deps.defaultWorkspaceDir?.());
+        return runtimeDefault !== undefined && normalizeAbsolutePath(workspaceDir) === runtimeDefault;
     }
     rootWorkspaceIdentity(input) {
         if (input.requested !== undefined)

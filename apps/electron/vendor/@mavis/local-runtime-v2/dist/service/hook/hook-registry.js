@@ -30,7 +30,6 @@ export class HookRegistry {
         if (registrations.length === 0) {
             return result;
         }
-        // Filter by agent name
         let filtered = registrations.filter((r) => {
             if (!agentName)
                 return true;
@@ -38,7 +37,6 @@ export class HookRegistry {
                 return true;
             return r.agentName === agentName;
         });
-        // Filter by matcher regex
         if (matchValue !== undefined) {
             const beforeCount = filtered.length;
             filtered = filtered.filter((r) => {
@@ -68,7 +66,6 @@ export class HookRegistry {
             try {
                 await this.executeWithTimeout(hook, input, output);
                 result.executedCount++;
-                // Check abort after each hook
                 if (output._abort) {
                     result.aborted = true;
                     result.abortReason = output._abort.reason;

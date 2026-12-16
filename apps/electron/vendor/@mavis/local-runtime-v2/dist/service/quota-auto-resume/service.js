@@ -25,8 +25,19 @@ export class QuotaAutoResumeServiceImpl {
      * before open() returns its id, so the count is carried by Session meanwhile.
      */
     openingResumes = new Map();
-    firing = new Set();
+    /** In-flight arrivals, so an uninstall can wait for one to finish opening. */
+    firing = new Map();
     sessionEpochs = new Map();
+    /** Sessions of an uninstalled Mini App, kept until the Session is used again. */
+    uninstalledSessions = new Set();
+    /** Continuations opened for an uninstalled Mini App: still this service's own Turns. */
+    orphanedTurns = new Map();
+    /** Uninstalled Mini Apps, with when: a Turn already running then plans nothing for them. */
+    uninstalledPlugins = new Map();
+    /** When each running Turn started, so a settlement can tell it from one after an uninstall. */
+    turnStartedAt = new Map();
+    /** Sessions with a plan() in flight, which has stored nothing yet. */
+    planning = new Map();
     closed = false;
     constructor(ports, store) {
         this.ports = ports;
@@ -35,9 +46,19 @@ export class QuotaAutoResumeServiceImpl {
     async noteTurnStarted(turn) {
         if (this.closed)
             return;
+        // Every Turn, this service's own included: the settlement compares its first start with an
+        // uninstall, so a repeated `running` event for the same Turn keeps the original time.
+        const key = turnKey(turn);
+        if (!this.turnStartedAt.has(key))
+            this.turnStartedAt.set(key, this.ports.nowMs());
         // A Turn this service admitted is not the user taking over.
-        if (this.autoResumeTurns.has(turnKey(turn)))
+        if (this.autoResumeTurns.has(key) || this.orphanedTurns.has(key))
             return;
+        // Before open() returns, the Turn starting is the continuation being opened.
+        if (this.uninstalledSessions.has(turn.sessionId) && this.openingResumes.has(turn.sessionId)) {
+            return;
+        }
+        this.uninstalledSessions.delete(turn.sessionId);
         this.bumpSessionEpoch(turn.sessionId);
         if (!this.store.get(turn.sessionId))
             return;
@@ -47,8 +68,11 @@ export class QuotaAutoResumeServiceImpl {
         if (this.closed)
             return;
         const key = turnKey(settlement);
+        const startedAtMs = this.turnStartedAt.get(key);
+        this.turnStartedAt.delete(key);
         let carried = this.autoResumeTurns.get(key)?.autoRetryCount;
         this.autoResumeTurns.delete(key);
+        this.orphanedTurns.delete(key);
         const opening = this.openingResumes.get(settlement.sessionId);
         if (carried === undefined && opening && opening.sourceTurnId !== settlement.turnId) {
             carried = opening.autoRetryCount;
@@ -56,7 +80,7 @@ export class QuotaAutoResumeServiceImpl {
         }
         if (settlement.status !== 'failed' || !settlement.quotaExceeded)
             return;
-        await this.plan(settlement, carried);
+        await this.plan(settlement, carried, startedAtMs);
     }
     async reconcile(reason) {
         if (this.closed || !this.ports.desktopHost)
@@ -132,6 +156,63 @@ export class QuotaAutoResumeServiceImpl {
         this.store.delete(sessionId);
         this.logDelete(plan, reason);
     }
+    async forgetMiniApp(pluginId) {
+        this.uninstalledPlugins.set(pluginId, this.ports.nowMs());
+        const seen = new Set();
+        try {
+            // A plan can start while the loop awaits, so the candidates are re-read until none is new.
+            for (;;) {
+                const candidates = [...this.activeSessions()].filter((sessionId) => !seen.has(sessionId));
+                if (candidates.length === 0)
+                    return;
+                for (const sessionId of candidates) {
+                    seen.add(sessionId);
+                    await this.forgetMiniAppSession(sessionId, pluginId);
+                }
+            }
+        }
+        catch (error) {
+            this.logWarn('miniapp_forget_failed', { plugin_id: pluginId, error: describe(error) });
+        }
+    }
+    /**
+     * Every Session this service may still continue. One whose continuation is
+     * opening or running, or whose plan is still being decided, has no stored plan.
+     */
+    activeSessions() {
+        return new Set([
+            ...this.store.list().map((plan) => plan.sessionId),
+            ...this.planning.keys(),
+            ...this.firing.keys(),
+            ...this.openingResumes.keys(),
+            ...[...this.autoResumeTurns.values()].map((turn) => turn.sessionId),
+        ]);
+    }
+    async forgetMiniAppSession(sessionId, pluginId) {
+        const session = await this.read(() => this.ports.sessions.get(sessionId), undefined);
+        if (session?.miniAppPluginId !== pluginId)
+            return;
+        this.uninstalledSessions.add(sessionId);
+        await this.forgetSession(sessionId, 'miniapp-uninstalled');
+        await this.firing.get(sessionId);
+        for (const [key, turn] of this.autoResumeTurns) {
+            if (turn.sessionId !== sessionId)
+                continue;
+            this.autoResumeTurns.delete(key);
+            this.orphanedTurns.set(key, { sessionId, turnId: turn.turnId });
+        }
+        // Only the continuations this service opened; a Turn the user started is left running.
+        for (const turn of this.orphanedTurns.values()) {
+            if (turn.sessionId !== sessionId)
+                continue;
+            await this.read(() => this.ports.continuation.abortRunning(sessionId, turn.turnId), undefined);
+            this.log('continuation_aborted', {
+                session_id: sessionId,
+                turn_id: turn.turnId,
+                reason: 'miniapp-uninstalled',
+            });
+        }
+    }
     close() {
         this.closed = true;
         for (const sessionId of [...this.timers.keys()])
@@ -140,11 +221,31 @@ export class QuotaAutoResumeServiceImpl {
             this.ports.continuation.cancelOpening?.(sessionId);
         }
         this.autoResumeTurns.clear();
+        this.orphanedTurns.clear();
+        this.turnStartedAt.clear();
         this.openingResumes.clear();
     }
+    async plan(settlement, carriedAutoRetryCount, startedAtMs) {
+        const { sessionId } = settlement;
+        this.planning.set(sessionId, (this.planning.get(sessionId) ?? 0) + 1);
+        try {
+            await this.decidePlan(settlement, carriedAutoRetryCount, startedAtMs);
+        }
+        finally {
+            const remaining = (this.planning.get(sessionId) ?? 1) - 1;
+            if (remaining > 0)
+                this.planning.set(sessionId, remaining);
+            else
+                this.planning.delete(sessionId);
+        }
+    }
     /** Records a plan for a quota-failed Turn, or explains why it cannot. */
-    async plan(settlement, carriedAutoRetryCount) {
+    async decidePlan(settlement, carriedAutoRetryCount, startedAtMs) {
         const { sessionId, turnId } = settlement;
+        if (this.uninstalledSessions.has(sessionId)) {
+            this.skip(sessionId, turnId, 'miniapp-uninstalled');
+            return;
+        }
         const epoch = this.sessionEpoch(sessionId);
         const autoRetryCount = carriedAutoRetryCount === undefined ? 0 : carriedAutoRetryCount + 1;
         if (autoRetryCount >= QUOTA_AUTO_RESUME_MAX_AUTO_RETRY) {
@@ -152,7 +253,7 @@ export class QuotaAutoResumeServiceImpl {
             this.skip(sessionId, turnId, 'auto-retry-limit-reached');
             return;
         }
-        const model = await this.checkPlanningConditions(sessionId, turnId);
+        const model = await this.checkPlanningConditions(sessionId, turnId, startedAtMs);
         if (model === undefined)
             return;
         const decision = decideQuotaResetResume(await this.readQuota(sessionId, turnId, model.modelName));
@@ -188,7 +289,7 @@ export class QuotaAutoResumeServiceImpl {
         this.arm(plan, 'plan');
     }
     /** The planning conditions that do not need the account; the model ends the chain. */
-    async checkPlanningConditions(sessionId, turnId) {
+    async checkPlanningConditions(sessionId, turnId, startedAtMs) {
         if (!this.ports.enabled()) {
             this.skip(sessionId, turnId, 'setting-disabled');
             return undefined;
@@ -202,12 +303,9 @@ export class QuotaAutoResumeServiceImpl {
             this.skip(sessionId, turnId, 'session-missing');
             return undefined;
         }
-        if (session.archived) {
-            this.skip(sessionId, turnId, 'session-archived');
-            return undefined;
-        }
-        if (session.parentSessionId) {
-            this.skip(sessionId, turnId, 'not-root-session');
+        const sessionSkip = this.sessionSkipReason(session, startedAtMs);
+        if (sessionSkip) {
+            this.skip(sessionId, turnId, sessionSkip);
             return undefined;
         }
         if (await this.read(() => this.ports.goals.hasUnfinishedGoal(sessionId), true)) {
@@ -227,6 +325,24 @@ export class QuotaAutoResumeServiceImpl {
             return undefined;
         }
         return { modelName, modelSource: session.modelSource };
+    }
+    /** The Session facts alone that rule a plan out. */
+    sessionSkipReason(session, startedAtMs) {
+        if (this.ranBeforeUninstall(session.miniAppPluginId, startedAtMs)) {
+            return 'miniapp-uninstalled';
+        }
+        if (session.archived)
+            return 'session-archived';
+        if (session.parentSessionId)
+            return 'not-root-session';
+        return undefined;
+    }
+    /** A Turn already running when its Mini App was uninstalled; a later one follows a reinstall. */
+    ranBeforeUninstall(pluginId, startedAtMs) {
+        const uninstalledAtMs = pluginId === undefined ? undefined : this.uninstalledPlugins.get(pluginId);
+        if (uninstalledAtMs === undefined)
+            return false;
+        return startedAtMs === undefined || startedAtMs <= uninstalledAtMs;
     }
     arm(plan, reason) {
         this.clearTimer(plan.sessionId);
@@ -256,7 +372,16 @@ export class QuotaAutoResumeServiceImpl {
     async fire(sessionId, options) {
         if (this.closed || this.firing.has(sessionId))
             return;
-        this.firing.add(sessionId);
+        const arrival = this.arrive(sessionId, options);
+        this.firing.set(sessionId, arrival);
+        try {
+            await arrival;
+        }
+        finally {
+            this.firing.delete(sessionId);
+        }
+    }
+    async arrive(sessionId, options) {
         try {
             const plan = this.store.get(sessionId);
             if (!plan)
@@ -279,7 +404,6 @@ export class QuotaAutoResumeServiceImpl {
         }
         finally {
             this.openingResumes.delete(sessionId);
-            this.firing.delete(sessionId);
         }
     }
     async openContinuation(plan, epoch) {
@@ -299,10 +423,19 @@ export class QuotaAutoResumeServiceImpl {
             });
             return;
         }
-        if (!this.isEpochActive(sessionId, epoch))
+        if (!this.isEpochActive(sessionId, epoch)) {
+            if (stillOpening && this.uninstalledSessions.has(sessionId)) {
+                this.orphanedTurns.set(turnKey({ sessionId, turnId: opened.turnId }), {
+                    sessionId,
+                    turnId: opened.turnId,
+                });
+            }
             return;
+        }
         if (stillOpening) {
             this.autoResumeTurns.set(turnKey({ sessionId, turnId: opened.turnId }), {
+                sessionId,
+                turnId: opened.turnId,
                 autoRetryCount: plan.autoRetryCount,
             });
         }

@@ -1,9 +1,10 @@
+import { buildImNotifyAdapter } from './host-im-notify-adapter.js';
 import { buildHostMavisSessionAdapter } from './session/host-session-adapter.js';
 import { HostResourceLifecycle } from './host-lifecycle.js';
 import { ProcessLocalPermissionModeWriter } from './host-permission-mode.js';
 import { join } from 'node:path';
 import { buildOwnerDesktopToolAdapters, buildOwnerSidebarToolsAdapter, ownerNamespacedToolAvailability, } from './desktop-tool-adapters.js';
-import { initializeHostEnvironment, resolveHostIdentityOptions, resolveHostConfigOptions, readTuiWindowsHardSafetyOptOut, resolveHostCapabilityOptions, resolveHostModelResolver, resolveHostShellFamily, } from './host-environment.js';
+import { initializeHostEnvironment, resolveHostIdentityOptions, resolveHostConfigOptions, readTuiWindowsHardSafetyOptOut, resolveHostCapabilityOptions, resolveHostModelResolver, createLazyHostShellFamily, hostAccountHoldModelResolverPorts, } from './host-environment.js';
 import { HostChannelRuntime } from './host-channel-runtime.js';
 import { createChannelQuestionnaireStatePort } from './questionnaire-state-port.js';
 import { forgetDeliveredTaskChannelQuestionnaire, hasDeliveredTaskChannelQuestionnaire, } from './interaction/host-questionnaire-delivery.js';
@@ -25,6 +26,7 @@ import { isLocalRuntimeStartupExecutionEnabled } from '../../infra/runtime-owner
 import { LocalHookService } from '../../service/hook/index.js';
 import { shadowReminderClock } from '../../service/bunny-shadow/index.js';
 import { LocalBrowserBroker } from '../../service/browser-use/index.js';
+import { hostAccountHoldFields, hostPermissionAccountOnHold, } from './host-account-hold.js';
 import { LocalTurnFileChangeCaptureService } from '../../service/turn-system/index.js';
 import {} from '../../infra/conversation/session-record.js';
 import { createLocalGreetingSystemReminderSender, createHostHookService, } from './turn/host-turn-service-factories.js';
@@ -38,7 +40,8 @@ import { isReadOnlyLegacySession } from './session/host-legacy-helpers.js';
 import { LocalApiAgentRoutes } from './routes/agents.js';
 import { buildHostSessionStateHandle, createHostAgentRoutes } from './host-agent-routes.js';
 import { buildHostWebFetchRouter, createHostPermissionApprovalService, deliverHostQuestionnaireAskToChannel, resolveHostImmediateTaskAdmission, } from './host-runtime-services.js';
-import { buildRuntimeDoctorSnapshot, resolveDefaultLocalWorkspaceDir } from './host-support.js';
+import { resolveDefaultLocalWorkspaceDir } from './host-support.js';
+import { hostRuntimeAccountStatus, hostRuntimeDiagnostics } from './host-diagnostics.js';
 import { resolveLocalApiHostEntryPath, resolveStrictMavisApiPath, routeLocalRuntimeRequest, } from './host-routing.js';
 import { buildLocalTurnToolSourcesForHost, } from '../../service/turn-system/index.js';
 import { createHostedCapabilities, isCliRestrictedRuntime, } from '../../service/session-handoff/index.js';
@@ -48,6 +51,10 @@ import { createGlobalEventSource, } from '../../infra/events/global-events.js';
 import { createWorkspaceIndexingHostSubsystem, hostCaptureWorkspaceFeedbackSnapshot, hostCaptureWorkspaceRevisionAfterTurn, hostLogWorkspaceSemanticSearchUnavailable, hostPrewarmWorkspaceIndexingForWorkspace, hostPrepareWorkspaceIndexingForSessionStart, } from '../../service/workspace/index.js';
 export class LocalRuntimeApiHost {
     assignmentTools;
+    /** Who takes peer messages queued for a coordinator's main conversation (unset: submitted here). */
+    queuedPeerDelivery;
+    /** Where a coordinator takes the user's own input first (unset: every entry runs as before, 5). */
+    userInputInbox;
     /** Built-in coordinator Agents, late-bound by the V2 runtime (unset: no Agent coordinates). */
     coordinatorRoster;
     controller;
@@ -96,24 +103,19 @@ export class LocalRuntimeApiHost {
     metricsClient;
     configGetter;
     ptcDefault;
-    shellFamily;
+    readShellFamily;
     /** TUI-only opt-out, frozen at startup rather than read from tool/session input. */
     skipWindowsHardSafetyChecks;
+    /** 取登录态的唯一入口，已经叠加了封控标记；判断统一走 `accountHoldOf`。 */
     authContextGetter;
+    /** 封控状态服务、mcode-tools 替身目录与被动得知入口；语义见 host-account-hold.ts。 */
+    accountHold;
+    accountHoldBashShimDir;
+    accountHoldReporter;
     authContextInvalidator;
     routingContextGetter;
     isContextWindowUsageEnabled;
     fetchImpl;
-    /**
-     * Host-wide graph of in-flight blocking waits between Sessions, used to stop
-     * a synchronous `session send` from closing a deadlock ring.
-     *
-     * It has to live here and nowhere lower: `buildOwnerTurnToolSources()` builds
-     * a fresh Mavis Session adapter for every Turn, so a graph owned by the
-     * adapter would start empty on the far side of every ring and never see the
-     * edge it is supposed to detect. One graph per host instance also keeps two
-     * hosts in one process from reading each other's waits as cycles.
-     */
     /** V2-owned desktop composer send preference; absent means the `queue` default. */
     composerSendBehavior;
     remoteSessionHost;
@@ -205,6 +207,7 @@ export class LocalRuntimeApiHost {
     globalEvents = createGlobalEventSource();
     globalEventPublisher;
     lifecycle = new HostResourceLifecycle(() => ({
+        dataDir: this.configGetter().dataDir,
         backgroundTaskRuntime: this.backgroundTaskRuntime,
         workspaceIndexingService: this.workspaceIndexingService,
         workspaceIndexingRemoteWorker: this.workspaceIndexingRemoteWorker,
@@ -242,9 +245,15 @@ export class LocalRuntimeApiHost {
         this.surfaces = buildLocalRuntimeSurfaceCapabilities(this.runtimeMode);
         this.configGetter = config.configGetter;
         this.ptcDefault = options.ptcDefault;
-        this.shellFamily = resolveHostShellFamily(options.shellFamily);
+        this.readShellFamily = createLazyHostShellFamily(options.shellFamily, {
+            runtimeOwnerKind: options.runtimeOwnerKind,
+        });
         this.skipWindowsHardSafetyChecks = readTuiWindowsHardSafetyOptOut(options.runtimeOwnerKind, this.configGetter);
         this.authContextGetter = options.authContextGetter;
+        const accountHold = hostAccountHoldFields(options);
+        this.accountHold = accountHold.accountHold;
+        this.accountHoldBashShimDir = accountHold.accountHoldBashShimDir;
+        this.accountHoldReporter = accountHold.accountHoldReporter;
         this.authContextInvalidator = options.authContextInvalidator;
         this.routingContextGetter = options.routingContextGetter;
         this.isContextWindowUsageEnabled = config.isContextWindowUsageEnabled;
@@ -280,6 +289,7 @@ export class LocalRuntimeApiHost {
         this.modelResolver = resolveHostModelResolver(options, {
             configGetter: this.configGetter,
             authContextGetter: this.authContextGetter,
+            ...hostAccountHoldModelResolverPorts(this.accountHold),
             routingContextGetter: this.routingContextGetter,
             fetchImpl: this.fetchImpl,
         });
@@ -309,6 +319,7 @@ export class LocalRuntimeApiHost {
         this.defaultWorkspaceDir = options.defaultWorkspaceDir;
         const workspaceIndexing = createWorkspaceIndexingHostSubsystem({
             ...options,
+            ...(this.accountHoldReporter ? { accountHoldReporter: this.accountHoldReporter } : {}),
             dataDir: () => this.configGetter().dataDir,
             nowMs: this.nowMs,
             isEnabled: options.workspaceIndexingEnabled ?? (() => Promise.resolve(false)),
@@ -451,6 +462,11 @@ export class LocalRuntimeApiHost {
         return this.internalTurnPromptReads;
     }
     buildOwnerTurnToolSources(input) {
+        const imNotifyAdapter = buildImNotifyAdapter({
+            channelCapabilityEnabled: this.channelCapabilityEnabled,
+            requireChannelPort: (capability) => this.requireChannelPort(capability),
+            getLocalAgent: (agentName) => this.agentRoutes.getLocalAgent(agentName),
+        });
         return buildLocalTurnToolSourcesForHost({
             ...input,
             host: this,
@@ -459,6 +475,7 @@ export class LocalRuntimeApiHost {
             mavisSessionAdapter: this.buildOwnerMavisSessionAdapter(),
             sidebarToolsAdapter: buildOwnerSidebarToolsAdapter(this.ownerDesktopToolAdapterPorts()),
             ...buildOwnerDesktopToolAdapters(this.ownerDesktopToolAdapterPorts()),
+            ...(imNotifyAdapter ? { imNotifyAdapter } : {}),
         });
     }
     /** Desktop / Cron capability facts the namespace Skills are gated by, answered from the
@@ -603,12 +620,16 @@ export class LocalRuntimeApiHost {
     runWorkspaceIndexingSessionDeletion(sessionId, completeSessionDeletion) {
         return this.workspaceIndexingService.deleteSession(sessionId, completeSessionDeletion);
     }
+    get shellFamily() {
+        return this.readShellFamily();
+    }
     close() {
         return this.lifecycle.close();
     }
     beginShutdown() {
         this.lifecycle.beginShutdown();
     }
+    isShuttingDown = () => this.lifecycle.closed;
     ensureBuiltinAgents() {
         return this.agentRuntimePort.ensureBuiltinAgents();
     }
@@ -633,38 +654,28 @@ export class LocalRuntimeApiHost {
     setProcessLocalPermissionMode(mode) {
         return this.permissionModeWriter.write(mode);
     }
+    /**
+     * 把一段权限模式相关写入排到 writer 的串行队列末尾，让 PUT /config 的模式切换
+     * 和 setProcessLocalPermissionMode 按到达顺序生效。
+     */
+    serializePermissionModeUpdate(task) {
+        return this.permissionModeWriter.serialize(task);
+    }
     permissionModeWriter = new ProcessLocalPermissionModeWriter({
         configGetter: () => this.configGetter(),
         configUpdater: (body) => this.configUpdater(body),
         syncAcceptEditsSeed: () => resolveLocalPermissionService(this.routeContextHost).syncAcceptEditsSeed(),
         publishGlobalEvent: (event) => this.publishGlobalEvent(event),
         metricsClient: () => this.metricsClient,
+        accountOnHold: () => hostPermissionAccountOnHold(this),
     });
     /** Redacted process-local diagnostics owned by this concrete Runtime host. */
     getProcessLocalRuntimeDiagnostics() {
-        return this.buildRuntimeDiagnostics(this.configGetter());
-    }
-    buildRuntimeDiagnostics(config) {
-        return buildRuntimeDoctorSnapshot({
-            config,
-            authContext: this.authContextGetter?.(),
-            runtimeMode: this.runtimeMode,
-            runtimeOwnerKind: this.lockOwner.ownerKind,
-            runtimeOwnerId: this.lockOwner.ownerId,
-            runtimeStartupToken: this.runtimeStartupToken,
-            capabilities: { ...this.capabilities },
-            surfaces: { ...this.surfaces },
-            hostDiagnosticsAvailable: Boolean(this.hostDiagnosticsProvider),
-        });
+        return hostRuntimeDiagnostics(this, this.ownerFacts());
     }
     /** Redacted account/model status for process-local product surfaces. */
     async getProcessLocalAccountStatus(sessionId) {
-        const baseConfig = this.configGetter();
-        const session = sessionId ? await this.getSessionById(sessionId) : undefined;
-        const config = session?.effectiveModel
-            ? { ...baseConfig, defaultModel: session.effectiveModel }
-            : baseConfig;
-        return this.buildRuntimeDiagnostics(config);
+        return hostRuntimeAccountStatus(this, this.ownerFacts(), sessionId);
     }
     retryBuiltinGreetings() {
         return this.agentRuntimePort.retryBuiltinGreetings();
@@ -694,13 +705,8 @@ export class LocalRuntimeApiHost {
     }
     routeApi(request, apiPath, url) {
         return routeHostApi(buildHostRouteApiInput(this, {
-            runtimeMode: this.runtimeMode,
-            capabilities: this.capabilities,
-            surfaces: this.surfaces,
-            runtimeOwnerKind: this.lockOwner.ownerKind,
-            runtimeStartupToken: this.runtimeStartupToken,
+            ...this.ownerFacts(),
             channelCapabilityEnabled: this.channelCapabilityEnabled,
-            hostDiagnosticsProvider: this.hostDiagnosticsProvider,
             communicationMessageStore: this.communicationMessageStore,
             tokenUsageStore: this.tokenUsageStore,
             legacyMigrator: this.legacyMigrator,
@@ -711,6 +717,18 @@ export class LocalRuntimeApiHost {
             listAllSessions: (agent, options) => this.listAllSessions(agent, options),
             routeContextHost: this.routeContextHost,
         }), request, apiPath, url);
+    }
+    /** Owner facts routing and the doctor snapshot both read; they stay private to the host. */
+    ownerFacts() {
+        return {
+            runtimeMode: this.runtimeMode,
+            capabilities: this.capabilities,
+            surfaces: this.surfaces,
+            runtimeOwnerKind: this.lockOwner.ownerKind,
+            runtimeOwnerId: this.lockOwner.ownerId,
+            runtimeStartupToken: this.runtimeStartupToken,
+            hostDiagnosticsProvider: this.hostDiagnosticsProvider,
+        };
     }
     routeContextHost = createHostRouteContext(this);
     permissionRouteContext() {

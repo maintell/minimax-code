@@ -18,6 +18,17 @@ import { resolveProviderAuthMode } from './provider-auth-mode.js';
 export const MANAGED_MINIMAX_PROVIDER_ID = 'minimax';
 export const MINIMAX_API_PROVIDER_ID = 'minimax_api';
 export const CUSTOM_PROVIDER_ID_PREFIX = 'custom_provider:';
+/**
+ * Reads the cloud-delivered default Flash model ID from a provider snapshot,
+ * tolerating both canonical `defaultFlashModel` and raw `default_flash_model`.
+ */
+export function readProviderDefaultFlashModel(provider) {
+    const raw = provider?.defaultFlashModel ?? provider?.default_flash_model;
+    if (typeof raw !== 'string')
+        return undefined;
+    const trimmed = raw.trim();
+    return trimmed.length > 0 ? trimmed : undefined;
+}
 /** Shared cache-compatibility policy for MiniMax's first-party Messages route. */
 export function isFirstPartyMinimaxMessagesRoute(api, providerId) {
     return (api === 'anthropic-messages' &&

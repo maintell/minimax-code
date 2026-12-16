@@ -295,7 +295,6 @@ class PackageMoves {
         await this.staged?.discard();
     }
 }
-/** Installer view of a projected local Plugin. */
 export function installedLocalPlugin(plugin) {
     return {
         id: plugin.id,

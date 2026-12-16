@@ -18,9 +18,6 @@ function deriveLegacySessionId(agentName, sourceFile) {
     // Take first 22 chars of base64url (≈16 bytes of entropy)
     return `legacy-${hash.slice(0, 22)}`;
 }
-// ---------------------------------------------------------------------------
-// LegacyMigrationService implementation
-// ---------------------------------------------------------------------------
 /**
  * 只迁移主 Agent 的旧记忆；main 是 mavis 的历史目录名，两处都可能存在。
  * 用户资料 `memory/user.md` 是设置里的“关于你”，每轮作为 `<user_profile>` 注入，不迁移。
@@ -174,9 +171,6 @@ export class MemoryLegacyMigrationService {
         });
     }
 }
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
 /** 一个旧文件对应的待迁项：不超过单段上限时整份一项，否则每段一项，来源标注 `#part-<序号>-of-<总数>`。 */
 function candidatesOf(agentName, sourceFile, content) {
     const parts = splitLegacyContent(content);

@@ -2,7 +2,6 @@
 export { MINIAPP_LOOPBACK_TOKEN_HEADER, hasMiniAppCapability, miniAppDeprecationWarning, } from '@mavis/shared/miniapp-surface';
 /** Host-reserved path answered by the child guard; the whole `/__mavis/` prefix is reserved. */
 export const MINIAPP_LOOPBACK_HEALTH_PATH = '/__mavis/health';
-/** `request()` asks for at most this many tools at once. */
 export const MINIAPP_TOOL_REQUEST_MAX_NAMES = 10;
 /** The only text a Mini App sees for a tool error; Host detail stays in Host logs. */
 export const MINIAPP_TOOL_ERROR_MESSAGES = {

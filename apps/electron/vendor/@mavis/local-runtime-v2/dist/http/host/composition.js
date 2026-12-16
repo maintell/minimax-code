@@ -1,4 +1,5 @@
-import { memoryV2OffConfigUpdates, resolveEffectivePtc } from '@mavis/config';
+import { v1ContentSafetyAccountHoldOptions } from './host-account-hold.js';
+import { isBackgroundTelemetryDisabled, memoryV2OffConfigUpdates, resolveEffectivePtc, } from '@mavis/config';
 import { closeAgentDb } from '../../infra/legacy-db/agent-db.js';
 import { createLocalWorkspaceGitFacade, listFileTree, searchFiles, scanWorkspace, ManagedWorktreeService, } from '../../service/workspace/index.js';
 import { resolveTaskTarget } from '../../service/agent/index.js';
@@ -19,6 +20,7 @@ import { createV1McpOptions, createV1PluginOptions, createV1SkillRuntimeOptions,
 import {} from '../../service/channel-system/index.js';
 import { createV1CanvasCompatibility, createV1CommerceCompatibility, createV1AttachmentRegistration, legacyCollisionMigrationId, resolveDelegatableAgentReference, createV1AgentHostProductCapabilities, createV1MiniAppToolRules, createV1ExtensionPermission, } from './agent-product-capabilities.js';
 import { createV1SessionCompatibility } from './session-capabilities.js';
+import { createV1BunnyHostBindings, } from './bunny-host-compatibility.js';
 /**
  * Legacy Agent storage scope for the V2 cutover. Takes no lock: the caller
  * must hold the dataDir startup migration lock for the whole operation.
@@ -161,17 +163,9 @@ export function createV1RuntimeCompatibility(bridges, factories = { createQuesti
                 .map((session) => session.runLocation?.resolvedDir ?? session.workspaceDir);
             return {
                 ...processLocal,
-                bindAssignmentTools: (tools) => {
-                    api.assignmentTools = tools;
-                },
+                ...createV1BunnyHostBindings(api),
                 bindQuestionnaireGoalProbe: (probe) => {
                     host.apiHost.isQuestionnaireGoalActive = probe;
-                },
-                bindQuestionnaireTaskChannel: (resolve) => {
-                    host.apiHost.questionnaireTaskChannel = resolve;
-                },
-                bindPermissionAskOrigin: (resolve) => {
-                    host.apiHost.bunnyPermissionAskOrigin = resolve;
                 },
                 goalHost: createV1GoalHostCapabilities(host),
                 sandbox: {
@@ -245,6 +239,8 @@ export function createV1RuntimeCompatibility(bridges, factories = { createQuesti
                     routingContextGetter: api.routingContextGetter,
                     fetchImpl: api.fetchImpl,
                     testBaseURLGetter: () => api.configGetter().contentReview?.testBaseURL,
+                    remoteRefreshEnabled: () => !isBackgroundTelemetryDisabled(api.configGetter()),
+                    ...v1ContentSafetyAccountHoldOptions(api, options),
                 },
                 greeting: {
                     canSend: () => Boolean(api.authContextGetter?.()?.accessToken?.trim()),
@@ -260,9 +256,10 @@ export function createV1RuntimeCompatibility(bridges, factories = { createQuesti
                 commerce: createV1CommerceCompatibility(api),
                 canvas: createV1CanvasCompatibility({
                     ...api,
+                    ...(api.accountHoldReporter ? { accountHoldReporter: api.accountHoldReporter } : {}),
                     authContextInvalidator: options.authContextInvalidator,
                 }),
-                sessionHandoff: createV1SessionHandoffCompatibility(hostedCloudHandoff, options),
+                sessionHandoff: createV1SessionHandoffCompatibility(hostedCloudHandoff, options, api),
                 workspace: {
                     prepareSessionStart: (sessionId) => api.prepareWorkspaceIndexingForSessionStart(sessionId),
                     captureRevisionAfterTurn: (sessionId) => api.captureWorkspaceRevisionAfterTurn(sessionId),
@@ -282,12 +279,15 @@ export function createV1RuntimeCompatibility(bridges, factories = { createQuesti
         shutdownConversation: (error) => conversation.shutdown(error),
     };
 }
-function createV1SessionHandoffCompatibility(hosted, options) {
+function createV1SessionHandoffCompatibility(hosted, options, api) {
     return {
         hosted,
         workspace: { scan: scanSessionHandoffWorkspace },
         cloud: {
-            authContextGetter: options.authContextGetter ?? (() => undefined),
+            // The hold marker is overlaid on the single auth entry the api host
+            // exposes; the raw host getter would hand the handoff client a
+            // context without it, so a held account would still send prepare.
+            authContextGetter: api.authContextGetter ?? (() => undefined),
             ...(options.authContextInvalidator
                 ? { authContextInvalidator: options.authContextInvalidator }
                 : {}),

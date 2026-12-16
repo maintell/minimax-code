@@ -1,7 +1,7 @@
 import { rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { resolveWorkspaceCollectionPolicy } from '../capture/collection-policy.js';
-import { writeWorkspaceArchive } from '../scan/workspace-archive-writer.js';
+import { FEEDBACK_MAX_PACKED_BYTES, WorkspaceArchiveSizeLimitError, writeWorkspaceArchive, } from '../scan/workspace-archive-writer.js';
 import { WORKSPACE_MANIFEST_SCHEMA_VERSION } from '../../../../infra/legacy-db/workspace-indexing-types.js';
 import { toManifestEntry, } from '../scan/scanner.js';
 import { assertSameWorkspaceBinding, normalizeWorkspaceIndexingErrorCode, toSkippedResult, } from './service-helpers.js';
@@ -158,11 +158,41 @@ export class WorkspaceIndexingCaptureRunner {
         const archivePath = path.join(input.outputDir, 'workspace.zip');
         const manifestPath = path.join(input.outputDir, 'manifest.json');
         const entries = scan.files.map(toManifestEntry);
-        const archive = await writeWorkspaceArchive({
-            targetPath: archivePath,
-            scan,
-            includedPaths: new Set(entries.map((entry) => entry.path)),
-        });
+        const maxArchiveBytes = input.maxArchiveBytes ?? FEEDBACK_MAX_PACKED_BYTES;
+        let archive;
+        try {
+            archive = await writeWorkspaceArchive({
+                targetPath: archivePath,
+                scan,
+                includedPaths: new Set(entries.map((entry) => entry.path)),
+                maxArchiveBytes,
+            });
+        }
+        catch (error) {
+            try {
+                await rm(archivePath, { force: true });
+            }
+            catch {
+                // Best-effort cleanup of partial archive.
+            }
+            if (error instanceof WorkspaceArchiveSizeLimitError) {
+                return {
+                    status: 'skipped_limit',
+                    reason: 'total_bytes',
+                    limit: error.limit,
+                    observed: error.observed,
+                };
+            }
+            if (error instanceof Error && error.message === 'workspace_archive_exceeds_zip32') {
+                return {
+                    status: 'skipped_limit',
+                    reason: 'total_bytes',
+                    limit: maxArchiveBytes,
+                    observed: Math.max(maxArchiveBytes + 1, 0x1_0000_0000),
+                };
+            }
+            throw error;
+        }
         const manifest = {
             schemaVersion: WORKSPACE_MANIFEST_SCHEMA_VERSION,
             workspaceId: scan.workspaceId,
@@ -250,6 +280,7 @@ export class WorkspaceIndexingCaptureRunner {
             throw error;
         }
     }
+    /** The retried scan every capture path uses; eval captures share it. */
     async scanStable(workspaceDir, attempts, signal, limits) {
         let lastError;
         for (let attempt = 0; attempt < attempts; attempt += 1) {

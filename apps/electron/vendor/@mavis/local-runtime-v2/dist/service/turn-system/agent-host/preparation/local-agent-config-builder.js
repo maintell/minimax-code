@@ -1,9 +1,9 @@
 import { composeSystemPrompt, composeSystemPromptSections, isTrustedHostCapabilityPlugin, planPromptSkillCatalog, DEFAULT_RETRY_CONTINUATION_PROMPT, readOutputRevisionInstruction, RETRY_CONTINUATION_PROMPT_KEY, } from '@mavis/harness';
 import { isLegacyMemoryRecallEnabled, isMemoryV2Enabled } from '@mavis/config';
-import { isCoordinatorAgent } from '@mavis/shared/agent-coordination';
+import { isBrowserUseHostCapability, isCoordinatorAgent } from '@mavis/shared/agent-coordination';
 import { isPromptSnapshotInvalidError, PromptSnapshotInvalidError, } from '@mavis/agent-runtime';
 import { resolveAgentCapabilities } from '@mavis/config';
-import { isLegacyMinimaxProvider, modelConfigForRef, withMinimumModelThinking, savedSessionModel, } from '../../../model-system/index.js';
+import { isLegacyMinimaxProvider, modelConfigForRef, resolveOfficialTitleModelRef, withMinimumModelThinking, savedSessionModel, } from '../../../model-system/index.js';
 import { createLocalStaticPromptReader, projectInstructionsRoot, } from './static-prompt-reader.js';
 import { namespacedSkillScope, } from './contracts.js';
 import { modelRefForSelection, pinAutomaticTurnModel, resolveTurnModelSelection, sessionWithFrozenModel, usesLegacyFrozenSelection, usesSavedModelLimits, withFrozenParameters, withFrozenSessionModelLimits, } from './session-model-selection.js';
@@ -146,9 +146,13 @@ export class LocalAgentConfigBuilder {
         // Only a managed legacy alias may repair a frozen binding. Other frozen
         // selections retain their fail-closed behavior when the catalog changes.
         const selectedModel = await this.resolveTurnModel(config, turnInput, frozenModel, frozenSession);
-        const model = input.minimumThinking
+        const officialTitleModel = input.useOfficialTitleModel
+            ? resolveOfficialTitleModelRef(config, selectedModel)
+            : undefined;
+        const fallbackModel = input.minimumThinking
             ? withMinimumModelThinking(selectedModel, modelConfigForRef(config, selectedModel.provider, selectedModel.model_id))
             : selectedModel;
+        const model = officialTitleModel ?? fallbackModel;
         const layers = await loadPromptLayers({
             input: turnInput,
             config,
@@ -432,11 +436,13 @@ async function loadPromptLayers(parameters) {
     const standaloneNames = new Set(skills.skills.map((skill) => normalizedSkillName(skill.name)));
     const hideCodeReviewSkill = suppressesCodeReviewSkill(input.session);
     const inactiveHostCapabilityPlugins = inactiveComputerUsePlugins(input.desktopCapabilities, skillFacts);
+    const operatorBlockedPlugins = browserUsePluginsUnderOperatorBlock(profile, input.desktopCapabilities);
     const desktopSkills = (input.desktopCapabilities?.skills ?? []).filter((skill) => {
         const name = normalizedSkillName(skill.name);
         return (!(hideCodeReviewSkill && name === CODE_REVIEW_SKILL_NAME) &&
             !standaloneNames.has(name) &&
-            !inactiveHostCapabilityPlugins.has(skill.pluginName));
+            !inactiveHostCapabilityPlugins.has(skill.pluginName) &&
+            !operatorBlockedPlugins.has(normalizedSkillName(skill.pluginName)));
     });
     return {
         basePrompt,
@@ -550,6 +556,19 @@ function inactiveComputerUsePlugins(capabilities, facts) {
     return new Set(capabilities.plugins
         .filter((plugin) => isTrustedHostCapabilityPlugin(plugin, 'computer-use'))
         .map((plugin) => plugin.name));
+}
+/**
+ * Plugins whose Host Binding is Browser Use, for a trusted profile with `blockOperatorTools`
+ * (Bunny): the tool catalog removes `browser` / `mcp_browser` from its own Turns whatever the
+ * Browser state is, so the Skill that only describes them is not listed either. Its tasks keep
+ * both. Mirrors the operator-tool filter in harness `local-turn-tool-authority.ts`.
+ */
+function browserUsePluginsUnderOperatorBlock(profile, capabilities) {
+    if (trustedProfileCoordination(profile)?.blockOperatorTools !== true)
+        return new Set();
+    return new Set((capabilities?.hostBindings ?? [])
+        .filter((binding) => isBrowserUseHostCapability(binding.hostCapability))
+        .map((binding) => normalizedSkillName(binding.pluginName)));
 }
 /**
  * A trusted profile with `blockOperatorTools` (Bunny) never owns computer_* tools: the tool

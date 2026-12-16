@@ -2,8 +2,67 @@
  * Pure mappings from engine, checker and classifier outcomes to the facade's
  * public decision shape. They hold no facade state.
  */
+import path from 'node:path';
 import { formatDecisionReason, reducePermissionClassifierDecision, } from '@mavis/permission';
+import { createLearnedIntranetHostProbe, IntranetGuard, } from '../../web-fetch/index.js';
 import { selectMatchingRule } from '../rules/rule-match.js';
+/** `web_fetch` only reads; a call naming any other method cannot be cleared without a card. */
+const WEB_FETCH_READ_METHODS = new Set(['GET', 'HEAD']);
+/** Why `auto` needs no card for this call; the card reason stays the local-policy one. */
+const PUBLIC_WEB_FETCH_ALLOW_REASON = 'Allowed: web_fetch reads a public HTTP(S) URL that resolves outside this device and its private network.';
+export function readPermissionPolicyOwner(value) {
+    if (value === undefined || value === 'core')
+        return 'core';
+    return 'engine';
+}
+export function bashCommandLogFields(toolName, command) {
+    return toolName === 'bash' && command ? { command } : {};
+}
+export function normalizeEngineMode(mode) {
+    if (mode === 'acceptEdits')
+        return 'default';
+    return mode === 'off' ? 'bypassPermissions' : mode;
+}
+/**
+ * Builds the read-only intranet guard behind the `auto`-mode `web_fetch` check.
+ * Uses `dnsCacheTtlMs: 0` so OS DNS flushes on VPN connect/disconnect take
+ * effect immediately instead of reusing a 60s cached public verdict.
+ */
+export function createWebFetchPolicyGuard(options) {
+    const isLearnedIntranetHost = createLearnedIntranetHostProbe({
+        stateFilePath: () => {
+            const dir = options.dataDir();
+            return dir ? path.join(dir, 'web-fetch', 'intranet-hosts.json') : undefined;
+        },
+        ...(options.now ? { now: options.now } : {}),
+    });
+    return new IntranetGuard({
+        isLearnedIntranetHost,
+        dnsCacheTtlMs: 0,
+        ...(options.lookupImpl ? { lookupImpl: options.lookupImpl } : {}),
+        ...(options.now ? { now: options.now } : {}),
+    });
+}
+/**
+ * True only for a public HTTP(S) GET/HEAD that cannot reach this device or its
+ * private network. Intranet literals, reserved suffixes, single-label names,
+ * learned intranet hosts, private DNS answers, credentialed URLs, non-read
+ * methods and resolver failures all return false so they keep asking.
+ * @internal Exported only for focused tests.
+ */
+export async function isCardFreeWebFetch(input, guard) {
+    if (!isWebFetchReadMethod(input.method))
+        return false;
+    const url = typeof input.url === 'string' ? input.url.trim() : '';
+    if (!url)
+        return false;
+    return (await guard.classify(url)) === 'forwardable';
+}
+function isWebFetchReadMethod(method) {
+    if (method === undefined)
+        return true;
+    return typeof method === 'string' && WEB_FETCH_READ_METHODS.has(method.toUpperCase());
+}
 /**
  * Bypass-immune local denials stop before the engine. The Bash checker then
  * evaluates individual subcommands, so a stored rejection of the complete
@@ -28,22 +87,42 @@ export function resolveBoundaryDenial(input) {
     };
 }
 /**
- * Hooks may answer only the same ordinary fallback prompt that Compatible Code
- * allows a Hook to auto-approve. An explicit ask rule, a product safety
- * boundary, or any compound command containing either remains owned by the
- * user-facing permission flow.
+ * Resolves a local-policy check (`web_fetch`, `website_deploy`, sensitive
+ * credential paths) when the engine would otherwise allow the call without an
+ * explicit allow rule.
+ *
+ * Under `auto` (`on-request-llm`), an unruled `web_fetch` read that the guard
+ * proves public is allowed directly (`local_policy_public_allow`), matching
+ * `web_search`. Under `default` (`on-request`), or whenever an explicit rule or
+ * non-public target applies, it remains an `ask` (`local_policy`).
  */
-export function resolveLocalPolicyAsk(input) {
-    const { askPolicy, localHardCheck, decision, rules, params } = input;
-    if (askPolicy !== 'never' &&
+export async function resolveLocalPolicyVerdict(input) {
+    const { askPolicy, localHardCheck, decision, rules, params, webFetchGuard } = input;
+    const matchedRule = selectMatchingRule(rules, params.toolName, params.input);
+    if (!needsLocalPolicyReview(askPolicy, localHardCheck, decision) ||
+        matchedRule?.ruleBehavior === 'allow') {
+        return undefined;
+    }
+    if (params.toolName === 'web_fetch' &&
+        askPolicy === 'on-request-llm' &&
+        !matchedRule &&
+        (await isCardFreeWebFetch(params.input, webFetchGuard))) {
+        return {
+            verdict: { behavior: 'allow', reason: PUBLIC_WEB_FETCH_ALLOW_REASON },
+            source: 'local_policy_public_allow',
+        };
+    }
+    return {
+        verdict: { behavior: 'ask', reason: localHardCheck.reason },
+        source: 'local_policy',
+    };
+}
+function needsLocalPolicyReview(askPolicy, localHardCheck, decision) {
+    return (askPolicy !== 'never' &&
         localHardCheck?.behavior === 'deny' &&
         localHardCheck.denyKind === 'policy' &&
         decision.behavior === 'allow' &&
-        decision.reason.type !== 'rule' &&
-        !hasMatchingLocalAllowRule(rules, params.toolName, params.input)) {
-        return { behavior: 'ask', reason: localHardCheck.reason };
-    }
-    return undefined;
+        decision.reason.type !== 'rule');
 }
 export function isOrdinaryFallbackAsk(reason) {
     if (reason.type === 'workingDirectory')
@@ -145,21 +224,5 @@ export function serializeToolInput(toolName, input) {
 export function formatTimeoutSuffixSeconds(timeoutMs) {
     const secs = Math.round(timeoutMs / 1000);
     return ` (>${secs}s)`;
-}
-/**
- * Check whether the loaded rules contain a matching allow rule for this tool
- * call AND that no higher-priority deny/ask rule overrides it.
- *
- * Used by the policy-deny override logic to respect user-persisted
- * "Always allow" decisions for tools like web_fetch whose content-specific
- * rules (e.g. `web_fetch(*)`) are not resolved by the PermissionEngine's
- * whole-tool rule check (step 2b in the engine).
- *
- * Priority mirrors `LocalPermissionRuleStore.selectMatchingRule`:
- *   deny > ask > allow
- * Only returns true when the winning matched rule is an allow.
- */
-function hasMatchingLocalAllowRule(rules, toolName, input) {
-    return selectMatchingRule(rules, toolName, input)?.ruleBehavior === 'allow';
 }
 //# sourceMappingURL=verdict-mapping.js.map

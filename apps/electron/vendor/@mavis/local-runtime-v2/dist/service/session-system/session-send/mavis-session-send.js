@@ -166,7 +166,10 @@ async function admitSessionSend(deps, req, { target, message, route, }) {
     try {
         admission =
             route === 'queue'
-                ? await queueSessionSend(deps, req, message, requestedTurnId)
+                ? await queueSessionSend(deps, req, message, {
+                    requestedTurnId,
+                    peerQueue: queuesPeerMessages(deps, target),
+                })
                 : await deps.conversation.ingress.steer({
                     sessionId: req.sessionId,
                     source: 'communication',
@@ -194,14 +197,19 @@ async function admitSessionSend(deps, req, { target, message, route, }) {
  * starts its Turn at once. Answered in the steer vocabulary: a dispatched item
  * is `activated`, one still waiting is `queued`.
  */
-async function queueSessionSend(deps, req, message, requestedTurnId) {
-    const accepted = await deps.conversation.ingress.submit({
+async function queueSessionSend(deps, req, message, { requestedTurnId, peerQueue, }) {
+    const submission = {
         sessionId: req.sessionId,
         source: 'communication',
         allowQueue: true,
         message,
         ...(requestedTurnId ? { requestedTurnId } : {}),
-    });
+    };
+    // A main conversation that queues peer messages may have an owner that takes them.
+    const owner = peerQueue ? deps.queuedPeerDelivery?.() : undefined;
+    const accepted = owner
+        ? await owner.deliver({ ...submission, callerSessionId: req.callerSessionId })
+        : await deps.conversation.ingress.submit(submission);
     // Queue admission answers `queued` even when it already started this item's
     // own Turn on an idle target; `ahead: 0` alone can still be cap-blocked.
     const started = accepted.mode === 'started' ||
@@ -233,10 +241,13 @@ async function queueSessionSend(deps, req, message, requestedTurnId) {
 function resolveSessionSendRoute(deps, req, target) {
     if (req.forceQueue === true)
         return 'queue';
-    const queuesPeer = target.sessionType === 'root' &&
+    return queuesPeerMessages(deps, target) ? 'queue' : 'steer';
+}
+/** A main conversation whose Agent declares `peerDelivery: queue`. */
+function queuesPeerMessages(deps, target) {
+    return (target.sessionType === 'root' &&
         target.sideChat === undefined &&
-        queuesPeerDelivery(deps.coordinationOf?.(target.agentName));
-    return queuesPeer ? 'queue' : 'steer';
+        queuesPeerDelivery(deps.coordinationOf?.(target.agentName)));
 }
 /** The SideChat origin by its kind; an assignment origin is opaque here, so only its presence. */
 function originLogFields(req, sideChatOrigin) {

@@ -362,7 +362,6 @@ export class ExtensionPreviewService {
             throw error;
         }
     }
-    /** The session still previews the plugin (not withdrawn). */
     previewing(sessionId, pluginId) {
         return this.deps.bindings.find(sessionId, pluginId) !== undefined;
     }

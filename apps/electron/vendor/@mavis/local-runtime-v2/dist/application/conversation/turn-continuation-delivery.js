@@ -24,6 +24,8 @@ export class TurnContinuationDeliveryService {
             const result = await this.options.turns.continueTurn({
                 sessionId,
                 ...taskChildResumeRequestedTurnId(binding, undefined),
+                ...(options?.remoteControl ? { remoteControl: true } : {}),
+                ...(options?.unattended ? { unattended: true } : {}),
                 ...(options?.signal ? { signal: options.signal } : {}),
                 onAccepted: async ({ turnId }) => {
                     // Before the reservation binds: a row that cannot be persisted must

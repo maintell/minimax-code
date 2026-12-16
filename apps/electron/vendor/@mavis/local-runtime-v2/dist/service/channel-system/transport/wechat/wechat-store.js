@@ -181,22 +181,49 @@ export class LocalWeChatChannelStore {
         await this.save();
         return true;
     }
+    /**
+     * The preconditions a creator proof needs, none of them session-specific: a
+     * usable binding, no creator write in flight for it, and a creator recorded
+     * for this very bot. {@link checkCreator} adds the chat, sender and poll-binding
+     * checks on top; {@link getVerifiedCreator} needs nothing more.
+     */
+    verifiedCreatorRecord(clientName) {
+        const record = this.bindings.get(clientName);
+        if (!isUsableWeChatBinding(record) ||
+            [...this.pendingCreatorWrites].some((pending) => pending.clientId === clientName)) {
+            return undefined;
+        }
+        const creator = record.registrationCreator;
+        if (!creator || creator.botId !== record.ilinkBotId)
+            return undefined;
+        return { record, creator };
+    }
     /** `grant` (a Computer Use grant's kept address) checks chat and sender like `delivery`. */
     async checkCreator(ctx, mode) {
         await this.load();
-        const record = this.bindings.get(ctx.clientName);
-        if (ctx.platform !== 'wechat' ||
-            ctx.chatType !== 'p2p' ||
-            !isUsableWeChatBinding(record) ||
-            [...this.pendingCreatorWrites].some((pending) => pending.clientId === ctx.clientName))
+        if (ctx.platform !== 'wechat' || ctx.chatType !== 'p2p')
             return false;
-        const creator = record.registrationCreator;
-        if (!creator ||
-            creator.botId !== record.ilinkBotId ||
-            ctx.chatId !== creator.userId ||
-            ctx.senderId !== creator.userId)
+        const verified = this.verifiedCreatorRecord(ctx.clientName);
+        if (!verified)
+            return false;
+        const { creator } = verified;
+        if (ctx.chatId !== creator.userId || ctx.senderId !== creator.userId)
             return false;
         return mode !== 'inbound' || ctx.wechatPollBindingId === creator.bindingId;
+    }
+    /**
+     * The verified registration creator for one client, or `undefined` when this
+     * binding carries no matching creator proof.
+     *
+     * Exactly the identity {@link checkCreator} admits. The creator's private
+     * chat is their own user id, which is also what an outbound send addresses.
+     */
+    async getVerifiedCreator(clientName) {
+        await this.load();
+        const verified = this.verifiedCreatorRecord(clientName);
+        if (!verified)
+            return undefined;
+        return { userId: verified.creator.userId, bindingId: verified.creator.bindingId };
     }
     async get(agentName) {
         await this.load();

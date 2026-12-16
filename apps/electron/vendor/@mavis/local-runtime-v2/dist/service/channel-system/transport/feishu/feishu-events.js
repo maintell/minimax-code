@@ -1,5 +1,6 @@
 import { feishuClientId, readFeishuAgentName } from './feishu-store.js';
 import { extractFeishuAttachmentRefs } from './outbound/feishu-attachments.js';
+import { formatAttachmentPlaceholder } from '../../delivery/receipt-locale.js';
 import { readFirstString } from '../../record-read.js';
 export function parseLocalFeishuEvent(body, defaultAgentName = 'mavis', botIdentity) {
     const normalized = normalizeFeishuMessageEvent(body);
@@ -142,14 +143,11 @@ function describeFeishuQuotedContent(snapshot) {
         return text;
     switch (snapshot.messageType) {
         case 'image':
-            return '[图片]';
         case 'audio':
-            return '[语音]';
         case 'media':
         case 'video':
-            return '[视频]';
         case 'file':
-            return '[文件]';
+            return formatAttachmentPlaceholder(snapshot.messageType);
         default:
             return '';
     }
@@ -221,7 +219,7 @@ function extractNestedFeishuText(value) {
             return nested;
     }
     if (readFirstString(value, ['tag']) === 'img')
-        return '[图片]';
+        return formatAttachmentPlaceholder('image');
     return '';
 }
 function normalizeFeishuMentionText(text, mentions, botIdentity, senderName) {

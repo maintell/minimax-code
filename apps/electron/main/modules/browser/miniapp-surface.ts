@@ -1,7 +1,7 @@
 import { miniAppFileExtension } from "@mavis/shared/miniapp-surface";
 import { getConfig } from "@mavis/config";
 import { requestUtilityMiniApp, isUtilityRuntimeReady } from "../local-runtime/utility";
-import { destroyManagedMiniAppTabs, sleepManagedMiniAppTabs, getEmbeddedBrowserManager, miniAppTabClosedDuringRestoreError } from "./embedded-browser-manager";
+import { destroyManagedMiniAppTabs, sleepManagedMiniAppTabs, getEmbeddedBrowserManager, miniAppTabClosedDuringRestoreError, managedMiniAppAttentionSnapshot } from "./embedded-browser-manager";
 import { getMiniAppFileOpenBroker } from "./miniapp-file-open";
 import { parseMiniAppLoopbackOrigin } from "./miniapp-loopback-origin";
 // The surface request serially includes a Utility round trip; keep this well under the
@@ -313,6 +313,75 @@ export async function openManagedMiniAppSurface(input, dependencies = {
             }
         }
     }, restoreSignal);
+}
+/**
+ * Opens a switched-on Mini App when the App starts, without presenting it. It never preempts:
+ * a tab of the plugin, another launch or an in-flight stop of it, or a running or starting
+ * backend all skip; a full device fails `busy`/`capacity_busy` without evicting another; and a
+ * launch that loses its run to someone else's restart skips instead of retrying.
+ */
+export async function openManagedMiniAppSurfaceForAutostart(input, dependencies = {
+    isEnabled: () => getConfig().beta.filePanelBrowser === true,
+    requestLaunch: requestUtilityMiniApp,
+    openTab: (openInput) => getEmbeddedBrowserManager().openMiniAppTab(openInput),
+    isUtilityReady: isUtilityRuntimeReady,
+    hasExistingTab: (pluginId) => managedMiniAppAttentionSnapshot().tabs.some((tab) => tab.pluginId === pluginId),
+}) {
+    if (!dependencies.isEnabled()) {
+        throw Object.assign(new Error('Mini App surface is unavailable'), {
+            code: 'runtime_unavailable',
+        });
+    }
+    assertGenerationCurrent(input.isGenerationCurrent);
+    input.signal?.throwIfAborted();
+    const { pluginId } = input;
+    // Checked before joining: the launch below registers itself as one of the plugin's launches.
+    // An in-flight stop is someone's explicit choice; autostart skips instead of waiting it out,
+    // so the launch below never waits on a stop and reaches `requestLaunch` in this same tick.
+    const isTaken = (ownLaunches) => (pendingLaunches.get(pluginId)?.size ?? 0) > ownLaunches ||
+        (pendingStops.get(pluginId)?.size ?? 0) > 0 ||
+        dependencies.hasExistingTab(pluginId);
+    if (isTaken(0))
+        return { skipped: true };
+    return runManagedMiniAppLaunch(pluginId, async (signal) => {
+        const result = await dependencies.requestLaunch('openForAutostart', pluginId, signal);
+        signal.throwIfAborted();
+        assertGenerationCurrent(input.isGenerationCurrent);
+        if ('skipped' in result)
+            return { skipped: true };
+        if (!('launch' in result)) {
+            throw Object.assign(new Error('Mini App launch was not returned'), {
+                code: 'start_failed',
+            });
+        }
+        // Another entry may have opened the plugin, joining this start, while it was in flight.
+        if (isTaken(1))
+            return { skipped: true };
+        try {
+            const tab = await dependencies.openTab({
+                sessionId: input.sessionId,
+                miniApp: result.miniApp,
+                url: resolveMiniAppUrl(result.launch.origin, result.launch.surfacePath),
+                preserveCurrentUrl: true,
+                present: false,
+                runId: result.launch.runId,
+                loopbackToken: result.launch.loopbackToken,
+                ...(result.launch.window ? { window: result.launch.window } : {}),
+                windowMode: input.windowMode,
+                signal,
+                ...(input.isGenerationCurrent ? { isGenerationCurrent: input.isGenerationCurrent } : {}),
+                readCredential: () => readRunningMiniAppCredential(pluginId, dependencies),
+            });
+            return { tab };
+        }
+        catch (error) {
+            signal.throwIfAborted();
+            // The run was restarted by someone else; the plugin is no longer idle.
+            if (isStaleMiniAppLaunchError(error))
+                return { skipped: true };
+            throw error;
+        }
+    }, input.signal);
 }
 function isStaleMiniAppLaunchError(error) {
     return (error !== null &&

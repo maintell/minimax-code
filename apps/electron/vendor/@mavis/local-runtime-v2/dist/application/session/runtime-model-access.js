@@ -41,6 +41,9 @@ export async function composeRuntimeModelAccess(options, compatibility, modelAcc
             baseUrl: resolvePluginCloudBaseUrl(),
             fetchImpl: pluginHost.fetchImpl,
             authContextGetter: pluginHost.authContextGetter,
+            ...(pluginHost.accountHoldReporter
+                ? { accountHoldReporter: pluginHost.accountHoldReporter }
+                : {}),
             ...(pluginHost.appVersion ? { appVersion: pluginHost.appVersion } : {}),
             ...(process.env.PREVIEW_SECRET ? { previewSecret: process.env.PREVIEW_SECRET } : {}),
             laneGetter: lane,

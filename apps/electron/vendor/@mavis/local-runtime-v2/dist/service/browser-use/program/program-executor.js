@@ -1,6 +1,6 @@
 import { fileURLToPath } from 'node:url';
 import { Worker } from 'node:worker_threads';
-import { BROWSER_PROGRAM_MAX_OPS, } from '@mavis/agent-tools/desktop';
+import { BROWSER_PROGRAM_INPUT_OPS, BROWSER_PROGRAM_MAX_INPUT_OPS, BROWSER_PROGRAM_MAX_OPS, } from '@mavis/agent-tools/desktop';
 import { browserProgramStep, browserProgramToolResult, } from './program-result.js';
 import { settleInBackground } from '../../../infra/async/settle.js';
 import { logger } from '../../../infra/logging/logger.js';
@@ -23,6 +23,8 @@ const STOPPING_CODES = {
     BROWSER_CONTROL_DISABLED: true,
     BROWSER_SESSION_POISONED: true,
 };
+/** The end-of-program input release, after the program's own signal is gone. */
+const RELEASE_TIMEOUT_MS = 5_000;
 /**
  * Runs Browser programs: one Worker with a fresh QuickJS runtime per program,
  * the host side of every page operation, the limits (time, guest heap, page
@@ -30,9 +32,10 @@ const STOPPING_CODES = {
  */
 export function createBrowserProgramExecutor(options) {
     const maxOps = options.maxOps ?? BROWSER_PROGRAM_MAX_OPS;
+    const maxInputOps = options.maxInputOps ?? BROWSER_PROGRAM_MAX_INPUT_OPS;
     const createWorker = options.createWorker ??
         (() => new Worker(resolveBrowserProgramWorkerPath(fileURLToPath(import.meta.url))));
-    const limits = { createWorker, maxOps };
+    const limits = { createWorker, maxOps, maxInputOps };
     return { run: (request) => new BrowserProgramRun(request, options.stateStore, limits).run() };
 }
 function guestReport(message) {
@@ -88,6 +91,12 @@ class BrowserProgramRun {
     worker;
     opMs = 0;
     opsStarted = 0;
+    inputOpsStarted = 0;
+    /** Tabs a keyDown or mouseDown reached: their held input is lifted when the program ends. */
+    holdingTabs = new Set();
+    /** What the end-of-program release lifted, and why a release failed. */
+    autoReleased = [];
+    releaseNote;
     /** Ops that started and have no step yet: still running, or failed in the host. */
     unfinishedOps = new Set();
     /** The host side of each op the guest sent, awaited briefly when the program ends. */
@@ -134,6 +143,7 @@ class BrowserProgramRun {
         worker.postMessage({
             type: 'start',
             code: request.code,
+            ...(request.argJson === undefined ? {} : { argJson: request.argJson }),
             ...(this.initialStateJson === undefined ? {} : { initialStateJson: this.initialStateJson }),
             maxHeapBytes: MAX_GUEST_HEAP_BYTES,
             deadlineAt: Date.now() + request.timeoutMs,
@@ -157,7 +167,34 @@ class BrowserProgramRun {
             // The Worker is already gone.
         }
         await this.settleRunningOps();
+        await this.releaseHeldInput();
         return this.report(message);
+    }
+    /**
+     * Keys and buttons the program left down are lifted on every end (return,
+     * error, time limit, cancel, crash), on a budget of their own: the program's
+     * signal is already aborted. A page that still holds input afterwards is
+     * reported; Browser Core retries the release on its recovered connection.
+     */
+    async releaseHeldInput() {
+        const tabs = [...this.holdingTabs];
+        for (const tabId of tabs)
+            await this.releaseTab(tabId, tabs.length > 1);
+    }
+    async releaseTab(tabId, nameTab) {
+        let result;
+        try {
+            ({ result } = await this.request.runOp({ op: 'releaseInput', tabId }, AbortSignal.timeout(RELEASE_TIMEOUT_MS)));
+        }
+        catch (error) {
+            result = { ok: false, error: { message: errorMessage(error) ?? String(error) } };
+        }
+        if (result.ok !== true) {
+            this.releaseNote ??= `Keys or mouse buttons the program held on tab ${tabId} could not be released (${errorMessage(result.error) ?? 'no answer'}): read the page before more input.`;
+            return;
+        }
+        const released = releasedNames(result.value);
+        this.autoReleased.push(...released.map((name) => (nameTab ? `${name} (tab ${tabId})` : name)));
     }
     /**
      * Ops still running when the program ended answer the abort (Browser Core
@@ -239,19 +276,8 @@ class BrowserProgramRun {
     async runOp(id, opJson) {
         const op = parseOp(opJson);
         const name = typeof op.op === 'string' ? op.op : 'unknown';
-        if (this.takeover) {
-            this.refuseAfterTakeover(id, this.takeover);
+        if (!this.admit(id, op, name))
             return;
-        }
-        if (this.opsStarted >= this.limits.maxOps) {
-            this.refusePastOpLimit(id);
-            return;
-        }
-        // An op the guest sent as the program ended starts nothing.
-        if (this.settled)
-            return;
-        // Counted when it starts, so ops that overlap cannot pass the limit together.
-        this.opsStarted += 1;
         const running = { op: name };
         this.unfinishedOps.add(running);
         const outcome = await this.request.runOp(op, this.opController.signal);
@@ -293,12 +319,14 @@ class BrowserProgramRun {
      * Refused inside the program, which can still save its progress in state
      * and end; one that keeps calling the page is stopped.
      */
-    refusePastOpLimit(id) {
+    refusePastOpLimit(id, input) {
         if (this.settled)
             return;
-        const { maxOps } = this.limits;
+        const limit = input
+            ? `${this.limits.maxInputOps} input operations (keyboard and mouse down, up, move, wheel)`
+            : `${this.limits.maxOps} page operations`;
         this.refusedOps += 1;
-        const message = `BROWSER_OP_LIMIT: the program ran ${maxOps} page operations; no more run in this program.`;
+        const message = `BROWSER_OP_LIMIT: the program ran ${limit}; no more run in this program.`;
         this.hostFailure ??= {
             kind: 'browser',
             name: 'BrowserError',
@@ -306,7 +334,7 @@ class BrowserProgramRun {
             message,
         };
         if (this.refusedOps > MAX_REFUSED_OPS) {
-            this.stop(this.hostFailure, `The program kept calling the page after its limit of ${maxOps} page operations and was stopped; its state was not saved.`);
+            this.stop(this.hostFailure, `The program kept calling the page after its limit of ${limit} and was stopped; its state was not saved.`);
             return;
         }
         this.postRefusal(id, 'BROWSER_OP_LIMIT', message);
@@ -334,6 +362,42 @@ class BrowserProgramRun {
             message,
         };
     }
+    /**
+     * Whether an op may start: not after a takeover, within its limit (keyboard
+     * and mouse ops have their own), and not after the program ended. An op that
+     * starts is counted then, so ops that overlap cannot pass a limit together.
+     */
+    admit(id, op, name) {
+        if (this.takeover) {
+            this.refuseAfterTakeover(id, this.takeover);
+            return false;
+        }
+        const input = BROWSER_PROGRAM_INPUT_OPS[name] === true;
+        const started = input ? this.inputOpsStarted : this.opsStarted;
+        if (started >= (input ? this.limits.maxInputOps : this.limits.maxOps)) {
+            this.refusePastOpLimit(id, input);
+            return false;
+        }
+        // An op the guest sent as the program ended starts nothing.
+        if (this.settled)
+            return false;
+        if (input)
+            this.inputOpsStarted += 1;
+        else
+            this.opsStarted += 1;
+        // Before it runs: a press that ends in a timeout may still have landed.
+        if ((name === 'keyDown' || name === 'mouseDown') && typeof op.tabId === 'number') {
+            this.holdingTabs.add(op.tabId);
+        }
+        return true;
+    }
+    /** What the end-of-program release lifted, or why it could not. */
+    releaseFields() {
+        return {
+            ...(this.autoReleased.length > 0 ? { autoReleased: this.autoReleased } : {}),
+            ...(this.releaseNote ? { releaseNote: this.releaseNote } : {}),
+        };
+    }
     report(message) {
         const guest = guestReport(message);
         const stateNote = message && !this.stopNote
@@ -350,6 +414,7 @@ class BrowserProgramRun {
             unfinishedOps: [...this.unfinishedOps].map(({ op }) => op),
             refusedOps: this.refusedOps,
             opLimit: this.limits.maxOps,
+            inputOpLimit: this.limits.maxInputOps,
             timeoutMs: this.request.timeoutMs,
             wallMs: performance.now() - this.startedAt,
             opMs: this.opMs,
@@ -357,9 +422,19 @@ class BrowserProgramRun {
             console: this.consoleText.trimEnd(),
             consoleTruncated: this.consoleTruncated,
             ...(stateNote ? { stateNote } : {}),
+            ...this.releaseFields(),
             media: this.media,
         });
     }
+}
+/** The key codes and `mouse:<button>` names a `releaseInput` op reports. */
+function releasedNames(value) {
+    if (!value || typeof value !== 'object' || !('released' in value))
+        return [];
+    const { released } = value;
+    return Array.isArray(released)
+        ? released.filter((name) => typeof name === 'string')
+        : [];
 }
 /** Saves the program's `state`; a note when it could not. */
 function saveState(store, sessionId, message, initialStateJson) {

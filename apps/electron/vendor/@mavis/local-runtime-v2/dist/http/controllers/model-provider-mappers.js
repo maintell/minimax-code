@@ -1,3 +1,23 @@
+import { ContextWindowOptionBadgeStyle } from '@mavis/thrift-gen/generated/desktop-service/types';
+/** 把运行时的上下文窗口标签转成 DesktopService 契约：style 字符串转成 IDL 枚举，标签对象逐个拷贝。 */
+export function toContextWindowOptionBadges(badges) {
+    if (!badges)
+        return undefined;
+    const entries = Object.entries(badges);
+    if (entries.length === 0)
+        return undefined;
+    return Object.fromEntries(entries.map(([key, badge]) => [
+        key,
+        {
+            label: { ...badge.label },
+            style: badge.style === 'outline'
+                ? ContextWindowOptionBadgeStyle.Outline
+                : ContextWindowOptionBadgeStyle.Filled,
+            ...(badge.link ? { link: badge.link } : {}),
+            ...(badge.tooltip ? { tooltip: { ...badge.tooltip } } : {}),
+        },
+    ]));
+}
 export function toDiscoveredModel(model) {
     return {
         modelId: model.modelId,
@@ -41,6 +61,7 @@ function toModelCapabilityFields(record) {
         ...(record.contextWindowOptionHints
             ? { contextWindowOptionHints: { ...record.contextWindowOptionHints } }
             : {}),
+        ...contextWindowOptionBadgeFields(record.contextWindowOptionBadges),
         ...(record.selected && record.thinking ? { thinking: { ...record.thinking } } : {}),
         modelConfigId: record.modelConfigId,
         ...(record.effortOptions ? { effortOptions: record.effortOptions } : {}),
@@ -48,6 +69,10 @@ function toModelCapabilityFields(record) {
         ...toModelModalityFields(record),
         ...(record.maxOutputTokens !== undefined ? { maxOutputTokens: record.maxOutputTokens } : {}),
     };
+}
+function contextWindowOptionBadgeFields(badges) {
+    const contextWindowOptionBadges = toContextWindowOptionBadges(badges);
+    return contextWindowOptionBadges ? { contextWindowOptionBadges } : {};
 }
 function toModelModalityFields(record) {
     return {

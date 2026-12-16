@@ -36,6 +36,13 @@ const TAB_CONTROL_FLAG_KEYS = [
 export function appendTabControlFields(action, summary, result) {
     if (TAB_ACTIONS.has(action) && typeof result.tabId === 'number')
         summary.tabId = result.tabId;
+    if (action === 'release_tab' &&
+        result.releasedControl === true &&
+        typeof result.browserHandoffId === 'string' &&
+        result.browserHandoffId.length > 0 &&
+        result.browserHandoffId.length <= 64) {
+        summary.browserHandoffId = result.browserHandoffId;
+    }
     for (const key of TAB_CONTROL_ID_KEYS) {
         const value = result[key];
         if (value === null || (typeof value === 'number' && Number.isSafeInteger(value))) {

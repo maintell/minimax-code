@@ -39,20 +39,14 @@ async function beginLocalAskUserQuestionnaire(host, toolCtx, toolInput, signal) 
         // Consent prompts (feature-enable) and owned modes are never suppressed.
         return { suppressed: true, reason: 'user-steering-pending' };
     }
-    const decision = await decideQuestionnaireResponseMode(ctx, {
+    const policy = await decideQuestionnaireResponseMode(ctx, {
         sessionId: toolCtx.sessionId,
         toolInput,
         fromMiniAppSession: toolCtx.askUserMiniAppSession === true,
         planActive: toolCtx.askUserPlanActive === true,
     });
-    let result;
-    try {
-        result = await new LocalQuestionnaireService(ctx).begin(buildAskUserBeginInput(toolCtx, toolInput, decision));
-    }
-    catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
-        throw new Error(`ask_user failed: ${message}`);
-    }
+    const decision = applyBrowserHandoffPolicy(toolInput, policy);
+    const { result, ...lifecycle } = await startQuestionnaire(ctx, toolCtx, toolInput, decision);
     const base = {
         requestId: result.requestId,
         schemaVersion: result.schemaVersion,
@@ -70,14 +64,55 @@ async function beginLocalAskUserQuestionnaire(host, toolCtx, toolInput, signal) 
         logger.info({ requestId: result.requestId, sessionId: toolCtx.sessionId, responseMode: 'async' }, 'ask_user returned without waiting');
         return v2;
     }
-    host.pending.set(v2, { toolCtx, result, autoSelectAt: goalSkipAutoSelectAt(decision, result) });
+    host.pending.set(v2, {
+        ...lifecycle,
+        toolCtx,
+        result,
+        autoSelectAt: goalSkipAutoSelectAt(decision, result),
+    });
     return v2;
 }
-async function awaitSyncAnswer(ctx, { toolCtx, result, autoSelectAt }, signal) {
+function applyBrowserHandoffPolicy(toolInput, policy) {
+    if (!toolInput.browserHandoffId)
+        return policy;
+    if (!policy.v2)
+        throw new Error('Browser handoff requires a local Desktop question.');
+    // Only an explicit answer can finish a step made for the user to perform.
+    return {
+        ...policy,
+        responseMode: 'sync',
+        policyOverridden: toolInput.async === true,
+        autoSelectAfterMs: undefined,
+    };
+}
+async function startQuestionnaire(ctx, toolCtx, toolInput, decision) {
+    const lifecycle = {};
+    let result;
+    try {
+        result = await new LocalQuestionnaireService(ctx).begin({
+            ...buildAskUserBeginInput(toolCtx, toolInput, decision),
+            ...(toolInput.browserHandoffId
+                ? {
+                    onBrowserHandoffBound: (finish) => {
+                        lifecycle.finishBrowserHandoff = finish;
+                    },
+                }
+                : {}),
+        });
+    }
+    catch (err) {
+        await lifecycle.finishBrowserHandoff?.();
+        const message = err instanceof Error ? err.message : String(err);
+        throw new Error(`ask_user failed: ${message}`);
+    }
+    return { result, ...lifecycle };
+}
+async function awaitSyncAnswer(ctx, { toolCtx, result, autoSelectAt, finishBrowserHandoff }, signal) {
     try {
         return await waitForSyncAnswer(ctx, toolCtx, result, { autoSelectAt, signal });
     }
     finally {
+        await finishBrowserHandoff?.();
         // wait() removes its own entry; this only clears a reservation the wait
         // never took (e.g. the call failed before waiting), so it cannot leak.
         ctx.syncWaits?.release(result.requestId, 'ask_user_call_finished');

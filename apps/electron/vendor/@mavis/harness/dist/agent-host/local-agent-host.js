@@ -8,13 +8,14 @@ import { resolveCheckpointRequestShape } from './compaction/checkpoint-request-s
 import { beginSegmentCompactionTurn, endSegmentTurn, prepareSegmentTurn, resetContextOrSkip, segmentCompactionRoute, segmentMainRequestObserver, segmentTurnFailureHook, settleSegmentTurn, } from './compaction/segment-turn.js';
 import { assertAgentHostCompactionDependenciesReady, assertAgentHostDependenciesReady, } from './empty-dependencies.js';
 import { buildHostFailedEvent } from './events/host-failed-event.js';
+import { copyCanonicalHistoryForPiCompatibility } from './history/canonical-history-validation.js';
 import { AgentHostCommittedHistoryWriter } from './history/committed-history-writer.js';
 import { createBackgroundTaskReadSettlement } from './history/background/task-read-settlement.js';
 import { AgentHistoryOperationIdentityError } from './history/history-operation-replay.js';
 import { AgentTerminalConfirmationError, TurnCommitPipeline, commitHostFailedTerminal, } from './events/turn-commit-pipeline.js';
 import { AgentHostSessionReadError } from './preparation/session-read.js';
 import { AgentEventAssociationError, AgentExecutionSnapshotNotFoundError, TurnPreflight, observeAgentTurnSetupStage, } from './preparation/turn-preflight.js';
-import { exactPluginMcpToolOwners, pluginMcpRuleSubjectsInput, } from './assembly/local-turn-plugin-capabilities.js';
+import { exactPluginMcpToolOwners, filterCanvasHostBindings, pluginMcpRuleSubjectsInput, } from './assembly/local-turn-plugin-capabilities.js';
 import { LocalPluginHooks } from './assembly/local-turn-plugin-hooks.js';
 import { preemptionObserverOption } from './execution/user-steering-preemption.js';
 import { continuationHintOf } from './turn-yield/continuation-hint.js';
@@ -172,8 +173,8 @@ export class LocalAgentHost {
                 if (!turnCapabilities)
                     acceptedInput.beforeCapabilityCapture?.();
                 const prepared = await prepareSegmentTurn(() => this.preflight.prepare(acceptedInput, capabilityLease?.capabilities), segmentTurn);
-                const assembly = await observeAgentTurnSetupStage(this.dependencies.logger, setupLogContext, 'runtime_assembly', () => capabilityLease?.capabilities
-                    ? this.dependencies.agentRuntimes.normal.assembleTurn(prepared.assemblyContext, capabilityLease.capabilities)
+                const assembly = await observeAgentTurnSetupStage(this.dependencies.logger, setupLogContext, 'runtime_assembly', () => prepared.desktopCapabilities
+                    ? this.dependencies.agentRuntimes.normal.assembleTurn(prepared.assemblyContext, prepared.desktopCapabilities)
                     : this.dependencies.agentRuntimes.normal.assembleTurn(prepared.assemblyContext));
                 const assemblyObserver = this.dependencies.assemblyObserver;
                 if (assemblyObserver) {
@@ -213,9 +214,12 @@ export class LocalAgentHost {
                     message: 'Agent turn-start handling failed.',
                 }));
             }
+            const preflightHolder = { preflight };
+            preflight = withoutPreflightHistory(preflight);
             return await this.execute({ ...acceptedInput, session: preflight.session }, {
                 context: executionContext,
-                preflight,
+                preflightHolder,
+                postPreflight: preflight,
                 control,
                 configHooks,
                 turnTiming: {
@@ -223,7 +227,7 @@ export class LocalAgentHost {
                     hostStartedAtMs,
                     assembledAtMs: Date.now(),
                 },
-                ...(capabilityLease?.capabilities ? { capabilities: capabilityLease.capabilities } : {}),
+                ...(preflight.desktopCapabilities ? { capabilities: preflight.desktopCapabilities } : {}),
                 segmentTurn,
             });
         }
@@ -248,7 +252,7 @@ export class LocalAgentHost {
                 turnId: acceptedInput.lease.turnId,
             });
             try {
-                return await this.compactionExecutor.compact(acceptedInput, capabilityLease?.capabilities);
+                return await this.compactionExecutor.compact(acceptedInput, filterCanvasHostBindings(capabilityLease?.capabilities, 'none'));
             }
             finally {
                 capabilityLease?.release();
@@ -259,10 +263,11 @@ export class LocalAgentHost {
         }
     }
     createCommitPipeline(input, context, preflight, toolCallContent) {
+        const { assemblyContext, canonicalUserInput, history: initialHistory } = preflight;
         return new TurnCommitPipeline({
             context,
             lease: input.lease,
-            initialHistory: preflight.history,
+            initialHistory,
             events: this.dependencies.events,
             committedHistory: this.committedHistory,
             ...(input.request.userMessageId ? { primaryUserMessageId: input.request.userMessageId } : {}),
@@ -274,10 +279,13 @@ export class LocalAgentHost {
                 : undefined,
             isRuntimeErrorRetryable: this.dependencies.isRuntimeErrorRetryable ?? (() => false),
             ...(this.dependencies.alignAssistantMessageIds ? { alignAssistantMessageIds: true } : {}),
+            onHistoryReplaced: (messages) => {
+                assemblyContext.history = copyCanonicalHistoryForPiCompatibility(messages);
+            },
             ...(toolCallContent
                 ? {
                     observedContent: {
-                        userInput: () => preflight.canonicalUserInput,
+                        userInput: () => canonicalUserInput,
                         toolCall: (toolCallId) => toolCallContent.get(toolCallId),
                         release: (toolCallId) => toolCallContent.release(toolCallId),
                     },
@@ -285,15 +293,24 @@ export class LocalAgentHost {
                 : {}),
         });
     }
+    launchExecutor(input, scope, toolCallContent) {
+        const preflight = scope.preflightHolder.preflight;
+        delete scope.preflightHolder.preflight;
+        const pipeline = this.createCommitPipeline(input, scope.context, preflight, toolCallContent);
+        const executionInput = this.createExecutionInput(input, { ...scope, preflight }, pipeline, toolCallContent);
+        return {
+            pipeline,
+            executionPromise: this.dependencies.executor.execute(executionInput),
+        };
+    }
     async execute(input, scope) {
         // Lives exactly as long as this Turn; observers read it only while the Turn runs.
         const toolCallContent = (await this.dependencies.events.observesTurnContent?.(input.lease.sessionId))
             ? new TurnToolCallContent()
             : undefined;
         try {
-            const pipeline = this.createCommitPipeline(input, scope.context, scope.preflight, toolCallContent);
-            const executionInput = this.createExecutionInput(input, scope, pipeline, toolCallContent);
-            const runnerResult = await capture(() => this.dependencies.executor.execute(executionInput));
+            const { pipeline, executionPromise } = this.launchExecutor(input, scope, toolCallContent);
+            const runnerResult = await capture(() => executionPromise);
             const laneResult = await capture(() => pipeline.drain());
             const execution = settleCapturedExecution(runnerResult, laneResult);
             // A yielded run settles nothing: no turn_end handler, terminal or post-commit work.
@@ -302,9 +319,14 @@ export class LocalAgentHost {
                 : undefined;
             if (yielded)
                 return yielded;
-            const outcome = await this.settleExecution(scope, pipeline, execution);
+            const postScope = {
+                context: scope.context,
+                preflight: scope.postPreflight,
+                control: scope.control,
+            };
+            const outcome = await this.settleExecution(postScope, pipeline, execution);
             if (scope.segmentTurn && outcome.status !== 'failed') {
-                endSegmentTurn(this.dependencies.compaction?.segments, scope.context, () => this.segmentRoute(scope));
+                endSegmentTurn(this.dependencies.compaction?.segments, scope.context, () => this.segmentRoute(postScope));
             }
             const settled = settleSegmentTurn(scope.segmentTurn, outcome);
             return this.turnYield
@@ -312,6 +334,7 @@ export class LocalAgentHost {
                 : settled;
         }
         finally {
+            delete scope.preflightHolder.preflight;
             toolCallContent?.close();
         }
     }
@@ -723,7 +746,7 @@ export class LocalAgentHost {
     async fail(plan) {
         const originalError = plan.failures[0];
         const event = plan.pipeline?.failedEvent(originalError) ??
-            buildHostFailedEvent(plan.context, originalError);
+            buildHostFailedEvent(plan.context, originalError, this.dependencies.terminalProtocolError);
         const finalization = await capture(() => plan.pipeline
             ? plan.pipeline.commitFailedTerminal(plan.control, event)
             : commitHostFailedTerminal({
@@ -761,5 +784,24 @@ export class LocalAgentHost {
             // Diagnostics must never mask or replace the owning AgentHost failure.
         }
     }
+}
+function withoutPreflightHistory(preflight) {
+    return {
+        ...preflight,
+        history: {
+            revision: preflight.history.revision,
+            messages: [],
+            ...(preflight.history.identityVector
+                ? { identityVector: preflight.history.identityVector }
+                : {}),
+        },
+        runnerHistory: {
+            revision: preflight.runnerHistory.revision,
+            messages: [],
+            ...(preflight.runnerHistory.identityVector
+                ? { identityVector: preflight.runnerHistory.identityVector }
+                : {}),
+        },
+    };
 }
 //# sourceMappingURL=local-agent-host.js.map

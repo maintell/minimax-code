@@ -10,12 +10,10 @@
 (function () {
   "use strict";
 
-  // 检查是否在 iframe 中
   if (window.self === window.top) {
-    return; // 不在 iframe 中，不执行
+    return;
   }
 
-  // 检查是否已经初始化过
   if (window.__iframeHighlightInitialized) {
     return;
   }
@@ -23,7 +21,6 @@
 
   console.log("Iframe 高亮脚本已加载");
 
-  // 创建高亮覆盖层
   const overlay = document.createElement("div");
   overlay.id = "iframe-highlight-overlay";
   overlay.style.cssText = `
@@ -37,7 +34,6 @@
     overflow: hidden;
   `;
 
-  // 创建悬停高亮框（虚线边框）
   const highlightBox = document.createElement("div");
   highlightBox.id = "iframe-highlight-box";
   highlightBox.style.cssText = `
@@ -51,7 +47,6 @@
     border-radius: 2px;
   `;
 
-  // 创建选中节点的常驻高亮框（实线边框）
   const selectedBox = document.createElement("div");
   selectedBox.id = "iframe-selected-box";
   selectedBox.style.cssText = `
@@ -64,7 +59,6 @@
     z-index: 1000000;
   `;
 
-  // 创建悬停标签显示
   const tagLabel = document.createElement("div");
   tagLabel.id = "iframe-tag-label";
   tagLabel.style.cssText = `
@@ -83,7 +77,6 @@
     font-weight: 500;
   `;
 
-  // 创建选中节点标签
   const selectedLabel = document.createElement("div");
   selectedLabel.id = "iframe-selected-label";
   selectedLabel.style.cssText = `
@@ -108,11 +101,9 @@
   overlay.appendChild(selectedLabel);
   document.body.appendChild(overlay);
 
-  // 存储当前选中的元素
   let selectedElement = null;
   let highlightEnabled = true;
 
-  // 更新选中元素的高亮显示
   function updateSelectedHighlight(element) {
     console.log("updateSelectedHighlight called with:", element);
 
@@ -129,14 +120,12 @@
 
     console.log("Selected element rect:", rect);
 
-    // 更新选中高亮框位置
     selectedBox.style.display = "block";
     selectedBox.style.left = `${rect.left - 2}px`;
     selectedBox.style.top = `${rect.top - 2}px`;
     selectedBox.style.width = `${rect.width + 4}px`;
     selectedBox.style.height = `${rect.height + 4}px`;
 
-    // 更新选中标签位置和内容
     selectedLabel.style.display = "block";
     selectedLabel.textContent = `✓ <${element.tagName.toLowerCase()}>`;
 
@@ -144,12 +133,10 @@
     let labelTop = rect.top - 28;
     let labelLeft = rect.left;
 
-    // 如果标签会超出顶部，显示在元素下方
     if (labelTop < 5) {
       labelTop = rect.bottom + 5;
     }
 
-    // 如果标签会超出右侧，向左调整
     const labelWidth = selectedLabel.offsetWidth || 100; // 预估宽度
     if (labelLeft + labelWidth > window.innerWidth - 10) {
       labelLeft = window.innerWidth - labelWidth - 10;
@@ -175,19 +162,15 @@
 
     while (current !== document.documentElement) {
         let selector = '';
-        // 优先检查唯一ID
         if (current.id && document.querySelectorAll(`#${current.id}`).length === 1) {
             segments.unshift(`#${current.id}`);
             break; // ID唯一，无需继续向上
         }
 
-        // 生成类名选择器（取第一个有效类名）
         const classes = Array.from(current.classList).filter(c => !c.startsWith('js-'));
         const className = classes.length > 0 ? `.${classes[0]}` : '';
 
-        // 生成位置索引（nth-child）
         const tag = current.tagName.toLowerCase();
-        // 同时标记 classname 和 :nth-child(index)
         const siblings = Array.from(current.parentNode.children);
         const index = siblings.findIndex(el => el === current) + 1;
         if (className) {
@@ -200,7 +183,6 @@
         current = current.parentElement;
     }
 
-    // 处理根元素
     if (current === document.documentElement) {
         segments.unshift('html');
     }
@@ -208,7 +190,6 @@
     return segments.join(' > ');
 }
 
-  // 获取元素文本内容
   function getElementText(element) {
     if (element.tagName === "INPUT") {
       return element.value || element.placeholder || "";
@@ -221,7 +202,6 @@
     return text.length > 50 ? text.substring(0, 50) + "..." : text;
   }
 
-  // 获取元素属性信息
   function getElementAttributes(element) {
     const attrs = {};
     for (let i = 0; i < element.attributes.length; i++) {
@@ -231,7 +211,6 @@
     return attrs;
   }
 
-  // 鼠标悬停事件处理
   function handleMouseOver(e) {
     if (!highlightEnabled) return;
 
@@ -247,12 +226,10 @@
       return;
     }
 
-    // 避免高亮 html 和 body 元素
     if (target === document.documentElement || target === document.body) {
       return;
     }
 
-    // 如果是已选中的元素，不显示悬停高亮
     if (target === selectedElement) {
       highlightBox.style.display = "none";
       tagLabel.style.display = "none";
@@ -264,14 +241,12 @@
     const text = getElementText(target);
     const attributes = getElementAttributes(target);
 
-    // 更新悬停高亮框位置
     highlightBox.style.display = "block";
     highlightBox.style.left = `${rect.left - 2}px`;
     highlightBox.style.top = `${rect.top - 2}px`;
     highlightBox.style.width = `${rect.width + 4}px`;
     highlightBox.style.height = `${rect.height + 4}px`;
 
-    // 更新标签位置和内容
     tagLabel.style.display = "block";
     tagLabel.textContent = `<${target.tagName.toLowerCase()}>`;
 
@@ -279,12 +254,10 @@
     let labelTop = rect.top - 22;
     let labelLeft = rect.left;
 
-    // 如果标签会超出顶部，显示在元素下方
     if (labelTop < 0) {
       labelTop = rect.bottom + 5;
     }
 
-    // 如果标签会超出右侧，向左调整
     if (labelLeft + tagLabel.offsetWidth > window.innerWidth) {
       labelLeft = window.innerWidth - tagLabel.offsetWidth - 5;
     }
@@ -327,13 +300,11 @@
     }
   }
 
-  // 鼠标离开事件处理
   function handleMouseOut(e) {
     if (!highlightEnabled) return;
 
     const relatedTarget = e.relatedTarget;
 
-    // 如果鼠标移动到高亮相关元素上，不隐藏高亮
     if (
       relatedTarget &&
       (relatedTarget === highlightBox ||
@@ -362,7 +333,6 @@
     }
   }
 
-  // 点击事件处理
   function handleClick(e) {
     const target = e.target;
     if (
@@ -376,7 +346,6 @@
       return;
     }
 
-    // 避免处理 html 和 body 元素
     if (target === document.documentElement || target === document.body) {
       return;
     }
@@ -403,7 +372,6 @@
       rect,
     });
 
-    // 立即更新选中高亮
     updateSelectedHighlight(target);
 
     // 隐藏悬停高亮，因为现在是选中状态
@@ -444,7 +412,6 @@
     }
   }
 
-  // 监听来自父窗口的消息
   function handleParentMessage(event) {
     console.log("Received message from parent:", event.data);
 
@@ -491,7 +458,6 @@
     }
   }
 
-  // 启用高亮功能
   function enableHighlight() {
     console.log("Enabling highlight");
     highlightEnabled = true;
@@ -501,7 +467,6 @@
     overlay.style.display = "block";
   }
 
-  // 禁用高亮功能
   function disableHighlight() {
     console.log("Disabling highlight");
     highlightEnabled = false;
@@ -512,7 +477,6 @@
     // 不隐藏 selectedBox 和 selectedLabel，保留选中状态
   }
 
-  // 完全禁用高亮功能（移除所有监听器）
   function fullyDisableHighlight() {
     console.log("Fully disabling highlight");
     highlightEnabled = false;
@@ -526,11 +490,9 @@
     selectedLabel.style.display = "none";
   }
 
-  // 添加事件监听
   enableHighlight();
   window.addEventListener("message", handleParentMessage);
 
-  // 暴露全局函数供外部调用
   window.__iframeHighlightControl = {
     enable: enableHighlight,
     disable: disableHighlight,
@@ -538,7 +500,6 @@
     isEnabled: () => highlightEnabled,
     getSelectedElement: () => selectedElement,
     updateSelected: updateSelectedHighlight,
-    // 通过消息发送开关控制
     sendToggleMessage: (enabled) => {
       window.parent.postMessage({
         type: 'iframe-highlight-status',
@@ -548,7 +509,6 @@
     }
   };
 
-  // 通知父窗口脚本已加载
   try {
     window.parent.postMessage(
       {
@@ -566,7 +526,6 @@
     console.warn("无法发送就绪消息到父窗口:", error);
   }
 
-  // 清理函数
   window.__iframeHighlightCleanup = function () {
     fullyDisableHighlight();
     window.removeEventListener("message", handleParentMessage);

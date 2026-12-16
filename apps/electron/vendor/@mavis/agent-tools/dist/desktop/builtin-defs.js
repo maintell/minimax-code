@@ -162,7 +162,7 @@ never describe it as a new session.`;
  * `BUNNY_TARGET_NOT_OWN_TASK`, so it continues its own work and nothing else.
  * Kept on one line so the sentence reads and asserts as one sentence.
  */
-const COORDINATOR_TASK_REACH_SESSION_SENTENCE = `To continue a task you dispatched, use assignment_send with session_id and reason. A Session you did not dispatch is read-only for you; to continue its work, start a new task with assignment_create.`;
+export const COORDINATOR_TASK_REACH_SESSION_SENTENCE = `To continue a task you dispatched, use assignment_send with session_id and reason. A Session you did not dispatch is read-only for you; to continue its work, start a new task with assignment_create.`;
 export const LOCAL_TASK_TOOL_DESCRIPTION = `Launch a fresh child Agent for one concrete, bounded subtask.
 
 ## When to use

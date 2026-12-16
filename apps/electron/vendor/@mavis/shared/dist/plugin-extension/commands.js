@@ -28,6 +28,7 @@ const RESERVED_COMMAND_NAMES = new Set([
     'compact',
     'fork',
     'goal',
+    'handoff',
     'mcp',
     'memory',
     'new',

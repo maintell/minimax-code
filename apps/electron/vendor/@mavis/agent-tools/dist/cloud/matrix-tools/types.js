@@ -1,4 +1,8 @@
-const MATRIX_AUTH_REQUIRED_REASONS = ['managed_login', 'matrix_token'];
+const MATRIX_AUTH_REQUIRED_REASONS = [
+    'managed_login',
+    'matrix_token',
+    'account_on_hold',
+];
 /** Reads the backend a gateway HTTP error was raised for, when it carries one. */
 export function readMatrixGatewayBackend(err) {
     if (!(err instanceof Error))

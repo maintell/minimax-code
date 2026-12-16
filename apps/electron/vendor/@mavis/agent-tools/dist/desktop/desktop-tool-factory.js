@@ -4,8 +4,8 @@ import { desktopToolErrorCode, desktopToolErrorMessage, desktopToolFailure, desk
 export function namespacedTool(def, run) {
     return defineRuntimeTool({
         name: def.name,
-        namespace: def.namespace,
-        loading: 'on_demand',
+        ...(def.namespace !== undefined ? { namespace: def.namespace } : {}),
+        loading: def.loading ?? 'on_demand',
         description: def.description,
         schema: def.schema,
         execute: async (ctx, input, signal) => {

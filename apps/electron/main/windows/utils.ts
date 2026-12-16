@@ -1,7 +1,3 @@
-/**
- * 窗口工具函数
- * 提供窗口管理中常用的工具函数
- */
 import { nativeTheme, BrowserWindow, screen } from "electron";
 import { ALLOWED_OAUTH_DOMAINS } from "../config";
 const TRANSPARENT_BACKGROUND_COLORS = new Set(['#00000000', 'transparent', 'rgba(0,0,0,0)']);
@@ -14,10 +10,6 @@ export let ARCHON_MACOS_TRAFFIC_LIGHT_POSITION = { x: 18, y: 16 };
 export function getTitleBarStyle(platform) {
     return platform === 'darwin' ? 'hiddenInset' : 'default';
 }
-/**
- * 获取窗口背景颜色
- * 根据当前 native theme 返回深色或浅色背景
- */
 export function getBackgroundColor(shouldUseDarkColors = nativeTheme.shouldUseDarkColors) {
     return shouldUseDarkColors ? '#1a1a1a' : '#ffffff';
 }
@@ -64,18 +56,11 @@ export function isAuthUrl(url, allowedDomains = ALLOWED_OAUTH_DOMAINS) {
 export function shouldDenyWindowOpen(url) {
     return url.startsWith('http://') || url.startsWith('https://');
 }
-/**
- * 安全销毁窗口
- * 检查窗口是否存在且未被销毁后再销毁
- */
 export function destroyWindow(window) {
     if (window && !window.isDestroyed()) {
         window.destroy();
     }
 }
-/**
- * 默认的安全 Web 首选项
- */
 export let DEFAULT_SECURE_WEB_PREFERENCES = {
     nodeIntegration: false,
     contextIsolation: true,

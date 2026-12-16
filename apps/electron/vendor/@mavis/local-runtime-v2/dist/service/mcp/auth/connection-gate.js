@@ -35,8 +35,8 @@ export class McpAuthAttempt {
 /**
  * Background and interactive connection policy for user/project servers:
  * background paths never connect while authorization is needed, every outcome
- * is reported to the OAuth state, and Turn discovery announces once per
- * Session and target.
+ * is reported to the OAuth state, and Turn discovery announces user-scoped
+ * initial `auth_required` once per target and other cases once per Session and target.
  */
 export class McpConnectionAuthGate {
     options;
@@ -73,7 +73,7 @@ export class McpConnectionAuthGate {
     announce(binding, error, turn) {
         if (!turn.sessionId || !this.options.publish)
             return;
-        const key = announcementKey(turn.sessionId, binding.target);
+        const key = announcementKey(turn.sessionId, binding, error.reason);
         if (this.announced.has(key))
             return;
         this.announced.add(key);
@@ -92,7 +92,7 @@ export class McpConnectionAuthGate {
             this.options.logger?.warn('mcp.oauth.announce_failed', { kind: binding.target.kind });
         }
     }
-    /** A committed state change re-arms the announcement in every Session. */
+    /** A committed state or configuration change re-arms announcements for the target. */
     forgetTarget(target) {
         const suffix = targetKey(target);
         for (const key of this.announced) {
@@ -101,6 +101,8 @@ export class McpConnectionAuthGate {
         }
     }
     forgetSession(sessionId) {
+        if (!sessionId || sessionId.startsWith('\u0000'))
+            return;
         const prefix = `${sessionId}\u0000`;
         for (const key of this.announced) {
             if (key.startsWith(prefix))
@@ -108,10 +110,19 @@ export class McpConnectionAuthGate {
         }
     }
 }
-function announcementKey(sessionId, target) {
-    return `${sessionId}${targetKey(target)}`;
+/**
+ * User-scoped servers have a persistent Settings entry, so an initial `auth_required`
+ * announces once across all Sessions until the config or auth state changes; project
+ * servers and mid-use credential degradations remain per Session.
+ */
+function announcementKey(sessionId, binding, reason) {
+    const scope = binding.target.kind === 'user' && reason === 'auth_required' ? '\u0000global' : sessionId;
+    return `${scope}\u0000${binding.namespace}\u0000${binding.connectionFingerprint ?? ''}\u0000${reason}${targetKey(binding.target)}`;
 }
-/** Session-independent: one project server is the same target in every Session. */
+/**
+ * Matches all workspace spellings (including symlinks) of a `user` or `project`
+ * server when `forgetTarget` re-arms it; `binding.namespace` separates workspaces in `announce`.
+ */
 function targetKey(target) {
     return `\u0000${target.kind}\u0000${target.serverName}`;
 }

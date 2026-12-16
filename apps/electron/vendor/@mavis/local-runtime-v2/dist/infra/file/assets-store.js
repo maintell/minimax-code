@@ -98,6 +98,21 @@ export async function resolveSessionLocalAsset(input) {
         return undefined;
     return listRegisteredV2Assets(input.dataDir).find((record) => record.assetId === assetId && record.sessionId === sessionId);
 }
+/** Resolve the requested IDs in a single catalog scan, keeping the same Session ownership rule. */
+export async function resolveSessionLocalAssets(input) {
+    const sessionId = input.sessionId.trim();
+    const wanted = new Set(input.assetIds.map(id => id.trim()).filter(Boolean));
+    const result = new Map();
+    if (!sessionId || !wanted.size)
+        return result;
+    for (const asset of listRegisteredV2Assets(input.dataDir)) {
+        if (asset.sessionId === sessionId && wanted.delete(asset.assetId))
+            result.set(asset.assetId, asset);
+        if (!wanted.size)
+            break;
+    }
+    return result;
+}
 /** Resolves either an immutable asset path or its original local source path within one Session. */
 export function resolveSessionLocalAssetSource(input) {
     const sessionId = input.sessionId.trim();

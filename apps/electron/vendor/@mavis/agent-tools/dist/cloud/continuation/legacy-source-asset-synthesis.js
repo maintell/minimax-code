@@ -172,7 +172,7 @@ function findUniqueAttachmentPath(content, fileName) {
         for (const match of text.matchAll(/\bpath="([^"]+)"/gu))
             addIfMatches(match[1] ?? '');
         for (const token of text.split(/\s+/u)) {
-            addIfMatches(token.replace(/[)\]}>,;:'"`]+$/u, '')); // 去掉贴尾标点
+            addIfMatches(token.replace(/[)\]}>,;:'"`]+$/u, ''));
         }
     }
     if (matches.size !== 1)

@@ -3,10 +3,10 @@ import { projectListActivityExpression } from '../repo/activity.js';
 import { and, asc, desc, eq, getTableColumns, gt, inArray, lte, sql } from 'drizzle-orm';
 import { projectListPositionExpression } from '../../shared/project-list-position.js';
 import { sessions as s } from '../../../../infra/db/schema/sessions.js';
-import { projects as p } from '../../../../infra/db/schema/projects.js';
+import { DEFAULT_PROJECT_ORDER_INDEX, projects as p, } from '../../../../infra/db/schema/projects.js';
 import { decodeSessionRow } from '../../sessions/repo/codec.js';
 import { SidebarQueryError, } from './contracts.js';
-import { encodeObject, normalizeSidebarQuery, pageLimit, readCursor, } from './context.js';
+import { encodeObject, normalizeSidebarQuery, pageLimit, projectCursorKind, readCursor, } from './context.js';
 import { canonicalOwner, eligible, isDone, listedProjectPredicate, sidebarPredicate, sidebarProjectPredicate, tupleAfter, TRUSTED_IM_MARKER, } from './predicate.js';
 export class SidebarQueryService {
     db;
@@ -35,7 +35,17 @@ export class SidebarQueryService {
             q.activityDays);
         const limit = pageLimit(input.limit, 4);
         const sessionLimit = pageLimit(input.sessionLimit, 6);
-        const last = readCursor(input.cursor, q, 'projects');
+        const byActivity = q.projectOrder === 'activity';
+        // Manual order keeps the position the user left a project at: adding, moving or running tasks
+        // does not move it. Activity order lists the latest activity first, so the list follows work.
+        const listPosition = byActivity ? projectListActivityExpression : projectListPositionExpression;
+        // Older data can keep a pin order on an unpinned project, which lists it above every position
+        // until a drag tidies it up (`moveProjectInList`); ordering by activity leaves it out.
+        const listOrderIndex = byActivity
+            ? sql `CASE WHEN ${p.pinned} = 1 THEN ${p.orderIndex} ELSE ${DEFAULT_PROJECT_ORDER_INDEX} END`
+            : sql `${p.orderIndex}`;
+        const cursorKind = projectCursorKind(q.projectOrder);
+        const last = readCursor(input.cursor, q, cursorKind);
         return this.db.transaction((tx) => {
             const count = tx.$count(s, and(eq(s.projectId, p.projectId), sidebarPredicate(q)));
             // Preview/count still exclude pinned sessions through sidebarPredicate.
@@ -43,22 +53,25 @@ export class SidebarQueryService {
                 internalRootIds: q.internalRootIds,
                 query: q,
             });
+            const counts = tx
+                .select({ projectId: s.projectId, total: sql `count(*)`.as('total') })
+                .from(s)
+                .innerJoin(p, eq(p.projectId, s.projectId))
+                .where(sidebarPredicate(q))
+                .groupBy(s.projectId)
+                .as('sidebar_project_counts');
             const rows = tx
                 .select({
                 project: { ...getTableColumns(p), latestActivityAtMs: projectListActivityExpression },
-                matchedCount: count,
-                // The cursor carries the same position the page is ordered by.
-                listPosition: projectListPositionExpression,
+                matchedCount: sql `coalesce(${counts.total}, 0)`,
+                // The cursor carries the same values the page is ordered by.
+                listOrderIndex,
+                listPosition,
             })
                 .from(p)
-                .where(and(sidebarProjectPredicate(q), hasFilters ? gt(count, 0) : isListedProject, tupleAfter([
-                sql `${p.pinned}`,
-                sql `${p.orderIndex}`,
-                projectListPositionExpression,
-                sql `${p.projectId}`,
-            ], last, [true, false, true, false])))
-                // A stable position, not activity: adding, moving or running tasks keeps the list in place.
-                .orderBy(desc(p.pinned), asc(p.orderIndex), desc(projectListPositionExpression), asc(p.projectId))
+                .leftJoin(counts, eq(counts.projectId, p.projectId))
+                .where(and(sidebarProjectPredicate(q), hasFilters ? gt(counts.total, 0) : isListedProject, tupleAfter([sql `${p.pinned}`, listOrderIndex, listPosition, sql `${p.projectId}`], last, [true, false, true, false])))
+                .orderBy(desc(p.pinned), asc(listOrderIndex), desc(listPosition), asc(p.projectId))
                 .limit(limit + 1)
                 .all();
             const page = rows.slice(0, limit);
@@ -161,9 +174,9 @@ export class SidebarQueryService {
                 hasMore: rows.length > limit,
                 ...(rows.length > limit && tail
                     ? {
-                        nextCursor: cursor(q, 'projects', [
+                        nextCursor: cursor(q, cursorKind, [
                             tail.project.pinned,
-                            tail.project.orderIndex,
+                            Number(tail.listOrderIndex),
                             Number(tail.listPosition),
                             tail.project.projectId,
                         ]),

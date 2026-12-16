@@ -1,4 +1,4 @@
-import { BUNNY_HANDOFF_CLOSE, BUNNY_HANDOFF_OPEN, EMERGENCY_PREVIOUS_SUMMARY_HEADING, HANDOFF_INCIDENT_HEADING, HANDOFF_SECTIONS_AFTER_SUMMARY, HANDOFF_SUMMARY_HEADING, incidentNoteText, INCIDENT_TELL_USER_PREFIX, INCIDENT_TOLD_USER_BEFORE, SEGMENT_SUMMARY_HEADINGS, } from '../../../../coordinator-text/index.js';
+import { BUNNY_HANDOFF_CLOSE, BUNNY_HANDOFF_OPEN, EMERGENCY_PREVIOUS_SUMMARY_HEADING, EMERGENCY_PREVIOUS_SUMMARY_HEADING_EN, HANDOFF_INCIDENT_HEADING, HANDOFF_INCIDENT_HEADING_EN, HANDOFF_SECTIONS_AFTER_SUMMARY, HANDOFF_SUMMARY_HEADING, HANDOFF_SUMMARY_HEADING_EN, incidentNoteText, INCIDENT_TELL_USER_PREFIX, INCIDENT_TELL_USER_PREFIX_EN, INCIDENT_TOLD_USER_BEFORE, INCIDENT_TOLD_USER_BEFORE_EN, resolveEmergencyPreviousSummaryHeading, resolveIncidentToldUserBefore, SEGMENT_SUMMARY_HEADINGS, SEGMENT_SUMMARY_HEADINGS_EN, } from '../../../../coordinator-text/index.js';
 import { userText } from '../algorithm/transcript.js';
 /** Most incident notes a header carries, and their token limit together (spec 5.2). */
 const MAX_INCIDENTS = 3;
@@ -18,7 +18,7 @@ export function readCarriedHandoff(records) {
     if (!text.trimStart().startsWith(BUNNY_HANDOFF_OPEN)) {
         return text.trim()
             ? {
-                sections: [{ heading: EMERGENCY_PREVIOUS_SUMMARY_HEADING, body: text.trim() }],
+                sections: [{ heading: resolveEmergencyPreviousSummaryHeading(), body: text.trim() }],
                 incidents: [],
             }
             : { sections: [], incidents: [] };
@@ -27,11 +27,13 @@ export function readCarriedHandoff(records) {
 }
 const KNOWN_HEADINGS = new Set([
     ...SEGMENT_SUMMARY_HEADINGS,
+    ...SEGMENT_SUMMARY_HEADINGS_EN,
     EMERGENCY_PREVIOUS_SUMMARY_HEADING,
+    EMERGENCY_PREVIOUS_SUMMARY_HEADING_EN,
 ]);
 function summarySections(header) {
     // A carried summary may hold `## ` lines of its own: it ends at the header's next section.
-    const body = sectionText(header, HANDOFF_SUMMARY_HEADING, (line) => HANDOFF_SECTIONS_AFTER_SUMMARY.includes(line));
+    const body = sectionText(header, [HANDOFF_SUMMARY_HEADING, HANDOFF_SUMMARY_HEADING_EN], (line) => HANDOFF_SECTIONS_AFTER_SUMMARY.includes(line));
     if (!body)
         return [];
     const sections = [];
@@ -49,9 +51,16 @@ function summarySections(header) {
         }));
     }
     // Only the note a segment without a summary writes: nothing to carry.
-    return body.startsWith('（') && body.endsWith('）') && !body.includes('\n')
+    return isParenthesizedPlaceholder(body)
         ? []
-        : [{ heading: EMERGENCY_PREVIOUS_SUMMARY_HEADING, body }];
+        : [{ heading: resolveEmergencyPreviousSummaryHeading(), body }];
+}
+function isParenthesizedPlaceholder(body) {
+    if (body.includes('\n'))
+        return false;
+    const fullWidth = body.startsWith('（') && body.endsWith('）');
+    const ascii = body.startsWith('(') && body.endsWith(')');
+    return fullWidth || ascii;
 }
 /**
  * Earlier incident notes as they were, except what Bunny was to tell the
@@ -59,14 +68,14 @@ function summarySections(header) {
  * only when it has not (spec 5.4).
  */
 function incidentBlocks(header) {
-    const body = sectionText(header, HANDOFF_INCIDENT_HEADING, (line) => /^## /u.test(line));
+    const body = sectionText(header, [HANDOFF_INCIDENT_HEADING, HANDOFF_INCIDENT_HEADING_EN], (line) => /^## /u.test(line));
     if (!body)
         return [];
     const blocks = [];
     for (const line of body.split('\n')) {
-        const carried = line.startsWith(INCIDENT_TELL_USER_PREFIX) && line !== INCIDENT_TOLD_USER_BEFORE
-            ? INCIDENT_TOLD_USER_BEFORE
-            : line;
+        const isTellLine = line.startsWith(INCIDENT_TELL_USER_PREFIX) || line.startsWith(INCIDENT_TELL_USER_PREFIX_EN);
+        const alreadyCarried = line === INCIDENT_TOLD_USER_BEFORE || line === INCIDENT_TOLD_USER_BEFORE_EN;
+        const carried = isTellLine && !alreadyCarried ? resolveIncidentToldUserBefore() : line;
         if (line.startsWith('### '))
             blocks.push([line]);
         else
@@ -74,10 +83,10 @@ function incidentBlocks(header) {
     }
     return blocks.map((lines) => lines.join('\n').trim());
 }
-/** The text under `## heading` up to the line that ends it or the header's end. */
-function sectionText(header, heading, ends) {
+/** The text under any matching `## heading` up to the line that ends it or the header's end. */
+function sectionText(header, headings, ends) {
     const lines = header.split('\n');
-    const start = lines.indexOf(heading);
+    const start = lines.findIndex((line) => headings.includes(line));
     if (start < 0)
         return '';
     const rest = lines.slice(start + 1);

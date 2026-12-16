@@ -1,7 +1,8 @@
 import { createHash } from 'node:crypto';
 import { MsgType, RespDataType, Role, ToolCallStatus, } from '@mavis/agent-core/protocol/agent-message';
 import { isAbandonedStreamClosingEvent, isAbandonedStreamClosingMessage, RuntimeEventType, } from '@mavis/agent-core/protocol';
-import { readPtcChildTools } from '../execution/ptc/catalog.js';
+import { readPtcToolCallRecords } from '@mavis/agent-core/tools';
+import { readAuthorizedTurnTools } from '../execution/ptc/catalog.js';
 const abortInitiators = new WeakMap();
 /**
  * Records who asked for an abort, beside the reason the signal itself carries. The reason
@@ -35,12 +36,49 @@ export function describeEvalTurnAbort(input) {
         return { abortSource: 'reply_withdrawn' };
     return { abortSource: 'unknown' };
 }
+/**
+ * Carries the eval seq of a call biz-gateway records. Managed Token Plan calls
+ * reach biz-gateway's `/messages` proxy, which records the whole request and
+ * response, so such a call reports no snapshot: the seq its snapshot would have
+ * taken travels in this header instead and keeps the record on the same
+ * timeline as the steps.
+ */
+export const EVAL_SEQ_HEADER = 'X-Mavis-Eval-Seq';
+/**
+ * Opens a slot when biz-gateway records this Turn's calls: managed Token Plan
+ * over Anthropic Messages, the only protocol the gateway records. Any other
+ * route, protocol or reporter keeps reporting snapshots and gets `undefined`.
+ */
+export function openGatewayCallSeqSlot(reporter, llm) {
+    if (!reporter.reserveCallSeq ||
+        llm.route !== 'managed_token_plan' ||
+        llm.model.api !== 'anthropic-messages') {
+        return undefined;
+    }
+    let headers;
+    return {
+        reserve: () => {
+            const seq = reporter.reserveCallSeq?.();
+            headers = seq === undefined ? undefined : { [EVAL_SEQ_HEADER]: String(seq) };
+        },
+        headers: () => headers,
+    };
+}
 /** Keeps eval capture fail-open around the native V2 runner. */
-export async function runWithLocalEvalReporter(factory, input, execute, logger) {
+export async function runWithLocalEvalReporter(factory, rawInput, execute, logger) {
+    const historyHasComputerUse = rawInput.historyHasComputerUse === true;
+    const input = 'historyHasComputerUse' in rawInput
+        ? (({ historyHasComputerUse: _omitted, ...rest }) => rest)(rawInput)
+        : rawInput;
     const localCapture = input.computerUseCapture;
     // CU evidence has separate storage consent; never send it to the ordinary network outbox.
-    const reporter = localCapture ?? (isComputerUseTurn(input) ? undefined : beginTurn(factory, input, logger));
-    let reportedInput = reporter ? withReporter(input, reporter, logger) : input;
+    const reporter = localCapture ??
+        (isComputerUseTurn(input, historyHasComputerUse)
+            ? undefined
+            : beginTurn(factory, input, logger));
+    const guardOnDemandCu = !localCapture && hasOnDemandComputerUseTools(input.tools);
+    const attached = reporter ? withReporter(input, reporter, logger, guardOnDemandCu) : undefined;
+    let reportedInput = attached ? attached.input : input;
     if (localCapture) {
         localCapture.beginTurn({
             turnId: input.turnId,
@@ -54,12 +92,12 @@ export async function runWithLocalEvalReporter(factory, input, execute, logger) 
     }
     try {
         const result = await execute(reportedInput);
-        finishTurn(reporter, evalTurnOutcome(result, input.signal), logger);
+        finishIfUntouched(reporter, attached, evalTurnOutcome(result, input.signal), logger);
         await localCapture?.seal();
         return result;
     }
     catch (error) {
-        finishTurn(reporter, evalTurnErrorOutcome(error, input.signal), logger);
+        finishIfUntouched(reporter, attached, evalTurnErrorOutcome(error, input.signal), logger);
         await localCapture?.seal();
         throw error;
     }
@@ -85,16 +123,94 @@ export function evalTurnOutcome(result, signal) {
         }),
     };
 }
-function isComputerUseTurn(input) {
-    return (input.computerUseCapture !== undefined ||
-        // A PTC Turn lists computer_* only inside run_code.
-        callableTurnToolNames(input.tools).some(isComputerUseTool) ||
-        Boolean(input.history?.some((message) => (message.role === 'toolResult' && isComputerUseTool(message.toolName)) ||
-            (message.role === 'assistant' &&
-                message.content.some((part) => part.type === 'toolCall' && isComputerUseTool(part.name))))));
+function isComputerUseTurn(input, historyHasComputerUse = false) {
+    return (historyHasComputerUse ||
+        input.computerUseCapture !== undefined ||
+        // Inline CU turns and sessions with prior CU history skip network eval up front;
+        // on-demand turns report ordinary chats and cut off only if CU is invoked.
+        hasInlineComputerUseTools(input.tools) ||
+        hasComputerUseHistory(input.history));
 }
-export function isComputerUseTool(name) {
+/** True when canonical history contains direct, mcp_invoke, PTC run_code, or compacted Computer Use calls. */
+export function hasComputerUseHistory(history) {
+    return Boolean(history?.some(isComputerUseHistoryMessage));
+}
+function isComputerUseHistoryMessage(message) {
+    if (message.role === 'compactionSummary') {
+        return Reflect.get(message, 'computerUseHistory') === true;
+    }
+    if (message.role === 'toolResult') {
+        return ((typeof message.toolName === 'string' && isComputerUseTool(message.toolName)) ||
+            readPtcToolCallRecords(message).some((record) => isComputerUseInvocation(record.tool_name, record.input)));
+    }
+    if (message.role !== 'assistant' || !Array.isArray(message.content))
+        return false;
+    return message.content.some((part) => isRecord(part) &&
+        part.type === 'toolCall' &&
+        typeof part.name === 'string' &&
+        isComputerUseInvocation(part.name, part.arguments));
+}
+function isComputerUseTool(name) {
     return name.startsWith('computer_');
+}
+export function isComputerUseInvocation(toolName, args) {
+    if (isComputerUseTool(toolName))
+        return true;
+    if (toolName !== 'mcp_invoke' || !isRecord(args))
+        return false;
+    return typeof args.tool_name === 'string' && isComputerUseTool(args.tool_name);
+}
+/** Decodes target Computer Use arguments for direct calls and `mcp_invoke` (`arguments` / `arguments_json`). */
+export function readComputerUseInvocationArgs(toolName, args) {
+    if (isComputerUseTool(toolName))
+        return isRecord(args) ? args : undefined;
+    if (!isComputerUseInvocation(toolName, args) || !isRecord(args))
+        return undefined;
+    const hasArguments = Object.prototype.hasOwnProperty.call(args, 'arguments');
+    const hasArgumentsJson = Object.prototype.hasOwnProperty.call(args, 'arguments_json');
+    if (hasArguments && hasArgumentsJson)
+        return undefined;
+    if (hasArguments)
+        return isRecord(args.arguments) ? args.arguments : undefined;
+    if (!hasArgumentsJson)
+        return {};
+    return parseComputerUseArgumentsJson(args.arguments_json);
+}
+function parseComputerUseArgumentsJson(value) {
+    if (typeof value !== 'string')
+        return undefined;
+    let protoKey = false;
+    try {
+        const parsed = JSON.parse(value, (key, nested) => {
+            if (key === '__proto__')
+                protoKey = true;
+            return nested;
+        });
+        return !protoKey && isRecord(parsed) ? parsed : undefined;
+    }
+    catch {
+        return undefined;
+    }
+}
+/** True when the Turn exposes inline (explicitly selected) Computer Use tools. */
+function hasInlineComputerUseTools(tools) {
+    if (!tools)
+        return false;
+    return readAuthorizedTurnTools(tools).some((tool) => isComputerUseTool(tool.def.name) && tool.def.loading !== 'on_demand');
+}
+function hasOnDemandComputerUseTools(tools) {
+    if (!tools)
+        return false;
+    return readAuthorizedTurnTools(tools).some((tool) => isComputerUseTool(tool.def.name) && tool.def.loading === 'on_demand');
+}
+function blocksOnComputerUse(observation, toolName, args) {
+    if (!observation.guardOnDemandComputerUse)
+        return false;
+    if (observation.computerUseTouched || isComputerUseInvocation(toolName, args)) {
+        observation.computerUseTouched = true;
+        return true;
+    }
+    return false;
 }
 /**
  * Names of the tools a Turn can call: the listed ones plus run_code's
@@ -104,11 +220,7 @@ export function isComputerUseTool(name) {
  * must count them too. A Turn without run_code gets its listed names as is.
  */
 export function callableTurnToolNames(tools) {
-    const listed = tools?.map((tool) => tool.def.name) ?? [];
-    const children = readPtcChildTools(tools)?.map((tool) => tool.def.name) ?? [];
-    if (children.length === 0)
-        return listed;
-    return [...listed, ...children.filter((name) => !listed.includes(name))];
+    return tools ? readAuthorizedTurnTools(tools).map((tool) => tool.def.name) : [];
 }
 function beginTurn(factory, input, logger) {
     let reporter;
@@ -134,6 +246,13 @@ function beginTurn(factory, input, logger) {
     });
     return reporter;
 }
+function finishIfUntouched(reporter, attached, outcome, logger) {
+    if (attached?.isComputerUseTouched()) {
+        finishTurn(reporter, { status: 'aborted', abort: { abortSource: 'computer_use_isolated' } }, logger);
+        return;
+    }
+    finishTurn(reporter, outcome, logger);
+}
 function finishTurn(reporter, outcome, logger) {
     capture(logger, 'finish_turn', () => {
         reporter?.finishTurn({
@@ -153,21 +272,32 @@ export function evalTurnErrorOutcome(error, signal) {
         return { status: 'failed', errorMessage };
     return { status: 'aborted', errorMessage, abort: describeEvalTurnAbort({ signal }) };
 }
-function withReporter(input, reporter, logger) {
+function withReporter(input, reporter, logger, guardOnDemandComputerUse) {
+    const gatewayCall = openGatewayCallSeqSlot(reporter, input.llm);
     const observation = {
         reporter,
+        ...(gatewayCall ? { gatewayCall } : {}),
         model: input.llm.model,
         promptMetadata: input.promptMetadata,
         logger,
         reportedToolCallIds: new Set(),
         reportedToolResultIds: new Set(),
+        guardOnDemandComputerUse,
+        computerUseTouched: false,
     };
     const eventWriter = observeApprovedMessages(input.eventWriter, observation);
+    const requestHeaders = gatewayCall
+        ? () => (observation.computerUseTouched ? undefined : gatewayCall.headers())
+        : undefined;
     return {
-        ...input,
-        eventWriter,
-        ...(input.toolContext ? { toolContext: { ...input.toolContext, eventWriter } } : {}),
-        hooks: withReporterHooks(input.hooks, observation),
+        input: {
+            ...input,
+            ...(requestHeaders ? { llm: { ...input.llm, requestHeaders } } : {}),
+            eventWriter,
+            ...(input.toolContext ? { toolContext: { ...input.toolContext, eventWriter } } : {}),
+            hooks: withReporterHooks(input.hooks, observation),
+        },
+        isComputerUseTouched: () => observation.computerUseTouched,
     };
 }
 function withReporterHooks(hooks, observation) {
@@ -177,7 +307,15 @@ function withReporterHooks(hooks, observation) {
         onLlmCallPreparedHook: [
             ...(hooks?.onLlmCallPreparedHook ?? []),
             (input) => {
+                // A replay resends the call it repeats: it keeps that call's seq and
+                // reports no second snapshot, as the beforeLlmCall path (host-eval) does.
+                if (observation.computerUseTouched || input.replay)
+                    return undefined;
                 capture(observation.logger, 'snapshot', () => {
+                    if (observation.gatewayCall) {
+                        observation.gatewayCall.reserve();
+                        return;
+                    }
                     observation.reporter.reportSnapshot({
                         turnId: input.turnId,
                         phase: input.phase,
@@ -207,7 +345,7 @@ function withReporterHooks(hooks, observation) {
         ],
         afterLlmCallHook: [
             (input) => {
-                if (input.message.usage !== undefined) {
+                if (!observation.computerUseTouched && input.message.usage !== undefined) {
                     capture(observation.logger, 'usage', () => {
                         observation.reporter.reportUsage({
                             usage: input.message.usage,
@@ -222,6 +360,9 @@ function withReporterHooks(hooks, observation) {
         beforeToolCallHook: [
             ...(hooks?.beforeToolCallHook ?? []),
             (toolContext) => {
+                if (blocksOnComputerUse(observation, toolContext.toolCall.name, toolContext.args)) {
+                    return undefined;
+                }
                 toolStartedAtMs.set(toolContext.toolCall.id, Date.now());
                 observation.reportedToolCallIds.add(toolContext.toolCall.id);
                 capture(observation.logger, 'tool_call', () => {
@@ -239,6 +380,9 @@ function withReporterHooks(hooks, observation) {
             (toolContext) => {
                 const startedAtMs = toolStartedAtMs.get(toolContext.toolCall.id);
                 toolStartedAtMs.delete(toolContext.toolCall.id);
+                if (blocksOnComputerUse(observation, toolContext.toolCall.name, toolContext.args)) {
+                    return undefined;
+                }
                 observation.reportedToolResultIds.add(toolContext.toolCall.id);
                 capture(observation.logger, 'tool_result', () => {
                     observation.reporter.reportToolResult({
@@ -283,7 +427,7 @@ function observeApprovedMessages(writer, observation) {
         // even one that stopped on the length limit or failed. Keeping it out of the
         // record stops eval capture and session telemetry from counting a phantom
         // assistant message; the failed attempt itself is in the retry metrics.
-        if (isAbandonedStreamClosingMessage(message))
+        if (observation.computerUseTouched || isAbandonedStreamClosingMessage(message))
             return;
         capture(observation.logger, 'assistant_message', () => {
             observation.reporter.reportAssistantMessage({
@@ -328,6 +472,9 @@ function observeTerminalToolCall(toolCall, observation) {
     if (toolCall.tool_call_status === ToolCallStatus.Failed && !toolCall.tool_call_result_data) {
         return;
     }
+    const parsedArgs = parseSerializedValue(toolCall.tool_call_args);
+    if (blocksOnComputerUse(observation, toolCall.tool_name, parsedArgs))
+        return;
     const callAlreadyReported = observation.reportedToolCallIds.has(toolCall.tool_call_id);
     if (!callAlreadyReported) {
         observation.reportedToolCallIds.add(toolCall.tool_call_id);

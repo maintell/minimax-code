@@ -107,6 +107,20 @@ export class WindowObservations {
         return this.windows.has(windowRef);
     }
     /**
+     * Returns true if static per-window guidance was already emitted in this session;
+     * marks it shown when `markShown` is true so later reads stay compact without
+     * mutating earlier messages in history.
+     */
+    noteWindowBoilerplate(windowRef, markShown) {
+        const existing = this.windows.get(windowRef);
+        const alreadyShown = existing?.boilerplateShown === true;
+        if (markShown) {
+            const entry = this.touchWindow(windowRef);
+            entry.boilerplateShown = true;
+        }
+        return alreadyShown;
+    }
+    /**
      * A read of this window, with or without elements, succeeded or not. On the native
      * driver (0.34.1, measured) a read without a screenshot (a query, one with no matching
      * element, the host's re-read after an element action) ends the window's pixel
@@ -193,6 +207,7 @@ export class WindowObservations {
             baseline: undefined,
             pixels: 'none',
             pixelSize: undefined,
+            boilerplateShown: false,
             queryOnly: new Map(),
         };
         this.windows.delete(windowRef);

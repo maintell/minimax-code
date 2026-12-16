@@ -257,7 +257,6 @@ word-wrap: break-word;
   display: flex;
   justify-content: center;
 }
-/* 下划线 */
 
 #write .underline {
   text-decoration-line: underline;

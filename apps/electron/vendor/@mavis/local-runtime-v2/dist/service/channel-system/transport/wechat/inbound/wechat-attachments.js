@@ -94,7 +94,6 @@ export function guessMimeFromKind(kind) {
             return 'application/octet-stream';
     }
 }
-// --- internal helpers --------------------------------------------------------
 function refFromMedia(item, type) {
     const subitem = pickMediaSubItem(item);
     const media = isRecord(subitem['media']) ? subitem['media'] : undefined;

@@ -932,9 +932,10 @@ export class TurnMetricsRecorder {
             swallow(() => client.histogram('pi_tool_operation_result_tokens', tokens, operationLabels));
         }
     }
+    normalizeMetricToolName = (toolName) => this.metricToolName(toolName);
     recordToolContextResidency(model, messages) {
         // 驻留量只记 bytes：不传估算器，避免每次 provider 请求都对整段历史重新估算 token。
-        const breakdown = measureToolContext(messages, undefined, (toolName) => this.metricToolName(toolName));
+        const breakdown = measureToolContext(messages, undefined, this.normalizeMetricToolName);
         const labels = {
             provider: String(model.provider),
             model: String(model.id),

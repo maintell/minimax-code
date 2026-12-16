@@ -1,7 +1,7 @@
 export { migrateSubscriptionGroups } from './management/migration-account-groups.js';
 export { importModelAccessApi } from './model-access/operations.js';
 export { ModelAccessRelist } from './model-access/relist.js';
-export { LocalModelProviderError, ModelLoginRequiredError, modelLoginRequiredMessage, } from './contracts.js';
+export { isModelAccountOnHoldError, LocalModelProviderError, ModelAccountOnHoldError, ModelLoginRequiredError, modelLoginRequiredMessage, } from './contracts.js';
 export { normalizeProviderIdentityBaseUrl, isApiKeyProvider } from './provider-identity.js';
 export { createLocalModelSystemConfigPort, initializeModelSystem, } from './initialize.js';
 export * from './codex-oauth.js';
@@ -16,6 +16,7 @@ export { isModelAccessProvider, readModelAccessMetadata, } from './model-access/
 export * from './catalog/provider-views.js';
 export { fetchCommonConfig, } from './catalog/provider-presets/provider-presets.client.js';
 export { createCommonConfigStore, } from './common-config-store.js';
+export { COMPACTION_DEFAULT_MODEL_CONFIG_KEY, createCompactionDefaultModelService, parseCompactionDefaultModel, } from './compaction-default/index.js';
 export { SUBAGENT_MODEL_RULES_CONFIG_KEY, createSubagentModelRuleRuntime, decideSubagentModelRule, matchSubagentModelRule, parseSubagentModelRules, readSubagentModelRules, subagentModelRuleCatalog, unknownSubagentModelRules, } from './subagent-model-rules.js';
 export * from './connectivity/discover-models.js';
 export * from './connectivity/provider-request.js';
@@ -25,7 +26,7 @@ export * from './management/service.js';
 export { LocalModelResolver, resolveLocalProviderCredentials, } from './resolution/local-model-resolver.js';
 export { lookupLocalCatalogModel, lookupLocalModelLimits, } from '../../infra/config/model-catalog.js';
 export { capabilitiesFromModelConfig, isGeminiRejectedEffort, isMiniMaxM3ModelId, isMiniMaxM3ThinkingMode, MINIMAX_M3_MODEL_ID, modelLimitsFromConfig, modelRefForModel, withMinimumModelThinking, normalizeModelThinkingEffort, normalizeModelThinkingEffortOptions, resolveMiniMaxM3ThinkingProtocol, resolveDefaultThinkingEffort, resolveModelThinkingProtocol, resolveThinkingLevel, } from './resolution/model-ref.js';
-export { AgentModelSelectionError, canonicalSelectionModelKey, resolveBuiltinAgentModelGroup, resolveEffectiveAgentModelSelection, previewAgentModelSelection, resolveAgentModelSelection, } from './catalog/agent-model-selection.js';
+export { AgentModelSelectionError, canonicalSelectionModelKey, resolveBuiltinAgentModelGroup, resolveEffectiveAgentModelSelection, previewAgentModelSelection, resolveAgentModelSelection, selectableEfforts, } from './catalog/agent-model-selection.js';
 export { isAdvisorReleased, readAdvisorSelection, readStoredAdvisorSelection, validateAdvisorModel, } from './catalog/advisor-selection.js';
 export { formatModelKey, formatRuntimeModelIdentity, parseSourceQualifiedModelKey, parseProviderId, readRuntimeModelId, } from './resolution/model-key.js';
 export { resolveRuntimeModelKey } from './resolution/model-resolver-byok.js';

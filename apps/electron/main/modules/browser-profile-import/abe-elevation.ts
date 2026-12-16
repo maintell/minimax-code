@@ -65,7 +65,6 @@ export function isElevationApproved(detail) {
     const match = /elevated install failed: exit code (\d+)/.exec(detail);
     return match !== null && Number(match[1]) !== EXIT_REQUIRE_ELEVATED;
 }
-/** 判断 ShellExecute 的错误是否属于「用户主动取消」。 */
 export function isElevationDeclined(detail) {
     if (!detail)
         return false;

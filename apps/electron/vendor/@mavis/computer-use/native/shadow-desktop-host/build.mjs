@@ -20,6 +20,7 @@ const LIBS = [
   'dwmapi',
   'shell32',
   'advapi32',
+  'netapi32',
   'taskschd',
   'windowscodecs',
   'wintrust',
@@ -27,7 +28,7 @@ const LIBS = [
   'delayimp',
 ];
 // Not touched by `--spawn-hidden`, so child-session trampolines skip loading them at logon.
-const DELAY_LOAD_DLLS = ['ole32.dll', 'oleaut32.dll', 'wtsapi32.dll', 'gdi32.dll'];
+const DELAY_LOAD_DLLS = ['ole32.dll', 'oleaut32.dll', 'wtsapi32.dll', 'netapi32.dll', 'gdi32.dll'];
 const VCVARS_ARCH = {
   x64: { x64: 'x64', arm64: 'x64_arm64' },
   arm64: { x64: 'arm64_x64', arm64: 'arm64' },
@@ -46,8 +47,8 @@ export function compilerArguments(source, object, output, resources = []) {
     '/D_UNICODE',
     source,
     ...resources,
-    '/Fo' + object,
-    '/Fe' + output,
+    `/Fo${object}`,
+    `/Fe${output}`,
     '/link',
     '/SUBSYSTEM:WINDOWS',
     '/DYNAMICBASE',
@@ -55,14 +56,14 @@ export function compilerArguments(source, object, output, resources = []) {
     '/guard:cf',
     // Resolve load-time imports from System32 only (LOAD_LIBRARY_SEARCH_SYSTEM32).
     '/DEPENDENTLOADFLAG:0x800',
-    ...LIBS.map((lib) => lib + '.lib'),
+    ...LIBS.map((lib) => `${lib}.lib`),
     ...DELAY_LOAD_DLLS.map((dll) => `/DELAYLOAD:${dll}`),
   ];
 }
 
 function quote(value) {
-  if (/["\r\n]/.test(value)) throw new Error('Unsupported character in build argument: ' + value);
-  return /[\s&()^|<>]/.test(value) ? '"' + value + '"' : value;
+  if (/["\r\n]/.test(value)) throw new Error(`Unsupported character in build argument: ${value}`);
+  return /[\s&()^|<>]/.test(value) ? `"${value}"` : value;
 }
 
 function vcvarsPath() {
@@ -99,7 +100,7 @@ export function build({ arch, output }) {
   if (process.platform !== 'win32') throw new Error('ShadowDesktopHost builds on Windows only');
   const hostArch = process.arch === 'arm64' ? 'arm64' : 'x64';
   const vcvarsArch = VCVARS_ARCH[hostArch][arch];
-  if (!vcvarsArch) throw new Error('Unsupported --arch: ' + arch);
+  if (!vcvarsArch) throw new Error(`Unsupported --arch: ${arch}`);
   const source = fileURLToPath(new URL('./ShadowDesktopHost.cpp', import.meta.url));
   const resource = fileURLToPath(new URL('./ShadowDesktopHost.rc', import.meta.url));
   const target = path.resolve(output);
@@ -113,26 +114,18 @@ export function build({ arch, output }) {
     ])
       .map(quote)
       .join(' ');
-    const script =
-      'call ' + quote(vcvarsPath()) + ' ' + vcvarsArch + ' >nul && rc ' + rc + ' && cl ' + cl;
-    const result = spawnSync(
-      process.env.ComSpec ?? 'cmd.exe',
-      ['/d', '/s', '/c', '"' + script + '"'],
-      {
-        cwd: work,
-        encoding: 'utf8',
-        windowsHide: true,
-        windowsVerbatimArguments: true,
-      },
-    );
+    const script = `call ${quote(vcvarsPath())} ${vcvarsArch} >nul && rc ${rc} && cl ${cl}`;
+    const result = spawnSync(process.env.ComSpec ?? 'cmd.exe', ['/d', '/s', '/c', `"${script}"`], {
+      cwd: work,
+      encoding: 'utf8',
+      windowsHide: true,
+      windowsVerbatimArguments: true,
+    });
     if (result.error || result.status !== 0) {
       throw new Error(
-        'rc.exe or cl.exe failed (' +
-          (result.status ?? 'spawn') +
-          '):\n' +
-          (result.stdout ?? '') +
-          (result.stderr ?? '') +
-          (result.error?.message ?? ''),
+        `rc.exe or cl.exe failed (${result.status ?? 'spawn'}):\n${result.stdout ?? ''}${
+          result.stderr ?? ''
+        }${result.error?.message ?? ''}`,
       );
     }
     if (!existsSync(target)) throw new Error('cl.exe produced no output');

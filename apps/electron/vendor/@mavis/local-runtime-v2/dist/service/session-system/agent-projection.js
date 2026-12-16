@@ -78,23 +78,7 @@ export function createSessionSystemAgentProjection(options) {
             },
         },
         stream: {
-            projectRuntimeEvent: async (input) => {
-                const terminal = terminalOutcome(input.event);
-                const streamData = terminal
-                    ? undefined
-                    : streamProjectionData(options, input, await queryKeyForTurn(options, input.context));
-                const messageActionDeltas = terminal
-                    ? await terminalConversationActions(options, input.context)
-                    : [];
-                options.stream.write({
-                    identity: `runtime:${input.event.event_id}`,
-                    sessionId: input.context.sessionId,
-                    turnId: input.context.turnId,
-                    kind: terminal ? 'turn-terminal' : 'runtime-event',
-                    data: terminal ? terminalFrameData(input.event, terminal) : (streamData ?? input.event),
-                    ...(messageActionDeltas.length > 0 ? { messageActionDeltas } : {}),
-                });
-            },
+            projectRuntimeEvent: (input) => projectStreamFrame(options, input),
         },
         historyFailures: {
             projectHistoryFailure: async (input) => {
@@ -132,17 +116,10 @@ export function createSessionSystemAgentProjection(options) {
                     sessionId: input.sessionId,
                     turnId: input.turnId,
                 });
-                options.stream.write({
-                    identity: `turn-${status === 'aborted' ? 'abort' : 'failure'}:${input.eventId}`,
-                    sessionId: input.sessionId,
-                    turnId: input.turnId,
-                    kind: 'turn-terminal',
-                    data: {
-                        status,
-                        ...(status === 'failed' ? { error: errorMessage } : {}),
-                        ...(publicFailure ? { errorSource: publicFailure.code } : {}),
-                    },
-                    ...(messageActionDeltas.length > 0 ? { messageActionDeltas } : {}),
+                writeFailureFrame(options, input, messageActionDeltas, {
+                    status,
+                    ...(status === 'failed' ? { error: errorMessage } : {}),
+                    ...(publicFailure ? { errorSource: publicFailure.code } : {}),
                 });
             },
         },
@@ -186,6 +163,47 @@ export function createSessionSystemAgentProjection(options) {
             }),
         },
     };
+}
+/** A runtime event's frame: its Turn's progress, or its end. */
+async function projectStreamFrame(options, input) {
+    const terminal = terminalOutcome(input.event);
+    const streamData = terminal
+        ? undefined
+        : streamProjectionData(options, input, await queryKeyForTurn(options, input.context));
+    const messageActionDeltas = terminal
+        ? await terminalConversationActions(options, input.context)
+        : [];
+    writeProjected(options, {
+        identity: `runtime:${input.event.event_id}`,
+        sessionId: input.context.sessionId,
+        turnId: input.context.turnId,
+        kind: terminal ? 'turn-terminal' : 'runtime-event',
+        data: terminal ? terminalFrameData(input.event, terminal) : (streamData ?? input.event),
+        ...(messageActionDeltas.length > 0 ? { messageActionDeltas } : {}),
+    }, {
+        eventId: input.event.event_id,
+        event: input.event,
+        ...(input.context.provenance ? { provenance: input.context.provenance } : {}),
+        ...(input.context.wakeReasons ? { wakeReasons: input.context.wakeReasons } : {}),
+    });
+}
+/** The end frame of a Turn that failed or was stopped outside its runtime events. */
+function writeFailureFrame(options, input, messageActionDeltas, data) {
+    writeProjected(options, {
+        identity: `turn-${data.status === 'aborted' ? 'abort' : 'failure'}:${input.eventId}`,
+        sessionId: input.sessionId,
+        turnId: input.turnId,
+        kind: 'turn-terminal',
+        data,
+        ...(messageActionDeltas.length > 0 ? { messageActionDeltas } : {}),
+    }, input.provenance ? { provenance: input.provenance } : {});
+}
+/** A frame of the stream projection: through its writer when one is given (spec 6.4). */
+function writeProjected(options, input, context) {
+    if (options.projectionStream)
+        options.projectionStream.write(input, context);
+    else
+        options.stream.write(input);
 }
 async function terminalConversationActions(options, context) {
     try {

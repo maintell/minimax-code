@@ -32,6 +32,22 @@ export function createRuntimeAuthRecoveryNotifier(input) {
         }
     };
 }
+/** What signing in again resumes: questionnaires, Plans and queued Turns. */
+export function authRecoveryInputs(options, owners, sessionSystem, product) {
+    return {
+        recoverQuestionnaires: async () => {
+            // Signing in again replays pending asks too, and this path does NOT wait
+            // for `channelRestoreReady` — hence the explicit trigger in the log.
+            await options.compatibility.questionnaires
+                .createService()
+                .recoverOnStartup({ trigger: 'auth' });
+        },
+        reconcilePlan: () => owners.plan.lifecycleReconciler.schedule('auth-context-ready'),
+        listPendingSessionIds: () => sessionSystem.queue.committed.listPendingSessionIds(),
+        dispatchQueue: (sessionId) => owners.turnSystem.turns.dispatchQueue(sessionId),
+        reportFailure: (scope, message) => product.executor.reportFailure?.(scope, message),
+    };
+}
 /** Keep durable replies and queued work unconsumed while Desktop memory auth is absent. */
 export function createRuntimeAuthSubmissionPreparation(mode, getAuthContext) {
     if (mode !== 'desktop')

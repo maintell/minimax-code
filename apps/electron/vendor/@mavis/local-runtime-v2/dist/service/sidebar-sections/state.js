@@ -39,7 +39,6 @@ export function isSshOwnedKey(key) {
     const [source = ''] = key.split('\u0000', 1);
     return sshProjectIdFromRuntimeId(source) !== null;
 }
-/** Ids currently assigned to `sectionId`. */
 export function assignedIdsOf(assignments, sectionId) {
     return Object.keys(assignments).filter((id) => assignments[id] === sectionId);
 }
@@ -183,11 +182,17 @@ export function sanitizeState(value) {
     const raw = value;
     const { sections, ids } = sanitizeSections(raw.sections);
     const assignments = sanitizeAssignments(raw.assignments, ids);
+    const projectAssignments = sanitizeAssignments(raw.projectAssignments, ids);
     const pinnedFrom = asRecord(raw.pinnedFrom);
     return {
-        sections,
+        sections: sections.map((section) => section.projectOrder
+            ? {
+                ...section,
+                projectOrder: section.projectOrder.filter((key) => projectAssignments[key] === section.id),
+            }
+            : section),
         assignments,
-        projectAssignments: sanitizeAssignments(raw.projectAssignments, ids),
+        projectAssignments,
         collapsed: sanitizeCollapsed(raw.collapsed, ids),
         sessionOrder: sanitizeSessionOrder(raw.sessionOrder, ids, assignments),
         pinnedFrom: {
@@ -204,13 +209,18 @@ function asRecord(value) {
 function parseSection(item) {
     if (!item || typeof item !== 'object')
         return null;
-    const { id, name } = item;
+    const { id, name, projectOrder } = item;
     if (typeof id !== 'string' || !id)
         return null;
     if (typeof name !== 'string')
         return null;
     const normalized = normalizeSectionName(name);
-    return normalized ? { id, name: normalized } : null;
+    if (!normalized)
+        return null;
+    const order = Array.isArray(projectOrder)
+        ? [...new Set(projectOrder.filter((key) => typeof key === 'string' && !!key))]
+        : [];
+    return { id, name: normalized, ...(order.length > 0 && { projectOrder: order }) };
 }
 function sanitizeSections(value) {
     if (!Array.isArray(value))

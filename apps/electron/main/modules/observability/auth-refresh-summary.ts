@@ -62,6 +62,8 @@ const ABORT_CATEGORIES = new Set(['abort_signal', 'timeout_signal', 'unknown']);
 const DECISIONS = new Set([
     'refresh_succeeded',
     'invalid_grant_400',
+    'invalid_grant_circuit_open',
+    'concurrent_rotation_409',
     'refresh_exception_non_invalid_grant',
     'credential_write_failed',
     'session_changed',

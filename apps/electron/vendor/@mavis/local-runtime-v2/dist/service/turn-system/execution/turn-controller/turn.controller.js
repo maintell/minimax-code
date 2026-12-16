@@ -157,6 +157,10 @@ export function createTurnController(options) {
                 },
             };
         },
+        counts: () => ({
+            activeTurnCount: entries.size,
+            pendingAdmissionCount,
+        }),
         beginDrain,
         tryBeginDrainIfIdle: () => {
             if (entries.size > 0 || pendingAdmissionCount > 0) {

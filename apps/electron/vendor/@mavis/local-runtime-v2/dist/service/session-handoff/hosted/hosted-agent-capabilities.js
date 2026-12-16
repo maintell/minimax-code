@@ -30,6 +30,7 @@ export function createHostedAgentCapabilities(host, restrictions = {}) {
         llmRequestFailureHook: host.llmRequestFailureHook,
         observeLLMRequest: host.observeLLMRequest,
         authContextGetter: host.authContextGetter,
+        accountHold: host.accountHold,
         authContextInvalidator: host.authContextInvalidator,
         routingContextGetter: host.routingContextGetter,
         fetchImpl: host.fetchImpl,
@@ -37,7 +38,6 @@ export function createHostedAgentCapabilities(host, restrictions = {}) {
             includeFallback: false,
         }),
         skills: createHostedSkillCapabilities(host, restrictions),
-        /** The namespace Skill gates for one Turn; see `hostedSkillToolGates`. */
         skillToolGates: (input) => hostedSkillToolGates(host, restrictions, input),
         memory: host.memoryFacade,
         toolSources: {
@@ -81,9 +81,11 @@ export function createHostedAgentCapabilities(host, restrictions = {}) {
                     memoryContextCharsUsed: memoryContextCharsUsed(input.contextUsagePromptRanges),
                 };
                 const reminderMessage = host.localDataCollector.toMessage(input.promptText, input.turnId, input.model);
-                const reminder = await host.systemReminderService.buildReminder(reminderSession, reminderMessage, systemReminderBuildOptions(input));
+                const reminder = await host.systemReminderService.buildReminder(reminderSession, reminderMessage, { ...systemReminderBuildOptions(input), splitStatic: true });
+                const staticContent = reminder.staticText ? asSingleReminderBlock(reminder.staticText) : '';
                 return {
                     content: asSingleReminderBlock(reminder.text),
+                    ...(staticContent ? { staticContent } : {}),
                     ...(reminder.diagnostic !== undefined ? { diagnostic: reminder.diagnostic } : {}),
                     ...(reminder.finalizeTelemetry
                         ? {

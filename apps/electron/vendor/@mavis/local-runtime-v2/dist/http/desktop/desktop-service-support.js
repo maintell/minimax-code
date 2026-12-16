@@ -20,7 +20,6 @@ export function jsonError(status, message, code, errorCode) {
         headers: { 'Content-Type': 'application/json' },
     });
 }
-/** Map an internal session status onto the cron session-history label. */
 export function toCronSessionStatusLabel(status) {
     if (status === 'started')
         return 'started';

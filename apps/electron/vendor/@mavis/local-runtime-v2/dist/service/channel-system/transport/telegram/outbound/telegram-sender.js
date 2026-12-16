@@ -7,6 +7,7 @@ import { basename } from 'node:path';
 import { imLogger as logger } from '@mavis/shared/local-runtime-logging/im-logger';
 import { withRetry } from '../../../delivery/attachment-retry.js';
 import { splitTelegramText, TELEGRAM_PLAIN_TEXT_LIMIT, TELEGRAM_RICH_TEXT_LIMIT, } from './telegram-text-split.js';
+import { flattenTelegramFooter } from '../../../notify/notify-format.js';
 /**
  * Telegram **outbound** sender (§4.4 O4).
  *
@@ -134,6 +135,19 @@ export class TelegramSender {
      * nothing was sent.
      */
     async sendRichText(chatId, text, messageThreadId, replyToMessageId) {
+        return await this.sendRichTextChunks(chatId, text, { messageThreadId, replyToMessageId });
+    }
+    /**
+     * The proactive-notification variant: there is no inbound message to quote,
+     * and the caller learns how many chunks reached the platform so a later
+     * refusal can be reported as a partial delivery.
+     */
+    async sendRichTextTracked(chatId, text, onChunkSent) {
+        // Only a notification body carries a `<footer>` block, so only this path
+        // may rewrite the text when it degrades to plain.
+        return await this.sendRichTextChunks(chatId, text, { onChunkSent, flattenFooter: true });
+    }
+    async sendRichTextChunks(chatId, text, options) {
         if (!text.trim())
             return undefined;
         const chunks = splitTelegramText(text, TELEGRAM_RICH_TEXT_LIMIT);
@@ -141,17 +155,59 @@ export class TelegramSender {
             logger.info({ mode: 'rich', textLength: text.length, chunks: chunks.length }, 'Telegram outbound text split');
         }
         let last;
+        let sentMessages = 0;
+        // Count what the user actually received, not what we attempted: a rich chunk
+        // that degrades to several plain messages is several messages, and a chunk
+        // that fails part-way still leaves the earlier ones in front of the user.
+        const onMessageSent = options.onChunkSent === undefined
+            ? undefined
+            : () => {
+                sentMessages += 1;
+                // A proactive notification has to report how much of its body reached
+                // the platform when a later message is refused.
+                options.onChunkSent?.(sentMessages);
+            };
         // Only the first delivered chunk quotes the inbound message; the rest
         // continue the same reply and would otherwise all point back at it.
-        const quote = new SingleReplyQuote(replyToMessageId);
+        const quote = new SingleReplyQuote(options.replyToMessageId);
         for (const chunk of chunks) {
             // A whitespace-only chunk carries nothing; Telegram rejects an empty
             // body, so drop it instead of burning a request on it.
             if (!chunk.trim())
                 continue;
-            last = (await this.sendRichChunk(chatId, chunk, messageThreadId, quote.take())) ?? last;
+            last =
+                (await this.sendRichChunk(chatId, chunk, {
+                    messageThreadId: options.messageThreadId,
+                    replyToMessageId: quote.take(),
+                    ...(options.flattenFooter === true ? { flattenFooter: true } : {}),
+                    ...(onMessageSent ? { onMessageSent } : {}),
+                })) ?? last;
         }
         return last;
+    }
+    /**
+     * Best-effort chat title via `getChat`. Bounded at 3s and never throwing: it
+     * only decorates a bot listing.
+     */
+    async getChatTitle(chatId) {
+        if (!chatId)
+            return undefined;
+        try {
+            const response = await this.fetcher(this.endpoint('getChat'), {
+                method: 'POST',
+                headers: { 'content-type': 'application/json' },
+                body: JSON.stringify({ chat_id: chatId }),
+                signal: AbortSignal.timeout(3000),
+            });
+            const body = (await response.json());
+            if (!response.ok || body?.ok !== true)
+                return undefined;
+            const title = body.result?.title;
+            return typeof title === 'string' && title.trim() ? title.trim() : undefined;
+        }
+        catch {
+            return undefined;
+        }
     }
     /**
      * Send one rich chunk, degrading to plain text when Telegram answers 400.
@@ -163,15 +219,23 @@ export class TelegramSender {
      * fail the same way, so those propagate untouched, as does a 5xx / network
      * error.
      */
-    async sendRichChunk(chatId, chunk, messageThreadId, replyToMessageId) {
+    async sendRichChunk(chatId, chunk, options) {
+        const { messageThreadId, replyToMessageId } = options;
         try {
-            return await this.sendRichMessage(chatId, chunk, messageThreadId, replyToMessageId);
+            const sent = await this.sendRichMessage(chatId, chunk, messageThreadId, replyToMessageId);
+            options.onMessageSent?.();
+            return sent;
         }
         catch (err) {
             if (readErrorStatus(err) !== 400)
                 throw err;
             if (replyToMessageId === undefined) {
-                return await this.sendPlainFallback(chatId, chunk, { messageThreadId, cause: err });
+                return await this.sendPlainFallback(chatId, chunk, {
+                    messageThreadId,
+                    cause: err,
+                    ...(options.flattenFooter === true ? { flattenFooter: true } : {}),
+                    ...(options.onMessageSent ? { onMessageSent: options.onMessageSent } : {}),
+                });
             }
             // `sendRichMessage` is not a documented Bot API method, so it may refuse
             // `reply_parameters`. A 400 creates no message, so retrying the same rich
@@ -179,6 +243,7 @@ export class TelegramSender {
             // also fails do we degrade to plain text (which does support the quote).
             try {
                 const sent = await this.sendRichMessage(chatId, chunk, messageThreadId);
+                options.onMessageSent?.();
                 logger.warn({
                     chatId,
                     textLength: chunk.length,
@@ -195,6 +260,8 @@ export class TelegramSender {
                     messageThreadId,
                     cause: retryErr,
                     replyToMessageId,
+                    ...(options.flattenFooter === true ? { flattenFooter: true } : {}),
+                    ...(options.onMessageSent ? { onMessageSent: options.onMessageSent } : {}),
                 });
             }
         }
@@ -227,7 +294,10 @@ export class TelegramSender {
      * without the message body — only sizes and Telegram's own error text.
      */
     async sendPlainFallback(chatId, chunk, options) {
-        const plainChunks = splitTelegramText(chunk, TELEGRAM_PLAIN_TEXT_LIMIT);
+        // The final-reply path passes the chunk through untouched, exactly as it
+        // did before notifications existed; only a notification body is rewritten.
+        const plain = options.flattenFooter === true ? flattenTelegramFooter(chunk) : chunk;
+        const plainChunks = splitTelegramText(plain, TELEGRAM_PLAIN_TEXT_LIMIT);
         logger.warn({
             chatId,
             textLength: chunk.length,
@@ -252,6 +322,7 @@ export class TelegramSender {
                         : {}),
                     ...(anchor !== undefined ? { replyToMessageId: anchor } : {}),
                 })) ?? last;
+            options.onMessageSent?.();
         }
         return last;
     }
@@ -275,7 +346,6 @@ export class TelegramSender {
             await this.assertOk(response, 'answerCallbackQuery');
         }, this.retry);
     }
-    /** Edit a previously sent text message and, optionally, replace its keyboard. */
     async editMessageText(chatId, messageId, text, replyMarkup) {
         await withRetry(async () => {
             const body = { chat_id: chatId, message_id: messageId, text };
@@ -405,8 +475,26 @@ export class TelegramSender {
             error.telegramDescription = detail.description;
         if (detail.errorCode !== undefined)
             error.telegramErrorCode = detail.errorCode;
+        error.httpStatus = response.status;
+        const retryAfter = detail.retryAfterSeconds ?? readRetryAfterHeader(response);
+        if (retryAfter !== undefined)
+            error.retryAfterSeconds = retryAfter;
         throw error;
     }
+}
+/** `parameters.retry_after` in whole seconds, when Telegram asked the bot to wait. */
+function readTelegramRetryAfter(json) {
+    const parameters = isRecord(json) && isRecord(json.parameters) ? json.parameters : undefined;
+    const raw = parameters?.retry_after;
+    return typeof raw === 'number' && Number.isFinite(raw) && raw > 0 ? Math.ceil(raw) : undefined;
+}
+/** Positive whole seconds from a Retry-After header, when the platform sent one. */
+function readRetryAfterHeader(response) {
+    const raw = response.headers?.get?.('retry-after') ?? undefined;
+    if (!raw)
+        return undefined;
+    const seconds = Number(raw.trim());
+    return Number.isInteger(seconds) && seconds > 0 ? seconds : undefined;
 }
 /** Attach an HTTP `status` to an error so `withRetry` can classify it. */
 function withStatus(err, status) {
@@ -433,6 +521,7 @@ async function readTelegramErrorDetail(response) {
     const json = (await settleOrUndefined(response.json()));
     if (!isRecord(json))
         return {};
+    const retryAfter = readTelegramRetryAfter(json);
     const description = typeof json.description === 'string' && json.description ? json.description : undefined;
     const errorCode = typeof json.error_code === 'number' && Number.isFinite(json.error_code)
         ? json.error_code
@@ -440,6 +529,7 @@ async function readTelegramErrorDetail(response) {
     return {
         ...(description !== undefined ? { description } : {}),
         ...(errorCode !== undefined ? { errorCode } : {}),
+        ...(retryAfter !== undefined ? { retryAfterSeconds: retryAfter } : {}),
     };
 }
 /**

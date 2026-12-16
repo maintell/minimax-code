@@ -1,8 +1,3 @@
-/**
- * Browser Controller
- * 控制嵌入式浏览器窗口的核心模块
- * 作为方法入口，调用 BrowserActions 子模块
- */
 import path from "node:path";
 import { cloneBrowserDevicePreviewState } from "@mavis/shared/browser-device-preview";
 import { MINIAPP_SURFACE_ID_ARGUMENT_PREFIX } from "@mavis/shared/miniapp-surface";
@@ -97,9 +92,6 @@ export class BrowserController {
         });
         this.browserActions.setAgentCursor?.(this.agentCursorController);
     }
-    /**
-     * 获取 WebContents
-     */
     get webContents() {
         const wc = this.guestView?.webContents;
         if (!wc || wc.isDestroyed?.())
@@ -170,13 +162,11 @@ export class BrowserController {
             else {
                 await contents.loadURL('about:blank');
             }
-            // 默认静音
             contents.setAudioMuted(true);
             // A guest is usable once attached; the host applies its layout when it
             // can. Coordinate-dependent actions still wait for their own layout.
             // The registry already reports a layout timeout.
             void this.syncWebviewLayout().catch(() => undefined);
-            // 设置事件监听
             this.setupEventListeners(options.onOpenTab, partition);
             const initialization = {
                 mode: options.devicePreviewMode ?? 'responsive',
@@ -207,9 +197,6 @@ export class BrowserController {
         await this.initializeSubModules(this.deferredInitialization.mode, this.deferredInitialization.previewState);
         this.deferredInitialization = null;
     }
-    /**
-     * 初始化子模块
-     */
     async initializeSubModules(devicePreviewMode, previewState) {
         const wc = this.webContents;
         if (!wc)
@@ -232,9 +219,6 @@ export class BrowserController {
         // DOM / Console / Network 属于可选诊断能力，不阻塞 Browser Tab 创建。
         this.browserActions.startDOMListener();
     }
-    /**
-     * 销毁浏览器视图
-     */
     destroy() {
         try {
             this.guestCreation?.abort();
@@ -254,16 +238,12 @@ export class BrowserController {
             this.devicePreviewController.reset();
             this.deferredInitialization = null;
             this.previewLayout = null;
-            // 停止 DOM 监听
             this.browserActions.stopDOMListener();
-            // 断开 CDP（通过 BrowserActions）
             const cdpHelper = this.browserActions.getCDPHelper();
             if (cdpHelper) {
                 cdpHelper.detach();
             }
-            // 清空元素映射
             this.browserActions.getElementMapManager().clear();
-            // 清空 Browser Actions 的引用
             this.browserActions.setWebContents(null);
             return { success: true };
         }
@@ -271,9 +251,6 @@ export class BrowserController {
             return { success: false, error: String(error) };
         }
     }
-    /**
-     * 更新边界
-     */
     setBounds(bounds, previewLayout) {
         if (!this.guestView)
             return Promise.resolve();
@@ -312,9 +289,6 @@ export class BrowserController {
         this.parentWindow = parentWindow;
         this.backgroundPresentation = false;
     }
-    /**
-     * 设置缩放因子
-     */
     async setZoomFactor(factor) {
         const wc = this.webContents;
         if (!wc) {
@@ -337,9 +311,6 @@ export class BrowserController {
             return { success: false, error: String(error) };
         }
     }
-    /**
-     * 获取缩放因子
-     */
     getZoomFactor() {
         return this.webContents?.getZoomFactor() || 1;
     }
@@ -387,9 +358,6 @@ export class BrowserController {
     setOnRequestPageReload(callback) {
         this.onRequestPageReload = callback;
     }
-    /**
-     * 获取当前状态
-     */
     getState() {
         const wc = this.webContents;
         return {
@@ -408,9 +376,6 @@ export class BrowserController {
     isOffscreen() {
         return this.bounds.x < 0 || this.bounds.y < 0;
     }
-    /**
-     * 获取 ElementMapManager 实例
-     */
     getElementMapManager() {
         return this.browserActions.getElementMapManager();
     }
@@ -476,6 +441,32 @@ export class BrowserController {
             width: Math.max(1, Math.round(logicalSize.width * preset.viewport.deviceScaleFactor)),
             height: Math.max(1, Math.round(logicalSize.height * preset.viewport.deviceScaleFactor)),
         };
+    }
+    getCaptureCssSize(params) {
+        if (params.scope === 'fullPage')
+            return undefined;
+        if (params.scope === 'clip' && params.clip) {
+            const width = Number(params.clip.width);
+            const height = Number(params.clip.height);
+            if (Number.isFinite(width) && width > 0 && Number.isFinite(height) && height > 0) {
+                return { width: Math.max(1, Math.round(width)), height: Math.max(1, Math.round(height)) };
+            }
+        }
+        const preset = this.devicePreviewController.getPreset();
+        if (preset) {
+            return {
+                width: Math.max(1, Math.round(preset.viewport.width)),
+                height: Math.max(1, Math.round(preset.viewport.height)),
+            };
+        }
+        if (this.bounds.width > 0 && this.bounds.height > 0) {
+            const zoom = this.getZoomFactor() || 1;
+            return {
+                width: Math.max(1, Math.round(this.bounds.width / zoom)),
+                height: Math.max(1, Math.round(this.bounds.height / zoom)),
+            };
+        }
+        return undefined;
     }
     configureAgentCursor(options) {
         this.agentCursorEnabled = options.isEnabled ?? (() => true);
@@ -736,9 +727,6 @@ export class BrowserController {
     async updateElementMapAfterAction(options) {
         return this.browserActions.updateElementMapAfterAction(options);
     }
-    /**
-     * 安全发送消息到父窗口
-     */
     safeSendToParent(channel, data) {
         const parentWindow = this.parentWindow;
         if (!parentWindow || parentWindow.isDestroyed() || !('webContents' in parentWindow))
@@ -748,9 +736,6 @@ export class BrowserController {
             return;
         parentWebContents.send(channel, data);
     }
-    /**
-     * 设置事件监听
-     */
     setupEventListeners(onOpenTab, partition = EMBEDDED_BROWSER_PARTITION) {
         const wc = this.webContents;
         if (!wc || wc?.isDestroyed?.()) {
@@ -788,7 +773,6 @@ export class BrowserController {
             // own window, whose close handler closes the page.
             isDetached ? { ...overrides, 'workspacePanel.closeCurrentTab': null } : overrides);
         });
-        // 拦截新窗口打开请求
         wc.setWindowOpenHandler(({ url, features }) => {
             if (wc.isDestroyed()) {
                 return { action: 'deny' };
@@ -825,9 +809,6 @@ export class BrowserController {
             return { action: 'deny' };
         });
     }
-    // ============================================
-    // 导航操作（委托给 BrowserActions）
-    // ============================================
     async loadForPresentation(params, options) {
         return this.browserActions.loadForPresentation(params, options);
     }
@@ -843,13 +824,8 @@ export class BrowserController {
     async reload() {
         return this.browserActions.reload();
     }
-    // ============================================
-    // 交互操作（委托给 BrowserActions）
-    // ============================================
     async click(params) {
         const result = await this.browserActions.click(params);
-        // 点击后可能需要更新元素映射
-        // 这里可以根据需要添加自动更新逻辑
         return result;
     }
     async type(params, options = {}) {
@@ -860,7 +836,6 @@ export class BrowserController {
     }
     async scroll(params) {
         const result = await this.browserActions.scroll(params);
-        // 滚动后元素位置可能变化，可以考虑更新元素映射
         return result;
     }
     async hover(params) {
@@ -875,9 +850,6 @@ export class BrowserController {
     async selectOption(params) {
         return this.browserActions.selectOption(params);
     }
-    // ============================================
-    // 获取信息（委托给 BrowserActions）
-    // ============================================
     /**
      * 截图
      * 使用 CDP Page.captureScreenshot，支持窗口最小化/不可见时截图
@@ -895,15 +867,9 @@ export class BrowserController {
     async getDOM(params = {}) {
         return this.browserActions.getDOM(params);
     }
-    /**
-     * 将 HTML 文件转换为 Markdown
-     */
     async htmlToMarkdown(params) {
         return this.browserActions.htmlToMarkdown(params);
     }
-    // ============================================
-    // 高级操作（委托给 BrowserActions）
-    // ============================================
     async waitFor(params) {
         return this.browserActions.waitFor(params);
     }
@@ -926,13 +892,6 @@ export class BrowserController {
             };
         }
     }
-    // ============================================
-    // 配置方法
-    // ============================================
-    /**
-     * 设置 ElementMap 缓存目录
-     * @param dir 缓存目录路径
-     */
     async setElementMapCacheDir(dir) {
         try {
             this.browserActions.getElementMapManager().setCacheDir(dir);
@@ -945,19 +904,12 @@ export class BrowserController {
             };
         }
     }
-    // ============================================
-    // 工具方法
-    // ============================================
     sleep(ms) {
         return new Promise((resolve) => setTimeout(resolve, ms));
     }
 }
 
-// 全局实例
 let browserController = null;
-/**
- * 获取或创建 BrowserController 实例
- */
 export function getBrowserController() {
     if (!browserController) {
         browserController = new BrowserController();

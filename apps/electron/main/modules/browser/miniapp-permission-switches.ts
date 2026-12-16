@@ -9,7 +9,7 @@ export function createUtilityMiniAppPermissionSwitches() {
     };
     const enabledPermissions = async (pluginId) => {
         const list = await readList(pluginId);
-        return new Set(list?.items.filter((item) => item.enabled).map((item) => item.id));
+        return new Set(list?.items.filter((item) => item.state !== 'deny').map((item) => item.id));
     };
     return {
         enabledPermissions,
@@ -18,7 +18,9 @@ export function createUtilityMiniAppPermissionSwitches() {
             if (!list)
                 throw new Error(PERMISSIONS_UNAVAILABLE);
             const item = list.items.find((candidate) => candidate.id === permission);
-            return item ? { declared: true, enabled: item.enabled } : { declared: false, enabled: false };
+            return item
+                ? { declared: true, enabled: item.state !== 'deny' }
+                : { declared: false, enabled: false };
         },
         async isEnabled(pluginId, permission) {
             try {

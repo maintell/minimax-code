@@ -6,7 +6,7 @@ import { getEmbeddedBrowserManager } from "../modules/browser/embedded-browser-m
 import { panelClosedUtilityMiniAppAgent, runUtilityMiniAppAgent, answerUtilityMiniAppAgent, replyUtilityMiniAppAgent, observeUtilityMiniAppAgent, listUtilityMiniAppAgentSessions, getUtilityMiniAppAgentSession, openUtilityMiniAppAgent, panelOpenedUtilityMiniAppAgent } from "../modules/local-runtime/utility";
 import { getCategoryLogger } from "../utils/logger";
 import { setupMiniAppAgentCatalogIPC } from "./miniAppAgentCatalog.ipc.js";
-import { captureTabCaller, failure, toFailure } from "./miniAppAgentIpcSupport.js";
+import { captureTabCaller, failure, toFailure, untilPageEnds } from "./miniAppAgentIpcSupport.js";
 import { trustedHost } from "./miniAppComposer.ipc.js";
 /** How long Main waits for the Host renderer to report whether it showed the session tab. */
 const OPEN_SESSION_REPLY_TIMEOUT_MS = 10000;
@@ -291,7 +291,7 @@ export function setupMiniAppAgentIPC() {
         if (!caller)
             return failure('not_permitted');
         try {
-            const { sessions } = await listUtilityMiniAppAgentSessions({ caller });
+            const { sessions } = await untilPageEnds(manager, event.sender, (signal) => listUtilityMiniAppAgentSessions({ caller }, { signal }));
             return { ok: true, sessions };
         }
         catch (error) {
@@ -306,7 +306,7 @@ export function setupMiniAppAgentIPC() {
         if (!caller)
             return failure('not_permitted');
         try {
-            const session = await getUtilityMiniAppAgentSession({ caller, ...request });
+            const session = await untilPageEnds(manager, event.sender, (signal) => getUtilityMiniAppAgentSession({ caller, ...request }, { signal }));
             return session ? { ok: true, session } : { ok: true };
         }
         catch (error) {
@@ -334,7 +334,7 @@ export function setupMiniAppAgentIPC() {
         };
         let opened;
         try {
-            opened = await openUtilityMiniAppAgent({ caller, sessionId: request.sessionId });
+            opened = await untilPageEnds(manager, event.sender, (signal) => openUtilityMiniAppAgent({ caller, sessionId: request.sessionId }, { signal }));
         }
         catch (error) {
             return toFailure(error, { pluginId: caller.pluginId, method: 'agent.open' });

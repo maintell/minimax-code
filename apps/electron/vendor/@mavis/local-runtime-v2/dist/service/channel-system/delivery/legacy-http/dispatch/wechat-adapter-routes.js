@@ -9,6 +9,7 @@
  * resolves attachments via the adapter's `downloadAttachmentToLocal`,
  * matching the multimodal coverage of the legacy `wechat.handleEvent` path.
  */
+import { formatAttachmentPlaceholder } from '../../receipt-locale.js';
 import { json, readFirstString } from '../http-helpers.js';
 import { parseIlinkJson } from '../../../transport/wechat/sdk/ilink-wire.js';
 import { wechatClientId } from '../../../transport/wechat/wechat-store.js';
@@ -110,17 +111,9 @@ async function downloadAttachmentsForUnifiedInbound(adapter, envelope) {
     return out;
 }
 function ensureUnifiedInboundText(text, refs) {
-    if (text.trim())
-        return text;
-    if (!refs || refs.length === 0)
+    if (text.trim() || !refs || refs.length === 0)
         return text;
     const primary = refs[0];
-    if (primary.type === 'image')
-        return '[图片]';
-    if (primary.type === 'audio')
-        return '[语音]';
-    if (primary.type === 'video')
-        return '[视频]';
-    return `[文件] ${primary.name ?? primary.key ?? ''}`.trim();
+    return formatAttachmentPlaceholder(primary.type, { name: primary.name ?? primary.key });
 }
 //# sourceMappingURL=wechat-adapter-routes.js.map

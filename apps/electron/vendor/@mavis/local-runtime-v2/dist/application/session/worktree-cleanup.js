@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { isAbsolute, relative } from 'node:path';
 import { settleInBackground } from '../../service/plugin-system/index.js';
-import { canonicalWorktreePath, clearWorktreeCleanupMarker, deleteWorktreeSnapshotRef, listCleanupRepositoryWorktrees, markWorktreeCleanup, releaseWorktreeSnapshot, removeWorktreeForCleanup, restoreCleanedWorktree, snapshotWorktreeForCleanup, WORKTREE_SNAPSHOT_MISSING_MESSAGE, worktreeCheckoutPresent, worktreeCreatedAtMs, worktreeMatchesSnapshot, } from '../../service/workspace/index.js';
+import { canonicalWorktreePath, clearWorktreeCleanupMarker, deleteWorktreeSnapshotRef, inspectCleanWorktreeActivityMs, listCleanupRepositoryWorktrees, markWorktreeCleanup, releaseWorktreeSnapshot, removeCleanWorktreeForCleanup, removeWorktreeForCleanup, resolveManagedWorktreeParent, restoreCleanedWorktree, snapshotWorktreeForCleanup, WORKTREE_SNAPSHOT_MISSING_MESSAGE, worktreeCheckoutPresent, worktreeCreatedAtMs, worktreeMatchesSnapshot, } from '../../service/workspace/index.js';
 /** Enabling cleanup never deletes anything during the first five days. */
 const WORKTREE_CLEANUP_GRACE_MS = 5 * 24 * 60 * 60 * 1000;
 /**
@@ -16,26 +16,38 @@ const DEFAULT_STARTUP_DELAY_MS = 60_000;
  * @internal Exported only for focused tests.
  */
 export const WORKTREE_SNAPSHOT_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
+function isCleanOwnerlessCandidate(candidate) {
+    return candidate.owners.length === 0 && candidate.lastActiveAtMs !== undefined;
+}
+function isAlwaysKeptCandidate(candidate) {
+    return (candidate.locked ||
+        candidate.createdAtMs === undefined ||
+        (candidate.owners.length === 0 && !isCleanOwnerlessCandidate(candidate)) ||
+        candidate.owners.some((owner) => owner.busy || owner.pinned));
+}
+function isArchivedCandidate(candidate) {
+    return candidate.owners.length > 0 && candidate.owners.every((owner) => owner.archived);
+}
 /**
  * Chooses worktrees to clean. Locked worktrees and those owned by a running or
  * pinned Session are always kept. Worktrees whose every owner is archived are
- * cleaned without using the quota. Every worktree, archived or not, is
- * protected while created or used within the last hour, unless one of its
- * owners was archived just now (an explicit signal). The keepCount most
- * recently active unprotected ones are kept. During the grace period only the
+ * cleaned without using the quota. Clean ownerless worktrees under
+ * `.worktrees/` join the active pool by last Git/filesystem activity. Every
+ * worktree, archived or not, is protected while created or used within the last
+ * hour, unless one of its owners was archived just now (an explicit signal).
+ * The keepCount most recently active idle ones are kept; running and recently
+ * active worktrees stay outside that quota. During the grace period only the
  * worktrees of Sessions archived just now are cleaned.
  * @internal Exported only for focused tests.
  */
 export function selectWorktreesToClean(candidates, policy) {
-    const alwaysKept = (candidate) => candidate.locked ||
-        candidate.createdAtMs === undefined ||
-        candidate.owners.length === 0 ||
-        candidate.owners.some((owner) => owner.busy || owner.pinned);
     const recentlyUsed = (candidate) => policy.nowMs - (candidate.createdAtMs ?? policy.nowMs) < WORKTREE_CLEANUP_MIN_IDLE_MS ||
+        (candidate.lastActiveAtMs !== undefined &&
+            policy.nowMs - candidate.lastActiveAtMs < WORKTREE_CLEANUP_MIN_IDLE_MS) ||
         candidate.owners.some((owner) => policy.nowMs - owner.updatedAtMs < WORKTREE_CLEANUP_MIN_IDLE_MS);
     const archivedNow = (candidate) => candidate.owners.some((owner) => policy.archivedNow.has(owner.sessionId));
-    const eligible = candidates.filter((candidate) => !alwaysKept(candidate));
-    const archived = eligible.filter((candidate) => candidate.owners.every((owner) => owner.archived));
+    const eligible = candidates.filter((candidate) => !isAlwaysKeptCandidate(candidate));
+    const archived = eligible.filter(isArchivedCandidate);
     const removable = eligible.filter((candidate) => !archived.includes(candidate) && !recentlyUsed(candidate));
     const selected = archived
         .filter((candidate) => policy.withinGrace
@@ -44,9 +56,25 @@ export function selectWorktreesToClean(candidates, policy) {
         .map((candidate) => candidate.path);
     if (policy.withinGrace)
         return selected;
-    const lastActivity = (candidate) => Math.max(...candidate.owners.map((owner) => owner.updatedAtMs));
+    const lastActivity = (candidate) => candidate.owners.length > 0
+        ? Math.max(...candidate.owners.map((owner) => owner.updatedAtMs))
+        : (candidate.lastActiveAtMs ?? 0);
     const active = [...removable].sort((left, right) => lastActivity(right) - lastActivity(left));
     return [...selected, ...active.slice(policy.keepCount).map((candidate) => candidate.path)];
+}
+function nextIdleSweepAtMs(input) {
+    const { candidates, selected, keepCount, selectionNowMs } = input;
+    const eligible = candidates.filter((candidate) => !isAlwaysKeptCandidate(candidate));
+    const readyAt = (candidate) => Math.max(candidate.createdAtMs ?? 0, candidate.lastActiveAtMs ?? 0, ...candidate.owners.map((owner) => owner.updatedAtMs)) + WORKTREE_CLEANUP_MIN_IDLE_MS;
+    const activeEligible = eligible.filter((candidate) => !isArchivedCandidate(candidate));
+    const dueArchived = eligible.filter((candidate) => isArchivedCandidate(candidate) &&
+        !selected.has(candidate.path) &&
+        readyAt(candidate) > selectionNowMs);
+    const dueActive = activeEligible.length > keepCount
+        ? activeEligible.filter((candidate) => readyAt(candidate) > selectionNowMs)
+        : [];
+    const due = [...dueArchived, ...dueActive].map(readyAt);
+    return due.length > 0 ? Math.min(...due) : undefined;
 }
 /**
  * Automatic worktree cleanup. Every operation runs in one background queue:
@@ -58,6 +86,7 @@ export class WorktreeCleanupService {
     pendingSweep;
     abort = new AbortController();
     startupTimer;
+    idleTimer;
     unsubscribeConfig;
     closed = false;
     constructor(options) {
@@ -69,8 +98,11 @@ export class WorktreeCleanupService {
         this.background(() => this.reconcile(), 'reconcile');
         this.unsubscribeConfig = this.options.subscribeConfigChanges?.(() => {
             // Applied at once rather than queued, so a sweep already waiting sees the new grace period.
-            if (!this.closed)
-                this.syncGracePeriod();
+            if (this.closed)
+                return;
+            this.syncGracePeriod();
+            if (this.options.config().enabled)
+                this.request();
         });
         this.startupTimer = setTimeout(() => this.request(), this.options.startupDelayMs ?? DEFAULT_STARTUP_DELAY_MS);
         this.startupTimer.unref?.();
@@ -89,6 +121,8 @@ export class WorktreeCleanupService {
         }
         else if (fact.kind === 'deleted') {
             this.background(() => this.forgetSession(fact.sessionId), 'forget');
+            if (this.options.config().enabled)
+                this.request();
         }
     }
     /** Queues one sweep; requests arriving before it starts are merged into it. */
@@ -114,9 +148,27 @@ export class WorktreeCleanupService {
         this.closed = true;
         if (this.startupTimer)
             clearTimeout(this.startupTimer);
+        this.clearIdleTimer();
         this.unsubscribeConfig?.();
         this.abort.abort();
         await this.tail;
+    }
+    clearIdleTimer() {
+        if (!this.idleTimer)
+            return;
+        clearTimeout(this.idleTimer);
+        this.idleTimer = undefined;
+    }
+    scheduleIdleSweep(dueAtMs) {
+        this.clearIdleTimer();
+        if (this.closed)
+            return;
+        const delayMs = Math.max(1_000, dueAtMs - this.options.nowMs());
+        this.idleTimer = setTimeout(() => {
+            this.idleTimer = undefined;
+            this.request();
+        }, delayMs);
+        this.idleTimer.unref?.();
     }
     background(task, operation) {
         settleInBackground(this.runInBackground(task, operation));
@@ -153,6 +205,7 @@ export class WorktreeCleanupService {
         }
     }
     async sweep(archivedNow) {
+        this.clearIdleTimer();
         // Retention applies even while cleanup is turned off.
         await this.expireSnapshots();
         const config = this.options.config();
@@ -171,6 +224,10 @@ export class WorktreeCleanupService {
             withinGrace,
             archivedNow,
         }));
+        await this.removeSelectedCandidates(candidates, selected, config.keepCount);
+        this.scheduleNextSweepIfNeeded({ candidates, selected, withinGrace, selectionNowMs: nowMs });
+    }
+    async removeSelectedCandidates(candidates, selected, initialKeepCount) {
         for (const candidate of candidates) {
             if (this.abort.signal.aborted)
                 return;
@@ -178,43 +235,125 @@ export class WorktreeCleanupService {
                 continue;
             // Settings changed while earlier worktrees were removed: the selection no longer holds.
             const current = this.options.config();
-            if (!current.enabled || current.keepCount > config.keepCount)
+            if (!current.enabled || current.keepCount > initialKeepCount)
                 return;
             await this.cleanWorktree(candidate);
         }
     }
+    scheduleNextSweepIfNeeded(input) {
+        const { candidates, selected, withinGrace, selectionNowMs } = input;
+        if (this.closed || this.abort.signal.aborted || withinGrace)
+            return;
+        const latest = this.options.config();
+        if (!latest.enabled)
+            return;
+        const dueAtMs = nextIdleSweepAtMs({
+            candidates,
+            selected,
+            keepCount: latest.keepCount,
+            selectionNowMs,
+        });
+        if (dueAtMs !== undefined)
+            this.scheduleIdleSweep(dueAtMs);
+    }
     async collectCandidates() {
-        const sessions = await this.options.sessions.list();
-        const byId = new Map(sessions.map((session) => [session.sessionId, session]));
+        const [sessions, projectDirs] = await Promise.all([
+            this.options.sessions.list(),
+            this.readProjectDirs(),
+        ]);
+        const [located, projectRoots] = await Promise.all([
+            locateLiveSessions(sessions),
+            canonicalPaths(projectDirs),
+        ]);
+        const repositories = await discoverCleanupRepositories([
+            ...located.map((entry) => entry.path),
+            ...sessions.flatMap((session) => session.runLocation?.parentRepoDir ? [session.runLocation.parentRepoDir] : []),
+            ...projectRoots,
+        ]);
+        const allKnownEntries = [
+            ...repositories.flatMap((repository) => repository.entries),
+            ...located.filter((item) => item.mode !== 'current'),
+        ];
+        const existingRecords = this.options.records.list();
         const candidates = [];
-        const usages = await collectWorktreeUsages(sessions);
-        for (const usage of usages) {
+        for (const repository of repositories) {
             if (this.abort.signal.aborted)
                 break;
-            if (!usage.createdByMCode)
-                continue;
-            const repository = await listCleanupRepositoryWorktrees(usage.path);
-            const entry = repository?.entries.find((candidate) => candidate.path === usage.path);
-            if (!repository || !entry || entry.isMain)
-                continue;
-            if (usages.some((other) => isNestedPath(usage.path, other.path)))
-                continue;
-            if (nestsWorktree(usage.path, repository.entries, this.options.records.list()))
-                continue;
-            const owners = usage.ownerIds.flatMap((id) => {
-                const session = byId.get(id);
-                return session ? [this.owner(session)] : [];
+            const repoCandidates = await this.collectRepositoryCandidates({
+                repository,
+                located,
+                allKnownEntries,
+                existingRecords,
+                projectRoots,
             });
-            candidates.push({
-                path: usage.path,
-                ownerDirs: usage.ownerDirs,
-                mainRoot: repository.mainRoot,
-                locked: entry.isLocked,
-                createdAtMs: await worktreeCreatedAtMs(usage.path),
-                owners: await Promise.all(owners),
-            });
+            candidates.push(...repoCandidates);
         }
         return candidates;
+    }
+    async collectRepositoryCandidates(input) {
+        const managedParent = await resolveManagedWorktreeParent(input.repository.mainRoot);
+        const candidates = [];
+        for (const entry of input.repository.entries) {
+            if (this.abort.signal.aborted)
+                break;
+            const target = await this.candidateForEntry({ ...input, managedParent, entry });
+            if (target)
+                candidates.push(target);
+        }
+        return candidates;
+    }
+    async candidateForEntry(input) {
+        const { repository, managedParent, entry, located, allKnownEntries, existingRecords, projectRoots, } = input;
+        if (entry.isMain ||
+            holdsProjectRoot(entry.path, projectRoots) ||
+            nestsWorktree(entry.path, allKnownEntries, existingRecords)) {
+            return undefined;
+        }
+        const within = located.filter((item) => isWithin(entry.path, item.path));
+        const inManagedDir = managedParent !== undefined && isNestedPath(managedParent, entry.path);
+        if (within.length > 0) {
+            return this.ownedCandidateForEntry(repository.mainRoot, entry, within, inManagedDir);
+        }
+        return inManagedDir
+            ? this.ownerlessCandidateForEntry(repository.mainRoot, entry, existingRecords)
+            : undefined;
+    }
+    async ownedCandidateForEntry(mainRoot, entry, within, inManagedDir) {
+        const createdByMCode = within.some((item) => item.mode === 'new-worktree' && item.path === entry.path);
+        if (!createdByMCode && !inManagedDir)
+            return undefined;
+        const uniqueSessions = new Map(within.map((item) => [item.session.sessionId, item.session]));
+        return {
+            path: entry.path,
+            ownerDirs: [...new Set(within.map((item) => item.dir))],
+            mainRoot,
+            locked: entry.isLocked,
+            createdAtMs: await worktreeCreatedAtMs(entry.path),
+            owners: await Promise.all([...uniqueSessions.values()].map((session) => this.owner(session))),
+        };
+    }
+    async ownerlessCandidateForEntry(mainRoot, entry, existingRecords) {
+        if (entry.isLocked || existingRecords.some((record) => record.worktreeDir === entry.path)) {
+            return undefined;
+        }
+        const createdAtMs = await worktreeCreatedAtMs(entry.path);
+        if (createdAtMs === undefined)
+            return undefined;
+        const lastActiveAtMs = await inspectCleanWorktreeActivityMs(entry.path, this.abort.signal);
+        if (lastActiveAtMs === undefined)
+            return undefined;
+        return {
+            path: entry.path,
+            ownerDirs: [],
+            mainRoot,
+            locked: false,
+            createdAtMs,
+            lastActiveAtMs,
+            owners: [],
+        };
+    }
+    async readProjectDirs() {
+        return this.options.listProjectDirs ? this.options.listProjectDirs() : [];
     }
     async owner(session) {
         const [pinned, pendingWork] = await Promise.all([
@@ -244,6 +383,10 @@ export class WorktreeCleanupService {
         }
     }
     async cleanWorktree(candidate) {
+        if (candidate.owners.length === 0) {
+            await this.cleanOwnerlessWorktree(candidate);
+            return;
+        }
         if (!(await this.unprotectedOwners(candidate)))
             return;
         const id = randomUUID();
@@ -252,6 +395,75 @@ export class WorktreeCleanupService {
         }
         finally {
             await releaseWorktreeSnapshot(id);
+        }
+    }
+    async cleanOwnerlessWorktree(candidate) {
+        if (!(await this.canRemoveOwnerlessWorktree(candidate)))
+            return;
+        const removed = await removeCleanWorktreeForCleanup(candidate.mainRoot, candidate.path, this.abort.signal);
+        if (!removed.ok) {
+            this.options.logger?.warn({ worktree: candidate.path, error: removed.error }, 'worktree cleanup could not remove the worktree');
+            return;
+        }
+        this.options.logger?.info({ worktree: candidate.path }, 'worktree cleaned');
+    }
+    async isRegisteredProjectRoot(worktreePath) {
+        try {
+            const projectRoots = await canonicalPaths(await this.readProjectDirs());
+            return holdsProjectRoot(worktreePath, projectRoots);
+        }
+        catch (error) {
+            this.options.logger?.warn({ worktree: worktreePath, error: describe(error) }, 'worktree cleanup could not read project directories; keeping the worktree');
+            return true;
+        }
+    }
+    async hasIntactUnnestedWorktree(worktreeDir) {
+        const [repository, sessions, projectDirs] = await Promise.all([
+            listCleanupRepositoryWorktrees(worktreeDir),
+            this.options.sessions.list(),
+            this.readProjectDirs(),
+        ]);
+        if (!repository)
+            return false;
+        const located = await locateLiveSessions(sessions);
+        const repositories = await discoverCleanupRepositories([
+            worktreeDir,
+            ...located.map((entry) => entry.path),
+            ...sessions.flatMap((session) => session.runLocation?.parentRepoDir ? [session.runLocation.parentRepoDir] : []),
+            ...projectDirs,
+        ]);
+        const allKnownEntries = [
+            ...repositories.flatMap((item) => item.entries),
+            ...located.filter((item) => item.mode !== 'current'),
+        ];
+        return !nestsWorktree(worktreeDir, allKnownEntries, this.options.records.list());
+    }
+    async canRemoveOwnerlessWorktree(candidate) {
+        if (!this.options.config().enabled)
+            return false;
+        const [sessions, isProjectRoot] = await Promise.all([
+            this.options.sessions.list(),
+            this.isRegisteredProjectRoot(candidate.path),
+        ]);
+        if (isProjectRoot)
+            return false;
+        for (const { path } of await locateLiveSessions(sessions)) {
+            if (isWithin(candidate.path, path))
+                return false;
+        }
+        const lastActiveAtMs = await inspectCleanWorktreeActivityMs(candidate.path, this.abort.signal);
+        if (lastActiveAtMs === undefined) {
+            this.skipped(candidate, 'dirty_or_unmanaged');
+            return false;
+        }
+        if (this.options.nowMs() - lastActiveAtMs < WORKTREE_CLEANUP_MIN_IDLE_MS)
+            return false;
+        try {
+            return await this.hasIntactUnnestedWorktree(candidate.path);
+        }
+        catch (error) {
+            this.options.logger?.warn({ worktree: candidate.path, error: describe(error) }, 'worktree cleanup could not verify nested worktrees; keeping the worktree');
+            return false;
         }
     }
     async snapshotAndRemove(candidate, id) {
@@ -295,9 +507,7 @@ export class WorktreeCleanupService {
             if (!(await worktreeMatchesSnapshot(record.worktreeDir, record.id, snapshot, this.abort.signal))) {
                 return false;
             }
-            const repository = await listCleanupRepositoryWorktrees(record.worktreeDir);
-            return (repository !== undefined &&
-                !nestsWorktree(record.worktreeDir, repository.entries, this.options.records.list()));
+            return await this.hasIntactUnnestedWorktree(record.worktreeDir);
         }
         catch (error) {
             await this.abandonCleanup(record);
@@ -331,7 +541,12 @@ export class WorktreeCleanupService {
     async unprotectedOwners(candidate, marked = []) {
         if (!this.options.config().enabled)
             return undefined;
-        const sessions = await this.options.sessions.list();
+        const [sessions, isProjectRoot] = await Promise.all([
+            this.options.sessions.list(),
+            this.isRegisteredProjectRoot(candidate.path),
+        ]);
+        if (isProjectRoot)
+            return undefined;
         // Sessions marked by this cleanup no longer count as live users, so keep them by id.
         const ids = new Set([...candidate.owners.map((owner) => owner.sessionId), ...marked]);
         for (const { session, path } of await locateLiveSessions(sessions)) {
@@ -607,34 +822,26 @@ async function locateLiveSessions(sessions) {
     }
     return live.map((entry) => ({ ...entry, path: canonical.get(entry.dir) ?? entry.dir }));
 }
-/** Groups live Sessions by the worktree they run in. */
-async function collectWorktreeUsages(sessions) {
-    const located = await locateLiveSessions(sessions);
-    const usages = new Map();
-    const addOwner = (usage, sessionId, dir) => {
-        if (!usage.ownerIds.includes(sessionId))
-            usage.ownerIds.push(sessionId);
-        if (!usage.ownerDirs.includes(dir))
-            usage.ownerDirs.push(dir);
-    };
-    for (const { session, mode, dir, path } of located) {
-        if (mode === 'current')
+/** Lists each repository once across Session paths and known Project directories. */
+async function discoverCleanupRepositories(probePaths) {
+    const repositories = new Map();
+    const coveredPaths = new Set();
+    for (const rawPath of new Set(probePaths.filter((item) => item.length > 0))) {
+        const canonical = await canonicalWorktreePath(rawPath);
+        if (coveredPaths.has(canonical))
             continue;
-        const usage = usages.get(path) ?? { path, ownerDirs: [], ownerIds: [], createdByMCode: false };
-        addOwner(usage, session.sessionId, dir);
-        if (mode === 'new-worktree')
-            usage.createdByMCode = true;
-        usages.set(path, usage);
-    }
-    // A Session that runs anywhere inside a worktree, including in a worktree
-    // nested in it, also depends on it.
-    for (const { session, dir, path } of located) {
-        for (const usage of usages.values()) {
-            if (isWithin(usage.path, path))
-                addOwner(usage, session.sessionId, dir);
+        const repository = await listCleanupRepositoryWorktrees(canonical);
+        if (!repository)
+            continue;
+        const mainCanonical = await canonicalWorktreePath(repository.mainRoot);
+        if (!repositories.has(mainCanonical)) {
+            repositories.set(mainCanonical, repository);
+            coveredPaths.add(mainCanonical);
+            for (const entry of repository.entries)
+                coveredPaths.add(entry.path);
         }
     }
-    return [...usages.values()];
+    return [...repositories.values()];
 }
 function sessionDir(session) {
     const dir = session.runLocation?.resolvedDir ?? session.workspaceDir;
@@ -658,6 +865,17 @@ function isNestedPath(root, candidate) {
 function nestsWorktree(path, entries, records) {
     return (entries.some((entry) => isNestedPath(path, entry.path)) ||
         records.some((record) => isNestedPath(path, record.worktreeDir)));
+}
+async function canonicalPaths(paths) {
+    const unique = [...new Set(paths.filter((item) => item.length > 0))];
+    return new Set(await Promise.all(unique.map(canonicalWorktreePath)));
+}
+function holdsProjectRoot(worktreePath, projectRoots) {
+    for (const projectRoot of projectRoots) {
+        if (isWithin(worktreePath, projectRoot))
+            return true;
+    }
+    return false;
 }
 function isWithin(root, candidate) {
     const rel = relative(root, candidate);

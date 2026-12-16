@@ -5,34 +5,137 @@ import path from 'node:path';
 import { isPathInside } from '../../../../infra/legacy-db/v2-paths.js';
 import { resolveSymlinkTargetPath, toWorkspaceRelativePath } from '../capture/collection-policy.js';
 const BINARY_SAMPLE_BYTES = 8 * 1024;
+const SCAN_STAT_CONCURRENCY = 32;
+const SCAN_HASH_CONCURRENCY = 16;
+const RACY_STAT_WINDOW_MS = 1_000;
+const DEFAULT_MAX_HASH_CACHE_ENTRIES = 200_000;
+/**
+ * Process-local `(sourceRealPath + stat) -> (sha256, isBinary)` cache shared across
+ * workspace scans so inter-turn checks only re-hash files whose metadata changed.
+ *
+ * Files touched within `RACY_STAT_WINDOW_MS` before `verifiedBeforeMs` are never
+ * served from cache (Git's racy-stat guard): an equal-length rewrite inside the
+ * same filesystem timestamp quantum always forces a content re-read until the
+ * file's `mtimeMs`/`ctimeMs` ages past that window.
+ */
+export class WorkspaceFileHashCache {
+    entries = new Map();
+    maxEntries;
+    nowMs;
+    constructor(options = {}) {
+        this.maxEntries = Math.max(1, Math.floor(options.maxEntries ?? DEFAULT_MAX_HASH_CACHE_ENTRIES));
+        this.nowMs = options.nowMs ?? Date.now;
+    }
+    now() {
+        return this.nowMs();
+    }
+    getClean(candidate) {
+        const cached = this.entries.get(candidate.sourceRealPath);
+        if (!cached)
+            return undefined;
+        if (cached.size !== candidate.size ||
+            cached.mode !== candidate.mode ||
+            cached.mtimeMs !== candidate.mtimeMs ||
+            cached.ctimeMs !== candidate.ctimeMs ||
+            cached.ino !== candidate.ino) {
+            return undefined;
+        }
+        const safeCutoffMs = cached.verifiedBeforeMs - RACY_STAT_WINDOW_MS;
+        if (candidate.mtimeMs >= safeCutoffMs || candidate.ctimeMs >= safeCutoffMs) {
+            return undefined;
+        }
+        this.entries.delete(candidate.sourceRealPath);
+        this.entries.set(candidate.sourceRealPath, cached);
+        return cached;
+    }
+    set(sourceRealPath, entry) {
+        if (this.entries.has(sourceRealPath)) {
+            this.entries.delete(sourceRealPath);
+        }
+        else if (this.entries.size >= this.maxEntries) {
+            const oldest = this.entries.keys().next().value;
+            if (oldest !== undefined)
+                this.entries.delete(oldest);
+        }
+        this.entries.set(sourceRealPath, entry);
+    }
+}
+export function keepsBinaryArtifact(policy, relativePath) {
+    return typeof policy === 'function' ? policy(relativePath) : policy === true;
+}
 export async function scanWorkspaceFiles(input) {
     const collected = await collectWorkspaceCandidates(input);
     if (collected.status === 'skipped_limit')
         return collected;
     const { candidates, inventoryFingerprint } = collected;
+    const scannedSlots = new Array(candidates.length);
+    let nextCandidate = 0;
+    const workerCount = Math.min(SCAN_HASH_CONCURRENCY, candidates.length);
+    await Promise.all(Array.from({ length: workerCount }, async () => {
+        for (;;) {
+            input.signal?.throwIfAborted();
+            const index = nextCandidate;
+            const candidate = candidates[index];
+            if (!candidate)
+                return;
+            nextCandidate += 1;
+            scannedSlots[index] = await resolveScannedCandidate(candidate, input);
+        }
+    }));
     const files = [];
     let totalBytes = 0;
-    for (const candidate of candidates) {
-        input.signal?.throwIfAborted();
-        if ('entry' in candidate) {
-            files.push(candidate.entry);
+    for (let index = 0; index < candidates.length; index += 1) {
+        const entry = scannedSlots[index];
+        if (!entry)
             continue;
+        if (entry.kind === 'file')
+            totalBytes += entry.size;
+        files.push(entry);
+    }
+    return { status: 'ready', files, totalBytes, inventoryFingerprint };
+}
+async function resolveScannedCandidate(candidate, input) {
+    if ('entry' in candidate)
+        return candidate.entry;
+    const cached = input.hashCache?.getClean(candidate);
+    if (cached) {
+        if (!keepsBinaryArtifact(input.includeBinaryArtifacts, candidate.path) && cached.isBinary) {
+            return undefined;
         }
-        const hashed = await hashFile(candidate.sourcePath, input.signal);
-        await verifyScannedFile(candidate, input.workspaceRealPath, hashed.size);
-        if (!input.includeBinaryArtifacts && isBinarySample(hashed.sample))
-            continue;
-        totalBytes += hashed.size;
-        files.push({
+        return {
             path: candidate.path,
             sourcePath: candidate.sourcePath,
             kind: 'file',
-            size: hashed.size,
+            size: cached.size,
             mode: candidate.mode,
-            sha256: hashed.sha256,
-        });
+            sha256: cached.sha256,
+        };
     }
-    return { status: 'ready', files, totalBytes, inventoryFingerprint };
+    const verifiedBeforeMs = input.hashCache?.now() ?? Date.now();
+    const hashed = await hashFile(candidate.sourcePath, input.signal);
+    await verifyScannedFile(candidate, input.workspaceRealPath, hashed.size);
+    const isBinary = isBinarySample(hashed.sample);
+    input.hashCache?.set(candidate.sourceRealPath, {
+        size: hashed.size,
+        mode: candidate.mode,
+        mtimeMs: candidate.mtimeMs,
+        ctimeMs: candidate.ctimeMs,
+        ino: candidate.ino,
+        sha256: hashed.sha256,
+        isBinary,
+        verifiedBeforeMs,
+    });
+    if (!keepsBinaryArtifact(input.includeBinaryArtifacts, candidate.path) && isBinary) {
+        return undefined;
+    }
+    return {
+        path: candidate.path,
+        sourcePath: candidate.sourcePath,
+        kind: 'file',
+        size: hashed.size,
+        mode: candidate.mode,
+        sha256: hashed.sha256,
+    };
 }
 export async function fingerprintWorkspaceFiles(input) {
     const collected = await collectWorkspaceCandidates(input);
@@ -41,12 +144,44 @@ export async function fingerprintWorkspaceFiles(input) {
     return { status: 'ready', inventoryFingerprint: collected.inventoryFingerprint };
 }
 async function collectWorkspaceCandidates(input) {
+    const slots = new Array(input.paths.length);
+    let nextIndex = 0;
+    let stopClaiming = false;
+    let confirmedFiles = 0;
+    let confirmedBytes = 0;
+    const workerCount = Math.min(SCAN_STAT_CONCURRENCY, input.paths.length);
+    await Promise.all(Array.from({ length: workerCount }, async () => {
+        for (;;) {
+            input.signal?.throwIfAborted();
+            if (stopClaiming)
+                return;
+            const index = nextIndex;
+            const relativePath = input.paths[index];
+            if (relativePath === undefined)
+                return;
+            nextIndex += 1;
+            const collected = await collectWorkspaceCandidate(input, relativePath);
+            slots[index] = collected;
+            if (!collected)
+                continue;
+            confirmedFiles += 1;
+            if (!('entry' in collected.candidate)) {
+                confirmedBytes += collected.candidate.size;
+            }
+            // Once completed slots in `[0, nextIndex)` already exceed a cap, the
+            // ordered prefix walk below is guaranteed to hit the same first overflow.
+            if (confirmedFiles > input.maxFiles || confirmedBytes > input.maxTotalBytes) {
+                stopClaiming = true;
+            }
+        }
+    }));
+    const claimedCount = nextIndex;
     const candidates = [];
     const inventoryMetadata = [];
     let observedBytes = 0;
-    for (const relativePath of input.paths) {
+    for (let index = 0; index < claimedCount; index += 1) {
         input.signal?.throwIfAborted();
-        const collected = await collectWorkspaceCandidate(input, relativePath);
+        const collected = slots[index];
         if (!collected)
             continue;
         const { candidate, metadata } = collected;
@@ -234,7 +369,11 @@ function isBinarySample(sample) {
     if (sample.includes(0))
         return true;
     try {
-        new TextDecoder('utf-8', { fatal: true }).decode(sample);
+        // A full sample is cut mid-file and may end inside a multi-byte character
+        // (CJK is 3 bytes); `stream` leaves that tail undecoded instead of failing.
+        new TextDecoder('utf-8', { fatal: true }).decode(sample, {
+            stream: sample.length >= BINARY_SAMPLE_BYTES,
+        });
         return false;
     }
     catch {

@@ -1,5 +1,12 @@
 import { RUNTIME_EVENT_SCHEMA, RuntimeEventStatus, RuntimeEventType, RuntimeStopReasonType, } from '@mavis/agent-core/protocol';
-export function buildHostFailedEvent(context, error) {
+/**
+ * `protocolError` 由宿主注入：解析阶段的错默认没有错误码，会话投影读不到，
+ * 账号封控是例外（本地判定和服务端拒绝要落在同一个 40321 上）。
+ * AgentHost 不认识产品错误码，识别放在宿主侧。
+ */
+export function buildHostFailedEvent(context, error, protocolErrorBuilder) {
+    const message = formatUnknownError(error);
+    const protocolError = protocolErrorBuilder?.(error, message);
     return {
         schema: RUNTIME_EVENT_SCHEMA,
         event_id: `agent-host-failed:${context.turnId}`,
@@ -10,8 +17,9 @@ export function buildHostFailedEvent(context, error) {
             status: RuntimeEventStatus.FAILED,
             stop_reason: {
                 type: RuntimeStopReasonType.ERROR,
-                message: formatUnknownError(error),
+                message,
             },
+            ...(protocolError ? { error: protocolError } : {}),
         },
     };
 }

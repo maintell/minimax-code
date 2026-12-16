@@ -1,14 +1,11 @@
-import { parseMiniAppPermissionId, } from '@mavis/shared/miniapp-surface';
+import { parseMiniAppPermissionId, parseMiniAppPermissionSubmitRequest, } from '@mavis/shared/miniapp-surface';
 import { classifyMiniAppCandidateChange, miniAppBusyReason, } from '../../service/miniapp/index.js';
+import { MiniAppAutostartError, } from '../../service/miniapp-autostart/index.js';
 import { PluginSystemError, } from '../../service/plugin-system/index.js';
-/**
- * Projects installed MiniApp definitions and Supervisor state for the Electron bridge. Every
- * path here is the renderer's, so an open is the user's: it counts as attention and may put the
- * least recently attended Mini App to sleep for room.
- */
-export function createProcessLocalMiniAppApplication(plugins, supervisor, memory) {
+export function createProcessLocalMiniAppApplication(plugins, supervisor, memory, options) {
     if (!supervisor)
         return undefined;
+    const { grantWaits, autostart } = options ?? {};
     const applying = new Set();
     const projections = async () => {
         const accepted = new Map(plugins.listAcceptedMiniApps().map((item) => [item.candidate.pluginId, item]));
@@ -60,7 +57,7 @@ export function createProcessLocalMiniAppApplication(plugins, supervisor, memory
     };
     const runPluginAction = async (action) => {
         try {
-            await action();
+            return await action();
         }
         catch (error) {
             const busyReason = miniAppBusyReason(error);
@@ -80,6 +77,9 @@ export function createProcessLocalMiniAppApplication(plugins, supervisor, memory
     };
     return {
         list: async () => {
+            // Synchronously checks whether the Runtime has a signed-in account, without waiting on any
+            // auth barrier; official Mini Apps arriving later wake the runner via `miniapp.launchpad.updated`.
+            const autostartPluginIds = await autostart?.listEnabledAvailable();
             const statuses = new Map(supervisor.inspect().map((status) => [status.pluginId, status]));
             const listed = await projections();
             const view = memory?.view();
@@ -90,9 +90,22 @@ export function createProcessLocalMiniAppApplication(plugins, supervisor, memory
                     return summary(projection, statuses.get(pluginId), entries.get(pluginId));
                 }),
                 ...(view ? { capacity: view.capacity } : {}),
+                ...(autostartPluginIds !== undefined ? { autostartPluginIds } : {}),
             };
         },
         open: ({ pluginId, signal, initiator }) => open(pluginId, signal, initiator),
+        // Starts only a stopped Mini App with a free slot; never records attention or evicts another.
+        openForAutostart: async ({ pluginId, signal }) => {
+            signal?.throwIfAborted();
+            const current = await requireProjection(pluginId);
+            if (current.applying)
+                return { skipped: true };
+            const started = await runPluginAction(() => plugins.startMiniAppIfIdle({ pluginId, ...(signal ? { signal } : {}) }));
+            if (!started)
+                return { skipped: true };
+            signal?.throwIfAborted();
+            return launch(await requireProjection(pluginId), supervisor.inspect(pluginId)[0]);
+        },
         stop: async ({ pluginId, signal }) => {
             signal?.throwIfAborted();
             try {
@@ -140,15 +153,93 @@ export function createProcessLocalMiniAppApplication(plugins, supervisor, memory
             // run that is now serving so Main re-syncs credentials and reopens the page.
             return launch(await requireProjection(pluginId), supervisor.inspect(pluginId)[0]);
         },
-        listPermissions: ({ pluginId }) => permissionCall(() => plugins.listMiniAppPermissions(pluginId)),
-        setPermission: async ({ pluginId, permission, enabled }) => {
+        ...createPermissionMethods(plugins, grantWaits),
+        // The switch store answers for any id; only an installed Mini App has a switch to show.
+        getAutostart: async ({ pluginId }) => {
+            if (!autostart)
+                throw applicationError('NOT_FOUND');
+            await requireProjection(pluginId);
+            return autostart.get(pluginId);
+        },
+        setAutostart: (input) => {
+            if (!autostart)
+                return Promise.reject(applicationError('NOT_FOUND'));
+            return autostartCall(() => autostart.set(input));
+        },
+        reportAttention: (snapshot) => {
+            memory?.reportSurfaces(snapshot);
+            grantWaits?.reportPages(snapshot);
+        },
+    };
+}
+function createPermissionMethods(plugins, grantWaits) {
+    /** Built after the read or write it follows, so an answer that released a call shows it gone. */
+    const permissionList = async (operation) => markRequested(await permissionCall(operation), grantWaits);
+    return {
+        listPermissions: ({ pluginId }) => permissionList(() => plugins.listMiniAppPermissions(pluginId)),
+        setPermission: async ({ pluginId, permission, state, resource }) => {
             const parsed = parseMiniAppPermissionId(permission);
+            if (!parsed || !MINIAPP_SETTABLE_STATES.has(state)) {
+                throw applicationError('PERMISSION_UNKNOWN');
+            }
+            if (resource !== undefined && typeof resource !== 'string') {
+                throw applicationError('PERMISSION_UNKNOWN');
+            }
+            return permissionList(() => plugins.setMiniAppPermission({
+                pluginId,
+                permission: parsed.id,
+                state,
+                ...(resource === undefined ? {} : { resource }),
+            }));
+        },
+        submitPermissions: async (input) => {
+            const parsed = parseMiniAppPermissionSubmitRequest(input);
             if (!parsed)
                 throw applicationError('PERMISSION_UNKNOWN');
-            return permissionCall(() => plugins.setMiniAppPermission({ pluginId, permission: parsed.id, enabled }));
+            return permissionList(() => plugins.submitMiniAppPermissions(parsed));
         },
-        reportAttention: (snapshot) => memory?.reportSurfaces(snapshot),
+        subscribePermissions: (listener) => {
+            const unsubscribeGrants = plugins.miniAppGrants.subscribe(({ pluginId }) => listener(pluginId === undefined ? {} : { pluginId }));
+            const unsubscribeRequested = grantWaits?.subscribeRequested((pluginId) => listener({ pluginId }));
+            return () => {
+                unsubscribeGrants();
+                unsubscribeRequested?.();
+            };
+        },
     };
+}
+/**
+ * Marks `requested: true` on the items a call of the Mini App is waiting on right now, so the
+ * Host asks for exactly those; the waiting area knows, plugin-system does not.
+ */
+function markRequested(list, pages) {
+    const requested = pages?.requested(list.pluginId);
+    if (!requested?.size)
+        return list;
+    return {
+        ...list,
+        items: list.items.map((item) => requested.has(item.id) ? { ...item, requested: true } : item),
+    };
+}
+const MINIAPP_SETTABLE_STATES = new Set(['ask', 'allow', 'deny']);
+/**
+ * Maps a switch write for a plugin without an installed Mini App to `NOT_FOUND`, and one past the
+ * device limit to `BUSY` / `capacity_busy`.
+ */
+async function autostartCall(operation) {
+    try {
+        return await operation();
+    }
+    catch (error) {
+        if (!(error instanceof MiniAppAutostartError))
+            throw error;
+        if (error.code === 'LIMIT_REACHED') {
+            throw Object.assign(applicationError('BUSY', { cause: error }), {
+                busyReason: 'capacity_busy',
+            });
+        }
+        throw applicationError('NOT_FOUND', { cause: error });
+    }
 }
 const PERMISSION_ERROR_CODES = {
     MINIAPP_NOT_FOUND: 'NOT_FOUND',

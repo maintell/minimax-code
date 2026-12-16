@@ -1,0 +1,18 @@
+{
+  "schemaVersion": 1,
+  "name": "mac-contacts",
+  "displayName": "通讯录",
+  "version": "1.0.0",
+  "description": "按姓名查找 Mac 通讯录中的联系人，查看电话号码和邮箱。",
+  "author": "MiniMax",
+  "icon": "icon.png",
+  "category": "Other",
+  "exampleQueries": [
+    "查找通讯录中名字含「小林」的联系人"
+  ],
+  "apps": [],
+  "mcpServers": [],
+  "skills": [
+    "skills/mac-contacts/SKILL.md"
+  ]
+}

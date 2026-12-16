@@ -48,16 +48,27 @@ export async function captureWebviewFullPage(cdp, deps) {
     const metrics = (await cdp.sendCommand('Page.getLayoutMetrics'));
     const content = metrics.cssContentSize ?? metrics.contentSize;
     const viewport = metrics.cssLayoutViewport ?? metrics.layoutViewport;
+    const viewportWidth = typeof viewport?.clientWidth === 'number' && viewport.clientWidth > 0
+        ? Math.max(1, Math.floor(viewport.clientWidth))
+        : undefined;
     const viewportHeight = Math.max(1, Math.floor(viewport?.clientHeight ?? 1));
     const pageHeight = Math.max(viewportHeight, Math.ceil(content?.height ?? viewportHeight));
     if (pageHeight <= viewportHeight) {
         const tile = await captureViewport(cdp, deps);
-        return { data: deps.encodePng(tile), width: tile.width, height: tile.height };
+        const cssWidth = viewportWidth ?? tile.width;
+        const cssHeight = viewportHeight;
+        return {
+            data: deps.encodePng(tile),
+            width: tile.width,
+            height: tile.height,
+            ...(tile.width > cssWidth || tile.height > cssHeight ? { cssWidth, cssHeight } : {}),
+        };
     }
     const original = await evaluate(cdp, '[window.scrollX, window.scrollY]');
     const rows = [];
     let outputWidth = 0;
     let outputHeight = 0;
+    let tileScale = 1;
     try {
         let nextY = 0;
         for (let index = 0; index < MAX_TILES && nextY < pageHeight; index += 1) {
@@ -71,6 +82,7 @@ export async function captureWebviewFullPage(cdp, deps) {
             if (outputWidth === 0)
                 outputWidth = tile.width;
             const scale = tile.height / viewportHeight;
+            tileScale = scale > 0 ? scale : 1;
             const visibleCss = Math.min(viewportHeight, pageHeight - scrollY);
             const startRow = Math.round(skipCss * scale);
             const endRow = Math.min(tile.height, Math.round(visibleCss * scale), startRow + WEBVIEW_FULL_PAGE_MAX_HEIGHT_PX - outputHeight);
@@ -93,5 +105,12 @@ export async function captureWebviewFullPage(cdp, deps) {
     if (outputHeight === 0)
         throw new Error('SCREENSHOT_EMPTY');
     const stitched = { width: outputWidth, height: outputHeight, bitmap: Buffer.concat(rows) };
-    return { data: deps.encodePng(stitched), width: outputWidth, height: outputHeight };
+    const cssWidth = viewportWidth ?? Math.max(1, Math.round(outputWidth / tileScale));
+    const cssHeight = Math.max(1, Math.round(outputHeight / tileScale));
+    return {
+        data: deps.encodePng(stitched),
+        width: outputWidth,
+        height: outputHeight,
+        ...(outputWidth > cssWidth || outputHeight > cssHeight ? { cssWidth, cssHeight } : {}),
+    };
 }

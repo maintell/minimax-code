@@ -5,7 +5,8 @@ import { browserJsDialogActiveResult, BrowserRelatedPageDialogPause, browserJsDi
 import { asNumber, asString, delay, inputCoordinate, isRecord, invalidateBrowserFrame, isBrowserRefIssued, resolveBrowserSnapshotElement, } from './browser-state.js';
 import { CDPHelper } from './cdp-helper.js';
 import { ElementMapManager } from './element-map-manager.js';
-import { browserScriptTimeoutMs, browserScriptActionDeadlineMs, BROWSER_SCRIPT_CLEANUP_BUDGET_MS, BROWSER_SCRIPT_MAX_CODE_BYTES, BrowserScriptRun, deliverInputRelease, stopPageExecution, } from './browser-script.js';
+import { browserScriptTimeoutMs, browserScriptActionDeadlineMs, BROWSER_SCRIPT_CLEANUP_BUDGET_MS, BROWSER_SCRIPT_MAX_CODE_BYTES, BrowserScriptRun, stopPageExecution, } from './browser-script.js';
+import { BrowserHeldInput, deliverInputRelease } from './browser-held-input.js';
 import { BrowserDocumentResponseTracker } from './browser-document-response.js';
 import { BrowserMainFrameLoad, MainFrameNavigationPending, pageStillLoadingResult, pendingLoadFacts, pendingNavigationReport, waitStillLoadingResult, } from './browser-main-frame-load.js';
 import { isBrowserOperationInterruption, withTimeout } from './operation-timeout.js';
@@ -20,7 +21,6 @@ import { BROWSER_WRITE_ACTIONS, BROWSER_PAGE_READ_ACTIONS, BrowserWriteLedger, c
 const DEFAULT_ACTION_TIMEOUT_MS = 30_000;
 const DEFAULT_COMMAND_TIMEOUT_MS = 15_000;
 const MAX_ACTION_TIMEOUT_MS = 120_000;
-/** Actions that can submit a form. */
 const SUBMIT_CAPABLE_ACTIONS = {
     click: true,
     click_and_wait_for_navigation: true,
@@ -127,6 +127,11 @@ export class BrowserCoreSession extends BrowserExtendedActionSupport {
     mainFrameLoad = new BrowserMainFrameLoad();
     writes = new BrowserWriteLedger(Date.now, () => this.mainFrameLoad.pending !== undefined);
     programOps;
+    /**
+     * The keyboard and mouse of Browser programs on this page: keys and buttons
+     * a program holds across its ops, released by its `releaseInput` op.
+     */
+    programInput;
     constructor(transport, options = {}) {
         super(options.clipboardProvider);
         if (options.cdpHelper && options.cdpHelper.getTransport() !== transport) {
@@ -157,6 +162,10 @@ export class BrowserCoreSession extends BrowserExtendedActionSupport {
         this.jsDialogs = new JsDialogTracker(transport);
         this.jsDialogRecoveryGuardDisposer = cdpHelper.setInterruptionRecoveryGuard(() => this.jsDialogs.current() !== null || this.jsDialogs.awaitingUser());
         this.documentResponses = new BrowserDocumentResponseTracker(transport);
+        this.programInput = new BrowserHeldInput(this.state, (method, params) => this.state.transport.send(method, params, undefined, {
+            ...(this.state.commandSignal ? { signal: this.state.commandSignal } : {}),
+            ...(this.state.commandTimeoutMs ? { timeoutMs: this.state.commandTimeoutMs } : {}),
+        }));
         this.programOps = new BrowserProgramOps(this.programHost());
         this.navigationEventDisposer = transport.onEvent((event) => {
             this.jsDialogs.observeTransportEvent(event);
@@ -208,8 +217,23 @@ export class BrowserCoreSession extends BrowserExtendedActionSupport {
         const state = this.state;
         return {
             state,
-            dispatchMouse: (x, y, type, extra) => this.dispatchMouse(state, x, y, type, extra),
-            dispatchKey: (key, modifiers) => this.dispatchKey(state, key, modifiers),
+            input: this.programInput,
+            // A locator click or hover moves the real pointer, and keys a program
+            // holds (Shift, a movement key) apply to it. A wheel is only anchored at
+            // its point (mouse.wheel without one uses a corner) and moves nothing.
+            dispatchMouse: (x, y, type, extra) => {
+                if (type === 'mousePressed') {
+                    this.programInput.assertButtonNotHeld(typeof extra?.button === 'string' ? extra.button : 'left');
+                }
+                if (type !== 'mouseWheel')
+                    this.programInput.notePointer(x, y);
+                return this.dispatchMouse(state, x, y, type, {
+                    modifiers: this.programInput.modifiers,
+                    buttons: this.programInput.buttons,
+                    ...extra,
+                });
+            },
+            dispatchKey: (key, modifiers) => this.programInput.press(key, modifiers),
             enableNetworkForSubmit: () => this.enableNetworkForSubmit(),
             query: (input) => this.query(state, input),
             inspect: (input) => this.inspect(state, input),
@@ -319,6 +343,9 @@ export class BrowserCoreSession extends BrowserExtendedActionSupport {
         this.invalidate(this.state);
     }
     async execute(action, input, signal) {
+        // A single step moves the real pointer without telling the programs' input:
+        // the next program's mouse.down must not press where an earlier program left it.
+        this.programInput.forgetPointer();
         return this.runGated(action, input, signal);
     }
     /**
@@ -475,8 +502,9 @@ export class BrowserCoreSession extends BrowserExtendedActionSupport {
                 return dialogOutcome;
             await this.settleAbandonedAction();
             const reopenedDialog = this.jsDialogs.current();
-            if (reopenedDialog)
+            if (reopenedDialog && action !== INPUT_RELEASE_ACTION) {
                 return browserJsDialogActiveResult(reopenedDialog, action);
+            }
             // The abort listener is added below; a cancellation during the awaits
             // above would otherwise be lost and the action would run on.
             if (signal?.aborted)
@@ -549,8 +577,10 @@ export class BrowserCoreSession extends BrowserExtendedActionSupport {
         let writePage;
         // A CSS selector sent as `ref` that names one element runs as that selector.
         let targetInterpretation;
-        const dialogOpening = this.jsDialogs.watchOpening();
-        const dialogResult = dialogOpening.promise.then((dialog) => ({ dialog }));
+        const dialogOpening = action === INPUT_RELEASE_ACTION ? undefined : this.jsDialogs.watchOpening();
+        const dialogResult = dialogOpening
+            ? dialogOpening.promise.then((dialog) => ({ dialog }))
+            : new Promise(() => undefined);
         try {
             if (BROWSER_WRITE_ACTIONS[action] === true) {
                 const repeated = this.writes.repeatedBy(action, input);
@@ -570,6 +600,8 @@ export class BrowserCoreSession extends BrowserExtendedActionSupport {
             const waitKind = action === 'wait' ? asString(input.kind) : '';
             const runsDuringLoad = NAVIGATION_ACTIONS[action] === true ||
                 waitKind === 'timeout' ||
+                // Lifting a held key or button is browser-side input: never kept waiting.
+                action === INPUT_RELEASE_ACTION ||
                 (program !== undefined && action === 'wait_for');
             if (!runsDuringLoad && this.mainFrameLoad.pending) {
                 // Renderer commands wait for the pending commit; wait for it here with
@@ -696,7 +728,8 @@ export class BrowserCoreSession extends BrowserExtendedActionSupport {
                 dialogInterrupted = true;
                 if (actionResult)
                     this.abandonedAction = actionResult;
-                this.state.pendingInputRelease = undefined;
+                if (action !== INPUT_RELEASE_ACTION)
+                    this.state.pendingInputRelease = undefined;
                 this.state.pageUnresponsive = undefined;
                 this.invalidate(this.state);
                 if (signal?.aborted)
@@ -764,7 +797,7 @@ export class BrowserCoreSession extends BrowserExtendedActionSupport {
             throw error;
         }
         finally {
-            dialogOpening.cancel();
+            dialogOpening?.cancel();
             clearTimeout(timer);
             signal?.removeEventListener('abort', forwardAbort);
             this.state.commandSignal = undefined;
@@ -781,6 +814,9 @@ export class BrowserCoreSession extends BrowserExtendedActionSupport {
      * Returns undefined when the action should run normally.
      */
     async executeJsDialogGate(action, input) {
+        // Lifting held keys or mouse buttons is browser-side input cleanup; a dialog must not trap them down.
+        if (action === INPUT_RELEASE_ACTION)
+            return undefined;
         if (action === 'get_js_dialog') {
             const dialog = this.jsDialogs.current();
             return {
@@ -1353,6 +1389,12 @@ export class BrowserCoreSession extends BrowserExtendedActionSupport {
         };
     }
 }
+/**
+ * The gate action of an op that only lifts held input (keyUp, mouseUp,
+ * releaseInput): no write record, so it is never refused as a repeat, and it
+ * does not wait for a pending load.
+ */
+const INPUT_RELEASE_ACTION = 'release_input';
 /** The Browser action whose rules (dialogs, pending loads, write record) an op follows. */
 const PROGRAM_GATE_ACTION = {
     goto: 'navigate',
@@ -1373,6 +1415,8 @@ const PROGRAM_GATE_ACTION = {
     waitFor: 'wait_for',
     waitForResponse: 'wait',
     observe: 'inspect',
+    consoleMessages: 'query',
+    networkRequests: 'query',
     url: 'query',
     title: 'query',
     screenshot: 'screenshot',
@@ -1381,6 +1425,11 @@ const PROGRAM_GATE_ACTION = {
     mouseMove: 'hover',
     mouseWheel: 'scroll',
     evaluate: 'evaluate',
+    keyDown: 'press_key',
+    mouseDown: 'click',
+    keyUp: INPUT_RELEASE_ACTION,
+    mouseUp: INPUT_RELEASE_ACTION,
+    releaseInput: INPUT_RELEASE_ACTION,
 };
 /**
  * The op's own timeout ends it with a normal failure; the gate deadline, which
@@ -1409,7 +1458,9 @@ function programGateInput(op, target) {
     }
     const locatorInput = target ? { selector: target } : {};
     // The key tells an Escape apart from a repeat of an uncertain Enter.
-    return op.op === 'press' ? { ...locatorInput, key: op.key } : locatorInput;
+    if (op.op === 'press' || op.op === 'keyDown')
+        return { ...locatorInput, key: op.key };
+    return op.op === 'mouseDown' ? { button: op.button } : locatorInput;
 }
 function programOpFailure(op, error, startedAt) {
     const failure = programFailureFrom(error);

@@ -15,7 +15,7 @@ export function initializeMiniAppSupervisor(options) {
         hostConnectorSessionFactory: createMiniAppHostConnectorSessionFactory({
             gateway: options.connectorGateway,
             ...(options.agentGateway ? { agentGateway: options.agentGateway } : {}),
-            ...(options.permissionSwitches ? { permissionSwitches: options.permissionSwitches } : {}),
+            ...grantOptions(options),
             ...(options.toolGateway ? { toolGateway: options.toolGateway } : {}),
             ...(options.logger ? { logger: options.logger } : {}),
             ...(options.hostRequestActivity ? { activity: options.hostRequestActivity } : {}),
@@ -31,5 +31,8 @@ export function initializeMiniAppSupervisor(options) {
         ...(options.logCapacity ? { logCapacity: options.logCapacity } : {}),
     });
     return supervisor;
+}
+function grantOptions({ grants, grantWaits, }) {
+    return { ...(grants ? { grants } : {}), ...(grantWaits ? { grantWaits } : {}) };
 }
 //# sourceMappingURL=initialize.js.map

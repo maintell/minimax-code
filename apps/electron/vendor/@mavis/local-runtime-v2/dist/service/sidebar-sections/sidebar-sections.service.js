@@ -83,6 +83,13 @@ export class SidebarSectionsService {
                 }
                 sections = sections.map((section) => section.id === target.id ? { ...section, name } : section);
             }
+            if (input.projectOrder) {
+                const assigned = assignedIdsOf(state.projectAssignments, target.id);
+                const current = orderIdsByRecord(assigned, target.projectOrder);
+                // Only rearrange the named projects. Another window may have added or moved a project.
+                const order = applyNamedBlockOrder(current, input.projectOrder);
+                sections = sections.map((section) => section.id === target.id ? { ...section, projectOrder: order } : section);
+            }
             let collapsed = state.collapsed;
             if (input.collapsed !== undefined) {
                 collapsed = input.collapsed
@@ -270,9 +277,8 @@ export class SidebarSectionsService {
         const sessionRows = this.liveSessions(Object.keys(state.assignments));
         let stale = 0;
         const sections = state.sections.map((section) => {
-            const projectsInSection = Object.entries(state.projectAssignments).flatMap(([key, sectionId]) => {
-                if (sectionId !== section.id)
-                    return [];
+            const projectKeys = orderIdsByRecord(assignedIdsOf(state.projectAssignments, section.id), section.projectOrder);
+            const projectsInSection = projectKeys.flatMap((key) => {
                 const row = projectByKey.get(key);
                 if (!row) {
                     // Only its key is known here; Desktop Main owns the name and the chats.
@@ -325,9 +331,12 @@ export class SidebarSectionsService {
             throw new SidebarSectionError('CONFLICT', 'The item is pinned and could not be unpinned, so it stays where it is.');
         }
         // The unpin committed, so re-read: it may have moved the item back into the
-        // section it came from and cleared its restore target.
+        // section it came from and cleared its restore target. Keep any section
+        // `create()` added in memory before this write commits.
         const fresh = this.read();
-        return { state: assignTarget(fresh, target, sectionId), unpinned: true };
+        const unsaved = state.sections.filter((section) => !fresh.sections.some((existing) => existing.id === section.id));
+        const base = unsaved.length > 0 ? { ...fresh, sections: [...fresh.sections, ...unsaved] } : fresh;
+        return { state: assignTarget(base, target, sectionId), unpinned: true };
     }
     /**
      * Put `sessionId` at `position` inside `sectionId`'s manual order.
@@ -484,15 +493,19 @@ function mergeSections(state, local, nowMs) {
     const idByLocalId = new Map();
     const sections = [...state.sections];
     for (const localSection of local.sections) {
-        const existing = sections.find((section) => section.name === localSection.name);
+        const index = sections.findIndex((section) => section.name === localSection.name);
+        const existing = sections[index];
         if (existing) {
             idByLocalId.set(localSection.id, existing.id);
+            if (!existing.projectOrder?.length && localSection.projectOrder?.length) {
+                sections[index] = { ...existing, projectOrder: localSection.projectOrder };
+            }
             continue;
         }
         const id = usedIds.has(localSection.id) ? `sec_${randomUUID()}` : localSection.id;
         usedIds.add(id);
         idByLocalId.set(localSection.id, id);
-        sections.push({ id, name: localSection.name, createdAt: localSection.createdAt || nowMs() });
+        sections.push({ ...localSection, id, createdAt: localSection.createdAt || nowMs() });
     }
     return { sections, idByLocalId };
 }

@@ -1,3 +1,4 @@
+import { getRuntimeLocaleLanguage } from '@mavis/shared/runtime-i18n';
 const PERMISSION_MODE_OPTIONS = [
     {
         value: 'default',
@@ -55,8 +56,14 @@ export function normalizePermissionModeConfigBody(body) {
 }
 const EXPOSED_PERMISSION_MODE_VALUES = new Set(['default', 'auto', 'bypassPermissions']);
 function resolvePermissionModeOptionLocale() {
-    const fromDesktop = process.env.NEXT_PUBLIC_LOCALE || process.env.MAVIS_ELECTRON_LOCALE;
-    return normalizePermissionModeOptionLocale(fromDesktop || Intl.DateTimeFormat().resolvedOptions().locale || process.env.LANG);
+    const electronLocale = process.env.MAVIS_ELECTRON_LOCALE?.trim();
+    const electronLang = electronLocale ? getRuntimeLocaleLanguage(electronLocale) : undefined;
+    if (electronLocale && (electronLang === 'en' || electronLang === 'zh')) {
+        return normalizePermissionModeOptionLocale(electronLocale);
+    }
+    return normalizePermissionModeOptionLocale(process.env.NEXT_PUBLIC_LOCALE ||
+        Intl.DateTimeFormat().resolvedOptions().locale ||
+        process.env.LANG);
 }
 function normalizePermissionModeOptionLocale(locale) {
     const normalized = locale?.trim().toLowerCase().replace('_', '-');

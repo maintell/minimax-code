@@ -94,6 +94,16 @@ export function abortAdmittedBackgroundTask(host, taskId, reason) {
     }
     return aborted;
 }
+export function getActiveBackgroundTaskCount(host) {
+    return hostStates.get(host)?.active.size ?? 0;
+}
+/**
+ * Prevents new background tasks from being admitted on this host without
+ * aborting any task. Used when an idle process accepts a managed drain.
+ */
+export function closeBackgroundTaskAdmission(host) {
+    getHostState(host).closing = true;
+}
 export function beginBackgroundTaskShutdown(host, reason = 'runtime-shutdown') {
     const state = getHostState(host);
     state.closing = true;

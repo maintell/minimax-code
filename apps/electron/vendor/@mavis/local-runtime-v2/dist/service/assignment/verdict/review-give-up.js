@@ -1,4 +1,5 @@
-import { REVIEW_FAILURE_CAUSE, REVIEW_GAVE_UP_WAY_OUT, REVIEW_STOPPED, REVIEW_STOPPED_WAY_OUT, reviewGaveUp, } from '../../coordinator-text/index.js';
+import { isBunnyEnglishLocale } from '@mavis/shared/bunny-task-report';
+import { REVIEW_FAILURE_CAUSE, resolveReviewGaveUpWayOut, resolveReviewStopped, resolveReviewStoppedWayOut, reviewGaveUp, } from '../../coordinator-text/index.js';
 /**
  * A review that does not finish (its turn fails, or a restart interrupts it)
  * redelivers its report at most this many times. The count is persisted on the
@@ -44,7 +45,7 @@ export function givenUpError(review, event, exhausted, at) {
 export function reviewErrorFor(review, failure, at) {
     const detail = failure.error?.trim();
     const headline = failure.stopped
-        ? REVIEW_STOPPED
+        ? resolveReviewStopped()
         : reviewGaveUp(reviewFailureCause(failure.restart === true, detail), MAX_REVIEW_RETRIES);
     // The `stopped` fact travels with the error so the conclusion path can hold the same line.
     const reason = giveUpReason(headline, failure.stopped === true);
@@ -62,7 +63,8 @@ export function reviewErrorFor(review, failure, at) {
  * A review the user stopped does not owe Bunny a re-check, so it does not offer one.
  */
 export function giveUpReason(headline, stopped) {
-    return `${headline}；${stopped ? REVIEW_STOPPED_WAY_OUT : REVIEW_GAVE_UP_WAY_OUT}`;
+    const sep = isBunnyEnglishLocale() ? '; ' : '；';
+    return `${headline}${sep}${stopped ? resolveReviewStoppedWayOut() : resolveReviewGaveUpWayOut()}`;
 }
 /** What stopped a review, in the user's words. */
 function reviewFailureCause(restart, detail) {

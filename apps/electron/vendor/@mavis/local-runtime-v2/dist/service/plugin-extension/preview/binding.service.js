@@ -39,7 +39,6 @@ export class PreviewBindingService {
             .run();
         return this.reload(sessionId, pluginId);
     }
-    /** The session no longer previews the plugin. */
     unbind(sessionId, pluginId) {
         this.db.delete(extensionPreviewBindings).where(this.key(sessionId, pluginId)).run();
         this.cache.set(cacheKey(sessionId, pluginId), null);

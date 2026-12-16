@@ -1,24 +1,88 @@
+import { queueStorageSessionId, queueStorageStatus } from '../../../../infra/db/queue-storage.js';
 import { isInputSafetyDecision } from '../../../content-safety/index.js';
 import { QueueDataCorruptionError } from './contract.js';
 import { isUserMessageId } from '../../shared/user-message-id.js';
-export function encodeQueueItem(item) {
-    return JSON.stringify(item);
+import { queueRoutingFingerprint } from '../routing.js';
+// Accept queue rows from development builds that represented QQ as Telegram.
+const LEGACY_QQ_SOURCE = 'channel:telegram';
+export function encodeQueueRow(item) {
+    const qq = queueItemContainsQQ(item);
+    return {
+        sessionId: queueStorageSessionId(item.sessionId, qq),
+        itemId: item.itemId,
+        status: queueStorageStatus(item.status, qq),
+        createdAtMs: item.createdAt,
+        dataJson: JSON.stringify(item),
+        source: item.source,
+        clientRequestId: item.clientRequestId ?? null,
+        dedupeKey: item.dedupeKey ?? null,
+        expiresAtMs: item.expiresAt ?? null,
+        claimId: item.claimId ?? null,
+        claimLeaseExpiresAtMs: item.claimLeaseExpiresAt ?? null,
+        routingFingerprint: queueRoutingFingerprint(item),
+    };
+}
+function queueItemContainsQQ(item) {
+    return (item.source === 'channel:qq' ||
+        hasQQContext(item.message.channelContext) ||
+        hasQQContext(item.channelContext) ||
+        (item.immediateSendBatch?.members.some(({ message, provenance }) => provenance.source === 'channel:qq' ||
+            hasQQContext(message.channelContext) ||
+            hasQQContext(provenance.sourceContext)) ?? false));
+}
+function hasQQContext(value) {
+    if (!record(value))
+        return false;
+    if (value.platform === 'qq')
+        return true;
+    return record(value.channelContext) && value.channelContext.platform === 'qq';
+}
+function decodeQQSource(entry) {
+    if (entry.source !== LEGACY_QQ_SOURCE || entry.queuedViaQQ !== true)
+        return entry;
+    const restored = { ...entry, source: 'channel:qq' };
+    delete restored.queuedViaQQ;
+    return restored;
+}
+function restoreLegacyQQSources(item) {
+    const mapped = decodeQQSource(item);
+    const batch = mapped.immediateSendBatch;
+    if (!batch)
+        return mapped;
+    return {
+        ...mapped,
+        immediateSendBatch: {
+            ...batch,
+            members: batch.members.map((member) => ({
+                ...member,
+                provenance: decodeQQSource(member.provenance),
+            })),
+        },
+    };
 }
 export function decodeQueueRow(row) {
     const item = parseQueueItem(row.dataJson);
     if (!item ||
-        item.sessionId !== row.sessionId ||
+        !matchesStoredScope(item, row) ||
         item.itemId !== row.itemId ||
-        item.status !== row.status ||
         item.createdAt !== row.createdAtMs) {
         throw new QueueDataCorruptionError(row.sessionId, row.itemId);
     }
     return item;
 }
+function matchesStoredScope(item, row) {
+    if (item.sessionId === row.sessionId && item.status === row.status)
+        return true;
+    return (queueItemContainsQQ(item) &&
+        queueStorageSessionId(item.sessionId, true) === row.sessionId &&
+        queueStorageStatus(item.status, true) === row.status);
+}
 function parseQueueItem(raw) {
     try {
         const value = JSON.parse(raw);
-        return isQueueItem(value) ? withoutRetiredFields(value) : undefined;
+        return isQueueItem(value)
+            ? restoreLegacyQQSources(withoutRetiredFields(value))
+            : undefined;
     }
     catch {
         return undefined;
@@ -204,6 +268,7 @@ const SOURCES = new Set([
     'channel:wechat',
     'channel:feishu',
     'channel:telegram',
+    'channel:qq',
     'miniapp',
 ]);
 function record(value) {

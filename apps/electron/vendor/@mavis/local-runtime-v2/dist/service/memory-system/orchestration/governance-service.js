@@ -493,7 +493,6 @@ export class MemoryGovernanceService {
             if (candidates.length === 0) {
                 return { status: 'completed', prunedSessions: [], affectedScopeKeys: [] };
             }
-            // Group by scope
             const byScope = new Map();
             for (const c of candidates) {
                 let list = byScope.get(c.scopeKey);
@@ -538,9 +537,6 @@ export class MemoryGovernanceService {
             return { status: 'unavailable', reason: 'store-unavailable' };
         }
     }
-    // ---------------------------------------------------------------------------
-    // Private helpers
-    // ---------------------------------------------------------------------------
     async resolveScopeKey(requestSessionId) {
         const ctx = await this.deps.source.readContext(requestSessionId);
         const resolution = this.deps.accessPolicy.resolve({
@@ -601,9 +597,6 @@ export class MemoryGovernanceService {
         }
     }
 }
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
 /** 直编后的正文：未命中保持原文，命中后空文档折叠为 undefined（§5.8）。 */
 function contentAfterRemoval(content, targetText) {
     if (content === undefined)

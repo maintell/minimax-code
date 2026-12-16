@@ -1,3 +1,4 @@
+import { getMcpInvokeRegistries } from '../../tools/tool-search.js';
 /** Keyed by one turn's `run_code` tool object; an entry dies with that turn's catalog. */
 const childToolsByRunCode = new WeakMap();
 export function registerPtcChildTools(runCode, childTools, trustedNativeTools = []) {
@@ -31,12 +32,18 @@ export function readPtcChildTools(tools) {
 /** Full authorized snapshot for host validation; model disclosure stays separate. */
 export function readAuthorizedTurnTools(visibleTools) {
     const childTools = readPtcChildTools(visibleTools);
-    if (!childTools)
+    const gateway = visibleTools.find((tool) => tool.def.name === 'mcp_invoke');
+    const deferred = gateway ? getMcpInvokeRegistries(gateway)?.registry : undefined;
+    if (!childTools && !deferred?.size)
         return visibleTools;
     const toolsByName = new Map(visibleTools.map((tool) => [tool.def.name, tool]));
-    for (const tool of childTools) {
+    for (const tool of childTools ?? []) {
         if (!toolsByName.has(tool.def.name))
             toolsByName.set(tool.def.name, tool);
+    }
+    for (const [name, tool] of deferred ?? []) {
+        if (!toolsByName.has(name))
+            toolsByName.set(name, tool);
     }
     return [...toolsByName.values()];
 }

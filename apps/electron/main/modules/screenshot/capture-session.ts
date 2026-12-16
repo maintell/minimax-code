@@ -116,7 +116,6 @@ async function runSession(owner, locale, onMode) {
     let detachIncidentHandler;
     let startupTimer;
     return new Promise((resolve, reject) => {
-        /** Release the region mask, the control bar, the tray. */
         const resetCaptureUi = () => {
             regionMask?.dispose();
             controls?.dispose();

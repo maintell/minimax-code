@@ -1,6 +1,6 @@
 import { screen, app, nativeImage, BrowserWindow } from "electron";
 import path from "node:path";
-import { isEn } from "../../../config/env";
+import { getIsEn } from "../../../utils/tool";
 import { getCategoryLogger } from "../../../utils/logger";
 import { registerTransparentWindow } from "../../../windows/utils";
 import { displayForOverlayTarget } from "./cua-overlay-target";
@@ -312,7 +312,7 @@ export class CuaDesktopOverlay {
                 void this.stop();
         });
         void window
-            .loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(overlayHtml(kind, icon, isEn, this.state))}`)
+            .loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(overlayHtml(kind, icon, getIsEn(), this.state))}`)
             .then(async () => {
             if (window.isDestroyed() || !this.windows.includes(window))
                 return;

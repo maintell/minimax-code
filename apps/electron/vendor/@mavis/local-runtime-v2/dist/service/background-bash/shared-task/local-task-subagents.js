@@ -80,7 +80,6 @@ async function assertTaskTargetDispatchable(host, target) {
     if (dispatchable === false)
         throw new TaskDispatchNotAllowedError(target.resolvedAgentName);
 }
-/** Session creation fields for a resolved Task target. */
 export function taskSessionOwner(target) {
     if (!target.pluginAgent)
         return { agentName: target.resolvedAgentName };

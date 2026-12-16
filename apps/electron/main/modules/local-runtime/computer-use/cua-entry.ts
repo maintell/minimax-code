@@ -1,5 +1,6 @@
 import { ComputerUseError } from "@mavis/computer-use";
 import { startCuaUtilityServer } from "./cua-utility-server";
+import { isShadowDesktopSize } from "./shadow-desktop-policy";
 import { createCuaStructuredLogger } from "./cua-logging";
 const parentPort = process.parentPort;
 if (parentPort) {
@@ -20,6 +21,7 @@ if (parentPort) {
             parentPort: port,
             generation,
             dataDir: process.env.MINIMAX_DATA_DIR ?? '',
+            ...(isShadowDesktopSize(data.shadowSize) ? { shadowSize: data.shadowSize } : {}),
             exit: (code) => process.exit(code),
             onReady: () => parentPort.postMessage({ type: 'cua-ready', generation }),
             onPreviewTarget: (target) => parentPort.postMessage({ type: 'cua-preview-target', generation, target }),
@@ -41,6 +43,7 @@ if (parentPort) {
             }),
             onRelease: (sessionId, turnId) => parentPort.postMessage({ type: 'cua-released', generation, sessionId, turnId }),
             onShadowState: (state) => parentPort.postMessage({ type: 'cua-shadow-state', generation, state }),
+            onShadowTelemetry: (telemetry) => parentPort.postMessage({ type: 'cua-shadow-telemetry', generation, telemetry }),
             onActivityChange: (activeRequestCount) => parentPort.postMessage({
                 type: 'cua-activity',
                 version: 1,

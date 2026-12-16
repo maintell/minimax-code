@@ -98,7 +98,9 @@ export function startLocalRuntimeUtilityServer(options) {
      */
     let pendingAuthContext = null;
     let pendingContextWindowUsageEnabled = null;
+    let pendingLocale = null;
     let pendingRunawayGuardConfig = null;
+    let pendingAccountHoldPolicy = null;
     let pendingPromptSuggestionPolicy = null;
     let pendingAdvisorPolicy = null;
     let pendingBunnyPolicy = null;
@@ -338,9 +340,17 @@ export function startLocalRuntimeUtilityServer(options) {
                 surface.setContextWindowUsageEnabled(pendingContextWindowUsageEnabled);
                 pendingContextWindowUsageEnabled = null;
             }
+            if (pendingLocale !== null) {
+                surface.setLocale?.(pendingLocale);
+                pendingLocale = null;
+            }
             if (pendingRunawayGuardConfig !== null) {
                 surface.setRunawayGuardConfig(pendingRunawayGuardConfig);
                 pendingRunawayGuardConfig = null;
+            }
+            if (pendingAccountHoldPolicy !== null) {
+                surface.setAccountHoldPolicy(pendingAccountHoldPolicy);
+                pendingAccountHoldPolicy = null;
             }
             if (pendingPromptSuggestionPolicy !== null) {
                 surface.setPromptSuggestionPolicy(pendingPromptSuggestionPolicy);
@@ -380,6 +390,7 @@ export function startLocalRuntimeUtilityServer(options) {
             for (const [connectionId, port] of queuedPorts)
                 wirePort(connectionId, port);
             parentPort.postMessage({ type: 'runtime-ready' });
+            surface.startDevReloadWatch?.();
             startHealthReporting();
         }
         catch (error) {
@@ -496,6 +507,16 @@ export function startLocalRuntimeUtilityServer(options) {
                     pendingContextWindowUsageEnabled = message.enabled;
                 }
                 return;
+            case 'runtime-locale':
+                // Apply as soon as the surface exists: startup keeps `starting` while it
+                // awaits the identity sync, and a locale buffered then would be lost.
+                if (surface && (phase === 'starting' || phase === 'ready')) {
+                    surface.setLocale?.(message.locale);
+                }
+                else if (phase === 'idle' || phase === 'starting') {
+                    pendingLocale = message.locale;
+                }
+                return;
             case 'runtime-computer-use-connect':
                 if (!event.ports[0]) {
                     log('runtime-computer-use-connect without a transferred port');
@@ -526,6 +547,16 @@ export function startLocalRuntimeUtilityServer(options) {
                 }
                 else if (phase === 'idle' || phase === 'starting') {
                     pendingRunawayGuardConfig = message.config;
+                }
+                return;
+            case 'runtime-account-hold-policy':
+                // Apply as soon as the surface exists: startup keeps `starting` while it
+                // awaits the identity sync, and a policy buffered then would be lost.
+                if (surface && (phase === 'starting' || phase === 'ready')) {
+                    surface.setAccountHoldPolicy(message.policy);
+                }
+                else if (phase === 'idle' || phase === 'starting') {
+                    pendingAccountHoldPolicy = message.policy;
                 }
                 return;
             case 'runtime-prompt-suggestion-policy':

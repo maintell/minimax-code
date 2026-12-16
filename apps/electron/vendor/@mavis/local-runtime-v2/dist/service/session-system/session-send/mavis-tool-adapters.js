@@ -3,7 +3,7 @@ import { basename } from 'node:path';
 import { isBunnyAgentName } from '@mavis/shared/agent-avatar';
 import { isCoordinatorAgent } from '@mavis/shared/agent-coordination';
 import { logger } from '../../../infra/logging/logger.js';
-import { NESTED_TASK_REFUSAL, SESSION_FOREIGN_TARGET, SHADOW_PRE_FORK_TASK, TASK_TO_COORDINATOR_REFUSAL, } from '../../coordinator-text/index.js';
+import { resolveNestedTaskRefusal, resolveSessionForeignTarget, resolveShadowPreForkTask, resolveTaskToCoordinatorRefusal, } from '../../coordinator-text/index.js';
 import { findSessionAncestor } from '../assignment-tasks/index.js';
 import { createSessionWithFirstMessage } from './mavis-session-create.js';
 import { interruptLocalSession } from './mavis-session-interrupt.js';
@@ -110,7 +110,7 @@ function shadowPreForkTasks(deps, ownTools) {
     const requireNotPreFork = (sessionId) => {
         if (sessionId === undefined || !isPreForkTask(sessionId))
             return;
-        throw sessionSendError(SHADOW_PRE_FORK_TASK, {
+        throw sessionSendError(resolveShadowPreForkTask(), {
             status: 403,
             code: 'BUNNY_SHADOW_PRE_FORK_TASK',
             sessionId,
@@ -191,7 +191,7 @@ async function readScreening(deps, task, req) {
  */
 async function screenedPage(screen, taskId, read, signal) {
     signal?.throwIfAborted();
-    const screened = [...(await screen(taskId, read.messages, read.view))];
+    const screened = [...(await screen(taskId, read.messages, read.view, read.callerSessionId))];
     signal?.throwIfAborted();
     return screened;
 }
@@ -212,7 +212,7 @@ export function buildMavisSessionAdapter(deps) {
             return;
         if ((confirmBunnyTask ?? isBunnyTask)?.(sessionId))
             return;
-        throw sessionSendError(SESSION_FOREIGN_TARGET, {
+        throw sessionSendError(resolveSessionForeignTarget(), {
             status: 403,
             code: 'BUNNY_TARGET_NOT_OWN_TASK',
             sessionId,
@@ -231,7 +231,7 @@ export function buildMavisSessionAdapter(deps) {
         const target = await deps.getSessionById(sessionId);
         if (!isBunnyAgentName(target?.agentName) || isTask(sessionId))
             return;
-        throw sessionSendError(TASK_TO_COORDINATOR_REFUSAL, {
+        throw sessionSendError(resolveTaskToCoordinatorRefusal(), {
             status: 403,
             code: 'ASSIGNMENT_TASK_TO_BUNNY',
             sessionId,
@@ -240,7 +240,7 @@ export function buildMavisSessionAdapter(deps) {
     };
     /** A task never starts Sessions beside it (3.1); the refusal points to its sub-Agents. */
     const sessionCreateRefusal = async (callerSessionId) => isTask(callerSessionId)
-        ? { code: 'ASSIGNMENT_NESTED_TASK', message: NESTED_TASK_REFUSAL }
+        ? { code: 'ASSIGNMENT_NESTED_TASK', message: resolveNestedTaskRefusal() }
         : undefined;
     return {
         ...assignmentTools,
@@ -314,7 +314,7 @@ export function buildMavisSessionAdapter(deps) {
             const screen = await readScreening(deps, { isTask: confirmBunnyTask ?? isBunnyTask, screen: screenTaskMessages }, req);
             return {
                 messages: screen
-                    ? await screenedPage(screen.screen, screen.task, { messages: page.messages, view: req.view }, signal)
+                    ? await screenedPage(screen.screen, screen.task, { messages: page.messages, view: req.view, callerSessionId: req.callerSessionId }, signal)
                     : page.messages,
                 hasMore: page.hasMore,
                 ...(page.nextCursor ? { nextCursor: page.nextCursor } : {}),

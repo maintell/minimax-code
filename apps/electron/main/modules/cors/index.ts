@@ -1,12 +1,8 @@
 /**
- * CORS 处理模块
  * 通过 webRequest 拦截请求，解决 app:// 协议下的跨域问题
  */
 import { session } from "electron";
 import { getStandardUserAgent } from "../../utils/tool";
-/**
- * 从 URL 中提取 Origin（协议 + 主机名）
- */
 function getOriginFromUrl(url) {
     try {
         const parsed = new URL(url);
@@ -43,19 +39,15 @@ export function setupCorsHandler() {
             'https://account.minimax.io',
         ].map((url) => `${url}/*`),
     };
-    // 拦截请求头，修改 Origin 和 User-Agent
     session.defaultSession.webRequest.onBeforeSendHeaders(filter, (details, callback) => {
         const { requestHeaders } = details;
-        // 从请求 URL 提取目标 Origin
         const targetOrigin = getOriginFromUrl(details.url);
         // 使用标准 Chrome User-Agent，避免被 Cloudflare 拦截
         requestHeaders['User-Agent'] = getStandardUserAgent();
-        // 设置 Referer 和 Origin 为请求的目标域名
         requestHeaders['Referer'] = targetOrigin + '/';
         requestHeaders['Origin'] = targetOrigin;
         callback({ requestHeaders });
     });
-    // 拦截响应头，添加 CORS 头（如果不存在）
     session.defaultSession.webRequest.onHeadersReceived(filter, (details, callback) => {
         const responseHeaders = { ...details.responseHeaders };
         delete responseHeaders['access-control-allow-origin'];
@@ -64,7 +56,7 @@ export function setupCorsHandler() {
         delete responseHeaders['access-control-allow-credentials'];
         // B. 重新注入“允许一切”的头，或者专门允许 'app://.'
         // 注意：Electron 中 header key 建议全小写（虽然标准不区分，但有时会有坑）
-        responseHeaders['access-control-allow-origin'] = ['app://.']; // 核心：允许你的 electron 协议
+        responseHeaders['access-control-allow-origin'] = ['app://.'];
         responseHeaders['access-control-allow-headers'] = ['*'];
         responseHeaders['access-control-allow-methods'] = ['GET, POST, PUT, DELETE, OPTIONS'];
         responseHeaders['access-control-allow-credentials'] = ['true'];

@@ -2,7 +2,7 @@ import { resolve } from 'node:path';
 import { LocalSessionHandoffUploadState, } from '@mavis/thrift-gen/generated/desktop-service/types';
 import { isTaskSession, SessionServiceError } from '../../service/session-system/index.js';
 import { completedHandoffCheckpoint, SessionHandoffError, handoffStage, } from '../../service/session-handoff/index.js';
-import { AppError } from '../errors.js';
+import { ACCOUNT_ON_HOLD_ERROR_KEY, AppError } from '../errors.js';
 const HISTORY_PAGE_SIZE = 500;
 const MAX_HISTORY_PAGES = 20;
 const HANDOFF_APPROVAL_TTL_MS = 24 * 60 * 60 * 1_000;
@@ -542,7 +542,8 @@ function assertHandoffSessionScope(session) {
         throw new AppError(409, 'HANDOFF_SUBAGENT_UNSUPPORTED', 'Subagent sessions cannot be handed off to the cloud', false);
     }
 }
-function handoffApplicationError(error) {
+/** @internal Exported only for focused tests. */
+export function handoffApplicationError(error) {
     if (error instanceof AppError)
         return error;
     if (error instanceof SessionServiceError) {
@@ -551,6 +552,11 @@ function handoffApplicationError(error) {
     }
     if (!(error instanceof SessionHandoffError))
         return error;
+    // 账号封控在发请求之前就被拒：不是「交接不可用」，重新登录也没用。
+    // 落到 HANDOFF_UNAVAILABLE/404 会让端上把它当成资源缺失。
+    if (error.diagnostic?.reason === 'account_on_hold') {
+        return new AppError(400, ACCOUNT_ON_HOLD_ERROR_KEY, error.message, false);
+    }
     return new AppError(HANDOFF_ERROR_STATUS[error.code], error.code, error.message, error.retryable || isRetryableSelectionError(error));
 }
 function persistedUploadSelection(operation) {

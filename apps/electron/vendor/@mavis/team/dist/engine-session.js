@@ -1,8 +1,3 @@
-/**
- * EngineSessionManager — session lifecycle for the CycleEngine.
- *
- * Handles: session creation/reuse, completion handles, handle cancellation.
- */
 import { backgroundCtx, logger } from './host-utils.js';
 import { sendError, sendFailed } from './engine-communication.js';
 // ─── Session Manager ────────────────────────────────────────────────
@@ -179,7 +174,6 @@ export class EngineSessionManager {
                 return;
             if (message.end) {
                 if (!activated) {
-                    // Drain stale end events from previous turns
                     logger.debug(ctx, `[team-engine] Draining stale end event — handle not yet activated: sessionId=${sessionId}`);
                     return;
                 }
@@ -203,7 +197,6 @@ export class EngineSessionManager {
                 }
                 return;
             }
-            // Only accumulate content after activation
             if (activated) {
                 const rd = message.respData;
                 const nextContent = rd?.agent_message_chunk?.msg_content ?? rd?.agentMessageChunk?.msgContent;
@@ -248,7 +241,6 @@ export class EngineSessionManager {
         };
         return { promise, cancel, extendTimeout, deadlineAtMs: () => deadlineAtMs, activate };
     }
-    /** Cancel all active completion handles for a plan. */
     cancelHandles(planId) {
         const handles = this.activeHandles.get(planId);
         if (!handles)
@@ -265,11 +257,9 @@ export class EngineSessionManager {
     setActiveHandles(planId, handles) {
         this.activeHandles.set(planId, handles);
     }
-    /** Delete active handles for a plan. */
     deleteActiveHandles(planId) {
         this.activeHandles.delete(planId);
     }
-    /** Clear the session cache for a plan. */
     clearSessionCache(planId) {
         this.sessionCache.delete(planId);
     }

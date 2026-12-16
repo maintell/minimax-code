@@ -223,24 +223,34 @@ async function readDaemon(directory) {
     }
 }
 const TRANSIENT_RENAME_CODES = new Set(['EPERM', 'EACCES', 'EBUSY']);
+const DEFAULT_RENAME_MAX_STEP_MS = 640;
 /**
  * Windows briefly denies renaming a freshly written file or directory while antivirus or the search
- * indexer still holds a handle. Retries only those codes, only on Windows, for about 1.3s;
- * `settled` reports a real conflict (such as an existing lock) that must not be retried.
+ * indexer still holds a handle. Retries only those codes, only on Windows, for about 1.3s by
+ * default (or up to `options.maxWaitMs` for multi-binary component trees); `settled` reports a
+ * real conflict (such as an existing lock) that must not be retried.
  */
-export async function renameSettled(from, to, settled) {
-    for (let delay = 10;; delay *= 2) {
+export async function renameSettled(from, to, settled, options) {
+    const maxWaitMs = options?.maxWaitMs;
+    const maxStepMs = options?.maxStepMs ?? DEFAULT_RENAME_MAX_STEP_MS;
+    let waitedMs = 0;
+    for (let delay = 10;; delay = maxWaitMs === undefined ? delay * 2 : Math.min(delay * 2, maxStepMs)) {
         try {
             await rename(from, to);
             return;
         }
         catch (error) {
             const code = error.code ?? '';
-            if (process.platform !== 'win32' || !TRANSIENT_RENAME_CODES.has(code) || delay > 640)
+            const budgetExhausted = maxWaitMs === undefined ? delay > DEFAULT_RENAME_MAX_STEP_MS : waitedMs >= maxWaitMs;
+            if (process.platform !== 'win32' || !TRANSIENT_RENAME_CODES.has(code) || budgetExhausted)
                 throw error;
             if (settled && (await settled()))
                 throw error;
-            await new Promise((resolve) => setTimeout(resolve, delay));
+            const sleepMs = maxWaitMs === undefined ? delay : Math.min(delay, Math.max(0, maxWaitMs - waitedMs));
+            if (sleepMs <= 0)
+                throw error;
+            await new Promise((resolve) => setTimeout(resolve, sleepMs));
+            waitedMs += sleepMs;
         }
     }
 }

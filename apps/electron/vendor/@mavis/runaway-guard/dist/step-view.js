@@ -12,6 +12,7 @@ export function projectStep(message, toolResults, state, policies, maxBytes, ver
     const resultsByCallId = new Map(toolResults.map((result) => [result.toolCallId, result]));
     const actionKeysByCallId = new Map();
     const expectedResultCallIds = new Set();
+    const pollingContainerCallIds = new Set();
     if (message.role === 'assistant') {
         for (const block of message.content) {
             if (block.type !== 'toolCall')
@@ -43,25 +44,30 @@ export function projectStep(message, toolResults, state, policies, maxBytes, ver
                 ...(trustedToolProvenance ? { trustedToolProvenance } : {}),
             };
             const progressProjection = projectProgressBestEffort(configuredPolicy, toolStep);
-            if (toolStep.result) {
-                projectChildSteps(configuredPolicy, toolStep, policies, state, maxBytes, {
+            const childSummary = toolStep.result
+                ? projectChildSteps(configuredPolicy, toolStep, policies, state, maxBytes, progress, {
                     detectActionKeys,
                     pollingActionKeys,
                     detectResultKeys,
                     errorFamilyKeys,
                     remindableErrorFamilyKeys,
-                });
-            }
+                })
+                : undefined;
             const pollingControl = policy === 'polling' ? progressProjection?.polling : undefined;
             appendPollingControl(progress, pollingControl, progressProjection, block.name, state, maxBytes);
-            if (!pollingControl)
+            if (!pollingControl && !childSummary?.hasStructuredPollingChild) {
                 progress.push({ type: 'interrupt' });
+            }
             // Permission rejection stays excluded from the old detectors, but its
             // trusted task identity must still reset the new polling continuity.
             if (excluded || policy === 'exempt')
                 continue;
             if (result?.isError && isExpectedResultBestEffort(configuredPolicy, toolStep)) {
                 expectedResultCallIds.add(block.id);
+            }
+            const pollingOnlyContainer = childSummary?.hasStructuredPollingChild === true && !childSummary.hasDetectChild;
+            if (pollingOnlyContainer) {
+                pollingContainerCallIds.add(block.id);
             }
             let observedChange = false;
             if (progressProjection && pollingControl?.mode !== 'reset') {
@@ -79,6 +85,7 @@ export function projectStep(message, toolResults, state, policies, maxBytes, ver
                         verifiedProgress: observedChange,
                         continuousPolling: pollingControl?.mode === 'continuous',
                         reminderEligible: pollingControl?.mode === 'continuous' && pollingControl.reminderEligible === true,
+                        ...(pollingControl?.cursor === undefined ? {} : { cursor: pollingControl.cursor }),
                     });
                 }
                 else {
@@ -94,7 +101,7 @@ export function projectStep(message, toolResults, state, policies, maxBytes, ver
                 continue;
             }
             actionKeysByCallId.set(block.id, actionKey);
-            if (observedChange) {
+            if (observedChange || childSummary?.hasObservedChildChange) {
                 // A real change invalidates a mechanical no-change hypothesis for this call only.
                 expectedResultCallIds.add(block.id);
             }
@@ -102,7 +109,7 @@ export function projectStep(message, toolResults, state, policies, maxBytes, ver
                 if (!progressProjection)
                     pollingActionKeys.push(actionKey);
             }
-            else {
+            else if (!pollingOnlyContainer) {
                 detectActionKeys.push(actionKey);
             }
         }
@@ -117,7 +124,7 @@ export function projectStep(message, toolResults, state, policies, maxBytes, ver
             isError: result.isError,
             ...(result.details === undefined ? {} : { details: result.details }),
         };
-        if (policy === 'detect') {
+        if (policy === 'detect' && !pollingContainerCallIds.has(result.toolCallId)) {
             const resultKey = fingerprintWithinBudget(state.secret, projected, maxBytes);
             if (resultKey)
                 detectResultKeys.push(resultKey);
@@ -164,23 +171,68 @@ export function projectStep(message, toolResults, state, policies, maxBytes, ver
  * a repeat, while the same call in consecutive programs accumulates exactly
  * like consecutive steps.
  */
-function projectChildSteps(policy, step, policies, state, maxBytes, sinks) {
+function projectChildSteps(policy, step, policies, state, maxBytes, progress, sinks) {
     const children = childStepsBestEffort(policy, step);
     state.childStepsProjected += children.length;
     const detectActions = new Set();
     const pollingActions = new Set();
     const detectResults = new Set();
     const errorFamilies = new Set();
+    let hasStructuredPollingChild = false;
+    let hasDetectChild = false;
+    let hasObservedChildChange = false;
     for (const child of children) {
         const childPolicy = policies.get(child.toolName);
         const kind = childPolicy?.kind ?? 'detect';
         if (kind === 'exempt')
             continue;
+        const childProgress = child.progress && validProgressProjection(child.progress) ? child.progress : undefined;
+        const childPollingControl = kind === 'polling' ? childProgress?.polling : undefined;
+        let childObservedChange = false;
+        if (kind === 'polling' && childPollingControl) {
+            hasStructuredPollingChild = true;
+            appendPollingControl(progress, childPollingControl, childProgress, child.toolName, state, maxBytes);
+            if (childPollingControl.mode === 'continuous' && childProgress) {
+                const loopKey = fingerprintWithinBudget(state.secret, { toolName: child.toolName, loopKey: childProgress.loopKey }, maxBytes);
+                const progressKey = fingerprintWithinBudget(state.secret, { toolName: child.toolName, progressKey: childProgress.progressKey }, maxBytes);
+                if (loopKey && progressKey) {
+                    childObservedChange = hasPositiveProgress(childProgress);
+                    if (childObservedChange)
+                        hasObservedChildChange = true;
+                    progress.push({
+                        type: 'observation',
+                        kind: 'polling',
+                        loopKey,
+                        progressKey,
+                        verifiedProgress: childObservedChange,
+                        continuousPolling: true,
+                        reminderEligible: childPollingControl.reminderEligible === true,
+                        ...(childPollingControl.cursor === undefined
+                            ? {}
+                            : { cursor: childPollingControl.cursor }),
+                    });
+                }
+                else {
+                    state.fingerprintSkippedCount += Number(!loopKey) + Number(!progressKey);
+                    progress.push({ type: 'interrupt' });
+                }
+            }
+        }
+        else if (kind === 'detect') {
+            hasDetectChild = true;
+            progress.push({ type: 'interrupt' });
+        }
         const keys = childActionKeys(child, childPolicy, kind, state, maxBytes);
         if (keys) {
-            (kind === 'polling' ? pollingActions : detectActions).add(keys.actionKey);
-            if (keys.resultKey)
-                detectResults.add(keys.resultKey);
+            if (kind === 'polling') {
+                if (!childProgress)
+                    pollingActions.add(keys.actionKey);
+            }
+            else if (!childObservedChange) {
+                detectActions.add(keys.actionKey);
+                if (keys.resultKey)
+                    detectResults.add(keys.resultKey);
+            }
         }
         const familyKey = childErrorFamilyKey(child, childPolicy, keys?.actionKey, state, maxBytes);
         if (!familyKey)
@@ -193,6 +245,7 @@ function projectChildSteps(policy, step, policies, state, maxBytes, sinks) {
     sinks.pollingActionKeys.push(...pollingActions);
     sinks.detectResultKeys.push(...detectResults);
     sinks.errorFamilyKeys.push(...errorFamilies);
+    return { hasStructuredPollingChild, hasDetectChild, hasObservedChildChange };
 }
 /**
  * The parent keeps arguments for only a few tools; a child without them is
@@ -393,7 +446,11 @@ function validPollingControl(value) {
     return (value === undefined ||
         (isRecord(value) &&
             (value.mode === 'continuous' || value.mode === 'reset') &&
-            (value.reminderEligible === undefined || typeof value.reminderEligible === 'boolean')));
+            (value.reminderEligible === undefined || typeof value.reminderEligible === 'boolean') &&
+            (value.cursor === undefined ||
+                (typeof value.cursor === 'number' &&
+                    Number.isSafeInteger(value.cursor) &&
+                    value.cursor >= 0))));
 }
 function errorFamily(toolName, details, content) {
     const structured = structuredErrorCode(details);

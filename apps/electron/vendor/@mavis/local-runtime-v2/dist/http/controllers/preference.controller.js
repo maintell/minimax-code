@@ -2,7 +2,6 @@ import { PreferenceControllerBase } from '../generated/preference-controller-bas
 import { AppError, NotImplementedError } from '../errors.js';
 import { HTTPException } from 'hono/http-exception';
 import { GLOBAL_INSTRUCTIONS_MAX_BYTES, GlobalInstructionsError, } from '../../service/turn-system/index.js';
-import { ComputerUsePreferenceError, } from '../../service/computer-use/index.js';
 function isComposerSendBehavior(value) {
     return value === 'queue' || value === 'steer';
 }
@@ -14,34 +13,6 @@ export class PreferenceController extends PreferenceControllerBase {
     constructor(options = {}) {
         super();
         this.options = options;
-    }
-    async getComputerUseDefaultPreference(_ctx, _req) {
-        return this.mapComputerUsePreferenceErrors(() => this.requireComputerUsePreference().get());
-    }
-    async putComputerUseDefaultPreference(_ctx, req) {
-        if (typeof req.enabled !== 'boolean') {
-            throw new AppError(400, 'INVALID_COMPUTER_USE_PREFERENCE', 'enabled must be a boolean');
-        }
-        return this.mapComputerUsePreferenceErrors(() => this.requireComputerUsePreference().set(req.enabled));
-    }
-    requireComputerUsePreference() {
-        if (!this.options.computerUseDefaultPreference) {
-            throw new AppError(503, 'COMPUTER_USE_UNAVAILABLE', 'Computer Use is unavailable on this host');
-        }
-        return this.options.computerUseDefaultPreference;
-    }
-    async mapComputerUsePreferenceErrors(operation) {
-        try {
-            return await operation();
-        }
-        catch (error) {
-            if (error instanceof ComputerUsePreferenceError) {
-                throw new AppError(error.code === 'SCOPE_UNAVAILABLE' ? 401 : 409, `COMPUTER_USE_${error.code}`, error.message);
-            }
-            if (error instanceof AppError)
-                throw error;
-            throw new AppError(500, 'COMPUTER_USE_PREFERENCE_FAILED', 'Computer Use preference operation failed');
-        }
     }
     async getComposerSendBehavior(ctx, req) {
         void ctx;

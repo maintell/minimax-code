@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { initializeQuestionnaireLifecycles } from '../initialize.js';
 import { QUESTIONNAIRE_TTL_MS, } from '@mavis/shared/questionnaire';
 import { LocalQuestionnaireError } from '../../../infra/legacy-db/questionnaire-errors.js';
@@ -11,6 +12,7 @@ import { expireStaleQuestionnairesOnStartup, recoverQuestionnairesOnStartup, } f
 import { QuestionnaireV2Lifecycle } from '../response-mode/v2-lifecycle.js';
 import { isV2Questionnaire } from '../response-mode/v2-state.js';
 import { isQuestionnaireAgentAllowed, QuestionnaireRequestLifecycle, } from '../lifecycle/request-lifecycle.js';
+import { runUserInput, submittedRequest } from '../../session-system/index.js';
 import { QuestionnaireServiceSupport } from './service-support.js';
 import { projectPluginPreparationOutcome, projectQuestionnaireRecord } from './request-view.js';
 import { PLUGIN_PREPARATION_MODE } from '../lifecycle/plugin-preparation.js';
@@ -60,6 +62,23 @@ export class LocalQuestionnaireService extends QuestionnaireServiceSupport {
     }
     async reply(input) {
         const candidate = await this.deps.store.get(input.requestId);
+        const route = () => this.routeReply(input, candidate);
+        // The user's answer to a coordinator's main conversation is run by its inbox's Worker (spec
+        // 5.1); the row is read here anyway, so the hand-over costs no extra read. An answer the
+        // Runtime gave itself after a timeout is not the user's input.
+        if (input.source === 'auto' || !candidate?.sessionId)
+            return route();
+        return runUserInput(this.deps.userInputInbox?.(), [
+            {
+                kind: 'questionnaire_answer',
+                targetSessionId: candidate.sessionId,
+                // A v2 question can be answered more than once: each submission is its own.
+                dedupeKey: `questionnaire_answer:${input.requestId}:${randomUUID()}`,
+                payload: submittedRequest(input),
+            },
+        ], route);
+    }
+    async routeReply(input, candidate) {
         // Route by the stored column: v2 rows have their own reply rules and are
         // never Goal-owned; legacy rows keep the original Goal / generic paths.
         if (candidate && isV2Questionnaire(candidate))

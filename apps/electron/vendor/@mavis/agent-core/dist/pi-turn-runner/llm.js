@@ -1,6 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import { streamSimple } from '@earendil-works/pi-ai';
 import { withContentReviewErrorShield } from './content-review.js';
+import { withStreamSimpleBodyAdmission } from './request-body-byte-admission.js';
 import { LLM_REQUEST_TIMEOUT_MS } from './defaults.js';
 import { resolveLLMStreamTimeouts, withLLMStreamTimeouts, } from './llm-stream-timeout.js';
 import { isBackgroundTaskUserMessage } from '../protocol/user-message-origin.js';
@@ -12,7 +13,10 @@ export function composeStreamFn(resolved, resume) {
     const callerHeaders = resolved.headers && Object.keys(resolved.headers).length > 0 ? resolved.headers : undefined;
     // 网关 content_error 的引导词只给模型看：紧贴 provider 换成中性文案，外层的重试、
     // 指标、超时、事件和历史都看不到它。
-    const shielded = withContentReviewErrorShield(resolved.streamFn);
+    const defaultBaseStream = resolved.streamFn === undefined && resolved.maxSerializedInputBytes !== undefined
+        ? withStreamSimpleBodyAdmission(resolved.maxSerializedInputBytes)
+        : resolved.streamFn;
+    const shielded = withContentReviewErrorShield(defaultBaseStream);
     const hostClamped = withHostMaxOutputTokens(shielded, resolved);
     const cacheWrapped = withCacheRetention(hostClamped, resolved.cacheRetention);
     const maxTokensWrapped = typeof resolved.maxTokens === 'number' && resolved.maxTokens > 0
@@ -40,6 +44,7 @@ export function setLLMHook(agent, turn, history) {
     let checkpointCallCount = 0;
     agent.transformContext = async (messages, signal) => {
         turn.recovery.lastRequestPrepared = false;
+        turn.recovery.replaying = false;
         const request = await prepareRequest(messages, signal);
         turn.recovery.lastRequest = [...request];
         turn.recovery.lastRequestPrepared = true;
@@ -58,6 +63,7 @@ export function setLLMHook(agent, turn, history) {
         // may change it, and none runs.
         if (recovery?.replay) {
             checkpointCallCount += 1;
+            turn.recovery.replaying = true;
             return [...recovery.requestMessages];
         }
         if (turn.hooks.beforeLLM.length === 0)

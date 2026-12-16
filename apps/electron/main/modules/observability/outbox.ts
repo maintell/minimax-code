@@ -3,12 +3,14 @@ import { readFileSync, existsSync, renameSync, unlinkSync, statSync, writeFileSy
 import { sanitizeBrowserTelemetryPayload } from "./browser-telemetry-sanitizer";
 import { BROWSER_RECORDED_RENDERER_BACKENDS } from "@mavis/shared/browser-telemetry";
 import path from "node:path";
+import { FORCED_RELOAD_PROCESS_EXIT_GRACE_MS } from "../../lifecycle/renderer-incident-controller";
 import { randomUUID } from "node:crypto";
 import { app, ipcMain } from "electron";
 import { IPC_CHANNELS } from "../../config/constants";
 import { isPackagedLaunchSmokeEnabled } from "../../config/packaged-launch-smoke";
 import { boundFailureDetail } from "./failure-detail";
 import { sanitizeWorkspaceIndexingPayload } from "./workspace-indexing";
+import { BACKGROUND_DESKTOP_RUNTIME_EVENT, sanitizeBackgroundDesktopRuntimePayload } from "./background-desktop";
 import { MINIAPP_CREATION_STATE_EVENT, sanitizeMiniAppCreationPayload } from "./miniapp-creation";
 import { MINIAPP_DEPRECATED_API_EVENT, sanitizeMiniAppDeprecatedApiPayload } from "./miniapp-deprecated-api";
 import { AUTH_REFRESH_SUMMARY_EVENT, sanitizeAuthRefreshSummaryPayload } from "./auth-refresh-summary";
@@ -240,6 +242,12 @@ function sanitizeGenericProbePayload(eventName, payload) {
     }
     if (eventName === 'workspace_indexing.state') {
         return { ...safeCommonMetadata(payload), ...sanitizeWorkspaceIndexingPayload(payload) };
+    }
+    if (eventName === BACKGROUND_DESKTOP_RUNTIME_EVENT) {
+        return {
+            ...safeCommonMetadata(payload),
+            ...sanitizeBackgroundDesktopRuntimePayload(payload),
+        };
     }
     if (eventName === MINIAPP_CREATION_STATE_EVENT) {
         return { ...safeCommonMetadata(payload), ...sanitizeMiniAppCreationPayload(payload) };
@@ -561,8 +569,12 @@ function safeAppVersion() {
     }
 }
 /** Mark a renderer crash caused by our own recovery flow as expected telemetry. */
-export function markElectronObservabilityExpectedRendererExit(windowId, untilMs = Date.now() + 10000) {
+export function markElectronObservabilityExpectedRendererExit(windowId, untilMs = Date.now() + FORCED_RELOAD_PROCESS_EXIT_GRACE_MS) {
     expectedRendererExitUntil.set(windowId, untilMs);
+}
+/** Revoke expected-exit suppression once a replacement renderer finishes loading or recovery aborts. */
+export function clearElectronObservabilityExpectedRendererExit(windowId) {
+    expectedRendererExitUntil.delete(windowId);
 }
 /** Suppress generic renderer crash probes while the app is already shutting down. */
 export function setElectronObservabilityShuttingDown(value) {

@@ -46,7 +46,7 @@ export function buildEmbeddedBrowserToolAdapter(options = {}) {
         async execute(ctx, action, input, signal) {
             if (signal?.aborted)
                 throw new Error('Operation aborted');
-            if (!isEnabled())
+            if (!isEnabled() && action !== 'finish_handoff')
                 throw new Error('FilePanel Browser is not enabled');
             const sessionId = ctx.sessionId.trim();
             if (!sessionId)
@@ -66,10 +66,16 @@ export function buildEmbeddedBrowserToolAdapter(options = {}) {
             const manager = await getManager();
             if (signal?.aborted)
                 throw new Error('Operation aborted');
+            if (action === 'bind_handoff' || action === 'finish_handoff') {
+                return (!ctx.browserEphemeral &&
+                    (manager.updateQuestionnaireHandoff?.(sessionId, ctx.turnId, action, trustedInput) ??
+                        false));
+            }
             let revealedAction = action;
             let revealedPluginId;
-            // A program's reads do not refresh the Browser header or reveal the panel.
-            let changedBrowser = !program;
+            // A program's reads, and reading the history, do not refresh the Browser
+            // header or reveal the panel.
+            let changedBrowser = !program && action !== 'history';
             try {
                 const turn = {
                     turnId: ctx.turnId,
@@ -98,6 +104,9 @@ export function buildEmbeddedBrowserToolAdapter(options = {}) {
                 }
                 const result = await manager.executeAgentTool(sessionId, action, trustedInput, signal, {
                     ...turn,
+                    ...(ctx.bunnyBrowserHandoff === true && !ctx.browserEphemeral
+                        ? { bunnyBrowserHandoff: true }
+                        : {}),
                     ...(reveal ? { reveal } : {}),
                 });
                 if (action === 'open_tab' &&

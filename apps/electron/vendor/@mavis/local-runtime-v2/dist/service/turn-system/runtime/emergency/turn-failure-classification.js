@@ -1,3 +1,4 @@
+import { ACCOUNT_ON_HOLD_ERROR_CODE } from '@mavis/shared/platform-error-codes';
 import { OUTPUT_LIMIT_EXHAUSTED_REASON } from '@mavis/context-manager';
 import { classifyLLMErrorToCode, normalizeLLMError, toLLMMetricErrorKind, toLLMProtocolClassification, } from '@mavis/shared/llm-error-classifier';
 /** Longest excerpt of the provider's words in the incident note (spec 5.1). */
@@ -57,12 +58,19 @@ export function classifyTurnFailure(failure) {
         return classified('host_internal', text);
     }
     const normalized = failure.normalized ?? normalizeLLMError({ errorMessage: text });
+    const { facts } = normalized;
+    const code = failureErrorCode(normalized, text);
+    // 账号封控换上下文修不了：服务端在 hold 结束前会一直拒绝，重发只会再撞一次。
+    if (code === ACCOUNT_ON_HOLD_ERROR_CODE)
+        return undefined;
     if (!emergencyCanHelp(normalized, text))
         return undefined;
-    const { facts } = normalized;
-    const code = toLLMProtocolClassification(normalized)?.code ?? classifyLLMErrorToCode(text)?.status_code;
     const category = providerCategory({ facts, status: httpStatus(facts), text });
     return classified(category, normalized.sanitizedMessage ?? text, code);
+}
+/** The protocol code this failure carries, when the classifier recognizes one. */
+function failureErrorCode(normalized, text) {
+    return toLLMProtocolClassification(normalized)?.code ?? classifyLLMErrorToCode(text)?.status_code;
 }
 /** Signals and statuses of a failure a new context cannot fix (spec 2.2). */
 const ENVIRONMENTAL_SIGNALS = [

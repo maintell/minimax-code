@@ -2,7 +2,7 @@ import { BedrockRuntimeClient, BedrockRuntimeServiceException, StopReason as Bed
 import { NodeHttpHandler } from "@smithy/node-http-handler";
 import { calculateCost } from "../models.js";
 import { AssistantMessageEventStream } from "../utils/event-stream.js";
-import { parseStreamingJson } from "../utils/json-parse.js";
+import { parseStreamingJson, parseStreamingJsonChunk } from "../utils/json-parse.js";
 import { notifyProviderError } from "../utils/provider-error.js";
 import { createHttpProxyAgentsForTarget } from "../utils/node-http-proxy.js";
 import { sanitizeSurrogates } from "../utils/sanitize-unicode.js";
@@ -317,7 +317,7 @@ function handleContentBlockDelta(event, blocks, output, stream) {
     }
     else if (delta?.toolUse && block?.type === "toolCall") {
         block.partialJson = (block.partialJson || "") + (delta.toolUse.input || "");
-        block.arguments = parseStreamingJson(block.partialJson);
+        block.arguments = parseStreamingJsonChunk(block.partialJson, block.arguments);
         stream.push({ type: "toolcall_delta", contentIndex: index, delta: delta.toolUse.input || "", partial: output });
     }
     else if (delta?.reasoningContent) {

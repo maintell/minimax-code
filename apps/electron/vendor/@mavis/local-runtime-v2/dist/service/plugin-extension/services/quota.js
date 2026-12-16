@@ -1,7 +1,14 @@
 /** Per-plugin, per-minute quotas (two.md §3 调用入口检查). */
 export const EXTENSION_QUOTAS = {
+    httpFetch: 60,
     mcpCall: 60,
     toast: 6,
+};
+/** Bounds of one `ctx.http.fetch`; `responseMaxBytes` counts decoded bytes, as they are read. */
+export const HTTP_FETCH_LIMITS = {
+    timeoutMs: 30_000,
+    responseMaxBytes: 4 * 1024 * 1024,
+    bodyMaxLength: 4_194_304,
 };
 /**
  * `ctx.command.register` budgets. A session's snapshot is one renderer frame: past `perSession`

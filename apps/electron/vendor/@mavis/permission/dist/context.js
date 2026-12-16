@@ -11,9 +11,6 @@
  * Reference: permission_design.md §3 (Persistence Layer) and §4.2 (Design Decisions).
  */
 import { logger } from './host-utils.js';
-// ---------------------------------------------------------------------------
-// Factory
-// ---------------------------------------------------------------------------
 /**
  * Create a new {@link ToolPermissionContext} from a configuration object.
  *
@@ -44,9 +41,6 @@ export function createToolPermissionContext(config) {
     });
     return ctx;
 }
-// ---------------------------------------------------------------------------
-// Immutable update
-// ---------------------------------------------------------------------------
 /**
  * Apply a {@link PermissionUpdate} to a context, returning a **new** frozen
  * context. The original `ctx` is never mutated.
@@ -66,9 +60,6 @@ export function applyPermissionUpdate(ctx, update) {
             return removeRules(ctx, update.source, update.rules, update.behavior);
     }
 }
-// ---------------------------------------------------------------------------
-// Internal helpers
-// ---------------------------------------------------------------------------
 function cloneContextWith(ctx, patch) {
     return Object.freeze({
         mode: patch.mode ?? ctx.mode,
@@ -92,7 +83,6 @@ function cloneContextWith(ctx, patch) {
         interactiveTools: ctx.interactiveTools,
     });
 }
-/** Check if two rule values are semantically equal. */
 function ruleValueEquals(a, b) {
     if (a.toolName !== b.toolName || (a.ruleContent ?? '') !== (b.ruleContent ?? ''))
         return false;
@@ -125,9 +115,7 @@ function addRules(ctx, source, values, behavior) {
     return cloneContextWith(ctx, { rules: existing });
 }
 function replaceRules(ctx, source, values, behavior) {
-    // Remove existing rules that match the given source + behavior
     const kept = ctx.rules.filter((r) => !(r.source === source && r.ruleBehavior === behavior));
-    // Append the new rules
     const newRules = values.map((value) => ({
         source,
         ruleBehavior: behavior,
@@ -145,9 +133,6 @@ function removeRules(ctx, source, values, behavior) {
     logger.info({ source, behavior, removed: ctx.rules.length - remaining.length }, 'Removed permission rules');
     return cloneContextWith(ctx, { rules: remaining });
 }
-// ---------------------------------------------------------------------------
-// Query helpers
-// ---------------------------------------------------------------------------
 /**
  * Check whether a tool has a whole-tool rule (no ruleContent) for a given behavior.
  *
@@ -166,15 +151,9 @@ export function getContentRulesForTool(ctx, toolName, behavior) {
         r.ruleBehavior === behavior &&
         r.ruleValue.ruleContent !== undefined);
 }
-/**
- * Check if the context is in bypass mode.
- */
 export function isBypassMode(ctx) {
     return ctx.mode === 'bypassPermissions';
 }
-/**
- * Check if a tool is registered as requiring user interaction.
- */
 export function isInteractiveTool(ctx, toolName) {
     return ctx.interactiveTools.has(toolName);
 }

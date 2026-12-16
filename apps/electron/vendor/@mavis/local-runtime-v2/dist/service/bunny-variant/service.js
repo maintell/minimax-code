@@ -4,6 +4,7 @@
  * versions until each model's first action is known. No tool ever runs.
  */
 import { BunnyVariantError, } from './contracts.js';
+import { isBunnyEnglishLocale } from '@mavis/shared/bunny-task-report';
 import { describeBunnyPromptMismatch, locateBunnyPrompt, readBunnyPromptFile, swapBunnyPrompt, } from './bunny-anchor.js';
 import { readFirstAction, responseBlocks, summarizeBlocks } from './first-action.js';
 import { applyPatches, isReplayableApi } from './request-edit.js';
@@ -12,12 +13,21 @@ const MAX_RUNS_PER_VARIANT = 10;
 const MAX_VARIANTS = 8;
 const DEFAULT_CONCURRENCY = 6;
 /** What the panel shows when a call cannot be replayed because its request body is gone. */
-const REQUEST_STATUS_MESSAGES = {
+const REQUEST_STATUS_MESSAGES_ZH = {
     not_captured: '这次调用没有录到请求体',
     omitted_too_large: '请求体太大，录制时没有保存',
     capture_failed: '请求体录制失败',
     payload_missing: '请求体已被外部删除',
 };
+const REQUEST_STATUS_MESSAGES_EN = {
+    not_captured: 'Request body was not captured for this call',
+    omitted_too_large: 'Request body was too large to save during capture',
+    capture_failed: 'Failed to capture request body',
+    payload_missing: 'Request body was removed externally',
+};
+function requestStatusMessage(status) {
+    return (isBunnyEnglishLocale() ? REQUEST_STATUS_MESSAGES_EN : REQUEST_STATUS_MESSAGES_ZH)[status];
+}
 /** Recorded calls whose prompt location is remembered. */
 const LOCATED_CACHE_LIMIT = 200;
 const NO_REVISIONS = async () => [];
@@ -248,7 +258,7 @@ export class BunnyVariantService {
         const payloads = await this.deps.calls.readPayloads(sessionId, callId);
         if (payloads.requestStatus !== 'available' || payloads.requestJson === undefined) {
             const status = payloads.requestStatus === 'available' ? 'payload_missing' : payloads.requestStatus;
-            throw new BunnyVariantError(REQUEST_STATUS_MESSAGES[status], 409, status);
+            throw new BunnyVariantError(requestStatusMessage(status), 409, status);
         }
         return { call, body: parseBody(payloads.requestJson) };
     }

@@ -18,9 +18,11 @@ import { ConversationTurnRejectedError } from '@mavis/conversation-contract';
 import { imLogger as logger } from '@mavis/shared/local-runtime-logging/im-logger';
 import { CHANNEL_STEER_PRODUCER_ID, describeFollowError, } from './channel-follow-contracts.js';
 import { checkReplayBeforeSteer, findMergedEventTurn } from './channel-follow-replay.js';
+import { acceptsUserInput, reportStartedTurn, runUserInput, submittedRequest, } from '../../../session-system/index.js';
 /** Today's IM enqueue: submit with queueing allowed, projected to the queue receipt. */
 export async function submitChannelMessage(ingress, submit) {
     const accepted = await ingress.submit(submit);
+    reportStartedTurn(submit.sessionId, accepted?.turnId);
     return accepted.queue
         ? {
             itemId: accepted.queue.itemId,
@@ -32,8 +34,29 @@ export async function submitChannelMessage(ingress, submit) {
 /**
  * Routes one ordinary IM message by the follow-up preference. Logs exactly one
  * routing decision line per message (no message content).
+ *
+ * An IM message is the user's own input (event-driven spec 5.1): to a coordinator's main
+ * conversation, the routing below runs through the host's user-input inbox, keyed by the IM event
+ * it came from, so a replayed event writes no second one. The chat context stays out of the
+ * written request: it can carry a transport token.
  */
-export async function routeChannelFollowMessage(deps, input) {
+export function routeChannelFollowMessage(deps, input) {
+    const { submit } = input;
+    const inbox = deps.userInputInbox;
+    const route = () => routeNow(deps, input);
+    if (!acceptsUserInput(inbox, submit.sessionId))
+        return route();
+    return runUserInput(inbox, [
+        {
+            kind: 'user_message',
+            targetSessionId: submit.sessionId,
+            dedupeKey: `user_message:${submit.sessionId}:channel:${submit.clientRequestId ?? randomUUID()}`,
+            // The submit as routed, every field but the chat's transport token (spec 2.4).
+            payload: { ...submittedRequest(submit), source: input.source },
+        },
+    ], route);
+}
+async function routeNow(deps, input) {
     const decision = newFollowDecision(input);
     try {
         const plan = await planFollowRoute(deps, input, decision);

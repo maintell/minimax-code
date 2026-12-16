@@ -1,8 +1,10 @@
 export * from './contracts.js';
-export { SPACE_CONTEXT_ARCHIVE_FILE, SPACE_CONTEXT_FILE, SPACE_CONTEXT_LOCKED_SECTIONS, SPACE_CONTEXT_SECTIONS, SPACE_CONTEXT_SUMMARY_LIMIT, SPACE_CONTEXT_SUMMARY_SOFT_LIMIT, SpaceContextConflictError, parseSpaceContext, readSpaceContext, spaceContextExcerpt, spaceContextLockedSection, spaceContextNeedsTidy, spaceContextRevision, spaceContextSection, spaceContextSections, validateSpaceContextSummary, writeTidiedSpaceContext, } from './files/library/space-context.js';
+export { ALL_SPACE_CONTEXT_LOCKED_SECTIONS, SPACE_CONTEXT_ARCHIVE_FILE, SPACE_CONTEXT_FILE, SPACE_CONTEXT_LOCKED_SECTIONS, SPACE_CONTEXT_LOCKED_SECTIONS_EN, SPACE_CONTEXT_SECTIONS, SPACE_CONTEXT_SECTIONS_EN, SPACE_CONTEXT_SUMMARY_LIMIT, SPACE_CONTEXT_SUMMARY_SOFT_LIMIT, SpaceContextConflictError, parseSpaceContext, readSpaceContext, spaceContextExcerpt, spaceContextLockedSection, spaceContextNeedsTidy, spaceContextRevision, spaceContextSection, spaceContextSections, validateSpaceContextSummary, writeTidiedSpaceContext, } from './files/library/space-context.js';
 export { BUNNY_DATABASE_DIR, BUNNY_TRASH_DIR, SPACE_ARTIFACTS_DIR, SPACE_META_FILE, assertSpaceId, scanSpaceDirectories, } from './files/library/space-directory.js';
 export { ComposerSendBehaviorPreference, ComposerEnterBehaviorPreference, createComposerPreferences, } from './composer-preferences.js';
+export { USER_INPUT_KINDS, acceptsUserInput, hearStartedTurns, reportStartedTurn, runUserInput, stopUserInput, submittedRequest, } from '../../infra/conversation/user-input-inbox.js';
 export { createPtcDeviceCohortStore } from './sessions/support/ptc-device-cohort-store.js';
+export { COMPACTION_DEFAULT_MODEL_COHORT_KEY, createCompactionDefaultModelCohortStore, readApolloWrittenCompactionModel, } from './sessions/support/compaction-default-model-cohort-store.js';
 export * from './agent-projection.js';
 export * from './initialize.js';
 export * from './query-collapse-state.js';
@@ -67,5 +69,4 @@ export { isLocalDirectTaskPurpose } from './conversation/session-policy.js';
 export { detectProjectInstructions } from './project-compatibility/instructions.js';
 export { hostCreateRootSession } from './conversation/create-root-session.js';
 export { routeLocalCommunicationApi } from './compatibility/communication-api.js';
-export * from './suggestions/index.js';
 //# sourceMappingURL=index.js.map

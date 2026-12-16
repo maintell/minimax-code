@@ -1,18 +1,19 @@
 import { trustedPreviewHost, validPreviewTarget, validPreviewBounds } from "./preview-host-guard";
-import { ipcMain } from "electron";
+import { ipcMain, BrowserWindow } from "electron";
 import { getRuntimeRegion, getRuntimeBuildEnv } from "@mavis/config";
 import { resolveLocalRuntimeDataDir } from "../modules/local-runtime/data-dir";
 import { miniAppPreviewCache } from "../modules/browser/miniapp-preview-cache";
 import { beginMiniAppNavigationRevocation } from "../modules/browser/miniapp-host-navigation-permissions.js";
-import { parseMiniAppPermissionId, parseMiniAppPermissionList, parseMiniAppWindowPatch, readMiniAppFileOpenInput } from "@mavis/shared/miniapp-surface";
+import { parseMiniAppPermissionSubmitRequest, parseMiniAppPermissionId, settableMiniAppPermissionStates, parseMiniAppPermissionList, parseMiniAppAutostartState, parseMiniAppWindowPatch, readMiniAppFileOpenInput } from "@mavis/shared/miniapp-surface";
 import { windowManager } from "../windows/manager";
 import { getMainWindow } from "../windows/mainWindow";
 import { IPC_CHANNELS } from "../config/constants";
 import { getEmbeddedBrowserManager, syncManagedMiniAppLoopbackCredential } from "../modules/browser/embedded-browser-manager";
-import { closeManagedMiniAppPages, readRunningMiniAppCredential, runManagedMiniAppStop, runManagedMiniAppLaunch, openManagedMiniAppSurface } from "../modules/browser/miniapp-surface";
-import { requestUtilityMiniApp, setUtilityMiniAppPermission } from "../modules/local-runtime/utility";
+import { closeManagedMiniAppPages, readRunningMiniAppCredential, runManagedMiniAppStop, runManagedMiniAppLaunch, openManagedMiniAppSurface, openManagedMiniAppSurfaceForAutostart } from "../modules/browser/miniapp-surface";
+import { requestUtilityMiniApp, setUtilityMiniAppPermission, submitUtilityMiniAppPermissions, setUtilityMiniAppAutostart } from "../modules/local-runtime/utility";
 import { readMiniAppBrokerFailureDiagnostic } from "../modules/local-runtime/utility/miniapp-broker.js";
 import { getCategoryLogger } from "../utils/logger.js";
+import { trustedHost } from "./miniAppComposer.ipc.js";
 const miniAppOpenLogger = getCategoryLogger('archon', 'miniapp-open');
 const miniAppControlLogger = getCategoryLogger('archon', 'miniapp-control');
 const MAX_DIAGNOSTIC_PLUGIN_ID_LENGTH = 80;
@@ -82,6 +83,7 @@ export function setupMiniAppIPC() {
                     success: true,
                     miniApps: result.miniApps,
                     ...(result.capacity ? { capacity: result.capacity } : {}),
+                    ...(result.autostartPluginIds ? { autostartPluginIds: result.autostartPluginIds } : {}),
                 }
                 : { success: false, code: 'start_failed' };
         }
@@ -95,7 +97,7 @@ export function setupMiniAppIPC() {
             return { success: false, code };
         }
     });
-    ipcMain.handle(IPC_CHANNELS.MINIAPP_OPEN, (_event, params) => openMiniApp(params));
+    ipcMain.handle(IPC_CHANNELS.MINIAPP_OPEN, (event, params) => openMiniApp(params, event));
     ipcMain.handle(IPC_CHANNELS.MINIAPP_PRESENT, (_event, params) => presentMiniApp(params));
     ipcMain.handle(IPC_CHANNELS.MINIAPP_REFRESH, (_event, params) => controlMiniApp('refresh', params));
     ipcMain.handle(IPC_CHANNELS.MINIAPP_STOP, (_event, params) => controlMiniApp('stop', params));
@@ -104,67 +106,134 @@ export function setupMiniAppIPC() {
     ipcMain.handle(IPC_CHANNELS.MINIAPP_ATTACH, (_event, params) => controlMiniApp('attach', params));
     ipcMain.handle(IPC_CHANNELS.MINIAPP_APPLY_UPDATE, (_event, params) => applyMiniAppUpdate(params));
     setupMiniAppPermissionsIPC();
+    setupMiniAppAutostartIPC();
     setupMiniAppWindowHandleIPC();
 }
 /**
- * Plugin-detail switches; the Host renderer passes plain ids, Main re-validates them. A switch
- * changes what the Host admits from the next call on; revoked navigation observers also end.
+ * Plugin-detail settings and the Mini App checklist. These can grant permissions, so only the
+ * Host renderer itself is answered; it passes plain ids and Main re-validates them. A change
+ * applies to the Host from the next call on; a deny of navigation also ends revoked observers.
  */
 function setupMiniAppPermissionsIPC() {
-    ipcMain.handle(IPC_CHANNELS.MINIAPP_PERMISSIONS_LIST, async (_event, params) => {
+    ipcMain.handle(IPC_CHANNELS.MINIAPP_PERMISSIONS_LIST, async (event, params) => {
+        if (!trustedHost(event) || !isRecordWithOnlyKeys(params, ['pluginId'])) {
+            return { success: false, code: 'invalid_request' };
+        }
+        const pluginId = normalizeIdentifier(params.pluginId);
+        if (!pluginId)
+            return { success: false, code: 'invalid_request' };
+        return permissionsResponse(pluginId, () => requestUtilityMiniApp('permissions.list', pluginId));
+    });
+    ipcMain.handle(IPC_CHANNELS.MINIAPP_PERMISSIONS_SET, async (event, params) => {
+        const request = trustedHost(event) ? readPermissionSetRequest(params) : null;
+        if (!request)
+            return { success: false, code: 'invalid_request' };
+        const { pluginId, permission, state } = request;
+        // Electron's own readers know on and off only: everything but a deny is on.
+        const enabled = state !== 'deny';
+        // Revoke old observers and block new authorization until this write settles.
+        // A lost reply cannot revive old subscriptions; later calls read the Runtime afresh.
+        const revokeNavigation = permission === 'host:navigation.read' && !enabled;
+        const releaseRevocation = revokeNavigation
+            ? beginMiniAppNavigationRevocation(pluginId)
+            : undefined;
+        try {
+            if (revokeNavigation) {
+                getEmbeddedBrowserManager().onMiniAppPermissionChanged(pluginId, permission, false);
+            }
+            const response = await permissionsResponse(pluginId, () => setUtilityMiniAppPermission(request));
+            if (response.success && !revokeNavigation) {
+                getEmbeddedBrowserManager().onMiniAppPermissionChanged(pluginId, permission, enabled);
+            }
+            return response;
+        }
+        finally {
+            // Even an unknown result releases this temporary gate. No local grant is restored:
+            // successful denies remain denied by the Runtime; failed writes leave no local deny latch.
+            releaseRevocation?.();
+        }
+    });
+    // Checklist permissions (Agent, session, connector) have no Electron-side reader to tell.
+    ipcMain.handle(IPC_CHANNELS.MINIAPP_PERMISSIONS_SUBMIT, async (event, params) => {
+        const parsed = trustedHost(event) && isRecordWithOnlyKeys(params, ['pluginId', 'choices'])
+            ? parseMiniAppPermissionSubmitRequest(params)
+            : null;
+        const pluginId = parsed ? normalizeIdentifier(parsed.pluginId) : null;
+        if (!parsed || !pluginId)
+            return { success: false, code: 'invalid_request' };
+        return permissionsResponse(pluginId, () => submitUtilityMiniAppPermissions({ pluginId, choices: parsed.choices }));
+    });
+}
+function readPermissionSetRequest(params) {
+    if (!isRecordWithOnlyKeys(params, ['pluginId', 'permission', 'state', 'resource']))
+        return null;
+    const pluginId = normalizeIdentifier(params.pluginId);
+    const permission = parseMiniAppPermissionId(params.permission);
+    const { state, resource } = params;
+    if (!pluginId || !permission)
+        return null;
+    if (resource !== undefined && (typeof resource !== 'string' || !resource))
+        return null;
+    const settable = settableMiniAppPermissionStates(permission.id, resource);
+    if (!settable.some((candidate) => candidate === state))
+        return null;
+    return {
+        pluginId,
+        permission: permission.id,
+        state: state,
+        ...(resource !== undefined ? { resource } : {}),
+    };
+}
+async function permissionsResponse(pluginId, request) {
+    try {
+        const result = await request();
+        const permissions = result && typeof result === 'object' && 'permissions' in result
+            ? parseMiniAppPermissionList(result.permissions)
+            : null;
+        return permissions?.pluginId === pluginId
+            ? { success: true, permissions }
+            : { success: false, code: 'permission_failed' };
+    }
+    catch (error) {
+        return { success: false, code: normalizeErrorCode(error, 'permission_failed') };
+    }
+}
+/** Mini App Pad "start with app" switch; Main re-validates the plain ids the Host sends. */
+function setupMiniAppAutostartIPC() {
+    ipcMain.handle(IPC_CHANNELS.MINIAPP_AUTOSTART_GET, async (_event, params) => {
         if (!isRecordWithOnlyKeys(params, ['pluginId'])) {
             return { success: false, code: 'invalid_request' };
         }
         const pluginId = normalizeIdentifier(params.pluginId);
         if (!pluginId)
             return { success: false, code: 'invalid_request' };
-        return permissionsResponse(() => requestUtilityMiniApp('permissions.list', pluginId));
+        return autostartResponse(() => requestUtilityMiniApp('autostart.get', pluginId));
     });
-    ipcMain.handle(IPC_CHANNELS.MINIAPP_PERMISSIONS_SET, async (_event, params) => {
-        if (!isRecordWithOnlyKeys(params, ['pluginId', 'permission', 'enabled'])) {
+    ipcMain.handle(IPC_CHANNELS.MINIAPP_AUTOSTART_SET, async (_event, params) => {
+        if (!isRecordWithOnlyKeys(params, ['pluginId', 'enabled'])) {
             return { success: false, code: 'invalid_request' };
         }
         const pluginId = normalizeIdentifier(params.pluginId);
-        const permission = parseMiniAppPermissionId(params.permission);
-        if (!pluginId || !permission || typeof params.enabled !== 'boolean') {
+        const enabled = params.enabled;
+        if (!pluginId || typeof enabled !== 'boolean') {
             return { success: false, code: 'invalid_request' };
         }
-        const enabled = params.enabled;
-        // Revoke old observers and block new authorization until this write settles.
-        // A lost reply cannot revive old subscriptions; later calls read the Runtime afresh.
-        const revokeNavigation = permission.id === 'host:navigation.read' && !enabled;
-        const releaseRevocation = revokeNavigation
-            ? beginMiniAppNavigationRevocation(pluginId)
-            : undefined;
-        try {
-            if (revokeNavigation) {
-                getEmbeddedBrowserManager().onMiniAppPermissionChanged(pluginId, permission.id, false);
-            }
-            const response = await permissionsResponse(() => setUtilityMiniAppPermission({ pluginId, permission: permission.id, enabled }));
-            if (response.success && !revokeNavigation) {
-                getEmbeddedBrowserManager().onMiniAppPermissionChanged(pluginId, permission.id, enabled);
-            }
-            return response;
-        }
-        finally {
-            // Even an unknown result releases this temporary gate. No local grant is restored:
-            // successful off writes remain denied by the Runtime; failed writes leave no local deny latch.
-            releaseRevocation?.();
-        }
+        return autostartResponse(() => setUtilityMiniAppAutostart({ pluginId, enabled }));
     });
 }
-async function permissionsResponse(request) {
+async function autostartResponse(request) {
     try {
         const result = await request();
-        const permissions = result && typeof result === 'object' && 'permissions' in result
-            ? parseMiniAppPermissionList(result.permissions)
+        const autostart = result && typeof result === 'object' && 'autostart' in result
+            ? parseMiniAppAutostartState(result.autostart)
             : null;
-        return permissions
-            ? { success: true, permissions }
-            : { success: false, code: 'permission_failed' };
+        return autostart
+            ? { success: true, autostart }
+            : { success: false, code: 'runtime_unavailable' };
     }
     catch (error) {
-        return { success: false, code: normalizeErrorCode(error, 'permission_failed') };
+        // A switch that cannot turn on because the device limit is reached stays distinguishable.
+        return failureResponse(normalizeErrorCode(error, 'runtime_unavailable'), error);
     }
 }
 /**
@@ -281,8 +350,11 @@ export async function closeMiniApp(params, options = { closedBy: 'user' }) {
 }
 /** Presents a tab a file open made without presenting; the tab must be this session's Mini App. */
 async function presentMiniApp(params) {
-    if (!isRecordWithOnlyKeys(params, ['sessionId', 'tabId', 'waitForVisible']) ||
-        (params.waitForVisible !== undefined && params.waitForVisible !== true)) {
+    if (!isRecordWithOnlyKeys(params, ['sessionId', 'tabId', 'waitForVisible', 'minimized']) ||
+        (params.waitForVisible !== undefined && params.waitForVisible !== true) ||
+        (params.minimized !== undefined && params.minimized !== true) ||
+        // A minimized window is never visible.
+        (params.minimized && params.waitForVisible)) {
         return { success: false, code: 'invalid_request' };
     }
     const sessionId = normalizeIdentifier(params.sessionId);
@@ -292,7 +364,11 @@ async function presentMiniApp(params) {
     }
     try {
         const manager = getEmbeddedBrowserManager();
-        manager.presentMiniAppTab({ sessionId, tabId });
+        manager.presentMiniAppTab({
+            sessionId,
+            tabId,
+            ...(params.minimized ? { minimized: true } : {}),
+        });
         if (params.waitForVisible && !(await manager.waitForMiniAppVisible(sessionId, tabId))) {
             return { success: false, code: 'runtime_unavailable' };
         }
@@ -470,7 +546,13 @@ async function startMiniApp(pluginId) {
         return failureResponse(normalizeErrorCode(error), error);
     }
 }
-async function openMiniApp(params) {
+async function openMiniApp(params, event) {
+    if (params &&
+        typeof params === 'object' &&
+        'autostart' in params &&
+        params.autostart !== undefined) {
+        return openMiniAppForAutostart(params, event);
+    }
     const pluginId = normalizeIdentifier(params?.pluginId);
     if (!pluginId)
         return { success: false, code: 'invalid_request' };
@@ -501,6 +583,51 @@ async function openMiniApp(params) {
         });
         return failure;
     }
+}
+/**
+ * App-start open of a switched-on Mini App. Its failures are not manual open failures: the
+ * renderer decides what an autostart failure means for the user.
+ */
+async function openMiniAppForAutostart(params, event) {
+    if (!isRecordWithOnlyKeys(params, [
+        'sessionId',
+        'pluginId',
+        'windowMode',
+        'present',
+        'autostart',
+    ]) ||
+        params.autostart !== true ||
+        params.present !== false ||
+        (params.windowMode !== 'window' && params.windowMode !== 'inline')) {
+        return { success: false, code: 'invalid_request' };
+    }
+    const sessionId = normalizeIdentifier(params.sessionId);
+    const pluginId = normalizeIdentifier(params.pluginId);
+    if (!sessionId || !pluginId)
+        return { success: false, code: 'invalid_request' };
+    // Page visibility does not follow minimize or close-to-tray on every platform, so Main checks
+    // the caller's window itself; the renderer retries once the window is visible again.
+    if (isCallerWindowOutOfSight(event))
+        return { success: true, deferred: true };
+    try {
+        const result = await openManagedMiniAppSurfaceForAutostart({
+            sessionId,
+            pluginId,
+            windowMode: params.windowMode,
+        });
+        return result.skipped ? { success: true, skipped: true } : { success: true, tab: result.tab };
+    }
+    catch (error) {
+        return failureResponse(normalizeErrorCode(error), error);
+    }
+}
+function isCallerWindowOutOfSight(event) {
+    const callerWindow = event?.sender ? BrowserWindow.fromWebContents(event.sender) : null;
+    if (!callerWindow)
+        return false;
+    return ((typeof callerWindow.isDestroyed === 'function' && callerWindow.isDestroyed()) ||
+        (typeof callerWindow.isVisible === 'function' && !callerWindow.isVisible()) ||
+        (typeof callerWindow.isMinimized === 'function' && callerWindow.isMinimized()));
 }
 function failureResponse(code, error) {
     if (code !== 'busy')

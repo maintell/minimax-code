@@ -4,6 +4,10 @@ import { resolveFeishuCardBotName } from '../cards/feishu-card-header.js';
 import { isUsableFeishuBinding } from '../feishu-adapter-utils.js';
 import { FeishuSender } from './feishu-sender.js';
 import { buildFeishuReplyDeliveryDeps, buildFeishuReplyDeliveryInput, deliverFeishuReply, } from './feishu-reply-delivery.js';
+import { buildNotifyCards } from '../cards/feishu-notify-card.js';
+import { notifyContinuationLabel, notifyTagText } from '../../../notify/notify-format.js';
+import { NOTIFY_CONTENT_TIMEOUT_MS, NOTIFY_MEDIA_TIMEOUT_MS, withNotifyTimeout, } from '../../../notify/notify-failure.js';
+import { ImNotifyPartialContentError, } from '../../../notify/notify-sender.js';
 export class LocalFeishuChannelClient {
     id;
     platform = 'feishu';
@@ -121,6 +125,89 @@ export class LocalFeishuChannelClient {
         // a complete real-platform send.
         if (result.firstError)
             throw new Error(result.firstError);
+    }
+    // ── Proactive notification edge (delivery/notify-sender.ts) ─────────────
+    notifyAgentName() {
+        return agentNameFromContext({ clientName: this.id }, this.defaultAgentName);
+    }
+    async requireNotifySender() {
+        const record = await this.store.get(this.notifyAgentName());
+        if (!isUsableFeishuBinding(record)) {
+            throw new LocalChannelClientUnavailableError({ platform: 'feishu', clientName: this.id });
+        }
+        return this.ensureSender(record);
+    }
+    /**
+     * The recorded creator chat. Feishu addresses a private notification by
+     * `open_id` while its creator gate compares chat ids, so the gate has to see
+     * the chat the creator actually DMed from.
+     */
+    async deliveryChatId() {
+        const record = await this.store.get(this.notifyAgentName());
+        return record?.creatorChatId;
+    }
+    /** Feishu needs no per-chat context: any bound app can open a DM. */
+    hasPrivateContext() {
+        return true;
+    }
+    async botName() {
+        return (await this.requireNotifySender()).getBotName();
+    }
+    async groupName(groupId) {
+        return (await this.requireNotifySender()).getChatName(groupId);
+    }
+    /**
+     * The verified app-registration creator. `activeRegistrationCreator` already
+     * refuses a proof that is not `ou_`-prefixed, so the extra guard here only
+     * documents the wire contract this edge depends on.
+     */
+    async verifiedCreator() {
+        const creator = await this.store.getVerifiedCreator(this.id);
+        if (!creator?.openId.startsWith('ou_'))
+            return undefined;
+        return {
+            receiveId: creator.openId,
+            receiveIdType: 'open_id',
+            ...(creator.chatId ? { gateChatId: creator.chatId } : {}),
+        };
+    }
+    async sendNotifyContent(input) {
+        if (input.content.type !== 'feishu_card') {
+            throw new Error(`Feishu notifications require feishu_card content, got ${input.content.type}`);
+        }
+        const sender = await this.requireNotifySender();
+        const cards = buildNotifyCards({
+            title: input.content.title ?? '',
+            color: input.content.color ?? 'blue',
+            markdown: input.content.markdown ?? '',
+            footer: input.footer,
+            continuationLabel: notifyContinuationLabel(input.locale),
+            tagText: notifyTagText(input.locale),
+        });
+        let sent = 0;
+        for (const card of cards) {
+            try {
+                await withNotifyTimeout(sender.sendCard(input.receiveId, card, input.receiveIdType), NOTIFY_CONTENT_TIMEOUT_MS, 'feishu card');
+            }
+            catch (error) {
+                const message = error instanceof Error ? error.message : String(error);
+                if (sent === 0)
+                    throw error;
+                throw new ImNotifyPartialContentError(sent, message);
+            }
+            sent += 1;
+        }
+    }
+    async sendNotifyMedia(input) {
+        const sender = await this.requireNotifySender();
+        // `kind: 'file'` covers both an ordinary document and an image the size
+        // ceiling already downgraded; both must reach `/im/v1/files`, because the
+        // image endpoint refuses an oversized image on size alone.
+        if (input.ref.kind === 'file') {
+            await withNotifyTimeout(sender.sendMediaAsFile(input.receiveId, input.ref, input.receiveIdType), NOTIFY_MEDIA_TIMEOUT_MS, 'feishu file');
+            return;
+        }
+        await withNotifyTimeout(sender.sendMedia(input.receiveId, input.ref, input.receiveIdType), NOTIFY_MEDIA_TIMEOUT_MS, 'feishu media');
     }
     ensureSender(record) {
         if (this.sender &&

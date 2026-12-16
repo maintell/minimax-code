@@ -2,7 +2,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { PptEditOpenCoordinator, PptEditAdmissionError } from "./open-coordinator";
 import { PptChartReadiness } from "./chart-readiness";
 import { observeDisposableRendererExit } from "../../../lifecycle/renderer-incident-controller";
-import { isEn } from "../../../config/env";
+import { getIsEn } from "../../../utils/tool";
 import { savedPptFileAuthority } from "../saved-file-authority";
 import { validatePptProposal } from "./proposal-validator";
 import { proposeUtilityPptEdits } from "../../local-runtime/utility";
@@ -655,13 +655,13 @@ export class PptxEditCoreHostBroker {
             const window = BrowserWindow.fromWebContents(owner);
             const options = {
                 type: 'question',
-                buttons: isEn
+                buttons: getIsEn()
                     ? ['Save changes', 'Discard changes', 'Cancel']
                     : ['保存修改', '舍弃修改', '取消'],
                 defaultId: 0,
                 cancelId: 2,
                 noLink: true,
-                message: isEn ? 'This presentation contains unsaved changes' : '文稿包含尚未保存的修改',
+                message: getIsEn() ? 'This presentation contains unsaved changes' : '文稿包含尚未保存的修改',
                 detail: entry.source.fileName,
             };
             const answer = window

@@ -3,13 +3,14 @@
  *
  * A PluginId addresses one listed or installed Plugin as `<name>@<marketplace>`.
  * `official` and `local` are the built-in marketplaces; every other value names a
- * user-added marketplace. Install, enable, uninstall, and update address Plugins by
+ * separately addressed marketplace (bundled Mac apps or user-added). Install, enable, uninstall, and update address Plugins by
  * PluginId, while names exposed to the model (Skill prefixes, MCP and App names)
  * keep using the Plugin's manifest name. At most one Plugin per manifest name is
  * effective at a time.
  */
 export const OFFICIAL_PLUGIN_MARKETPLACE = 'official';
 export const LOCAL_PLUGIN_MARKETPLACE = 'local';
+export const MAC_APPS_MARKETPLACE = '_mac-apps';
 const MARKETPLACE_NAME = /^[a-z0-9](?:[a-z0-9._-]{0,62}[a-z0-9])?$/u;
 export function formatPluginId(id) {
     return `${id.name}@${id.marketplace}`;
@@ -35,6 +36,11 @@ export function samePluginId(left, right) {
 export function isBuiltInPluginMarketplace(marketplace) {
     return marketplace === OFFICIAL_PLUGIN_MARKETPLACE || marketplace === LOCAL_PLUGIN_MARKETPLACE;
 }
+export function isUserManagedPluginMarketplace(marketplace) {
+    return (Boolean(marketplace) &&
+        marketplace !== MAC_APPS_MARKETPLACE &&
+        !isBuiltInPluginMarketplace(marketplace));
+}
 /**
  * Marketplace name syntax: lowercase ASCII letters, digits, `.`, `_`, and `-`,
  * starting and ending with a letter or digit, at most 64 characters. Reserved and
@@ -42,5 +48,9 @@ export function isBuiltInPluginMarketplace(marketplace) {
  */
 export function isValidPluginMarketplaceName(value) {
     return MARKETPLACE_NAME.test(value);
+}
+/** The bundled catalog uses an id that no user marketplace could register. */
+export function isPluginMarketplaceId(value) {
+    return value === MAC_APPS_MARKETPLACE || isValidPluginMarketplaceName(value);
 }
 //# sourceMappingURL=plugin-id.js.map

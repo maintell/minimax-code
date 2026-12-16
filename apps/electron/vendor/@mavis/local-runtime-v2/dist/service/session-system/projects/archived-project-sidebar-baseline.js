@@ -48,7 +48,7 @@ export async function applyArchivedProjectSidebarBaseline(input) {
                 hiddenProjectIds,
             });
             return { applied: true, hiddenProjectIds };
-        });
+        }, { behavior: 'immediate' });
         return report(input, summary);
     }
     catch (error) {

@@ -33,13 +33,14 @@ function normalizedAdvisorInput(input) {
         return input;
     return { ...input, thinking: effort ? { effort } : null };
 }
-/** The thinking and window a write keeps: the request's, else the same model's stored ones. */
+/**
+ * The thinking parameter a write keeps: the request's, else the same model's stored one.
+ * Context window is resolved automatically from the model's maximum declared window.
+ */
 function advisorParameters(kept, input) {
     const thinking = input.thinking === undefined ? kept?.thinking : (input.thinking ?? undefined);
-    const contextWindow = input.contextLimit ?? kept?.contextWindow;
     return {
         ...(thinking?.effort ? { thinking: { effort: thinking.effort } } : {}),
-        ...(contextWindow === undefined ? {} : { contextWindow }),
     };
 }
 /**
@@ -57,7 +58,6 @@ export function toDefaultAdvisorConfig(selection) {
         enabled: selection.enabled,
         ...(selection.model === undefined ? {} : { model: selection.model }),
         ...(effort ? { thinking: { effort } } : {}),
-        ...(selection.contextWindow === undefined ? {} : { contextWindow: selection.contextWindow }),
     };
 }
 /**
@@ -101,7 +101,6 @@ export function advisorSelectionToView(selection) {
         providerId: model.providerId,
         modelId: model.modelId,
         ...(effort ? { thinking: { effort } } : {}),
-        ...(selection.contextWindow === undefined ? {} : { contextLimit: selection.contextWindow }),
     };
 }
 /**

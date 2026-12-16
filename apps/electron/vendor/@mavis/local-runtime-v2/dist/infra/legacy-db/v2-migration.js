@@ -646,6 +646,7 @@ function copyOrReconcileSqliteSnapshot(input) {
     const Database = loadBetterSqlite3Module();
     const sourceDb = new Database(source, { readonly: true, fileMustExist: true });
     try {
+        sourceDb.exec('PRAGMA temp_store = MEMORY;');
         sourceDb.prepare('VACUUM INTO ?').run(tempTarget);
     }
     catch (err) {
@@ -666,6 +667,7 @@ function reconcileMissingSqliteRows(source, target, label, manifest) {
     const db = new Database(target);
     let inserted = 0;
     try {
+        db.exec('PRAGMA temp_store = MEMORY;');
         db.prepare('ATTACH DATABASE ? AS source_db').run(source);
         try {
             const targetTables = new Set(listUserTables(db, 'main'));

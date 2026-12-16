@@ -43,6 +43,15 @@ export const assignmentTransitions = {
         return withoutKeys(current, ['completion', 'review', 'reviewError', 'verdictGateReleased']);
     },
     clearPendingStart: () => (current) => current ? withoutKeys(current, ['pendingStart']) : SKIP,
+    recordRestartRetry: (expected, input) => (current) => {
+        if (!current || !sameIdentity(current, expected) || current.completion || current.pendingStart)
+            return SKIP;
+        return {
+            ...current,
+            restartRetries: input.restartRetries,
+            ...(input.pendingStart ? { pendingStart: input.pendingStart } : {}),
+        };
+    },
     recordReport: (expected, input) => (current) => {
         if (!current || !sameIdentity(current, expected))
             return SKIP;

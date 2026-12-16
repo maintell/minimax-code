@@ -19,6 +19,7 @@ export function createProcessLocalApplication(options) {
         skills: {
             listSkills: (input) => options.skills.listSkills(input),
             listRuntimeSkills: (input) => options.skills.listRuntimeSkills(input),
+            setSkillEnabled: (input, enabled) => options.skills.setSkillEnabled(input, enabled),
         },
         plugins: options.plugins,
         ...(options.modelAccess ? { modelAccess: options.modelAccess } : {}),

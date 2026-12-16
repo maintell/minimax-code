@@ -1,9 +1,9 @@
-import { Buffer } from 'node:buffer';
 import { isContextOverflow } from '@earendil-works/pi-ai';
 import { hasThinkingPrefixBinding, isLLMContextOverflowMessage, isLLMImageLimitMessage, isLLMMediaContentRejectionMessage, isLLMRequestTooLargeMessage, listRequestImages, LLM_RETRY_REQUEST_SETTLED_OBSERVER, omitUnsampleableVideosForModel, parseLLMMediaCountLimitMessage, projectAgentMessagesForModel, } from '@mavis/agent-core/pi-turn-runner';
 import { countMessagesWithVisualPricing, createDefaultTokenEstimator, withoutThinking, } from '@mavis/context-manager';
 import { CheckpointCandidateMediaRejectedError, CheckpointCandidateTooLargeError, } from '../contracts.js';
 import { buildCheckpointControl, buildSharedPrefixCheckpointControl, CHECKPOINT_SYSTEM_PROMPT, CHECKPOINT_SYSTEM_PROMPT_KEY, } from './checkpoint-prompt.js';
+import { serializedContextWithMessagesBytes } from './local-context-footprint.js';
 import { buildSharedPrefixCheckpointContext, sharedPrefixToolCallFallback, } from './checkpoint-shared-prefix.js';
 const EXPLICIT_INPUT_TOO_LARGE_CODES = new Set([
     'context_length_exceeded',
@@ -343,7 +343,8 @@ function fitsCheckpointRequest(options, input, context) {
     }
     if (options.maxSerializedInputBytes === undefined)
         return true;
-    return Buffer.byteLength(strictStringify(context), 'utf8') <= options.maxSerializedInputBytes;
+    return (serializedContextWithMessagesBytes(context, 'Checkpoint request must be JSON serializable.') <=
+        options.maxSerializedInputBytes);
 }
 /**
  * Failure-path diagnostics only. Unlike fits(), it always pays the full
@@ -352,7 +353,7 @@ function fitsCheckpointRequest(options, input, context) {
 function measureCheckpointRequest(context, model) {
     return {
         inputTokens: estimateCheckpointInputTokens(context, model),
-        serializedBytes: Buffer.byteLength(strictStringify(context), 'utf8'),
+        serializedBytes: serializedContextWithMessagesBytes(context, 'Checkpoint request must be JSON serializable.'),
     };
 }
 function estimateCheckpointInputTokens(context, model) {

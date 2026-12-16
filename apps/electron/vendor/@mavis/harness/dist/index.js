@@ -35,7 +35,7 @@ export { adoptDetachedSemanticValue } from './agent-host/history/semantic-identi
 export {} from './agent-host/history/contracts.js';
 export { resolveAgentPromptSurface, resolveAgentMentionSurface, } from './agent-host/preparation/agent-prompt-surface.js';
 export { agentShellInstructions } from './agent-host/preparation/config/agent-shell-context.js';
-export { DEFAULT_RETRY_CONTINUATION_PROMPT, readOutputRevisionInstruction, RETRY_CONTINUATION_PROMPT_KEY, } from './agent-host/preparation/config/prompt-templates.js';
+export { DEFAULT_OUTPUT_REVISION_INSTRUCTION, DEFAULT_RETRY_CONTINUATION_PROMPT, readOutputRevisionInstruction, RETRY_CONTINUATION_PROMPT_KEY, } from './agent-host/preparation/config/prompt-templates.js';
 export {} from './agent-host/preparation/contracts.js';
 export { composeSystemPrompt, composeSystemPromptSections, } from './agent-host/preparation/system-prompt/compose-system-prompt.js';
 export { PROMPT_OVERRIDE_REMINDERS_OFF_KEY, promptOverrideTurnFields, readPromptOverrideTurnFacts, } from './agent-host/preparation/prompt-override-turn-fields.js';
@@ -50,10 +50,12 @@ export { defaultPtcWorkerUrl } from './agent-host/runner/ptc/quickjs-executor.js
 export { createMiniAppQualityReviewer, } from './agent-host/runner/miniapp/miniapp-quality-reviewer.js';
 export { hasExplicitDialogueCountConflict } from './agent-host/runner/miniapp/miniapp-dialogue-count.js';
 export { assistantReplyProgress, hasVisibleAssistantText, } from './agent-host/runner/output/send-to-user-display-projection.js';
+export { sendToUserCalls, } from './agent-host/runner/output/send-to-user-call-ledger.js';
 export {} from './agent-host/safety/contracts.js';
 export { DEFAULT_SAFETY_POLICY } from './agent-host/safety/policy.js';
 export { createBackgroundCadenceReminder } from './agent-host/runner/reminder/background-cadence-reminder.js';
 export { fitsReminderInFinalRequest } from './agent-host/runner/reminder/reminder-admission.js';
 export { createSessionIdentityReminderHook } from './agent-host/runner/reminder/session-identity-reminder.js';
 export { createTodoCadenceReminderHook } from './agent-host/runner/reminder/todo-cadence-reminder.js';
+export { hasComputerUseHistory, isComputerUseInvocation, readComputerUseInvocationArgs, } from './agent-host/runner/eval-reporter.js';
 //# sourceMappingURL=index.js.map

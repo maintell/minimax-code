@@ -1,6 +1,7 @@
 import { LocalQuestionnaireError } from '../../../infra/legacy-db/questionnaire-errors.js';
 import { canQueueReplyBehindActiveTurn, queueReplyBehindActiveTurn, } from '../lifecycle/reply-fallback.js';
 import { serializeQuestionnaireResponseMessage } from '@mavis/shared/questionnaire-response';
+import { reportStartedTurn } from '../../session-system/index.js';
 /**
  * Legacy reply delivery (resume Turn, degrading to the queue front behind an
  * active Turn), moved out of the service class unchanged so the class stays
@@ -15,7 +16,7 @@ export async function injectOrdinaryQuestionnaireReply(deps, record, reply, cont
     }
     const resumeUserInput = conversation.ingress.resumeUserInput?.bind(conversation.ingress);
     if (!resumeUserInput) {
-        await conversation.ingress.submit({
+        const accepted = await conversation.ingress.submit({
             sessionId: record.sessionId,
             source: 'questionnaire',
             allowQueue: true,
@@ -23,6 +24,7 @@ export async function injectOrdinaryQuestionnaireReply(deps, record, reply, cont
             dedupeKey: `questionnaire-reply:${record.requestId}`,
             message,
         });
+        reportStartedTurn(record.sessionId, accepted?.turnId);
         return { completed: true, admissionMode: 'started' };
     }
     const continuationIdentity = resolveContinuationIdentity(record.requestId, continuationIdentityOrAutomatic);
@@ -34,6 +36,8 @@ export async function injectOrdinaryQuestionnaireReply(deps, record, reply, cont
             message,
             ...(continuationIdentity ? { requestedTurnId: continuationIdentity } : {}),
         });
+        if (admitted.mode === 'started')
+            reportStartedTurn(record.sessionId, admitted.turnId);
         return { completed: true, admissionMode: admitted.mode };
     }
     catch (err) {
@@ -53,6 +57,9 @@ function buildQuestionnaireResponseMessage(deps, record, reply) {
                     requestId: record.requestId,
                     mode: 'questionnaire',
                     purpose: 'ordinary',
+                    ...(record.request.requester?.runId?.trim()
+                        ? { continuedFromTurnId: record.request.requester.runId.trim() }
+                        : {}),
                 },
             }
             : {}),

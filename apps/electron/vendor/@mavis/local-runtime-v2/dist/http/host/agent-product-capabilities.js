@@ -28,6 +28,15 @@ function createV1ModelResolver(hosted) {
         ...(hosted.routingContextGetter ? { routingContextGetter: hosted.routingContextGetter } : {}),
         providerAuthGetter: hosted.providerAuthGetter,
         ...(hosted.fetchImpl ? { fetchImpl: hosted.fetchImpl } : {}),
+        // 平台模型在解析阶段读封控状态；有封控就不发请求。
+        ...(hosted.accountHold ? { accountHold: () => hosted.accountHold.resolveHold() } : {}),
+        // 托管模型解析时按 turnId 登记发送者身份：模型代理的失败钩子只有 turnId，
+        // 登记之后被动上报才知道这次拒绝属于哪个账号，切换账号后迟到的拒绝不会记到新账号上。
+        ...(hosted.accountHold
+            ? {
+                registerAccountHoldSender: (turnId, sender) => hosted.accountHold.registerTurnSender(turnId, sender),
+            }
+            : {}),
     };
 }
 /**
@@ -304,6 +313,9 @@ export function createV1CanvasCompatibility(options) {
                 : {}),
             routingContextGetter: options.routingContextGetter,
             ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
+            ...(options.accountHoldReporter
+                ? { accountHoldReporter: options.accountHoldReporter }
+                : {}),
         }),
     };
 }
@@ -314,13 +326,6 @@ export function createV1MiniAppToolRules(routeContext) {
         readPermissionMode: () => config().permissionMode,
         readPolicyOwner: () => (config().permission?.policyOwner === 'engine' ? 'engine' : 'core'),
         readDataDir: () => config().dataDir,
-        addGlobalAllowRule: (toolName) => routeContext().permissionRules.applyUpdate({
-            type: 'addRules',
-            source: 'global',
-            destination: 'global',
-            behavior: 'allow',
-            rules: [{ tool_name: toolName }],
-        }),
         readMetricsClient: () => routeContext().metricsClient,
     };
 }

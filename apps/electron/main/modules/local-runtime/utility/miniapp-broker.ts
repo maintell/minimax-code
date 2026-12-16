@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto";
-import { MINIAPP_AGENT_FAILURE_CODES, readMiniAppAgentObservedEvent, readMiniAppAgentRunEvent, readMiniAppAgentRunResult, toMiniAppAgentFailureCode, isMiniAppAgentBusyReason, parseMiniAppPermissionId, readMiniAppAgentModelSelection, MINIAPP_AGENT_MAX_TEXT_LENGTH, isMiniAppAgentWhenBusy, isMiniAppAgentPermissionDecision, readMiniAppAgentAnswers, readMiniAppAgentObserveTarget, readMiniAppAgentSessionList, readMiniAppAgentSessionDetail, readMiniAppAgentModels, readMiniAppAgentAgents, readMiniAppAgentCreateResponse, validateMiniAppFileHandlers, isMiniAppMemoryProtection, validateMiniAppSurfaceWindow, parseMiniAppPermissionList } from "@mavis/shared/miniapp-surface";
-import { MINIAPP_ATTENTION_MAX_TABS } from "../../browser/miniapp-attention";
+import { MINIAPP_AGENT_FAILURE_CODES, readMiniAppAgentObservedEvent, readMiniAppAgentRunEvent, readMiniAppAgentRunResult, toMiniAppAgentFailureCode, isMiniAppAgentBusyReason, parseMiniAppPermissionId, settableMiniAppPermissionStates, parseMiniAppPermissionSubmitRequest, readMiniAppAgentModelSelection, MINIAPP_AGENT_MAX_TEXT_LENGTH, isMiniAppAgentWhenBusy, isMiniAppAgentPermissionDecision, readMiniAppAgentAnswers, readMiniAppAgentObserveTarget, readMiniAppAgentSessionList, readMiniAppAgentSessionDetail, readMiniAppAgentModels, readMiniAppAgentAgents, readMiniAppAgentCreateResponse, validateMiniAppFileHandlers, isMiniAppMemoryProtection, validateMiniAppSurfaceWindow, parseMiniAppPermissionList, parseMiniAppAutostartState } from "@mavis/shared/miniapp-surface";
+import { MINIAPP_ATTENTION_MAX_TABS, MINIAPP_ATTENTION_MAX_OPENING } from "../../browser/miniapp-attention";
 import { parseMiniAppLoopbackOrigin } from "../../browser/miniapp-loopback-origin";
-import { isSafeBrokerRequestId } from "./control";
+import { isSafeBrokerRequestId, isSafeMiniAppPluginId } from "./control";
 const UTILITY_CONSOLE_LOGGER = {
     warn: (message, fields) => console.warn(`[LocalRuntimeUtility] ${message}`, fields),
 };
@@ -27,6 +27,7 @@ const MINIAPP_ERROR_MESSAGES = {
     cancelled: 'Mini App Agent run was cancelled',
     result_unknown: 'Mini App Agent run result is unknown',
     request_not_found: 'Mini App Agent request was not found or already settled',
+    approval_required: 'Mini App Agent call needs the user to decide its permissions',
 };
 const MINIAPP_AGENT_FAILURE_CODE_SET = new Set(MINIAPP_AGENT_FAILURE_CODES);
 const MINIAPP_SURFACE_ERROR_CODE_SET = new Set([
@@ -181,8 +182,38 @@ export class MainMiniAppBrokerClient {
             payload: {
                 pluginId: input.pluginId,
                 permission: input.permission,
-                enabled: input.enabled,
+                state: input.state,
+                ...(input.resource !== undefined ? { resource: input.resource } : {}),
             },
+        };
+        if (!isMiniAppBrokerRequestMessage(message)) {
+            return Promise.reject(miniAppError('invalid_request'));
+        }
+        return this.dispatch(target, message);
+    }
+    /** Short request; stores one checklist and resolves with the stored permission list. */
+    submitPermissions(target, input) {
+        const message = {
+            type: 'miniapp-request',
+            requestId: randomUUID(),
+            method: 'permissions.submit',
+            payload: {
+                pluginId: input.pluginId,
+                choices: input.choices.map(({ permission, choice }) => ({ permission, choice })),
+            },
+        };
+        if (!isMiniAppBrokerRequestMessage(message)) {
+            return Promise.reject(miniAppError('invalid_request'));
+        }
+        return this.dispatch(target, message);
+    }
+    /** Short request; resolves with the stored start-with-app switch. */
+    setAutostart(target, input) {
+        const message = {
+            type: 'miniapp-request',
+            requestId: randomUUID(),
+            method: 'autostart.set',
+            payload: { pluginId: input.pluginId, enabled: input.enabled },
         };
         if (!isMiniAppBrokerRequestMessage(message)) {
             return Promise.reject(miniAppError('invalid_request'));
@@ -195,7 +226,11 @@ export class MainMiniAppBrokerClient {
             type: 'miniapp-request',
             requestId: randomUUID(),
             method: 'attention.snapshot',
-            payload: { tabs: snapshot.tabs.map(copyAttentionTab), atMs: snapshot.atMs },
+            payload: {
+                tabs: snapshot.tabs.map(copyAttentionTab),
+                atMs: snapshot.atMs,
+                ...(snapshot.opening !== undefined ? { opening: [...snapshot.opening] } : {}),
+            },
         };
         if (!isMiniAppBrokerRequestMessage(message))
             throw miniAppError('invalid_request');
@@ -252,7 +287,7 @@ export class MainMiniAppBrokerClient {
         await this.dispatch(target, message);
     }
     /** Short request under the ordinary request deadline; the Utility side only checks ownership. */
-    async openAgent(target, input) {
+    async openAgent(target, input, options = {}) {
         const message = {
             type: 'miniapp-request',
             requestId: randomUUID(),
@@ -261,7 +296,7 @@ export class MainMiniAppBrokerClient {
         };
         if (!isMiniAppBrokerRequestMessage(message))
             throw miniAppError('invalid_request');
-        return (await this.dispatch(target, message));
+        return (await this.dispatch(target, message, options.signal));
     }
     /** Short request under the ordinary request deadline; `caller` comes from the sending tab. */
     async modelsAgent(target, input) {
@@ -274,13 +309,13 @@ export class MainMiniAppBrokerClient {
             caller: copyAgentCaller(input.caller),
         }));
     }
-    async createAgent(target, input) {
+    async createAgent(target, input, options = {}) {
         return (await this.requestAgentCall(target, 'agent.create', {
             caller: copyAgentCaller(input.caller),
             ...(input.agent !== undefined ? { agent: input.agent } : {}),
-        }));
+        }, options.signal));
     }
-    requestAgentCall(target, method, payload) {
+    requestAgentCall(target, method, payload, signal) {
         const message = {
             type: 'miniapp-request',
             requestId: randomUUID(),
@@ -290,7 +325,7 @@ export class MainMiniAppBrokerClient {
         if (!isMiniAppBrokerRequestMessage(message)) {
             return Promise.reject(miniAppError('invalid_request'));
         }
-        return this.dispatch(target, message);
+        return this.dispatch(target, message, signal);
     }
     /** Host-reported side panel change; short request under the ordinary request deadline. */
     async reportAgentPanel(target, method, input) {
@@ -325,7 +360,7 @@ export class MainMiniAppBrokerClient {
         });
     }
     /** Short request under the ordinary request deadline. */
-    async listAgentSessions(target, input) {
+    async listAgentSessions(target, input, options = {}) {
         const message = {
             type: 'miniapp-request',
             requestId: randomUUID(),
@@ -334,10 +369,10 @@ export class MainMiniAppBrokerClient {
         };
         if (!isMiniAppBrokerRequestMessage(message))
             throw miniAppError('invalid_request');
-        return (await this.dispatch(target, message));
+        return (await this.dispatch(target, message, options.signal));
     }
     /** Short request under the ordinary request deadline. */
-    async getAgentSession(target, input) {
+    async getAgentSession(target, input, options = {}) {
         const message = {
             type: 'miniapp-request',
             requestId: randomUUID(),
@@ -349,7 +384,7 @@ export class MainMiniAppBrokerClient {
         };
         if (!isMiniAppBrokerRequestMessage(message))
             throw miniAppError('invalid_request');
-        return (await this.dispatch(target, message)).session;
+        return (await this.dispatch(target, message, options.signal)).session;
     }
     dispatchAgentTurn(target, message, options) {
         const { signal, onEvent } = options;
@@ -365,9 +400,7 @@ export class MainMiniAppBrokerClient {
         return new Promise((resolve, reject) => {
             const timeout = isAgentStreamMethod(method)
                 ? undefined
-                : setTimeout(() => {
-                    this.cancelRequest(requestId, target, 'deadline');
-                }, REQUEST_TIMEOUT_MS);
+                : this.startDeadline(requestId, target);
             const pending = {
                 target,
                 method,
@@ -396,11 +429,20 @@ export class MainMiniAppBrokerClient {
             }
         });
     }
+    startDeadline(requestId, target) {
+        return setTimeout(() => {
+            this.cancelRequest(requestId, target, 'deadline');
+        }, REQUEST_TIMEOUT_MS);
+    }
     handleMessage(target, value) {
         if (!isRecord(value))
             return false;
         if (value.type === 'miniapp-event') {
             this.forwardEvent(target, value);
+            return true;
+        }
+        if (value.type === 'miniapp-waiting') {
+            this.updateWaiting(target, value);
             return true;
         }
         if (value.type !== 'miniapp-result' && value.type !== 'miniapp-error')
@@ -467,6 +509,22 @@ export class MainMiniAppBrokerClient {
         catch {
             // Event delivery is best-effort and never settles the run.
         }
+    }
+    /**
+     * Time spent waiting for the user does not count against the request deadline: a wait clears
+     * it, and its end starts a full one. Stream methods have no deadline to pause.
+     */
+    updateWaiting(target, value) {
+        if (!isMiniAppBrokerWaitingMessage(value))
+            return;
+        const pending = this.pending.get(value.requestId);
+        if (!pending || pending.target !== target || pending.cancellation)
+            return;
+        if (!isAgentMethod(pending.method) || isAgentStreamMethod(pending.method))
+            return;
+        if (pending.timeout)
+            clearTimeout(pending.timeout);
+        pending.timeout = value.waiting ? undefined : this.startDeadline(value.requestId, target);
     }
     pendingCount() {
         return this.pending.size;
@@ -673,6 +731,10 @@ export class UtilityMiniAppBrokerServer {
             this.handleAgentCatalogRequest(request, agent, pending);
             return;
         }
+        const wait = {
+            signal: controller.signal,
+            onWaiting: this.waitingReporter(requestId, pending),
+        };
         if (request.method === 'agent.panelOpened' || request.method === 'agent.panelClosed') {
             const { method, payload } = request;
             void Promise.resolve()
@@ -693,12 +755,12 @@ export class UtilityMiniAppBrokerServer {
             return;
         }
         if (request.method === 'agent.sessions' || request.method === 'agent.session') {
-            this.readAgentSessions(agent, request, pending);
+            this.readAgentSessions(agent, request, pending, wait);
             return;
         }
         if (request.method === 'agent.open') {
             void Promise.resolve()
-                .then(() => agent.open(request.payload))
+                .then(() => agent.open({ ...request.payload, ...wait }))
                 .then((value) => {
                 if (!this.takePending(requestId, pending))
                     return;
@@ -728,7 +790,7 @@ export class UtilityMiniAppBrokerServer {
         };
         // Only a page that registered `onEvent` is a listener the runtime may wait on.
         const options = {
-            signal: controller.signal,
+            ...wait,
             ...(request.payload.observe === true ? { onEvent } : {}),
         };
         void Promise.resolve()
@@ -782,7 +844,12 @@ export class UtilityMiniAppBrokerServer {
                 return agent.models(request.payload);
             if (request.method === 'agent.agents')
                 return agent.agents(request.payload);
-            return agent.create(request.payload);
+            // `models` / `agents` never wait for the user; `create` does.
+            return agent.create({
+                ...request.payload,
+                signal: pending.controller.signal,
+                onWaiting: this.waitingReporter(requestId, pending),
+            });
         })
             .then((value) => {
             if (!this.takePending(requestId, pending))
@@ -812,6 +879,7 @@ export class UtilityMiniAppBrokerServer {
             caller: payload.caller,
             target: payload.target,
             signal: pending.controller.signal,
+            onWaiting: this.waitingReporter(requestId, pending),
             onEvent,
         }))
             .then(() => {
@@ -825,12 +893,12 @@ export class UtilityMiniAppBrokerServer {
         });
     }
     /** Only contract fields cross the port; a read changes nothing, so a malformed value is retryable. */
-    readAgentSessions(agent, request, pending) {
+    readAgentSessions(agent, request, pending, wait) {
         const { requestId } = request;
         void Promise.resolve()
             .then(async () => request.method === 'agent.sessions'
-            ? readAgentSessionsResult(await agent.sessions(request.payload))
-            : readAgentSessionResult(sessionResult(await agent.session(request.payload))))
+            ? readAgentSessionsResult(await agent.sessions({ ...request.payload, ...wait }))
+            : readAgentSessionResult(sessionResult(await agent.session({ ...request.payload, ...wait }))))
             .then((result) => {
             if (!this.takePending(requestId, pending))
                 return;
@@ -844,6 +912,23 @@ export class UtilityMiniAppBrokerServer {
                 return;
             this.postAgentReadError(requestId, error);
         });
+    }
+    /** Tells Main while the request is still open; a settled request reports nothing. */
+    waitingReporter(requestId, pending) {
+        return (waiting) => {
+            if (this.pending.get(requestId) !== pending)
+                return;
+            try {
+                this.target.postMessage({
+                    type: 'miniapp-waiting',
+                    requestId,
+                    waiting,
+                });
+            }
+            catch {
+                // A closing port drops the notice; Main settles through `releaseTarget`.
+            }
+        };
     }
     /** `event` is the allowlist copy of what the runtime emitted; null drops it. */
     postEvent(requestId, event) {
@@ -961,6 +1046,12 @@ async function execute(application, request, signal) {
     if (request.method === 'permissions.set') {
         return { permissions: await application.setPermission(request.payload) };
     }
+    if (request.method === 'permissions.submit') {
+        return { permissions: await application.submitPermissions(request.payload) };
+    }
+    if (request.method === 'autostart.set') {
+        return { autostart: await application.setAutostart(request.payload) };
+    }
     if (request.method === 'attention.snapshot') {
         application.reportAttention(request.payload);
         return { acknowledged: true };
@@ -972,12 +1063,18 @@ async function execute(application, request, signal) {
         return application.open({ pluginId, signal, initiator: 'agent' });
     if (request.method === 'open')
         return application.open({ pluginId, signal });
+    if (request.method === 'openForAutostart') {
+        return application.openForAutostart({ pluginId, signal });
+    }
     if (request.method === 'credential')
         return application.credential({ pluginId, signal });
     if (request.method === 'applyUpdate')
         return application.applyUpdate({ pluginId, signal });
     if (request.method === 'permissions.list') {
         return { permissions: await application.listPermissions({ pluginId }) };
+    }
+    if (request.method === 'autostart.get') {
+        return { autostart: await application.getAutostart({ pluginId }) };
     }
     await application.stop({ pluginId, signal });
     return { stopped: true };
@@ -1031,7 +1128,7 @@ function normalizeErrorCode(error, method) {
     if (isPermissionMethod(method)) {
         return code === 'PERMISSION_UNKNOWN' ? 'permission_unknown' : 'permission_failed';
     }
-    if (isMemoryMethod(method))
+    if (isMemoryMethod(method) || isAutostartMethod(method))
         return 'runtime_unavailable';
     if (method === 'stop')
         return 'stop_failed';
@@ -1141,13 +1238,6 @@ function isRecord(value) {
 function hasOnlyKeys(value, allowed) {
     return Object.keys(value).every((key) => allowed.includes(key));
 }
-function isSafePluginId(value) {
-    return (typeof value === 'string' &&
-        value.length > 0 &&
-        value.length <= 256 &&
-        value.trim() === value &&
-        !/[\u0000-\u001f\u007f]/u.test(value));
-}
 const AGENT_PAYLOAD_VALIDATORS = {
     'agent.run': isAgentRunPayload,
     'agent.models': isAgentCatalogPayload,
@@ -1175,6 +1265,16 @@ function isMiniAppBrokerRequestMessage(value) {
             isSafeBrokerRequestId(value.requestId) &&
             isPermissionSetPayload(value.payload));
     }
+    if (value.method === 'permissions.submit') {
+        return (hasOnlyKeys(value, ['type', 'requestId', 'method', 'payload']) &&
+            isSafeBrokerRequestId(value.requestId) &&
+            isPermissionSubmitPayload(value.payload));
+    }
+    if (value.method === 'autostart.set') {
+        return (hasOnlyKeys(value, ['type', 'requestId', 'method', 'payload']) &&
+            isSafeBrokerRequestId(value.requestId) &&
+            isAutostartSetPayload(value.payload));
+    }
     if (value.method === 'attention.snapshot') {
         return (hasOnlyKeys(value, ['type', 'requestId', 'method', 'payload']) &&
             isSafeBrokerRequestId(value.requestId) &&
@@ -1189,25 +1289,31 @@ function isMiniAppBrokerRequestMessage(value) {
         value.method !== 'stop' &&
         value.method !== 'credential' &&
         value.method !== 'applyUpdate' &&
-        value.method !== 'permissions.list') {
+        value.method !== 'permissions.list' &&
+        value.method !== 'autostart.get') {
         return false;
     }
-    return value.method === 'list' ? value.pluginId === undefined : isSafePluginId(value.pluginId);
+    return value.method === 'list' ? value.pluginId === undefined : isSafeMiniAppPluginId(value.pluginId);
 }
 function isSurfaceOpenMethod(method) {
-    return method === 'open' || method === 'openForAgent';
+    return method === 'open' || method === 'openForAgent' || method === 'openForAutostart';
 }
 function isPermissionMethod(method) {
-    return method === 'permissions.list' || method === 'permissions.set';
+    return (method === 'permissions.list' || method === 'permissions.set' || method === 'permissions.submit');
 }
 function isMemoryMethod(method) {
     return method === 'attention.snapshot';
 }
-/** Code for a result the Utility cannot vouch for; memory methods start nothing. */
+function isAutostartMethod(method) {
+    return method === 'autostart.get' || method === 'autostart.set';
+}
+/** Code for a result the Utility cannot vouch for; memory and switch methods start nothing. */
 function failedResultCode(method) {
     if (isPermissionMethod(method))
         return 'permission_failed';
-    return isMemoryMethod(method) ? 'runtime_unavailable' : 'start_failed';
+    return isMemoryMethod(method) || isAutostartMethod(method)
+        ? 'runtime_unavailable'
+        : 'start_failed';
 }
 function isNonNegativeFinite(value) {
     return typeof value === 'number' && Number.isFinite(value) && value >= 0;
@@ -1215,8 +1321,8 @@ function isNonNegativeFinite(value) {
 function isAttentionTab(value) {
     if (!isRecord(value) ||
         !hasOnlyKeys(value, ['sessionId', 'pluginId', 'tabId', 'state', 'hiddenAtMs']) ||
-        !isSafePluginId(value.sessionId) ||
-        !isSafePluginId(value.pluginId) ||
+        !isSafeMiniAppPluginId(value.sessionId) ||
+        !isSafeMiniAppPluginId(value.pluginId) ||
         !Number.isSafeInteger(value.tabId) ||
         value.tabId <= 0) {
         return false;
@@ -1228,12 +1334,16 @@ function isAttentionTab(value) {
 }
 function isAttentionSnapshot(value) {
     return (isRecord(value) &&
-        hasOnlyKeys(value, ['tabs', 'atMs']) &&
+        hasOnlyKeys(value, ['tabs', 'atMs', 'opening']) &&
         typeof value.atMs === 'number' &&
         Number.isFinite(value.atMs) &&
         Array.isArray(value.tabs) &&
         value.tabs.length <= MINIAPP_ATTENTION_MAX_TABS &&
-        value.tabs.every(isAttentionTab));
+        value.tabs.every(isAttentionTab) &&
+        (value.opening === undefined ||
+            (Array.isArray(value.opening) &&
+                value.opening.length <= MINIAPP_ATTENTION_MAX_OPENING &&
+                value.opening.every(isSafeMiniAppPluginId))));
 }
 function copyAttentionTab(tab) {
     return {
@@ -1245,16 +1355,35 @@ function copyAttentionTab(tab) {
     };
 }
 function isPermissionSetPayload(value) {
+    if (!isRecord(value) ||
+        !hasOnlyKeys(value, ['pluginId', 'permission', 'state', 'resource']) ||
+        !isSafeMiniAppPluginId(value.pluginId)) {
+        return false;
+    }
+    const permission = parseMiniAppPermissionId(value.permission);
+    const { resource } = value;
+    if (!permission || (resource !== undefined && typeof resource !== 'string'))
+        return false;
+    return settableMiniAppPermissionStates(permission.id, resource).some((state) => state === value.state);
+}
+function isPermissionSubmitPayload(value) {
     return (isRecord(value) &&
-        hasOnlyKeys(value, ['pluginId', 'permission', 'enabled']) &&
-        isSafePluginId(value.pluginId) &&
-        parseMiniAppPermissionId(value.permission) !== null &&
+        hasOnlyKeys(value, ['pluginId', 'choices']) &&
+        isSafeMiniAppPluginId(value.pluginId) &&
+        Array.isArray(value.choices) &&
+        value.choices.every((choice) => isRecord(choice) && hasOnlyKeys(choice, ['permission', 'choice'])) &&
+        parseMiniAppPermissionSubmitRequest(value) !== null);
+}
+function isAutostartSetPayload(value) {
+    return (isRecord(value) &&
+        hasOnlyKeys(value, ['pluginId', 'enabled']) &&
+        isSafeMiniAppPluginId(value.pluginId) &&
         typeof value.enabled === 'boolean');
 }
 function isAgentCaller(caller) {
     return (isRecord(caller) &&
         hasOnlyKeys(caller, ['pluginId', 'runId', 'hostSessionId']) &&
-        isSafePluginId(caller.pluginId) &&
+        isSafeMiniAppPluginId(caller.pluginId) &&
         isSafeLabel(caller.runId) &&
         (caller.hostSessionId === undefined || isSafeLabel(caller.hostSessionId)));
 }
@@ -1338,7 +1467,6 @@ function isAgentObservePayload(value) {
         isAgentCaller(value.caller) &&
         isObserveTarget(value.target));
 }
-/** Exactly `{ sessionId }` or `{ all: true }`. */
 function isObserveTarget(value) {
     const target = readMiniAppAgentObserveTarget(value);
     if (!target || !isRecord(value))
@@ -1391,6 +1519,13 @@ function readAgentCatalogResult(method, value) {
         return readMiniAppAgentAgents(value);
     return readMiniAppAgentCreateResponse(value);
 }
+function isMiniAppBrokerWaitingMessage(value) {
+    return (isRecord(value) &&
+        value.type === 'miniapp-waiting' &&
+        hasOnlyKeys(value, ['type', 'requestId', 'waiting']) &&
+        isSafeBrokerRequestId(value.requestId) &&
+        typeof value.waiting === 'boolean');
+}
 function isMiniAppBrokerCancelMessage(value) {
     return (isRecord(value) &&
         value.type === 'miniapp-cancel' &&
@@ -1418,7 +1553,7 @@ function isMiniAppSurfaceSummary(value) {
     if (value.fileHandlers !== undefined && !validateMiniAppFileHandlers(value.fileHandlers).ok) {
         return false;
     }
-    if (!isSafePluginId(value.pluginId))
+    if (!isSafeMiniAppPluginId(value.pluginId))
         return false;
     if (value.widget !== undefined &&
         (!isRecord(value.widget) ||
@@ -1516,10 +1651,15 @@ function isMiniAppBrokerResult(value) {
     }
     if ('stopped' in value)
         return hasOnlyKeys(value, ['stopped']) && value.stopped === true;
+    if ('skipped' in value)
+        return hasOnlyKeys(value, ['skipped']) && value.skipped === true;
     if ('running' in value)
         return hasOnlyKeys(value, ['running']) && value.running === false;
     if ('permissions' in value) {
         return (hasOnlyKeys(value, ['permissions']) && parseMiniAppPermissionList(value.permissions) !== null);
+    }
+    if ('autostart' in value) {
+        return (hasOnlyKeys(value, ['autostart']) && parseMiniAppAutostartState(value.autostart) !== null);
     }
     if ('credential' in value) {
         return (hasOnlyKeys(value, ['credential']) &&
@@ -1530,11 +1670,15 @@ function isMiniAppBrokerResult(value) {
             isSafeLoopbackToken(value.credential.loopbackToken));
     }
     if ('miniApps' in value) {
-        return (hasOnlyKeys(value, ['miniApps', 'capacity']) &&
+        return (hasOnlyKeys(value, ['miniApps', 'capacity', 'autostartPluginIds']) &&
             Array.isArray(value.miniApps) &&
             value.miniApps.length <= 256 &&
             value.miniApps.every(isMiniAppSurfaceSummary) &&
-            (value.capacity === undefined || isMiniAppCapacity(value.capacity)));
+            (value.capacity === undefined || isMiniAppCapacity(value.capacity)) &&
+            (value.autostartPluginIds === undefined ||
+                (Array.isArray(value.autostartPluginIds) &&
+                    value.autostartPluginIds.length <= 256 &&
+                    value.autostartPluginIds.every(isSafeLabel))));
     }
     return (hasOnlyKeys(value, ['miniApp', 'launch']) &&
         isMiniAppSurfaceSummary(value.miniApp) &&

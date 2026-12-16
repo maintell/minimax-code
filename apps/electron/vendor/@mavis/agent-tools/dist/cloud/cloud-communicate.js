@@ -136,7 +136,6 @@ let CloudCommunicateTool = (() => {
             }
             return hasSpawn ? this.executeSpawn(ctx, input, signal) : this.executeSend(ctx, input, signal);
         }
-        // ─── Send mode (existing behaviour) ───────────────────────────────────
         async executeSend(ctx, input, signal) {
             const toSession = input.to_session;
             if (toSession === ctx.sessionId) {
@@ -183,7 +182,6 @@ let CloudCommunicateTool = (() => {
                 },
             };
         }
-        // ─── Spawn mode ────────────────────────────────────────────────────────
         async executeSpawn(ctx, input, signal) {
             const spawn = input.spawn;
             // trim 尾空格再校验非空 —— LLM 拼 agent_name 时常带 trailing space,原值
@@ -217,7 +215,6 @@ let CloudCommunicateTool = (() => {
     return CloudCommunicateTool = _classThis;
 })();
 export { CloudCommunicateTool };
-// ─── Helpers ─────────────────────────────────────────────────────────────
 /**
  * Project archon-server's three-state CommunicateResp into a shape the LLM
  * can act on without reading wire enums:

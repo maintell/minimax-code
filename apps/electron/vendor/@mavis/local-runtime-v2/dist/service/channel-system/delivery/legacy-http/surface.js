@@ -1,19 +1,3 @@
-/**
- * The channel system's legacy HTTP delivery surface (proposal §7.2/§7.3).
- *
- * MR3: the v2 front door owns every legacy channel URL. This module builds
- * the ONE dispatch entry the front door mounts (`http/routing/channel-compat`
- * does URL recognition only) from the singleton subsystem instances, so the
- * old REST surface keeps its exact v1 wire behavior — same dispatchers, same
- * error mapping — without the request ever entering the v1 host.
- *
- * The error mapping in {@link dispatch} is a faithful port of the channel
- * slice of v1 `api/host-routing.ts` (`routeLocalRuntimeRequest` catch):
- * agent-contract errors, the primary-agent conflict contract and the
- * channel-client-unavailable contract keep their legacy JSON shapes; every
- * other throw stays a legacy-shaped 500 (`{ error: message }`), NOT the v2
- * `{code,key,message}` envelope.
- */
 import { imLogger as logger } from '@mavis/shared/local-runtime-logging/im-logger';
 import { bindAgentDefaultChannelBinding } from '../../binding/default-channel-binding.js';
 import { PRIMARY_AGENT_CHANNEL_CONFLICT, PrimaryAgentChannelConflictError, } from '../../binding/family-gate.js';
@@ -77,6 +61,7 @@ export function buildChannelLegacyHttpSurface(input) {
                 feishu: subsystem.feishuChannelApi,
                 telegram: subsystem.telegramChannelApi,
                 wechat: subsystem.wechatChannelApi,
+                ...(subsystem.qqConnection ? { qq: subsystem.qqConnection } : {}),
                 cancelFeishuAuthorization: (connectionId) => feishuOnboardService.cancelAuthorizationForConnection(connectionId),
             })) ?? notFound(`/${parts.join('/')}`));
         }
@@ -111,6 +96,9 @@ export function buildChannelLegacyHttpSurface(input) {
         return undefined;
     };
     const surface = {
+        ...(subsystem.qqConnection ? {
+            beginQQBotPairing: subsystem.qqConnection.authorize.bind(subsystem.qqConnection),
+        } : {}),
         dispatch: async (routeInput) => {
             try {
                 return await routeRecognized(routeInput);

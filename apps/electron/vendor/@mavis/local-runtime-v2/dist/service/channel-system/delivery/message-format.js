@@ -24,6 +24,7 @@ import { stripBunnyLinks } from '@mavis/shared/bunny-links';
  */
 import { parseMediaTags, placeholderMediaTags } from '@mavis/shared';
 import { ToolCallStatus } from '@mavis/agent-core/protocol/agent-message';
+import { isChannelEnglishLocale } from './receipt-locale.js';
 const STRUCTURED_TAG_START_RE = /<(media|genui|deliver-assets)\b[^>]*(?:>|$)/giu;
 /**
  * Format tool calls into a readable summary.
@@ -34,7 +35,7 @@ const STRUCTURED_TAG_START_RE = /<(media|genui|deliver-assets)\b[^>]*(?:>|$)/giu
  *   - read → src/index.ts ✓
  */
 export function formatToolSummary(toolCalls) {
-    const lines = ['🔧 工具调用'];
+    const lines = [isChannelEnglishLocale() ? '🔧 Tool calls' : '🔧 工具调用'];
     for (const tc of toolCalls.values()) {
         if (tc.tool_name === 'wrap_up')
             continue;

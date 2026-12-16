@@ -291,8 +291,68 @@ async function settlePendingGenerations(operations) {
     if (failure)
         throw failure.reason;
 }
+/**
+ * The debris this cleans, anchored at the end of the title: one or more `</`,
+ * then an optional `title` tag, whole or cut short, case-insensitive and with
+ * whitespace allowed in between. Nothing else is touched — `解释 HTML 的
+ * </footer>` and `修复 </script 注入` are the title's own text.
+ *
+ * It is deliberately this narrow. The debris arrives in the tool arguments the
+ * model service (amadeus) returns for MiniMax-M3.1-Flash, on roughly 1% of
+ * titles, and every case observed there and in the shipped app ended in
+ * `</</title>` — no other tag name ever appeared — so widening this to any
+ * closing tag would only risk eating content the user meant to keep. See
+ * knowledge/audits/2026-10-21-session-title-xml-suffix.md in mavis_harness.
+ */
+const TRAILING_TITLE_DEBRIS_RE = /(?:<\/\s*)+(?:title\s*>?)?\s*$/iu;
+/** The matching opening tag at the start, attributes allowed. */
+const LEADING_TITLE_TAG_RE = /^<title(?:\s[^<>]*)?>/iu;
+/**
+ * Model-generated titles sometimes arrive with the tail of the tool-call markup
+ * still attached: `用 MiniMax H3-image 生成中英数学公式图片</</title>`. The prompt
+ * asks for one bare line, so this is debris rather than content, and it reaches
+ * the sidebar, the "task finished" system notification title and the sendIMMsg
+ * source label.
+ *
+ * Only the tail is cleaned, and only `</` runs with an optional `title` tag: the
+ * middle of the title is its own text and stays (`修复 <Button> 组件样式`,
+ * `比较 a < b`, `解释 </div> 的作用`). A leading `<title>` is dropped only when
+ * its closing tag was the debris we removed, so `<title>修复登录</title>`
+ * becomes `修复登录` while a title that merely starts with the tag keeps it.
+ */
+function stripTrailingTagDebris(input) {
+    let title = input.trim();
+    let removedTitleClosing = false;
+    for (;;) {
+        const debris = TRAILING_TITLE_DEBRIS_RE.exec(title);
+        if (!debris)
+            break;
+        if (debris[0].toLowerCase().includes('title'))
+            removedTitleClosing = true;
+        title = title.slice(0, debris.index).trim();
+    }
+    if (!removedTitleClosing)
+        return title;
+    for (;;) {
+        const opening = LEADING_TITLE_TAG_RE.exec(title);
+        if (opening === null)
+            break;
+        title = title.slice(opening[0].length).trim();
+    }
+    return title;
+}
+/**
+ * The one entry both title paths share: first-message generation (the adapter's
+ * summarize and the service's own candidate) and the reply review. Cleans the
+ * model's tag debris before the shared normalization, so debris can neither
+ * survive nor push an otherwise compliant title past the 50-character limit.
+ * A title that is nothing but debris becomes null and takes the existing
+ * fallback: generation retries, review keeps the current title.
+ */
 export function normalizeSessionTitleCandidate(input) {
-    return normalizeConversationSessionTitle(input) ?? null;
+    if (typeof input !== 'string')
+        return null;
+    return normalizeConversationSessionTitle(stripTrailingTagDebris(input)) ?? null;
 }
 export function fallbackSessionTitle(userMessage) {
     return Array.from(userMessage.replace(/\s+/gu, ' ').trim()).slice(0, TITLE_MAX_LEN).join('');

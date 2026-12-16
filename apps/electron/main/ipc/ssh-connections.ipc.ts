@@ -2,6 +2,8 @@ import { ipcMain } from "electron";
 import { getCategoryLogger } from "../utils/logger";
 import { setSshDiagnosticSink, shouldIncludeDetailedSshOutput } from "../modules/ssh-runtime/diagnostics";
 import { resolveSshRuntimeEnvironment } from "../modules/ssh-runtime/ssh-command";
+import { createRemoteDirectory } from "../modules/ssh-runtime/remote-directory-create";
+import { sanitizeSshLogField } from "../modules/ssh-runtime/diagnostics";
 import { IPC_CHANNELS } from "../config/constants";
 import { isSafeSshHost } from "../modules/ssh-runtime/config";
 import { createPersistentSshConnectionRepository } from "../modules/ssh-runtime/connection-repository";
@@ -24,7 +26,7 @@ export function setupSshConnectionsIPC(options = {}) {
             catch (error) {
                 logger.warn(`[SshSetup] local transport cleanup failed: ${String(error)}`);
             }
-        }, options.getReadyProbe, options);
+        }, options.getReadyProbe, options, logger);
     const stateReaders = new Map();
     service.onOperationState?.((state) => {
         for (const reader of stateReaders.values()) {
@@ -224,7 +226,7 @@ export function setupSshConnectionsIPC(options = {}) {
         return service.restartService(alias, force === true);
     });
     ipcMain.handle(IPC_CHANNELS.SSH_CONNECTIONS_LIST_DIRECTORIES, async (_event, alias, path) => {
-        if (typeof alias !== 'string' || typeof path !== 'string') {
+        if (typeof alias !== 'string' || !isSafeSshHost(alias) || typeof path !== 'string') {
             return {
                 alias: typeof alias === 'string' ? alias : '',
                 path: typeof path === 'string' ? path : '',
@@ -233,9 +235,20 @@ export function setupSshConnectionsIPC(options = {}) {
         }
         return service.listDirectories(alias, path);
     });
+    ipcMain.handle(IPC_CHANNELS.SSH_CONNECTIONS_CREATE_DIRECTORY, async (_event, alias, path) => {
+        if (typeof alias !== 'string' || !isSafeSshHost(alias) || typeof path !== 'string') {
+            return {
+                alias: typeof alias === 'string' ? alias : '',
+                path: typeof path === 'string' ? path : '',
+                status: 'invalid_path',
+            };
+        }
+        // The service always implements it; an injected stub may not.
+        return service.createDirectory?.(alias, path) ?? { alias, path, status: 'probe_failed' };
+    });
     return service;
 }
-function createSshConnectionsService(repository = createPersistentSshConnectionRepository(), projects = createPersistentSshProjectRepository(), onCliSetupVerified, getReadyProbe, transport = {}) {
+function createSshConnectionsService(repository = createPersistentSshConnectionRepository(), projects = createPersistentSshProjectRepository(), onCliSetupVerified, getReadyProbe, transport = {}, logger = console) {
     const lifecycle = new SshConnectionService(repository, undefined, projects, onCliSetupVerified, getReadyProbe, transport.connectHost && transport.disconnectHost
         ? {
             connectHost: transport.connectHost,
@@ -271,9 +284,33 @@ function createSshConnectionsService(repository = createPersistentSshConnectionR
         listDirectories: async (alias, path) => {
             const connection = repository.get(alias);
             if (!connection?.enabled) {
-                return { alias, path, status: 'probe_failed' };
+                logger.warn(`[SshDirectoryList] alias=${sanitizeSshLogField(alias)} path=${sanitizeSshLogField(path)} status=connection_disabled`);
+                return { alias, path, status: 'connection_disabled' };
             }
             return transport.listDirectories?.(alias, path) ?? { alias, path, status: 'probe_failed' };
+        },
+        createDirectory: async (alias, path) => {
+            const startedAt = Date.now();
+            const connection = repository.get(alias);
+            if (!connection?.enabled) {
+                logger.warn(`[SshDirectoryCreate] alias=${sanitizeSshLogField(alias)} path=${sanitizeSshLogField(path)} status=connection_disabled durationMs=${String(Date.now() - startedAt)}`);
+                return { alias, path, status: 'connection_disabled' };
+            }
+            const revision = repository.getIdentityRevision(alias);
+            const outcome = await (transport.createDirectory
+                ? transport.createDirectory(alias, path).then((result) => ({ result }))
+                : createRemoteDirectory(connection, path));
+            const { result, errorSummary } = outcome;
+            if (repository.get(alias)?.enabled !== true ||
+                repository.getIdentityRevision(alias) !== revision) {
+                logger.warn(`[SshDirectoryCreate] alias=${sanitizeSshLogField(alias)} path=${sanitizeSshLogField(path)} status=cancelled durationMs=${String(Date.now() - startedAt)}`);
+                return { alias, path, status: 'cancelled' };
+            }
+            if (result.status !== 'created') {
+                const summary = errorSummary === undefined ? '' : ` stderrSummary=${sanitizeSshLogField(errorSummary)}`;
+                logger.warn(`[SshDirectoryCreate] alias=${sanitizeSshLogField(alias)} path=${sanitizeSshLogField(path)} status=${result.status} durationMs=${String(Date.now() - startedAt)}${summary}`);
+            }
+            return result;
         },
     };
 }

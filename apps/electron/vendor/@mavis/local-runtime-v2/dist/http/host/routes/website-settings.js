@@ -7,12 +7,7 @@ export async function routeLocalWebsiteSettingsApi(input) {
     const pathname = `/${parts.join('/')}`;
     if (parts[0] !== 'drive')
         return notFound(pathname);
-    const client = new LocalWebsiteManagementClient({
-        ...(input.baseUrl ? { baseUrl: input.baseUrl } : {}),
-        ...(input.authContextGetter ? { authContext: input.authContextGetter() } : {}),
-        ...(input.fetchImpl ? { fetchImpl: input.fetchImpl } : {}),
-        routingContextGetter: input.routingContextGetter,
-    });
+    const client = buildWebsiteSettingsClient(input);
     const context = { client, request, operation: 'website_settings' };
     try {
         if (parts[1] === 'websites') {
@@ -27,6 +22,15 @@ export async function routeLocalWebsiteSettingsApi(input) {
         const message = error instanceof Error ? error.message : 'Website settings request failed.';
         return json({ error: message }, { status: 502 });
     }
+}
+function buildWebsiteSettingsClient(input) {
+    return new LocalWebsiteManagementClient({
+        ...(input.baseUrl ? { baseUrl: input.baseUrl } : {}),
+        ...(input.authContextGetter ? { authContext: input.authContextGetter() } : {}),
+        ...(input.fetchImpl ? { fetchImpl: input.fetchImpl } : {}),
+        ...(input.accountHoldReporter ? { accountHoldReporter: input.accountHoldReporter } : {}),
+        routingContextGetter: input.routingContextGetter,
+    });
 }
 async function listWebsites(context) {
     const { client, request } = context;
@@ -89,8 +93,13 @@ async function getWebsiteTraffic(context, nodeId) {
         ...(granularity.value ? { granularity: granularity.value } : {}),
     };
     context.operation = 'get_website_traffic';
-    logger.info({ operation: context.operation, nodeId, days, pathProvided: path !== undefined,
-        ...(granularity.value ? { granularity: granularity.value } : {}) }, 'website gateway request');
+    logger.info({
+        operation: context.operation,
+        nodeId,
+        days,
+        pathProvided: path !== undefined,
+        ...(granularity.value ? { granularity: granularity.value } : {}),
+    }, 'website gateway request');
     // Preserve an explicitly empty path; ArchonServer owns its "/" normalization.
     return json(await client.getTraffic(nodeId, days, options, request.signal));
 }
@@ -137,7 +146,11 @@ async function routeWebsiteAlias({ client, request }, nodeId, route, pathname) {
         }
         return json(await client.removeAlias(nodeId, request.signal));
     }
-    if (!['PUT website-settings/alias', 'POST website-settings/alias/check', 'POST website-settings/alias/unbind'].includes(route)) {
+    if (![
+        'PUT website-settings/alias',
+        'POST website-settings/alias/check',
+        'POST website-settings/alias/unbind',
+    ].includes(route)) {
         return notFound(pathname);
     }
     const validation = readAliasBody(await readJsonBody(request));

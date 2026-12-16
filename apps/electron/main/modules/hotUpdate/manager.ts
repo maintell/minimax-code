@@ -47,6 +47,7 @@ export class HotUpdateManager {
         this.checkTimer = null;
         this.firstCheckTimer = null;
         this.autoCheckStarted = false;
+        this.autoCheckDisabledPredicate = null;
         this.firstContentVisible = false;
         this.bootRenderer = null;
     }
@@ -86,7 +87,6 @@ export class HotUpdateManager {
             HOT_UPDATE_SIGNING_PUBLIC_KEYS.length > 0 &&
             this.getShellFingerprint() !== null);
     }
-    /** 热更新是否启用（具备能力且未被关闭） */
     isEnabled() {
         return this.isSupported() && readState(getHotUpdateDir()).enabled;
     }
@@ -444,14 +444,24 @@ export class HotUpdateManager {
             return false;
         }
     }
+    setAutoCheckDisabledPredicate(predicate) {
+        this.autoCheckDisabledPredicate = predicate;
+    }
+    runScheduledAutoCheck(force) {
+        if (this.autoCheckDisabledPredicate?.()) {
+            logger.info('[HotUpdate] Auto check skipped by disableAutoUpdateCheck preference');
+            return;
+        }
+        void this.checkForUpdate(force);
+    }
     scheduleFirstCheck(delayMs) {
         if (this.firstCheckTimer)
             clearTimeout(this.firstCheckTimer);
         this.firstCheckTimer = setTimeout(() => {
             this.firstCheckTimer = null;
-            void this.checkForUpdate(true);
+            this.runScheduledAutoCheck(true);
             if (!this.checkTimer) {
-                this.checkTimer = setInterval(() => void this.checkForUpdate(), CHECK_INTERVAL);
+                this.checkTimer = setInterval(() => this.runScheduledAutoCheck(false), CHECK_INTERVAL);
                 this.checkTimer.unref?.();
             }
         }, delayMs);

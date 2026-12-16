@@ -11,7 +11,8 @@ import { resolvePtcToolCallMode } from './ptc-default-config.js';
  * to tell a choice from "unset".
  */
 export function resolveEffectivePtc(config) {
-    const buildDefault = resolveBetaFeature('ptc', undefined, betaResolutionContextFor(config));
+    const buildDefault = config.ptcSurfaceDefault ??
+        resolveBetaFeature('ptc', undefined, betaResolutionContextFor(config));
     const configured = config.beta?.ptc;
     return resolvePtcToolCallMode({
         explicit: config.explicitPtc === undefined && configured === buildDefault ? undefined : configured,

@@ -1,5 +1,5 @@
 import { streamSimple } from '@earendil-works/pi-ai';
-import { LLM_RETRY_CALL_IDENTITY } from '@mavis/agent-core/pi-turn-runner';
+import { LLM_RETRY_CALL_IDENTITY, withStreamSimpleBodyAdmission, } from '@mavis/agent-core/pi-turn-runner';
 import { countMessagesWithVisualPricing, createDefaultTokenEstimator, resolveCompactionTokenBudget, resolveDynamicMaxTokens, } from '@mavis/context-manager';
 const MIN_OUTPUT_TOKENS = 1_024;
 const EMERGENCY_OUTPUT_TOKENS = 1;
@@ -56,8 +56,11 @@ export function resolveProviderInputLimit(input) {
  * compaction trigger. The wrapper is synchronous, so it uses the current
  * complete Pi context and the bounded shared estimator.
  */
-export function withLocalDynamicMaxTokens(inner) {
-    const base = inner ?? streamSimple;
+export function withLocalDynamicMaxTokens(inner, admission) {
+    const base = inner ??
+        (admission?.maxRequestBodyBytes === undefined
+            ? streamSimple
+            : withStreamSimpleBodyAdmission(admission.maxRequestBodyBytes));
     const retryBudgets = new WeakMap();
     return (model, context, options) => {
         const contextWindow = positive(model.contextWindow);

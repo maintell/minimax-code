@@ -3,6 +3,7 @@ import { composeOwnerSessionClio, } from '../../service/session-clio/index.js';
 export function composeRuntimeSessionClio(input) {
     return composeOwnerSessionClio(input.clio, {
         db: input.db,
+        ...(input.bunnyDb ? { bunnyDb: input.bunnyDb } : {}),
         messages: input.messages,
         nowMs: input.nowMs,
         ...(input.reportFailure ? { reportFailure: input.reportFailure } : {}),

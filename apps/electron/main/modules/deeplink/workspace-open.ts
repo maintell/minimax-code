@@ -10,12 +10,14 @@
  */
 import { promises } from "fs";
 import * as path from "path";
-import { app, ipcMain } from "electron";
 import { IPC_CHANNELS } from "../../config/constants";
 import { logger } from "../../utils";
-import { windowManager } from "../../windows";
+import { createPendingDeepLinkSlot } from "./pending-link-slot";
 export let WORKSPACE_OPEN_ACTION = 'workspace/open';
-let pending = null;
+const slot = createPendingDeepLinkSlot({
+    action: WORKSPACE_OPEN_ACTION,
+    channel: IPC_CHANNELS.DEEPLINK_TAKE_WORKSPACE_OPEN,
+});
 /**
  * Windows contacts the host of a UNC (`\\host\share`), `\\?\UNC\` or device
  * path as soon as it is touched, sending the user's NTLM credentials, so only
@@ -27,10 +29,6 @@ export function isAcceptableWorkspacePath(rawPath, platform = process.platform) 
     if (platform === 'win32')
         return /^[A-Za-z]:[\\/]/u.test(rawPath);
     return path.posix.isAbsolute(rawPath);
-}
-/** Only the main (archon) window can open a project; the others mean signed out. */
-export function isSignedOutWindow(type) {
-    return type === 'login' || type === 'onboarding';
 }
 async function isDirectory(target) {
     try {
@@ -48,28 +46,9 @@ export async function rememberWorkspaceOpenRequest(action) {
         logger.warn('[DeepLink] Ignoring workspace/open without an existing local directory');
         return;
     }
-    if (isSignedOutWindow(windowManager.getWindowType())) {
-        logger.info('[DeepLink] Dropped workspace/open: signed out');
-        return;
-    }
-    pending = workspaceDir;
-    logger.info('[DeepLink] Queued workspace/open request');
-}
-/** A cold start (or a logout) that lands on the login page drops the request. */
-function dropWhenSignedOutWindowShows(window) {
-    window.once('show', () => {
-        if (pending && isSignedOutWindow(windowManager.getTypeByWindowId(window.id))) {
-            pending = null;
-            logger.info('[DeepLink] Dropped workspace/open: signed out');
-        }
-    });
+    slot.remember(workspaceDir);
 }
 /** Installs the claim IPC (each request is handed out once) and the sign-out drop. */
 export function setupWorkspaceOpen() {
-    app.on('browser-window-created', (_event, window) => dropWhenSignedOutWindowShows(window));
-    ipcMain.handle(IPC_CHANNELS.DEEPLINK_TAKE_WORKSPACE_OPEN, () => {
-        const workspaceDir = pending;
-        pending = null;
-        return workspaceDir;
-    });
+    slot.setup();
 }

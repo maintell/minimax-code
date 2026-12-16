@@ -1,4 +1,5 @@
 import { getDesktopStorageCleanup } from "../../storage-cleanup-electron";
+import { resolveUtilityRuntimeEntryPath } from "./bundle-entry-path";
 /**
  * Utility-process runtime wiring for Electron main.
  *
@@ -22,12 +23,15 @@ import { getDesktopStorageCleanup } from "../../storage-cleanup-electron";
  */
 import { getConfig } from "@mavis/config";
 import { DEFAULT_COLLECTION_POLICY } from "@mavis/shared/collection-policy";
+import { readDevRuntimeRevision } from "./dev-runtime-reload.js";
 import logger from "../../../utils/logger";
 import { recordAuthRefreshExecutionGap } from "../../auth/refresh-environment";
-import { managedMiniAppAttentionSnapshot, subscribeManagedMiniAppAttention, destroyAllManagedMiniAppTabs } from "../../browser/embedded-browser-manager";
+import { managedMiniAppAttentionSnapshot, subscribeManagedMiniAppAttention, setManagedMiniAppAttentionFlush, destroyAllManagedMiniAppTabs, reloadManagedMiniAppDevicePermissions } from "../../browser/embedded-browser-manager";
 import { MiniAppAttentionReporter } from "../../browser/miniapp-attention";
+import { publishMiniAppPermissionsChange } from "../../browser/miniapp-permission-changes";
 import { enqueueElectronObservabilityEvent, isElectronObservabilityShuttingDown, getElectronObservabilityAppInstanceId } from "../../observability/outbox";
 import { MINIAPP_CREATION_STATE_EVENT, miniAppCreationOutboxPayload } from "../../observability/miniapp-creation";
+import { sanitizeBackgroundDesktopRuntimePayload, BACKGROUND_DESKTOP_RUNTIME_EVENT } from "../../observability/background-desktop";
 import { recordElectronStartupRuntimeReady } from "../../observability/startup-performance";
 import { setLocalWorkActive } from "../../power";
 import { pluginAppearanceStartupGate } from "../../plugin-appearance/startup-fault";
@@ -57,15 +61,39 @@ configureUtilityRuntimeDiagnosticsLogger(logger);
 // it and receives the full snapshot when it becomes ready.
 const miniAppAttentionReporter = new MiniAppAttentionReporter(managedMiniAppAttentionSnapshot, reportMiniAppAttention);
 subscribeManagedMiniAppAttention(() => miniAppAttentionReporter.changed());
+// A Mini App page about to load is reported at once, so the runtime knows its calls come from a page.
+setManagedMiniAppAttentionFlush(() => miniAppAttentionReporter.flushNow());
 /** Runtime observations are queued only for the account Main is signed in as right now. */
 function isSignedInAs(ownerUserId) {
     const auth = hooks?.getAuthContext();
     return (!!auth && typeof auth === 'object' && 'realUserID' in auth && auth.realUserID === ownerUserId);
 }
+function recordBackgroundDesktopTelemetry(telemetry) {
+    try {
+        const auth = hooks?.getAuthContext();
+        const ownerUserId = auth &&
+            typeof auth === 'object' &&
+            'realUserID' in auth &&
+            typeof auth.realUserID === 'string'
+            ? auth.realUserID
+            : undefined;
+        if (!ownerUserId || !telemetry || typeof telemetry !== 'object' || Array.isArray(telemetry))
+            return;
+        const payload = sanitizeBackgroundDesktopRuntimePayload({
+            ...telemetry,
+            owner_user_id: ownerUserId,
+        });
+        if (Object.keys(payload).length === 0)
+            return;
+        enqueueElectronObservabilityEvent(BACKGROUND_DESKTOP_RUNTIME_EVENT, payload);
+    }
+    catch {
+        // Telemetry must remain fail-open.
+    }
+}
 export function registerUtilityRuntimeMainHooks(next) {
     hooks = next;
 }
-/** Test-only: reset manager singletons. */
 export function resetUtilityRuntimeForTests() {
     manager = null;
     resetComputerUseRuntimeForTests();
@@ -77,6 +105,7 @@ export function resetUtilityRuntimeForTests() {
     runtimeFailReason = null;
     runtimeNotificationQueue = Promise.resolve();
     resetUtilityRuntimeStartBlockForTests();
+    autoStartHeldUntilExplicitStart = false;
     routingContext = undefined;
     runtimeMemoryRecording = false;
     runtimeMemoryIntervalMs = DEFAULT_RUNTIME_MEMORY_MONITOR_INTERVAL_MS;
@@ -85,7 +114,14 @@ export function resetUtilityRuntimeForTests() {
     lastRuntimeHeapProfile = null;
     utilityRuntimeDiagnostics.reset();
 }
+let stopGeneration = 0;
+let autoStartHeldUntilExplicitStart = false;
 let manager = null;
+function canAutoStartUtilityRuntime() {
+    return (!autoStartHeldUntilExplicitStart &&
+        !isUtilityRuntimeStartBlocked() &&
+        !isElectronObservabilityShuttingDown());
+}
 let executionContinuityController = null;
 const DEFAULT_TRANSPORT_CONSUMER = 'default';
 const mainFetchPromises = new Map();
@@ -260,7 +296,9 @@ function getManager() {
         // already isolated by the continuity controller.
         executionContinuityController.continuity.onGap((observation) => recordAuthRefreshExecutionGap(observation.executionGapMs));
     }
+    const entryPath = resolveUtilityRuntimeEntryPath();
     manager = new LocalRuntimeUtilityProcessManager({
+        ...(entryPath ? { entryPath } : {}),
         bootstrapTimeoutMs: launchPlan.utilityBootstrapTimeoutMs,
         ...(isUtilityRuntimeHealthRecoveryDisabled() ? { runtimeHealthTimeoutMs: false } : {}),
         executionContinuity: executionContinuityController.continuity,
@@ -285,20 +323,29 @@ function getManager() {
                 logger.warn('[UtilityRuntime] mcode-tools host bin dir unavailable');
             }
             // Always set the key: an inherited value from another App must never reach this Runtime.
-            return { ...proxyEnv, MAVIS_MCODE_TOOLS_HOST_BIN_DIR: mcodeToolsHostBinDir };
+            const revisionFile = hooks?.getDevReloadFile?.();
+            return {
+                ...proxyEnv,
+                MAVIS_MCODE_TOOLS_HOST_BIN_DIR: mcodeToolsHostBinDir,
+                MAVIS_DEV_RUNTIME_REVISION_FILE: revisionFile,
+                MAVIS_DEV_RUNTIME_LOADED_REVISION: revisionFile && readDevRuntimeRevision(revisionFile),
+            };
         },
         getAuthContext: () => hooks?.getAuthContext(),
         recoverAuthContext: (rejectedAccessToken, loginEpoch) => hooks?.recoverAuthContext?.(rejectedAccessToken, loginEpoch),
         getPromptConfigKey: () => hooks?.getPromptConfigKey?.(),
         getRoutingContext: () => routingContext,
         getContextWindowUsageEnabled: () => hooks?.getContextWindowUsageEnabled?.() === true,
+        getLocale: () => hooks?.getLocale?.(),
         getComputerUseChannel: takeComputerUseChannel,
         ensureComputerUseReady: () => computerUseEnsureComputerUseUtilityStarted({
             canAcceptRuntimeChannel: () => manager?.canAcceptComputerUseChannel() ?? false,
             connectRuntimeChannel: (channel) => manager?.connectComputerUseChannel(channel) ?? false,
             isEnglishLocale: () => hooks?.isEnglishLocale?.() ?? true,
+            onShadowTelemetry: recordBackgroundDesktopTelemetry,
         }),
         getRunawayGuardConfig: () => hooks?.getRunawayGuardConfig?.() ?? {},
+        getAccountHoldPolicy: () => hooks?.getAccountHoldPolicy?.() ?? {},
         getPromptSuggestionPolicy: () => hooks?.getPromptSuggestionPolicy?.() ?? {},
         getAdvisorPolicy: () => hooks?.getAdvisorPolicy?.() ?? {},
         getBunnyPolicy: () => hooks?.getBunnyPolicy?.(),
@@ -310,6 +357,7 @@ function getManager() {
         appInstanceId: getElectronObservabilityAppInstanceId(),
         resolveIsEnglishLocale: () => hooks?.isEnglishLocale?.() ?? true,
         getEvalCaptureConfig: () => hooks?.getEvalCaptureConfig(),
+        getWorkspaceEvalTurnCaptures: () => hooks?.workspaceEvalTurnCaptures === true,
         getBrowserAdapter: () => hooks?.getBrowserAdapter(),
         ...(hooks?.openMiniAppSurface ? { openMiniAppSurface: hooks.openMiniAppSurface } : {}),
         ...(hooks?.closeMiniAppSurface ? { closeMiniAppSurface: hooks.closeMiniAppSurface } : {}),
@@ -338,10 +386,37 @@ function getManager() {
                 return;
             enqueueElectronObservabilityEvent(MINIAPP_CREATION_STATE_EVENT, miniAppCreationOutboxPayload(event, ownerUserId));
         },
+        onMiniAppPermissionsChanged: ({ pluginId }) => {
+            // Without a plugin id the signed-in account changed: every cached device answer may be stale.
+            if (pluginId === undefined)
+                void reloadManagedMiniAppDevicePermissions();
+            publishMiniAppPermissionsChange(pluginId === undefined ? {} : { pluginId });
+        },
         onRuntimePowerDemand: setLocalWorkActive,
         storageCleanup: getDesktopStorageCleanup(),
         beforeLaunch: () => pluginAppearanceStartupGate(),
         probeNetworkReachable: probeNetworkReachableViaMainNet,
+        onDevReloadReady: () => {
+            if (!hooks?.getDevReloadFile?.() || !manager)
+                return;
+            const generation = stopGeneration;
+            const stopped = manager.stop();
+            void stopped
+                .then(async (result) => {
+                if (result.status !== 'exited' ||
+                    generation !== stopGeneration ||
+                    !canAutoStartUtilityRuntime())
+                    return;
+                if (await ensureUtilityRuntimeStarted()) {
+                    await hooks?.onDevRuntimeReloaded?.();
+                    logger.info('[dev-runtime] Reload complete.');
+                }
+                else {
+                    logger.warn('[dev-runtime] Reload failed.');
+                }
+            })
+                .catch(() => logger.warn('[dev-runtime] Reload failed.'));
+        },
         onRuntimeReady: () => {
             runtimeFailReason = null;
             const registeredHooks = hooks;
@@ -383,6 +458,10 @@ function getManager() {
             broadcastRuntimeLost(info);
             utilityRuntimeDiagnostics.writeSnapshot('runtime_lost');
         },
+        onRuntimeStopped: () => {
+            runtimeHeapSamplingStartedAtMs = null;
+            broadcastRuntimeLost({ code: 0 });
+        },
         lifecycleObserver,
         logger: logger,
     });
@@ -396,6 +475,7 @@ export function isUtilityRuntimeHealthRecoveryDisabled(env = process.env) {
 export async function ensureUtilityRuntimeStarted(options = {}) {
     if (isUtilityRuntimeStartBlocked())
         return false;
+    autoStartHeldUntilExplicitStart = false;
     notifyDataDirRuntimeStartAttempt();
     return getManager().ensureStarted(options);
 }
@@ -408,6 +488,7 @@ export async function ensureComputerUseUtilityStarted() {
         canAcceptRuntimeChannel: () => getManager().canAcceptComputerUseChannel(),
         connectRuntimeChannel: (channel) => getManager().connectComputerUseChannel(channel),
         isEnglishLocale: () => hooks?.isEnglishLocale?.() ?? true,
+        onShadowTelemetry: recordBackgroundDesktopTelemetry,
     });
 }
 export async function proposeUtilityPptEdits(input, signal) {
@@ -439,14 +520,25 @@ export async function setUtilityMiniAppPermission(input) {
     assertMiniAppRuntimeStartable();
     return getManager().setMiniAppPermission(input);
 }
+export async function submitUtilityMiniAppPermissions(input) {
+    assertMiniAppRuntimeStartable();
+    return getManager().submitMiniAppPermissions(input);
+}
+export async function setUtilityMiniAppAutostart(input) {
+    assertMiniAppRuntimeStartable();
+    return getManager().setMiniAppAutostart(input);
+}
 /**
- * Fire-and-forget: never starts the runtime. A report lost to a restart is replaced by the full
- * snapshot sent on the next ready.
+ * Never starts the runtime and never rejects: a failure is logged, and a report lost to a restart
+ * is replaced by the full snapshot sent on the next ready. Settles once the runtime acknowledged.
  */
-function reportMiniAppAttention(snapshot) {
-    void manager?.reportMiniAppAttention(snapshot).catch(() => {
+async function reportMiniAppAttention(snapshot) {
+    try {
+        await manager?.reportMiniAppAttention(snapshot);
+    }
+    catch {
         logger.warn('[UtilityRuntime] Mini App attention report failed');
-    });
+    }
 }
 export async function runUtilityMiniAppAgent(input, options) {
     assertMiniAppRuntimeStartable();
@@ -456,9 +548,9 @@ export async function replyUtilityMiniAppAgent(input) {
     assertMiniAppRuntimeStartable();
     return getManager().replyMiniAppAgent(input);
 }
-export async function openUtilityMiniAppAgent(input) {
+export async function openUtilityMiniAppAgent(input, options) {
     assertMiniAppRuntimeStartable();
-    return getManager().openMiniAppAgent(input);
+    return getManager().openMiniAppAgent(input, options);
 }
 export async function modelsUtilityMiniAppAgent(input) {
     assertMiniAppRuntimeStartable();
@@ -473,9 +565,9 @@ export async function requestUtilityMiniAppTools(input) {
     assertMiniAppRuntimeStartable();
     return getManager().requestMiniAppTools(input);
 }
-export async function createUtilityMiniAppAgent(input) {
+export async function createUtilityMiniAppAgent(input, options) {
     assertMiniAppRuntimeStartable();
-    return getManager().createMiniAppAgent(input);
+    return getManager().createMiniAppAgent(input, options);
 }
 /** Host side panel now shows `sessionId`, so its asks can wait for an answer there. */
 export async function panelOpenedUtilityMiniAppAgent(input) {
@@ -496,13 +588,13 @@ export async function observeUtilityMiniAppAgent(input, options) {
     assertMiniAppRuntimeStartable();
     return getManager().observeMiniAppAgent(input, options);
 }
-export async function listUtilityMiniAppAgentSessions(input) {
+export async function listUtilityMiniAppAgentSessions(input, options) {
     assertMiniAppRuntimeStartable();
-    return getManager().listMiniAppAgentSessions(input);
+    return getManager().listMiniAppAgentSessions(input, options);
 }
-export async function getUtilityMiniAppAgentSession(input) {
+export async function getUtilityMiniAppAgentSession(input, options) {
     assertMiniAppRuntimeStartable();
-    return getManager().getMiniAppAgentSession(input);
+    return getManager().getMiniAppAgentSession(input, options);
 }
 function assertMiniAppRuntimeStartable() {
     if (isUtilityRuntimeStartBlocked()) {
@@ -599,8 +691,14 @@ export function setUtilityRuntimeRoutingContext(next) {
 export function setUtilityRuntimeContextWindowUsageEnabled(enabled) {
     manager?.setContextWindowUsageEnabled(enabled);
 }
+export function setUtilityRuntimeLocale(locale) {
+    manager?.setLocale(locale);
+}
 export function setUtilityRuntimeRunawayGuardConfig(config) {
     manager?.setRunawayGuardConfig(config);
+}
+export function setUtilityRuntimeAccountHoldPolicy(policy) {
+    manager?.setAccountHoldPolicy(policy);
 }
 export function setUtilityRuntimePromptSuggestionPolicy(policy) {
     manager?.setPromptSuggestionPolicy(policy);
@@ -649,30 +747,36 @@ export async function captureUtilityRuntimeWorkspaceSnapshot(sessionId, outputDi
         throw new Error('workspace_snapshot_runtime_unavailable');
     return manager.captureWorkspaceSnapshot(sessionId, outputDir);
 }
-export async function stopUtilityRuntime() {
+export async function stopUtilityRuntime(options) {
+    const cuaOptions = options?.forceKillComputerUseOnTimeout ? { forceKillOnTimeout: true } : undefined;
+    if (options?.holdUntilExplicitStart) {
+        autoStartHeldUntilExplicitStart = true;
+    }
+    stopGeneration += 1;
     if (!manager) {
-        await stopComputerUseUtilitySafely();
+        await stopComputerUseUtilitySafely(cuaOptions);
         runtimeFailReason = null;
         runtimeHeapSamplingStartedAtMs = null;
         return { status: 'exited' };
     }
     // Computer Use drains alongside the runtime so a slow runtime stop does not consume the
     // quit budget the bridge needs to stop its native daemon.
-    const computerUseStopped = stopComputerUseUtilitySafely();
+    const computerUseStopped = stopComputerUseUtilitySafely(cuaOptions);
     try {
         return await manager.stop();
     }
     finally {
         await computerUseStopped;
         // The draining runtime may have requested Computer Use again; stop that generation too.
-        await stopComputerUseUtilitySafely();
+        await stopComputerUseUtilitySafely(cuaOptions);
+        await runtimeNotificationQueue;
         runtimeFailReason = null;
         runtimeHeapSamplingStartedAtMs = null;
     }
 }
 /** A Computer Use stop failure is logged and never changes the runtime stop result. */
-function stopComputerUseUtilitySafely() {
-    return stopComputerUseUtility().catch((error) => {
+function stopComputerUseUtilitySafely(options) {
+    return (options ? stopComputerUseUtility(options) : stopComputerUseUtility()).catch((error) => {
         logger.warn(`[UtilityRuntime] computer use stop failed: ${error instanceof Error ? error.name : 'unknown'}`);
     });
 }
@@ -684,11 +788,13 @@ function stopComputerUseUtilitySafely() {
  * reconnect polling is pointless (RUNTIME_FAILED owns the user-facing UX).
  */
 export async function connectRendererToUtilityRuntime(target) {
-    if (isUtilityRuntimeStartBlocked()) {
+    if (!canAutoStartUtilityRuntime()) {
         return { enabled: true, connected: false };
     }
     const currentManager = getManager();
-    const connected = await currentManager.connectRenderer(target);
+    const connected = await currentManager.connectRenderer(target, {
+        canStart: canAutoStartUtilityRuntime,
+    });
     if (connected)
         return { enabled: true, connected: true };
     if (currentManager.getTerminalFailure() !== null) {
@@ -709,7 +815,7 @@ export function disconnectRendererFromUtilityRuntime(rendererId, reason) {
  * refork (the broadcast handler drops the stale fetch).
  */
 export async function fetchViaUtilityRuntime(request, consumer = DEFAULT_TRANSPORT_CONSUMER) {
-    if (isUtilityRuntimeStartBlocked()) {
+    if (!canAutoStartUtilityRuntime()) {
         return new Response(JSON.stringify({ error: 'local_runtime_unavailable' }), {
             status: 503,
             headers: { 'Content-Type': 'application/json' },
@@ -725,7 +831,14 @@ export async function fetchViaUtilityRuntime(request, consumer = DEFAULT_TRANSPO
     catch {
         logger.warn('[UtilityRuntime] plane-B disk serve failed');
     }
-    const ready = await ensureUtilityRuntimeStarted();
+    if (!canAutoStartUtilityRuntime()) {
+        return new Response(JSON.stringify({ error: 'local_runtime_unavailable' }), {
+            status: 503,
+            headers: { 'Content-Type': 'application/json' },
+        });
+    }
+    notifyDataDirRuntimeStartAttempt();
+    const ready = await getManager().ensureStarted({ canStart: canAutoStartUtilityRuntime });
     if (!ready) {
         return new Response(JSON.stringify({ error: 'local_runtime_unavailable' }), {
             status: 503,

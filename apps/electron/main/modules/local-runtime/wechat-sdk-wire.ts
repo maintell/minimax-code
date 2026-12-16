@@ -45,6 +45,9 @@ export function buildWeChatRuntimeSdk(sdk) {
                 buf: params.buf,
                 toUserId: params.toUserId,
                 cdnBaseUrl: params.cdnBaseUrl,
+                ...(params.uploadTimeoutMs !== undefined
+                    ? { uploadTimeoutMs: params.uploadTimeoutMs }
+                    : {}),
             });
             return result;
         },
@@ -54,6 +57,9 @@ export function buildWeChatRuntimeSdk(sdk) {
                 buf: params.buf,
                 toUserId: params.toUserId,
                 cdnBaseUrl: params.cdnBaseUrl,
+                ...(params.uploadTimeoutMs !== undefined
+                    ? { uploadTimeoutMs: params.uploadTimeoutMs }
+                    : {}),
             });
             return result;
         },
@@ -63,6 +69,9 @@ export function buildWeChatRuntimeSdk(sdk) {
                 buf: params.buf,
                 toUserId: params.toUserId,
                 cdnBaseUrl: params.cdnBaseUrl,
+                ...(params.uploadTimeoutMs !== undefined
+                    ? { uploadTimeoutMs: params.uploadTimeoutMs }
+                    : {}),
             });
             return result;
         },

@@ -35,6 +35,9 @@ export class SshRuntimeManager {
     getDaemonInstanceId() {
         return this.isReady() ? (this.client?.getDaemonInstanceId?.() ?? null) : null;
     }
+    getRemoteBuildEnv() {
+        return this.isReady() ? this.client?.getRemoteBuildEnv?.() : undefined;
+    }
     getRuntimeFeatures() {
         return this.isReady() ? (this.client?.getRuntimeFeatures?.() ?? []) : [];
     }

@@ -23,6 +23,7 @@ import { parseLocalTelegramUpdate } from './telegram-events.js';
 import { TelegramPoller, } from './telegram-poller.js';
 import { ChannelTransportStatusTracker, } from '../../ingress/channel-transport-status.js';
 import { downloadAttachmentsForUnifiedInbound, ensureUnifiedInboundText, } from './telegram-adapter-shared.js';
+import { interceptTelegramOwnerClaim, } from './telegram-owner-claim.js';
 import { imLogger as logger } from '@mavis/shared/local-runtime-logging/im-logger';
 /**
  * How long a 409 keeps the channel on `error` / `poll_conflict` although
@@ -61,6 +62,8 @@ export class LocalTelegramPollWire {
             pollerOptions.fetcher = this.options.fetcher;
         if (this.options.sleep)
             pollerOptions.sleep = this.options.sleep;
+        if (this.options.dropPendingOnStart)
+            pollerOptions.dropPendingOnStart = true;
         const poller = new TelegramPoller(pollerOptions);
         poller.on('update', (update) => {
             detach(this.handleUpdateLogged(update, agentName, clientName));
@@ -183,7 +186,34 @@ export class LocalTelegramPollWire {
             logger.error({ err, updateKind: 'callback_query' }, 'Telegram poller dispatch failed');
         }
     }
+    /** An unclaimed binding owns nothing yet: only its one-time code gets through. */
+    async ownerClaimHandled(update) {
+        const ownerClaim = this.options.ownerClaim;
+        if (!ownerClaim)
+            return false;
+        const claim = await interceptTelegramOwnerClaim({
+            ...ownerClaim,
+            agentName: this.options.defaultAgentName,
+            clientName: this.options.clientName,
+        }, update);
+        return claim.handled;
+    }
+    /** Resolve one update's attachment refs; a failure degrades to text only. */
+    async downloadAttachments(parsed) {
+        const adapter = this.options.adapter;
+        if (!adapter || parsed.attachmentRefs.length === 0)
+            return [];
+        try {
+            return await downloadAttachmentsForUnifiedInbound(adapter, parsed);
+        }
+        catch (err) {
+            logger.error({ err }, 'Telegram poller attachment download failed');
+            return [];
+        }
+    }
     async handleUpdate(update) {
+        if (await this.ownerClaimHandled(update))
+            return;
         // callback_query updates are NOT a normal text message — they cannot
         // go through parseLocalTelegramUpdate (it would reject them). They
         // ARE valid inputs to `tryHandleQuestionnaireReply` and
@@ -201,15 +231,7 @@ export class LocalTelegramPollWire {
         }, this.options.defaultAgentName);
         if ('error' in parsed)
             return;
-        let attachments = [];
-        if (this.options.adapter && parsed.attachmentRefs.length > 0) {
-            try {
-                attachments = await downloadAttachmentsForUnifiedInbound(this.options.adapter, parsed);
-            }
-            catch (err) {
-                logger.error({ err }, 'Telegram poller attachment download failed');
-            }
-        }
+        const attachments = await this.downloadAttachments(parsed);
         const dispatchText = ensureUnifiedInboundText(parsed.text, parsed.attachmentRefs);
         try {
             await this.options.dispatchInbound({

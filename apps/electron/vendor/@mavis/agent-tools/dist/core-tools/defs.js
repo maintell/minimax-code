@@ -5,7 +5,7 @@
  */
 import { Clone, Type } from '@sinclair/typebox';
 import { BashDescriptionSchema } from '../desktop/local-bash-input.js';
-import { DEFAULT_FOREGROUND_BASH_TIMEOUT_SECONDS, MAX_FOREGROUND_BASH_TIMEOUT_SECONDS, MAX_MANAGED_BASH_TIMEOUT_SECONDS, } from '../desktop/local-bash-timing.js';
+import { bashTimeoutMs, DEFAULT_FOREGROUND_BASH_TIMEOUT_SECONDS, MAX_EXPLICIT_BACKGROUND_BASH_TIMEOUT_SECONDS, MAX_FOREGROUND_BASH_TIMEOUT_SECONDS, MAX_MANAGED_BASH_TIMEOUT_SECONDS, } from '../desktop/local-bash-timing.js';
 export const LocalReadToolDef = {
     name: 'read',
     executionMode: 'parallel',
@@ -72,6 +72,34 @@ export const LocalEditToolDef = {
         '- `replace_all: true` replaces every occurrence instead.',
     schema: LocalEditToolSchema,
 };
+// The unit is in the name: models read a bare `timeout` as milliseconds about
+// as often as seconds, since other agent harnesses use both. Unknown keys are
+// rejected, so a call still written with `timeout` fails validation and is
+// rewritten instead of silently running with the default.
+const LocalBashToolSchema = Type.Object({
+    command: Type.String({
+        description: 'The command to execute',
+    }),
+    description: BashDescriptionSchema,
+    timeout_ms: Type.Optional(Type.Number({
+        exclusiveMinimum: 0,
+        description: 'Total command timeout in milliseconds. Foreground-only: default 120000ms, max 300000ms. Foreground with automatic backgrounding: default/max 3600000ms total, including foreground time. Explicit background: uses the specified timeout, at most 86400000ms (24 hours), or a 1-hour runtime limit if omitted. Backgrounding does not reset the timeout.',
+    })),
+    run_in_background: Type.Optional(Type.Boolean({
+        description: 'Start in the background and return a task id immediately. Foreground commands may also return a task id after 60s without restarting the process.',
+    })),
+}, { additionalProperties: false });
+/**
+ * `run_in_background: false` only spells out the default. Dropping it before
+ * validation keeps such a call valid on a foreground-only Turn, whose schema
+ * has no `run_in_background` and rejects unknown keys.
+ */
+function prepareBashArguments(args) {
+    if (!args || typeof args !== 'object' || Array.isArray(args))
+        return args;
+    const { run_in_background: runInBackground, ...rest } = args;
+    return (runInBackground === false ? rest : args);
+}
 export const LocalBashToolDef = {
     name: 'bash',
     executionMode: 'sequential',
@@ -87,19 +115,8 @@ export const LocalBashToolDef = {
         '- Use the `gh` CLI for GitHub operations (PRs, issues, API).',
         '- Commit or push only when the user asks.',
     ].join('\n'),
-    schema: Type.Object({
-        command: Type.String({
-            description: 'The command to execute',
-        }),
-        description: BashDescriptionSchema,
-        timeout: Type.Optional(Type.Number({
-            exclusiveMinimum: 0,
-            description: 'Total command timeout in seconds. Foreground-only: default 120s, max 300s. Foreground with automatic backgrounding: default/max 3600s total, including foreground time. Explicit background: uses the specified timeout, or a 1-hour runtime limit if omitted. Backgrounding does not reset the timeout.',
-        })),
-        run_in_background: Type.Optional(Type.Boolean({
-            description: 'Start in the background and return a task id immediately. Foreground commands may also return a task id after 60s without restarting the process.',
-        })),
-    }),
+    schema: LocalBashToolSchema,
+    prepareArguments: prepareBashArguments,
 };
 export const LocalGrepToolDef = {
     name: 'grep',
@@ -161,7 +178,7 @@ export const LocalGlobToolDef = {
 export function createBashToolSchema(background, autoBackground = background, backgroundTimeoutSeconds, managedTimeoutSeconds = MAX_MANAGED_BASH_TIMEOUT_SECONDS, maxForegroundTimeoutSeconds = MAX_FOREGROUND_BASH_TIMEOUT_SECONDS) {
     const base = Clone(LocalBashToolDef.schema);
     const schema = background ? base : Type.Omit(base, ['run_in_background']);
-    schema.properties.timeout.description = bashTimeoutDescription(background, autoBackground, backgroundTimeoutSeconds, managedTimeoutSeconds, Math.min(maxForegroundTimeoutSeconds, MAX_FOREGROUND_BASH_TIMEOUT_SECONDS));
+    schema.properties.timeout_ms.description = bashTimeoutDescription(background, autoBackground, backgroundTimeoutSeconds, managedTimeoutSeconds, Math.min(maxForegroundTimeoutSeconds, MAX_FOREGROUND_BASH_TIMEOUT_SECONDS));
     if (background && !autoBackground) {
         base.properties.run_in_background.description =
             'Start in the background and return a task id immediately.';
@@ -169,14 +186,14 @@ export function createBashToolSchema(background, autoBackground = background, ba
     return schema;
 }
 function bashTimeoutDescription(background, autoBackground, backgroundTimeoutSeconds, managedTimeoutSeconds, foregroundLimitSeconds) {
-    const foreground = `Foreground: default ${DEFAULT_FOREGROUND_BASH_TIMEOUT_SECONDS}s; values above ${foregroundLimitSeconds}s are capped.`;
+    const foreground = `Foreground: default ${bashTimeoutMs(DEFAULT_FOREGROUND_BASH_TIMEOUT_SECONDS)}; values above ${bashTimeoutMs(foregroundLimitSeconds)} are capped.`;
     const explicit = backgroundTimeoutSeconds === undefined
-        ? 'Explicit background: uses the specified timeout, or a 1-hour runtime limit if omitted.'
-        : `Explicit background: default ${backgroundTimeoutSeconds}s; values above ${backgroundTimeoutSeconds}s are capped.`;
+        ? `Explicit background: uses the specified timeout, at most ${bashTimeoutMs(MAX_EXPLICIT_BACKGROUND_BASH_TIMEOUT_SECONDS)} (24 hours), or a 1-hour runtime limit if omitted.`
+        : `Explicit background: default ${bashTimeoutMs(backgroundTimeoutSeconds)}; values above ${bashTimeoutMs(backgroundTimeoutSeconds)} are capped.`;
     if (!background)
-        return `Timeout in seconds. ${foreground}`;
+        return `Timeout in milliseconds. ${foreground}`;
     if (!autoBackground)
-        return `Total command timeout in seconds. ${foreground} ${explicit}`;
-    return `Total command timeout in seconds. Foreground with automatic backgrounding: default/max ${managedTimeoutSeconds}s, including foreground time. ${explicit}`;
+        return `Total command timeout in milliseconds. ${foreground} ${explicit}`;
+    return `Total command timeout in milliseconds. Foreground with automatic backgrounding: default/max ${bashTimeoutMs(managedTimeoutSeconds)}, including foreground time. ${explicit}`;
 }
 //# sourceMappingURL=defs.js.map

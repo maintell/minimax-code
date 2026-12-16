@@ -64,11 +64,9 @@ export function parseShellRule(ruleContent) {
     if (prefixMatch?.[1] && !containsUnescapedWildcard(prefixMatch[1])) {
         return { type: 'prefix', prefix: prefixMatch[1] };
     }
-    // Wildcard: contains unescaped *
     if (containsUnescapedWildcard(ruleContent)) {
         return { type: 'wildcard', pattern: ruleContent };
     }
-    // Exact match
     return { type: 'exact', command: ruleContent };
 }
 export function compileShellRule(ruleContent) {

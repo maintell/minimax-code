@@ -98,12 +98,19 @@ export function createHostRouteContext(host) {
         get authContextGetter() {
             return host.authContextGetter;
         },
+        get routingContextGetter() {
+            return host.routingContextGetter;
+        },
+        get accountHoldReporter() {
+            return host.accountHoldReporter;
+        },
         get pluginHookPermissionStore() {
             return host.pluginHookPermissionStore;
         },
         get shellFamily() {
             return host.shellFamily;
         },
+        isShuttingDown: () => host.isShuttingDown?.() === true,
         get skipWindowsHardSafetyChecks() {
             return host.skipWindowsHardSafetyChecks;
         },
@@ -148,6 +155,10 @@ export function createHostRouteContext(host) {
         get runtimeConversation() {
             return host.runtimeConversation;
         },
+        // A coordinator binds it after the Host is built (event-driven spec 5): read at each call.
+        get userInputInbox() {
+            return host.userInputInbox;
+        },
         get agentRuntimePort() {
             return host.agentRuntimePort;
         },
@@ -181,6 +192,7 @@ export function buildPermissionRouteContext(host) {
 }
 export function buildQuestionnaireServiceDeps(host) {
     const deps = {
+        userInputInbox: () => host.userInputInbox,
         store: host.questionnaireStore,
         nowMs: host.nowMs,
         primaryAgentName: host.agentName,

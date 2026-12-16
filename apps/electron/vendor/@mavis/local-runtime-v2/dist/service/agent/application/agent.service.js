@@ -600,7 +600,7 @@ export class LocalAgentService extends AgentConfigDocuments {
         return repairCorruptedBuiltinCanonicalFileAtUseTime({ ...this.builtinSeedInput(), definition });
     }
     listBuiltinDefinitions() {
-        return this.catalog.listDefinitions();
+        return this.catalog.listDefinitions(resolveLocale());
     }
     async materializeLegacyCustomAgents() {
         return materializeLegacyCustomAgentRows({

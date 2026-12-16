@@ -16,7 +16,7 @@
 import { basename, dirname, isAbsolute, relative, resolve } from 'node:path';
 import { defaultScanNoiseDirectoriesInSearchRoot, defaultScanExcludeArgs, filterGlobPaths, findGlobMagicIndex, globToPathRegex, isBroadFileScan, isNarrowSearchRoot, resolveGlobStaticSearchRoot, } from '../shared/rg-scan-policy.js';
 import { withCompatibleGlobToolResponse } from '../plugin-hooks/vendor-tool-response.js';
-import { isSensitiveSearchRoot, sensitiveExcludeArgs } from '../desktop/local-sensitive.js';
+import { isSensitiveSearchRoot, privateRuntimeExcludeArgs, sensitiveExcludeArgs, } from '../desktop/local-sensitive.js';
 import { createDesktopOutputContinuation } from '../desktop/output-limit.js';
 import { withDesktopCompletenessReport } from '../desktop/ptc-result-projection.js';
 import { LocalGlobToolDef } from './defs.js';
@@ -54,6 +54,9 @@ export function buildGlobArgs(input) {
         // Keep the security deny-list last so later scan-policy changes cannot
         // accidentally re-include sensitive paths.
         ...sensitiveExcludeArgs(),
+        // Private runtime directories stay last of all: nothing a caller passes may
+        // re-include them.
+        ...(input.privateRuntimeExcludeArgs ?? []),
     ];
 }
 // ─── 绝对路径 pattern 处理（CC extractGlobBaseDirectory parity） ─────────
@@ -78,15 +81,18 @@ export function splitAbsoluteGlob(pattern) {
         root += '/';
     return { root, pattern: pattern.slice(cut + 1) };
 }
-// ─── 工具编排 ──────────────────────────────────────────────────────────
 export class CoreGlobTool {
     workspaceRoot;
     host;
     rgOptions;
+    privateRuntimeRoots;
     constructor(workspaceRoot, host, options = {}) {
         this.workspaceRoot = workspaceRoot;
         this.host = host;
         this.rgOptions = options.rgOptions ?? {};
+        this.privateRuntimeRoots = options.privateRuntimeRoots
+            ? [...new Set(options.privateRuntimeRoots)]
+            : [];
     }
     async execute(_ctx, input, signal) {
         const startedAt = Date.now();
@@ -166,6 +172,7 @@ export class CoreGlobTool {
             broadFileScan,
             includeDirectoryNoise: Boolean(input.include_ignored && narrowSearchRoot && !exactFilePattern),
             allowedDirectoryNoise,
+            privateRuntimeExcludeArgs: await privateRuntimeExcludeArgs(searchRoot, this.privateRuntimeRoots, this.host.fs.realpath),
         }), searchRoot, {
             ...this.rgOptions,
             stdoutLineRegex: globToPathRegex(effectivePattern),

@@ -9,6 +9,7 @@ import { LearnedIntranetHosts } from '../local-state/learned-intranet-hosts.js';
 import { WebFetchDailyUsage, WEB_FETCH_USER_DAILY_CALLS_METRIC, } from '../local-state/daily-usage.js';
 import { NonHtmlHint } from './non-html-hint.js';
 import { ServerWebFetchReader, } from '../server/server-web-fetch-reader.js';
+import { accountHoldOf } from '../../account-hold/index.js';
 /** Consecutive server failures that open the breaker. */
 const CIRCUIT_FAILURE_THRESHOLD = 3;
 const CIRCUIT_OPEN_MS = 60_000;
@@ -181,6 +182,11 @@ export class WebFetchRouter {
             this.backOff(userKey, outcome.retryAfterMs ?? QUOTA_BACKOFF_MS);
             return this.localRouted(call, 'server_quota_fallback');
         }
+        if (outcome.kind === 'account_hold') {
+            // A refusal of this account is not a server fault: routing stays local and
+            // the breaker, the backoff and the daily counters are all left untouched.
+            return this.localRouted(call, 'account_on_hold');
+        }
         if (outcome.kind === 'failure') {
             this.recordFailure(userKey);
             return this.localRouted(call, 'server_fallback_local');
@@ -295,6 +301,7 @@ export function initializeWebFetchRouter(options = {}) {
     return new WebFetchRouter({
         localClient: new LocalWebFetchClient({
             ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
+            isLearnedIntranetHost: (host) => learnedIntranetHosts.has(host),
         }),
         configCache: new WebFetchClientConfigCache({
             // The environment override is test-only, until archon_biz serves the test environments.
@@ -321,6 +328,7 @@ function buildArchonSwitch(options, stateFilePath) {
         ...managedAuth(options),
         routingContextGetter: options.routingContextGetter,
         ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
+        ...(options.accountHoldReporter ? { accountHoldReporter: options.accountHoldReporter } : {}),
     });
     return new ArchonServerSwitch({
         fetchConfig: () => client.getGatewayJson(WEB_FETCH_CONFIG_PATH, undefined, SWITCH_FETCH_TIMEOUT_MS),
@@ -369,6 +377,10 @@ function providerLabel(provider) {
  */
 function platformUserOf(auth) {
     if (auth?.authState === 'logged_out' || !auth?.accessToken?.trim())
+        return undefined;
+    // An account on hold cannot use the server reader, so the call stays on this
+    // device exactly as it does when nobody is signed in: no metric, no breaker.
+    if (accountHoldOf(auth))
         return undefined;
     return auth.realUserID?.trim() || undefined;
 }

@@ -13,6 +13,7 @@ const HOST_CALL_METHODS = new Set([
     'agent.spawn',
     'model.complete',
     'mcp.call',
+    'http.fetch',
     'store.get',
     'store.set',
     'store.delete',

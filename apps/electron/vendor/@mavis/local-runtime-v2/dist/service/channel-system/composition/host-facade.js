@@ -13,7 +13,9 @@
  */
 import { CHANNEL_CLIENT_UNAVAILABLE } from '../host-port.js';
 import { imLogger as logger } from '@mavis/shared/local-runtime-logging/im-logger';
-import { channelContextFromMessageContext } from '../interaction/channel-context.js';
+import { channelContextFromMessageContext } from '../channel-contracts.js';
+import { listImNotifyBots, sendImNotification, } from '../notify/owner-notify.js';
+import { resolveLocalImNotifySender } from '../notify/notify-sender.js';
 import { json } from '../delivery/legacy-http/http-helpers.js';
 /** Builds the injected port; one facade per subsystem, assembled exactly once. */
 export function buildHostChannelFacadePort(input) {
@@ -33,10 +35,6 @@ export function buildHostChannelFacadePort(input) {
         // One line per refusal reason: which gate fired is the whole diagnosis
         // when a restart rebuilds no entry.
         const base = { requestId: questionnaire.id, platform: converted.platform, phase };
-        if (!(await infra.canDeliverToChannel(converted, sessionId))) {
-            logger.info({ ...base, reason: 'cannot_deliver_to_channel' }, 'Channel questionnaire answer entry recovery unavailable');
-            return 'unavailable';
-        }
         let client;
         try {
             client = runner.clients.get(converted);
@@ -57,6 +55,10 @@ export function buildHostChannelFacadePort(input) {
                 throw err;
             logger.info({ ...base, reason: 'client_not_registered' }, 'Channel questionnaire answer entry recovery unavailable');
             return 'client_not_registered';
+        }
+        if (!(await infra.canDeliverToChannel(converted, sessionId))) {
+            logger.info({ ...base, reason: 'cannot_deliver_to_channel' }, 'Channel questionnaire answer entry recovery unavailable');
+            return 'unavailable';
         }
         if (!client.restoreQuestionnaireAnswerEntry) {
             logger.info({ ...base, reason: 'client_lacks_restore' }, 'Channel questionnaire answer entry recovery unavailable');
@@ -111,6 +113,8 @@ export function buildHostChannelFacadePort(input) {
             await client.sendMessage({ ctx: converted, text, questionnaire, sessionId });
             return 'sent';
         },
+        listImBots: (scope) => listImNotifyBots(buildOwnerNotifyDeps(subsystem, wire), scope),
+        sendImNotification: (notifyInput) => sendImNotification(buildOwnerNotifyDeps(subsystem, wire), notifyInput),
         restoreQuestionnaireAnswerEntry: async ({ ctx, questionnaire, sessionId }) => {
             const converted = channelContextFromMessageContext(ctx);
             const outcome = await attemptAnswerEntryRestore({
@@ -169,6 +173,27 @@ export function buildHostChannelFacadePort(input) {
                 }
             }
         },
+    };
+}
+/**
+ * The narrow slice of the subsystem a proactive notification reads. Built
+ * per call so a binding created after assembly is visible immediately.
+ *
+ * @internal Exported only for focused tests, which drive a real notification
+ * through this exact wiring. Production callers go through
+ * `buildHostChannelFacadePort`, whose `listImBots` / `sendImNotification` build
+ * these deps per call.
+ */
+export function buildOwnerNotifyDeps(subsystem, wire) {
+    const infra = subsystem.channelBridgeInfra;
+    const runner = subsystem.channelRunner;
+    return {
+        listConnectionViews: async () => (await infra.imConnectionStore?.listViews()) ?? [],
+        getOwner: (clientName) => subsystem.channelOwnerStore.getOwner(clientName),
+        getAllowedGroups: async (platform, clientName) => (await subsystem.channelAccessControlStore.get(platform, clientName)).allowedGroups,
+        canDeliver: (ctx) => infra.canDeliverToChannel(ctx),
+        getSessionById: async (sessionId) => (await wire.getSessionById(sessionId)),
+        findSender: (clientName) => resolveLocalImNotifySender(runner.clients.find(clientName)),
     };
 }
 function createAnswerEntryRetry(input) {

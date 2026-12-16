@@ -1,10 +1,14 @@
-import { DesktopGatewayHttpError, DesktopMatrixClient } from '@mavis/agent-tools/desktop';
+import { accountHoldDisplayEndAt, accountOnHoldToolText, DesktopGatewayHttpError, DesktopMatrixAuthError, DesktopMatrixClient, isAccountHoldBlockedPath, } from '@mavis/agent-tools/desktop';
+import { accountHoldOf, accountHoldSenderOf, } from '../account-hold/index.js';
 import { managedBackendRoutingHeaders } from '../../infra/config/routing-headers.js';
 import { logger } from '../../infra/logging/logger.js';
 import { getLocalMatrixEndpoint } from './matrix-env.js';
 const HTTP_UNAUTHORIZED = 401;
 export class LocalMatrixClient extends DesktopMatrixClient {
     liveAuth;
+    /** Same source the request credential comes from, read for the hold marker. */
+    holdAuth;
+    accountHoldReporter;
     constructor(options = {}) {
         super({
             ...options,
@@ -15,6 +19,47 @@ export class LocalMatrixClient extends DesktopMatrixClient {
             authContextGetter: options.authContextGetter,
             authContextInvalidator: options.authContextInvalidator,
         };
+        this.holdAuth = options.authContextGetter ?? (() => options.authContext);
+        this.accountHoldReporter = options.accountHoldReporter;
+    }
+    /**
+     * The single choke point for every gateway call this client makes — the two
+     * convenience wrappers and the Space backend's `requestGatewayJson` all land
+     * here.
+     *
+     * While the account is on hold, a request the server intercepts is refused
+     * before it is sent, so no bytes leave the device. Routes the server lets
+     * through (reads, contraction operations) are untouched, and so is every
+     * request that carries no hold marker.
+     */
+    async requestGatewayJson(...request) {
+        const [{ method, pathname }] = request;
+        // 这次请求带的登录态：既用来判断封控，也作为被动上报的发送者身份。
+        const sentAuth = this.holdAuth();
+        const hold = accountHoldOf(sentAuth);
+        const sender = accountHoldSenderOf(sentAuth);
+        if (hold && isAccountHoldBlockedPath(method, pathname)) {
+            // 永封的 endAt 是占位值：文案和 details 都只认 accountHoldDisplayEndAt。
+            const displayEndAt = accountHoldDisplayEndAt(hold);
+            throw new DesktopMatrixAuthError(accountOnHoldToolText(displayEndAt), 'account_on_hold', displayEndAt);
+        }
+        try {
+            const response = await super.requestGatewayJson(...request);
+            this.reportAccountHold(response, sender);
+            return response;
+        }
+        catch (error) {
+            this.reportAccountHoldFromError(error, sender);
+            throw error;
+        }
+    }
+    reportAccountHold(payload, sender) {
+        this.accountHoldReporter?.(payload, sender);
+    }
+    reportAccountHoldFromError(error, sender) {
+        if (!this.accountHoldReporter || !(error instanceof DesktopGatewayHttpError))
+            return;
+        this.accountHoldReporter(parseJson(error.responsePreview), sender);
     }
     /**
      * The host refreshes OAuth lazily: a token may already be expired before any request has
@@ -83,6 +128,14 @@ export class LocalMatrixClient extends DesktopMatrixClient {
             logRecovery(pathname, 'failed', 'retry_failed');
             throw retryErr;
         }
+    }
+}
+function parseJson(text) {
+    try {
+        return JSON.parse(text);
+    }
+    catch {
+        return undefined;
     }
 }
 function isUnauthorized(err) {

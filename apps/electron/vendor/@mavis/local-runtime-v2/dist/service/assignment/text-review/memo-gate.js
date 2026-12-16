@@ -1,4 +1,5 @@
 import { WriteReviewBlockedError } from '../../write-review/index.js';
+import { createRefusedCopyMatcher } from './refused-copy.js';
 /** How many recently passed texts are kept, and how many characters they may hold together. */
 const MAX_REMEMBERED_TEXTS = 32;
 const MAX_REMEMBERED_CHARS = 256_000;
@@ -21,8 +22,15 @@ export function rememberingWriteReview(gate) {
 }
 function createRememberingReview(gate, refused, additionalRefusals = []) {
     const passed = boundedList();
-    const exactRefusal = (text) => refused.items.find((entry) => entry.text === text) ??
-        additionalRefusals.find((entry) => entry.text === text);
+    const refusalLists = [refused.items, ...additionalRefusals];
+    const exactRefusal = (text) => {
+        for (const entries of refusalLists) {
+            const match = entries.find((entry) => entry.text === text);
+            if (match)
+                return match;
+        }
+        return undefined;
+    };
     const remembered = (text) => {
         const known = exactRefusal(text);
         if (known)
@@ -99,23 +107,20 @@ export function rememberingAssignmentReviews(gates) {
         cancelReason: of(gates.cancelReason),
         report: of(gates.report),
         verdict: of(gates.verdict),
+        ...(gates.isByokSession ? { isByokSession: gates.isByokSession } : {}),
+        ...(gates.isByokModel ? { isByokModel: gates.isByokModel } : {}),
+        ...(gates.isByokDispatch ? { isByokDispatch: gates.isByokDispatch } : {}),
+        ...(gates.currentRoot ? { currentRoot: gates.currentRoot } : {}),
     };
-    // Pages have their own pass cache but also see refusals from reports and verdicts.
+    // A page refusal can be large. Cache it separately so reads cannot evict refused replies.
     const taskRead = {
-        ...createRememberingReview(gates.report, refusedReports, refusedVerdicts.items),
-        hasRefusedCopy(text, visibleLength = text.length) {
-            if (!text || (!refusedReports.items.length && !refusedVerdicts.items.length))
-                return false;
-            const normalize = (value) => value.replace(/\s+/g, '');
-            const output = normalize(text);
-            const visible = normalize(text.slice(0, visibleLength)).length;
-            const escape = (value) => JSON.stringify(value).slice(1, -1);
-            const matches = ({ text: refused }) => [refused, escape(refused), escape(escape(refused))].some((copy) => {
-                const needle = normalize(copy);
-                const start = needle ? output.indexOf(needle) : -1;
-                return start >= 0 && start < visible;
-            });
-            return refusedReports.items.some(matches) || refusedVerdicts.items.some(matches);
+        ...createRememberingReview(gates.report, boundedList(), [
+            refusedReports.items,
+            refusedVerdicts.items,
+        ]),
+        getRefusedCopyMatcher() {
+            const refused = [...refusedReports.items, ...refusedVerdicts.items];
+            return createRefusedCopyMatcher(refused.map((entry) => entry.text));
         },
     };
     return { writes, taskRead };

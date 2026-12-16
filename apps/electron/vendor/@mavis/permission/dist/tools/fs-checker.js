@@ -38,7 +38,6 @@ export class FsToolPermissionChecker {
                 }
             }
         }
-        // Extract file path from input
         const filePath = extractFilePath(toolName, input) ??
             (toolName === 'grep' || toolName === 'glob' || toolName === 'list'
                 ? context.workingDirectory

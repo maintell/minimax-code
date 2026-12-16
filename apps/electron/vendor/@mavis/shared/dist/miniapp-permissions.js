@@ -123,11 +123,40 @@ export function parseMiniAppPermissionId(value) {
         ? { id: value, domain: domain, item }
         : null;
 }
-/** 先查 `declared`；传输、代际、手势、过期引用、隐藏页面等非权限状态的拒绝不进这里。 */
+const MINIAPP_PERMISSION_DESCRIPTOR_BY_DOMAIN = Object.freeze({
+    agent: { fallback: 'ask', prompt: 'checklist' },
+    session: { fallback: 'ask', prompt: 'checklist' },
+    connector: { fallback: 'ask', prompt: 'checklist' },
+    tool: { fallback: 'ask', prompt: 'call' },
+    device: { fallback: 'allow', prompt: 'none' },
+    host: { fallback: 'allow', prompt: 'none' },
+});
+export function describeMiniAppPermission(id) {
+    const parsed = parseMiniAppPermissionId(id);
+    if (!parsed)
+        throw new TypeError(`Unknown Mini App permission: ${String(id)}`);
+    return MINIAPP_PERMISSION_DESCRIPTOR_BY_DOMAIN[parsed.domain];
+}
+/**
+ * The one judge, in a fixed order: a deny of the permission itself wins over everything; then the
+ * decision recorded for the resource; then an allow of the permission itself; then the fallback.
+ */
+export function judgeMiniAppPermission(input) {
+    if (input.group === 'deny')
+        return 'deny';
+    if (input.resource)
+        return input.resource;
+    if (input.group === 'allow')
+        return 'allow';
+    return input.descriptor.fallback;
+}
 export function miniAppPermissionVerdict(state) {
     if (!state.declared)
         return 'NOT_PERMITTED';
-    return state.enabled ? null : 'PERMISSION_DENIED';
+    const current = 'state' in state ? state.state : state.enabled ? 'allow' : 'deny';
+    if (current === 'allow')
+        return null;
+    return current === 'deny' ? 'PERMISSION_DENIED' : 'APPROVAL_REQUIRED';
 }
 /**
  * The stored key of each switch whose public id changed. The key is what an older Host reads, so
@@ -154,30 +183,111 @@ export function storedMiniAppPermissionKey(id) {
 export function currentMiniAppPermissionId(stored) {
     return MINIAPP_PERMISSION_ID_BY_STORED_KEY.get(stored) ?? stored;
 }
+const MINIAPP_PERMISSION_STATES = ['ask', 'allow', 'deny'];
+const MINIAPP_PERMISSION_PROMPTS = [
+    'checklist',
+    'call',
+    'none',
+];
+/**
+ * The states the user can set: what the descriptor can yield without a broader grant. A
+ * checklist permission takes all three; one that is never asked is allowed or denied; `tool:call`
+ * itself can only be denied or left to the per-call prompt, and one granted tool can only be
+ * removed. No other permission takes a resource.
+ */
+export function settableMiniAppPermissionStates(id, resource) {
+    if (resource !== undefined)
+        return id === 'tool:call' && resource ? ['ask'] : [];
+    switch (describeMiniAppPermission(id).prompt) {
+        case 'checklist':
+            return ['ask', 'allow', 'deny'];
+        case 'call':
+            return ['ask', 'deny'];
+        case 'none':
+            return ['allow', 'deny'];
+    }
+}
+const MINIAPP_PERMISSION_CHOICES = [
+    'allowRun',
+    'allowAlways',
+    'deny',
+];
 const MINIAPP_PERMISSION_MAX_ITEMS = 256;
 /** Rebuilds a permission list from contract fields only; any invalid entry rejects the whole list. */
 export function parseMiniAppPermissionList(value) {
     if (!isPlainRecord(value))
         return null;
-    const { pluginId, source, items } = value;
-    if (typeof pluginId !== 'string' || !pluginId || pluginId.length > 256)
+    const { pluginId, source, items, tools } = value;
+    if (!isMiniAppPermissionPluginId(pluginId))
         return null;
     if (source !== 'local' && source !== 'official')
         return null;
     if (!Array.isArray(items) || items.length > MINIAPP_PERMISSION_MAX_ITEMS)
         return null;
+    if (!Array.isArray(tools) || tools.length > MINIAPP_PERMISSION_MAX_ITEMS)
+        return null;
+    if (!tools.every((tool) => typeof tool === 'string' && tool.length > 0))
+        return null;
     const seen = new Set();
     const parsed = [];
     for (const entry of items) {
-        if (!isPlainRecord(entry) || typeof entry.enabled !== 'boolean')
+        if (!isPlainRecord(entry))
             return null;
+        const { state, prompt, thisRun, requested } = entry;
         const permission = parseMiniAppPermissionId(entry.id);
         if (!permission || seen.has(permission.id))
             return null;
+        if (!MINIAPP_PERMISSION_STATES.some((known) => known === state))
+            return null;
+        if (!MINIAPP_PERMISSION_PROMPTS.some((known) => known === prompt))
+            return null;
+        if (thisRun !== undefined && thisRun !== true)
+            return null;
+        if (requested !== undefined && requested !== true)
+            return null;
         seen.add(permission.id);
-        parsed.push({ id: permission.id, enabled: entry.enabled });
+        parsed.push({
+            id: permission.id,
+            state: state,
+            prompt: prompt,
+            ...(thisRun ? { thisRun } : {}),
+            ...(requested ? { requested } : {}),
+        });
     }
-    return { pluginId, source, items: parsed };
+    return { pluginId, source, items: parsed, tools: [...tools] };
+}
+/**
+ * Rebuilds a checklist submission from contract fields only. Rejects it whole when it is empty,
+ * names a permission twice or carries more than 256 choices.
+ */
+export function parseMiniAppPermissionSubmitRequest(value) {
+    if (!isPlainRecord(value))
+        return null;
+    const { pluginId, choices } = value;
+    if (!isMiniAppPermissionPluginId(pluginId))
+        return null;
+    if (!Array.isArray(choices) || choices.length === 0)
+        return null;
+    if (choices.length > MINIAPP_PERMISSION_MAX_ITEMS)
+        return null;
+    const seen = new Set();
+    const parsed = [];
+    for (const entry of choices) {
+        if (!isPlainRecord(entry))
+            return null;
+        const permission = parseMiniAppPermissionId(entry.permission);
+        const { choice } = entry;
+        if (!permission || seen.has(permission.id))
+            return null;
+        if (!MINIAPP_PERMISSION_CHOICES.some((known) => known === choice))
+            return null;
+        seen.add(permission.id);
+        parsed.push({ permission: permission.id, choice: choice });
+    }
+    return { pluginId, choices: parsed };
+}
+function isMiniAppPermissionPluginId(value) {
+    return typeof value === 'string' && value.length > 0 && value.length <= 256;
 }
 function isPlainRecord(value) {
     if (!value || typeof value !== 'object' || Array.isArray(value))

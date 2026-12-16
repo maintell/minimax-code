@@ -2,7 +2,7 @@ import { Mistral } from "@mistralai/mistralai";
 import { calculateCost, clampThinkingLevel } from "../models.js";
 import { AssistantMessageEventStream } from "../utils/event-stream.js";
 import { shortHash } from "../utils/hash.js";
-import { parseStreamingJson } from "../utils/json-parse.js";
+import { parseStreamingJson, parseStreamingJsonChunk } from "../utils/json-parse.js";
 import { notifyProviderError } from "../utils/provider-error.js";
 import { sanitizeSurrogates } from "../utils/sanitize-unicode.js";
 import { buildBaseOptions } from "./simple-options.js";
@@ -342,7 +342,7 @@ async function consumeChatStream(model, output, stream, mistralStream) {
                 ? toolCall.function.arguments
                 : JSON.stringify(toolCall.function.arguments || {});
             block.partialArgs = (block.partialArgs || "") + argsDelta;
-            block.arguments = parseStreamingJson(block.partialArgs);
+            block.arguments = parseStreamingJsonChunk(block.partialArgs, block.arguments);
             stream.push({
                 type: "toolcall_delta",
                 contentIndex: toolBlocksByKey.get(key),

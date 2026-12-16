@@ -248,7 +248,11 @@ export class CliService {
     }
     beginProcessDrain() {
         const drain = this.options.processLifecycle.beginDrain();
-        return { accepted: true, ...drain };
+        return {
+            accepted: true,
+            ...drain,
+            activeBackgroundTaskCount: drain.activeBackgroundTaskCount ?? 0,
+        };
     }
     tryBeginProcessDrainIfIdle() {
         const result = this.options.processLifecycle.tryBeginDrainIfIdle();
@@ -257,9 +261,14 @@ export class CliService {
                 accepted: false,
                 activeTurnCount: result.activeTurnCount,
                 pendingAdmissionCount: result.pendingAdmissionCount,
+                activeBackgroundTaskCount: result.activeBackgroundTaskCount ?? 0,
             };
         }
-        return { accepted: true, ...result.drain };
+        return {
+            accepted: true,
+            ...result.drain,
+            activeBackgroundTaskCount: result.drain.activeBackgroundTaskCount ?? 0,
+        };
     }
     watchEvents(signal) {
         return this.options.application.events.watch(signal);
@@ -563,6 +572,9 @@ export class CliService {
     }
     listRuntimeSkills(input) {
         return this.options.application.skills.listRuntimeSkills(input);
+    }
+    setSkillEnabled(input, enabled) {
+        return this.options.application.skills.setSkillEnabled(input, enabled);
     }
     /** Quiescence snapshot of a session tree, the same evaluation contract the Desktop route serves. */
     getSessionActivity(req, ctx = {}) {

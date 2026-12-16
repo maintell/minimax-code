@@ -1,4 +1,4 @@
-import { RETAINED_FINAL_REPLY, RETAINED_USER_MESSAGE, retainedFinalText, retainedOmission, retainedPreview, retainedUserWords, } from '../../../../coordinator-text/index.js';
+import { RETAINED_FINAL_REPLY, RETAINED_FINAL_REPLY_EN, RETAINED_FINAL_TEXT_PREFIX_EN, RETAINED_FINAL_TEXT_PREFIX_ZH, resolveRetainedFinalReply, resolveRetainedUserMessage, retainedFinalText, retainedOmission, retainedPreview, retainedUserWords, } from '../../../../coordinator-text/index.js';
 import { failedToolCallIds, coordinatorVisibleTexts, cardConclusions, userText, userWordsText, } from './transcript.js';
 /** Hidden host record type for text the rebuild rewrote (previews, reports, media). */
 const SEGMENT_NOTE_TYPE = 'bunny_segment_note';
@@ -116,7 +116,7 @@ function reduceLastTurn(input, turn) {
         ...(userRecord && userIndex !== undefined
             ? [
                 {
-                    label: RETAINED_USER_MESSAGE,
+                    label: resolveRetainedUserMessage(),
                     id: input.facts.displayMessageId(userRecord),
                     text: userWordsText(userRecord.message),
                     from: userIndex,
@@ -126,7 +126,7 @@ function reduceLastTurn(input, turn) {
         ...(finalText
             ? [
                 {
-                    label: RETAINED_FINAL_REPLY,
+                    label: resolveRetainedFinalReply(),
                     id: finalText.displayMessageId,
                     text: finalText.text,
                     from: finalText.index,
@@ -183,7 +183,10 @@ export function isRetainedFinalReply(message) {
     if (message.role !== 'custom' || Reflect.get(message, 'customType') !== SEGMENT_NOTE_TYPE)
         return false;
     const text = userText(message);
-    return text.startsWith(retainedFinalText('')) || text.startsWith(`${RETAINED_FINAL_REPLY}过长`);
+    return (text.startsWith(RETAINED_FINAL_TEXT_PREFIX_ZH) ||
+        text.startsWith(RETAINED_FINAL_TEXT_PREFIX_EN) ||
+        text.startsWith(`${RETAINED_FINAL_REPLY}过长`) ||
+        text.startsWith(`${RETAINED_FINAL_REPLY_EN} is too long`));
 }
 function planOlderUserWords(input, recentIndexes) {
     const picked = [];

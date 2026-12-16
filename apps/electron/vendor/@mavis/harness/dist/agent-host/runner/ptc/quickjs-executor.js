@@ -24,6 +24,7 @@ class PtcQuickJsExecution {
     controller = new AbortController();
     childCalls = new Map();
     childFacts = new Map();
+    taskOutputReads = [];
     globalFacts = [];
     persisted = new Map();
     provisionalChildIds = new Map();
@@ -635,6 +636,8 @@ class PtcQuickJsExecution {
             this.addChildFacts(childToolCallId, facts);
         else
             this.globalFacts.push(...facts);
+        if (childToolCallId && result.taskOutputReads?.length)
+            this.taskOutputReads.push(...result.taskOutputReads);
         this.recordMedia(message.requestId, result, childToolCallId);
         if (result.record)
             this.persisted.set(result.record.child_tool_call_id, result.record);
@@ -648,10 +651,11 @@ class PtcQuickJsExecution {
     recordMedia(requestId, result, childToolCallId) {
         if (!result.media)
             return;
-        const entries = result.media.map((content) => ({
+        const entries = result.media.map((content, index) => ({
             childToolCallId: childToolCallId ?? requestId,
             content,
             refs: result.refs ?? [],
+            ...(result.mediaNotes?.[index] ? { dimensionNote: result.mediaNotes[index] } : {}),
         }));
         if (!childToolCallId) {
             this.unownedMedia.push(...entries);
@@ -843,6 +847,9 @@ class PtcQuickJsExecution {
                     ...this.globalFacts,
                     ...refusalFacts,
                 ].map((fact) => ({ ...fact })),
+                ...(this.taskOutputReads.length > 0
+                    ? { task_output_reads: this.taskOutputReads.map((read) => ({ ...read })) }
+                    : {}),
                 ...(this.scriptSources.length > 0
                     ? { sources: this.scriptSources.map((source) => ({ ...source })) }
                     : {}),

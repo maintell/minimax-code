@@ -20,21 +20,21 @@ const SENSITIVE_KEYS = new Set([
 export function truncateConsoleValue(value, maxChars) {
     return value.length <= maxChars ? value : `${value.slice(0, Math.max(0, maxChars - 1))}…`;
 }
-export function sanitizeConsoleDiagnosticUrl(value) {
-    const withoutSecrets = (() => {
-        try {
-            const url = new URL(value);
-            url.username = '';
-            url.password = '';
-            url.search = '';
-            url.hash = '';
-            return url.toString();
-        }
-        catch {
-            return value.replace(/^([a-z][a-z0-9+.-]*:\/\/)[^/@\s]+@/iu, '$1').replace(/[?#].*$/u, '');
-        }
-    })();
-    return truncateConsoleValue(withoutSecrets, MAX_CONSOLE_URL_CHARS);
+export function stripDiagnosticUrlSecrets(value) {
+    try {
+        const url = new URL(value);
+        url.username = '';
+        url.password = '';
+        url.search = '';
+        url.hash = '';
+        return url.toString();
+    }
+    catch {
+        return value.replace(/^([a-z][a-z0-9+.-]*:\/\/)[^/@\s]+@/iu, '$1').replace(/[?#].*$/u, '');
+    }
+}
+export function sanitizeConsoleDiagnosticUrl(value, maxChars = MAX_CONSOLE_URL_CHARS) {
+    return truncateConsoleValue(stripDiagnosticUrlSecrets(value), maxChars);
 }
 function isSensitiveKey(key) {
     return SENSITIVE_KEYS.has(key.toLowerCase().replace(/[-_]/gu, ''));

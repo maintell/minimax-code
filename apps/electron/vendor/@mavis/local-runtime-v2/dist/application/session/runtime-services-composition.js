@@ -95,7 +95,9 @@ export async function initializeRuntimeCron(input) {
     const scheduleOrigins = input.options.bunnyDb
         ? createBunnyScheduleOriginStore({ db: input.options.bunnyDb, nowMs: input.nowMs })
         : undefined;
-    return initializeCronService({
+    // Bound once a coordinator's owners exist; until then every run is delivered directly.
+    let deliveryHandoff;
+    const cron = initializeCronService({
         reviewContent: input.reviewContent,
         db: input.options.db,
         scheduler: input.options.scheduler,
@@ -105,6 +107,7 @@ export async function initializeRuntimeCron(input) {
                 ...input.sessionPorts,
                 ...(mainConversationAgents ? { mainConversationAgents } : {}),
                 ...(scheduleOrigins ? { scheduleOrigin: (cronId) => scheduleOrigins.get(cronId) } : {}),
+                deliveryHandoff: () => deliveryHandoff,
                 // The coordinator's schedules name the task space their stored prompt points at.
                 mainConversationText: (text) => renderScheduleSpaceLabel(text, () => input.sessionPorts.sessions.artifactCatalog.library.summary().spaces),
             }),
@@ -116,6 +119,12 @@ export async function initializeRuntimeCron(input) {
         // The Bunny beta switch pauses Bunny's routines and self-reminders without deleting them.
         isAgentPaused: (agentName) => isBunnyAgentName(agentName) && !isBunnyEnabledInConfig(input.config()),
     });
+    return {
+        ...cron,
+        bindDeliveryHandoff: (handoff) => {
+            deliveryHandoff = handoff;
+        },
+    };
 }
 /**
  * Bundled built-in Agents whose schedules wake their current main
@@ -342,7 +351,6 @@ export function createRuntimeSessionComposition(input) {
     return createProductionSessionComposition({
         ...options,
         compatibility: options.compatibility.sessionV2,
-        taskSuggestionAccount: () => options.compatibility.plugin.authContextGetter()?.realUserID,
         goalHost: options.compatibility.goalHost,
         refreshOfficialModels: options.compatibility.modelProvider?.refreshOfficialModels,
         modelConfig: createLocalModelSystemConfigPort(options.compatibility.agentHost.preparation.configBuilder.config),
@@ -416,7 +424,7 @@ isSessionOwnedByScheduledTask) {
  * Desktop settings row. The runtime reads the same values on every compaction, so a write
  * applies to the next one without a restart.
  */
-function createCompactionModelPreference() {
+function createCompactionModelPreference(options) {
     return {
         read: () => {
             let compaction;
@@ -437,12 +445,29 @@ function createCompactionModelPreference() {
             };
         },
         write: async (choice) => {
-            await updateLocalCompactionModel(choice ?? {});
+            const save = () => updateLocalCompactionModel(choice ?? {});
+            // The settings row shares Apollo's first-write queue: a save can never be overwritten by
+            // a default that was already on its way, and it settles the device's one chance itself.
+            if (options.runUserWrite) {
+                await options.runUserWrite(save);
+                return;
+            }
+            await save();
+            // A saved choice — Auto included — ends the device's one chance to be written by Apollo.
+            options.onUserConfigured?.();
         },
     };
 }
 /** The settings the Desktop reads and writes through the runtime: composer input and compaction model. */
-export function createRuntimePreferences(db) {
-    return { ...createComposerPreferences(db), compactionModel: createCompactionModelPreference() };
+export function createRuntimePreferences(db, options = {}) {
+    return {
+        ...createComposerPreferences(db),
+        compactionModel: createCompactionModelPreference({
+            ...(options.onCompactionModelConfigured
+                ? { onUserConfigured: options.onCompactionModelConfigured }
+                : {}),
+            ...(options.runCompactionModelWrite ? { runUserWrite: options.runCompactionModelWrite } : {}),
+        }),
+    };
 }
 //# sourceMappingURL=runtime-services-composition.js.map

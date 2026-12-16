@@ -3,6 +3,11 @@
  * credentials for it. Model resolution throws it; a dispatch that would create
  * a child Session on such a model refuses before the Session exists.
  */
+/**
+ * 平台模型因账号封控不可用。定义在 `@mavis/shared/account-hold-error`，这里和
+ * {@link ModelLoginRequiredError} 并列再导出一次，模型解析的调用方从本 service 取。
+ */
+export { ModelAccountOnHoldError, isModelAccountOnHoldError, } from '@mavis/shared/account-hold-error';
 export class ModelLoginRequiredError extends Error {
     authProvider;
     name = 'ModelLoginRequiredError';

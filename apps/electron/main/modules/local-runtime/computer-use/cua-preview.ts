@@ -21,8 +21,22 @@ export function setCuaShadowBridge(bridge) {
 export function rearmCuaShadow() {
     void shadowBridge?.rearm().catch(() => undefined);
 }
+/** Live fallback reason from the running CUA utility without starting or waking the runtime. */
+export async function readCuaShadowFallbackReason() {
+    if (process.platform !== 'win32' || !shadowBridge?.fallbackReason)
+        return null;
+    try {
+        const reason = await shadowBridge.fallbackReason();
+        return typeof reason === 'string' && reason ? reason : null;
+    }
+    catch {
+        return null;
+    }
+}
 /** Matches the live preview stream's own size limit (computerUsePreview.ts). */
 const SHADOW_FRAME_MAX_EDGE = 1104;
+/** Native-resolution cap when the user opens the enlarged or full-screen shadow preview. */
+const SHADOW_HIGH_RES_FRAME_MAX_EDGE = 1920;
 function previewPlatformAllows(target) {
     return process.platform === 'darwin'
         ? target.kind !== 'shadow'
@@ -356,11 +370,12 @@ function shadowAccess(sessionId) {
     return process.platform === 'win32' && (!!shadowTarget(sessionId) || liveShadowOwner(sessionId));
 }
 /** Only the session that owns the shadow desktop may read its frames. */
-export async function readCuaShadowFrame(sessionId) {
+export async function readCuaShadowFrame(sessionId, highRes = false) {
     if (!shadowAccess(sessionId) || !shadowBridge)
         return null;
     const target = shadowTarget(sessionId);
-    const frame = (await shadowBridge.frame(sessionId, SHADOW_FRAME_MAX_EDGE));
+    const maxEdge = highRes ? SHADOW_HIGH_RES_FRAME_MAX_EDGE : SHADOW_FRAME_MAX_EDGE;
+    const frame = (await shadowBridge.frame(sessionId, maxEdge));
     if ((target ? targets.get(sessionId) !== target : !liveShadowOwner(sessionId)) ||
         !frame ||
         frame.mime !== 'image/jpeg' ||
@@ -380,11 +395,11 @@ export async function readCuaShadowFrame(sessionId) {
     return result;
 }
 /** The session's shadow desktop card; `refresh` reads a new frame while it is still there. */
-export async function readCuaShadowCard(sessionId, refresh) {
+export async function readCuaShadowCard(sessionId, refresh, highRes = false) {
     if (process.platform !== 'win32' || !shadowCards.has(sessionId))
         return null;
     if (refresh && liveShadowOwner(sessionId))
-        await readCuaShadowFrame(sessionId).catch(() => null);
+        await readCuaShadowFrame(sessionId, highRes).catch(() => null);
     const card = shadowCards.get(sessionId);
     return card ? { ...card } : null;
 }

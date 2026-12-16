@@ -71,6 +71,7 @@ function agentHostScopedDependencies(dependencies, scope, state) {
             skillReceipts.settlePreloadReceipts(sessionId, turnId, false);
         },
         isRuntimeErrorRetryable: dependencies.isRuntimeErrorRetryable,
+        terminalProtocolError: dependencies.terminalProtocolError,
         ...(dependencies.policy.alignAssistantMessageIds === true
             ? { alignAssistantMessageIds: true }
             : {}),

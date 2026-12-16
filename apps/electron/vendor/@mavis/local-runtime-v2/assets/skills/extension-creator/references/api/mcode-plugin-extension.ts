@@ -227,7 +227,7 @@ declare module '@minimax/mcode-plugin-extension' {
   interface SvgPresentationProps {
       readonly source: string;
       readonly alt?: string;
-      readonly width?: number;
+      readonly width?: number | PercentWidth;
       readonly height?: number;
   }
   export type Json = null | boolean | number | string | Json[] | {
@@ -293,6 +293,21 @@ declare module '@minimax/mcode-plugin-extension' {
   export type McpCallOutcome = "not_dispatched" | "provider_reported" | "unknown_after_dispatch";
   export interface McpCallOptions {
       readonly signal?: AbortSignal;
+  }
+  export interface HttpFetchInit {
+      readonly method?: string;
+      readonly headers?: Readonly<Record<string, string>>;
+      readonly body?: string;
+      readonly signal?: AbortSignal;
+  }
+  export interface HttpFetchResponse {
+      readonly status: number;
+      readonly ok: boolean;
+      readonly headers: Readonly<Record<string, string>>;
+      readonly text: string;
+  }
+  export interface ExtensionHttp {
+      fetch(url: string, init?: HttpFetchInit): Promise<HttpFetchResponse>;
   }
   export interface StoreChange {
       readonly key: string;
@@ -386,9 +401,16 @@ declare module '@minimax/mcode-plugin-extension' {
       readonly percent?: number;
       readonly breakdown?: readonly SessionContextPart[];
   }
+  export type ModelUsage = {
+      readonly inputTokens: number;
+      readonly outputTokens: number;
+      readonly cacheReadTokens: number;
+      readonly cacheWriteTokens: number;
+  };
   export interface SessionUsage {
       readonly startedAt: number;
       readonly context: SessionContextUsage;
+      readonly totals?: ModelUsage;
       readonly rateLimits: readonly never[];
   }
   export interface ExtensionSession {
@@ -439,6 +461,7 @@ declare module '@minimax/mcode-plugin-extension' {
       readonly mcp: {
           call(server: string, tool: string, args?: Json, opts?: McpCallOptions): Promise<McpResult>;
       };
+      readonly http: ExtensionHttp;
       readonly store: ExtensionStore;
       readonly state: PluginState;
       readonly clock: ExtensionClock;
@@ -454,10 +477,6 @@ declare module '@minimax/mcode-plugin-extension' {
       readonly timeoutMs?: number;
       readonly signal?: AbortSignal;
   }
-  export type ModelUsage = {
-      readonly inputTokens: number;
-      readonly outputTokens: number;
-  };
   export type ModelCompleteReason = "empty-reply" | "timeout" | "aborted" | "model-unavailable" | "provider-error";
   export type ModelCompleteResult = {
       readonly isAnswered: true;
@@ -537,6 +556,10 @@ declare module '@minimax/mcode-plugin-extension' {
       "AGENT_START_FAILED",
       "MCP_SERVER_AMBIGUOUS",
       "MCP_CALL_RATE_LIMITED",
+      "HTTP_FETCH_RATE_LIMITED",
+      "HTTP_FETCH_FAILED",
+      "HTTP_FETCH_TIMEOUT",
+      "HTTP_RESPONSE_TOO_LARGE",
       "GESTURE_QUEUE_FULL",
       "EXTENSION_CANDIDATE_DRIFTED",
       "EXTENSION_CORE_PROPS_INVALID",
@@ -684,9 +707,15 @@ declare module '@minimax/mcode-plugin-extension' {
   } : never;
   export type RenderNext<S extends ExtensionSlot> = (e?: SlotEvent<S>) => Promise<RenderTree>;
   export type RenderHook<S extends ExtensionSlot> = (ctx: ExtensionContext, e: SlotEvent<S>, next: RenderNext<S>) => RenderTree | Promise<RenderTree>;
-  export interface UiRenderMatcher<S extends UiRenderSite = UiRenderSite> {
-      readonly site: S;
+  export interface AbovePromptRenderOptions {
+      readonly frameless?: boolean;
+      readonly overlay?: boolean;
   }
+  export type UiRenderMatcher<S extends UiRenderSite = UiRenderSite> = S extends "above-prompt" ? {
+      readonly site: S;
+  } & AbovePromptRenderOptions : S extends UiRenderSite ? {
+      readonly site: S;
+  } : never;
   export type UiRenderEvent<S extends UiRenderSite = UiRenderSite> = S extends "backdrop" ? {
       readonly site: S;
       readonly props: BackdropSiteProps;
@@ -731,10 +760,7 @@ declare module '@minimax/mcode-plugin-extension' {
   export interface TurnCompleteEvent extends ObserveEnvelope {
       readonly status: "completed" | "aborted" | "error";
       readonly durationMs: number;
-      readonly usage?: {
-          readonly inputTokens: number;
-          readonly outputTokens: number;
-      };
+      readonly usage?: ModelUsage;
       readonly answer?: string;
       readonly answerTruncated?: true;
       readonly reason?: "answer" | "aborted" | "refusal" | "error";
@@ -759,8 +785,9 @@ declare module '@minimax/mcode-plugin-extension' {
   export interface SessionMeasureEvent {
       readonly sessionId: string;
       readonly context: SessionUsage["context"];
+      readonly totals?: SessionUsage["totals"];
       readonly rateLimits: readonly never[];
-      readonly changed: readonly "context"[];
+      readonly changed: readonly ("context" | "totals")[];
   }
   export interface SessionStartEvent {
       readonly cwd: string;
@@ -927,7 +954,7 @@ declare module '@minimax/mcode-plugin-extension/jsx-dev-runtime' {
 }
 
 declare module '@minimax/mcode-plugin-extension/testing' {
-  import { AbovePromptListSiteProps, AbovePromptRow, AbovePromptSiteProps, AgentInfo, AgentSpawnResult, AgentSpawnSpec, BackdropSiteProps, BandSite, ClockCallback, CommandRunEvent, CommandRunMatcher, CommandRunResult, Disposable as Disposable$1, ExtensionAgent, ExtensionClock, ExtensionCommandItem, ExtensionCommandSpec, ExtensionCommands, ExtensionContext, ExtensionModel, ExtensionObserveEvents, ExtensionPrompt, ExtensionSession, ExtensionSites, ExtensionSlot, ExtensionStateRegistry, ExtensionStore, ExtensionSurface, ExtensionTheme, ExtensionThemeAnchor, ExtensionThemeAnchors, ExtensionThemeBackdrop, ExtensionThemeGlass, ExtensionThemeModeColors, ExtensionThemeSet, ExtensionUi, Handle, Json, McpCallOptions, McpContent, McpResult, ModelCompleteReason, ModelCompleteRequest, ModelCompleteResult, ModelUsage, ObserveEvent, ObserveEventName, ObserveHook, On, PaneOpenOptions, PaneRenderEvent, PaneRenderHook, PaneRenderMatcher, PaneSiteProps, PluginState, PromptAttachment, PromptFillMode, PromptFillReason, PromptFillResult, PromptSuggestReason, PromptSuggestResult, Register, RegisteredStateSpec, RenderCatalogElement, RenderElement, RenderHook, RenderHostNode, RenderNext, RenderNode, RenderSlot, RenderTree, SessionContextPart, SessionContextUsage, SessionMeasureEvent, SessionStartEvent, SessionUsage, SiteMatcher, SiteProps, SlotEvent, StateFieldSpec, StateSpec, StateValue, StoreChange, ToastOptions, ToolCallEvent, ToolMatcher, ToolResultEvent, TurnCompleteEvent, TurnStartEvent, TypedPluginState, UiCloseEvent, UiCloseMatcher, UiDrawing, UiRenderEvent, UiRenderHook, UiRenderMatcher, UiRenderNext, UiRenderSite, UntypedPluginState, WidenState } from '@minimax/mcode-plugin-extension';
+  import { AbovePromptListSiteProps, AbovePromptRenderOptions, AbovePromptRow, AbovePromptSiteProps, AgentInfo, AgentSpawnResult, AgentSpawnSpec, BackdropSiteProps, BandSite, ClockCallback, CommandRunEvent, CommandRunMatcher, CommandRunResult, Disposable as Disposable$1, ExtensionAgent, ExtensionClock, ExtensionCommandItem, ExtensionCommandSpec, ExtensionCommands, ExtensionContext, ExtensionHttp, ExtensionModel, ExtensionObserveEvents, ExtensionPrompt, ExtensionSession, ExtensionSites, ExtensionSlot, ExtensionStateRegistry, ExtensionStore, ExtensionSurface, ExtensionTheme, ExtensionThemeAnchor, ExtensionThemeAnchors, ExtensionThemeBackdrop, ExtensionThemeGlass, ExtensionThemeModeColors, ExtensionThemeSet, ExtensionUi, Handle, HttpFetchInit, HttpFetchResponse, Json, McpCallOptions, McpContent, McpResult, ModelCompleteReason, ModelCompleteRequest, ModelCompleteResult, ModelUsage, ObserveEvent, ObserveEventName, ObserveHook, On, PaneOpenOptions, PaneRenderEvent, PaneRenderHook, PaneRenderMatcher, PaneSiteProps, PluginState, PromptAttachment, PromptFillMode, PromptFillReason, PromptFillResult, PromptSuggestReason, PromptSuggestResult, Register, RegisteredStateSpec, RenderCatalogElement, RenderElement, RenderHook, RenderHostNode, RenderNext, RenderNode, RenderSlot, RenderTree, SessionContextPart, SessionContextUsage, SessionMeasureEvent, SessionStartEvent, SessionUsage, SiteMatcher, SiteProps, SlotEvent, StateFieldSpec, StateSpec, StateValue, StoreChange, ToastOptions, ToolCallEvent, ToolMatcher, ToolResultEvent, TurnCompleteEvent, TurnStartEvent, TypedPluginState, UiCloseEvent, UiCloseMatcher, UiDrawing, UiRenderEvent, UiRenderHook, UiRenderMatcher, UiRenderNext, UiRenderSite, UntypedPluginState, WidenState } from '@minimax/mcode-plugin-extension';
   type ELEMENT_NAMES = readonly [
       "Box",
       "Text",
@@ -945,7 +972,28 @@ declare module '@minimax/mcode-plugin-extension/testing' {
   ];
   type ElementName = (ELEMENT_NAMES)[number];
   export type TestMcpHandler = (server: string, tool: string, args: Json | undefined) => McpResult | Promise<McpResult>;
-  export type TestModelHandler = (request: ModelCompleteRequest) => ModelCompleteResult | Promise<ModelCompleteResult>;
+  export type TestHttpHandler = (request: {
+      readonly url: string;
+      readonly method: string;
+      readonly headers: Readonly<Record<string, string>>;
+      readonly body?: string;
+  }) => TestHttpResponse | Promise<TestHttpResponse>;
+  export interface TestHttpResponse {
+      readonly status?: number;
+      readonly headers?: Readonly<Record<string, string>>;
+      readonly text?: string;
+  }
+  export type TestModelHandler = (request: ModelCompleteRequest) => TestModelResult | Promise<TestModelResult>;
+  type TestModelResult = {
+      readonly isAnswered: true;
+      readonly text: string;
+      readonly usage?: TestModelUsage;
+  } | {
+      readonly isAnswered: false;
+      readonly reason: ModelCompleteReason;
+      readonly usage?: TestModelUsage;
+  };
+  type TestModelUsage = Pick<ModelUsage, "inputTokens" | "outputTokens"> & Partial<Pick<ModelUsage, "cacheReadTokens" | "cacheWriteTokens">>;
   export interface TestComposer {
       readonly draft?: string;
       readonly suggest?: (text: string) => PromptSuggestResult;
@@ -966,6 +1014,7 @@ declare module '@minimax/mcode-plugin-extension/testing' {
       readonly usage?: SessionUsage;
       readonly register: Register;
       readonly mcp?: TestMcpHandler;
+      readonly http?: TestHttpHandler;
       readonly clock?: "fake" | "real";
       readonly state?: Readonly<Record<string, Json>>;
   }

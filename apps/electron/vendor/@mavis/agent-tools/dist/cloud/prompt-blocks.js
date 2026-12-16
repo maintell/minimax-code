@@ -14,7 +14,6 @@
  */
 import { normalizeSkillUsageKey, renderLocalSkillsCatalogResult, } from '@mavis/context-manager';
 import { omitManagedSourceCitationInstructions, resolveSourceProvenanceEnabled, } from '@mavis/shared/source-provenance';
-// ── Constants ──────────────────────────────────────────────────────────────
 /**
  * Memory tail 注入字符数上限 — 与 plugin `MEMORY_TAIL_INJECTION_CAP_CHARS`
  * 等同(canonical source: `packages/shared/src/memory-limits.ts`, 当前 10KB)。
@@ -108,7 +107,7 @@ function ptcToolCalls(has, bashBackground = false) {
         ...(has('write') ? ['- `tools.write` for new files or rewrites.'] : []),
         ...(bash ? ['- `tools.bash` only for builds, tests, git and other shell work.'] : []),
         `- Gather context in as few \`run_code\` calls as possible: put every independent read and search you already know you need into one \`Promise.all\`; reads and searches run at the same time.${bash ? ' Shell commands run one at a time, so reads and searches through `tools.bash` do not run in parallel.' : ''}`,
-        `- A \`run_code\` program stops after 120 seconds by default. For a longer program, pass \`timeout_ms\` to \`run_code\` itself, next to \`code\` and \`description\`, e.g. \`{ code, description, timeout_ms: 600000 }\` for 10 minutes (at most 3,600,000).${bash ? ` \`timeout_ms\` is not a \`tools.bash\` argument. A \`tools.bash\` timeout (in seconds) longer than the time left extends the program to fit it, within the same 3,600,000 ms limit.${bashBackground ? ' Or use `run_in_background: true`.' : ''}` : ''}`,
+        `- A \`run_code\` program stops after 120 seconds by default. For a longer program, pass \`timeout_ms\` to \`run_code\` itself, next to \`code\` and \`description\`, e.g. \`{ code, description, timeout_ms: 600000 }\` for 10 minutes (at most 3,600,000).${bash ? ` \`tools.bash\` has its own \`timeout_ms\` for one command. A \`tools.bash\` \`timeout_ms\` longer than the time left extends the program to fit it, within the same 3,600,000 ms limit.${bashBackground ? ' Or use `run_in_background: true`.' : ''}` : ''}`,
     ].join('\n');
 }
 const HARNESS_TEMPLATE_LINES = [
@@ -385,7 +384,6 @@ export const MEMORY_TOPICS_READ_ONLY_INTRO = [
     'Topic bodies are NOT injected — only metadata below.',
     'These topics are existing memory and are read-only in this session: do not try to create, update, or delete them. To READ a topic body: call `memory_topic_read` with the `name` shown below. To SEARCH by keyword across all topics: `memory_topic_search`.',
 ].join('\n');
-// ── Block builders ─────────────────────────────────────────────────────────
 export function buildUserProfileBlock(userProfile, capNote = '') {
     return [
         '<user_profile>',

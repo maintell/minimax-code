@@ -19,7 +19,6 @@ export function stepIdOf(seq) {
 function blobPath(dir, sha) {
     return join(dir, BLOBS_DIR, sha.slice(0, 2), `${sha}.gz`);
 }
-/** Every blob a phase refers to. */
 function phaseBlobs(phase) {
     if (!phase)
         return [];

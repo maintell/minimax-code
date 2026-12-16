@@ -10,16 +10,16 @@ import { ptcScriptInvocation } from './contracts.js';
 export const TIMEOUT_MS_EXAMPLE = 600_000;
 /**
  * Shown in the run_code description and in every wall_clock_exceeded result.
- * Says whose argument timeout_ms is: in smoke runs the model set a tools.bash
- * timeout, or put timeout_ms into the tools.bash arguments, and the program
- * still stopped at the default. A tools.bash timeout now extends the program
- * (Agent Core batch clock), within the same maximum as timeout_ms.
+ * Says whose argument timeout_ms is: in smoke runs the model set only a
+ * tools.bash timeout and the program still stopped at the default. run_code and
+ * tools.bash each take a timeout_ms (both milliseconds); the tools.bash one
+ * extends the program (Agent Core batch clock), within the same maximum.
  *
  * Holds on every PTC Turn: a tools.bash child never moves to the background
  * (Agent Core gives program children allowBashAutoPromotion: false), even
  * where a direct call would.
  */
-export const WALL_CLOCK_HINT = `A program stops after ${PTC_DEFAULT_WALL_CLOCK_MS / 1000} seconds by default. For a longer program, pass timeout_ms to run_code itself, next to code and description, e.g. { code, description, timeout_ms: ${TIMEOUT_MS_EXAMPLE} } for ${TIMEOUT_MS_EXAMPLE / 60_000} minutes (at most ${PTC_MAX_WALL_CLOCK_MS.toLocaleString('en-US')}). timeout_ms is not a tools.bash argument. A tools.bash timeout (in seconds) longer than the time left extends the program to fit it, within the same ${PTC_MAX_WALL_CLOCK_MS.toLocaleString('en-US')} ms limit. Or use run_in_background: true.`;
+export const WALL_CLOCK_HINT = `A program stops after ${PTC_DEFAULT_WALL_CLOCK_MS / 1000} seconds by default. For a longer program, pass timeout_ms to run_code itself, next to code and description, e.g. { code, description, timeout_ms: ${TIMEOUT_MS_EXAMPLE} } for ${TIMEOUT_MS_EXAMPLE / 60_000} minutes (at most ${PTC_MAX_WALL_CLOCK_MS.toLocaleString('en-US')}). tools.bash has its own timeout_ms for one command. A tools.bash timeout_ms longer than the time left extends the program to fit it, within the same ${PTC_MAX_WALL_CLOCK_MS.toLocaleString('en-US')} ms limit. Or use run_in_background: true.`;
 /**
  * What `store` and `load` do, in place of "no persistent state". Shown only
  * when this run_code really has a store. The write timing is stated because it
@@ -71,20 +71,10 @@ export function batchExampleParagraph(childTools) {
 /**
  * Advice, not a rule: source length is not budgeted, so nothing refuses a long
  * body. Chunking one shows progress earlier, and reading existing content from
- * a file avoids sending it again. Only shown when this Turn's children have
- * both tools it names.
- *
- * Joined from parts that each stop before the closing brace: the advice has to
- * show template-expression syntax to the model, and `no-template-curly-in-string`
- * refuses any plain string whose value carries it. The joined text is what the
- * model reads.
+ * a file avoids sending it again. Intentionally gated on `read` + `write` so
+ * read-only subagents do not pay for file-writing literal guidance every Turn.
  */
-const LONG_BODY_ADVICE = [
-    'For long documents, consider writing in chunks for earlier visible progress; read existing content from files instead of embedding it again. In JavaScript string literals, single-quoted and double-quoted strings cannot span lines, Python triple quotes do not exist, and template literals (including String.raw) end at the first unescaped backtick and evaluate $',
-    '{...}; when file or command text contains backticks or $',
-    '{, escape them as \\` and \\$',
-    '{ or join an array of JSON strings with "\\n".',
-].join('');
+const LONG_BODY_ADVICE = `For long documents, consider writing in chunks for earlier visible progress; read existing content from files instead of embedding it again. In JavaScript string literals, single-quoted and double-quoted strings cannot span lines, Python triple quotes do not exist, and template literals end at the first unescaped backtick and evaluate \${...}; when embedding file text with backticks or \${ in a regular template literal, escape them as \\\` and \\\${ (not in String.raw, which keeps backslashes) or join an array of JSON strings with "\\n".`;
 export function longBodyAdviceParagraph(childTools) {
     const names = new Set(childTools.map((tool) => tool.def.name));
     return names.has('read') && names.has('write') ? [LONG_BODY_ADVICE] : [];

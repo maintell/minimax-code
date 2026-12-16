@@ -1,4 +1,5 @@
 import { getRuntimePresetKey, listRouteModelIds, probeProviderCredential, resolveProviderAuthMode, } from '@mavis/config';
+import { resolveBuiltinCatalogProviderKind, resolveCustomCatalogProviderKind, } from '@mavis/shared/byok-model-policy';
 import { CUSTOM_PROVIDER_ID_PREFIX, formatModelKey, parseProviderId, } from '../resolution/model-key.js';
 import { MANAGED_MINIMAX_PROVIDER_ID, MINIMAX_API_PROVIDER_ID } from '../identity.js';
 import {} from './model-cache.js';
@@ -12,20 +13,23 @@ const MODEL_THINKING_MODES = new Set([
     'forced_off',
     'hidden',
 ]);
-export function customProviderKind(provider) {
-    return provider.kind === 'oauth' || provider.options?.authMode === 'oauth' ? 'oauth' : 'custom';
+export function customProviderKind(provider, providerKey) {
+    return resolveCustomCatalogProviderKind({
+        providerKey,
+        baseURL: provider.options?.baseURL,
+        kind: provider.kind,
+        authMode: provider.options?.authMode,
+    });
 }
 export function builtinProviderKind(config, providerId, provider) {
     const authMode = resolveProviderAuthMode({
         authMode: provider.options?.authMode,
         baseURL: provider.options?.baseURL,
     }).authMode;
-    if (authMode === 'oauth')
-        return 'oauth';
-    return authMode === 'managed-login' &&
-        !(providerId === MANAGED_MINIMAX_PROVIDER_ID && config.minimaxModelSource === 'minimax_api_key')
-        ? 'minimax-managed'
-        : 'minimax-api-key';
+    return resolveBuiltinCatalogProviderKind({
+        authMode,
+        usesMinimaxApiKeyRoute: providerId === MANAGED_MINIMAX_PROVIDER_ID && config.minimaxModelSource === 'minimax_api_key',
+    });
 }
 export function hasMinimaxApiKey(config) {
     return probeProviderCredential({
@@ -169,6 +173,7 @@ export function buildModelEntry(input) {
         ...modelLimitFields(model),
         ...modelHintField(model),
         ...modelContextWindowOptionHintFields(input),
+        ...modelContextWindowOptionBadgeFields(input),
         ...modelCapabilityFields(model, input.providerKind === 'minimax-managed'),
         ...modelThinkingFields(input),
         ...modelStatusFields(input.status),
@@ -190,6 +195,31 @@ function modelContextWindowOptionHintFields(input) {
     }
     return {
         contextWindowOptionHints: Object.fromEntries(entries),
+    };
+}
+/**
+ * 只给官方托管模型透传上下文窗口标签；解析阶段已校验过，这里再按当前窗口档位过滤一次，
+ * 防止本地配置里的档位和标签对不上。
+ */
+function modelContextWindowOptionBadgeFields(input) {
+    if (input.providerKind !== 'minimax-managed')
+        return {};
+    const contextWindowOptions = normalizeContextWindowOptions(input.model.contextWindowOptions, undefined);
+    const value = input.model.contextWindowOptionBadges;
+    if (!value || typeof value !== 'object' || Array.isArray(value) || !contextWindowOptions)
+        return {};
+    const entries = Object.entries(value).filter(([key]) => contextWindowOptions.includes(Number(key)));
+    if (entries.length === 0)
+        return {};
+    return {
+        contextWindowOptionBadges: Object.fromEntries(entries.map(([key, badge]) => [
+            key,
+            {
+                ...badge,
+                label: { ...badge.label },
+                ...(badge.tooltip ? { tooltip: { ...badge.tooltip } } : {}),
+            },
+        ])),
     };
 }
 function modelDisplayName(model, modelId) {
@@ -334,7 +364,7 @@ export function listByokRuntimeModels(config, selection, cache, options = {}) {
     const statusFor = (providerId, modelId) => cache ? byokModelTestStatus(config, cache, providerId, modelId) : undefined;
     for (const [providerKey, provider] of enabledCustomProviders(config)) {
         const providerId = `${CUSTOM_PROVIDER_ID_PREFIX}${providerKey}`;
-        const providerKind = customProviderKind(provider);
+        const providerKind = customProviderKind(provider, providerKey);
         for (const [modelId, model] of Object.entries(provider.models ?? {})) {
             if (model.enabled === false)
                 continue;

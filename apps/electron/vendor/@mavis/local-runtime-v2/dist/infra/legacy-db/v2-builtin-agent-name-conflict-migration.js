@@ -89,9 +89,11 @@ function openV2RuntimeDb(dataDir) {
     const database = new Database(dbPath);
     try {
         database.exec(`
+      PRAGMA temp_store = MEMORY;
       PRAGMA journal_mode = WAL;
       PRAGMA busy_timeout = 5000;
       PRAGMA foreign_keys = ON;
+      PRAGMA journal_size_limit = 67108864;
     `);
         return database;
     }
@@ -168,7 +170,7 @@ function rewriteAffectedFrozenAgentDefinitions(database, mappings) {
     }
 }
 function updateReceipt(receipt, status, updatedAtMs) {
-    return { ...receipt, status, updatedAtMs };
+    return { ...receipt, status, updatedAtMs: Math.max(receipt.startedAtMs, updatedAtMs) };
 }
 function readReceipt(filePath, dataDir) {
     if (!fs.existsSync(filePath))

@@ -1,5 +1,5 @@
 import { spaceContextRevision, spaceContextSections } from '../../session-system/index.js';
-import { CONTEXT_PREAMBLE_HEADING, contextGoalLine, contextRevisionLine, } from '../../coordinator-text/index.js';
+import { contextGoalLine, contextRevisionLine, resolveContextPreambleHeading, } from '../../coordinator-text/index.js';
 /** Baseline key prefix of one space's context.md: `space:<id>`. */
 const SPACE_KEY = 'space:';
 export function spaceContextKey(spaceId) {
@@ -89,7 +89,7 @@ function changedSections(before, after) {
 function sectionHashes(summary) {
     const hashes = {};
     for (const section of spaceContextSections(summary)) {
-        const heading = section.heading || CONTEXT_PREAMBLE_HEADING;
+        const heading = section.heading || resolveContextPreambleHeading();
         // A repeated heading is one section to the reader: hash the bodies together.
         const body = heading in hashes ? `${hashes[heading]}\n${section.body}` : section.body;
         hashes[heading] = spaceContextRevision(body);

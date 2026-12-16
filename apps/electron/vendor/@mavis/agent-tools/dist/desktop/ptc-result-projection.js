@@ -98,6 +98,9 @@ export function sanitizePtcExecutionDetailsForSafety(details) {
         version: 1,
         child_calls: details.child_calls.map(safeEvidenceRecord),
         retained_facts: details.retained_facts.map(safeEvidenceFact),
+        ...(details.task_output_reads
+            ? { task_output_reads: details.task_output_reads.map(safeTaskOutputRead) }
+            : {}),
     };
 }
 export function sanitizePtcChildExecutionDetailsForSafety(details) {
@@ -105,6 +108,19 @@ export function sanitizePtcChildExecutionDetailsForSafety(details) {
         version: 1,
         record: safeEvidenceRecord(details.record),
         retained_facts: details.retained_facts.map(safeEvidenceFact),
+        ...(details.task_output_reads
+            ? { task_output_reads: details.task_output_reads.map(safeTaskOutputRead) }
+            : {}),
+    };
+}
+/** Same masking as a retained task fact: ids and status, never free text. */
+function safeTaskOutputRead(read) {
+    return {
+        child_tool_call_id: read.child_tool_call_id,
+        task_id: safeEvidenceText(read.task_id),
+        ...(read.status === undefined ? {} : { status: safeEvidenceText(read.status) }),
+        ...(read.next_offset === undefined ? {} : { next_offset: read.next_offset }),
+        ...(read.is_error === undefined ? {} : { is_error: read.is_error }),
     };
 }
 function safeEvidenceRecord(record) {
@@ -233,9 +249,11 @@ function safeEvidenceText(value) {
 const TRUNCATED = { state: 'truncated' };
 const COMPLETE = { state: 'complete' };
 /**
- * Namespaced desktop tools whose results come from `desktopToolOk`
- * (desktop/desktop-tool-result.ts). Keep in step with that helper's callers:
- * an unregistered name keeps `r.status` at `unverified` inside run_code.
+ * Desktop tools whose results carry their own completeness statement: the
+ * `desktopToolOk` callers (desktop/desktop-tool-result.ts), namespaced or not,
+ * plus the IM notify tools, which build the same statement by hand. Keep in
+ * step with those callers: an unregistered name keeps `r.status` at
+ * `unverified` inside run_code.
  */
 const NAMESPACED_DESKTOP_TOOLS = [
     'project_list',
@@ -281,6 +299,9 @@ const NAMESPACED_DESKTOP_TOOLS = [
     'plugin_uninstall',
     'panel_open_file',
     'panel_open_review',
+    'sendDesktopNotification',
+    'listIMBots',
+    'sendIMMsg',
 ];
 /** Native Computer Use tools, registered by local-runtime-v2 service/computer-use/tools.ts. */
 const COMPUTER_USE_TOOLS = [
@@ -363,12 +384,16 @@ const VERIFIED_TOOL_MARKERS = new Map([
     // their text except by omitting a large application menu from
     // computer_app_state, which the tool reports itself as truncated.
     ...COMPUTER_USE_TOOLS.map((name) => [name, () => []]),
-    // Namespaced desktop tools (desktop/local-sidebar-tools.ts and the tools that
-    // follow it) build every result with desktopToolOk, which writes no
-    // tool-specific cut marker: a paged list reports the next page through
+    // Desktop tools that state their own completeness (desktop/local-sidebar-tools.ts
+    // and the tools that follow it, namespaced or not) write no tool-specific cut
+    // marker: a paged list reports the next page through
     // `programmatic.completeness.hasMore`, and any real cut comes from the shared
     // Desktop output limit, which writes the generic marker.
     ...NAMESPACED_DESKTOP_TOOLS.map((name) => [name, () => []]),
+    // Canvas page data is complete; additional pages are reported by desktopToolOk.hasMore,
+    // including canvas_read's image result. Shared output limits still apply.
+    ['canvas_read', () => []],
+    ['canvas_layers_at_point', () => []],
 ]);
 /**
  * The single completeness decision shared by the guest `truncation` field,
@@ -458,8 +483,11 @@ export function projectDesktopPtcToolResult(result, toolName, source, options = 
     const output = textContent(shape?.content);
     const failed = options.status !== undefined && options.status !== 'completed';
     const native = source === 'builtin';
+    const encodedCanvas = options.rewritten && !failed && native && toolName === 'canvas_read'
+        ? encodedCanvasReadData(options.imageEncoding)
+        : undefined;
     const own = options.rewritten
-        ? encodedReadImage(toolName, native, options.imageEncoding)
+        ? (encodedReadImage(toolName, native, options.imageEncoding) ?? encodedCanvas)
         : programmaticData(options.programmatic, options.onDataRejected);
     const data = own ??
         (failed || options.rewritten ? undefined : projectKnownData(toolName, details, source)) ??
@@ -477,8 +505,20 @@ export function projectDesktopPtcToolResult(result, toolName, source, options = 
         ...(output ? { output } : {}),
         ...(data ? { data } : {}),
         ...(refs.length > 0 ? { refs } : {}),
-        truncation: projectGuestTruncation(verdict, details, options.programmatic),
+        truncation: {
+            ...projectGuestTruncation(verdict, details, options.programmatic),
+            ...(encodedCanvas?.truncated === true ? { hasMore: true } : {}),
+        },
     };
+}
+/** Core's digest check proves only images changed; page data remains valid, not old image metadata. */
+function encodedCanvasReadData(encoding) {
+    if (!encoding?.data)
+        return undefined;
+    const data = { ...encoding.data };
+    delete data.image;
+    delete data.previews;
+    return programmaticData({ data }, undefined);
 }
 /**
  * A native read whose result was changed only by the host's request image
@@ -573,10 +613,12 @@ export function createDesktopPtcResultProjection(options = {}) {
                 ...bashExitFacts(input.childToolCallId, input.toolName, input.source, details),
                 ...(options.projectRetainedFacts?.(input) ?? []),
             ];
+            const taskOutputReads = taskOutputReadsOf(input, details);
             return {
                 ...(projectedInput ? { input: projectedInput } : {}),
                 ...(resultRef ? { resultRef } : {}),
                 ...(facts.length > 0 ? { retainedFacts: facts } : {}),
+                ...(taskOutputReads.length > 0 ? { taskOutputReads } : {}),
                 ...(bashCompleted ? { status: 'completed', isError: false } : {}),
             };
         },
@@ -938,6 +980,52 @@ function backgroundTaskFacts(childToolCallId, details) {
     return typeof details.task_id === 'string' && details.task_id
         ? [{ kind: 'background_task', child_tool_call_id: childToolCallId, task_id: details.task_id }]
         : [];
+}
+function taskOutputReadsOf(input, details) {
+    if (input.toolName !== 'task_output' || input.source !== 'builtin')
+        return [];
+    if (!isRecord(input.args) ||
+        typeof input.args.task_id !== 'string' ||
+        !input.args.task_id.trim()) {
+        return [];
+    }
+    const taskId = input.args.task_id;
+    const receiptTaskId = details && typeof details.task_id === 'string' && details.task_id.trim()
+        ? details.task_id
+        : undefined;
+    if (receiptTaskId !== undefined && receiptTaskId !== taskId)
+        return [];
+    const pollingNoProgress = input.isErrorOrigin !== 'hook' &&
+        (details?.error_code === 'TASK_POLLING_NO_PROGRESS' ||
+            details?.errorCode === 'TASK_POLLING_NO_PROGRESS');
+    if (!pollingNoProgress &&
+        (input.isError === true ||
+            input.status !== 'completed' ||
+            !details ||
+            details.ok === false ||
+            details.is_error === true)) {
+        return [
+            {
+                child_tool_call_id: input.childToolCallId,
+                task_id: taskId,
+                is_error: true,
+            },
+        ];
+    }
+    if (!details || receiptTaskId !== taskId)
+        return [];
+    const status = typeof details.status === 'string' && details.status.length > 0 ? details.status : undefined;
+    const nextOffset = isSafeInteger(details.next_offset) && details.next_offset >= 0
+        ? details.next_offset
+        : undefined;
+    return [
+        {
+            child_tool_call_id: input.childToolCallId,
+            task_id: taskId,
+            ...(status ? { status } : {}),
+            ...(nextOffset === undefined ? {} : { next_offset: nextOffset }),
+        },
+    ];
 }
 function bashExitFacts(childToolCallId, toolName, source, details) {
     if (toolName !== 'bash' || source !== 'builtin' || !details)

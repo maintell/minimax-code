@@ -1,5 +1,6 @@
 import { dispatchAttachments, unreadableDispatchAttachments, } from '../../../infra/conversation/dispatch-attachments.js';
 import { missingTaskAttachments } from '../../coordinator-text/index.js';
+import { stoppedByRestart } from '../../session-system/index.js';
 import { EXECUTING_ASSIGNMENT_STATES, MAX_ACTIVE_ASSIGNMENTS, WAITING_ASSIGNMENT_STATES, } from '../contracts.js';
 /**
  * User-wide admission of assigned tasks: how many of the user's slots are in
@@ -73,6 +74,27 @@ export class AssignmentQueue {
             throw error;
         }
     }
+    /**
+     * Resumes a restart-interrupted task via system-level turn continuation without writing a
+     * synthetic user message. Releases the slot claim when continuation is rejected or throws.
+     */
+    async submitContinuation(session) {
+        const continueTurn = this.options.continueTurn;
+        if (!continueTurn)
+            return { accepted: false, reason: 'unavailable' };
+        this.admitted.add(session.sessionId);
+        this.terminal.delete(session.sessionId);
+        try {
+            const result = await continueTurn(session.sessionId);
+            if (!result.accepted)
+                this.admitted.delete(session.sessionId);
+            return result;
+        }
+        catch (error) {
+            this.admitted.delete(session.sessionId);
+            throw error;
+        }
+    }
     async startPending() {
         const queued = (await this.options.tasks.list({ archived: false, pendingStart: true }))
             .filter(({ assignment }) => assignment.pendingStart && !assignment.completion)
@@ -89,6 +111,86 @@ export class AssignmentQueue {
                     this.options.logger.warn({ error: failure, sessionId: session.sessionId }, 'Assignment pending start failure could not be recorded');
                 }
             }
+        }
+    }
+    /**
+     * Auto-resumes a restart-interrupted open task via system-level turn continuation (at most once
+     * per assignment `assignedAt`), respecting global concurrency slots.
+     */
+    async continueAfterRestart(sessionId) {
+        if (!this.options.continueTurn)
+            return 'fallback';
+        const session = await this.options.sessions.get(sessionId);
+        const assignment = session && (await this.options.tasks.get(sessionId));
+        if (!session || !assignment)
+            return 'fallback';
+        if (this.hasQueuedRestartContinuation(session, assignment)) {
+            if (!(await this.hasPendingUserGate(session))) {
+                this.deps.mark(sessionId);
+                return 'queued';
+            }
+            await this.options.tasks.clearPendingStart(sessionId);
+            return 'fallback';
+        }
+        if (!this.isRestartContinuationEligible(session, assignment))
+            return 'fallback';
+        if (await this.hasPendingUserGate(session))
+            return 'fallback';
+        const nextRetries = { assignedAt: assignment.assignedAt, count: 1 };
+        return (await this.isFull())
+            ? this.queueRestartContinuation(sessionId, assignment, nextRetries)
+            : this.startRestartContinuation(session, assignment, nextRetries);
+    }
+    hasQueuedRestartContinuation(session, assignment) {
+        if (session.archived || !stoppedByRestart(session))
+            return false;
+        return !assignment.completion && assignment.pendingStart?.mode === 'continuation';
+    }
+    async hasPendingUserGate(session) {
+        const status = await this.options.facts.status(session);
+        if (status.pendingPermissionCount > 0 || status.pendingQuestionCount > 0)
+            return true;
+        return (await this.options.facts.hasPendingQuestion?.(session)) === true;
+    }
+    isRestartContinuationEligible(session, assignment) {
+        if (session.archived || !stoppedByRestart(session))
+            return false;
+        if (assignment.completion || assignment.pendingStart)
+            return false;
+        const spent = assignment.restartRetries?.assignedAt === assignment.assignedAt
+            ? assignment.restartRetries.count
+            : 0;
+        return spent < 1;
+    }
+    async queueRestartContinuation(sessionId, assignment, restartRetries) {
+        const queued = await this.options.tasks.recordRestartRetry(sessionId, assignment, {
+            restartRetries,
+            pendingStart: { content: '', queuedAt: this.options.nowMs(), mode: 'continuation' },
+        });
+        if (!queued)
+            return 'fallback';
+        this.deps.mark(sessionId);
+        return 'queued';
+    }
+    async startRestartContinuation(session, assignment, restartRetries) {
+        const recorded = await this.options.tasks.recordRestartRetry(session.sessionId, assignment, {
+            restartRetries,
+        });
+        if (!recorded)
+            return 'fallback';
+        try {
+            const result = await this.submitContinuation(session);
+            if (!result.accepted)
+                return 'fallback';
+            this.deps.mark(session.sessionId);
+            return 'started';
+        }
+        catch (error) {
+            this.options.logger.warn({
+                sessionId: session.sessionId,
+                error: error instanceof Error ? error.message : String(error),
+            }, 'Restart auto-continuation failed; falling back to Bunny report');
+            return 'fallback';
         }
     }
     /**
@@ -129,16 +231,45 @@ export class AssignmentQueue {
         if (await this.isFull())
             return;
         const spaceId = this.options.worklines.sessionSpace(id);
+        if (assignment.pendingStart.mode === 'continuation') {
+            await this.startQueuedContinuation(current, spaceId);
+            return;
+        }
+        await this.startQueuedDispatch(current, assignment);
+        await this.options.tasks.clearPendingStart(id, spaceId ? { spaceId } : {});
+        this.deps.mark(id);
+    }
+    async startQueuedContinuation(current, spaceId) {
+        // Clear pendingStart BEFORE submitting continuation so a crash right after acceptance
+        // cannot re-run this queued continuation on the next startup and bypass the 1-retry budget.
+        await this.options.tasks.clearPendingStart(current.sessionId, spaceId ? { spaceId } : {});
+        this.deps.mark(current.sessionId);
+        // If the user already took over this session (no longer stoppedByRestart), drop the queued continuation.
+        if (!stoppedByRestart(current))
+            return;
+        try {
+            const result = await this.submitContinuation(current);
+            if (!result.accepted && result.reason !== 'active-turn') {
+                await this.markQueuedContinuationFailed(current.sessionId, `Restart continuation rejected: ${result.reason ?? 'unavailable'}`);
+            }
+        }
+        catch (error) {
+            const detail = error instanceof Error ? error.message : String(error);
+            await this.markQueuedContinuationFailed(current.sessionId, detail);
+        }
+    }
+    async markQueuedContinuationFailed(id, detail) {
+        await this.options.sessions.update(id, { status: 'error', errorMessage: detail });
+        this.ended(id);
+        this.deps.mark(id);
+    }
+    async startQueuedDispatch(current, assignment) {
         const caller = await this.deps.require(assignment.assignerWasRoot
             ? await this.options.agents.currentRoot(assignment.assignerAgentName)
             : assignment.assignerSessionId);
-        // The files were worked out at dispatch; one removed while the task waited is named in the
-        // first message rather than silently dropped.
         const { content, attachments = [] } = assignment.pendingStart;
         const missing = await unreadableDispatchAttachments(attachments);
         await this.submit(current, content + missingTaskAttachments(missing), caller, attachments.filter((path) => !missing.includes(path)));
-        await this.options.tasks.clearPendingStart(id, spaceId ? { spaceId } : {});
-        this.deps.mark(id);
     }
     async failPending(id, error) {
         const assignment = (await this.options.sessions.get(id)) && (await this.options.tasks.get(id));

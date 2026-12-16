@@ -1,7 +1,7 @@
 import { DEFAULT_COLLECTION_POLICY, parseCollectionPolicy } from "@mavis/shared/collection-policy";
 import { createCollectionPolicyMatcher } from "@mavis/shared/collection-policy/matcher";
 import { resolveSessionClioCaptureEnabled } from "@mavis/shared/session-clio";
-import { parseRunawayGuardOverride, parsePromptSuggestionRemotePolicy, parseAdvisorRemotePolicy, parseBunnyRemotePolicy } from "@mavis/config";
+import { parseRunawayGuardOverride, parseAccountHoldOverride, parsePromptSuggestionRemotePolicy, parseAdvisorRemotePolicy, parseBunnyRemotePolicy } from "@mavis/config";
 import { randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 import { existsSync } from "node:fs";
@@ -15,6 +15,7 @@ import * as ws_1 from "ws";
 import * as logger_1 from "../../utils/logger";
 import { prepareDesktopMcodeToolsHostBinDir } from "../mcode-tools/host-bin-dir";
 import { DOMAIN_URL, IPC_CHANNELS } from "../../config/constants";
+import { isInternalBuild } from "../../config/env";
 import { resolveDesktopPromptConfigKey } from "../../config/prompt-config-key";
 import { buildEmbeddedBrowserToolAdapter } from "../browser/browser-tool-adapter";
 import { openManagedMiniAppSurface, closeManagedMiniAppSurface, sleepManagedMiniAppSurface } from "../browser/miniapp-surface";
@@ -27,7 +28,7 @@ import { resolveLocalRuntimeLaunchPlan } from "./test-data-isolation";
 import { pcm16LeToWav, consumeAmadeusAsrSse } from "./amadeus-asr";
 import { resolveAmadeusProxyBaseURL, issueAmadeusProxySessionToken, postAmadeusProxyWav } from "./asr-proxy-http";
 import { routeProjectRuntimeMediaRequest } from "../protocol/project-runtime-media";
-import { setUtilityRuntimeRoutingContext, ensureUtilityRuntimeStarted, getUtilityRuntimeStartupToken, stopUtilityRuntime, isUtilityRuntimeReady, getUtilityRuntimeTerminalFailure, getUtilityRuntimeFailReason, fetchViaUtilityRuntime, setUtilityRuntimeAuthContext, setUtilityRuntimeContextWindowUsageEnabled, setUtilityRuntimeRunawayGuardConfig, setUtilityRuntimePromptSuggestionPolicy, setUtilityRuntimeAdvisorPolicy, setUtilityRuntimeBunnyPolicy, setUtilityRuntimeToolResultCompactionConfig, setUtilityRuntimeBunnyContextConfig, setUtilityRuntimeCollectionPolicy, registerUtilityRuntimeMainHooks } from "./utility";
+import { setUtilityRuntimeLocale, setUtilityRuntimeRoutingContext, ensureUtilityRuntimeStarted, getUtilityRuntimeStartupToken, stopUtilityRuntime, isUtilityRuntimeReady, getUtilityRuntimeTerminalFailure, getUtilityRuntimeFailReason, fetchViaUtilityRuntime, setUtilityRuntimeAuthContext, setUtilityRuntimeContextWindowUsageEnabled, setUtilityRuntimeRunawayGuardConfig, setUtilityRuntimeAccountHoldPolicy, setUtilityRuntimePromptSuggestionPolicy, setUtilityRuntimeAdvisorPolicy, setUtilityRuntimeBunnyPolicy, setUtilityRuntimeToolResultCompactionConfig, setUtilityRuntimeBunnyContextConfig, setUtilityRuntimeCollectionPolicy, registerUtilityRuntimeMainHooks } from "./utility";
 export { ensureComputerUseUtilityStarted } from "./utility";
 
 export { releaseComputerUseLease } from "./utility";
@@ -52,8 +53,11 @@ let deferredAuthContextPersistencePending = false;
 let authContextPersistence = 'persistent';
 let startupExecutionPolicy = 'enabled';
 let swimLaneListenerRegistered = false;
+let languageListenerRegistered = false;
 let contextWindowUsageEnabled = true;
+let runtimeLocale;
 let runawayGuardConfig = {};
+let accountHoldPolicy = {};
 let promptSuggestionPolicy = {};
 /** Apollo advisor join-mode default; empty until the renderer pushes one, which keeps the built-in. */
 let advisorPolicy = {};
@@ -120,7 +124,16 @@ async function bootstrapManagedRuntimeEnv() {
     contextWindowUsageEnabled = desktopConfig.contextWindowUsageEnabled !== false;
     restorePersistedCollectionPolicy(desktopConfig.collectionPolicy);
     if (language === 'en' || language === 'zh') {
+        runtimeLocale = language;
         process.env.MAVIS_ELECTRON_LOCALE = language;
+    }
+    if (!languageListenerRegistered) {
+        const { onDesktopLanguageCommitted } = await import('../desktop-language');
+        onDesktopLanguageCommitted((nextLanguage) => {
+            process.env.MAVIS_ELECTRON_LOCALE = nextLanguage;
+            setUtilityRuntimeLocale(nextLanguage);
+        });
+        languageListenerRegistered = true;
     }
     const pluginCloudLane = swimLaneName?.trim();
     if (pluginCloudLane)
@@ -799,6 +812,9 @@ async function startLocalRuntimeServer() {
     });
     const address = httpServer.address();
     httpPort = typeof address === 'object' && address ? address.port : null;
+    await publishDiagnosticManifest(manifestFile);
+}
+async function publishDiagnosticManifest(manifestFile) {
     if (httpPort) {
         await mkdir(path.dirname(manifestFile), { recursive: true });
         await writeFile(manifestFile, JSON.stringify({
@@ -910,14 +926,14 @@ export async function handleLocalRuntimeRequest(request, options = {}) {
     // not delay Remote Control commands on the same utility process.
     return fetchViaUtilityRuntime(request, options.transportConsumer);
 }
-export async function stopLocalRuntime() {
+export async function stopLocalRuntime(options) {
     let stopResult = { status: 'exited' };
     try {
         await stopLocalRuntimeServer();
     }
     finally {
         try {
-            stopResult = await stopUtilityRuntime();
+            stopResult = await (options ? stopUtilityRuntime(options) : stopUtilityRuntime());
         }
         finally {
             localRuntimeSidecarFailReason = null;
@@ -995,10 +1011,20 @@ export function setLocalRuntimeContextWindowUsageEnabled(enabled) {
     contextWindowUsageEnabled = enabled;
     setUtilityRuntimeContextWindowUsageEnabled(enabled);
 }
+export function setLocalRuntimeLocale(locale) {
+    runtimeLocale = locale;
+    process.env.MAVIS_ELECTRON_LOCALE = locale;
+    setUtilityRuntimeLocale(locale);
+}
 /** Stores a validated optional Apollo override for live updates and Utility restarts. */
 export function setLocalRuntimeRunawayGuardConfig(value) {
     runawayGuardConfig = parseRunawayGuardOverride(value);
     setUtilityRuntimeRunawayGuardConfig(runawayGuardConfig);
+}
+/** Stores the validated Apollo account-hold policy for live updates and Utility restarts. */
+export function setLocalRuntimeAccountHoldPolicy(value) {
+    accountHoldPolicy = parseAccountHoldOverride(value);
+    setUtilityRuntimeAccountHoldPolicy(accountHoldPolicy);
 }
 /** Stores the validated Apollo prompt-suggestion rollout policy for live updates and Utility restarts. */
 export function setLocalRuntimePromptSuggestionPolicy(value) {
@@ -1293,6 +1319,16 @@ function broadcastRuntimeWindowState(channel, ...args) {
     }
 }
 registerUtilityRuntimeMainHooks({
+    onDevRuntimeReloaded: async () => {
+        const file = diagnosticSidecarManifestFile();
+        if (!httpPort || !file)
+            return;
+        localRuntimeStartupToken = getUtilityRuntimeStartupToken();
+        await publishDiagnosticManifest(file);
+    },
+    getDevReloadFile: () => !app.isPackaged && process.env.NODE_ENV === 'development'
+        ? process.env.MAVIS_DEV_RUNTIME_REVISION_FILE
+        : undefined,
     getAuthContext: () => authContext,
     recoverAuthContext: (rejectedAccessToken, loginEpoch) => {
         const recover = localRuntimeAuthRecovery;
@@ -1302,7 +1338,9 @@ registerUtilityRuntimeMainHooks({
     },
     getPromptConfigKey: () => resolveDesktopPromptConfigKey({ packaged: app.isPackaged, appPath: app.getAppPath() }),
     getContextWindowUsageEnabled: () => contextWindowUsageEnabled,
+    getLocale: () => runtimeLocale,
     getRunawayGuardConfig: () => runawayGuardConfig,
+    getAccountHoldPolicy: () => accountHoldPolicy,
     getPromptSuggestionPolicy: () => promptSuggestionPolicy,
     getAdvisorPolicy: () => advisorPolicy,
     getBunnyPolicy: () => bunnyPolicy,
@@ -1331,6 +1369,7 @@ registerUtilityRuntimeMainHooks({
         }
     },
     getEvalCaptureConfig: resolveDesktopEvalCaptureConfig,
+    workspaceEvalTurnCaptures: isInternalBuild,
     // The initial window bootstrap only pushes once. Relay later Runtime
     // generations and terminal verdicts through the same respective channels.
     broadcastRuntimeReady: () => broadcastRuntimeWindowState(IPC_CHANNELS.RUNTIME_READY),

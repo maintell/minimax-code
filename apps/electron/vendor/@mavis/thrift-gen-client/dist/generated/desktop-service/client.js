@@ -668,6 +668,9 @@ export function createDesktopServiceClient(options) {
         bindTelegram(req, callOptions) {
             return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.bindTelegram, req, callOptions);
         },
+        beginQQBotPairing(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.beginQQBotPairing, req, callOptions);
+        },
         startWechatBind(req, callOptions) {
             return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.startWechatBind, req, callOptions);
         },
@@ -1381,6 +1384,9 @@ export function createDesktopServiceClient(options) {
         },
         addGitHubStar(req, callOptions) {
             return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.addGitHubStar, req, callOptions);
+        },
+        getMergeRequestUpload(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.getMergeRequestUpload, req, callOptions);
         },
         resolveAnnotationTarget(req, callOptions) {
             return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.resolveAnnotationTarget, req, callOptions);

@@ -69,32 +69,25 @@ export class LocalSystemReminderService {
     }
     async buildReminder(session, msg, options) {
         const beta = this.configGetter().beta;
-        const result = await this.service.buildReminder(session, msg, options?.withDiagnostic ? { withDiagnostic: true } : undefined);
-        const text = withMcodeToolsMasterReminder({
-            reminderText: result.text,
-            modelID: msg.model?.modelID,
-            enabled: mcodeToolsMasterReminderEnabled(beta?.mcodeTools === true, options),
-        }) ?? '';
-        const memoryBlockNames = extractMemoryBlockNames(text);
+        const result = await this.service.buildReminder(session, msg, buildServiceOptions(options));
+        const { text, staticText, combined } = applyMcodeReminderToResult(result, options?.splitStatic === true, mcodeToolsMasterReminderEnabled(beta?.mcodeTools === true, options), msg.model?.modelID);
         const finalizeTelemetry = once((input) => this.recordSystemReminderTelemetry({
             sessionId: session.sessionId,
             turnId: msg.turnId,
             agentName: session.agentName,
             ...input,
         }));
-        if (!options?.deferTelemetry)
-            finalizeTelemetry({ text, diagnostic: result.diagnostic });
-        this.emitMemoryProviderEvent(session, msg, memoryBlockNames);
-        const deferredTelemetry = options?.deferTelemetry ? { finalizeTelemetry } : {};
-        if (!options?.withDiagnostic)
-            return { text, ...deferredTelemetry };
-        return {
+        if (!options?.deferTelemetry) {
+            finalizeTelemetry({ text: combined, diagnostic: result.diagnostic });
+        }
+        this.emitMemoryProviderEvent(session, msg, extractMemoryBlockNames(combined));
+        return formatLocalReminderOutput({
             text,
-            ...deferredTelemetry,
-            ...(result.diagnostic
-                ? { diagnostic: { ...result.diagnostic, fullText: text || null } }
-                : {}),
-        };
+            staticText,
+            diagnostic: result.diagnostic,
+            withDiagnostic: options?.withDiagnostic === true,
+            finalizeTelemetry: options?.deferTelemetry ? finalizeTelemetry : undefined,
+        });
     }
     emitMemoryProviderEvent(session, msg, memoryBlockNames) {
         this.emitBusEvent?.(memoryBlockNames.length > 0 ? 'memory.provider_injected' : 'memory.provider_skipped', {
@@ -115,6 +108,45 @@ export class LocalSystemReminderService {
             ...(input.text ? { bytes: Buffer.byteLength(input.text, 'utf8') } : { reason: 'no_blocks' }),
         });
     }
+}
+function buildServiceOptions(options) {
+    if (!options?.withDiagnostic && !options?.splitStatic)
+        return undefined;
+    return {
+        ...(options.withDiagnostic ? { withDiagnostic: true } : {}),
+        ...(options.splitStatic ? { splitStatic: true } : {}),
+    };
+}
+function applyMcodeReminderToResult(result, splitStatic, mcodeEnabled, modelID) {
+    if (!splitStatic) {
+        const text = withMcodeToolsMasterReminder({ reminderText: result.text, modelID, enabled: mcodeEnabled }) ??
+            '';
+        return { text, staticText: undefined, combined: text };
+    }
+    const staticText = withMcodeToolsMasterReminder({
+        reminderText: result.staticText,
+        modelID,
+        enabled: mcodeEnabled,
+    }) ?? '';
+    const text = result.text ?? '';
+    return { text, staticText, combined: [staticText, text].filter(Boolean).join('\n\n') };
+}
+function formatLocalReminderOutput(params) {
+    const base = {
+        text: params.text,
+        ...(params.staticText !== undefined ? { staticText: params.staticText } : {}),
+        ...(params.finalizeTelemetry ? { finalizeTelemetry: params.finalizeTelemetry } : {}),
+    };
+    if (!params.withDiagnostic || !params.diagnostic)
+        return base;
+    return {
+        ...base,
+        diagnostic: {
+            ...params.diagnostic,
+            fullText: params.text || null,
+            ...(params.staticText !== undefined ? { staticFullText: params.staticText || null } : {}),
+        },
+    };
 }
 function once(callback) {
     let called = false;

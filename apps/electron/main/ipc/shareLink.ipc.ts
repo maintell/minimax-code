@@ -1,6 +1,3 @@
-/**
- * Shared plugin / skill link IPC.
- */
 import { ipcMain } from "electron";
 import { IPC_CHANNELS } from "../config/constants";
 import { consumePendingShareLink } from "../modules/deeplink/pending-share-link";

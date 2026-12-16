@@ -41,7 +41,13 @@ import { bindTool } from '@mavis/agent-core/tools';
 import { CoreGrepTool } from '../core-tools/grep-tool.js';
 import { LocalGrepToolDef } from './builtin-defs.js';
 import { localCoreToolHost } from './local-core-tool-host.js';
+import { defaultPrivateRuntimeRoot } from './local-sensitive.js';
 export { buildGrepArgs, MAX_FILESIZE_FLAG, sortFilesByMtime, } from '../core-tools/grep-tool.js';
+export function resolveDesktopPrivateRuntimeRoots(configured) {
+    return [
+        ...new Set([...(configured ?? []), ...defaultPrivateRuntimeRoot(localCoreToolHost.homedir())]),
+    ];
+}
 let LocalGrepTool = (() => {
     let _classDecorators = [bindTool(LocalGrepToolDef)];
     let _classDescriptor;
@@ -57,10 +63,12 @@ let LocalGrepTool = (() => {
             if (_metadata) Object.defineProperty(_classThis, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
             __runInitializers(_classThis, _classExtraInitializers);
         }
-        constructor(workspaceRoot, 
-        /** Runner overrides (byte cap / timeouts) — used by tests; production uses defaults. */
-        rgOptions = {}) {
-            super(workspaceRoot, localCoreToolHost, { rgOptions });
+        constructor(workspaceRoot, options = {}) {
+            const { privateRuntimeRoots, ...rgOptions } = options;
+            super(workspaceRoot, localCoreToolHost, {
+                rgOptions,
+                privateRuntimeRoots: resolveDesktopPrivateRuntimeRoots(privateRuntimeRoots),
+            });
         }
     };
     return LocalGrepTool = _classThis;

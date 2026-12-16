@@ -2,7 +2,7 @@ import Anthropic from "@anthropic-ai/sdk";
 import { calculateCost } from "../models.js";
 import { AssistantMessageEventStream } from "../utils/event-stream.js";
 import { headersToRecord } from "../utils/headers.js";
-import { parseJsonWithRepair, parseStreamingJson } from "../utils/json-parse.js";
+import { parseJsonWithRepair, parseStreamingJson, parseStreamingJsonChunk } from "../utils/json-parse.js";
 import { notifyProviderError, withProviderEventObserver } from "../utils/provider-error.js";
 import { sanitizeSurrogates } from "../utils/sanitize-unicode.js";
 import { resolveCloudflareBaseUrl } from "./cloudflare.js";
@@ -511,7 +511,7 @@ export const streamAnthropic = (model, context, options) => {
                         const block = blocks[index];
                         if (block && block.type === "toolCall") {
                             block.partialJson += event.delta.partial_json;
-                            block.arguments = parseStreamingJson(block.partialJson);
+                            block.arguments = parseStreamingJsonChunk(block.partialJson, block.arguments);
                             stream.push({
                                 type: "toolcall_delta",
                                 contentIndex: index,

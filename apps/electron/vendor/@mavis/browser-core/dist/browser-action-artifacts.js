@@ -45,6 +45,9 @@ export async function captureBrowserScreenshot(session, input, readPageSummary) 
     if (!result.data)
         throw new Error('SCREENSHOT_EMPTY');
     let buffer = Buffer.from(result.data, 'base64');
+    const initialIsPng = buffer.length >= 24 && buffer.subarray(0, 8).equals(Buffer.from('\x89PNG\r\n\x1a\n', 'binary'));
+    const capturedWidth = initialIsPng ? buffer.readUInt32BE(16) : undefined;
+    const capturedHeight = initialIsPng ? buffer.readUInt32BE(20) : undefined;
     if (buffer.byteLength > MAX_SCREENSHOT_BYTES) {
         format = 'jpeg';
         quality = 60;
@@ -59,9 +62,11 @@ export async function captureBrowserScreenshot(session, input, readPageSummary) 
         buffer = Buffer.from(result.data, 'base64');
     }
     const fallbackSize = clip ?? (await readPageSummary()).viewport;
-    const isPng = buffer.length >= 24 && buffer.subarray(0, 8).equals(Buffer.from('\x89PNG\r\n\x1a\n', 'binary'));
-    const width = isPng ? buffer.readUInt32BE(16) : fallbackSize.width;
-    const height = isPng ? buffer.readUInt32BE(20) : fallbackSize.height;
+    const cssWidth = Math.max(1, Math.round(fallbackSize.width));
+    const cssHeight = Math.max(1, Math.round(fallbackSize.height));
+    const width = capturedWidth ?? cssWidth;
+    const height = capturedHeight ?? cssHeight;
+    const hasHiDpiScale = width > cssWidth || height > cssHeight;
     const filePath = asString(input.file_path);
     if (filePath) {
         await mkdir(path.dirname(filePath), { recursive: true }).catch(() => undefined);
@@ -72,6 +77,7 @@ export async function captureBrowserScreenshot(session, input, readPageSummary) 
         format,
         width,
         height,
+        ...(hasHiDpiScale ? { cssWidth, cssHeight } : {}),
         bytes: buffer.byteLength,
         ...(buffer.byteLength <= MAX_SCREENSHOT_BYTES ? { data: result.data } : { dataOmitted: true }),
         ...(quality === undefined ? {} : { quality }),

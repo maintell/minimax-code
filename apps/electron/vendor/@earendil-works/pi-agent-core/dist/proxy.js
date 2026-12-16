@@ -3,7 +3,7 @@
  * The server manages auth and proxies requests to LLM providers.
  */
 // Internal import for JSON parsing utility
-import { EventStream, parseStreamingJson, } from "@earendil-works/pi-ai";
+import { EventStream, parseStreamingJson, parseStreamingJsonChunk, } from "@earendil-works/pi-ai";
 // Create stream class matching ProxyMessageEventStream
 class ProxyMessageEventStream extends EventStream {
     constructor() {
@@ -235,7 +235,7 @@ function processProxyEvent(proxyEvent, partial) {
             const content = partial.content[proxyEvent.contentIndex];
             if (content?.type === "toolCall") {
                 content.partialJson += proxyEvent.delta;
-                content.arguments = parseStreamingJson(content.partialJson) || {};
+                content.arguments = parseStreamingJsonChunk(content.partialJson, content.arguments) || {};
                 partial.content[proxyEvent.contentIndex] = { ...content }; // Trigger reactivity
                 return {
                     type: "toolcall_delta",
@@ -249,7 +249,9 @@ function processProxyEvent(proxyEvent, partial) {
         case "toolcall_end": {
             const content = partial.content[proxyEvent.contentIndex];
             if (content?.type === "toolCall") {
+                content.arguments = parseStreamingJson(content.partialJson) || {};
                 delete content.partialJson;
+                partial.content[proxyEvent.contentIndex] = { ...content };
                 return {
                     type: "toolcall_end",
                     contentIndex: proxyEvent.contentIndex,

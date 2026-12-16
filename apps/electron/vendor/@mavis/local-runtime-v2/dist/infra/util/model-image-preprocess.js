@@ -132,6 +132,59 @@ export function resizeAndFlattenToWhite(source, width, height) {
 function encodeJpeg(image, quality) {
     return jpeg.encode({ data: image.data, width: image.width, height: image.height }, quality).data;
 }
+const SCREENSHOT_TRANSCODE_MIN_BASE64_LEN = 24_000;
+const SCREENSHOT_JPEG_QUALITY = 80;
+/**
+ * Write-time 1:1 PNG -> JPEG transcoding for Computer Use screenshots.
+ * Preserves exact pixel width and height so screenshot x/y coordinates require
+ * zero rescaling, while shrinking persisted base64 payloads before they enter
+ * history so future request prefixes remain byte-identical for Prompt Cache.
+ */
+function flattenRgbaOntoWhite(pixels) {
+    const flattened = new Uint8Array(pixels.length);
+    for (let i = 0; i < pixels.length; i += 4) {
+        const a = pixels[i + 3];
+        const blend = 255 - a;
+        flattened[i] = a === 255 ? pixels[i] : Math.round((pixels[i] * a + 255 * blend) / 255);
+        flattened[i + 1] =
+            a === 255 ? pixels[i + 1] : Math.round((pixels[i + 1] * a + 255 * blend) / 255);
+        flattened[i + 2] =
+            a === 255 ? pixels[i + 2] : Math.round((pixels[i + 2] * a + 255 * blend) / 255);
+        flattened[i + 3] = 255;
+    }
+    return flattened;
+}
+function decodePngScreenshotBuffer(base64Data) {
+    try {
+        const raw = Buffer.from(base64Data, 'base64');
+        if (!isPngBuffer(raw))
+            return null;
+        const decoded = decodeImage(raw);
+        if (!decoded || decoded.width < 16 || decoded.height < 16)
+            return null;
+        return { rawLength: raw.length, image: decoded };
+    }
+    catch {
+        return null;
+    }
+}
+export function transcodePngScreenshotToJpeg(base64Data, mimeType) {
+    if (mimeType.toLowerCase() !== 'image/png' ||
+        base64Data.length < SCREENSHOT_TRANSCODE_MIN_BASE64_LEN) {
+        return null;
+    }
+    const parsed = decodePngScreenshotBuffer(base64Data);
+    if (!parsed)
+        return null;
+    const encoded = encodeJpeg({
+        width: parsed.image.width,
+        height: parsed.image.height,
+        data: flattenRgbaOntoWhite(parsed.image.data),
+    }, SCREENSHOT_JPEG_QUALITY);
+    return encoded.length < parsed.rawLength
+        ? { data: encoded.toString('base64'), mimeType: 'image/jpeg' }
+        : null;
+}
 export function encodeJpegWithinLimit(image, maxBytes) {
     let current = image;
     let smallest = null;

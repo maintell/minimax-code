@@ -23,7 +23,7 @@
 export { SystemReminderService } from './service.js';
 export { SystemReminderRegistry } from './registry.js';
 export { buildPluginReferenceReminder, detectPluginReferencesForMessages, } from './plugin-reference.js';
-export { createDefaultRegistry, createBoardNudgeProvider, 
+export { createDefaultRegistry, createBoardNudgeProvider, buildStaticReminderBlocks, 
 // Allowlist + policy helpers (cloud-runtime path)
 stripProviderSuffix, findReminderPolicy, effectiveInterval, effectiveMs, effectiveMsOr, 
 // Individual providers (re-exported for test harnesses)
@@ -40,7 +40,7 @@ export { unwrapSystemReminder, wrapSystemReminderBlocks } from './envelope.js';
 export { buildAskUserGuidanceBlock, buildAskUserPolicyBlock, decideAskUserReminders, findLatestAskUserPolicyDeclaration, hasAskUserGuidance, } from './ask-user-reminders.js';
 // Block builders — exported so cloud-runtime and adjacent surfaces can render
 // individual blocks outside the registry/service pipeline.
-export { formatPeersAggregated, buildAgentContextBlock, buildSlimAgentContextBlock, buildPeersUpdateBlock, buildActivePlanReminderBlock, buildPersonaMissingBlock, buildBootstrapBlock, buildWorktreeReminderBlock, buildTeamMemoryBlock, buildRelevantMemoryBlock, buildUserMemoryUpdateBlock, buildAgentMemoryUpdateBlock, buildMemorySummaryUpdateBlock, buildDailyMemoryUpdateBlock, buildIdentityUpdateBlock, buildConfigUpdateBlock, buildInboundMetaBlock, buildMemorySkillReminder, buildProactiveMemoryBlock, buildMemoryTopicsBlock, buildEvolutionReminderBlock, buildSkillEvolutionChannelsBlock, buildAsyncAuditBlock, buildMediaOutputReminderBlock, buildTaskCompletionReminderBlock, buildBoardNudgeBlock, buildSecretEnvBlock, RUNTIME_MANAGED_RESULT_DELIVERY_LINE, } from './blocks.js';
+export { formatPeersAggregated, buildAgentContextBlock, buildDynamicAgentContextBlock, buildStaticAgentContextBlock, buildSlimAgentContextBlock, buildPeersUpdateBlock, buildActivePlanReminderBlock, buildPersonaMissingBlock, buildBootstrapBlock, buildWorktreeReminderBlock, buildTeamMemoryBlock, buildRelevantMemoryBlock, buildUserMemoryUpdateBlock, buildAgentMemoryUpdateBlock, buildMemorySummaryUpdateBlock, buildDailyMemoryUpdateBlock, buildIdentityUpdateBlock, buildConfigUpdateBlock, buildInboundMetaBlock, buildMemorySkillReminder, buildProactiveMemoryBlock, buildMemoryTopicsBlock, buildEvolutionReminderBlock, buildSkillEvolutionChannelsBlock, buildAsyncAuditBlock, buildMediaOutputReminderBlock, buildTaskCompletionReminderBlock, buildBoardNudgeBlock, buildSecretEnvBlock, RUNTIME_MANAGED_RESULT_DELIVERY_LINE, } from './blocks.js';
 export { EVOLUTION_CONFIG } from './types.js';
 export { AgentFrameworkType, AgentRole, Role, SessionType } from './types.js';
 //# sourceMappingURL=index.js.map

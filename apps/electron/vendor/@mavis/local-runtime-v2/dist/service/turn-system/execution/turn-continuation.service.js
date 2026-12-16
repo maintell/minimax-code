@@ -46,33 +46,7 @@ export function createTurnContinuationService(options) {
             if (decision.state !== 'available') {
                 return { accepted: false, reason: decision.state };
             }
-            return options.execution.submit({
-                sessionId: input.sessionId,
-                ...(input.requestedTurnId ? { requestedTurnId: input.requestedTurnId } : {}),
-                input: { text: '' },
-                genuineUserQueryText: '',
-                provenance: {
-                    source: 'turn-continuation',
-                    routingFingerprint: `turn-continuation:${input.sessionId}`,
-                    ...(decision.continuedFromTurnId
-                        ? { sourceContext: { continuedFromTurnId: decision.continuedFromTurnId } }
-                        : {}),
-                },
-                clientIntent: 'turn-continuation',
-                admissionPriority: { kind: 'turn-continuation' },
-                executionMode: 'continuation',
-                // Preflight re-derives the same state after admission cleared the
-                // durable failure fact, so the decision travels with the request.
-                ...(decision.previousTurnFailed ? { continuationAfterFailedTurn: true } : {}),
-                ...(input.signal ? { signal: input.signal } : {}),
-                ...(input.onAccepted
-                    ? {
-                        preDelivery: {
-                            accept: ({ turnId }) => input.onAccepted?.({ turnId }),
-                        },
-                    }
-                    : {}),
-            });
+            return options.execution.submit(buildContinuationSubmission(input, decision));
         },
     };
 }
@@ -81,6 +55,41 @@ export function createTurnContinuationService(options) {
  * interface: a tail still holding the Turn for the user, and rule 1 overriding
  * such a tail because the previous Turn failed.
  */
+function continuationProvenance(sessionId, continuedFromTurnId, flags) {
+    const sourceContext = {
+        ...(continuedFromTurnId ? { continuedFromTurnId } : {}),
+        ...(flags.remoteControl ? { remoteControl: true } : {}),
+        ...(flags.unattended ? { unattended: true } : {}),
+    };
+    return {
+        source: 'turn-continuation',
+        routingFingerprint: `turn-continuation:${sessionId}`,
+        ...(Object.keys(sourceContext).length > 0 ? { sourceContext } : {}),
+    };
+}
+function buildContinuationSubmission(input, decision) {
+    return {
+        sessionId: input.sessionId,
+        ...(input.requestedTurnId ? { requestedTurnId: input.requestedTurnId } : {}),
+        input: { text: '' },
+        genuineUserQueryText: '',
+        provenance: continuationProvenance(input.sessionId, decision.continuedFromTurnId, input),
+        clientIntent: 'turn-continuation',
+        admissionPriority: { kind: 'turn-continuation' },
+        executionMode: 'continuation',
+        // Preflight re-derives the same state after admission cleared the
+        // durable failure fact, so the decision travels with the request.
+        ...(decision.previousTurnFailed ? { continuationAfterFailedTurn: true } : {}),
+        ...(input.signal ? { signal: input.signal } : {}),
+        ...(input.onAccepted
+            ? {
+                preDelivery: {
+                    accept: ({ turnId }) => input.onAccepted?.({ turnId }),
+                },
+            }
+            : {}),
+    };
+}
 function logWaitDecision(logger, input) {
     if (!logger)
         return;

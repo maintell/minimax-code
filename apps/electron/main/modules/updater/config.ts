@@ -1,6 +1,3 @@
-/**
- * 更新模块配置
- */
 import { autoUpdater } from "electron-updater";
 import { getTestBuildInfo, testBranchFeedUrl, readTestBuild, isNewerTestBuild } from "./test-branch";
 import { resolveDesktopRelease, RELEASE_FEED_TTL_MS } from "./release-feed";
@@ -49,9 +46,6 @@ export function getUpdateServerUrl() {
         ? `https://filecdn.minimax.chat/public/minimax-agent-test/release`
         : `https://file.cdn.minimax.io/public/minimax-agent-test/release`;
 }
-/**
- * 配置 autoUpdater
- */
 export function configureAutoUpdater() {
     // 使用 electron-log 记录日志
     autoUpdater.logger = logger;
@@ -99,13 +93,11 @@ export function configureAutoUpdater() {
     }
     // prod 环境不需要设置，默认就是 latest
     logger.info(`[Updater] 更新通道: ${autoUpdater.channel || 'latest'}`);
-    // 检查到新版本后自动下载，无需用户手动触发
     autoUpdater.autoDownload = true;
     // Both macOS and Windows: disable electron-updater's built-in auto-install.
     // Installation is controlled by the will-quit handler in main/index.ts,
     // gated by the Apollo agentConfig.autoUpdateDesktopVersion flag.
     autoUpdater.autoInstallOnAppQuit = false;
-    // 允许降级（可选，根据需求配置）
     autoUpdater.allowDowngrade = false;
     // 允许预发布版本：test/staging 环境以及 internal/inside 车道的版本号都带预发布标识
     autoUpdater.allowPrerelease = isTest || isStaging || isInternalBuild || isInsideBuild;

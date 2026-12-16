@@ -9,6 +9,7 @@ export function createBunnyLifecycle(input) {
             readiness ??= (async () => {
                 // Bunny's own startup steps never fail the runtime; Bunny reports its error and the
                 // rest of the runtime gets ready, as memory's ready already does.
+                await input.startStores?.();
                 try {
                     // A store that holds nothing has no space to list or mirror yet.
                     if (input.hasData()) {
@@ -34,6 +35,7 @@ export function createBunnyLifecycle(input) {
             closing ??= (async () => {
                 try {
                     input.unsubscribeState?.();
+                    await input.closeStores?.();
                     await input.closeAssignments();
                 }
                 finally {

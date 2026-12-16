@@ -42,6 +42,7 @@ export function buildHostMavisSessionAdapter(host, conversation, serializers) {
         conversation,
         assignmentTools: host.assignmentTools,
         coordinationOf: (agentName) => host.coordinatorRoster?.coordinationOf(agentName),
+        queuedPeerDelivery: () => host.queuedPeerDelivery,
         subSessionRoundAttribution: () => host.subSessionRoundAttribution,
         turnOwnedByOtherRuntime: async (sessionId) => (await host.isTurnOwnedByOtherRuntime?.(sessionId)) === true,
         listAllSessions: (agentName, options) => host.listAllSessions(agentName, options),

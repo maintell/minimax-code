@@ -4,7 +4,7 @@ import { randomBytes } from 'node:crypto';
 import { mkdir, readdir, realpath, rmdir, stat, unlink } from 'node:fs/promises';
 import { replaceFileAtomically } from '../../../infra/file/jsonl.js';
 import { git } from '../../workspace/index.js';
-import { executionLocationText } from '../../coordinator-text/index.js';
+import { ASSIGNMENT_ERROR, executionLocationText } from '../../coordinator-text/index.js';
 /**
  * The registered Project a Session belongs to, as a directory: the Project its creator named
  * (`projectWorkspaceDir`, written when the task runs in a directory inside it), else the
@@ -303,9 +303,107 @@ function containment(root, target) {
 export function normalizeProjectDir(directory) {
     return normalizeCase(path.resolve(directory));
 }
-/** A name matches exactly one candidate's directory name; it never reaches inside a project. */
+/**
+ * Priority among case-variant rows sharing one folded Windows comparison key:
+ * visible active projects with conversations (2) beat visible empty ones (1),
+ * which beat hidden/removed ones (0). Within the same tier, `listPage` order wins.
+ */
+export function workspaceProjectRank(project) {
+    if (project.hidden)
+        return 0;
+    if (project.sessionCount === 0)
+        return 1;
+    return 2;
+}
+/**
+ * The approval scope of a recorded project root. A task Session records its root as
+ * registered, capitals included, while its create was approved under the folded key, so a
+ * root that is a candidate is asked about by that key again; any other root, including one
+ * a Session recorded before as the key itself, is kept as it is.
+ */
+export function approvalKeyOf(projectRoot, candidates) {
+    const key = normalizeProjectDir(projectRoot);
+    return key !== projectRoot && candidates.includes(key) ? key : projectRoot;
+}
+/**
+ * Candidates keyed for comparison: registered workspace projects ranked by visibility and
+ * activity, then the absolute directories linked to spaces. A registered project's spelling
+ * wins over a linked one for the same folder; a match at a project root runs as registered
+ * (`registeredTarget`).
+ */
+function registeredProjectDirs(registered, linked) {
+    const dirs = new Map();
+    for (const row of registered) {
+        const { workspaceDir } = row;
+        if (!workspaceDir)
+            continue;
+        const key = normalizeProjectDir(workspaceDir);
+        const rank = workspaceProjectRank(row);
+        const resolved = path.resolve(workspaceDir);
+        const current = dirs.get(key);
+        if (!current || rank > current.rank) {
+            dirs.set(key, {
+                workspaceDir,
+                rank,
+                exactDirs: new Map([[resolved, workspaceDir]]),
+            });
+        }
+        else if (rank === current.rank && !current.exactDirs.has(resolved)) {
+            current.exactDirs.set(resolved, workspaceDir);
+        }
+    }
+    for (const workspaceDir of linked.filter((dir) => path.isAbsolute(dir))) {
+        const key = normalizeProjectDir(workspaceDir);
+        if (!dirs.has(key)) {
+            dirs.set(key, {
+                workspaceDir,
+                rank: -1,
+                exactDirs: new Map([[path.resolve(workspaceDir), workspaceDir]]),
+            });
+        }
+    }
+    return dirs;
+}
+/**
+ * An assignment match in the registered spelling: a project root runs in the directory as
+ * registered (`registeredDirectory`), and `projectRoot` names the project as registered
+ * for the task Session to record, so it joins that project instead of a folded copy.
+ */
+function registeredTarget(registered, target, reference) {
+    const corrected = registeredDirectory(registered, target, reference);
+    const key = normalizeProjectDir(target.projectDir);
+    const root = normalizeProjectDir(corrected.directory) === key
+        ? corrected.directory
+        : registered.get(key)?.workspaceDir;
+    return root && root !== target.projectDir ? { ...corrected, projectRoot: root } : corrected;
+}
+/**
+ * A match reports the comparison key as the directory of a project root, so a root whose
+ * registered directory differs from its key, as a Windows path with capitals does, is put
+ * back: a session running in the folded key would open a second project for the same
+ * folder. `projectDir` stays the key that matching, de-duplication and the saved approvals
+ * use. A directory inside a project keeps the one it resolved to, and a directory no
+ * candidate claims is left as it is.
+ */
+export function registeredDirectory(registered, target, reference) {
+    const key = normalizeProjectDir(target.projectDir);
+    if (normalizeProjectDir(target.directory) !== key)
+        return target;
+    const project = registered.get(key);
+    if (!project)
+        return target;
+    const exact = reference && path.isAbsolute(reference)
+        ? project.exactDirs?.get(path.resolve(reference))
+        : undefined;
+    return { ...target, directory: exact ?? project.workspaceDir };
+}
+/**
+ * A name matches exactly one candidate's directory name; it never reaches inside a project.
+ * @internal Exported for focused unit tests.
+ */
 export function projectByName(dirs, name) {
-    const matches = dirs.filter((dir) => path.basename(dir) === name);
+    const wanted = normalizeCase(name);
+    const matches = dirs.filter((dir) => normalizeCase(path.basename(dir)) === wanted);
     const projectDir = matches.length === 1 ? matches[0] : undefined;
     return projectDir
         ? { projectDir, projectName: path.basename(projectDir), directory: projectDir }
@@ -313,5 +411,46 @@ export function projectByName(dirs, name) {
 }
 function normalizeCase(directory) {
     return process.platform === 'win32' ? directory.toLowerCase() : directory;
+}
+/** Lists every registered workspace project across pages, including hidden or empty ones. */
+export async function listWorkspaceProjects(repository) {
+    const projects = [];
+    let cursor;
+    do {
+        const page = await repository.listPage({
+            includeHiddenProjects: true,
+            includeEmptyProjects: true,
+            limit: 200,
+            ...(cursor ? { cursor } : {}),
+        });
+        projects.push(...page.projects.filter((item) => item.projectKind === 'workspace' && item.workspaceDir));
+        cursor = page.hasMore ? page.nextCursor : undefined;
+        if (page.hasMore && !cursor)
+            throw new Error('Project pagination is missing its continuation cursor');
+    } while (cursor);
+    return projects;
+}
+/** Registered workspace projects combined with projects linked to task spaces. */
+export async function collectRegisteredProjectDirs(options) {
+    const linked = (await options.worklines.list()).flatMap((item) => item.projects ?? []);
+    const registered = await listWorkspaceProjects(options.projects);
+    return registeredProjectDirs(registered, linked);
+}
+/** Resolves an explicit `project` path or directory name against registered and linked projects. */
+export async function resolveRegisteredProjectTarget(options, project) {
+    const registered = await collectRegisteredProjectDirs(options);
+    const dirs = [...registered.keys()];
+    const target = path.isAbsolute(project)
+        ? await containingProject(dirs, project)
+        : projectByName(dirs, project);
+    if (!target) {
+        throw Object.assign(new Error(path.isAbsolute(project)
+            ? ASSIGNMENT_ERROR.projectPathNotFound
+            : ASSIGNMENT_ERROR.projectNotMatched), {
+            code: 'ASSIGNMENT_PROJECT_NOT_FOUND',
+            candidates: dirs.map((dir) => ({ name: path.basename(dir), path: dir })),
+        });
+    }
+    return registeredTarget(registered, target, project);
 }
 //# sourceMappingURL=execution-location.js.map

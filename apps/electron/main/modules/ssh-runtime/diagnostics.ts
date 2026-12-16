@@ -8,6 +8,16 @@ export function setSshDiagnosticSink(value, options = {}) {
     sink = value;
     detailedOutput = options.detailedOutput ?? false;
 }
+/**
+ * One log field: no control characters and no line breaks, so a path or a remote error
+ * text can never forge a second line in a single-line diagnostic record.
+ */
+export function sanitizeSshLogField(value, maxLength = 200) {
+    return sanitizeSshDiagnosticText(value)
+        .replace(/[\u0000-\u001f\u007f]+/gu, ' ')
+        .trim()
+        .slice(0, maxLength);
+}
 export function shouldIncludeDetailedSshOutput(buildEnv) {
     return buildEnv === 'dev' || buildEnv === 'test';
 }

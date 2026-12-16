@@ -10,7 +10,7 @@ import { createSectionFallback } from './config-section-fallback.js';
 import { COMPACTION_CONFIG_DEFAULTS, parseCompactionConfig, } from './compaction-config.js';
 import { parseContextManagementConfig } from './context-management-config.js';
 import { fileSha256, reportConfigIssues, readConfigFileForResolve, holdsOnlyDefaults, readConfigTextWithSha256, snapshotConfigFile, textSha256, trackConfigFileLifecycle, withWholeFileFallback, } from './config-file-state.js';
-import { parseNotificationsConfig, parsePluginsConfig, parsePluginAppearanceStartupFault, readableForbiddenPlugins, parseStartupRecoveryFault, } from './config-section-parsers.js';
+import { parseNotificationsConfig, parsePluginsConfig, parsePluginAppearanceStartupFault, readableForbiddenPlugins, parseStartupRecoveryFault, parseTestFault, } from './config-section-parsers.js';
 import { restrictConfigFileSync, writePrivateConfigFileSync } from './private-config-file.js';
 import { parseConfigText, serializeConfigPreservingComments, } from './comment-preserving-config-write.js';
 import { resolveRunawayGuardConfig } from './runaway-guard-config.js';
@@ -121,7 +121,6 @@ export function isManagedRuntime() {
         return false;
     if (isElectronProcess())
         return true;
-    // Production builds always enable managed runtime
     if (getRuntimeBuildEnv() === 'prod' || getRuntimeBuildEnv() === 'staging')
         return true;
     return false;
@@ -307,7 +306,6 @@ export const BRAND = {
     APP_DIR: '.minimax',
     /** Environment variable prefix (e.g. 'minimax'). */
     ENV_PREFIX: 'minimax',
-    /** CLI binary name. */
     CLI_NAME: 'minimax',
 };
 /** Legacy runtime env prefix. New runtime identity travels via args/files. */
@@ -520,9 +518,6 @@ function currentModuleDir() {
     }
     return undefined;
 }
-// ---------------------------------------------------------------------------
-// Config
-// ---------------------------------------------------------------------------
 export function getProfile() {
     const profile = getExplicitProfileEnv();
     if (profile)
@@ -531,9 +526,6 @@ export function getProfile() {
         return null;
     return detectGitPortInfo().profile;
 }
-// ---------------------------------------------------------------------------
-// Data directory resolution
-// ---------------------------------------------------------------------------
 export function getDataDir() {
     // Data-dir resolution priority (mirrors port resolution in getConfig):
     // 0. ${RUNTIME_ENV_PREFIX}_DISABLE_GIT_AUTO_CONFIG=1 → skip repo auto-detection entirely
@@ -744,7 +736,6 @@ const DEFAULTS = {
         // Default ON. See `SessionTitleConfig`.
         enabled: true,
     },
-    taskSuggestion: {}, // Unset: the effective default is resolved with the remote policy.
     miniAppSuggestion: { enabled: true },
     promptSuggestion: {
     // Unset: the effective default is resolved with the remote policy.
@@ -1039,10 +1030,21 @@ export function resolveConfigFromRaw(raw, dataDir) {
             })()
             : undefined,
         defaultLightModel: typeof raw.defaultLightModel === 'string' ? raw.defaultLightModel : undefined,
+        ...(raw.offline === true ||
+            (raw.telemetry != null &&
+                typeof raw.telemetry === 'object' &&
+                !Array.isArray(raw.telemetry) &&
+                raw.telemetry.offline === true)
+            ? { offline: true }
+            : typeof raw.offline === 'boolean'
+                ? { offline: raw.offline }
+                : {}),
         skipWindowsHardSafetyChecks: raw.skipWindowsHardSafetyChecks === true,
         skipParentDeathGuard: raw.skipParentDeathGuard === true,
         diagnostics: section('diagnostics', (source) => parseDiagnosticsConfig(source.diagnostics)),
         ...section('startupRecoveryFault', (source) => parseStartupRecoveryFault(source.startupRecoveryFault)),
+        ...section('bunnyInboxFault', (source) => parseTestFault('bunnyInboxFault', source.bunnyInboxFault)),
+        ...section('bunnyOutboxFault', (source) => parseTestFault('bunnyOutboxFault', source.bunnyOutboxFault)),
         ...section('pluginAppearanceStartupFault', (source) => parsePluginAppearanceStartupFault(source.pluginAppearanceStartupFault)),
         permissionMode: typeof raw.permissionMode === 'string' &&
             ['default', 'bypassPermissions', 'auto', 'off'].includes(raw.permissionMode)
@@ -1097,7 +1099,6 @@ export function resolveConfigFromRaw(raw, dataDir) {
         bunny: section('bunny', (source) => parseBunnyConfig(source)),
         plugins: failClosed('plugins', (source) => parsePluginsConfig(source.plugins), () => ({ forbidden: readableForbiddenPlugins(raw.plugins), onlyOfficial: true })),
         pluginRecommendation: section('pluginRecommendation', (source) => parsePluginRecommendationConfig(source)),
-        taskSuggestion: section('taskSuggestion', (source) => parseExplicitEnabled(source.taskSuggestion)),
         miniAppSuggestion: section('miniAppSuggestion', (source) => parseMiniAppSuggestionConfig(source)),
         cli: section('cli', (source) => parseCliConfig(source)),
         browser: section('browser', (source) => parseBrowserConfig(source.browser)),
@@ -1128,7 +1129,6 @@ export function resolveConfigFromRaw(raw, dataDir) {
 function defaultCompactionModelMode(compactionModelEnabled) {
     return compactionModelEnabled ? 'cache_expired' : 'off';
 }
-// ── Beta features config parsing ────────────────────────────────
 function parseBetaConfig(raw) {
     const obj = raw.beta != null && typeof raw.beta === 'object' && !Array.isArray(raw.beta)
         ? raw.beta
@@ -1140,7 +1140,6 @@ function parseBetaConfig(raw) {
     }
     return Object.assign(result, parseExplicitPtc(raw));
 }
-// ── Session Rotate config parsing ───────────────────────────────
 function parseSessionRotateConfig(raw) {
     const defaults = DEFAULTS.sessionRotate;
     const sr = raw.sessionRotate;
@@ -1166,7 +1165,6 @@ export function resolvePromptConfig(obj) {
         autoUpdate: typeof rawAutoUpdate === 'boolean' ? rawAutoUpdate : defaultAutoUpdate,
     };
 }
-// ── session title config parsing ────────────────────────────────
 function parseSessionTitleConfig(raw) {
     const defaults = DEFAULTS.sessionTitle;
     const rawSessionTitle = raw.sessionTitle;
@@ -1176,11 +1174,22 @@ function parseSessionTitleConfig(raw) {
         return { ...defaults };
     }
     const obj = rawSessionTitle;
+    const rawModel = obj.model;
+    let model;
+    if (rawModel === null) {
+        model = null;
+    }
+    else if (typeof rawModel === 'string') {
+        const trimmed = rawModel.trim();
+        model = trimmed.length > 0 ? trimmed : null;
+    }
+    const rawEffort = typeof obj.effort === 'string' ? obj.effort.trim() : '';
     return {
         enabled: typeof obj.enabled === 'boolean' ? obj.enabled : defaults.enabled,
+        ...(model !== undefined ? { model } : {}),
+        ...(rawEffort ? { effort: rawEffort } : {}),
     };
 }
-// ── CLI config parsing ──────────────────────────────────────────
 function parseCliConfig(raw) {
     const defaults = DEFAULTS.cli;
     const rawCli = raw.cli;
@@ -1198,7 +1207,6 @@ function parseCliConfig(raw) {
         },
     };
 }
-// ── Content Review config parsing ───────────────────────────────
 function parseContentReviewConfig(raw) {
     const obj = raw.contentReview;
     if (obj == null || typeof obj !== 'object' || Array.isArray(obj))

@@ -2,9 +2,6 @@ import { net } from "electron";
 import { stageCdnPreview } from "../modules/document-preview/cdn-preview-staging";
 import { setupPptPreviewQueryIPC } from "./pptPreviewQuery.ipc";
 import { setupPptxEditingIPC } from "./pptxEditing.ipc";
-/**
- * IPC 处理模块入口
- */
 import { markDesktopAuthorizationUrl } from "@mavis/shared/desktop-authorization-url";
 import { resolveSshRuntimeEnvironment } from "../modules/ssh-runtime/ssh-command";
 import { openExternalTarget } from "../utils/open-external-target";
@@ -21,6 +18,7 @@ import { setupTerminalIPC } from "./terminal.ipc";
 import { getTerminalManager } from "../modules/terminal";
 import { sshProjectRuntimeId } from "@mavis/shared/desktop-runtime";
 import { setupMiniChatIPC } from "./miniChat.ipc";
+import { setupSessionWindowIPC } from "./sessionWindow.ipc";
 import { setupArchonChatIPC } from "./archonChat.ipc";
 import { setupRuntimeTransportIPC } from "./runtime-transport.ipc";
 import { setupSshConnectionsIPC } from "./ssh-connections.ipc";
@@ -53,7 +51,9 @@ import { setupMiniAppFilesIPC } from "./miniAppFiles.ipc.js";
 import { setupMiniAppHostIPC } from "./miniAppHost.ipc.js";
 import { setupMiniAppToolIPC } from "./miniAppTool.ipc";
 import { setupMiniAppSpeechIPC } from "./miniAppSpeech.ipc";
+import { setupMiniAppPopoutChecklistIPC } from "./miniAppPopoutChecklist.ipc";
 import { setupBrowserProfileImportIPC } from "./browserProfileImport.ipc";
+import { setupBrowserHistoryIPC } from "./browserHistory.ipc";
 import { setupFileIPC } from "./file.ipc";
 import { setupDevToolsIPC } from "./devtools.ipc";
 import { setupRemoteControlBridgeIPC } from "../modules/remote-control-bridge/ipc";
@@ -170,8 +170,8 @@ export async function setupAllIPC(options) {
         onHostSnapshot: (alias, snapshot, probe) => sshConnections.observeRuntimeSnapshot?.(alias, snapshot, probe),
         // Not setupCli: its post-install reconfigure would suspend the attempt awaiting this repair.
         repairDedicatedServer: (alias, executionOptions) => sshConnections.repairDedicatedServer(alias, executionOptions),
-        openAuthorizationUrl: (url) => openExternalTarget(markDesktopAuthorizationUrl(url, {
-            buildEnv: resolveSshRuntimeEnvironment().buildEnv,
+        openAuthorizationUrl: (url, authOptions) => openExternalTarget(markDesktopAuthorizationUrl(url, {
+            buildEnv: authOptions?.buildEnv ?? resolveSshRuntimeEnvironment().buildEnv,
             downloadSource: process.env.VITE_DOWNLOAD_SOURCE,
         })),
         appVersion: options.appVersion ?? 'unknown',
@@ -180,6 +180,7 @@ export async function setupAllIPC(options) {
     });
     sshProjects.restoreEnabledHosts();
     setupMiniChatIPC();
+    setupSessionWindowIPC({ runtimeTransportMode: options.runtimeTransportMode ?? 'direct' });
     setupScreenshotIPC();
     setupTrackingRecorderIPC();
     setupLogViewerIPC();
@@ -221,8 +222,10 @@ export async function setupAllIPC(options) {
     let disposeMiniAppDeprecatedApi;
     let disposeMiniAppAgent;
     let disposeMiniAppSpeech;
+    let disposeMiniAppPopoutChecklist;
     let disposeBrowserWebview;
     let disposeBrowserTelemetry;
+    let disposeBrowserHistory;
     let disposeUiMetrics;
     const disposeModelMenuPopup = setupModelMenuPopupIPC();
     try {
@@ -259,7 +262,9 @@ export async function setupAllIPC(options) {
         disposeMiniAppDeprecatedApi = setupMiniAppDeprecatedApiIPC();
         disposeMiniAppTool = setupMiniAppToolIPC();
         disposeMiniAppSpeech = setupMiniAppSpeechIPC();
+        disposeMiniAppPopoutChecklist = setupMiniAppPopoutChecklistIPC();
         setupBrowserProfileImportIPC();
+        disposeBrowserHistory = setupBrowserHistoryIPC();
         await setupRemoteControlBridgeIPC();
     }
     catch (setupError) {
@@ -274,8 +279,10 @@ export async function setupAllIPC(options) {
         disposeMiniAppDeprecatedApi?.();
         disposeMiniAppTool?.();
         disposeMiniAppSpeech?.();
+        disposeMiniAppPopoutChecklist?.();
         disposeBrowserWebview?.();
         disposeBrowserTelemetry?.();
+        disposeBrowserHistory?.();
         disposeUiMetrics?.();
         disposeModelMenuPopup();
         disposeFeedbackLogQueue();
@@ -307,8 +314,10 @@ export async function setupAllIPC(options) {
         disposeMiniAppDeprecatedApi?.();
         disposeMiniAppTool?.();
         disposeMiniAppSpeech?.();
+        disposeMiniAppPopoutChecklist?.();
         disposeBrowserWebview?.();
         disposeBrowserTelemetry?.();
+        disposeBrowserHistory?.();
         disposeUiMetrics?.();
         disposeModelMenuPopup();
         disposeFeedbackLogQueue();
@@ -379,6 +388,8 @@ export { setupEmbeddedBrowserIPC } from "./embeddedBrowser.ipc";
 export { setupMiniAppIPC } from "./miniApp.ipc";
 
 export { setupBrowserProfileImportIPC } from "./browserProfileImport.ipc";
+
+export { setupBrowserHistoryIPC } from "./browserHistory.ipc";
 
 export { setupFileIPC } from "./file.ipc";
 

@@ -159,7 +159,6 @@ export class BrowserTelemetry {
     setDependencies(deps) {
         this.deps = { ...this.deps, ...deps };
     }
-    // ---- event reporting -------------------------------------------------
     /**
      * Reports an incident immediately. `cooldownKey` groups repeats (e.g. per
      * tab); repeats within the cooldown are counted and attached to the next one.
@@ -196,7 +195,6 @@ export class BrowserTelemetry {
             return false;
         }
     }
-    // ---- session aggregation --------------------------------------------
     count(counter, by = 1) {
         const session = this.session();
         session.bump(counter, by);
@@ -294,7 +292,6 @@ export class BrowserTelemetry {
         next.tabsMax = tabsOpen;
         this.current = next;
     }
-    // ---- diagnostics ----------------------------------------------------
     snapshot() {
         const now = this.deps.now();
         // Keyed by backend so the feedback bundle keeps its earlier shape.
@@ -312,7 +309,6 @@ export class BrowserTelemetry {
         this.resourceTimer = null;
         this.idleTimer = null;
     }
-    // ---- internals ------------------------------------------------------
     commonFields(page) {
         return {
             renderer_backend: BROWSER_RENDERER_BACKEND,

@@ -1,7 +1,7 @@
-import { defineRuntimeTool, NEXT_STEP_APP_ACTIONS, NEXT_STEP_ASK_MAX, NEXT_STEP_ASK_TARGET, NEXT_STEP_MAX_ACTIONS, NEXT_STEP_RECAP_MAX, isBackgroundTaskUserMessage, isHostSubmittedUserInput, isNextStepAction, readNextStepCard, readMiniAppSuggestion, trimNextStepActions, TURN_STOPPING_TOOL_RESULT_DETAIL, TURN_TERMINATING_TOOL_RESULT_DETAIL, } from '@mavis/agent-runtime';
+import { defineRuntimeTool, NEXT_STEP_APP_ACTIONS, NEXT_STEP_ASK_MAX, NEXT_STEP_ASK_TARGET, NEXT_STEP_MAX_ACTIONS, NEXT_STEP_RECAP_MAX, isNextStepAction, readNextStepCard, readMiniAppSuggestion, trimNextStepActions, TURN_STOPPING_TOOL_RESULT_DETAIL, TURN_TERMINATING_TOOL_RESULT_DETAIL, } from '@mavis/agent-runtime';
 import { Type } from '@sinclair/typebox';
 export const WRAP_UP_GUIDANCE = `<next-step-box>
-Write your complete answer as normal text first: the user must be able to read the findings, draft, options or plan there. Then, if a specific decision or unknown remains for the user, call wrap_up once, alone, as the last step. Calling it ends the turn at once, nothing comes back to you, and it never replaces your answer.
+Write your complete answer as normal text first: the user must be able to read the findings, draft, options or plan there. Then, if a specific decision or unknown remains for the user, call wrap_up once, alone, as the last step, in the same reply as that text: run any checks before you write it. Calling it ends the turn at once, nothing comes back to you, and it never replaces your answer.
 
 If you were about to end your reply by asking the user to decide, confirm or supply something about this result, make it the ask of your wrap_up tool call instead of writing it at the end of your text. The user clicks an answer; typing stays available. wrap_up is a tool call: never write wrap_up, its fields or these tags into your reply text.
 
@@ -169,36 +169,11 @@ function hasAnswerText(message) {
         }));
 }
 /**
- * Reads only this turn: the messages after the latest input (see isUserWritten), which is
- * also where a steering message starts the part the model must answer. In an unattended turn
- * a background-task notice also marks the start, since it may be what started the turn.
- */
-function answeredThisTurn(messages, noticeStartsTurn) {
-    for (let index = messages.length - 1; index >= 0; index -= 1) {
-        const message = messages[index];
-        if (isUserWritten(message))
-            return false;
-        if (noticeStartsTurn && isBackgroundTaskUserMessage(message))
-            return false;
-        if (hasAnswerText(message))
-            return true;
-    }
-    return false;
-}
-/**
- * Input that starts the part of a turn the model must answer: a user message the Host
- * submitted, other than a background-task notice. Reminders other extensions steer into the
- * turn (for example the runaway guard) are not input. An empty query text is not a host marker:
- * questionnaire answers, edited resends and attachment-only messages also carry one.
- */
-function isUserWritten(message) {
-    return isHostSubmittedUserInput(message) && !isBackgroundTaskUserMessage(message);
-}
-/**
  * Every call ends the Turn, and nothing it returns asks the model for more: any model request
  * after wrap_up writes a text that history takes as the Turn's answer, folding the real one.
  * Turn kinds and invalid fields only decide whether a card shows. The tool keeps no state.
- * The one refusal left is a call before any answer text: the text written then is the answer.
+ * The one refusal left is a call whose own reply has no answer text: the text written then is
+ * the answer.
  */
 export function wrapUpExtension(options) {
     // Registered per Session, not per Turn, so every Turn of the Session sends the same prefix.
@@ -230,7 +205,7 @@ export function wrapUpExtension(options) {
                             ...(miniApp && miniapp_suggestion ? { miniapp_suggestion } : {}),
                         };
                     },
-                    description: 'Ends the turn as soon as it is called; nothing comes back to you. Use only the enabled end-of-turn options in its schema. Usually not called. Call alone, last.',
+                    description: 'Ends the turn as soon as it is called; nothing comes back to you. Use only the enabled end-of-turn options in its schema. Usually not called. Call alone, last, in the reply that holds your answer.',
                     execute: async (toolCtx, rawInput, signal) => {
                         signal?.throwIfAborted();
                         const input = prepareWrapUpArguments(rawInput);
@@ -333,13 +308,14 @@ export function wrapUpExtension(options) {
                 if (event.toolCall.name !== 'wrap_up' || !registered.has(ctx))
                     return;
                 // The card closes an answer the user can already read; it never stands in for one.
-                // Refusing here cannot fold an answer: there is none yet, so the text the model
-                // writes next is the Turn's only answer.
-                if (!hasAnswerText(event.assistantMessage) &&
-                    !answeredThisTurn(event.context.messages, ctx.nextStepUnattended === true))
+                // The answer is the text of the reply that calls wrap_up: text from an earlier step
+                // was written before tools ran, so it is a preamble or progress note, not the answer.
+                // The text the model writes after this refusal becomes the Turn's answer, and the
+                // earlier notes fold into the process area as they would anyway.
+                if (!hasAnswerText(event.assistantMessage))
                     return {
                         block: true,
-                        reason: 'Thinking and tool calls are not your answer, so this turn has none yet. Write your complete answer as normal text, then call wrap_up alone. This refusal is routine: do not mention it to the user.',
+                        reason: 'Thinking, tool calls and text written before your tools ran are not your answer, so this reply has none yet. Write your complete answer as normal text in this reply, then call wrap_up alone. This refusal is routine: do not mention it to the user.',
                     };
             });
             // terminate stops the loop only when every result of the batch sets it, so a call that

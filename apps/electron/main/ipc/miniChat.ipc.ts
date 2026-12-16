@@ -1,8 +1,3 @@
-/**
- * Mini Chat Window IPC 处理器
- * 处理小窗的创建、关闭等操作
- * 根据当前窗口模式（archon/main）分发到不同的窗口管理函数
- */
 import { ipcMain, BrowserWindow } from "electron";
 import { IPC_CHANNELS } from "../config/constants";
 import { createArchonMiniChatWindow, closeArchonMiniChatWindow, showArchonMiniChatWindow, hideArchonMiniChatWindow, resizeArchonMiniChatWindow, getArchonMiniChatWindow, setArchonMiniChatIgnoreMouseEvents } from "../windows/archonMiniChatWindow";
@@ -10,9 +5,6 @@ import { windowManager } from "../windows";
 function isArchonMode() {
     return windowManager.getWindowType() === 'archon';
 }
-/**
- * 设置 Mini Chat Window 相关的 IPC 处理器
- */
 export function setupMiniChatIPC() {
     ipcMain.handle(IPC_CHANNELS.MINI_CHAT_CREATE, async (_, chatId) => {
         try {

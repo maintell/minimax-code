@@ -117,20 +117,34 @@ export function resolveManagedBinDir(dataDir) {
  * Blocking every bash spawn because `<dataDir>/bin` is absent would be far worse
  * than letting the command fail with its own `not found`.
  */
-export function resolveAgentBashEnvPolicy(dataDir, platform = process.platform, nativeDelete = false) {
+export function resolveAgentBashEnvPolicy(dataDir, platform = process.platform, nativeDelete = false, 
+/**
+ * Account-hold §mcode-tools§ shim directory, read synchronously for every new
+ * subprocess (see §createAccountHoldBashShimResolver§). It goes in front of
+ * every other managed directory so it wins name resolution against the real
+ * launcher in §<dataDir>/bin§. Absent — or resolving to §undefined§ while the
+ * account is not on hold — leaves PATH exactly as it is today.
+ */
+accountHoldShimDir) {
     if (!dataDir)
         return resolveBashEnvPolicy({});
     const hostBinDir = resolveMcodeToolsHostBinDir(dataDir, process.env, platform);
     const managedBinDirs = [...(hostBinDir ? [hostBinDir] : []), resolveManagedBinDir(dataDir)];
+    const holdShimDir = accountHoldShimDir?.();
+    const holdDirs = holdShimDir ? [holdShimDir] : [];
     const shimDir = resolveRmShimDir(dataDir);
     if (nativeDelete) {
-        return resolveBashEnvPolicy({ prependPath: managedBinDirs, removePath: [shimDir] });
+        return resolveBashEnvPolicy({
+            prependPath: [...holdDirs, ...managedBinDirs],
+            removePath: [shimDir],
+        });
     }
-    if (platform === 'win32')
-        return resolveBashEnvPolicy({ prependPath: managedBinDirs });
+    if (platform === 'win32') {
+        return resolveBashEnvPolicy({ prependPath: [...holdDirs, ...managedBinDirs] });
+    }
     const shimPath = path.join(shimDir, 'rm');
     return resolveBashEnvPolicy({
-        prependPath: [...managedBinDirs, shimDir],
+        prependPath: [...holdDirs, ...managedBinDirs, shimDir],
         spawnPreflight: () => {
             try {
                 accessSync(shimPath, constants.X_OK);

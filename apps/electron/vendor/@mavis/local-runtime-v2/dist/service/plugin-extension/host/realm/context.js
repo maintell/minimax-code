@@ -1,4 +1,6 @@
 import { ExtensionError } from '../../sdk/diagnostics.js';
+import { isPlainRecord, readHttpFetchRequest, } from '../../sdk/http-request.js';
+import { ExtensionServiceError } from '../../errors.js';
 function currentOf(bridge) {
     const inv = bridge.current();
     if (!inv)
@@ -212,6 +214,7 @@ export function createActivationContext(plugin, bridge) {
                 return (await bridge.request(inv, 'mcp.call', callArgs, requestSignalOf(options)));
             },
         }),
+        http: httpDomain(scope),
         store: storeDomain(scope),
         state: stateDomain(scope),
         clock: clockDomain(scope),
@@ -226,6 +229,41 @@ export function createActivationContext(plugin, bridge) {
             ])),
             read: async () => (await remote(scope, 'prompt.read', [])),
         }),
+    });
+}
+/**
+ * The raw arguments are checked here, before serialization could coerce (`toJSON`), drop
+ * (`undefined`) or fail on (`BigInt`) them; what crosses is built from the checked request.
+ * `init.signal` goes the way `mcp.call`'s does and never crosses as an argument. The main thread
+ * checks the arguments again with the same rule.
+ */
+function httpDomain(scope) {
+    const { bridge } = scope;
+    return Object.freeze({
+        fetch: async (url, init) => {
+            const inv = scope.live();
+            bridge.checkCall(inv, 'http.fetch');
+            const plain = isPlainRecord(init);
+            const { signal, ...fields } = plain ? init : {};
+            let checked;
+            try {
+                checked = readHttpFetchRequest(url, plain ? fields : init);
+            }
+            catch (error) {
+                if (error instanceof ExtensionServiceError)
+                    throw new ExtensionError('ARGUMENT_INVALID', error.message);
+                throw error;
+            }
+            const wireInit = init === undefined || init === null
+                ? null
+                : {
+                    ...(fields.method === undefined ? {} : { method: checked.method }),
+                    ...(fields.headers === undefined ? {} : { headers: checked.headers }),
+                    ...(checked.body === undefined ? {} : { body: checked.body }),
+                };
+            const args = [checked.url, wireInit];
+            return (await bridge.request(inv, 'http.fetch', args, requestSignalOf({ signal })));
+        },
     });
 }
 /**

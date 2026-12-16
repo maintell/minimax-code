@@ -87,6 +87,10 @@ const ERROR_TYPES = new Set([
     'AuthScopeUpgradeRequiredError',
     'AuthResourceContractMismatchError',
     'AuthDomainConflictError',
+    'AuthRefreshOfflineError',
+    'AuthRefreshBackoffError',
+    'AuthInsufficientDiskSpaceError',
+    'AuthCredentialSaveError',
     'CredentialRecordCorruptError',
     'CredentialStorePermissionError',
 ]);
@@ -123,6 +127,7 @@ export function classifyDesktopLoginError(error, fallback, platform) {
     let errorCode = fallback;
     let nativeErrorCode;
     let redirected = false;
+    let offlineGuard = false;
     let current = original;
     for (let depth = 0; depth < 3; depth += 1) {
         if (typeof current.code === 'string') {
@@ -130,7 +135,11 @@ export function classifyDesktopLoginError(error, fallback, platform) {
                 errorCode = current.code;
             if (NATIVE_ERROR_CODES.has(current.code))
                 nativeErrorCode = current.code;
+            if (current.code === 'AUTH_REFRESH_OFFLINE')
+                offlineGuard = true;
         }
+        if (current.name === 'AuthRefreshOfflineError')
+            offlineGuard = true;
         const message = typeof current.message === 'string' ? current.message : '';
         const nativeMatch = message.match(/net::(ERR_[A-Z_]+)\b/)?.[1] ??
             message.match(/\((0x[0-9a-f]+)\)\s*\.?$/i)?.[1]?.toLowerCase();
@@ -167,8 +176,8 @@ export function classifyDesktopLoginError(error, fallback, platform) {
         nativeErrorCode === 'ETIMEDOUT') {
         errorCode = 'timeout';
     }
-    else if (nativeErrorCode &&
-        !['ENOENT', 'EACCES', 'EPERM'].includes(nativeErrorCode) &&
+    else if ((offlineGuard ||
+        (nativeErrorCode && !['ENOENT', 'EACCES', 'EPERM'].includes(nativeErrorCode))) &&
         fallback === 'login_failed' &&
         errorCode === fallback) {
         errorCode = 'network_error';

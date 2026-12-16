@@ -1,5 +1,4 @@
 import { logger, backgroundCtx } from './host-utils.js';
-/** TTL for queued entries — 30 minutes */
 export const TTL_MS = 30 * 60 * 1000;
 /**
  * Busy-queue for cron messages when the target session is busy.
@@ -77,7 +76,6 @@ export class BusyQueue {
         for (const k of toRemove) {
             this.queue.delete(k);
         }
-        // Execute surviving entries
         for (const entry of toExecute) {
             try {
                 await entry.sendFn();
@@ -90,11 +88,9 @@ export class BusyQueue {
             }
         }
     }
-    /** Total entries in the queue */
     size() {
         return this.queue.size;
     }
-    /** Entries queued for a specific session */
     getQueuedCount(sessionId) {
         let count = 0;
         for (const entry of this.queue.values()) {

@@ -1,7 +1,6 @@
 import { hasWorktreePendingWork, runtimeCleanupPendingWorkSources, } from './application/session/worktree-cleanup-composition.js';
 import { createWorkspaceSnapshotRetentionPolicy } from './service/workspace/index.js';
 import { initializeSessionApplications } from './application/session/runtime-session-applications.js';
-import { TaskSuggestionApplication, bindTaskSuggestionSubmission, } from './application/session/task-suggestion-application.js';
 import { createWorkspaceFileSaver } from './application/memory/save-workspace-file.js';
 import * as ppt from './application/session/runtime-ppt-applications.js';
 import { composeAgentShell, withAgentShellPermission, } from './application/session/agent-shell-composition.js';
@@ -10,7 +9,8 @@ import { SqliteShareInstallationRepository, } from './service/work-share/index.j
 import { createComputerUsePreferenceStore, createComputerUsePluginCallbacks, deactivateComputerUsePlugin, restoreRuntimeComputerUsePreferences, } from './service/computer-use/index.js';
 import { createQueryCollapseKeyResolver } from './application/conversation/index.js';
 import { createRuntimeMessageDelivery } from './application/conversation/runtime-message-delivery.js';
-import { createRuntimeAuthRecoveryNotifier } from './application/session/runtime-execution-auth.js';
+import { authRecoveryInputs, createRuntimeAuthRecoveryNotifier, } from './application/session/runtime-execution-auth.js';
+import { composeCompactionDefaultModel } from './application/session/compaction-default-model-composition.js';
 import { createRuntimeWorkspace, createRuntimeNormalExtensions, createServiceGlobalEventWriter, createRuntimeSkillReceipts, initializeRuntimeSkillSystem, initializeRuntimeWorkShare, prepareRuntimeServices, createRuntimePreferences, createNextStepRuntimeOptions, isNextStepBoxEnabled, initializeRuntimeSandbox, initializeRuntimeCron, resolveServicesCompatibility, serviceRetentionPolicies, } from './application/session/runtime-services-composition.js';
 import { promptBoundWorkspaceInputs, workspaceLifecycleInputs, } from './application/session/runtime-workspace-inputs.js';
 import { createRuntimePluginHookAuthNotifier, createRuntimePluginHookConfig, createRuntimeServicesLifecycle, closeRuntimeOwners, bindGoalConversation, startupRecoveryInputs, closeRuntimeServiceOwnersAfterFailure, createRuntimeSkillApplication, createRuntimeBrowserUseComposition, createGoalSubagentVerifierRuntime, ownsElectronRuntimeCapabilities, ownsMemoryV2RuntimeCapabilities, ownsScheduledRuntimeCapabilities, closeRuntimeTitles, sessionActivityFor, } from './application/index.js';
@@ -23,7 +23,6 @@ import { createSessionTurnLifecycleEvents } from './application/session/turn-lif
 import { BackgroundProgressTurns } from './application/session/background-progress-turns.js';
 import { planFailureReporter } from './application/session/runtime-service-ports.js';
 import { composeRuntimeBackgroundOwners } from './application/session/runtime-background-owners.js';
-import { composeRuntimeComputerUseDefaultPreference } from './application/session/runtime-computer-use-preference.js';
 import { initializeRuntimeCanvas } from './service/canvas/index.js';
 import { initializeRuntimeTurnSystem } from './application/session/turn-system-composition.js';
 import { composeRuntimeSessionClio } from './application/session/runtime-session-clio.js';
@@ -32,13 +31,14 @@ import { initializeManagedContentSafetyService, } from './service/content-safety
 import { composeMergeRequestServices } from './application/session/merge-request-composition.js';
 import { bindSessionMediaNodeBinding } from './application/session/media-node-binding-composition.js';
 import { hasActiveCronSessionOwner } from './service/cron/index.js';
-import { bunnyCompositionOptions, composeBunnyReplayServices, composeBunnyUnlessUnavailable, } from './application/session/bunny-availability.js';
+import { bunnyCompositionOptions, composeBunnyReplayServices, composeBunnyUnlessUnavailable, coordinatorChannelPorts, } from './application/session/bunny-availability.js';
 import { bindLateBunnyOwners } from './application/session/bunny-composition.js';
 import { bunnyClosedTaskFilesFor } from './application/session/bunny-closed-task-files.js';
 import { withToolSettingsSignal } from './application/session/assignment-snapshot-product.js';
 import { composeDesktopToolOwners } from './service/desktop-agent-tools/index.js';
 import { bindRuntimeServicePromptLifecycle, withRuntimePromptSupportRollback, } from './service/prompt-config/index.js';
 import { createRuntimePromptSessionSupport } from './application/session/runtime-prompt-support.js';
+import { composeRuntimeProcessLifecycle } from './application/session/runtime-process-lifecycle.js';
 import { createRuntimeInspector } from './service/llm-context-inspector/index.js';
 import { createBuiltinCoordinatorAgents } from './application/agent/agent-surface-policy.js';
 import { bindBunnyStateHistory } from './service/bunny-state-history/index.js';
@@ -50,7 +50,7 @@ import { initializePluginHookPermissions, initializePluginService, createPluginN
 import { resolvePluginServiceLogger } from './application/session/plugin-service-logger.js';
 import { composeRuntimePluginExtension } from './application/session/plugin-extension-composition.js';
 import { bindMiniAppAgentSessions, createRuntimeMiniAppAgent, miniAppHostVersion, } from './application/session/miniapp-agent-wiring.js';
-import { composeRuntimeMiniApp, } from './application/session/runtime-miniapp-composition.js';
+import { bindMiniAppCreationReconcile, composeRuntimeMiniApp, composeRuntimeMiniAppAutostart, releaseUninstalledMiniApp, } from './application/session/runtime-miniapp-composition.js';
 import { initializeMcpServiceWithOAuth, mcpDeliveryServices, pluginMcpAuthDependencies, } from './service/mcp/index.js';
 import { createDeferredRuntimeOwnersLifecycle, createMiniAppCreationReconcileBridge, ownsMiniAppLaunchpad, resolveRuntimeMiniAppOptions, } from './service/miniapp/index.js';
 import { bindConversationMutationPlanState, initializePlanService, createPlanEntryReaders, } from './service/plan/index.js';
@@ -137,7 +137,7 @@ async function composeRuntimeServices(creation, safety, hookPermissions, modelAc
     const bunny = composeBunnyUnlessUnavailable({
         options: {
             ...bunnyCompositionOptions(options, lateBunny),
-            ...coordinatorChannelCreatorCheck(channelSystem),
+            ...coordinatorChannelPorts(channelSystem),
         },
         sessionSystem,
         owners,
@@ -178,7 +178,7 @@ async function composeRuntimeServices(creation, safety, hookPermissions, modelAc
         ...ppt.composePptApplication(options, pptPreview, productionSessionComposition, nowMs),
     });
     const background = composeRuntimeBackgroundOwners(options, owners, product, productionSessionComposition);
-    const { lifecycle } = bindRuntimeServiceLifecycles({
+    const { lifecycle, compactionPreferences } = bindRuntimeServiceLifecycles({
         prepared,
         owners,
         workspace,
@@ -216,11 +216,11 @@ async function composeRuntimeServices(creation, safety, hookPermissions, modelAc
         globalInstructions,
         ...composeDesktopToolOwners({ prepared, owners, compatibility, application, safety }),
         ...(quotaAutoResume ? { quotaAutoResume } : {}),
-        ...createRuntimePreferences(options.db),
+        ...compactionPreferences,
         ...(channelSystem ? { channelSystem } : {}),
         turnSystem: owners.turnSystem,
         browserUse: browserUseComposition.service,
-        processLifecycle: owners.turnSystem.processLifecycle,
+        processLifecycle: runtimeProcessLifecycleFor(owners, options),
         ...userApplications,
         applications: owners.applications,
         ...sessionActivityFor({ sessionSystem, owners, application, goalPort, nowMs }),
@@ -233,7 +233,6 @@ async function composeRuntimeServices(creation, safety, hookPermissions, modelAc
         modelProviderApplication,
         skillEvolve: owners.skillSystem.evolve,
         ...computerUse,
-        computerUseDefaultPreference: composeRuntimeComputerUseDefaultPreference(options),
         sandbox,
         ...(inspector ? { llmContextInspector: inspector.service } : {}),
         ...(productionSessionComposition.promptOverride
@@ -249,7 +248,7 @@ async function composeRuntimeServices(creation, safety, hookPermissions, modelAc
             config: () => product.preparation.configBuilder.config(),
         }),
         storageRetentionPolicies: composeStorageRetentionPolicies(prepared, owners, workspace),
-        ...sessionHttpServices(goalApplications, productionSessionComposition),
+        goal: goalApplications.http,
         ...memoryDesktopApplicationFor(owners.memory),
         ...owners.miniAppComposition.services,
         notifyRoutingContextChanged: () => access.laneChanged(),
@@ -286,21 +285,6 @@ function composeStorageRetentionPolicies({ options, inspector, productionSession
             isPinned: (id) => pinService.isSessionPinned(id),
         }),
     ];
-}
-/** The Goal and task suggestion applications behind the desktop HTTP routes. */
-function sessionHttpServices(goalApplications, composition) {
-    return {
-        goal: goalApplications.http,
-        taskSuggestions: new TaskSuggestionApplication(composition.taskSuggestions),
-    };
-}
-/** A Launchpad host binds the reconcile bridge to its Launchpad; a host without one has no bridge. */
-function bindMiniAppCreationReconcile(bridge, launchpad) {
-    if (!bridge)
-        return;
-    if (!launchpad)
-        throw new Error('Electron Runtime composed without the Mini App Launchpad application');
-    bridge.bind((sessionId) => launchpad.reconcileSession(sessionId));
 }
 /**
  * The prompt-bound owner graph, plus every value derived only to build it.
@@ -369,12 +353,39 @@ async function initializePromptBoundOwnerGraph(prepared, safety, reconcileMiniAp
         agentPlanEntryEnabled,
     };
 }
+/**
+ * Desktop-only: Apollo may write a dedicated compaction model once, on a device that was never
+ * used. Every other owner leaves the device undecided, so the settings row it hands back is the
+ * plain one.
+ */
+function startCompactionDefaultModel(options, nowMs) {
+    const composition = composeCompactionDefaultModel({
+        db: options.db,
+        ...(options.runtimeOwnerKind === undefined
+            ? {}
+            : { runtimeOwnerKind: options.runtimeOwnerKind }),
+        ...(options.appVersion === undefined ? {} : { appVersion: options.appVersion }),
+        nowMs,
+        ...(options.logger ? { logger: options.logger } : {}),
+        ...(options.metrics ? { metrics: options.metrics } : {}),
+    });
+    composition.service.start();
+    return {
+        ...composition,
+        preferences: createRuntimePreferences(options.db, {
+            onCompactionModelConfigured: composition.onUserConfigured,
+            runCompactionModelWrite: composition.runUserWrite,
+        }),
+    };
+}
 function bindRuntimeServiceLifecycles({ prepared, owners, workspace, bunny, access, pptPreview, hookPermissions, safety, worktreeCleanup, closeLaunchpad, }) {
-    const { options, state, writeGlobalEvent, sandbox, browserUseComposition, promptSupport, ownerLifecycle, productionSessionComposition, quotaAutoResume, } = prepared;
+    const { options, state, nowMs, writeGlobalEvent, sandbox, browserUseComposition, promptSupport, ownerLifecycle, productionSessionComposition, quotaAutoResume, } = prepared;
     const { goal, sessionSystem, modelAccessRelistLifecycle, modelProviderApplication } = productionSessionComposition;
+    const compactionDefaultModel = startCompactionDefaultModel(options, nowMs);
     const lifecycle = createRuntimeServicesLifecycle({
         recoverPersistedState: options.recoverPersistedState,
         ...(worktreeCleanup ? { worktreeCleanup } : {}),
+        closeCompactionDefaultModel: () => compactionDefaultModel.service.close(),
         state,
         readyModelAccess: access.markReady,
         bindGlobalEventPublisher: () => options.compatibility.events.bindPublisher(writeGlobalEvent),
@@ -409,27 +420,11 @@ function bindRuntimeServiceLifecycles({ prepared, owners, workspace, bunny, acce
         replaceUnavailableDefaultModel: () => modelProviderApplication.replaceUnavailableDefaultModel(),
         writeGlobalEvent,
     }));
-    return { lifecycle };
+    return { lifecycle, compactionPreferences: compactionDefaultModel.preferences };
 }
-/** What signing in again resumes: questionnaires, Plans and queued Turns. */
 /** 模型访问租约先刷新鉴权，再通知 Plugin Hook。 */
 function pluginHookAuthNotifier(access, owners) {
     return withModelAccessAuth(access, createRuntimePluginHookAuthNotifier(owners));
-}
-function authRecoveryInputs(options, owners, sessionSystem, product) {
-    return {
-        recoverQuestionnaires: async () => {
-            // Signing in again replays pending asks too, and this path does NOT wait
-            // for `channelRestoreReady` — hence the explicit trigger in the log.
-            await options.compatibility.questionnaires
-                .createService()
-                .recoverOnStartup({ trigger: 'auth' });
-        },
-        reconcilePlan: () => owners.plan.lifecycleReconciler.schedule('auth-context-ready'),
-        listPendingSessionIds: () => sessionSystem.queue.committed.listPendingSessionIds(),
-        dispatchQueue: (sessionId) => owners.turnSystem.turns.dispatchQueue(sessionId),
-        reportFailure: (scope, message) => product.executor.reportFailure?.(scope, message),
-    };
 }
 /**
  * The Plan service and the conversation-mutation fence it owns.
@@ -477,6 +472,8 @@ async function initializeRuntimeServiceOwners(input) {
     let cron;
     let archiveTitle;
     let miniAppComposition;
+    // Composed after the plugin service; an uninstall reads it at call time.
+    let miniAppAutostart;
     let resumeSessionDeletion;
     try {
         mcp = initializeMcpServiceWithOAuth({
@@ -494,7 +491,7 @@ async function initializeRuntimeServiceOwners(input) {
             ...miniAppHostVersion(input.options),
             listStandaloneSkills: skillSystem.management.listSkills,
             standaloneSkillIdentities: skillSystem.installedIdentities,
-            ...createComputerUsePluginCallbacks(input.options.computerUseClient, input.options.computerUsePreferences),
+            ...createComputerUsePluginCallbacks(input.options.computerUseClient, input.options.computerUsePreferences, { desktopHost: input.options.runtimeOwnerKind === 'electron' }),
             mcp: mcpRuntime,
             ...pluginMcpAuthDependencies(mcp),
             skill: skillSystem.runtime,
@@ -502,6 +499,7 @@ async function initializeRuntimeServiceOwners(input) {
             database: input.options.db,
             logger: pluginLogger,
             onLocalPluginRemoved: (pluginName) => shareInstallations.delete('plugin', pluginName),
+            onMiniAppUninstalled: (pluginName) => releaseUninstalledMiniApp(input, pluginLogger, pluginName, miniAppAutostart),
         }, input.turnCapabilities, (pluginName) => {
             turnSystem?.pluginHooks?.deactivatePlugin(pluginName);
             deactivateComputerUsePlugin(input.options.computerUseClient, pluginName);
@@ -510,7 +508,7 @@ async function initializeRuntimeServiceOwners(input) {
         workShare = initializeRuntimeWorkShare(input, plugin, skillSystem, shareInstallations);
         mcp.bindPluginAuthPort(plugin.mcpAuthPort);
         bindTaskAgentBindingCapture(input, { plugin, mcp }, pluginLogger);
-        miniAppAgent?.bindPermissionSwitches(plugin.miniAppPermissionSwitches);
+        miniAppAgent?.bindGrants(plugin.miniAppGrants);
         miniAppComposition = await composeRuntimeMiniApp(input, {
             options: miniAppOptions,
             plugin,
@@ -518,8 +516,10 @@ async function initializeRuntimeServiceOwners(input) {
             mcpRuntime,
             logger: pluginLogger,
         });
-        pluginExtension = composeRuntimePluginExtension(input, plugin, mcpRuntime, skillSystem.runtime);
         const miniAppMemory = miniAppComposition.services.miniAppMemory;
+        if (miniAppOptions)
+            miniAppAutostart = composeRuntimeMiniAppAutostart(input, plugin, miniAppMemory);
+        pluginExtension = composeRuntimePluginExtension(input, plugin, mcpRuntime, skillSystem.runtime);
         const normalComposition = createRuntimeNormalExtensions({
             wrapUp: createNextStepRuntimeOptions(input, () => turnSystem?.inspection, (sessionId) => cron?.isSessionOwnedByDefinition(sessionId) ?? false),
             bunnyAssetRead: {
@@ -575,7 +575,6 @@ async function initializeRuntimeServiceOwners(input) {
         });
         if (miniAppAgent)
             bindMiniAppAgentSessions(miniAppAgent, input, turnSystem, sessionApplications);
-        bindTaskSuggestionSubmission(input.taskSuggestions, turnSystem, sessionApplications.applications.session.sideChat);
         cron = input.enableCron
             ? await initializeRuntimeCron({
                 reviewContent: input.safety.review,
@@ -605,6 +604,7 @@ async function initializeRuntimeServiceOwners(input) {
             pluginExtension,
             miniAppComposition,
             miniAppAgent,
+            ...(miniAppAutostart ? { miniAppAutostart } : {}),
             mcp,
             skillSystem,
             workShare,
@@ -653,6 +653,7 @@ async function initializePromptBoundRuntimeServiceOwners(input) {
         const sessionClio = composeRuntimeSessionClio({
             clio: input.options.sessionClio,
             db: input.options.db,
+            bunnyDb: input.options.bunnyDb,
             messages: input.sessionSystem.messages.repository,
             nowMs: input.nowMs,
             reportFailure: input.product.executor.reportFailure,
@@ -665,6 +666,7 @@ async function initializePromptBoundRuntimeServiceOwners(input) {
             publish: input.writeGlobalEvent,
             terminalMemory: input.product.terminalMemory,
             captureAfterTurn: (sessionId) => input.workspaceIndexing.captureRevisionAfterTurn(sessionId),
+            evalCaptures: { facts: input.facts, indexing: input.workspaceIndexing },
             ...(input.reconcileMiniAppCreation
                 ? { reconcileMiniAppCreation: input.reconcileMiniAppCreation }
                 : {}),
@@ -775,29 +777,7 @@ async function prepareRuntimeServiceComposition(creation, safety, modelAccess) {
         goalApplications,
     };
 }
-/**
- * An IM Computer Use grant's sender check, for the Bunny composition: the address a task kept
- * from an admitted direct message must still belong to a coordinator Bot and to that Bot's
- * verified creator. Only Feishu and WeChat Bots carry a creator proof.
- */
-function coordinatorChannelCreatorCheck(channelSystem) {
-    if (!channelSystem)
-        return {};
-    const infra = channelSystem.subsystem.wired.channelBridgeInfra;
-    return {
-        verifyCoordinatorChannelCreator: async (channel) => {
-            if (channel.platform !== 'feishu' && channel.platform !== 'wechat')
-                return false;
-            if (!channel.senderId)
-                return false;
-            return infra.isVerifiedCoordinatorCreator({
-                platform: channel.platform,
-                clientName: channel.clientName,
-                chatId: channel.chatId,
-                chatType: channel.chatType,
-                senderId: channel.senderId,
-            });
-        },
-    };
+function runtimeProcessLifecycleFor(owners, options) {
+    return composeRuntimeProcessLifecycle(owners.turnSystem.processLifecycle, options.prepared.backgroundTasks);
 }
 //# sourceMappingURL=services.js.map

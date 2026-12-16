@@ -37,6 +37,7 @@ export const MINIAPP_AGENT_ERROR_CODES = [
     'REQUEST_CANCELLED',
     'AGENT_OUTCOME_UNKNOWN',
     'REQUEST_NOT_FOUND',
+    'APPROVAL_REQUIRED',
 ];
 export function isMiniAppAgentBusyReason(value) {
     return (value === 'session_busy' ||

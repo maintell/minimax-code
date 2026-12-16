@@ -1,3 +1,4 @@
+import { resolveRuntimeProcessLocale } from '@mavis/shared/runtime-i18n';
 const DEFAULT_ROOT_TITLE = 'Main';
 export const ARCHIVE_TITLE_RECENT_MESSAGE_LIMIT = 30;
 export const ARCHIVE_TITLE_PER_MESSAGE_CHAR_CAP = 500;
@@ -21,10 +22,7 @@ export function archivedRootPrefix(locale) {
     return locale?.split('-')[0]?.toLowerCase() === 'zh' ? '记忆归档：' : 'Memory archive: ';
 }
 export function resolveArchiveTitleLocale() {
-    const electronLocale = process.env.MAVIS_ELECTRON_LOCALE?.trim();
-    if (electronLocale === 'en' || electronLocale === 'zh')
-        return electronLocale;
-    return Intl.DateTimeFormat().resolvedOptions().locale || 'en';
+    return resolveRuntimeProcessLocale();
 }
 export function buildArchiveTitlePrompts(locale, transcript, systemPrompt) {
     const isZh = locale.split('-')[0]?.toLowerCase() === 'zh';

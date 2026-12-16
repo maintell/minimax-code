@@ -3,7 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { lstat, mkdir, readFile, readdir, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { GLOBAL_SCOPE_KEY, MemoryScopeMutationCoordinator } from '../../memory-system/index.js';
-import { MEMORY_STATE_BROKEN } from '../../coordinator-text/index.js';
+import { resolveMemoryStateBroken } from '../../coordinator-text/index.js';
 import { ARCHIVE_DISK_NAME, isDailyDirectory, MAIN_MEMORY_DISK_NAME, memoryDiskName, memoryLogicalName, } from './disk-layout.js';
 import { appendArchive, appendDaily, archivedEntryNumbers, dateKey, EMPTY_FORGOTTEN, EMPTY_MEMORY, fitMemory, memoryInjection, BunnyMemoryFormatError, overMemoryLimit, parseForgotten, oneLine, parseMemory, serializeForgotten, serializeMemory, validateFiles, } from './format.js';
 import { BunnyMemoryChangedError, BunnyMemoryRuleError, BunnyMemoryStateError, assertEntriesFit, } from './validation.js';
@@ -159,7 +159,7 @@ export class BunnyMemoryFileStore {
             return parseState(text);
         }
         catch (error) {
-            throw new BunnyMemoryStateError(MEMORY_STATE_BROKEN, error);
+            throw new BunnyMemoryStateError(resolveMemoryStateBroken(), error);
         }
     }
     /**

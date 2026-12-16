@@ -36,7 +36,11 @@ export function relistReturningProject(db, { sessionId, lastProjectId, nowMs, ag
     const listedBefore = db
         .select({ projectId: projects.projectId })
         .from(projects)
-        .where(and(eq(projects.projectId, project.projectId), listedProjectPredicate(db, { internalRootIds, excludedSessionId: sessionId })))
+        .where(and(eq(projects.projectId, project.projectId), listedProjectPredicate(db, {
+        internalRootIds,
+        projectId: project.projectId,
+        excludedSessionId: sessionId,
+    })))
         .get();
     if (listedBefore)
         return;

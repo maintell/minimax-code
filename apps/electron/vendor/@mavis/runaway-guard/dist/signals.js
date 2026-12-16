@@ -24,23 +24,26 @@ function observeProgress(current, sinks, remindAfterOccurrences, reminderCandida
             continue;
         }
         if (view.type === 'reset') {
-            clearContinuousPolling(next);
-            pollingCandidates.clear();
+            next.delete(view.loopKey);
+            pollingCandidates.delete(view.loopKey);
             continue;
         }
         let prior = previous.get(view.loopKey);
         if (view.continuousPolling) {
-            if (clearContinuousPolling(next, view.loopKey))
-                pollingCandidates.clear();
             const continuous = next.get(view.loopKey);
             prior = continuous?.continuousPolling === true ? continuous : undefined;
         }
-        if (view.verifiedProgress) {
+        const cursorAdvanced = view.continuousPolling &&
+            view.cursor !== undefined &&
+            prior?.cursor !== undefined &&
+            view.cursor > prior.cursor;
+        if (view.verifiedProgress || cursorAdvanced) {
             next.set(view.loopKey, {
                 progressKey: view.progressKey,
                 occurrences: 0,
                 ...(view.continuousPolling ? { continuousPolling: true } : {}),
                 ...(view.reminderEligible ? { reminderEligible: true } : {}),
+                ...(view.cursor === undefined ? {} : { cursor: view.cursor }),
             });
             pollingCandidates.delete(view.loopKey);
             continue;
@@ -55,6 +58,7 @@ function observeProgress(current, sinks, remindAfterOccurrences, reminderCandida
             occurrences,
             ...(view.continuousPolling ? { continuousPolling: true } : {}),
             ...(view.reminderEligible ? { reminderEligible: true } : {}),
+            ...(view.cursor === undefined ? {} : { cursor: view.cursor }),
         });
         if (!view.continuousPolling && prior?.progressKey !== view.progressKey) {
             pollingCandidates.delete(view.loopKey);
@@ -88,16 +92,6 @@ function observeProgress(current, sinks, remindAfterOccurrences, reminderCandida
         addReminderCandidate(reminderCandidates, 'polling_repeat');
     }
     return next;
-}
-function clearContinuousPolling(streaks, exceptLoopKey) {
-    let cleared = false;
-    for (const [loopKey, streak] of streaks) {
-        if (!streak.continuousPolling || loopKey === exceptLoopKey)
-            continue;
-        streaks.delete(loopKey);
-        cleared = true;
-    }
-    return cleared;
 }
 function observeRepeatedKeys(previous, current, signalKind, sinks, remindAfterOccurrences, reminderEligibility, reminderCandidates) {
     const counts = occurrenceCounts(current);

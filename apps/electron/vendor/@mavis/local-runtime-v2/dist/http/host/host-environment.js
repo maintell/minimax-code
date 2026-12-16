@@ -1,5 +1,7 @@
+import { existsSync } from 'node:fs';
+import path from 'node:path';
 import { ensureCurrentLocalRuntimeDataMigratedToV2OrThrow, hasCompletedV2LayoutMigrationReceipt, } from '../../infra/legacy-db/v2-migration.js';
-import { ensureTrashScript, inspectTrashRuntime } from '../../infra/process/ensure-trash-script.js';
+import { ensureTrashScript, observeStartupTrashRuntimeHealth, } from '../../infra/process/ensure-trash-script.js';
 import { ensureRmShim } from '../../infra/process/ensure-rm-shim.js';
 import { ensureBinInProcessPath } from '../../infra/process/ensure-bin-in-path.js';
 import { logger } from '../../infra/logging/logger.js';
@@ -57,6 +59,25 @@ export function resolveHostCapabilityOptions(options) {
 export function resolveHostModelResolver(options, input) {
     return options.modelResolver ?? createLocalModelResolver(input);
 }
+/**
+ * 被动得知入口：网关响应带 40321 时把包体交给封控状态服务。
+ * 第二个参数是发那个请求时的身份，切换账号后迟到的拒绝据此丢弃。
+ */
+export function hostAccountHoldReporter(accountHold) {
+    return accountHold
+        ? (body, sender) => accountHold.reportFromResponseBody(body, sender)
+        : undefined;
+}
+/** 模型解析的封控端口；没有封控服务时一个都不给。 */
+export function hostAccountHoldModelResolverPorts(accountHold) {
+    if (!accountHold)
+        return {};
+    return {
+        accountHold: () => accountHold.resolveHold(),
+        // 模型代理的失败钩子只有 turnId：解析托管模型时登记发送者，被动上报按 turnId 查回去。
+        registerAccountHoldSender: (turnId, sender) => accountHold.registerTurnSender(turnId, sender),
+    };
+}
 function reportTrashSeedFailure(error) {
     const nodeError = error instanceof Error ? error : undefined;
     logger.error({
@@ -96,24 +117,79 @@ export function initializeHostEnvironment(input) {
         reportTrashRuntimeHealth(dataDir);
 }
 function reportTrashRuntimeHealth(dataDir) {
-    const trashRuntime = inspectTrashRuntime(dataDir);
-    if (!trashRuntime.available) {
+    observeStartupTrashRuntimeHealth(dataDir, (trashRuntime) => {
         logger.error({ reason: trashRuntime.reason, ...trashRuntime.diagnostics }, 'local_runtime.trash_unavailable');
+    });
+}
+function hasExecutableOnWindowsPath(executableName, env, fileExists) {
+    const pathKey = Object.keys(env).find((key) => key.toLowerCase() === 'path');
+    const rawPath = pathKey ? (env[pathKey] ?? '') : '';
+    for (const entry of rawPath.split(';')) {
+        const trimmed = entry.trim().replace(/^"+|"+$/gu, '');
+        if (!trimmed)
+            continue;
+        if (fileExists(path.win32.join(trimmed, executableName)))
+            return true;
     }
+    return false;
+}
+/**
+ * Mirrors `getShellConfig()` family precedence on Windows via pure filesystem
+ * lookups so lazy fallback reads never invoke `spawnSync('where', ...)` on the
+ * Runtime main thread.
+ */
+function resolveWindowsHostShellFamily(env, fileExists) {
+    const systemRoot = env.SystemRoot || env.windir || 'C:\\Windows';
+    const powerShellCandidates = [
+        'C:\\Program Files\\PowerShell\\7\\pwsh.exe',
+        path.win32.join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
+        'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe',
+    ];
+    if (powerShellCandidates.some((candidate) => fileExists(candidate)) ||
+        hasExecutableOnWindowsPath('pwsh.exe', env, fileExists)) {
+        return 'powershell';
+    }
+    const gitBashCandidates = [env.ProgramFiles, env['ProgramFiles(x86)']]
+        .filter((dir) => Boolean(dir))
+        .map((dir) => path.win32.join(dir, 'Git', 'bin', 'bash.exe'));
+    if (gitBashCandidates.some((candidate) => fileExists(candidate)) ||
+        hasExecutableOnWindowsPath('bash.exe', env, fileExists)) {
+        return 'posix';
+    }
+    return undefined;
 }
 /**
  * 产品入口未显式指定时，按执行器实际选用的 Shell 推导 shell family。Windows 上的
  * Git Bash / sh 同样记为 POSIX；无法判定时保持 undefined，原生删除继续 fail closed。
  */
-export function resolveHostShellFamily(explicit) {
-    if (explicit)
-        return explicit;
-    const shell = resolveLocalBashShell();
+function mapLocalBashShellToFamily(shell) {
     if (shell === 'powershell' || shell === 'pwsh')
         return 'powershell';
     if (shell === 'bash' || shell === 'sh')
         return 'posix';
     return undefined;
+}
+function resolveHostShellFamily(explicit, probe) {
+    if (explicit)
+        return explicit;
+    // Electron UtilityRuntime executes shells via AgentShellService and runs
+    // under a 45s health watchdog; never fall back to synchronous `where.exe`.
+    const platform = probe?.platform ?? process.platform;
+    if (probe?.runtimeOwnerKind === 'electron' && platform === 'win32') {
+        return resolveWindowsHostShellFamily(probe?.env ?? process.env, probe?.fileExists ?? existsSync);
+    }
+    return mapLocalBashShellToFamily(resolveLocalBashShell());
+}
+export function createLazyHostShellFamily(explicit, probe) {
+    let resolved = false;
+    let cached;
+    return () => {
+        if (!resolved) {
+            cached = resolveHostShellFamily(explicit, probe);
+            resolved = true;
+        }
+        return cached;
+    };
 }
 /** TUI-only startup opt-out; every other owner keeps the Windows hard-safety checks. */
 export function readTuiWindowsHardSafetyOptOut(runtimeOwnerKind, configGetter) {

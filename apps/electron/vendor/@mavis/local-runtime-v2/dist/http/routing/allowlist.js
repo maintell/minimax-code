@@ -342,6 +342,7 @@ const CHANNEL_OWNER_METHODS = new Set([
     'unbindChannel',
     'updateChannelBindingTarget',
     'bindTelegram',
+    'beginQQBotPairing',
     'startWechatBind',
     'getWechatBindStatus',
     'bindFeishu',
@@ -417,6 +418,7 @@ const OWNER_METHOD_GROUPS = {
         'revokeMergeRequestApproval',
         'getGitHubStar',
         'addGitHubStar',
+        'getMergeRequestUpload',
     ]),
     sandbox: SANDBOX_METHODS,
     globalInstructions: GLOBAL_INSTRUCTIONS_METHODS,
@@ -425,7 +427,6 @@ const OWNER_METHOD_GROUPS = {
     goal: GOAL_OWNER_METHODS,
     share: SHARE_OWNER_METHODS,
     bunny: BUNNY_METHODS,
-    taskSuggestions: new Set(['listTaskSuggestions', 'updateTaskSuggestion']),
     sessionActivity: SESSION_ACTIVITY_METHODS,
 };
 /** Worktree routes are always owned by the V2 front door and never fall through. */

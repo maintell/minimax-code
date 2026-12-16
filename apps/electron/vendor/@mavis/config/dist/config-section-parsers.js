@@ -56,6 +56,12 @@ export function parseStartupRecoveryFault(raw) {
         return {};
     return { startupRecoveryFault: { step, mode } };
 }
+/** A test fault section kept as written when it is an object; its owner checks its fields. */
+export function parseTestFault(key, raw) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw))
+        return {};
+    return { [key]: raw };
+}
 const MAX_PLUGIN_APPEARANCE_READY_DELAY_SECONDS = 600;
 const MAX_PLUGIN_APPEARANCE_FONT_NAMES = 10_000;
 const MAX_PLUGIN_APPEARANCE_FONT_NAME_LENGTH = 100;

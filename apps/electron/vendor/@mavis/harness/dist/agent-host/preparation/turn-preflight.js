@@ -1,8 +1,8 @@
 import { BUNNY_AGENT_NAME } from '@mavis/shared/agent-avatar';
 import { parsePluginMentions } from '@mavis/shared/plugin-mention';
-import { createSecretFreeTurnAssemblyContext, isComputerUseDefaultEligible, } from '../assembly-context.js';
+import { arrivedThroughChannel, createSecretFreeTurnAssemblyContext, isComputerUseDefaultEligible, isForegroundUserConversationInput, } from '../assembly-context.js';
 import { createCanonicalAgentHostUserInput } from '../canonical-user-input.js';
-import { detectReferencedOfficialHostCapabilityPlugins, findTrustedHostCapabilityPlugin, } from '../assembly/local-turn-plugin-capabilities.js';
+import { detectReferencedOfficialHostCapabilityPlugins, findTrustedHostCapabilityPlugin, filterCanvasHostBindings, } from '../assembly/local-turn-plugin-capabilities.js';
 import { captureAgentHostSession } from './session-read.js';
 import { COMPUTER_USE_GRANT_POLICY, computerUseGrantSource, computerUseInheritanceParent, isChannelTurn, } from './computer-use-grant-policy.js';
 import { copyCanonicalHistoryForPiCompatibility } from '../history/canonical-history-validation.js';
@@ -41,7 +41,7 @@ export class TurnPreflight {
         this.dependencies = dependencies;
         this.computerUseGrantPolicy = computerUseGrantPolicy;
     }
-    async prepare(input, desktopCapabilities) {
+    async prepare(input, installedCapabilities) {
         const logContext = {
             sessionId: input.lease.sessionId,
             turnId: input.lease.turnId,
@@ -65,6 +65,8 @@ export class TurnPreflight {
         // unambiguous; the execution owner is a separate, behaviour-only field.
         validateAgentAssociation(storageOwnerName, snapshot);
         const turnRuntimeFacts = this.dependencies.turnRuntimeFacts?.snapshot();
+        const canvasAccess = canvasTurnAccess(turnRuntimeFacts?.interactiveDesktop === true, session, snapshot, input.request);
+        const desktopCapabilities = filterCanvasHostBindings(installedCapabilities, canvasAccess);
         const referencedComputerUsePlugins = detectReferencedOfficialHostCapabilityPlugins({
             capabilities: desktopCapabilities,
             capability: 'computer-use',
@@ -95,7 +97,7 @@ export class TurnPreflight {
         const runnerHistory = resolveRunnerHistory(input.request, history);
         const canonicalUserInput = createCanonicalAgentHostUserInput(input.request);
         const internalPromptRead = this.dependencies.internalTurnPromptReads?.take(input.lease.turnId);
-        const prepared = await observeAgentTurnSetupStage(this.dependencies.logger, logContext, 'agent_preparation', () => this.dependencies.preparation.prepare({
+        const preparation = await observeAgentTurnSetupStage(this.dependencies.logger, logContext, 'agent_preparation', () => this.dependencies.preparation.prepare({
             turnId: input.lease.turnId,
             request: input.request,
             session,
@@ -104,12 +106,6 @@ export class TurnPreflight {
             ...(desktopCapabilities ? { desktopCapabilities } : {}),
             ...(internalPromptRead ? { promptRead: internalPromptRead } : {}),
         }));
-        const preparation = selected.unavailable
-            ? {
-                ...prepared,
-                agentConfig: { ...prepared.agentConfig, computerUseDefaultUnavailable: true },
-            }
-            : prepared;
         const effectiveUserInput = replaceRetryContinuationPrompt(canonicalUserInput, preparation);
         const assemblyContext = createSecretFreeTurnAssemblyContext({
             input,
@@ -122,6 +118,7 @@ export class TurnPreflight {
             ...(preparation.promptRead ? { promptRead: preparation.promptRead } : {}),
         });
         return {
+            ...(desktopCapabilities ? { desktopCapabilities } : {}),
             session,
             agent,
             preparation,
@@ -225,14 +222,16 @@ async function resolveTaskComputerUseSelection(input) {
     const selected = await resolveSessionOrInheritedSelection(input, input.runtimeFacts.resolveComputerUseSelection.bind(input.runtimeFacts), selection);
     if (selected || requestSelection === false)
         return { active: selected };
+    return resolveDefaultComputerUseSelection(input);
+}
+async function resolveDefaultComputerUseSelection(input) {
     if (!isComputerUseDefaultEligible(input.session, input.request.request) ||
-        !input.runtimeFacts.snapshot().computerUseGloballyEnabled) {
+        !input.runtimeFacts?.snapshot().computerUseGloballyEnabled) {
         return { active: false };
     }
     const defaultSelection = await input.runtimeFacts.resolveComputerUseDefault?.();
     return {
         active: defaultSelection === 'enabled',
-        unavailable: defaultSelection === 'unavailable',
     };
 }
 function computerUseSelectionAdmission(input) {
@@ -288,10 +287,9 @@ async function resolveSessionOrInheritedSelection(input, resolve, selection) {
 /**
  * Which grant path, if any, lets this Turn hand Computer Use on to a task it dispatches
  * (`assignment_create` / `assignment_send` with `computer_use`). See
- * computer-use-grant-policy.ts for the two paths. Independent of this Session's own selection and
- * of the conversation default, so neither is ever handed on by itself. Host preconditions: the
- * trusted Plugin is enabled, Settings is on, the host can save a selection, and its Binding does
- * not require an interactive Turn (such a host never authorizes task children).
+ * computer-use-grant-policy.ts for the local-desktop and verified-IM paths. Host preconditions:
+ * the trusted Plugin is enabled, the global toggle is on, the host can save a selection, and its
+ * Binding does not require an interactive Turn (such a host never authorizes task children).
  */
 function resolveComputerUseGrantSource(input) {
     const facts = input.runtimeFacts;
@@ -312,9 +310,39 @@ function resolveComputerUseGrantSource(input) {
     return computerUseGrantSource({
         session: input.session,
         request: input.request.request,
-        pluginId,
         intentMentioned: input.referencedPlugins.includes(trusted.name),
     }, input.policy);
+}
+/** Only visible main conversations own a local canvas. */
+function ownsCanvasDocument(session) {
+    return (session.sessionKind === 'conversation' &&
+        session.visibility !== 'hidden' &&
+        !session.archived &&
+        !session.miniAppOrigin &&
+        !session.sideChatOrigin &&
+        !session.originCronId &&
+        !session.purpose?.startsWith('code-review:') &&
+        session.interactionMode !== 'plan');
+}
+function isChannelOrCronCanvasTurn(request) {
+    const source = request.provenance.source;
+    return (source === 'cron' ||
+        (source === 'turn-continuation' && request.provenance.sourceContext?.unattended === true) ||
+        source.startsWith('channel:') ||
+        (source === 'api' && arrivedThroughChannel(request)));
+}
+function canvasTurnAccess(desktop, session, agent, request) {
+    if (!desktop ||
+        !ownsCanvasDocument(session) ||
+        request.provenance.sourceContext?.remoteControl === true)
+        return 'none';
+    const unattended = isChannelOrCronCanvasTurn(request);
+    if (!unattended && !isForegroundUserConversationInput(request))
+        return 'none';
+    const reader = [agent.agentRole, agent.executionOwnerName ?? agent.agentName].some((role) => role === 'explore' || role === 'verifier');
+    if (reader)
+        return unattended ? 'background-read' : 'read';
+    return unattended ? 'document' : 'interactive';
 }
 /** Materializes the behaviour owner so every later stage reads one frozen value. */
 function freezeExecutionOwner(agent) {

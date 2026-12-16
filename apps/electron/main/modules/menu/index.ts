@@ -1,6 +1,3 @@
-/**
- * 应用菜单模块
- */
 import { BrowserWindow, shell, dialog, Menu } from "electron";
 import { getFocusedMenuWindow } from "../../windows/menu-target";
 import { hideWindowsMenuBar } from "../../windows/windows-titlebar";
@@ -13,6 +10,22 @@ import { getIsEn } from "../../utils/tool";
 import { getMainWindow } from "../../windows";
 import { closeLogViewerWindow, createLogViewerWindow } from "../../windows/logViewerWindow";
 import { getDeveloperOptions, setDeveloperOptions } from "../developer-options";
+import { onDesktopLanguageCommitted } from "../desktop-language";
+let activeMenuSurface = null;
+let menuLanguageSyncRegistered = false;
+function ensureMenuLanguageSync() {
+    if (menuLanguageSyncRegistered)
+        return;
+    onDesktopLanguageCommitted(() => {
+        if (activeMenuSurface === 'archon') {
+            setupArchonMenu();
+        }
+        else if (activeMenuSurface === 'login') {
+            setupLoginMenu();
+        }
+    });
+    menuLanguageSyncRegistered = true;
+}
 /** 通知当前产品窗口打开更新弹窗。登录页和主窗口共用同一条 IPC。 */
 function notifyRendererToOpenUpdateModal() {
     const win = getMainWindow();
@@ -31,9 +44,6 @@ function buildMacUpdateSubmenu(isEn, onCheckForUpdates) {
         { type: 'separator' },
     ];
 }
-/**
- * 通知渲染进程打开反馈弹窗（Archon 窗口版本）
- */
 function notifyArchonRendererToOpenFeedback() {
     const win = getMainWindow();
     if (win && !win.webContents.isDestroyed()) {
@@ -149,7 +159,6 @@ function buildHelpSubmenu(isEn, onCheckForUpdates, onOpenFeedback) {
                 await shell.openExternal(`${DOMAIN_URL}/docs/changelog`);
             },
         },
-        // 上传日志
         ...[
             { type: 'separator' },
             {
@@ -157,7 +166,6 @@ function buildHelpSubmenu(isEn, onCheckForUpdates, onOpenFeedback) {
                 click: async () => {
                     bringToFront();
                     if (typeof onOpenFeedback === 'function') {
-                        // Archon window: notify renderer to open the feedback dialog
                         onOpenFeedback();
                     }
                     else {
@@ -190,15 +198,13 @@ function buildZoomSubmenu(isEn) {
         { role: 'resetZoom', label: isEn ? 'Actual Size' : '实际大小' },
     ];
 }
-/**
- * 设置登录窗口的简化菜单
- */
 export function setupLoginMenu() {
+    activeMenuSurface = 'login';
+    ensureMenuLanguageSync();
     const isMac = process.platform === 'darwin';
     const isEn = getIsEn();
     const developerMenu = buildDeveloperMenu(isEn, 'login');
     const template = [
-        // 应用菜单 (仅 macOS)
         ...(isMac
             ? [
                 {
@@ -219,7 +225,6 @@ export function setupLoginMenu() {
                 },
             ]
             : []),
-        // 编辑菜单（保留基本编辑功能）
         {
             label: isEn ? 'Edit' : '编辑',
             submenu: [
@@ -233,12 +238,10 @@ export function setupLoginMenu() {
                 { role: 'selectAll', label: isEn ? 'Select All' : '全选' },
             ],
         },
-        // 视图菜单
         {
             label: isEn ? 'View' : '视图',
             submenu: buildZoomSubmenu(isEn),
         },
-        // 窗口菜单
         {
             label: isEn ? 'Window' : '窗口',
             submenu: [
@@ -249,7 +252,6 @@ export function setupLoginMenu() {
             ],
         },
         ...(developerMenu ? [developerMenu] : []),
-        // 帮助菜单
         {
             label: isEn ? 'Help' : '帮助',
             submenu: buildHelpSubmenu(isEn, notifyRendererToOpenUpdateModal),
@@ -263,12 +265,13 @@ export function setupLoginMenu() {
  * 基于主窗口菜单裁剪：无标签页、无小窗，IPC 直接发送到窗口 webContents
  */
 export function setupArchonMenu() {
+    activeMenuSurface = 'archon';
+    ensureMenuLanguageSync();
     const isMac = process.platform === 'darwin';
     const isEn = getIsEn();
     const mainWindow = getMainWindow();
     const developerMenu = buildDeveloperMenu(isEn, 'archon');
     const template = [
-        // 应用菜单 (仅 macOS)
         ...(isMac
             ? [
                 {
@@ -302,7 +305,6 @@ export function setupArchonMenu() {
                 },
             ]
             : []),
-        // 编辑菜单
         {
             label: isEn ? 'Edit' : '编辑',
             submenu: [
@@ -333,12 +335,10 @@ export function setupArchonMenu() {
                     : []),
             ],
         },
-        // 视图菜单
         {
             label: isEn ? 'View' : '视图',
             submenu: buildZoomSubmenu(isEn),
         },
-        // 窗口菜单
         {
             label: isEn ? 'Window' : '窗口',
             submenu: [
@@ -357,7 +357,6 @@ export function setupArchonMenu() {
             ],
         },
         ...(developerMenu ? [developerMenu] : []),
-        // 帮助菜单
         {
             label: isEn ? 'Help' : '帮助',
             submenu: buildHelpSubmenu(isEn, notifyRendererToOpenUpdateModal, notifyArchonRendererToOpenFeedback),

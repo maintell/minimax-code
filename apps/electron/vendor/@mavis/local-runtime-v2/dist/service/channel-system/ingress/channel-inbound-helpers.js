@@ -8,6 +8,7 @@ import { imLogger as logger } from '@mavis/shared/local-runtime-logging/im-logge
 import { LocalChannelRootlessError } from '../routing/rootless-route-resolver.js';
 import { checkChannelAccess, isP2pChat, } from '../access-control/access.js';
 import { channelImNewCreatedReceiptText, channelRouteBrokenReceiptText, imReceiptForRoute, imReceiptFromRouteError, keepImReceiptInternal, logImReceipt, } from '../delivery/channel-im-receipts.js';
+import { isChannelEnglishLocale } from '../delivery/receipt-locale.js';
 import { hashLocalChannelRequestId } from './channel-inbound-utils.js';
 /**
  * Translate a non-`allow` `checkChannelAccess` decision into the runner's
@@ -43,6 +44,8 @@ export function mapAccessDenial(access, lane) {
  * heavier i18n dependency for two strings.
  */
 export function channelPrefersZh(platform) {
+    if (isChannelEnglishLocale())
+        return false;
     return platform !== 'telegram';
 }
 /** Two-stage `/compact` "started" line — sent only when a compaction genuinely begins. */
@@ -242,7 +245,6 @@ async function evaluateLegacyInteractiveAccess(ctx, coordinator, input) {
         ...(input.requiresOwnerGate ? { requiresOwnerGate: input.requiresOwnerGate } : {}),
         ...(coordinator ? { skipOwnerGate: true } : {}),
         skipDedupCheck: true,
-        readOnlyOwnerCheck: true,
     });
     return access === 'allow'
         ? { allowed: true }

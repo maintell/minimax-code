@@ -1,20 +1,43 @@
+import { IntranetGuard } from './routing/intranet-guard.js';
 const WEB_FETCH_USER_AGENT = 'MiniMaxAgent';
 const DEFAULT_TIMEOUT_MS = 30_000;
 const DEFAULT_MAX_BYTES = 2 * 1024 * 1024;
+/** Same ceiling `redirect: 'follow'` uses. */
+const MAX_REDIRECTS = 20;
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+/**
+ * A hop guard must not stall a page read behind a slow resolver, but it also
+ * must not decide on a lookup that gave up too early: the fetch itself gets
+ * 30s, so the guard gets a small fraction of that.
+ */
+const HOP_GUARD_LOOKUP_TIMEOUT_MS = 2_000;
 const TEXT_CONTENT_TYPE_PATTERNS = [
     /^text\//iu,
     /^application\/(?:json|xml|javascript|x-javascript|x-www-form-urlencoded)\b/iu,
     /\+json\b/iu,
     /\+xml\b/iu,
 ];
+/** A redirect chain this client refused to follow; reported as a failed read, never thrown. */
+class BlockedRedirectChainError extends Error {
+}
 export class LocalWebFetchClient {
     timeoutMs;
     maxBytes;
     fetchImpl;
+    guard;
     constructor(options = {}) {
         this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
         this.maxBytes = options.maxBytes ?? DEFAULT_MAX_BYTES;
         this.fetchImpl = options.fetchImpl ?? fetch;
+        this.guard =
+            options.guard ??
+                new IntranetGuard({
+                    lookupTimeoutMs: HOP_GUARD_LOOKUP_TIMEOUT_MS,
+                    dnsCacheTtlMs: 0,
+                    ...(options.isLearnedIntranetHost
+                        ? { isLearnedIntranetHost: options.isLearnedIntranetHost }
+                        : {}),
+                });
     }
     async fetch(_ctx, input, signal) {
         const url = normalizeHttpUrl(input.url);
@@ -26,23 +49,99 @@ export class LocalWebFetchClient {
         const method = input.method ?? 'GET';
         const scoped = createScopedAbortSignal(signal, this.timeoutMs);
         try {
-            const res = await this.fetchImpl(url.href, {
-                method,
-                headers: { 'User-Agent': WEB_FETCH_USER_AGENT },
-                redirect: 'follow',
-                signal: scoped.signal,
-            });
-            return await readFetchResponse(res, method, url.href, this.maxBytes);
+            const reached = await this.followRedirects(url, method, scoped.signal);
+            return await readFetchResponse(reached.response, reached.method, reached.url.href, this.maxBytes);
         }
         catch (error) {
             if (signal?.aborted)
                 throw error;
+            if (error instanceof BlockedRedirectChainError) {
+                return failure(error.message, { retrievalOutcome: 'invalid_request' });
+            }
             const timedOut = scoped.signal.aborted;
             return failure(timedOut ? 'web_fetch request timed out.' : 'web_fetch network request failed.', { retrievalOutcome: 'network_error' });
         }
         finally {
             scoped.dispose();
         }
+    }
+    /**
+     * Follows redirects one hop at a time: a chain that did not start on an
+     * approved intranet host may never hop into a confirmed intranet address
+     * (including when the origin DNS check failed). Approved intranet origins
+     * keep enterprise SSO bounces working, and unresolvable external names are
+     * left to the underlying transport so proxy-resolved redirects are not broken.
+     */
+    async followRedirects(start, method, signal) {
+        let current = start;
+        let currentMethod = method;
+        let intranetOrigin;
+        for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
+            const response = await this.fetchImpl(current.href, {
+                method: currentMethod,
+                headers: { 'User-Agent': WEB_FETCH_USER_AGENT },
+                redirect: 'manual',
+                signal,
+            });
+            const location = redirectLocation(response);
+            if (!location)
+                return { response, url: current, method: currentMethod };
+            await discardBody(response);
+            if (hop >= MAX_REDIRECTS)
+                break;
+            const next = resolveRedirectTarget(current, location);
+            intranetOrigin ??= isConfirmedIntranet(await classifyOriginHost(this.guard, start));
+            if (!intranetOrigin && isConfirmedIntranet(await this.guard.classify(next.href))) {
+                throw new BlockedRedirectChainError(`web_fetch blocked a redirect from a public URL to an address on this device or its private network (${next.host}).`);
+            }
+            current = next;
+            currentMethod = redirectMethod(response.status, currentMethod);
+        }
+        throw new BlockedRedirectChainError(`web_fetch stopped after ${MAX_REDIRECTS} redirects.`);
+    }
+}
+function isConfirmedIntranet(classification) {
+    return classification === 'literal' || classification === 'learned' || classification === 'dns';
+}
+/** Classifies `start`'s host itself so userinfo on a public URL never masquerades as intranet. */
+function classifyOriginHost(guard, start) {
+    if (!start.username && !start.password)
+        return guard.classify(start.href);
+    const clean = new URL(start.href);
+    clean.username = '';
+    clean.password = '';
+    return guard.classify(clean.href);
+}
+function redirectLocation(response) {
+    if (!REDIRECT_STATUSES.has(response.status))
+        return undefined;
+    const location = response.headers.get('location')?.trim();
+    return location || undefined;
+}
+function resolveRedirectTarget(current, location) {
+    let next;
+    try {
+        next = new URL(location, current);
+    }
+    catch {
+        throw new BlockedRedirectChainError('web_fetch received a redirect to an unparseable location.');
+    }
+    if (next.protocol !== 'http:' && next.protocol !== 'https:') {
+        throw new BlockedRedirectChainError(`web_fetch blocked a redirect to a non-HTTP location (${next.protocol}).`);
+    }
+    return next;
+}
+/** 303 turns a read into a GET; HEAD stays HEAD, and 301/302/307/308 keep the method. */
+function redirectMethod(status, method) {
+    return status === 303 && method !== 'HEAD' ? 'GET' : method;
+}
+/** The hop's body is never read; releasing it must not fail the fetch. */
+async function discardBody(response) {
+    try {
+        await response.body?.cancel();
+    }
+    catch {
+        // Keep following the chain even if the hop's body cannot be cancelled.
     }
 }
 async function readFetchResponse(res, method, url, maxBytes) {

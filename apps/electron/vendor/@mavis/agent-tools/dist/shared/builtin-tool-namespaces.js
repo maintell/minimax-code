@@ -1,6 +1,4 @@
 /**
- * Builtin tool namespaces.
- *
  * A namespace groups builtin tools that manage one product area and binds that
  * group to exactly one Skill. Four consumers read this table:
  *
@@ -207,11 +205,13 @@ const PROVIDED_BY_AVAILABILITY = {
     mavis: (input) => input.mavisEnabled,
 };
 export function availableBuiltinToolNamespaces(input) {
+    const disabled = toDisabledSkillSet(input.disabledSkillNames);
     return Object.keys(BUILTIN_TOOL_NAMESPACES).filter((namespace) => {
         const entry = entryFor(namespace);
         if (entry === undefined)
             return false;
         return (namespaceHasTools(namespace) &&
+            !disabled.has(normalizeSkillKey(entry.skill)) &&
             (entry.coordinatorOnly !== true || input.coordinator) &&
             PROVIDED_BY_AVAILABILITY[entry.providedBy](input));
     });
@@ -353,6 +353,69 @@ export function namespacesUnlockingToolName(name) {
     const own = namespaceForToolName(name);
     const shared = Object.keys(BUILTIN_TOOL_NAMESPACES).filter((namespace) => entryFor(namespace)?.sharedReads?.includes(name) === true);
     return [...new Set([...(own ? [own] : []), ...shared])];
+}
+function normalizeSkillKey(name) {
+    return name.trim().normalize('NFKC').toLocaleLowerCase('en-US');
+}
+function toDisabledSkillSet(disabledSkillNames) {
+    if (!disabledSkillNames)
+        return new Set();
+    const normalized = new Set();
+    for (const name of disabledSkillNames) {
+        const key = normalizeSkillKey(name);
+        if (key)
+            normalized.add(key);
+    }
+    return normalized;
+}
+/** Whether a Skill name is listed among the Turn's disabled builtin Skills. */
+export function isBuiltinSkillDisabled(skill, disabledSkillNames) {
+    if (skill === undefined || !disabledSkillNames)
+        return false;
+    return toDisabledSkillSet(disabledSkillNames).has(normalizeSkillKey(skill));
+}
+/**
+ * Builtin namespaces whose Skill can actually unlock `name` on this Turn:
+ * excludes coordinator-hidden namespaces on a coordinator Turn and namespaces
+ * whose bound Skill is disabled.
+ */
+export function enabledUnlockingNamespacesForTool(name, options = {}) {
+    const disabled = toDisabledSkillSet(options.disabledSkillNames);
+    const hiddenForCoordinator = options.coordinator === true ? new Set(coordinatorHiddenNamespaces()) : undefined;
+    const own = options.namespace !== undefined && isBuiltinToolNamespace(options.namespace)
+        ? [options.namespace]
+        : [];
+    const candidates = [...new Set([...own, ...namespacesUnlockingToolName(name)])];
+    return candidates.filter((namespace) => {
+        if (hiddenForCoordinator?.has(namespace))
+            return false;
+        const skill = skillForNamespace(namespace);
+        return skill !== undefined && !disabled.has(normalizeSkillKey(skill));
+    });
+}
+/**
+ * True when `def` is a Skill-gated on-demand builtin namespace tool and every
+ * builtin Skill that can unlock it on this Turn is disabled. Default-loaded
+ * tools (such as `self_reminder`, `memory` and a coordinator's inline Cron
+ * tools) and unbound test namespaces are never dropped here.
+ */
+export function isNamespacedOnDemandToolDisabledBySkills(def, options = {}) {
+    if (def.namespace === undefined || def.loading !== 'on_demand')
+        return false;
+    if (options.coordinator === true && COORDINATOR_DEFAULT_LOADED_TOOL_NAMES.includes(def.name)) {
+        return false;
+    }
+    const disabled = toDisabledSkillSet(options.disabledSkillNames);
+    if (disabled.size === 0)
+        return false;
+    const allUnlocking = enabledUnlockingNamespacesForTool(def.name, { namespace: def.namespace });
+    if (allUnlocking.length === 0)
+        return false;
+    return (enabledUnlockingNamespacesForTool(def.name, {
+        namespace: def.namespace,
+        coordinator: options.coordinator,
+        disabledSkillNames: disabled,
+    }).length === 0);
 }
 function entryFor(namespace) {
     return BUILTIN_TOOL_NAMESPACES[namespace];

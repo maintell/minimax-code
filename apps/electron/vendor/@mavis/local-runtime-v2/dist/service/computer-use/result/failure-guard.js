@@ -8,14 +8,23 @@ const FAILURE_STREAK_REFUSAL = `${RECOVERY_EXHAUSTED_CODE}: ${FAILURE_STREAK_STO
 function turnFailureKey(ctx) {
     return `${ctx.turnId ?? ''}:${snapshotComputerUseState().lastChangedAtMs}`;
 }
-function isAbortOrDisableError(error, signal) {
+const ABORT_OR_DISABLE_CODES = new Set([
+    'computer_aborted',
+    'computer_disabled',
+    'computer_closed',
+]);
+export function isAbortOrDisableError(error, signal) {
     if (signal?.aborted)
         return true;
-    const code = error !== null && typeof error === 'object' ? Reflect.get(error, 'code') : undefined;
-    if (code === 'computer_aborted' || code === 'computer_disabled')
-        return true;
+    if (error !== null && typeof error === 'object') {
+        const code = Reflect.get(error, 'code');
+        if (typeof code === 'string' && ABORT_OR_DISABLE_CODES.has(code))
+            return true;
+        if (Reflect.get(error, 'name') === 'AbortError')
+            return true;
+    }
     return (error instanceof Error &&
-        (error.message === 'computer_aborted' || error.message === 'computer_disabled'));
+        /^computer_(?:aborted|disabled|closed)(?:$|:|\.| )/u.test(error.message));
 }
 /**
  * Pre-dispatch refusals that only direct the model to re-observe or try background input first.

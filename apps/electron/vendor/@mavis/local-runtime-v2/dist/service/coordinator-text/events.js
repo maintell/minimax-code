@@ -7,7 +7,7 @@ import { formatBunnyLink } from '@mavis/shared/bunny-links';
  * Cache: the event message and a steered reminder are written into canonical history, so later
  * requests read them from the cached prefix; a refusal is the result of the refused call.
  */
-import { TASK_REPORT_DONE_STATUS, TASK_REPORT_FIELDS, TASK_REPORT_STOPPED_STATUS, TASK_REPORT_USER_STOPPED_STATUS, taskReportHeader, } from './contracts.js';
+import { getTaskReportFields, isBunnyEnglishLocale, resolveTaskReportDoneStatus, resolveTaskReportStoppedStatus, resolveTaskReportUserStoppedStatus, taskReportHeader, } from './contracts.js';
 import { taskReportBlock, wrapSystemReminder } from './initialize.js';
 // Task reports (assignment/orchestration/report.service.ts).
 /** A final reply up to this size enters a review task's turn whole. */
@@ -34,20 +34,31 @@ const ROUND_INITIATOR = {
     assigner: '你派的一轮',
     user: '用户在任务会话里发起的一轮。不算批准，不用核对；正常结束的，任务已按“用户完成”关闭',
 };
+const ROUND_INITIATOR_EN = {
+    assigner: 'Dispatched by you',
+    user: 'Initiated by the user in the task session. Not an approval, no verification needed; if ended normally, the task is closed as "Completed by user"',
+};
 export function renderTaskReport(report) {
-    const field = TASK_REPORT_FIELDS;
+    const en = isBunnyEnglishLocale();
+    const field = getTaskReportFields();
     const taskUrl = formatBunnyLink({ kind: 'task', id: report.sessionId });
-    const location = report.spaceName ? `${report.spaceName} · ${report.projectName}` : report.projectName;
+    const location = report.spaceName
+        ? `${report.spaceName} · ${report.projectName}`
+        : report.projectName;
+    const initiator = en ? ROUND_INITIATOR_EN[report.initiator] : ROUND_INITIATOR[report.initiator];
+    const markedCompleteLine = en
+        ? 'The user has marked this task complete. This report was produced before closure; sync deliverables only without re-verifying or re-dispatching.'
+        : '用户已标记完成。这是结案前产生的回报，只同步交付结果，无需复核或重新派工。';
+    const errorPrefix = en ? 'Error: ' : '出错：';
+    const statusLine = report.error === undefined
+        ? `${field.status}${roundStatus(report.stopped)}`
+        : `${field.status}${errorPrefix}${report.error}`;
     const body = taskReportBlock([
         taskReportHeader(report.title, location, report.sessionId),
         `${field.link}${taskUrl}`,
-        `${field.initiator}${ROUND_INITIATOR[report.initiator]}`,
-        ...(report.markedCompleteByUser
-            ? ['用户已标记完成。这是结案前产生的回报，只同步交付结果，无需复核或重新派工。']
-            : []),
-        report.error === undefined
-            ? `${field.status}${roundStatus(report.stopped)}`
-            : `${field.status}出错：${report.error}`,
+        `${field.initiator}${initiator}`,
+        ...(report.markedCompleteByUser ? [markedCompleteLine] : []),
+        statusLine,
         // Quoted line by line, like the task's first message, so no line of the user's words can
         // start a field of its own.
         ...(report.userWords
@@ -60,18 +71,16 @@ export function renderTaskReport(report) {
             : []),
         field.finalReply,
         ...report.finalReply,
-        ...reportFiles(report),
+        ...reportFiles(report, field),
     ]);
-    const reminder = wrapSystemReminder('若要向用户汇报这项任务，按系统提示词里的 <task_report> 一节写，并落实用户对汇报提过的要求。');
+    const reminder = wrapSystemReminder(en
+        ? 'If reporting this task to the user, follow the <task_report> section in the system prompt and honor any reporting preferences the user has stated.'
+        : '若要向用户汇报这项任务，按系统提示词里的 <task_report> 一节写，并落实用户对汇报提过的要求。');
     return { content: `${body}\n${reminder}`, displayContent: body };
 }
-/** Grouped by role once the round carries roles; a round without them keeps the single list. */
-function reportFiles(report) {
-    const field = TASK_REPORT_FIELDS;
+/** Always separates labeled deliverables, evidence, and unlabeled files so unlabeled files never pose as auto-shown deliverables. */
+function reportFiles(report, field) {
     const list = (label, paths) => paths?.length ? [label, ...paths.map((path) => `- ${path}`)] : [];
-    if (report.deliverables === undefined && report.evidence === undefined) {
-        return list(field.files, report.files);
-    }
     return [
         ...list(field.deliverables, report.deliverables),
         ...list(field.evidence, report.evidence),
@@ -80,12 +89,14 @@ function reportFiles(report) {
 }
 function roundStatus(stopped) {
     if (stopped === 'user')
-        return TASK_REPORT_USER_STOPPED_STATUS;
-    return stopped ? TASK_REPORT_STOPPED_STATUS : TASK_REPORT_DONE_STATUS;
+        return resolveTaskReportUserStoppedStatus();
+    return stopped ? resolveTaskReportStoppedStatus() : resolveTaskReportDoneStatus();
 }
 /** The line between the head and the tail of a long final reply's preview. */
 export function replyOmissionLine(omittedTokens) {
-    return `……（中间省略约 ${String(omittedTokens)} token）……`;
+    return isBunnyEnglishLocale()
+        ? `… (~ ${String(omittedTokens)} tokens omitted in between) …`
+        : `……（中间省略约 ${String(omittedTokens)} token）……`;
 }
 /**
  * The note after a cut reply: where the full reply is and how to read it, on a Turn with
@@ -93,6 +104,12 @@ export function replyOmissionLine(omittedTokens) {
  * task sees the reply's head and tail (`edges`); a task report keeps its opening paragraph.
  */
 export function replyPreviewNote(totalTokens, sessionId, shown = 'edges') {
+    if (isBunnyEnglishLocale()) {
+        const kept = shown === 'edges'
+            ? 'only head and tail preview shown here'
+            : 'only the opening paragraph is shown here; the full text is in the task session';
+        return `(Final reply is ~${String(totalTokens)} tokens; ${kept}. Read the full text with session_id: ${sessionId}: on turns with run_code call await tools.session_messages(...) inside run_code; on other turns call session_messages via mcp_invoke (set tool_name to session_messages); if long, page through with the returned offset to the end. Read the full text before verifying.)`;
+    }
     const kept = shown === 'edges' ? '这里只有首尾预览' : '这里只有开头一段，全文在任务会话里';
     return `（最终回复约 ${String(totalTokens)} token，${kept}。读全文用 session_id：${sessionId}：有 run_code 的回合在 run_code 里 await tools.session_messages(...)，其他回合用 mcp_invoke 调 session_messages（tool_name 写 session_messages）；回复太长时按返回的 offset 分段读到结尾。读完全文再核对。）`;
 }
@@ -100,7 +117,12 @@ export function replyPreviewNote(totalTokens, sessionId, shown = 'edges') {
  * Why a task's round failed when the app's restart cut it off: its status shows it, and Bunny
  * gets the round back with it as a failed round.
  */
+/** @internal */
 export const ROUND_INTERRUPTED_BY_RESTART = '这一轮被应用重启打断';
+const ROUND_INTERRUPTED_BY_RESTART_EN = 'This round was interrupted by an app restart';
+export function resolveRoundInterruptedByRestart() {
+    return isBunnyEnglishLocale() ? ROUND_INTERRUPTED_BY_RESTART_EN : ROUND_INTERRUPTED_BY_RESTART;
+}
 /**
  * Why a task's round failed, for a failure the model service reported. A task report and the
  * state block show this instead of the provider's words, so Bunny's context does not fill with
@@ -108,40 +130,118 @@ export const ROUND_INTERRUPTED_BY_RESTART = '这一轮被应用重启打断';
  * what Bunny's retry rules need: temporary or not, and whether the user has to act.
  */
 export const TASK_ERROR_REASON = {
-    refusal: '模型服务拒绝处理这一轮的请求（安全策略拦截），原样重试通常还会被拒',
-    refusalCooldown: '模型服务在上一次拒绝后暂停受理，过一会儿才能重试',
-    busy: '模型服务繁忙或限流，属于临时故障',
-    quota: '模型用量额度已用完，需要用户处理',
-    auth: '模型服务认证失败，需要用户检查登录或模型密钥',
-    network: '连接模型服务超时或网络中断，属于临时故障',
-    server: '模型服务内部出错，属于临时故障',
-    tooLong: '对话内容太多，模型无法继续处理这一轮',
-    outputLimit: '模型输出达到长度上限，这一轮没写完',
-    notFound: '找不到所选的模型或服务',
-    badRequest: '模型服务不接受这次请求的格式或参数',
-    aborted: '这一轮被中止',
+    get refusal() {
+        return isBunnyEnglishLocale()
+            ? 'Model service refused this round (safety policy block); retrying unchanged will usually be refused again'
+            : '模型服务拒绝处理这一轮的请求（安全策略拦截），原样重试通常还会被拒';
+    },
+    get refusalCooldown() {
+        return isBunnyEnglishLocale()
+            ? 'Model service paused requests briefly after a refusal; retry after a short wait'
+            : '模型服务在上一次拒绝后暂停受理，过一会儿才能重试';
+    },
+    get busy() {
+        return isBunnyEnglishLocale()
+            ? 'Model service is busy or rate-limited (temporary fault)'
+            : '模型服务繁忙或限流，属于临时故障';
+    },
+    get quota() {
+        return isBunnyEnglishLocale()
+            ? 'Model usage quota is exhausted; user action required'
+            : '模型用量额度已用完，需要用户处理';
+    },
+    get auth() {
+        return isBunnyEnglishLocale()
+            ? 'Model service authentication failed; user needs to check sign-in or API key'
+            : '模型服务认证失败，需要用户检查登录或模型密钥';
+    },
+    get network() {
+        return isBunnyEnglishLocale()
+            ? 'Model service connection timed out or network dropped (temporary fault)'
+            : '连接模型服务超时或网络中断，属于临时故障';
+    },
+    get server() {
+        return isBunnyEnglishLocale()
+            ? 'Model service internal error (temporary fault)'
+            : '模型服务内部出错，属于临时故障';
+    },
+    get tooLong() {
+        return isBunnyEnglishLocale()
+            ? 'Conversation context is too long for the model to continue this round'
+            : '对话内容太多，模型无法继续处理这一轮';
+    },
+    get outputLimit() {
+        return isBunnyEnglishLocale()
+            ? 'Model output reached its length limit before finishing this round'
+            : '模型输出达到长度上限，这一轮没写完';
+    },
+    get notFound() {
+        return isBunnyEnglishLocale()
+            ? 'Selected model or service could not be found'
+            : '找不到所选的模型或服务';
+    },
+    get badRequest() {
+        return isBunnyEnglishLocale()
+            ? 'Model service rejected the format or parameters of this request'
+            : '模型服务不接受这次请求的格式或参数';
+    },
+    get aborted() {
+        return isBunnyEnglishLocale() ? 'This round was aborted' : '这一轮被中止';
+    },
 };
 /** Why a review gave up; the first line of the reason, written for the user. */
 export const REVIEW_STOPPED = '核对被停止';
+export const REVIEW_STOPPED_EN = 'Verification stopped';
+export function resolveReviewStopped() {
+    return isBunnyEnglishLocale() ? REVIEW_STOPPED_EN : REVIEW_STOPPED;
+}
 export const REVIEW_FAILURE_CAUSE = {
-    restart: '应用重启打断了核对',
-    timeout: '核对超时',
-    failed: '核对时模型或服务出错',
+    get restart() {
+        return isBunnyEnglishLocale() ? 'App restart interrupted verification' : '应用重启打断了核对';
+    },
+    get timeout() {
+        return isBunnyEnglishLocale() ? 'Verification timed out' : '核对超时';
+    },
+    get failed() {
+        return isBunnyEnglishLocale()
+            ? 'Model or service error during verification'
+            : '核对时模型或服务出错';
+    },
 };
+export const VERDICT_REVIEW_GAVE_UP_STOPPED_ZH = '核对任务被停止，没能给出结论';
+export const VERDICT_REVIEW_GAVE_UP_STOPPED_EN = 'Verification task was stopped before producing a conclusion';
 /**
  * Why a dispatched review stopped holding a task's conclusion. Each is one line written for
  * the user, and each is followed by REVIEW_GAVE_UP_WAY_OUT so the way out is always said.
  */
 export const VERDICT_REVIEW_GAVE_UP = {
-    missing: '核对任务已经不在了',
-    closed: '核对任务已被关闭',
-    failed: '核对任务出错，没能给出结论',
-    stopped: '核对任务被停止，没能给出结论',
-    switchedOff: '等待核对已被关闭，这个任务不再等核对结论',
+    get missing() {
+        return isBunnyEnglishLocale() ? 'Verification task no longer exists' : '核对任务已经不在了';
+    },
+    get closed() {
+        return isBunnyEnglishLocale() ? 'Verification task was closed' : '核对任务已被关闭';
+    },
+    get failed() {
+        return isBunnyEnglishLocale()
+            ? 'Verification task encountered an error before producing a conclusion'
+            : '核对任务出错，没能给出结论';
+    },
+    get stopped() {
+        return isBunnyEnglishLocale()
+            ? VERDICT_REVIEW_GAVE_UP_STOPPED_EN
+            : VERDICT_REVIEW_GAVE_UP_STOPPED_ZH;
+    },
+    get switchedOff() {
+        return isBunnyEnglishLocale()
+            ? 'Verification gate was turned off; this task is no longer waiting for a verdict'
+            : '等待核对已被关闭，这个任务不再等核对结论';
+    },
 };
 /** The same, for a review that ran past its deadline without reporting. */
 export function verdictReviewTimedOut(minutes) {
-    return `核对任务超过 ${String(minutes)} 分钟没有给出结论`;
+    return isBunnyEnglishLocale()
+        ? `Verification task did not produce a conclusion within ${String(minutes)} minutes`
+        : `核对任务超过 ${String(minutes)} 分钟没有给出结论`;
 }
 /**
  * The same, for a review that did report and whose verdict no coordinator turn ever read.
@@ -151,41 +251,48 @@ export function verdictReviewTimedOut(minutes) {
  * not left waiting behind it, with the verdict kept as the evidence of what the review found.
  */
 export function verdictUnreadTimedOut(minutes) {
-    return `核对结论已经存下，但超过 ${String(minutes)} 分钟没有人读取`;
+    return isBunnyEnglishLocale()
+        ? `Verification conclusion was saved, but went unread for over ${String(minutes)} minutes`
+        : `核对结论已经存下，但超过 ${String(minutes)} 分钟没有人读取`;
 }
 /**
  * What can still happen to a task whose dispatched review gave up; appended to the reason on the
  * same line, on both the report path and the verdict path.
- *
- * Same line on purpose: the task card and the panel row show only the first line of
- * `errorMessage`, so a way out on a line of its own would be stored and never shown.
- *
- * Written for both of its readers, because both act on it. Bunny re-checking the delivered work
- * is the review that was owed — the dispatched one never produced a conclusion — so it may
- * conclude the task from that; the user can still close it from the panel, and either of them
- * can send it more work instead. Kept to one short clause each: it rides on a card line that
- * already leads with why the review failed, and names no tool, because the user reads it
- * verbatim.
- *
- * This used to say only the user could close it, which is what left Bunny reporting a batch as
- * finished while the panel still counted every one of those tasks as waiting.
  */
+/** @internal */
 export const REVIEW_GAVE_UP_WAY_OUT = 'Bunny 可重新核对结案，用户也可标记完成或返工。';
+const REVIEW_GAVE_UP_WAY_OUT_EN = 'Bunny can re-verify and close it, or you can mark it complete or request rework.';
+export function resolveReviewGaveUpWayOut() {
+    return isBunnyEnglishLocale() ? REVIEW_GAVE_UP_WAY_OUT_EN : REVIEW_GAVE_UP_WAY_OUT;
+}
 /**
  * The same, for a review the user stopped themselves.
- *
- * Deliberately does not offer Bunny the re-check: the user stopped it, so whether it runs again
- * is theirs to say, and the prompt already tells Bunny not to redo it unasked. Kept as short as
- * the one above, and it rides on the same first line.
  */
+/** @internal */
 export const REVIEW_STOPPED_WAY_OUT = '需用户要求才重新核对，也可标记完成或返工。';
+const REVIEW_STOPPED_WAY_OUT_EN = 'Re-verification runs only if requested by the user; you can also mark it complete or request rework.';
+export function resolveReviewStoppedWayOut() {
+    return isBunnyEnglishLocale() ? REVIEW_STOPPED_WAY_OUT_EN : REVIEW_STOPPED_WAY_OUT;
+}
 export function reviewGaveUp(cause, retries) {
-    return `${cause}，自动重试 ${String(retries)} 次仍没完成`;
+    return isBunnyEnglishLocale()
+        ? `${cause}; still unfinished after ${String(retries)} automatic retries`
+        : `${cause}，自动重试 ${String(retries)} 次仍没完成`;
 }
 // The round budget and review delivery follow-up (bunny/round-budget.ts).
 const TURN_ONLY_REMINDER = 'This reminder applies only to the current Turn. Do not save or generalize it.';
 const FREE_CALLS = '派任务（assignment_create，含 run_code 里调用）、续派返工（assignment_send）、结案（assignment_summary）、send_to_user、新建事项，以及记忆、账本、定时、设置、context.md 的写入命令本身不计轮次';
+const FREE_CALLS_EN = 'Dispatching tasks (assignment_create, including inside run_code), continuing/reworking tasks (assignment_send), concluding tasks (assignment_summary), send_to_user, creating items, and write commands for memory, ledger, schedules, settings, and context.md do not count toward the round limit';
 export function roundBudgetReminder(rounds, blockAt) {
+    if (isBunnyEnglishLocale()) {
+        const limit = blockAt === undefined
+            ? ''
+            : ` Starting at round ${blockAt}, counted tool calls will be refused.`;
+        return wrapSystemReminder([
+            `This turn has used ${rounds} counted tool-call rounds (counted per <dispatch>). Per <dispatch>, dispatch a task next (assignment_create) instead of investigating further yourself; "one more check and it will be clear" also exceeds the limit. ${FREE_CALLS_EN}.${limit}`,
+            TURN_ONLY_REMINDER,
+        ]);
+    }
     const limit = blockAt === undefined ? '' : `从第 ${blockAt} 轮起，计数的工具调用会被拒绝。`;
     return wrapSystemReminder([
         `本轮对话已用 ${rounds} 轮计数的工具调用（计法同 <dispatch>）。按 <dispatch>，下一步应派任务（assignment_create），不再自己查；“再查一步就清楚了”也按超过算。${FREE_CALLS}。${limit}`,
@@ -193,6 +300,15 @@ export function roundBudgetReminder(rounds, blockAt) {
     ]);
 }
 export function reviewRoundBudgetReminder(rounds, blockAt) {
+    if (isBunnyEnglishLocale()) {
+        const limit = blockAt === undefined
+            ? ''
+            : ` Starting at round ${blockAt}, counted tool calls will be refused.`;
+        return wrapSystemReminder([
+            `Verification in this turn has used ${rounds} counted tool-call rounds (counted per <dispatch>; <results> cap is 3 rounds). If verification passes, record the conclusion with assignment_summary and deliver to the user with send_to_user; if it fails or evidence is insufficient, send it back with assignment_send (or dispatch a verifier sub-Agent) instead of continuing to check in the main conversation. ${FREE_CALLS_EN}.${limit}`,
+            TURN_ONLY_REMINDER,
+        ]);
+    }
     const limit = blockAt === undefined ? '' : `从第 ${blockAt} 轮起，计数的工具调用会被拒绝。`;
     return wrapSystemReminder([
         `本轮核对已用 ${rounds} 轮计数的工具调用（计法同 <dispatch>，<results> 上限为 3 轮）。核对通过请用 assignment_summary 记下结论并用 send_to_user 交付用户；没通过或证据不足请用 assignment_send 发回原任务（或派 verifier 子 Agent 核对），不再在主对话里继续自查。${FREE_CALLS}。${limit}`,
@@ -200,6 +316,9 @@ export function reviewRoundBudgetReminder(rounds, blockAt) {
     ]);
 }
 export function roundBudgetRefusal(rounds, blockAt) {
+    if (isBunnyEnglishLocale()) {
+        return `This turn has used ${rounds} counted tool-call rounds; self-lookup stops at round ${blockAt}. Please dispatch a task (assignment_create), send back to the original task (assignment_send), record a conclusion (assignment_summary), or inform the user via send_to_user. ${FREE_CALLS_EN}, and are exempt from this limit.`;
+    }
     return `本轮对话已用 ${rounds} 轮计数的工具调用，从第 ${blockAt} 轮起不再自己查。请派任务（assignment_create）、发回原任务（assignment_send）、结案（assignment_summary），或用 send_to_user 告诉用户现状。${FREE_CALLS}，不受这条限制。`;
 }
 /**
@@ -207,17 +326,27 @@ export function roundBudgetRefusal(rounds, blockAt) {
  * `assignment_summary`, or implicitly by leaving an open review to auto-close on finish)
  * without delivering anything through `send_to_user`.
  */
+/** @internal */
 export const REVIEW_CONCLUDED_WITHOUT_DELIVERY_FOLLOW_UP = wrapSystemReminder([
     '这一轮你已经核对结案了任务（或本轮结束时未发回的任务将自动标为已完成），但还没有调用 send_to_user，用户看不到任何结论。请用 send_to_user 把结论发给用户：本轮结案任务的交付物会随这条回复自动显示，不必再附；只有不在其中、又需要交给用户的文件才附 <deliver-assets>。最后一条可带 end_turn=true（context.md 已写过则不必重写）；如果任务还没通过核对，请改用 assignment_send 发回原任务。只有纯后台事件且确实无需通知用户时，才调用 send_to_user({ end_turn: true })（省略 content）静默结束。用户发来的新消息、插话和问卷回答都需要可见回复。',
     TURN_ONLY_REMINDER,
 ]);
+const REVIEW_CONCLUDED_WITHOUT_DELIVERY_FOLLOW_UP_EN = wrapSystemReminder([
+    'In this turn you have already verified and concluded a task (or tasks not sent back will automatically close as completed when this turn ends), but you have not called send_to_user yet, so the user cannot see any conclusion. Use send_to_user to send the outcome to the user: deliverables of tasks concluded this turn are shown automatically with that reply and need not be re-attached; attach <deliver-assets> only for extra files not among them that the user needs. Pass end_turn=true on the final message (no need to rewrite context.md if already updated); if the task did not pass verification, send it back with assignment_send instead. Only for a purely background event that genuinely needs no user notification may you call send_to_user({ end_turn: true }) (omitting content) to end silently. New user messages, steerings, and questionnaire answers always require a visible reply.',
+    TURN_ONLY_REMINDER,
+]);
+export function resolveReviewConcludedWithoutDeliveryFollowUp() {
+    return isBunnyEnglishLocale()
+        ? REVIEW_CONCLUDED_WITHOUT_DELIVERY_FOLLOW_UP_EN
+        : REVIEW_CONCLUDED_WITHOUT_DELIVERY_FOLLOW_UP;
+}
 // A Bunny schedule (bunny/orchestration/schedule-space-label.ts).
 /** The line naming the space a schedule belongs to, before the schedule's own text. */
 export function scheduleSpacePrefix(spaceName) {
-    return `事项：${spaceName}\n\n`;
+    return isBunnyEnglishLocale() ? `Item: ${spaceName}\n\n` : `事项：${spaceName}\n\n`;
 }
 /** A schedule whose space was deleted names it so instead of by its raw ID. */
 export function deletedScheduleSpace(spaceId) {
-    return `已删除（${spaceId}）`;
+    return isBunnyEnglishLocale() ? `Deleted (${spaceId})` : `已删除（${spaceId}）`;
 }
 //# sourceMappingURL=events.js.map

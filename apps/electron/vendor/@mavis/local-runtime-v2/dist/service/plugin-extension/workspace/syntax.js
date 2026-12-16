@@ -62,6 +62,15 @@ export function literalString(typescript, node) {
     }
     return undefined;
 }
+/** A `true` or `false` keyword. */
+export function literalBoolean(typescript, node) {
+    const value = unwrapExpression(typescript, node);
+    if (value.kind === typescript.SyntaxKind.TrueKeyword)
+        return true;
+    if (value.kind === typescript.SyntaxKind.FalseKeyword)
+        return false;
+    return undefined;
+}
 export function propertyNameText(typescript, name) {
     if (typescript.isIdentifier(name) ||
         typescript.isStringLiteral(name) ||

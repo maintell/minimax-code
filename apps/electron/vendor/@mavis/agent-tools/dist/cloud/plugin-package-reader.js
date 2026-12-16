@@ -31,6 +31,7 @@ const CATEGORY_NAMES = new Set([
     'Business',
     'Sales',
     'Productivity',
+    'Tools',
     'Science & Healthcare',
     'Education',
     'Other',
@@ -148,10 +149,7 @@ export async function parseCloudPluginPackage(packageRoot, ref, readFile) {
     const displayName = optionalNonEmptyString(manifest.displayName, 'MANIFEST_SCHEMA_INVALID', 'displayName');
     requiredString(manifest.description, 'MANIFEST_SCHEMA_INVALID', 'description');
     requiredString(manifest.author, 'MANIFEST_SCHEMA_INVALID', 'author');
-    // Existing artifacts may still carry the retired Tools category. Runtime
-    // loading remains compatible, while current publishers reject new use.
-    if (typeof manifest.category !== 'string' ||
-        (manifest.category !== 'Tools' && !CATEGORY_NAMES.has(manifest.category))) {
+    if (typeof manifest.category !== 'string' || !CATEGORY_NAMES.has(manifest.category)) {
         fail('MANIFEST_SCHEMA_INVALID', 'category is invalid');
     }
     const queries = stringArray(manifest.exampleQueries, 'MANIFEST_SCHEMA_INVALID', 'exampleQueries');

@@ -7,7 +7,12 @@ import { LLM_RESUME_STALL_MS } from './llm-stream-timeout.js';
 import { withRejectedMediaRetry } from './rejected-media-retry.js';
 import { withTurnRequestPhase } from './turn-timing.js';
 import { newTools } from './tools.js';
-export function newTurn(input, deps) {
+export function newTurn(rawInput, deps, precopiedInitialMessages) {
+    const initialMessages = precopiedInitialMessages ?? [...(rawInput.history ?? [])];
+    const sanitizedInput = rawInput.history === undefined ? rawInput : { ...rawInput, history: undefined };
+    return buildTurnState(sanitizedInput, initialMessages, deps);
+}
+function buildTurnState(input, initialMessages, deps) {
     const resolved = input.llm;
     // 先校验审核配置：给错直接让本轮在发出任何请求之前失败。
     const contentReview = newContentReviewTurnState(input.contentReview);
@@ -95,7 +100,9 @@ export function newTurn(input, deps) {
     const nextEventId = input.eventIdGenerator ?? ((kind) => `evt_${input.turnId}_${kind}_${++eventSeq}`);
     const nextRuntimeSeq = input.runtimeSeqGenerator ?? (() => ++runtimeSeq);
     const modelContextWindow = resolved.model.contextWindow;
-    const provenanceResolvers = new Map((input.toolConfig.tools ?? []).flatMap((tool) => tool.toolCallProvenanceResolver
+    const provenanceResolvers = new Map(
+    // Child calls are reported by their own name. Top-level tools win on a name clash.
+    [...(input.toolConfig.ptcTools ?? []), ...(input.toolConfig.tools ?? [])].flatMap((tool) => tool.toolCallProvenanceResolver
         ? [[tool.def.name, tool.toolCallProvenanceResolver]]
         : []));
     const toolCallProvenanceResolver = input.toolCallProvenanceResolver ??
@@ -143,6 +150,7 @@ export function newTurn(input, deps) {
         // Preserve legacy per-step handlers after preferred-name handlers.
         onStepEnd: [...(input.hooks?.onStepEndHook ?? []), ...(input.hooks?.onTurnEndHook ?? [])],
     };
+    const recovery = { used: false, turnFailureRecoveries: 0 };
     return {
         input,
         llm: resolved,
@@ -155,13 +163,14 @@ export function newTurn(input, deps) {
         tools,
         streamFn: withSyntheticResponse(
         // 请求改写在 llm-retry 外层：同一次调用的物理重试复用同一份改写。
-        withLlmCallPreparedObservers(withContentReviewRequests(withTurnRequestPhase(preemptibleStreamFn, mainPhase, resolved.turnPhaseHeader), contentReview), {
+        withLlmCallPreparedObservers(withContentReviewRequests(withTurnRequestPhase(withLogicalCallHeaders(preemptibleStreamFn, resolved.requestHeaders), mainPhase, resolved.turnPhaseHeader), contentReview), {
             input,
             llm: resolved,
             tools,
             thinkingLevel: resolved.thinkingLevel ?? 'off',
             hooks: hooks.onLLMPrepared,
             logger: deps.logger,
+            recovery,
         }), syntheticResponse, deps.nowMs),
         ...(auxiliaryStreamFn
             ? {
@@ -169,18 +178,35 @@ export function newTurn(input, deps) {
             }
             : {}),
         thinkingLevel: resolved.thinkingLevel ?? 'off',
-        initialMessages: [...(input.history ?? [])],
+        initialMessages,
         assistantMessageIds: new WeakMap(),
         blockedToolCalls: [],
         syntheticResponse,
         rejectedAssistantMessages: new Set(),
         preemption,
         requestStoppedBeforeSend: false,
-        recovery: { used: false, turnFailureRecoveries: 0 },
+        recovery,
         contentReview,
         nextEventId,
         nextRuntimeSeq,
     };
+}
+/**
+ * Adds the host's per-call headers (`LLMModelConfig.requestHeaders`) to one
+ * logical main-agent call. Wrapped outside retry, so every physical attempt of
+ * the call carries what was read for it. A preemption resend is not an attempt
+ * of the same call: it re-enters the outer stream function with the updated
+ * context, so the prepared hooks run again and the headers are read anew.
+ */
+function withLogicalCallHeaders(inner, headersOf) {
+    if (!headersOf)
+        return inner;
+    return ((model, context, options) => {
+        const headers = headersOf();
+        return inner(model, context, headers && Object.keys(headers).length > 0
+            ? { ...options, headers: { ...options?.headers, ...headers } }
+            : options);
+    });
 }
 function withLlmCallPreparedObservers(inner, options) {
     if (options.hooks.length === 0)
@@ -216,6 +242,7 @@ function withLlmCallPreparedObservers(inner, options) {
                     })),
                     thinkingLevel: options.thinkingLevel,
                     ...(streamOptions?.signal ? { signal: streamOptions.signal } : {}),
+                    ...(options.recovery.replaying ? { replay: true } : {}),
                 });
                 if (observation?.onPayload)
                     payloadObservers.push(observation.onPayload);

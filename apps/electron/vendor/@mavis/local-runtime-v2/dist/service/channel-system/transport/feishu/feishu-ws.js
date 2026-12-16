@@ -10,7 +10,12 @@ import { feishuVoiceSeconds, } from './outbound/feishu-attachments.js';
 import { resolveReplyAnchor } from './outbound/feishu-reply-delivery.js';
 import { FEISHU_ACK_EMOJI, removeAckReaction, sweepExpiredReactions, } from './outbound/feishu-reactions.js';
 import { imLogger as logger } from '@mavis/shared/local-runtime-logging/im-logger';
-const FEISHU_RESOURCE_ERROR_REPLY = '抱歉，这个文件暂时没能接收成功。请尝试将文件名中的中文改为英文或数字，保留扩展名后重新发送。';
+import { formatAttachmentPlaceholder, isChannelEnglishLocale, } from '../../delivery/receipt-locale.js';
+function feishuResourceErrorReplyText() {
+    return isChannelEnglishLocale()
+        ? 'Sorry, this file could not be received. Try renaming non-ASCII characters in the filename to letters or numbers, keeping the extension, and resend it.'
+        : '抱歉，这个文件暂时没能接收成功。请尝试将文件名中的中文改为英文或数字，保留扩展名后重新发送。';
+}
 export async function startFeishuEventDispatcher(input) {
     const sdkSpecifier = '@larksuiteoapi/node-sdk';
     const sdk = (await import(sdkSpecifier));
@@ -109,7 +114,6 @@ async function resolveAttachmentsOrReportError(input, envelope, ack) {
         return undefined;
     }
 }
-/** Optional-field assembly for the runner dispatch call. */
 function buildWsDispatchInput(build) {
     const { envelope, text, attachments, preflight } = build;
     return {
@@ -140,7 +144,6 @@ function isDuplicateWsEvent(envelope, seenKeys, ttlMs) {
     if (!dedupKey)
         return false;
     const now = Date.now();
-    // Sweep old entries cheaply.
     for (const [k, ts] of seenKeys) {
         if (now - ts > ttlMs)
             seenKeys.delete(k);
@@ -297,7 +300,7 @@ async function deliverResourceErrorReply(sender, input) {
             clientName: input.clientName,
         });
         try {
-            await sender.patchCard(pending.messageId, buildReplyCard(FEISHU_RESOURCE_ERROR_REPLY, { botName }));
+            await sender.patchCard(pending.messageId, buildReplyCard(feishuResourceErrorReplyText(), { botName }));
             return;
         }
         catch {
@@ -305,7 +308,7 @@ async function deliverResourceErrorReply(sender, input) {
         }
     }
     try {
-        await sender.sendText(input.chatId, FEISHU_RESOURCE_ERROR_REPLY, 'chat_id', input.anchor);
+        await sender.sendText(input.chatId, feishuResourceErrorReplyText(), 'chat_id', input.anchor);
     }
     catch (err) {
         logger.warn({
@@ -324,21 +327,15 @@ async function settleAckQuietly(promise) {
     }
 }
 function ensureInboundText(text, refs) {
-    if (text.trim())
+    if (text.trim() || !refs || refs.length === 0)
         return text;
-    if (!refs || refs.length === 0)
-        return text;
-    // Empty body + media-only message — feed the agent a stable placeholder so
-    // it has *something* to react to. Mirrors historical `lark.ts` behaviour.
     const primary = refs[0];
-    if (primary.type === 'image')
-        return '[图片]';
-    if (primary.type === 'audio') {
-        return primary.durationMs ? `[语音 ${feishuVoiceSeconds(primary.durationMs)}秒]` : '[语音]';
-    }
-    if (primary.type === 'video')
-        return '[视频]';
-    return `[文件] ${primary.name ?? primary.key ?? ''}`.trim();
+    return formatAttachmentPlaceholder(primary.type, {
+        name: primary.name ?? primary.key,
+        ...(primary.type === 'audio' && primary.durationMs
+            ? { durationSeconds: feishuVoiceSeconds(primary.durationMs) }
+            : {}),
+    });
 }
 /**
  * Build a {@link FeishuWsAttachmentDownloader} backed by a {@link FeishuSender}.

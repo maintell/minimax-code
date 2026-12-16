@@ -723,7 +723,6 @@ export class FeishuPlatformAdapter {
         // first connect close() cannot cancel (see the bridge handle's `retire`)
         // — is logged tagged `stale: true` and can no longer write `this.ws`.
         retireSdkBridge?.();
-        // Teardown forgets the previous connection's error along with it.
         clearFeishuWsError(this.ws);
         this.transitionWs('idle', 'adapter_teardown');
         if (ws && typeof ws.close === 'function') {

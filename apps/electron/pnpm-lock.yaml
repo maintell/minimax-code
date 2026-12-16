@@ -1236,25 +1236,37 @@ packages:
     resolution: {integrity: sha512-4BAffykYOgO+5nzBWYwE3W90sBgLJoUPRWWcL8wlyiM8IB8ipJz3UMJ9KXQd1RKQXpKp8Tutn80HZtWsu2u76w==}
     engines: {node: '>=10'}
 
-  '@trycua/cua-driver-darwin-x64@0.34.1':
-    resolution: {integrity: sha512-9LNIqARZrdptxiAu3xRO45MPxUuvGtA7Na2yAaibI92p0kps9bRYGV+Rcm+yIxuupdg07Jwyo8Up+FO4rxrQNw==}
+  '@tencent-connect/qqbot-nodejs@1.1.0':
+    resolution: {integrity: sha512-XihJLLvW/AR90lhaejX4jRwz8HHXbR5ZDPeNKg1NO0p7+3TP2TuDkrgc+KxoGY6VUmSGN+2oyaFYCR9j/FYTPA==}
+    engines: {node: '>=20'}
+    peerDependencies:
+      mpg123-decoder: ^1.0.3
+      silk-wasm: ^3.7.1
+    peerDependenciesMeta:
+      mpg123-decoder:
+        optional: true
+      silk-wasm:
+        optional: true
+
+  '@trycua/cua-driver-darwin-x64@0.47.9':
+    resolution: {integrity: sha512-8ciKxWOlnBmZSRXa18iMmFcqCRi/wygi0Kubp17LxRhdt5Vb2mXI/2a9TeQ+rksyG+LxerhzjIasnh5Z9+cQ7A==}
     cpu: [x64]
     os: [darwin]
 
-  '@trycua/cua-driver-linux-arm64-gnu@0.34.1':
-    resolution: {integrity: sha512-0UDbpOSyGCfq4w5kgKLzKOD7Ms2K5likULF4FY+T2nvmeL3Sf+LyhXEhs8TNuZ8fwgW5TauMq1kYb6LK5ofFGQ==}
+  '@trycua/cua-driver-linux-arm64-gnu@0.47.9':
+    resolution: {integrity: sha512-Uq/1p2ZYGFYdlStBL6A/13aMJvYPXsmROiOD10+YvnXILzskgDSoEsyZ6Sb73gpJ3gzUUkuwFeyWsbMQ94cH9A==}
     cpu: [arm64]
     os: [linux]
     libc: [glibc]
 
-  '@trycua/cua-driver-linux-x64-gnu@0.34.1':
-    resolution: {integrity: sha512-RyrYm28rmi8cXzlrdaR5Qi8WQ+jRaZ3Qo8govoOyq5vcjqUefN3G5fPRjxl4MpqqanXs7pwUYVF+d4Gwjq7HoQ==}
+  '@trycua/cua-driver-linux-x64-gnu@0.47.9':
+    resolution: {integrity: sha512-FDZD5zjvIGUxFqUT05kx1IP+SoQA/YyMuN70uAj4mc5/1LQ79z3UGQSLn3SbCohKPi7IMw84iHiuDXgedWLpow==}
     cpu: [x64]
     os: [linux]
     libc: [glibc]
 
-  '@trycua/cua-driver-win32-arm64-msvc@0.34.1':
-    resolution: {integrity: sha512-jmqDxZTL1+mAWMAnVKfZF+J5bEZok3SjwUOdA4o8hzD74mPLPJO8RUXsvPp4SYtMnnUO6JsDZvz4xrW5m99d6w==}
+  '@trycua/cua-driver-win32-arm64-msvc@0.47.9':
+    resolution: {integrity: sha512-EFhTsOBtivf7FPqJ7TfIBJ6QeUDVbLpCB7VZ3Z1Imxd7L3x8V83sZ7jM1MTres0UpFFmtrVja3se6x9IbOxnFg==}
     cpu: [arm64]
     os: [win32]
 
@@ -3932,6 +3944,18 @@ packages:
       utf-8-validate:
         optional: true
 
+  ws@8.23.2:
+    resolution: {integrity: sha512-k8Zc7HsqpROHbKpQHKLrwhmxCjtQjinQaM0+9KTmMvwl+kKvLKS3DZWvJYcBVcc1bRX0lo9T0zgVwmmclQ9V7g==}
+    engines: {node: '>=10.0.0'}
+    peerDependencies:
+      bufferutil: ^4.0.1
+      utf-8-validate: '>=5.0.2'
+    peerDependenciesMeta:
+      bufferutil:
+        optional: true
+      utf-8-validate:
+        optional: true
+
   xml-naming@0.1.0:
     resolution: {integrity: sha512-k8KO9hrMyNk6tUWqUfkTEZbezRRpONVOzUTnc97VnCvyj6Tf9lyUR9EDAIeiVLv56jsMcoXEwjW8Kv5yPY52lw==}
     engines: {node: '>=16.0.0'}
@@ -4977,6 +5001,7 @@ snapshots:
       '@modelcontextprotocol/sdk': 1.30.0(zod@3.25.76)
       '@napi-rs/keyring': 2.1.1
       '@sinclair/typebox': 0.34.49
+      '@tencent-connect/qqbot-nodejs': 1.1.0
       better-sqlite3: file:vendor/better-sqlite3
       bmp-js: 0.1.0
       croner: 9.1.0
@@ -5028,10 +5053,12 @@ snapshots:
       - gel
       - knex
       - kysely
+      - mpg123-decoder
       - mysql2
       - pg
       - postgres
       - prisma
+      - silk-wasm
       - sql.js
       - sqlite3
       - supports-color
@@ -5044,6 +5071,7 @@ snapshots:
 
   '@mavis/mcp@file:vendor/@mavis/mcp(zod@3.25.76)':
     dependencies:
+      '@mavis/shared': file:vendor/@mavis/shared
       '@modelcontextprotocol/sdk': 1.30.0(zod@3.25.76)
       proper-lockfile: 4.1.2
     transitivePeerDependencies:
@@ -5053,6 +5081,7 @@ snapshots:
 
   '@mavis/mcp@file:vendor/@mavis/mcp(zod@4.6.7)':
     dependencies:
+      '@mavis/shared': file:vendor/@mavis/shared
       '@modelcontextprotocol/sdk': 1.30.0(zod@4.6.7)
       proper-lockfile: 4.1.2
     transitivePeerDependencies:
@@ -5448,16 +5477,23 @@ snapshots:
     dependencies:
       defer-to-connect: 2.0.1
 
-  '@trycua/cua-driver-darwin-x64@0.34.1':
+  '@tencent-connect/qqbot-nodejs@1.1.0':
+    dependencies:
+      ws: 8.23.2
+    transitivePeerDependencies:
+      - bufferutil
+      - utf-8-validate
+
+  '@trycua/cua-driver-darwin-x64@0.47.9':
     optional: true
 
-  '@trycua/cua-driver-linux-arm64-gnu@0.34.1':
+  '@trycua/cua-driver-linux-arm64-gnu@0.47.9':
     optional: true
 
-  '@trycua/cua-driver-linux-x64-gnu@0.34.1':
+  '@trycua/cua-driver-linux-x64-gnu@0.47.9':
     optional: true
 
-  '@trycua/cua-driver-win32-arm64-msvc@0.34.1':
+  '@trycua/cua-driver-win32-arm64-msvc@0.47.9':
     optional: true
 
   '@trycua/cua-driver-win32-x64-msvc@file:vendor/@trycua/cua-driver-win32-x64-msvc': {}
@@ -5467,10 +5503,10 @@ snapshots:
       '@ubjs/core': file:vendor/@ubjs/core
       '@ubjs/node': file:vendor/@ubjs/node
     optionalDependencies:
-      '@trycua/cua-driver-darwin-x64': 0.34.1
-      '@trycua/cua-driver-linux-arm64-gnu': 0.34.1
-      '@trycua/cua-driver-linux-x64-gnu': 0.34.1
-      '@trycua/cua-driver-win32-arm64-msvc': 0.34.1
+      '@trycua/cua-driver-darwin-x64': 0.47.9
+      '@trycua/cua-driver-linux-arm64-gnu': 0.47.9
+      '@trycua/cua-driver-linux-x64-gnu': 0.47.9
+      '@trycua/cua-driver-win32-arm64-msvc': 0.47.9
       '@trycua/cua-driver-win32-x64-msvc': file:vendor/@trycua/cua-driver-win32-x64-msvc
 
   '@types/cacheable-request@6.0.3':
@@ -8294,6 +8330,8 @@ snapshots:
   wrappy@1.0.2: {}
 
   ws@8.20.0: {}
+
+  ws@8.23.2: {}
 
   xml-naming@0.1.0: {}
 

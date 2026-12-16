@@ -1,8 +1,9 @@
-import { initializeBackgroundTaskService, buildLocalBashAdapter, stopBackgroundLocalBashTask, createChildBashLifecycle, admitBackgroundTask, abortAdmittedBackgroundTask, beginBackgroundTaskShutdown, drainBackgroundTasks, openUserStopWindow, isTaskDeliverySuppressed, attributeTaskRowRound, } from '../../service/background-task/index.js';
+import { initializeBackgroundTaskService, buildLocalBashAdapter, stopBackgroundLocalBashTask, createChildBashLifecycle, admitBackgroundTask, abortAdmittedBackgroundTask, getActiveBackgroundTaskCount, closeBackgroundTaskAdmission, beginBackgroundTaskShutdown, drainBackgroundTasks, openUserStopWindow, isTaskDeliverySuppressed, attributeTaskRowRound, } from '../../service/background-task/index.js';
 import { bindClosedTaskBackgroundRoute, closeLocalBackgroundTaskDelivery, recoverClosedTaskBackgroundDelivery, scheduleLocalBackgroundTaskDelivery, } from './background-task-delivery.js';
-import { createUserStopCascade } from './background-task-user-stop-cascade.js';
+import { createUserStopCascade, stopArchivedSessionBackgroundWork, } from './background-task-user-stop-cascade.js';
 export function prepareBackgroundTasks(input) {
     let host;
+    let admissionClosed = false;
     let abortChild;
     let publish;
     let closedTaskRoute;
@@ -42,6 +43,14 @@ export function prepareBackgroundTasks(input) {
         bindTurnAbort(abort) {
             abortChild = abort;
         },
+        activeCount() {
+            return host ? getActiveBackgroundTaskCount(host) : 0;
+        },
+        closeAdmission() {
+            admissionClosed = true;
+            if (host)
+                closeBackgroundTaskAdmission(host);
+        },
         async close() {
             if (!host)
                 return;
@@ -54,6 +63,11 @@ export function prepareBackgroundTasks(input) {
             const window = openUserStopWindow(bound, sessionId, bound.nowMs());
             window.registerTargets([taskId]);
             window.close();
+        },
+        stopSessionForArchive(sessionId) {
+            if (!host)
+                return;
+            stopArchivedSessionBackgroundWork({ host }, sessionId);
         },
         bindPublisher(writer) {
             publish = writer;
@@ -72,6 +86,8 @@ export function prepareBackgroundTasks(input) {
             if (host)
                 throw new Error('Background task runtime already bound');
             host = boundHost;
+            if (admissionClosed)
+                closeBackgroundTaskAdmission(boundHost);
             if (closedTaskRoute)
                 bindClosedTaskBackgroundRoute(boundHost, closedTaskRoute);
             return {

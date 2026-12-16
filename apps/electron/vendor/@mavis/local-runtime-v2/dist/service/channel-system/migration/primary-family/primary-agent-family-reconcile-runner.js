@@ -123,14 +123,11 @@ async function executeFamilyMerge(merge) {
     else {
         await port.setEnabled(family.winnerName, false);
     }
-    // 3. associated state.
     await migratePrimaryFamilyState(stateInput, 'apply');
-    // 4. stop + unregister the legacy transport.
     await input.teardownTransport(platform, legacy.agentName);
     input.unregisterTransport(platform, legacy.clientId);
     // 5. legacy credential disabled (kept, never deleted, so exact unbind works).
     await port.setEnabled(legacy.agentName, false);
-    // 6. winner enabled.
     const enabledWinner = await port.setEnabled(family.winnerName, true);
     if (!enabledWinner) {
         logger.error({

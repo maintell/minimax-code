@@ -13,6 +13,7 @@
 import { detach } from '../../settle.js';
 import { readFirstString } from '../../record-read.js';
 import { prepareChannelOutboundMessage } from '../../delivery/outbound-message.js';
+import { isChannelEnglishLocale } from '../../delivery/receipt-locale.js';
 import { clearOwnerAllConventions } from '../../binding/storage/owner-store.js';
 import { toRenderablePermission, } from '../../interaction/permission-bridge.js';
 import { isUsableTelegramBinding, LocalTelegramChannelStore, telegramClientId, } from './telegram-store.js';
@@ -71,6 +72,8 @@ export class TelegramPlatformAdapter {
      * simply expires.
      */
     typingSenderByChat = new Map();
+    /** Token the live `pollWire` polls with; a change means it must be rebuilt. */
+    activePollBotToken;
     constructor(options) {
         this.options = options;
         this.defaultAgentName = options.defaultAgentName ?? 'mavis';
@@ -124,6 +127,10 @@ export class TelegramPlatformAdapter {
                 botName: data.result?.username
                     ? `@${data.result.username}`
                     : (data.result?.first_name ?? undefined),
+                // The bot identity, so an ownership claim stays tied to this exact bot.
+                botId: typeof data.result?.id === 'number' && Number.isFinite(data.result.id)
+                    ? String(data.result.id)
+                    : undefined,
             };
         }
         catch (err) {
@@ -148,13 +155,10 @@ export class TelegramPlatformAdapter {
         const verified = await this.verifyBotToken(botToken, telegramClientId(agentName));
         if ('error' in verified)
             return verified.error;
-        const botName = verified.botName ?? readFirstString(credentials, ['botName', 'username', 'botUsername']);
-        const record = await this.options.store.bind({
-            agentName,
-            botToken,
-            ...(botName ? { botName } : {}),
-            mode: 'sdk',
-        });
+        const duplicate = await this.findDuplicateBotBinding(agentName, botToken, verified.botId);
+        if (duplicate)
+            return duplicateBotBindResult(agentName, duplicate);
+        const record = await this.persistBinding(agentName, botToken, verified, credentials);
         // Plan §5.2: a staged / non-winner primary-family record starts nothing.
         // Only the reconciler's winner and the single startup restore may.
         if (record.enabled === false || (await this.options.store.isPrimaryFamilyAgent(agentName))) {
@@ -165,8 +169,76 @@ export class TelegramPlatformAdapter {
         // Start the long-poll so inbound updates flow into the runner. Failure
         // to start the poller is non-fatal: the bind still succeeds (outbound
         // works), inbound stays dark with a loud log.
-        this.startPollerBestEffort(botToken);
+        this.startPollerBestEffort(botToken, { dropPendingOnStart: true });
         return { ok: true, clientName: record.clientId };
+    }
+    /**
+     * Persist the credential, then decide whether the owner has to be re-proved:
+     * a different bot token, or a binding nobody ever claimed, voids the previous
+     * owner and its claim code.
+     */
+    async persistBinding(agentName, botToken, verified, credentials) {
+        const botName = verified.botName ?? readFirstString(credentials, ['botName', 'username', 'botUsername']);
+        const existing = await this.options.store.get(agentName);
+        const tokenChanged = !existing || existing.botToken.trim() !== botToken.trim();
+        const record = await this.options.store.bind({
+            agentName,
+            botToken,
+            ...(botName ? { botName } : {}),
+            ...(verified.botId ? { botId: verified.botId } : {}),
+            mode: 'sdk',
+        });
+        const hasOwner = this.options.ownerStore
+            ? Boolean(await this.options.ownerStore.getOwner(record.clientId))
+            : false;
+        if (tokenChanged || !hasOwner) {
+            await this.resetOwnership(agentName, record.clientId, verified.botId);
+        }
+        return record;
+    }
+    /**
+     * The stored record that already owns this bot for a different Agent, or
+     * `undefined` when the bind may proceed. One bot cannot serve two Agents,
+     * so a second Agent is refused before anything is persisted. Allowed: the
+     * same Agent re-binding its own bot, and the primary Agent family, which
+     * deliberately shares one credential across its members.
+     */
+    async findDuplicateBotBinding(agentName, botToken, botId) {
+        const normalizedToken = botToken.trim();
+        const requester = agentName.trim();
+        const clientId = telegramClientId(agentName);
+        const sameBot = (await this.options.store.list()).filter((record) => record.clientId !== clientId &&
+            record.agentName.trim() !== requester &&
+            (record.botToken.trim() === normalizedToken || (Boolean(botId) && record.botId === botId)));
+        if (sameBot.length === 0)
+            return undefined;
+        const requesterIsFamily = await this.isPrimaryFamilyMember(requester);
+        for (const record of sameBot) {
+            if (requesterIsFamily && (await this.isPrimaryFamilyMember(record.agentName)))
+                continue;
+            return record;
+        }
+        return undefined;
+    }
+    /**
+     * Read-only primary-family probe. The `unbind` kind never rejects, so a
+     * manual reserved-name conflict cannot turn this pre-bind check into a
+     * failed request; an unresolvable family simply is not one.
+     */
+    async isPrimaryFamilyMember(agentName) {
+        try {
+            return await this.options.store.isPrimaryFamilyAgent(agentName, 'unbind');
+        }
+        catch {
+            return false;
+        }
+    }
+    /** Drop the previous owner and issue a fresh one-time claim code. */
+    async resetOwnership(agentName, clientId, botId) {
+        if (this.options.ownerStore) {
+            await clearOwnerAllConventions(this.options.ownerStore, agentName, 'telegram', clientId);
+        }
+        await this.options.store.resetOwnerClaim(agentName, botId ? { botId } : undefined);
     }
     /**
      * Start the Bot API long-poll for the bound token. Idempotent: a no-op
@@ -174,12 +246,18 @@ export class TelegramPlatformAdapter {
      * running. Production callers use this on the `restoreActiveBindings`
      * boot path; `bind()` calls it internally.
      */
-    async startPoller(botToken) {
+    async startPoller(botToken, options) {
         if (!this.options.dispatchInbound)
             return false;
-        if (this.pollWire?.isRunning())
+        if (this.pollWire?.isRunning() && this.activePollBotToken === botToken)
             return true;
-        await this.buildAndStartPoller(botToken);
+        if (this.pollWire?.isRunning()) {
+            // A live poll holds the old token server-side; a new token needs its own.
+            logger.info({ agentName: this.defaultAgentName, clientName: this.clientName }, 'Telegram poller restarted for a changed bot token');
+            this.pollWire.stop();
+            this.pollWire = null;
+        }
+        await this.buildAndStartPoller(botToken, options);
         return this.pollWire?.isRunning() === true;
     }
     /**
@@ -205,23 +283,24 @@ export class TelegramPlatformAdapter {
         }, 'Telegram poller shutdown requested (intentional)');
         this.pollWire?.stop();
         this.pollWire = null;
+        this.activePollBotToken = undefined;
         // No refresh timer and no questionnaire pause may survive teardown.
         this.typingGate.reset();
         this.typingSenderByChat.clear();
     }
-    startPollerBestEffort(botToken) {
+    startPollerBestEffort(botToken, options) {
         // Detached on purpose: poller startup must not block bind/restore.
-        detach(this.startPollerLogged(botToken));
+        detach(this.startPollerLogged(botToken, options));
     }
-    async startPollerLogged(botToken) {
+    async startPollerLogged(botToken, options) {
         try {
-            await this.startPoller(botToken);
+            await this.startPoller(botToken, options);
         }
         catch (err) {
             logger.error({ err, agentName: this.defaultAgentName, clientName: this.clientName }, 'Telegram poller start failed');
         }
     }
-    async buildAndStartPoller(botToken) {
+    async buildAndStartPoller(botToken, options) {
         const dispatchInbound = this.options.dispatchInbound;
         if (!dispatchInbound)
             return;
@@ -252,10 +331,17 @@ export class TelegramPlatformAdapter {
             // already does this same hop via `telegram-adapter-routes.ts`).
             adapter: this,
             ...(botName ? { botName } : {}),
+            ownerClaim: {
+                store: this.options.store,
+                senderFactory: this.senderFactory,
+                ...(this.options.ownerStore ? { ownerStore: this.options.ownerStore } : {}),
+            },
+            ...(options?.dropPendingOnStart ? { dropPendingOnStart: true } : {}),
         };
         if (this.options.pollerFetcher)
             wireOptions.fetcher = this.options.pollerFetcher;
         this.pollWire = new LocalTelegramPollWire(wireOptions);
+        this.activePollBotToken = botToken;
         this.pollWire.start();
     }
     async unbind(input) {
@@ -265,6 +351,7 @@ export class TelegramPlatformAdapter {
         // 401 round-trip on the way out).
         this.pollWire?.stop();
         this.pollWire = null;
+        this.activePollBotToken = undefined;
         await this.options.onUnbind?.(agentName);
         const removed = await this.options.store.unbind(agentName);
         // Mirror `LocalTelegramChannelApi.unbind`: clear the recorded owner under
@@ -296,10 +383,6 @@ export class TelegramPlatformAdapter {
             ...(record ? { detail } : {}),
         };
     }
-    /**
-     * Normalise a raw Telegram update payload into the platform-neutral
-     * {@link ChannelInboundEnvelope}.
-     */
     async normalizeInbound(input) {
         const raw = input.raw;
         if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
@@ -427,7 +510,7 @@ export class TelegramPlatformAdapter {
             const name = ref.name || basenamePath(ref.path) || ref.kind;
             logger.warn({ err, kind: ref.kind, name, chatId }, 'Telegram media send failed');
             try {
-                await sender.sendText(chatId, `[媒体发送失败: ${name}]`, undefined, options.messageThreadId);
+                await sender.sendText(chatId, isChannelEnglishLocale() ? `[Media send failed: ${name}]` : `[媒体发送失败: ${name}]`, undefined, options.messageThreadId);
             }
             catch {
                 /* placeholder is best-effort too */
@@ -689,6 +772,21 @@ function inferTelegramKindFromRef(ref) {
         default:
             return 'document';
     }
+}
+/** One bot cannot serve two Agents; the caller turns this into a 409. */
+function duplicateBotBindResult(agentName, duplicate) {
+    logger.warn({
+        agentName,
+        boundAgentName: duplicate.agentName,
+        platform: 'telegram',
+        code: 'TELEGRAM_BOT_ALREADY_BOUND',
+    }, 'Telegram bind rejected: bot already bound to another Agent');
+    return {
+        ok: false,
+        clientName: telegramClientId(agentName),
+        error: 'This Telegram bot is already bound to another Agent. Unbind it there before binding it here.',
+        code: 'TELEGRAM_BOT_ALREADY_BOUND',
+    };
 }
 function maskToken(token) {
     if (token.length <= 6)

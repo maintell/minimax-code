@@ -1,5 +1,5 @@
 import { json, readJsonBody } from '../../../infra/transport/host-http.js';
-import { SAFETY_SCENE, } from '@mavis/shared/local-runtime-safety';
+import { isAccountHoldReviewScene, SAFETY_SCENE, } from '@mavis/shared/local-runtime-safety';
 import { bunnyWritePasses, isBunnyWireScene } from '../transport/config-api.js';
 const CONTENT_POLICY_VIOLATION = 42201;
 const CONTENT_SERVICE_UNAVAILABLE = 50402;
@@ -20,6 +20,7 @@ async function routeTextSafetyCheck(input) {
     // env gate. Mirrors the output review, which also reviews unconditionally.
     const body = (await readJsonBody(input.request));
     const content = typeof body.content === 'string' ? body.content : '';
+    const sceneHint = readSceneHint(body.scene_hint);
     let attachments;
     try {
         attachments = mapAttachmentsForSafety(Array.isArray(body.attachments) ? body.attachments : undefined);
@@ -29,11 +30,7 @@ async function routeTextSafetyCheck(input) {
     }
     if (!content.trim() && !attachments?.length)
         return json({ pass: true });
-    const result = await input.safety.reviewText({
-        content,
-        attachments,
-        scene: SAFETY_SCENE.UserInput,
-    });
+    const result = await reviewRouteText(input.safety, { content, attachments, scene: SAFETY_SCENE.UserInput }, sceneHint);
     return json({
         pass: result.pass,
         reason: result.reason,
@@ -53,6 +50,21 @@ async function routeTextSafetyCheck(input) {
             }
             : {}),
     });
+}
+/**
+ * Labels the review for `account_hold_content_review_total` where this route's wire
+ * scene cannot: every `/content` caller arrives as `UserInput`. Unrecognized values
+ * are dropped, and the review itself is unchanged either way.
+ */
+function readSceneHint(value) {
+    return isAccountHoldReviewScene(value) ? value : undefined;
+}
+/**
+ * Passes the hint only when there is one, so a caller that sends no `scene_hint`
+ * sees the exact argument list — and arity — it always saw.
+ */
+function reviewRouteText(safety, request, sceneHint) {
+    return sceneHint ? safety.reviewText(request, sceneHint) : safety.reviewText(request);
 }
 function mapAttachmentsForSafety(attachments) {
     const items = [];

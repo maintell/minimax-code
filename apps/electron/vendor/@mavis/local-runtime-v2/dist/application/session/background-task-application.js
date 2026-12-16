@@ -1,5 +1,6 @@
 import { DesktopBackgroundTaskStatus, } from '@mavis/thrift-gen/generated/desktop-service/types';
 import { BackgroundTaskError, isTerminalTaskStatus, } from '@mavis/background-task/local';
+import { resolveRuntimeProcessLocale, translateRuntimeText } from '@mavis/shared/runtime-i18n';
 import { AppError } from '../errors.js';
 import { persistStoppedTaskDelivery } from '../../service/background-task/index.js';
 const statuses = {
@@ -118,7 +119,9 @@ function summary(task) {
     return {
         taskId: task.taskId,
         ownerSessionId: task.ownerSessionId,
-        displayName: task.description?.trim() || command?.trim().slice(0, 120) || '后台 Bash',
+        displayName: task.description?.trim() ||
+            command?.trim().slice(0, 120) ||
+            translateRuntimeText(resolveRuntimeProcessLocale(), 'backgroundTask.defaultBashDisplayName'),
         status: statuses[task.status],
         isDeleted: task.isDeleted ?? false,
         createdAt: task.createdAt,
@@ -192,6 +195,7 @@ export function bindBackgroundTaskApplications(prepared, turnSystem, writeGlobal
         backgroundTask: new BackgroundTaskApplication(backgroundTasks),
         backgroundTaskWait: turnSystem.inspection?.backgroundTaskWait,
         purgeSessionBackgroundTasks: backgroundTasks.retention.purgeSettledTasksForSession,
+        stopArchivedSessionBackgroundTasks: (sessionId) => backgroundTasks.stopSessionForArchive(sessionId),
     };
 }
 //# sourceMappingURL=background-task-application.js.map

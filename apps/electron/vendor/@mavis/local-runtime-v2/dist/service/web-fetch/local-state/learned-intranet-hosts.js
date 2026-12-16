@@ -96,6 +96,32 @@ function isFresh(learnedAt, nowMs) {
     const ageMs = nowMs - learnedAt;
     return ageMs >= 0 && ageMs <= ENTRY_TTL_MS;
 }
+const PROBE_REFRESH_MS = 1_000;
+/**
+ * Read-only lookup over the router's state file, for callers that only ask
+ * (such as the permission policy). Caches the parsed file briefly so repeated
+ * checks do not re-read disk, and never writes so it cannot overwrite entries
+ * the router has not flushed yet.
+ */
+export function createLearnedIntranetHostProbe(options = {}) {
+    const stateFilePath = options.stateFilePath ?? (() => undefined);
+    const now = options.now ?? Date.now;
+    let entries = new Map();
+    let nextReadAtMs = Number.NEGATIVE_INFINITY;
+    let lastFilePath;
+    return (host) => {
+        const nowMs = now();
+        const filePath = stateFilePath();
+        if (filePath !== lastFilePath || nowMs >= nextReadAtMs) {
+            lastFilePath = filePath;
+            nextReadAtMs = nowMs + PROBE_REFRESH_MS;
+            const stored = filePath ? readWebFetchStateFile(filePath) : undefined;
+            entries = new Map(readEntries(stored, nowMs));
+        }
+        const learnedAt = entries.get(host);
+        return learnedAt !== undefined && isFresh(learnedAt, nowMs);
+    };
+}
 function readEntries(stored, nowMs) {
     const hosts = isRecord(stored) && isRecord(stored.hosts) ? stored.hosts : {};
     return Object.entries(hosts).filter((entry) => typeof entry[1] === 'number' && isFresh(entry[1], nowMs));

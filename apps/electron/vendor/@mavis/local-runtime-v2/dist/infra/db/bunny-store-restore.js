@@ -1,7 +1,7 @@
 import { BUNNY_AGENT_NAME } from '@mavis/shared/agent-avatar';
 import { getTableName, sql } from 'drizzle-orm';
 import { BUNNY_SETTING_PREFIX } from './bunny-store.js';
-import { BUNNY_STORE_TABLE_METADATA, bunnyArtifactLibrary, bunnyAssignmentTaskEvents, bunnyAssignmentTasks, bunnyMediaDescriptions, bunnySettings, bunnyTaskTelemetry, } from './schema/bunny-store.js';
+import { BUNNY_STORE_TABLE_METADATA, bunnyArtifactLibrary, bunnyAssignmentTaskEvents, bunnyAssignmentTasks, bunnyInbox, bunnyMediaDescriptions, bunnyOutbox, bunnyOutboxCursors, bunnySettings, bunnyTaskTelemetry, } from './schema/bunny-store.js';
 /** Schema name the backup's Bunny-store copy is attached under while restoring. */
 const SOURCE = 'bunny_backup';
 const TASKS = getTableName(bunnyAssignmentTasks);
@@ -14,6 +14,15 @@ const RESTORED_BY_OWNERS = new Set([
     getTableName(bunnyMediaDescriptions),
 ]);
 /**
+ * Delivery records, not Bunny's data: reset never empties them, and a backup's open inbox event
+ * or outlet position copied back would hand out again what was already delivered.
+ */
+const NOT_RESTORED = new Set([
+    getTableName(bunnyInbox),
+    getTableName(bunnyOutbox),
+    getTableName(bunnyOutboxCursors),
+]);
+/**
  * Copies Bunny's rows back from a backup's Bunny-store copy, by ownership. The store also
  * holds tasks other assigners recorded, so it is never replaced as a file:
  *
@@ -24,7 +33,8 @@ const RESTORED_BY_OWNERS = new Set([
  *   reset snapshot recorded;
  * - settings come back only for `bunny.` keys, replacing what initialization wrote;
  * - tasks stay in the store through initialization, so only tasks Bunny assigned that are
- *   gone since come back, with their events appended. Other assigners' rows are untouched.
+ *   gone since come back, with their events appended. Other assigners' rows are untouched;
+ * - the inbox, the outbox and its outlet positions stay as the live store has them.
  */
 export function restoreBunnyStore(bunny, storePath) {
     bunny.run(sql `ATTACH DATABASE ${storePath} AS ${sql.raw(SOURCE)}`);
@@ -33,7 +43,7 @@ export function restoreBunnyStore(bunny, storePath) {
             for (const { name } of BUNNY_STORE_TABLE_METADATA) {
                 if (name === TASKS || name === TASK_EVENTS || name === SETTINGS)
                     continue;
-                if (RESTORED_BY_OWNERS.has(name))
+                if (RESTORED_BY_OWNERS.has(name) || NOT_RESTORED.has(name))
                     continue;
                 copyRows(tx, name, { conflict: 'IGNORE' });
             }

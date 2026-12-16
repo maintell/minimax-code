@@ -109,6 +109,10 @@ export function parseProbeOutput(alias, output) {
     }
     const mcodePath = values.get('mcode_path') || undefined;
     const mcodePresent = values.get('mcode_present') === '1';
+    const rawChannel = values.get('mcode_server_channel');
+    const remoteInstallChannel = rawChannel === 'official' || rawChannel === 'preview' || rawChannel === 'test'
+        ? rawChannel
+        : undefined;
     return {
         alias,
         status: mcodePath
@@ -126,6 +130,7 @@ export function parseProbeOutput(alias, output) {
         ...(values.get('home_dir') ? { homeDir: values.get('home_dir') } : {}),
         ...(mcodePath ? { mcodePath } : {}),
         ...(values.get('mcode_version') ? { mcodeVersion: values.get('mcode_version') } : {}),
+        ...(remoteInstallChannel ? { remoteInstallChannel } : {}),
     };
 }
 function readStderr(error) {

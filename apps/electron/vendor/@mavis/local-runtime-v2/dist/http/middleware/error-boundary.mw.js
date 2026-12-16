@@ -7,6 +7,61 @@ function hasGetResponse(err) {
         'getResponse' in err &&
         typeof err.getResponse === 'function');
 }
+const MAX_ERROR_FIELD_CHARS = 128;
+const MAX_ERROR_STACK_CHARS = 2_000;
+function boundErrorText(value, maxChars) {
+    return value.length <= maxChars ? value : `${value.slice(0, maxChars)}…[truncated]`;
+}
+function readScalarErrorProperty(target, key) {
+    try {
+        if (!(key in target))
+            return undefined;
+        const value = Reflect.get(target, key);
+        if (typeof value === 'number' && Number.isFinite(value))
+            return value;
+        if (typeof value === 'string' && value.length > 0) {
+            return boundErrorText(value, MAX_ERROR_FIELD_CHARS);
+        }
+        return undefined;
+    }
+    catch {
+        return undefined;
+    }
+}
+const SCALAR_ERROR_FIELDS = [
+    ['code', 'error_code'],
+    ['errno', 'errno'],
+    ['syscall', 'syscall'],
+];
+function readCauseCode(cause) {
+    if (typeof cause !== 'object' || cause === null)
+        return undefined;
+    return readScalarErrorProperty(cause, 'code');
+}
+/**
+ * Extracts bounded diagnostic fields (`error_name`, `error_code`, `errno`, `syscall`,
+ * `cause_code`, `error_stack`) without serializing arbitrary error properties such as
+ * SDK request bodies, headers, config objects, or filesystem paths.
+ */
+function unhandledErrorLogFields(err) {
+    if (!(err instanceof Error)) {
+        return { error_name: 'NonError', thrown_type: typeof err };
+    }
+    const fields = {
+        error_name: boundErrorText(err.name || 'Error', MAX_ERROR_FIELD_CHARS),
+    };
+    for (const [sourceKey, fieldKey] of SCALAR_ERROR_FIELDS) {
+        const value = readScalarErrorProperty(err, sourceKey);
+        if (value !== undefined)
+            fields[fieldKey] = value;
+    }
+    const causeCode = readCauseCode(err.cause);
+    if (causeCode !== undefined)
+        fields.cause_code = causeCode;
+    if (err.stack)
+        fields.error_stack = boundErrorText(err.stack, MAX_ERROR_STACK_CHARS);
+    return fields;
+}
 /** Keeps the original failure visible in logs when it was mapped to a stable status. */
 function describeError(err) {
     const cause = err instanceof Error ? err.cause : undefined;
@@ -65,8 +120,9 @@ export function errorBoundaryMiddleware() {
         }
         else {
             const body = toErrorBody(err);
-            if (body.code >= 500)
-                ctx.logger.ctxError(ctx, {}, `unhandled error: ${describeError(err)}`);
+            if (body.code >= 500) {
+                ctx.logger.ctxError(ctx, unhandledErrorLogFields(err), `unhandled error: ${describeError(err)}`);
+            }
             replacement = new Response(JSON.stringify(body), {
                 status: body.code,
                 headers: responseHeadersFromHttpServiceContext(ctx, { 'Content-Type': 'application/json' }),

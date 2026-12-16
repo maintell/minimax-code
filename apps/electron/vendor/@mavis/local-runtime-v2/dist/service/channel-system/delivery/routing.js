@@ -53,6 +53,16 @@ export function resolveWakeReplyRoute(input) {
     });
 }
 /**
+ * The IM chat a Turn's work came from: the chat that sent its input, or the chat a system wake
+ * (report, verdict, schedule, background task) answers in. Address fields only: a transport token
+ * such as the WeChat context token stays in the channel's own cache and is never returned here.
+ */
+export function turnOriginChannel(input) {
+    return readReplyAddress(resolveChannelRoute(input) ??
+        resolveAssignmentReplyRoute(input) ??
+        resolveWakeReplyRoute(input));
+}
+/**
  * The IM chat a Turn answers in, whichever way that Turn was started.
  *
  * One resolver for the three shapes a reply address arrives in, so a caller never
@@ -63,7 +73,7 @@ export function resolveWakeReplyRoute(input) {
  * observer uses.
  */
 export function resolveTurnReplyChannel(input) {
-    return resolveChannelRoute(input) ?? resolveAssignmentReplyRoute(input) ?? resolveWakeReplyRoute(input);
+    return (resolveChannelRoute(input) ?? resolveAssignmentReplyRoute(input) ?? resolveWakeReplyRoute(input));
 }
 /**
  * Whether a notification and a running Turn belong to the SAME chat, so the
@@ -142,8 +152,9 @@ const REPLY_ADDRESS_FIELDS = ['platform', 'chatType', 'chatId', 'senderId', 'cli
  * Only address fields; a partial address reads as none.
  *
  * `sourceMessageId` is opt-in: a reply quotes the message it answers only when
- * the caller says that message is the one being answered. Assignment reports
- * and schedule runs leave it out and keep their unquoted send.
+ * the caller says that message is the one being answered. QQ reports retain the
+ * originating message because the platform requires an event for replies.
+ * Scheduled runs explicitly omit that message.
  */
 export function readReplyAddress(value, options = {}) {
     const channel = readRecord(value);
@@ -163,7 +174,9 @@ export function readReplyAddress(value, options = {}) {
         senderId,
         clientName,
         ...optionalString(channel, 'threadId'),
-        ...(options.withSourceMessageId ? optionalString(channel, 'sourceMessageId') : {}),
+        ...((options.withSourceMessageId ?? platform === 'qq')
+            ? optionalString(channel, 'sourceMessageId')
+            : {}),
     };
 }
 function readRecord(value) {

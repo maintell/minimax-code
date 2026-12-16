@@ -37,6 +37,11 @@ export const INBOUND_IDLE_TIMEOUT_MS = 15_000;
 export const HANDSHAKE_TIMEOUT_MS = 15_000;
 export const HEALTH_CHECK_INTERVAL_MS = 10_000;
 export const HEALTH_RECOVERY_POLL_MS = 5_000;
+function isPromiseLike(value) {
+    return (typeof value === 'object' &&
+        value !== null &&
+        typeof value.then === 'function');
+}
 /** Wave-1 placeholder for the wave-2 command-router injection point. */
 export function createNotImplementedCommandRouter(logger) {
     return {
@@ -291,14 +296,29 @@ export class RcConnection {
         }
         let ws;
         try {
-            ws = this.wsFactory(url, {
+            const created = this.wsFactory(url, {
                 headers,
                 maxPayload: DEFAULT_MAX_MESSAGE_BYTES,
             });
+            ws = isPromiseLike(created) ? await created : created;
         }
         catch (err) {
+            if (this.stopRequested || attemptController.signal.aborted)
+                return;
             this.opts.logger.warn(`[rc.conn] ws create failed: ${connectionErrorForLog(err)}`);
             this.scheduleRetry('ws_create_failed');
+            return;
+        }
+        if (this.stopRequested || attemptController.signal.aborted) {
+            try {
+                if (typeof ws.terminate === 'function')
+                    ws.terminate();
+                else
+                    ws.close(1000);
+            }
+            catch {
+                // ignore — late socket created after the attempt was cancelled
+            }
             return;
         }
         this.ws = ws;
@@ -710,6 +730,7 @@ function connectionErrorForLog(error) {
 }
 function redactConnectionLogValue(value) {
     return value
+        .replace(/((?:https?|wss?):\/\/)[^/\s:@]+:[^/\s@]+@/gi, '$1<redacted>@')
         .replace(/(["']?(?:ticket|token|jwt|access_token|refresh_token|credential)["']?\s*[:=]\s*)["']?[^"'\s,&}]+/gi, '$1<redacted>')
         .replace(/(bearer\s+)[^\s"']+/gi, '$1<redacted>');
 }

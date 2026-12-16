@@ -148,7 +148,6 @@ function serializeRequestAccounting(accounting) {
         usageIncomplete: accounting.usageIncomplete,
     };
 }
-// ─── create_goal ───────────────────────────────────────────────────────
 let CreateGoalTool = (() => {
     let _classDecorators = [bindTool(CreateGoalToolDef)];
     let _classDescriptor;
@@ -212,7 +211,6 @@ let CreateGoalTool = (() => {
     return CreateGoalTool = _classThis;
 })();
 export { CreateGoalTool };
-// ─── update_goal ───────────────────────────────────────────────────────
 let UpdateGoalTool = (() => {
     let _classDecorators = [bindTool(UpdateGoalToolDef)];
     let _classDescriptor;
@@ -345,7 +343,6 @@ let UpdateGoalTool = (() => {
     return UpdateGoalTool = _classThis;
 })();
 export { UpdateGoalTool };
-// ─── get_goal ──────────────────────────────────────────────────────────
 let GetGoalTool = (() => {
     let _classDecorators = [bindTool(GetGoalToolDef)];
     let _classDescriptor;

@@ -24,6 +24,7 @@ import { createExtensionPreviewPort } from './preview/preview-port.js';
 import { ExtensionPreviewService } from './preview/preview.service.js';
 import { ExtensionTurnEnd } from './preview/turn-end.js';
 import { CallBoundary, loggerAuditSink } from './services/call-boundary.js';
+import { ExtensionHttpFetchService } from './services/http/fetch.service.js';
 import { ExtensionMcpCallService } from './services/mcp/call.service.js';
 import { ExtensionCommandService } from './services/command.service.js';
 import { ExtensionAgentService } from './services/model/agent.service.js';
@@ -202,6 +203,7 @@ export function initializePluginExtension(options, overrides = {}) {
     overrides.expose?.({ host, listActivations: (sessionId) => hostSync.list(sessionId) });
     return {
         onTurnEnded: (sessionId) => turns.onTurnEnded(sessionId),
+        onUsageCommitted: (sessionId) => services.session.measure(sessionId),
         observeTurnFrame: (frame) => turnObserver.observe(frame),
         observesTurnContent: (sessionId) => turnObserver.observesTurnContent(sessionId),
         surface,
@@ -356,6 +358,8 @@ function createCtxServices(input) {
             permission: createLocalMcpPermissionDecider(options.permission),
             nowMs,
         }),
+        // The Runtime host's fetch stays out: its callers share one cookie jar and the app's User-Agent.
+        http: new ExtensionHttpFetchService({ boundary, nowMs }),
         query,
         session: new ExtensionSessionUsageService({
             boundary,
@@ -450,6 +454,16 @@ const CALL_HANDLERS = {
             ...(signal ? { signal } : {}),
         });
         return JSON.parse(toJsonText(result, 'mcp result'));
+    },
+    // Strings and numbers only: copied as they are, with no JSON round trip for up to 4 MiB of text.
+    'http.fetch': async (services, callId, [url, init], signal) => {
+        const answer = await services.http.fetch(callId, { url, init, ...(signal ? { signal } : {}) });
+        return {
+            status: answer.status,
+            ok: answer.ok,
+            headers: { ...answer.headers },
+            text: answer.text,
+        };
     },
     'ui.toast': (services, callId, [message, opts]) => done(services.ui.toast(callId, text(message), isJsonObject(opts) ? opts : undefined)),
     'ui.open': (services, callId, [options]) => done(services.ui.open(callId, options ?? null)),

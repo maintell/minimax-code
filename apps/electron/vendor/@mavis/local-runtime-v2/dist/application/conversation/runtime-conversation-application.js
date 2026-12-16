@@ -38,6 +38,7 @@ export function createRuntimeConversationApplication(options) {
         attachmentRegistration: options.attachmentRegistration,
         threadGoal: { pauseActiveForAbort: options.pauseActiveForAbort },
         noteUserMessageAccepted: options.noteUserMessageAccepted,
+        ...(options.userInputInbox ? { userInputInbox: options.userInputInbox } : {}),
         steer: (input) => options.runtimeConversation.ingress.steer(input),
         queueSteer,
         ...(options.undeliveredMessages ? { undeliveredMessages: options.undeliveredMessages } : {}),

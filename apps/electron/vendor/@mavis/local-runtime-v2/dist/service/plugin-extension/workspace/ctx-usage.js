@@ -75,8 +75,6 @@ class CtxUsageWalker {
     report(code, node, detail) {
         this.diagnostics.push(diagnosticAt(code, this.input.sourceFile, node, detail));
     }
-    // ------------------------------------------------------------------------------------------
-    // Scopes
     declareName(scope, name, binding) {
         if (this.t.isIdentifier(name)) {
             scope.declare(name.text, binding);
@@ -174,8 +172,6 @@ class CtxUsageWalker {
             this.declareName(inner, name, OTHER);
         return inner;
     }
-    // ------------------------------------------------------------------------------------------
-    // Walk
     visit(node, scope) {
         const t = this.t;
         if (isTypeOnlyNode(t, node))
@@ -246,8 +242,6 @@ class CtxUsageWalker {
             this.report('EXTENSION_REGISTER_SHAPE_INVALID', id, '`on` may only be called directly at the top level of `register`');
         }
     }
-    // ------------------------------------------------------------------------------------------
-    // ctx
     checkCtx(id) {
         const member = memberCall(this.t, id);
         if (member.kind === 'data')

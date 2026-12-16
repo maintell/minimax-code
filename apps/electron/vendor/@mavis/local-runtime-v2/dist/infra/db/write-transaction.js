@@ -50,7 +50,10 @@ function throwIfWaitAborted(signal) {
         throw new WriteLockWaitAbortedError(signal);
 }
 function isBusy(error) {
-    return error instanceof Error && Reflect.get(error, 'code') === 'SQLITE_BUSY';
+    if (!(error instanceof Error))
+        return false;
+    const code = Reflect.get(error, 'code');
+    return code === 'SQLITE_BUSY' || code === 'SQLITE_BUSY_RECOVERY';
 }
 function tryWriteTransaction(db, mutation, nativeWaitMs) {
     const previous = db.get(sql `PRAGMA busy_timeout`).timeout;

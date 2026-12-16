@@ -30,11 +30,15 @@ export function resolveHostedToolCapabilities(capabilities, restrictions, coordi
 }
 const CLI_CRON_REFUSAL = {
     code: 'CRON_UNAVAILABLE_IN_CLI',
-    message: CLI_REFUSAL.cron,
+    get message() {
+        return CLI_REFUSAL.cron;
+    },
 };
 const CLI_MINIAPP_REFUSAL = {
     code: 'MINIAPP_UNAVAILABLE_IN_CLI',
-    message: CLI_REFUSAL.miniapp,
+    get message() {
+        return CLI_REFUSAL.miniapp;
+    },
 };
 /**
  * Bunny keeps its desktop tool vocabulary in the command-line runtime, but the

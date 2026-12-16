@@ -33,10 +33,14 @@ export const isHotUpdateEnabled = () => hotUpdateManager.isEnabled();
 export const setHotUpdateEnabled = (enabled) => hotUpdateManager.setEnabled(enabled);
 
 /** 订阅首屏可见（健康确认）并启动自动检查；由 lifecycle hot-update-auto-check 模块调用 */
-export const startHotUpdateAutoCheck = () => {
+export const startHotUpdateAutoCheck = (options) => {
+    hotUpdateManager.setAutoCheckDisabledPredicate(options?.isAutoUpdateCheckDisabled ?? null);
     onElectronFirstContentVisible(() => hotUpdateManager.handleFirstContentVisible());
     hotUpdateManager.startAutoCheck();
 };
 
-export const stopHotUpdateAutoCheck = () => hotUpdateManager.stopAutoCheck();
+export const stopHotUpdateAutoCheck = () => {
+    hotUpdateManager.setAutoCheckDisabledPredicate(null);
+    hotUpdateManager.stopAutoCheck();
+};
 

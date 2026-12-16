@@ -522,13 +522,16 @@ export function resolveLocalRuntimeDbPath(dataDir) {
 }
 /** Keep in sync with the PRAGMAs in infra/db/client.ts: both connections open the same file. */
 function configureDb(db, isNewDatabaseFile) {
+    db.exec(`
+    PRAGMA busy_timeout = 5000;
+    PRAGMA temp_store = MEMORY;
+  `);
     // Only a file without tables can switch to incremental auto-vacuum. On a database that is
     // already incremental the pragma still takes the write lock, so it runs for new files only.
     if (isNewDatabaseFile)
         db.exec('PRAGMA auto_vacuum = INCREMENTAL;');
     db.exec(`
     PRAGMA journal_mode = WAL;
-    PRAGMA busy_timeout = 5000;
     PRAGMA foreign_keys = ON;
     PRAGMA journal_size_limit = 67108864;
   `);

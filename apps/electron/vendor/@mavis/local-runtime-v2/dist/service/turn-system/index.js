@@ -43,6 +43,7 @@ export { resolveAgentPromptSurface } from '@mavis/harness';
 export { readAdvisorBinding, readAdvisorToolBinding, readSessionAgentExecutionSnapshot, } from '@mavis/harness';
 export { escapeQuotedTags, isFinalResponse } from '@mavis/harness';
 export { WAKE_LINE_CUSTOM_TYPE, isSilentTurn, isUserSourcedWakeReason, renderWakeLine, resolveInputWakeReason, resolveTurnWakeReasons, wakeReasonsAllowSilence, } from '@mavis/harness';
+export { sendToUserCalls } from '@mavis/harness';
 export { assistantReplyProgress, hasVisibleAssistantText, } from '@mavis/harness';
 export { buildLocalRequestPayloadTransform, buildLocalTurnPayloadTransform } from '@mavis/harness';
 export { createFileApiRuntime } from './persistence/file-api-upload.repository.js';

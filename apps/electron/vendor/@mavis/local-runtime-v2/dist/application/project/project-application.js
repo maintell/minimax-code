@@ -161,7 +161,8 @@ export class ProjectApplication {
             ...(workspaceRoots !== undefined ? { workspaceRoots } : {}),
         }));
         // Both events project the committed row only; publishing is best-effort.
-        if (extraDataJson !== undefined) {
+        const metadataKeys = extraDataJson === undefined ? new Set() : metadataPatchKeys(extraDataJson);
+        if (metadataKeys.has('projectIcon')) {
             publishBestEffort(this.options.publishGlobalEvent, {
                 type: 'project.icon_updated',
                 payload: {
@@ -171,7 +172,9 @@ export class ProjectApplication {
                 },
             });
         }
-        if (displayName !== undefined || workspaceRoots !== undefined) {
+        if (displayName !== undefined ||
+            workspaceRoots !== undefined ||
+            metadataKeys.has('boundMiniApp')) {
             this.publishMetadataUpdated(project);
         }
         return mutationResponse(project);
@@ -285,7 +288,7 @@ function projectEventIdentity(project) {
 }
 function projectUpdateFields(req) {
     if (req.archived !== undefined) {
-        throw new AppError(400, 'UNSUPPORTED_PROJECT_UPDATE', 'Only project name, icon and folder updates are supported');
+        throw new AppError(400, 'UNSUPPORTED_PROJECT_UPDATE', 'Only project name, icon, folder and bound Mini App updates are supported');
     }
     const fields = {
         ...(typeof req.displayName === 'string' ? { displayName: req.displayName } : {}),
@@ -293,17 +296,23 @@ function projectUpdateFields(req) {
         ...(Array.isArray(req.workspaceRoots) ? { workspaceRoots: req.workspaceRoots } : {}),
     };
     if (Object.keys(fields).length === 0) {
-        throw new AppError(400, 'PROJECT_UPDATE_REQUIRED', 'Project name, icon or folders are required');
+        throw new AppError(400, 'PROJECT_UPDATE_REQUIRED', 'Project name, icon, folders or bound Mini App are required');
     }
     return fields;
+}
+/** The Service refuses any other patch before this runs, so the keys are committed ones. */
+function metadataPatchKeys(extraDataJson) {
+    return new Set(Object.keys(JSON.parse(extraDataJson)));
 }
 function mutationResponse(project) {
     return { success: true, project: toProjectDetail(project, project.sessionCount) };
 }
 const PROJECT_FAILURE_MAPPINGS = {
     'invalid-project-icon': { status: 400, key: 'INVALID_PROJECT_ICON' },
+    'invalid-project-miniapp': { status: 400, key: 'INVALID_PROJECT_MINIAPP' },
     'invalid-project-name': { status: 400, key: 'INVALID_PROJECT_NAME' },
     'default-project-name': { status: 400, key: 'DEFAULT_PROJECT_NAME_IMMUTABLE' },
+    'default-project-miniapp': { status: 400, key: 'DEFAULT_PROJECT_MINIAPP_FORBIDDEN' },
     'default-project-hidden': { status: 400, key: 'DEFAULT_PROJECT_HIDE_FORBIDDEN' },
     'invalid-project-id': { status: 400, key: 'INVALID_PROJECT_ID' },
     'project-required': { status: 400, key: 'PROJECT_REQUIRED' },

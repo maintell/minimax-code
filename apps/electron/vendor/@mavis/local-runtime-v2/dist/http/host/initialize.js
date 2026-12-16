@@ -7,6 +7,8 @@ import { withEffectiveMiniAppSuggestionConfig } from '../../infra/config/effecti
 import { withEffectivePromptSuggestionConfig } from '../../infra/config/effective-prompt-suggestion.js';
 import { updateLocalConfigFile } from '../../infra/config/update.js';
 import { logger } from '../../infra/logging/logger.js';
+import { ACCOUNT_HOLD_QUERY_TIMEOUT_MS, ACCOUNT_HOLD_STATUS_PATH, initializeAccountHoldService, readAccountHoldStatusAnswer, withAccountHoldPassiveLearning, } from '../../service/account-hold/index.js';
+import { LocalMatrixClient } from '../../service/matrix/index.js';
 import { createSessionClioIdentityPort, LocalEvalReporterFactory, } from '../../service/session-clio/index.js';
 import { createDesktopErrorReporter, createLLMFailureReportHook, } from '../../infra/error-reporting/index.js';
 import { LocalSessionController } from '../../service/session-system/index.js';
@@ -52,6 +54,9 @@ export function createLocalRuntimeHost(options) {
         ...(evalReporterFactory ? { evalReporterFactory } : {}),
         assertSessionMutationAllowed: (operation) => assertConversationUnavailable(`session-controller-${operation}`),
     });
+    const { accountHold, authContextGetter } = composeAccountHold(options, nowMs);
+    // 模型代理回 40321 时本地记下封控，之后 60 秒内的请求在本地判定。
+    const accountHoldAwareFailureHook = withAccountHoldPassiveLearning(llmRequestFailureHook, accountHold);
     const apiHostOptions = copyV2LayoutMigrationReceipt(options, {
         controller,
         messageStore,
@@ -78,6 +83,7 @@ export function createLocalRuntimeHost(options) {
         disableLegacyConversation: options.disableLegacyConversation,
         deferQuestionnaireRecovery: options.deferQuestionnaireRecovery,
         workspaceIndexingEnabled: options.workspaceIndexingEnabled,
+        workspaceEvalTurnCaptures: options.workspaceEvalTurnCaptures,
         composerSendBehavior: options.composerSendBehavior,
         createBackgroundTaskRuntime: options.createBackgroundTaskRuntime,
         runLegacyImCredentialMigration: options.runLegacyImCredentialMigration,
@@ -86,13 +92,15 @@ export function createLocalRuntimeHost(options) {
         startupExecutionPolicy: options.startupExecutionPolicy,
         configGetter,
         modelResolver: options.modelResolver,
-        authContextGetter: options.authContextGetter,
+        authContextGetter,
+        accountHold,
+        accountHoldBashShimDir: options.accountHoldBashShimDir,
         authContextInvalidator: options.authContextInvalidator,
         routingContextGetter: options.routingContextGetter,
         isContextWindowUsageEnabled: options.isContextWindowUsageEnabled,
         fetchImpl: options.fetchImpl,
         errorReporter,
-        llmRequestFailureHook,
+        llmRequestFailureHook: accountHoldAwareFailureHook,
         bashCompletionCorrelation,
         configUpdater,
         hostDiagnosticsProvider: options.hostDiagnosticsProvider,
@@ -141,6 +149,43 @@ export function createLocalRuntimeHost(options) {
         observability,
         ...(evalReporterFactory ? { evalReporterFactory } : {}),
     };
+}
+/**
+ * 封控标记叠加在取登录态的唯一入口上：桌面端、TUI 和 `mcode exec` 都从这里读，
+ * 所以每个判断点拿到的登录态都已经带 `accountHold`。宿主自己不用改。
+ */
+function composeAccountHold(options, nowMs) {
+    const rawAuthContextGetter = options.authContextGetter ?? (() => undefined);
+    // 状态查询的网关客户端在宿主这一层建：account-hold service 不依赖 service/matrix，
+    // 否则两个 service 会互相引用成环。
+    //
+    // 状态查询走宿主注入的 `fetchImpl`：桌面端检测到代理时注入的是走 EnvHttpProxyAgent
+    // 的 fetch（代理地址非法时是拒绝一切的 blocked fetch），不接就会退回 undici 默认
+    // Agent，既不读代理环境变量、也在本该 fail-closed 时带着 token 直连。
+    // 要断言出站 fetch 次数的测试改注入 `accountHoldQueryStatus`，那条路径不发请求。
+    const statusClient = new LocalMatrixClient({
+        authContextGetter: rawAuthContextGetter,
+        ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
+        ...(options.authContextInvalidator
+            ? { authContextInvalidator: options.authContextInvalidator }
+            : {}),
+        ...(options.routingContextGetter ? { routingContextGetter: options.routingContextGetter } : {}),
+    });
+    // 注入 accountHoldQueryStatus 时这个客户端不会被用到：那条路径一次请求都不发。
+    const queryStatus = options.accountHoldQueryStatus ?? gatewayAccountHoldStatusQuery(statusClient);
+    const accountHold = initializeAccountHoldService({
+        authContextGetter: rawAuthContextGetter,
+        queryStatus,
+        ...(nowMs ? { now: nowMs } : {}),
+    });
+    return {
+        accountHold,
+        authContextGetter: options.authContextGetter ? () => accountHold.authContext() : undefined,
+    };
+}
+/** 状态接口查询：读包体，认不出答案就返回 undefined。 */
+function gatewayAccountHoldStatusQuery(client) {
+    return async (signal) => readAccountHoldStatusAnswer(await client.getGatewayJson(ACCOUNT_HOLD_STATUS_PATH, signal, ACCOUNT_HOLD_QUERY_TIMEOUT_MS));
 }
 function resolveHostConfig(options, metricsClient) {
     // Every config this host hands out carries the effective prompt-suggestion

@@ -1,3 +1,4 @@
+import { channelContextFromMessageContext } from '../channel-contracts.js';
 /**
  * Full channel-subsystem assembly for the production owner (MR2).
  *
@@ -11,7 +12,6 @@
  */
 import { imLogger as logger } from '@mavis/shared/local-runtime-logging/im-logger';
 import { initializeOptionalChannelSystem } from '../initialize.js';
-import { channelContextFromMessageContext } from '../interaction/channel-context.js';
 import { buildChannelLegacyHttpSurface, } from '../delivery/legacy-http/surface.js';
 import { wireChannelSubsystem } from './wire.js';
 import { buildHostChannelFacadePort } from './host-facade.js';
@@ -53,6 +53,7 @@ export function assembleChannelSystemOwner(options) {
                 },
             },
             finalReplies: {
+                canAttachQQTaskFiles: (context) => wired.qqConnection?.canAttachTaskFiles(channelContextFromMessageContext(context)) === true,
                 deliver: async (input) => {
                     await wired.channelRunner.deliverReplyFromMessages({
                         ctx: channelContextFromMessageContext(input.channelContext),
@@ -100,6 +101,8 @@ export function assembleChannelSystemOwner(options) {
     };
     return {
         ...owner,
+        // A reply an owner sends after a start waits until the chat clients are back.
+        finalReplies: { ...owner.finalReplies, clientsRestored: wired.channelRestoreReady },
         subsystem: {
             wired,
             hostFacadePort: guardedFacadePort,

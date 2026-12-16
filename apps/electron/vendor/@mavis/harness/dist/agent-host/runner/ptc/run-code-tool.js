@@ -10,7 +10,7 @@ import { programWallClock } from '../../execution/ptc/program-wall-clock.js';
 import { truncateUtf8 } from '../../execution/ptc/return-spill.js';
 import { batchExampleParagraph, hiddenToolsParagraph, longBodyAdviceParagraph, parentDescriptionOf, prepareRunCode, prepareRunCodeWithoutScripts, PROMISE_ALL_SCHEDULING, STORE_HINT, TIMEOUT_MS_EXAMPLE, WALL_CLOCK_HINT, } from '../../execution/ptc/run-code-description.js';
 import { executePtcQuickJs } from './quickjs-executor.js';
-import { projectPtcOuterMedia } from './media-projection.js';
+import { extractChildMedia, mediaDeliverySummary, projectPtcOuterMedia, resolveCuaMediaTargetKey, } from './media-projection.js';
 import { buildOuterText, consoleBlock, guestFailureHint, withReturnSpill, } from './outer-result-text.js';
 import { createPtcProgramTiming, logRunCodeFinished, logRunCodeRejected, writeRunCodeEvent, ptcChildCallStatus, ptcChildOutputFields, ptcRunCodeSource, reportPtcProgramFinished, } from './ptc-observability.js';
 import { mavisRunCodeParagraph, renderPtcToolSdk } from './tool-sdk.js';
@@ -26,7 +26,7 @@ const RunCodeSchema = Type.Object({
     // non-positive ones fall back to the default (resolvePtcWallClock), so a
     // generous number never rejects the whole call.
     timeout_ms: Type.Optional(Type.Number({
-        description: `Wall clock for this program in milliseconds. It is an argument of run_code itself, next to code and description, not a tools.bash argument; e.g. ${TIMEOUT_MS_EXAMPLE} = ${TIMEOUT_MS_EXAMPLE / 60_000} minutes. Default ${PTC_DEFAULT_WALL_CLOCK_MS}; at most ${PTC_MAX_WALL_CLOCK_MS} (larger values use ${PTC_MAX_WALL_CLOCK_MS}). Several run_code calls in one response share one deadline from the first call. A foreground tools.bash call without timeout gets the program's remaining time; a bash timeout is capped by it.`,
+        description: `Wall clock for this program in milliseconds. It is an argument of run_code itself, next to code and description, separate from the timeout_ms of a tools.bash call; e.g. ${TIMEOUT_MS_EXAMPLE} = ${TIMEOUT_MS_EXAMPLE / 60_000} minutes. Default ${PTC_DEFAULT_WALL_CLOCK_MS}; at most ${PTC_MAX_WALL_CLOCK_MS} (larger values use ${PTC_MAX_WALL_CLOCK_MS}). Several run_code calls in one response share one deadline from the first call. A foreground tools.bash call without timeout_ms gets the program's remaining time; a bash timeout_ms is capped by it.`,
     })),
 });
 const RUN_CODE_UNAVAILABLE = 'run_code is available only during an active turn.';
@@ -150,6 +150,7 @@ async function executeRunCode(context, input, signal, options) {
     // In-memory only: failure codes for the log and quotable tool text for the
     // outer failure line. The durable child_error fact keeps just the code.
     const failureByChild = new Map();
+    const cuaTargetByChild = new Map();
     // Aggregate child timing for the finished line; never one line per child.
     const timing = createPtcProgramTiming();
     let uncappedChildren = 0;
@@ -217,6 +218,9 @@ async function executeRunCode(context, input, signal, options) {
                 ...(evidenceSource ? { evidenceSource } : {}),
             }));
             truncationByChild.set(outcome.record.child_tool_call_id, classifyChildTruncation(outcome));
+            const cuaTarget = resolveCuaMediaTargetKey(call.name, call.args, outcome);
+            if (cuaTarget)
+                cuaTargetByChild.set(outcome.record.child_tool_call_id, cuaTarget);
             if (outcome.programmatic?.uncappedOutput === true)
                 uncappedChildren += 1;
             const adapted = adaptChildOutcome(outcome, (event, fields) => writeRunCodeEvent(context, parentToolCallId, event, fields), evidenceSource?.source);
@@ -262,6 +266,7 @@ async function executeRunCode(context, input, signal, options) {
             wallClockMs: allowedMs,
             writeReturnArtifact: options.writeReturnArtifact,
             failureHint: guestFailureHint(result, input.code, descriptors),
+            cuaTargetByChild,
         });
         logRunCodeFinished(context, parentToolCallId, result, {
             verdicts: truncationByChild,
@@ -375,13 +380,18 @@ function adaptChildOutcome(outcome, writeEvent, listedSource) {
             : {}),
         record: outcome.record,
         retainedFacts: outcome.retainedFacts,
+        ...(outcome.taskOutputReads ? { taskOutputReads: outcome.taskOutputReads } : {}),
         ...childControlFields(outcome, projected?.refs),
     };
 }
 /** Host-side media and stop controls; never part of the guest payload. */
 function childControlFields(outcome, refs) {
+    const extracted = outcome.result === undefined ? undefined : extractChildMedia(outcome.result);
     return {
-        ...(outcome.result === undefined ? {} : { media: mediaContent(outcome.result) }),
+        ...(extracted ? { media: extracted.media } : {}),
+        ...(extracted && Object.keys(extracted.notes).length > 0
+            ? { mediaNotes: extracted.notes }
+            : {}),
         ...(refs ? { refs } : {}),
         ...(outcome.terminateAgent ? { terminateAgent: true } : {}),
     };
@@ -496,18 +506,6 @@ function mustStopProgram(outcome) {
         outcome.error?.code === 'PTC_CANCELLED' ||
         outcome.error?.code === 'PTC_ABORTED' ||
         outcome.retainedFacts?.some((fact) => fact.kind === 'plugin_feedback' && fact.phase === 'post_tool_feedback') === true);
-}
-function mediaContent(result) {
-    if (!result || typeof result !== 'object')
-        return [];
-    const content = Reflect.get(result, 'content');
-    if (!Array.isArray(content))
-        return [];
-    return content.flatMap((block) => block &&
-        typeof block === 'object' &&
-        (Reflect.get(block, 'type') === 'image' || Reflect.get(block, 'type') === 'video')
-        ? [block]
-        : []);
 }
 function hostStatusSummary(result, failures = new Map()) {
     const summaries = [
@@ -649,31 +647,6 @@ function supplementalFactSummary(fact, toolNames) {
 function assertNeverPtcFact(value) {
     throw new Error(`Unknown PTC retained fact: ${String(value)}`);
 }
-/**
- * A delivered image is attached right after this text; a line per image only
- * repeats that, and Browser or Computer Use programs attach many. A delivered
- * image that the tool also saved as a file (refs, e.g. an explicit Browser
- * screenshot) gets a line with that path: the tool's own delivery text stays
- * inside the program, and without the path the model invents one when the
- * user asks for the image. The path is printed verbatim like the References
- * line: a JSON-quoted Windows path doubles every backslash, and the model
- * copies the text into <media src>. Like the Browser screenshot's own delivery
- * instruction, the line limits delivery to an explicit user request, so the
- * path does not invite proactive delivery. Unavailable or over-budget media
- * still get a line.
- */
-function mediaDeliverySummary(fact, toolName) {
-    const uris = (fact.refs ?? []).map((ref) => ref.uri);
-    if (fact.status === 'delivered') {
-        if (uris.length === 0)
-            return [];
-        return [
-            `PTC child ${toolName ?? 'unknown-tool'} (${fact.child_tool_call_id}) attached media is saved at ${uris.join(', ')}; it is not shown to the user. Deliver it only if the user explicitly asks to see or receive it; then use that exact path as the <media> src and never construct another path.`,
-        ];
-    }
-    const refs = uris.length > 0 ? ` References: ${uris.join(', ')}` : '';
-    return [`PTC child ${fact.child_tool_call_id} media delivery is ${fact.status}.${refs}`];
-}
 function incompleteChildSummary(call) {
     return `PTC child ${call.tool_name} (${call.child_tool_call_id}) finished with ${call.status}; do not assume its side effect completed.${call.result_ref ? ` Controlled result reference: ${call.result_ref}` : ''}`;
 }
@@ -742,8 +715,8 @@ function modelCapabilities(context) {
 }
 async function runCodeToolResult(result, context, failures, options) {
     const forced = result.details.retained_facts.flatMap((fact) => fact.kind === 'plugin_feedback' && fact.text ? [fact.text] : []);
-    const media = projectPtcOuterMedia(result.media, modelCapabilities(context));
     const toolNames = childToolNames(result);
+    const media = projectPtcOuterMedia(result.media, modelCapabilities(context), options.cuaTargetByChild);
     // Order: host notes, then console output, then the return value.
     const notes = [
         ...hostStatusSummary(result, failures),

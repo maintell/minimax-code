@@ -11,10 +11,20 @@ const STDERR_MAX_BYTES = 64 * 1024;
  */
 export const INVENTORY_FILTER_SLICE_MS = 8;
 export async function appendGitWorkspacePaths(input) {
+    assertValidGitInventoryInput(input);
+    const lstatFn = input.lstatImpl ?? lstat;
+    const gitMetadata = await inspectGitRepositoryMetadata(input.workspaceDir, lstatFn, input.signal);
+    if (gitMetadata === 'absent')
+        return { status: 'not_repository' };
+    return runGitInventoryProcess(input, gitMetadata, lstatFn);
+}
+function assertValidGitInventoryInput(input) {
     input.signal?.throwIfAborted();
     if (!Number.isInteger(input.maxFiles) || input.maxFiles < 0) {
         throw new Error(`invalid_git_inventory_limit:${input.maxFiles}`);
     }
+}
+async function runGitInventoryProcess(input, gitMetadata, lstatFn) {
     const child = spawn('git', ['-c', 'core.quotepath=false', 'ls-files', '--cached', '--others', '--exclude-standard', '-z'], {
         cwd: input.workspaceDir,
         env: cleanGitEnv(),
@@ -101,22 +111,70 @@ export async function appendGitWorkspacePaths(input) {
         return { status: 'limit_exceeded' };
     if (outcome.code === 0)
         return { status: 'complete' };
-    return resolveGitFailure(input.workspaceDir, outcome, Buffer.concat(stderrChunks, stderrBytes));
+    return resolveGitFailure({
+        workspaceDir: input.workspaceDir,
+        gitMetadata,
+        outcome,
+        stderr: Buffer.concat(stderrChunks, stderrBytes),
+        lstatFn,
+    });
 }
-async function hasGitMetadata(workspaceDir) {
+function errorCodeOf(error) {
+    if (error instanceof Error && 'code' in error && typeof error.code === 'string') {
+        return error.code;
+    }
+    return undefined;
+}
+async function probeGitEntry(dir, lstatFn) {
     try {
-        await lstat(path.join(workspaceDir, '.git'));
+        await lstatFn(path.join(dir, '.git'));
+        return 'found';
+    }
+    catch (error) {
+        const code = errorCodeOf(error);
+        if (code === 'ENOENT' || code === 'ENOTDIR')
+            return 'missing';
+        // Degrade to spawning git on any unexpected stat failure (ELOOP, ENAMETOOLONG,
+        // EIO, EACCES, EPERM) so ancestor probe errors never turn a scan into a hard reject.
+        return 'unreadable';
+    }
+}
+async function inspectGitRepositoryMetadata(workspaceDir, lstatFn, signal) {
+    let current = path.resolve(workspaceDir);
+    for (;;) {
+        signal?.throwIfAborted();
+        const probe = await probeGitEntry(current, lstatFn);
+        if (probe === 'found')
+            return 'present';
+        if (probe === 'unreadable')
+            return 'unknown';
+        const parent = path.dirname(current);
+        if (parent === current)
+            return 'absent';
+        current = parent;
+    }
+}
+async function hasGitMetadata(workspaceDir, lstatFn) {
+    try {
+        await lstatFn(path.join(workspaceDir, '.git'));
         return true;
     }
     catch (error) {
-        if (error instanceof Error && 'code' in error && error.code === 'ENOENT')
+        const code = errorCodeOf(error);
+        if (code === 'ENOENT' || code === 'ENOTDIR')
             return false;
-        throw error;
+        return true;
     }
 }
-async function resolveGitFailure(workspaceDir, outcome, stderr) {
+function isSpawnEnoent(error) {
+    return Boolean(error && 'code' in error && error.code === 'ENOENT');
+}
+async function resolveGitFailure(input) {
+    const { workspaceDir, gitMetadata, outcome, stderr, lstatFn } = input;
     const stderrText = stderr.toString('utf8').trim();
-    if (!(await hasGitMetadata(workspaceDir)) && stderrText.includes('not a git repository')) {
+    if (!(await hasGitMetadata(workspaceDir, lstatFn)) &&
+        (stderrText.includes('not a git repository') ||
+            (gitMetadata === 'unknown' && isSpawnEnoent(outcome.error)))) {
         return { status: 'not_repository' };
     }
     return {

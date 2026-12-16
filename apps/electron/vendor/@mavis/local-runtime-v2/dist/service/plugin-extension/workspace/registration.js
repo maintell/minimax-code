@@ -1,7 +1,7 @@
-import { ABOVE_PROMPT_SITE, commandNameKey, isHostOnlySite, isUiRenderSite, UI_RENDER_EVENT, UI_RENDER_MATCHER_FIELDS, } from '@mavis/shared/plugin-extension';
+import { ABOVE_PROMPT_RENDER_OPTION_FIELDS, ABOVE_PROMPT_SITE, commandNameKey, isHostOnlySite, isUiRenderSite, UI_RENDER_EVENT, UI_RENDER_MATCHER_FIELDS, } from '@mavis/shared/plugin-extension';
 import { createExtensionDiagnostic, } from '../sdk/diagnostics.js';
 import { isObserveEventName, observeEventSpec, } from '../sdk/contracts/events.js';
-import { diagnosticAt, isFunctionWithBody, isInlineFunction, literalString, propertyNameText, unwrapExpression, } from './syntax.js';
+import { diagnosticAt, isFunctionWithBody, isInlineFunction, literalBoolean, literalString, propertyNameText, unwrapExpression, } from './syntax.js';
 /**
  * Reads `register(on)` in the entry module: every `on()` call directly at the top level of its
  * body, with literal slot and matcher (one.md §4 写法规则, three.md §2.2 entries / `hooks:`).
@@ -183,7 +183,11 @@ class RegistrationReader {
         const drawn = this.uiRenderSites();
         const base = UI_RENDER_MATCHER_FIELDS.map((field) => field.name);
         const extra = [...new Set(drawn.flatMap((spec) => spec.matcherFields.map((f) => f.name)))];
-        const matcher = this.readMatcher(node, { fields: [...base, ...extra], required: base });
+        const matcher = this.readMatcher(node, {
+            fields: [...base, ...extra, ...ABOVE_PROMPT_RENDER_OPTION_FIELDS],
+            required: base,
+            booleanFields: ABOVE_PROMPT_RENDER_OPTION_FIELDS,
+        });
         if (!matcher || matcher.site === undefined)
             return undefined;
         const site = this.siteTable.get(matcher.site);
@@ -211,9 +215,16 @@ class RegistrationReader {
         this.report('EXTENSION_DUPLICATE_ENTRY', node, `second ${UI_RENDER_EVENT} for ${target}`);
         return false;
     }
-    /** The `ui.render` matcher names exactly the fields of its site: required present, no others. */
+    /**
+     * The `ui.render` matcher names exactly the fields of its site: required present, no others. Only
+     * `above-prompt` takes the render options.
+     */
     fitsSiteMatcher(site, matcher, node) {
-        const allowed = new Set(['site', ...site.matcherFields.map((field) => field.name)]);
+        const allowed = new Set([
+            'site',
+            ...site.matcherFields.map((field) => field.name),
+            ...(site.slot === ABOVE_PROMPT_SITE ? ABOVE_PROMPT_RENDER_OPTION_FIELDS : []),
+        ]);
         const unexpected = Object.keys(matcher).filter((name) => !allowed.has(name));
         const missing = site.matcherFields
             .filter((field) => field.required && matcher[field.name] === undefined)
@@ -350,6 +361,15 @@ class RegistrationReader {
         if (name === undefined || !shape.fields.includes(name) || Object.hasOwn(matcher, name)) {
             this.report('EXTENSION_MATCHER_INVALID', property.name, `unexpected matcher key ${property.name.getText(this.sourceFile)}`);
             return false;
+        }
+        if (shape.booleanFields?.includes(name)) {
+            const flag = literalBoolean(t, property.initializer);
+            if (flag === undefined) {
+                this.report('EXTENSION_MATCHER_INVALID', property.initializer, `"${name}" must be a boolean literal`);
+                return false;
+            }
+            matcher[name] = String(flag);
+            return true;
         }
         const literal = literalString(t, property.initializer);
         if (literal === undefined) {

@@ -95,9 +95,17 @@ export function createV1WorkspaceIndexingWorker(api) {
     return {
         prepareSessionStart: (input) => api.workspaceIndexingService.prepareSessionStart(input),
         captureRevisionAfterTurn: (input) => api.workspaceIndexingService.captureRevisionIfChanged(input),
+        // Absent on other builds, so the V2 owner returns before reading the Session.
+        ...(api.workspaceIndexingService?.evalTurnCapturesEnabled
+            ? { captureEvalTurn: (input) => api.workspaceIndexingService.captureEvalTurn(input) }
+            : {}),
         prewarm: async (workspaceDir) => {
             await api.workspaceIndexingService.prewarmWorkspace(workspaceDir);
         },
+        holdTurn: async ({ workspaceDir, turnKey }) => {
+            await api.workspaceIndexingService.holdWorkspaceTurn(workspaceDir, turnKey);
+        },
+        releaseTurn: (turnKey) => api.workspaceIndexingService.releaseWorkspaceTurn(turnKey),
         closePrewarm: () => api.workspaceIndexingService.closeWorkspacePrewarm(),
         listSnapshotSessions: (options) => api.workspaceIndexingService.listSnapshotSessions(options),
         reclaimSessionSnapshot: (sessionId, check) => api.workspaceIndexingService.reclaimSessionSnapshot(sessionId, check),

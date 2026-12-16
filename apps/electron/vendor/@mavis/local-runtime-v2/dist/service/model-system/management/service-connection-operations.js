@@ -126,6 +126,6 @@ function assertNonKeyProviderSelectable(context, providerKey, provider, modelId)
         assertModelAccessSelectable(context.deps.modelAccess, providerKey, provider, modelId);
         return true;
     }
-    return customProviderKind(provider) === 'oauth';
+    return customProviderKind(provider, providerKey) === 'oauth';
 }
 //# sourceMappingURL=service-connection-operations.js.map

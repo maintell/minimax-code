@@ -110,6 +110,15 @@ export const EXPECTED_TABLES = {
         'enabled',
         'updated_at_ms',
     ],
+    local_runtime_plugin_miniapp_grant: [
+        'account_id',
+        'plugin_id',
+        'plugin_source',
+        'permission',
+        'resource',
+        'decision',
+        'updated_at_ms',
+    ],
     extension_preview_consents: ['session_id', 'plugin_id', 'bound_digest', 'updated_at_ms'],
     local_runtime_session_file_syncs: [
         'session_id',

@@ -11,6 +11,7 @@ export const GLOBAL_EVENT_TYPES = [
     'project.metadata_updated',
     'sidebar.changed',
     'ui.request',
+    'ui.request.cancelled',
     'session.created',
     'session.visibility_updated',
     'session.deleted',

@@ -8,12 +8,7 @@ import { writeWorkspaceArchive, } from '../scan/workspace-archive-writer.js';
 export async function createWorkspaceCapture(input) {
     input.signal?.throwIfAborted();
     validateCaptureChain(input);
-    const paths = resolveWorkspaceIndexingPaths({
-        dataDir: input.dataDir,
-        workspaceId: input.scan.workspaceId,
-        sessionId: input.sessionId,
-        revisionId: input.revisionId,
-    });
+    const paths = resolveCapturePaths(input);
     const entries = input.scan.files.map(toManifestEntry);
     const changeSet = diffWorkspaceEntries(input.previousManifest?.entries ?? [], entries);
     const includedPaths = input.kind === 'initial'
@@ -56,6 +51,8 @@ export async function createWorkspaceCapture(input) {
                 sha256: archive.sha256,
                 sizeBytes: archive.sizeBytes,
             },
+            // Undefined on indexing captures, so their manifest JSON is unchanged.
+            eval: input.eval,
         };
         await chmod(temporaryArchivePath, 0o600);
         await writeFile(temporaryManifestPath, `${JSON.stringify(manifest, null, 2)}\n`, {
@@ -81,6 +78,22 @@ export async function createWorkspaceCapture(input) {
         await rm(temporaryDir, { recursive: true, force: true });
         throw error;
     }
+}
+function resolveCapturePaths(input) {
+    if (!input.captureDir) {
+        return resolveWorkspaceIndexingPaths({
+            dataDir: input.dataDir,
+            workspaceId: input.scan.workspaceId,
+            sessionId: input.sessionId,
+            revisionId: input.revisionId,
+        });
+    }
+    return {
+        sessionCapturesRoot: path.dirname(input.captureDir),
+        captureDir: input.captureDir,
+        archivePath: path.join(input.captureDir, 'workspace.zip'),
+        manifestPath: path.join(input.captureDir, 'manifest.json'),
+    };
 }
 async function renameWithRetry(sourcePath, targetPath, publish, maxRetries = 3) {
     for (let attempt = 0;; attempt += 1) {

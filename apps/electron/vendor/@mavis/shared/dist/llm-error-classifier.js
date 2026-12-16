@@ -23,7 +23,7 @@
  */
 import { byokProviderErrorDetail } from './byok-error-attribution.js';
 import { classifyLocalResourceError, } from './local-resource-errors.js';
-import { USER_SEND_RESTRICTED_ERROR_CODE } from './platform-error-codes.js';
+import { ACCOUNT_ON_HOLD_ERROR_CODE, USER_SEND_RESTRICTED_ERROR_CODE, } from './platform-error-codes.js';
 export const LLM_ERROR_REASONS = [
     'abort',
     'timeout',
@@ -50,6 +50,7 @@ export const LLM_RETRY_REASONS = [
     'rate_limited',
     'tpm_rate_limited',
     'overloaded',
+    'server_error',
 ];
 /** A retry caused by the connection itself (no answer or a broken transport), not by the provider's verdict. */
 export function isLLMTransportRetryReason(reason) {
@@ -88,16 +89,14 @@ export function isLLMProviderRefusalMessage(message) {
     return (detail !== undefined && PROVIDER_REFUSAL_MESSAGE_RES.some((pattern) => pattern.test(detail)));
 }
 /**
- * pi-ai's Messages stream completeness guard for a provider stream that ended
- * without a non-empty `stop_reason`: the upstream truncated the answer. Only this
- * wording matches, whatever provider prefix precedes it; the `without
- * message_start` / `before message_stop` guards keep their own classification.
- * The diagnostics after it are event counts and timings, so they must never feed
- * the numeric status/code heuristics.
+ * pi-ai's Messages stream completeness guards for a provider stream truncated
+ * before completing the protocol (`without message_start`, `before message_stop`,
+ * or `without stop_reason`). The diagnostics after them are event counts and
+ * timings, so they must never feed the numeric status/code heuristics.
  */
-const MISSING_STOP_REASON_MESSAGE_RE = /\bstream ended without stop_reason\b/;
+const INCOMPLETE_STREAM_GUARD_MESSAGE_RE = /\bstream ended (?:without (?:stop_reason|message_start)|before message_stop)\b/;
 function isLLMIncompleteStreamMessage(message) {
-    return typeof message === 'string' && MISSING_STOP_REASON_MESSAGE_RE.test(message);
+    return typeof message === 'string' && INCOMPLETE_STREAM_GUARD_MESSAGE_RE.test(message);
 }
 const EMPTY_FACTS = () => ({
     explicitAbort: false,
@@ -107,6 +106,12 @@ const EMPTY_FACTS = () => ({
 const SAFE_NETWORK_CODES = new Set([
     'ECONNREFUSED',
     'ECONNRESET',
+    'EPIPE',
+    'EAI_AGAIN',
+    'ENETUNREACH',
+    'EHOSTUNREACH',
+    'ENETDOWN',
+    'EADDRNOTAVAIL',
     'UND_ERR_SOCKET',
     'ERR_STREAM_PREMATURE_CLOSE',
     'ENOTFOUND',
@@ -123,6 +128,10 @@ const SAFE_NETWORK_CODES = new Set([
     'ERR_ADDRESS_UNREACHABLE',
     'ERR_PROXY_CONNECTION_FAILED',
     'ERR_HTTP2_PROTOCOL_ERROR',
+    'ERR_HTTP2_STREAM_ERROR',
+    'NGHTTP2_INTERNAL_ERROR',
+    'NGHTTP2_REFUSED_STREAM',
+    'NGHTTP2_CANCEL',
     // Retry this record-integrity failure, not arbitrary TLS/certificate errors.
     'ERR_SSL_BAD_RECORD_MAC_ALERT',
     'ERR_TIMED_OUT',
@@ -134,17 +143,15 @@ const SAFE_NETWORK_CODES = new Set([
 const CONNECTION_ERROR_MESSAGE_RE = /Connection error\.?/i;
 const ABORT_MESSAGE_RE = /\babort(?:ed|ing)?\b/i;
 const TRANSIENT_TIMEOUT_MESSAGE_RE = /\b(?:timed?\s*out|timeout|ETIMEDOUT|ESOCKETTIMEDOUT|ECONNABORTED|UND_ERR_(?:CONNECT|HEADERS|BODY)_TIMEOUT)\b/i;
-const TRANSIENT_NETWORK_MESSAGE_RE = /\b(?:ECONNREFUSED|ECONNRESET|ENOTFOUND|fetch failed|network)\b/i;
-const SAFE_TRANSPORT_NETWORK_MESSAGE_RE = /\b(?:ECONNREFUSED|ECONNRESET|ENOTFOUND|fetch failed)\b/i;
-const CHROMIUM_NETWORK_MESSAGE_RE = /\bnet::ERR_(?:CONNECTION_(?:RESET|CLOSED|REFUSED)|NETWORK_IO_SUSPENDED|NETWORK_CHANGED|NAME_NOT_RESOLVED|INTERNET_DISCONNECTED|ADDRESS_UNREACHABLE|PROXY_CONNECTION_FAILED|HTTP2_PROTOCOL_ERROR|SSL_BAD_RECORD_MAC_ALERT)\b/i;
+const TRANSIENT_NETWORK_MESSAGE_RE = /\b(?:ECONNREFUSED|ECONNRESET|EPIPE|ENOTFOUND|EAI_AGAIN|ENETUNREACH|EHOSTUNREACH|ENETDOWN|EADDRNOTAVAIL|fetch failed|network(?:_error)?)\b/i;
+const SAFE_TRANSPORT_NETWORK_MESSAGE_RE = /\b(?:ECONNREFUSED|ECONNRESET|EPIPE|ENOTFOUND|EAI_AGAIN|ENETUNREACH|EHOSTUNREACH|ENETDOWN|EADDRNOTAVAIL|fetch failed)\b/i;
+const CHROMIUM_NETWORK_MESSAGE_RE = /\bnet::ERR_(?:CONNECTION_(?:RESET|CLOSED|REFUSED)|NETWORK_IO_SUSPENDED|NETWORK_CHANGED|NAME_NOT_RESOLVED|INTERNET_DISCONNECTED|ADDRESS_UNREACHABLE|PROXY_CONNECTION_FAILED|HTTP2_(?:PROTOCOL|STREAM)_ERROR|SSL_BAD_RECORD_MAC_ALERT)\b/i;
 const CHROMIUM_TIMEOUT_MESSAGE_RE = /\bnet::ERR_(?:TIMED_OUT|CONNECTION_TIMED_OUT)\b/i;
-// Stable transport codes and premature-EOF diagnostics emitted by our Pi
-// providers. The provider-name prefix varies, so only the fixed EOF phrase is
-// matched. Do not treat bare "terminated" or arbitrary "closed" as network
-// failures: those can also describe cancellation or application errors. The
-// Messages `without message_start` / `before message_stop` guards keep their
-// own (unclassified) handling, like `without stop_reason` above.
-const STREAM_DISCONNECT_MESSAGE_RE = /\b(?:UND_ERR_SOCKET|ERR_STREAM_PREMATURE_CLOSE|socket hang up)\b|\bstream ended without any message events\b|\bStream ended without (?:a finish reason|finish_reason)\b|\bWebSocket stream closed before response\.completed\b/i;
+// Stable transport codes and premature-EOF diagnostics emitted by providers and HTTP/2 stacks.
+// Do not treat bare "terminated" or arbitrary "closed" as network failures.
+const STREAM_DISCONNECT_MESSAGE_RE = /\b(?:UND_ERR_SOCKET|ERR_STREAM_PREMATURE_CLOSE|socket hang up|NGHTTP2_(?:INTERNAL_ERROR|REFUSED_STREAM|CANCEL)|HTTP2(?:StreamReset|RefusedStream))\b|\bstream ended without any message events\b|\bStream ended without (?:a finish reason|finish_reason)\b|\bstream closed before a (?:finish_reason|terminal response event)\b|\bCodex stream ended before terminal completion event\b|\bWebSocket stream closed before response\.completed\b|\bhttp2 request did not get a response\b|\bupstream connect error or disconnect\/reset before headers\b|\bother side closed\b|\bunexpected end of file\b|\bProvider finish_reason:\s*network_error\b/i;
+const LLM_OVERLOADED_MESSAGE_RE = /\b529\b|cluster\s+overload|\boverloaded_error\b|\bserver_is_overloaded\b|\boverloaded\b/i;
+const LLM_TRANSIENT_SERVER_ERROR_TYPE_RE = /["'](?:type|code)["']\s*:\s*["'](?:api_error|server_error|internal_error|internal_server_error|service_unavailable|slow_down)["']|\b(?:ServiceUnavailableException|InternalServerException|ModelStreamErrorException)\b/i;
 /**
  * Provider rejected the request for carrying too many images, e.g.
  * `Too many images in request: 31 > 30` (#425) or Hunyuan's
@@ -275,6 +282,7 @@ const RECOVERABLE_STREAM_INTERRUPTION_SIGNALS = [
     'stream_socket_closed',
     'network',
     'incomplete_stream',
+    'overloaded',
 ];
 /** 出现任一即视为确定性拒绝，断流恢复必须让位（额度/参数/大小/上下文/安全）。 */
 const DETERMINISTIC_STREAM_RECOVERY_SIGNALS = [
@@ -284,6 +292,7 @@ const DETERMINISTIC_STREAM_RECOVERY_SIGNALS = [
     'refusal',
     'image_limit',
     'invalid_request',
+    'invalid_argument',
     'request_too_large',
     'context_overflow',
 ];
@@ -353,17 +362,7 @@ export function normalizeLLMError(input) {
         // `type` such as `invalid_request_error`; check the raw text for the two
         // deterministic-rejection signals as well.
         if (visibleMessage && visibleMessage !== message) {
-            const boundedVisible = sanitizeMessage(visibleMessage);
-            if (LLM_IMAGE_LIMIT_MESSAGE_RE.test(boundedVisible))
-                signals.add('image_limit');
-            if (LLM_INVALID_REQUEST_MESSAGE_RE.test(boundedVisible))
-                signals.add('invalid_request');
-            if (LLM_INVALID_ARGUMENT_MESSAGE_RE.test(boundedVisible))
-                signals.add('invalid_argument');
-            if (isLLMRequestTooLargeMessage(boundedVisible))
-                signals.add('request_too_large');
-            if (isLLMContextOverflowMessage(boundedVisible))
-                signals.add('context_overflow');
+            applyRawEnvelopeSignals(sanitizeMessage(visibleMessage), facts, signals);
         }
         applyNumericSignals(facts, signals);
         return { facts, ...(message ? { sanitizedMessage: message } : {}) };
@@ -486,33 +485,17 @@ export function isLLMDeterministicRequestRejection(normalized) {
  * abort 与确定性拒绝（鉴权、额度、请求/上下文超限、参数、安全拒绝）优先级更高，
  * 一律不恢复；普通 unknown 50113 不带任何证据时保持 fail closed。
  */
-const TRANSIENT_GATEWAY_HTTP_STATUSES = new Set([502, 503, 504]);
 export function isLLMRecoverableStreamInterruption(normalized) {
     const { facts } = normalized;
+    const status = effectiveHttpStatus(facts);
+    const transientStatus = status === 408 || status === 529;
     const transient = facts.timeout ||
+        transientStatus ||
         RECOVERABLE_STREAM_INTERRUPTION_SIGNALS.some((signal) => facts.signals.has(signal));
     if (!transient)
         return false;
     // abort 与用户取消优先级最高。
     if (facts.explicitAbort)
-        return false;
-    return !isLLMDeterministicStreamRefusal(normalized);
-}
-/**
- * 首包输出前的网关瞬时错误（HTTP 502 / 503 / 504，例如 ALB 切流或网关重启）：
- * 请求尚未产生任何输出，opt-in 宿主可按 `server_error` 共享重试预算退避重发。
- *
- * HTTP 500 不在此列（可能是请求触发的确定性服务端异常）；abort、本地资源耗尽、命名参数拒绝
- * 与确定性拒绝（鉴权、额度/余额、超窗、请求过大、安全拒绝）一律优先否决。
- */
-export function isLLMTransientGatewayError(normalized) {
-    const { facts } = normalized;
-    if (facts.explicitAbort || facts.localResource !== undefined)
-        return false;
-    const status = effectiveHttpStatus(facts);
-    if (status === undefined || !TRANSIENT_GATEWAY_HTTP_STATUSES.has(status))
-        return false;
-    if (isLLMDeterministicRequestRejection(normalized))
         return false;
     return !isLLMDeterministicStreamRefusal(normalized);
 }
@@ -609,6 +592,8 @@ export function toLLMMetricErrorKind(facts) {
                 return 'overloaded';
         }
         const status = effectiveHttpStatus(facts);
+        if (status === 408)
+            return 'timeout';
         if (status === 429)
             return 'rate_limited';
         if (status === 401 || status === 403)
@@ -617,12 +602,13 @@ export function toLLMMetricErrorKind(facts) {
             return 'not_found';
         if (status !== undefined && status >= 400 && status < 500)
             return 'bad_request';
-        if (status === 529)
+        if (status === 529 || facts.signals.has('overloaded'))
             return 'overloaded';
         if (facts.signals.has('network'))
             return 'network';
-        if (status !== undefined && status >= 500)
+        if ((status !== undefined && status >= 500) || facts.signals.has('server_error')) {
             return 'server_error';
+        }
         return 'unknown';
     }
     catch {
@@ -637,17 +623,11 @@ export function toLLMFailureErrorKind(facts) {
     const kind = toLLMMetricErrorKind(facts);
     return kind !== 'abort' && facts.localResource ? facts.localResource : kind;
 }
-/**
- * Strict transport-retry policy shared by all hosts that opt into framework retry.
- *
- * Product quota, credits, auth and explicit cancellation always win over an outer
- * transient-looking HTTP status. Only the bounded allowlist below is retryable;
- * generic 5xx and unknown failures deliberately fail closed.
- */
-export function toLLMRetryDecision(normalized) {
+/** True when business limits, cancellation, local disk exhaustion or deterministic request rejections forbid retrying. */
+function isNonRetryableBusinessOrDeterministic(normalized, metricKind) {
     const { facts } = normalized;
-    const metricKind = toLLMMetricErrorKind(facts);
     if (facts.explicitAbort ||
+        facts.localResource === 'local_disk_full' ||
         facts.signals.has('usage_limit') ||
         facts.signals.has('credits_exhausted') ||
         facts.signals.has('content_filter') ||
@@ -656,6 +636,27 @@ export function toLLMRetryDecision(normalized) {
         metricKind === 'usage_limit' ||
         metricKind === 'credits_exhausted' ||
         metricKind === 'auth') {
+        return true;
+    }
+    if (facts.existingProtocolCode === LLM_ERROR_CODES.LLM_MIGRATION_ERROR ||
+        facts.existingProtocolCode === USER_SEND_RESTRICTED_ERROR_CODE) {
+        return true;
+    }
+    return isLLMDeterministicRequestRejection(normalized);
+}
+/**
+ * Shared retry policy across hosts that opt into framework retry.
+ *
+ * Product quota, credits, auth, safety refusals, deterministic request rejections
+ * and explicit cancellation always win over an outer transient-looking HTTP status.
+ * Timeouts (including 408), network/incomplete-stream disconnects, 409/429 throttles,
+ * 529/overloaded errors and non-deterministic 5xx/server_error responses are retryable;
+ * client 4xx rejections and un-evidenced unknown failures fail closed.
+ */
+export function toLLMRetryDecision(normalized) {
+    const { facts } = normalized;
+    const metricKind = toLLMMetricErrorKind(facts);
+    if (isNonRetryableBusinessOrDeterministic(normalized, metricKind)) {
         return { retryable: false, reason: metricKind };
     }
     const status = effectiveHttpStatus(facts);
@@ -664,10 +665,13 @@ export function toLLMRetryDecision(normalized) {
         status === 403) {
         return { retryable: false, reason: 'auth' };
     }
-    if (facts.timeout)
+    if (facts.timeout || status === 408)
         return { retryable: true, reason: 'timeout' };
-    if (facts.signals.has('network'))
+    if (facts.signals.has('network') ||
+        facts.signals.has('incomplete_stream') ||
+        facts.signals.has('stream_socket_closed')) {
         return { retryable: true, reason: 'network' };
+    }
     switch (facts.existingProtocolCode) {
         case LLM_ERROR_CODES.LLM_RATE_LIMITED:
             return { retryable: true, reason: 'rate_limited' };
@@ -676,14 +680,23 @@ export function toLLMRetryDecision(normalized) {
         case LLM_ERROR_CODES.LLM_CLUSTER_OVERLOADED:
             return { retryable: true, reason: 'overloaded' };
     }
+    if (status === 409)
+        return { retryable: true, reason: 'rate_limited' };
     if (status === 429) {
         return {
             retryable: true,
             reason: facts.signals.has('tpm_rate_limit') ? 'tpm_rate_limited' : 'rate_limited',
         };
     }
-    if (status === 529)
+    if (status !== undefined && status >= 400 && status < 500) {
+        return { retryable: false, reason: metricKind };
+    }
+    if (status === 529 || facts.signals.has('overloaded')) {
         return { retryable: true, reason: 'overloaded' };
+    }
+    if ((status !== undefined && status >= 500) || facts.signals.has('server_error')) {
+        return { retryable: true, reason: 'server_error' };
+    }
     return { retryable: false, reason: metricKind };
 }
 export function toLLMProtocolClassification(normalized) {
@@ -703,16 +716,15 @@ export function toLLMProtocolClassification(normalized) {
         else if (httpStatus === 429 && facts.signals.has('tpm_rate_limit')) {
             code = LLM_ERROR_CODES.LLM_TPM_RATE_LIMITED;
         }
-        else if (httpStatus === 529) {
+        else if (httpStatus === 529 || facts.signals.has('overloaded')) {
             code = LLM_ERROR_CODES.LLM_CLUSTER_OVERLOADED;
         }
         else if (httpStatus !== undefined) {
             code = mapUpstreamHttpError(httpStatus);
         }
-        else if (facts.timeout) {
-            code = LLM_ERROR_CODES.LLM_UPSTREAM_ERROR;
-        }
-        else if (facts.signals.has('incomplete_stream')) {
+        else if (facts.timeout ||
+            facts.signals.has('incomplete_stream') ||
+            facts.signals.has('server_error')) {
             code = LLM_ERROR_CODES.LLM_UPSTREAM_ERROR;
         }
         return code === undefined
@@ -837,8 +849,11 @@ function extractLegacyMessageFacts(message) {
 }
 function applyNumericSignals(facts, signals) {
     const httpStatus = effectiveHttpStatus(facts);
-    if (facts.upstreamStatusCode === 1400010161 ||
-        facts.providerMessageCode === 1008 ||
+    if ((facts.upstreamStatusCode !== undefined &&
+        UPSTREAM_STATUS_CODE_MAP[facts.upstreamStatusCode] ===
+            LLM_ERROR_CODES.LLM_CREDITS_EXHAUSTED) ||
+        (facts.providerMessageCode !== undefined &&
+            MINIMAX_CREDITS_EXHAUSTED_PROVIDER_MESSAGE_CODE_SET.has(facts.providerMessageCode)) ||
         httpStatus === 402)
         signals.add('credits_exhausted');
     if (isLLMUsageLimitUpstreamStatusCode(facts.upstreamStatusCode))
@@ -860,14 +875,19 @@ function applyMessageSignals(message, facts, signals) {
         facts.explicitAbort = true;
     if (/\b429\b/u.test(message) || /rate[_\s-]?limit(?:ed)?/i.test(message))
         facts.httpStatus ??= 429;
-    if (/\b529\b/u.test(message) || /cluster\s+overload/i.test(message))
+    if (LLM_OVERLOADED_MESSAGE_RE.test(message)) {
         facts.httpStatus ??= 529;
+        signals.add('overloaded');
+    }
+    if (LLM_TRANSIENT_SERVER_ERROR_TYPE_RE.test(message)) {
+        signals.add('server_error');
+    }
     if (/\b(?:2045|2046|2047|1039|1041)\b/u.test(message))
         signals.add('tpm_rate_limit');
     if (LLM_USAGE_LIMIT_UPSTREAM_STATUS_CODE_RE.test(message) ||
         /usage[_\s-](?:limit[_\s-])?(?:reached|exceeded|not[_\s-]included)/i.test(message))
         signals.add('usage_limit');
-    if (/\b(?:1400010161|1008)\b/u.test(message) ||
+    if (LLM_CREDITS_EXHAUSTED_NUMERIC_CODE_RE.test(message) ||
         /credits?\s+exhausted|insufficient\s+balance/i.test(message))
         signals.add('credits_exhausted');
     if (ABORT_MESSAGE_RE.test(message) ||
@@ -898,6 +918,25 @@ function applyMessageSignals(message, facts, signals) {
     const hasStructuredError = facts.existingProtocolCode !== undefined || effectiveHttpStatus(facts) !== undefined;
     if (!hasStructuredError && /\b(content.?filter|content.?policy|safety|blocked)\b/i.test(message))
         signals.add('content_filter');
+}
+function applyRawEnvelopeSignals(boundedVisible, facts, signals) {
+    if (LLM_IMAGE_LIMIT_MESSAGE_RE.test(boundedVisible))
+        signals.add('image_limit');
+    if (LLM_INVALID_REQUEST_MESSAGE_RE.test(boundedVisible))
+        signals.add('invalid_request');
+    if (LLM_INVALID_ARGUMENT_MESSAGE_RE.test(boundedVisible))
+        signals.add('invalid_argument');
+    if (isLLMRequestTooLargeMessage(boundedVisible))
+        signals.add('request_too_large');
+    if (isLLMContextOverflowMessage(boundedVisible))
+        signals.add('context_overflow');
+    if (LLM_OVERLOADED_MESSAGE_RE.test(boundedVisible)) {
+        facts.httpStatus ??= 529;
+        signals.add('overloaded');
+    }
+    if (LLM_TRANSIENT_SERVER_ERROR_TYPE_RE.test(boundedVisible)) {
+        signals.add('server_error');
+    }
 }
 export function classifyFinishStepError(input) {
     const { finishReason, statusCode, errorMessage } = input;
@@ -1083,6 +1122,7 @@ export const LLM_ERROR_STATUS_CODES = {
 export const LLM_ERROR_CODES = LLM_ERROR_STATUS_CODES;
 function isClassifiedErrorStatusCode(code) {
     return (code === USER_SEND_RESTRICTED_ERROR_CODE ||
+        code === ACCOUNT_ON_HOLD_ERROR_CODE ||
         Object.values(LLM_ERROR_CODES).includes(code));
 }
 export const LLM_TPM_RATE_LIMIT_MESSAGE_CODES = [2045, 2046, 2047, 1039, 1041];
@@ -1094,6 +1134,9 @@ export function isLLMTpmRateLimitMessage(message) {
  * 上游 MiniMax / OpenAI 风格 provider 的 status_code → daemon ErrorCode 映射。
  * 数值跟 daemon `local-proxy-handler.ts::UPSTREAM_CODE_MAP` 同源。
  */
+/** MiniMax Open Platform provider message codes indicating exhausted balance (e.g. `insufficient balance (1008)`). */
+export const MINIMAX_CREDITS_EXHAUSTED_PROVIDER_MESSAGE_CODES = [1008];
+const MINIMAX_CREDITS_EXHAUSTED_PROVIDER_MESSAGE_CODE_SET = new Set(MINIMAX_CREDITS_EXHAUSTED_PROVIDER_MESSAGE_CODES);
 export const UPSTREAM_STATUS_CODE_MAP = {
     // MiniMax internal status: 余额不足 → 50110
     1400010161: LLM_ERROR_CODES.LLM_CREDITS_EXHAUSTED,
@@ -1102,6 +1145,50 @@ export const UPSTREAM_STATUS_CODE_MAP = {
     // Token Plan 已达限且积分自动消耗关闭 → 42212
     2067: LLM_ERROR_CODES.USAGE_LIMIT_EXCEEDED,
 };
+function upstreamStatusCodesForTarget(target) {
+    return Object.entries(UPSTREAM_STATUS_CODE_MAP)
+        .filter(([, mapped]) => mapped === target)
+        .map(([code]) => code);
+}
+const MINIMAX_CREDITS_UPSTREAM_CODES = upstreamStatusCodesForTarget(LLM_ERROR_CODES.LLM_CREDITS_EXHAUSTED);
+const MINIMAX_USAGE_LIMIT_UPSTREAM_CODES = upstreamStatusCodesForTarget(LLM_ERROR_CODES.USAGE_LIMIT_EXCEEDED);
+const LLM_CREDITS_EXHAUSTED_NUMERIC_CODE_RE = new RegExp(`\\b(?:${[...MINIMAX_CREDITS_UPSTREAM_CODES, ...MINIMAX_CREDITS_EXHAUSTED_PROVIDER_MESSAGE_CODES].join('|')})\\b`, 'u');
+const MINIMAX_CREDITS_EXHAUSTED_GATEWAY_RE = new RegExp([
+    MINIMAX_CREDITS_EXHAUSTED_PROVIDER_MESSAGE_CODES.length > 0
+        ? `\\binsufficient\\s+balance\\s*\\(\\s*(?:${MINIMAX_CREDITS_EXHAUSTED_PROVIDER_MESSAGE_CODES.join('|')})\\s*\\)`
+        : null,
+    MINIMAX_CREDITS_UPSTREAM_CODES.length > 0
+        ? `["']?status_code["']?\\s*:\\s*(?:${MINIMAX_CREDITS_UPSTREAM_CODES.join('|')})\\b`
+        : null,
+]
+    .filter(Boolean)
+    .join('|'), 'i');
+const MINIMAX_USAGE_LIMIT_GATEWAY_RE = MINIMAX_USAGE_LIMIT_UPSTREAM_CODES.length > 0
+    ? new RegExp(`(?:(?:用量上限|\\busage[_ ]limit\\b|\\bToken\\s+Plan\\b)[\\s\\S]*\\(\\s*(?:${MINIMAX_USAGE_LIMIT_UPSTREAM_CODES.join('|')})\\s*\\)|["']?status_code["']?\\s*:\\s*(?:${MINIMAX_USAGE_LIMIT_UPSTREAM_CODES.join('|')})\\b)`, 'iu')
+    : null;
+/**
+ * Narrow, anchored matcher for recovering platform 42212 / 50110 codes on Cloud
+ * frontend surfaces when `archon-server` omits `error_code`.
+ *
+ * Intentionally stricter than {@link classifyQuotaSignalFromMessage}: daemon-side
+ * classification already knows the active LLM provider, whereas frontend status
+ * recovery requires an explicit MiniMax Open Platform business code (derived from
+ * `UPSTREAM_STATUS_CODE_MAP` / `MINIMAX_CREDITS_EXHAUSTED_PROVIDER_MESSAGE_CODES`)
+ * so generic third-party HTTP 402 or tool errors are never misclassified as platform
+ * quota exhaustion.
+ */
+export function inferMiniMaxGatewayQuotaErrorCode(error) {
+    const raw = error?.trim();
+    if (!raw)
+        return undefined;
+    if (MINIMAX_CREDITS_EXHAUSTED_GATEWAY_RE.test(raw)) {
+        return LLM_ERROR_CODES.LLM_CREDITS_EXHAUSTED;
+    }
+    if (MINIMAX_USAGE_LIMIT_GATEWAY_RE?.test(raw)) {
+        return LLM_ERROR_CODES.USAGE_LIMIT_EXCEEDED;
+    }
+    return undefined;
+}
 /**
  * 从未知 raw value 抠 `{ status_code, errorCode, code, message }` 信号 — 兼容
  * 多种 envelope 嵌套(`{error: {responseBody: '{"status_code":...}'}}` 这种
@@ -1306,7 +1393,6 @@ export function classifyLLMErrorToCode(err) {
         return null;
     }
     const extracted = tryExtractFromPayload(normalized);
-    // 1. typed errorCode
     if (extracted.errorCode !== undefined) {
         if (isClassifiedErrorStatusCode(extracted.errorCode)) {
             return {
@@ -1323,7 +1409,6 @@ export function classifyLLMErrorToCode(err) {
             message: extracted.message ?? fallbackMessage(err),
         };
     }
-    // 2. upstream status_code 命中
     if (extracted.statusCode !== undefined && UPSTREAM_STATUS_CODE_MAP[extracted.statusCode]) {
         return {
             status_code: UPSTREAM_STATUS_CODE_MAP[extracted.statusCode],
@@ -1416,7 +1501,7 @@ function isLLMTransportNetworkCode(code) {
     return code !== undefined && SAFE_NETWORK_CODES.has(code) && !isLLMTransportTimeoutCode(code);
 }
 function classifyQuotaSignalFromMessage(message) {
-    if (/\b(?:1400010161|1008)\b/u.test(message) ||
+    if (LLM_CREDITS_EXHAUSTED_NUMERIC_CODE_RE.test(message) ||
         /credits?\s+exhausted/i.test(message) ||
         /insufficient\s+balance/i.test(message)) {
         return { status_code: LLM_ERROR_CODES.LLM_CREDITS_EXHAUSTED, message };

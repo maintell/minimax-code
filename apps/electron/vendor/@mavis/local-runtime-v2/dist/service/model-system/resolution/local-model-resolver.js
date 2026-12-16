@@ -4,13 +4,14 @@ import { knownMaxImagesPerRequestForBaseUrl, normalizeMaxImagesPerRequest, } fro
 import { isFirstPartyMinimaxMessagesRoute, resolveModelCallRoute, resolveProviderAuthMode, resolveProviderCredential, } from '@mavis/config';
 import { ThinkingLevel } from '@mavis/protocol';
 import { withOpenCodeGoHeaders, withOpenRouterAttributionHeaders } from '@mavis/shared';
-import { ModelLoginRequiredError, } from '../contracts.js';
+import { ModelAccountOnHoldError, ModelLoginRequiredError, } from '../contracts.js';
+import { accountHoldSenderOf } from '../../account-hold/index.js';
 import { normalizeProviderBaseUrl } from '../connectivity/provider-request.js';
 import { isModelAccessApi, isModelProviderApi, MANAGED_MINIMAX_PROVIDER_ID, MINIMAX_API_PROVIDER_ID, OPENAI_CODEX_PROVIDER_ID, } from '../identity.js';
 import { parseProviderId } from './model-key.js';
 import { isMiniMaxM3ModelId, isMiniMaxM3ThinkingMode, isThinkingEffortDisabled, modelLimitsFromConfig, readSelectedThinkingEffort, resolveByokThinkingProtocol, supportsJsonObjectOutput, } from './model-ref.js';
 import { BYOK_FALLBACK_MODEL_LIMITS, planCustomProviderResolution, planMinimaxApiResolution, readStringRecord, } from './model-resolver-byok.js';
-import { buildLocalProviderHeaders, createManagedAuthRetryFetch, modelCallRouteView, readAgentHeaderId, stripUrlCredentials, turnPhaseHeaderFor, } from './model-resolver-helpers.js';
+import { buildLocalProviderHeaders, createManagedAuthRetryFetch, createManagedRequestGzipFetch, modelCallRouteView, readAgentHeaderId, stripUrlCredentials, turnPhaseHeaderFor, } from './model-resolver-helpers.js';
 import { hasOpenPlatformThinkingVariants } from './openplatform-thinking.js';
 import { withByokErrorAttribution } from './byok-error-attribution.js';
 import { withLocalDynamicMaxTokens } from './dynamic-max-tokens.js';
@@ -39,9 +40,11 @@ const THINKING_LEVEL_TO_PI = {
 export class LocalModelResolver {
     options;
     defaultApi;
+    requestGzipCapabilityOrigins;
     constructor(options = {}) {
         this.options = options;
         this.defaultApi = options.defaultApi ?? DEFAULT_LOCAL_PI_API;
+        this.requestGzipCapabilityOrigins = options.requestGzipCapabilityOrigins ?? new Set();
     }
     async resolveModel(input) {
         const identity = requireModelIdentity(input.agentConfig);
@@ -159,6 +162,13 @@ export class LocalModelResolver {
         const authContext = currentAuthContext ? { ...currentAuthContext } : undefined;
         const routingContext = this.options.routingContextGetter?.();
         const credentials = resolveLocalProviderCredentials(provider, modelRef, providerConfig, authContext);
+        // 只有平台模型受影响：自带 Key、模型接入扩展和 OAuth 借用的模型都走别的分支。
+        if (credentials.authMode === 'managed-login') {
+            this.registerAccountHoldSender(input.turnId, authContext);
+            const hold = await this.options.accountHold?.();
+            if (hold)
+                throw new ModelAccountOnHoldError(hold.endAt);
+        }
         const limits = managedModelLimits(provider, modelId, providerConfig);
         const openAiCodex = provider === OPENAI_CODEX_PROVIDER_ID;
         const apiKey = await resolveProviderApiKey(provider, credentials.apiKey, this.options);
@@ -179,10 +189,23 @@ export class LocalModelResolver {
             byokProvider: credentials.authMode === 'oauth',
             customProvider: false,
             configHeaders: credentials.headers,
+            ...(typeof credentials.rawProviderOptions?.requestGzip === 'boolean'
+                ? { providerRequestGzip: credentials.rawProviderOptions.requestGzip }
+                : {}),
             catalogModel: lookupLocalCatalogModel(provider, modelId),
             ...(authContext ? { authContext } : {}),
             ...(routingContext ? { routingContext } : {}),
         });
+    }
+    /**
+     * 失败钩子里只有 turnId：把这次解析读到的登录态按 turnId 登记，被动上报才能判断归属。
+     * 没有登记入口（宿主没接封控服务）或读不到登录态时什么都不做。
+     */
+    registerAccountHoldSender(turnId, authContext) {
+        const register = this.options.registerAccountHoldSender;
+        if (!register || !authContext)
+            return;
+        register(turnId, accountHoldSenderOf(authContext));
     }
     finishResolve(input) {
         const contextWindow = positive(input.modelRef.context_window) || input.contextWindow;
@@ -194,11 +217,11 @@ export class LocalModelResolver {
             baseUrl,
         });
         const model = buildResolvedModel({ input, contextWindow, maxTokens, baseUrl, thinking });
-        const streamFn = resolveModelStream(input, this.options.streamFn);
+        const streamFn = resolveModelStream(input, this.options.streamFn, maxRequestBodyBytes);
         const fileApiGatewayAuth = input.managedProvider
             ? resolveLocalFileApiGatewayAuth(input.authContext, input.routingContext)
             : undefined;
-        const fetchImpl = resolveModelFetch(input, this.options);
+        const fetchImpl = resolveModelFetch(input, this.options, this.requestGzipCapabilityOrigins);
         this.options.logger?.info({
             sessionId: input.sessionId,
             provider: input.provider,
@@ -237,10 +260,22 @@ export class LocalModelResolver {
         this.options.logger?.info({ provider, modelId, route }, 'Resolved local conversation model route');
     }
 }
-function resolveModelFetch(input, options) {
-    return input.managedProvider
-        ? createManagedAuthRetryFetch({ ...options, authContext: input.authContext })
-        : options.fetchImpl;
+function resolveModelFetch(input, options, capabilityOrigins) {
+    if (!input.managedProvider)
+        return options.fetchImpl;
+    const authFetch = createManagedAuthRetryFetch({ ...options, authContext: input.authContext });
+    return createManagedRequestGzipFetch({
+        fetchImpl: authFetch,
+        enabled: resolveManagedRequestGzipSetting(input, options),
+        capabilityOrigins,
+    });
+}
+function resolveManagedRequestGzipSetting(input, options) {
+    if (options.requestGzip === false || input.providerRequestGzip === false)
+        return false;
+    if (options.requestGzip === true)
+        return true;
+    return input.providerRequestGzip;
 }
 function selectModel(agentConfig, providerConfig, options) {
     const identity = requireModelIdentity(agentConfig);
@@ -546,8 +581,8 @@ function resolvedModelCompatibility(input, thinking) {
         return base;
     return { ...base, ...input.modelCompat };
 }
-function resolveModelStream(input, streamFn) {
-    const dynamicStream = withLocalDynamicMaxTokens(streamFn);
+function resolveModelStream(input, streamFn, maxRequestBodyBytes) {
+    const dynamicStream = withLocalDynamicMaxTokens(streamFn, maxRequestBodyBytes === undefined ? undefined : { maxRequestBodyBytes });
     if (!input.byokProvider)
         return dynamicStream;
     return withByokErrorAttribution({

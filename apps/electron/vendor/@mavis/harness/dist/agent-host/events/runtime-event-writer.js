@@ -1,9 +1,11 @@
 export function createLocalTurnEventWriter(input, projectRuntimeEvent) {
+    const { sessionId, turnId } = input.lease;
+    const { onRuntimeEvent } = input;
     const recorded = [];
     const project = async (event) => projectRuntimeEvent
         ? projectRuntimeEvent({
-            sessionId: input.lease.sessionId,
-            turnId: input.lease.turnId,
+            sessionId,
+            turnId,
             event,
         })
         : event;
@@ -12,7 +14,7 @@ export function createLocalTurnEventWriter(input, projectRuntimeEvent) {
         if (!projected)
             return;
         recorded.push(projected);
-        await input.onRuntimeEvent(projected);
+        await onRuntimeEvent(projected);
     };
     return {
         events: recorded,

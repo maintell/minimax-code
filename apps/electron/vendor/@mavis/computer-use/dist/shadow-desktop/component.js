@@ -96,7 +96,14 @@ async function verifyShadowHost(root, manifestSha256, platform, arch) {
     const bytes = await readFile(manifestPath);
     if (digest(bytes) !== manifestSha256)
         throw new ShadowHostError('shadow_host_untrusted', 'The ShadowDesktopHost manifest does not match the reviewed release.');
-    const m = record(JSON.parse(bytes.toString('utf8')));
+    let parsed;
+    try {
+        parsed = JSON.parse(bytes.toString('utf8'));
+    }
+    catch {
+        throw invalid('Invalid host manifest JSON.');
+    }
+    const m = record(parsed);
     const files = record(m?.files);
     if (!m ||
         Object.keys(m).some((key) => !manifestKeys.has(key)) ||
@@ -154,7 +161,7 @@ export async function prepareInstalledShadowHost(input) {
     await privateDirectory(parent);
     const name = manifestSha256.slice(0, INSTALL_DIGEST_LENGTH);
     const root = path.join(parent, name);
-    const executable = await installVerifiedCopy(source, parent, root, verify);
+    const executable = await installVerifiedCopy(source, parent, root, verify, input.onRepaired ? { onRepaired: input.onRepaired } : undefined);
     await pruneStaleShadowHosts(parent, name);
     return executable;
 }

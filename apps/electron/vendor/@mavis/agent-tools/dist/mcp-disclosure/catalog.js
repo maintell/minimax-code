@@ -1,5 +1,5 @@
 import { Buffer } from 'node:buffer';
-import { BUILTIN_TOOL_NAMESPACES, skillForNamespace, summaryForNamespace, } from '../shared/builtin-tool-namespaces.js';
+import { BUILTIN_TOOL_NAMESPACES, isBuiltinSkillDisabled, skillForNamespace, summaryForNamespace, } from '../shared/builtin-tool-namespaces.js';
 import { mcpServerOfToolName, serverOfToolEntry } from './search-index.js';
 /** Default size of the deferred-tool catalog, in estimated tokens. */
 export const DEFAULT_CATALOG_BUDGET_TOKENS = 2_000;
@@ -144,10 +144,22 @@ function unavailableLines({ unavailable, unavailableServers }, fixed, options) {
  * always rendered: it takes no turn below and its cost enters `used` up front.
  */
 function budgetedGroups(entries, fixed, options) {
-    const groups = groupEntries(entries);
+    const skillCounts = new Map();
+    const ordinary = entries.filter(({ tool }) => {
+        const skills = tool.def.discoverySkills;
+        if (!skills?.length)
+            return true;
+        for (const name of new Set(skills))
+            skillCounts.set(name, (skillCounts.get(name) ?? 0) + 1);
+        return false;
+    });
+    const pluginLines = [...skillCounts]
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([name, count]) => `- Plugin Skill ${quote(name)} (${count} tools). Load this Skill for its tool names and parameters.`);
+    const groups = groupEntries(ordinary);
     const budget = options.budgetTokens ?? DEFAULT_CATALOG_BUDGET_TOKENS;
-    const section = namespaceSection(groups);
-    let used = estimateTokens(fixed.join('\n')) +
+    const section = namespaceSection(groups, options.disabledSkillNames);
+    let used = estimateTokens([...fixed, ...pluginLines].join('\n')) +
         (section.length > 0 ? estimateTokens(section.join('\n')) : 0);
     for (const [group, items] of groups) {
         if (isSkillBound(group))
@@ -194,7 +206,7 @@ function budgetedGroups(entries, fixed, options) {
         for (const item of sorted)
             body.push(item.line);
     }
-    return body;
+    return [...body, ...pluginLines];
 }
 /** Size cap for definitions carried across a compaction. */
 export const DEFAULT_CARRIED_DEFINITIONS_BYTES = 24 * 1024;
@@ -297,7 +309,7 @@ function isSkillBound(group) {
  * The Skill name and the summary are registry text, not provider text, so they
  * are not quoted; the summary is one sentence, so no separator is needed.
  */
-function namespaceSection(groups) {
+function namespaceSection(groups, disabledSkillNames) {
     const counts = new Map();
     for (const [group, items] of groups) {
         if (isSkillBound(group))
@@ -311,11 +323,17 @@ function namespaceSection(groups) {
         const count = counts.get(namespace);
         const skill = skillForNamespace(namespace);
         const summary = summaryForNamespace(namespace);
-        if (count === undefined || skill === undefined || summary === undefined)
+        if (count === undefined ||
+            skill === undefined ||
+            summary === undefined ||
+            isBuiltinSkillDisabled(skill, disabledSkillNames)) {
             continue;
+        }
         total += count;
         lines.push(`- ${quote(namespace)} (${count} tools, Skill \`${skill}\`): ${summary}`);
     }
+    if (lines.length === 0)
+        return [];
     return [
         `## Built-in tool namespaces (${total} tools): load a namespace's Skill with the \`skill\` tool before calling its tools.`,
         ...lines,

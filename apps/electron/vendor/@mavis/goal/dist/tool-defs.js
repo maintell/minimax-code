@@ -13,7 +13,6 @@
  * `tokens_used >= token_budget` and injects a wrap-up steering prompt.
  */
 import { Type } from '@sinclair/typebox';
-// ─── create_goal ───────────────────────────────────────────────────────
 export const CreateGoalToolDef = {
     name: 'create_goal',
     executionMode: 'sequential',
@@ -33,7 +32,6 @@ export const CreateGoalToolDef = {
         })),
     }),
 };
-// ─── update_goal ───────────────────────────────────────────────────────
 export const UpdateGoalToolDef = {
     name: 'update_goal',
     executionMode: 'sequential',
@@ -136,7 +134,6 @@ export function resolveUpdateGoalMode(input) {
         return 'status';
     return 'none';
 }
-// ─── get_goal ───────────────────────────────────────────────────────────
 export const GetGoalToolDef = {
     name: 'get_goal',
     executionMode: 'parallel',

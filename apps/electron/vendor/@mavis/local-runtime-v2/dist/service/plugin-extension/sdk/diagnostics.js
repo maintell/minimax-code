@@ -4,7 +4,7 @@
  * the skill feeds `fix` back to the model verbatim. Texts mirror the design doc.
  */
 import { COMMAND_DEADLINE_MS, COMMAND_NAME_MAX, COMMAND_TEXT_MAX, } from '@mavis/shared/plugin-extension';
-import { COMMAND_REGISTRATION } from '../services/quota.js';
+import { COMMAND_REGISTRATION, HTTP_FETCH_LIMITS } from '../services/quota.js';
 import { OBSERVE_EVENT_NAMES } from './contracts/events.js';
 const EXTENSION_ERROR_CODES = [
     'ARGUMENT_INVALID',
@@ -42,6 +42,10 @@ const EXTENSION_ERROR_CODES = [
     'AGENT_START_FAILED',
     'MCP_SERVER_AMBIGUOUS',
     'MCP_CALL_RATE_LIMITED',
+    'HTTP_FETCH_RATE_LIMITED',
+    'HTTP_FETCH_FAILED',
+    'HTTP_FETCH_TIMEOUT',
+    'HTTP_RESPONSE_TOO_LARGE',
     'GESTURE_QUEUE_FULL',
     'EXTENSION_CANDIDATE_DRIFTED',
     'EXTENSION_CORE_PROPS_INVALID',
@@ -102,13 +106,17 @@ export const EXTENSION_DIAGNOSTICS = Object.freeze({
     STATE_WRITE_IN_RENDER: error('`ctx.state` was written during render', 'Move `ctx.state.set` to an interaction callback, a `clock` callback or an observe event'),
     PERMISSION_REQUIRED: error('The permission decision could not be completed', 'The permission check itself failed; retry, or ask the user to add an allow rule for this server tool'),
     PERMISSION_DENIED: error('The call was denied by a permission rule or by the user on the authorization card', 'Do not retry automatically; tell the user what the call needed and let them decide again'),
-    CANCELLED: error('The call was cancelled: the caller aborted its `signal`, or the preview was withdrawn or reloaded while it waited for authorization', 'Nothing to fix in the plugin; the next Invocation may call again'),
+    CANCELLED: error('The call was cancelled: the caller aborted its `signal`, its Invocation ended, or the preview was withdrawn or reloaded while it waited for authorization', 'Nothing to fix in the plugin; the next Invocation may call again'),
     PROMPT_READ_UNAVAILABLE: error('The composer did not answer in time', 'The session has no visible composer right now; retry from a later gesture'),
     AGENT_CONCURRENCY_LIMIT: error('Too many sub-agents from this plugin are running in the session', 'Wait for a `turn.complete` with one of your `agentId`s before spawning again'),
     AGENT_UNKNOWN_TYPE: error('`agentType` does not name an agent available in this session', 'Omit `agentType` to use `worker`, pass `explore` for read-only investigation, or use a built-in or plugin agent name'),
     AGENT_START_FAILED: error('The sub-agent could not be started', 'Use the reason in `message`; check `model` is a `provider/model` the session can use, then spawn again from a later Invocation'),
     MCP_SERVER_AMBIGUOUS: error('The server name matches both a user-configured server and another plugin server', "Use the full name for another plugin server: `'<插件名>/<声明名>'`"),
     MCP_CALL_RATE_LIMITED: error('`mcp.call` exceeded 60 calls per plugin per minute', 'Reduce call frequency: combine requests or cache results in `ctx.state`'),
+    HTTP_FETCH_RATE_LIMITED: error('`http.fetch` exceeded 60 calls per plugin per minute', 'Reduce call frequency: combine requests or cache answers in `ctx.state`'),
+    HTTP_FETCH_FAILED: error('`http.fetch` got no complete response; the message has the method, the host and the network error', 'Check the host and port of the URL and that the server is reachable from the machine that runs the hook, then send the request again from a later Invocation'),
+    HTTP_FETCH_TIMEOUT: error(`\`http.fetch\` got no complete answer within ${HTTP_FETCH_LIMITS.timeoutMs / 1000} s, redirects and reading the body included`, 'Request a faster endpoint or less data; the server may have acted on the request, so retry only one that is safe to repeat'),
+    HTTP_RESPONSE_TOO_LARGE: error(`The \`http.fetch\` response body is over ${HTTP_FETCH_LIMITS.responseMaxBytes / (1024 * 1024)} MiB after decompression`, 'Ask the server for less, such as one page or only the fields the plugin needs'),
     GESTURE_QUEUE_FULL: error('The gesture request queue for this plugin is full', 'Reduce rapid repeated actions; the UI has already asked the user to try again later'),
     EXTENSION_CANDIDATE_DRIFTED: error('Before activation, the candidate no longer matches this session record: a newer preview or reload bound another candidate, `withdraw` ran, or the snapshot changed', 'Run `preview` again; do not run concurrent previews for the same plugin'),
     EXTENSION_CORE_PROPS_INVALID: error("The props passed to `next(e')` do not match the site schema", 'Rewrite only fields allowed by the site and keep their types unchanged'),

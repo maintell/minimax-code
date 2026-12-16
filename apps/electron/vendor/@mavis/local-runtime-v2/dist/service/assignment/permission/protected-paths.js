@@ -2,7 +2,7 @@ import path from 'node:path';
 import { isInside } from '../../permission/index.js';
 import { SPACE_ARTIFACTS_DIR, SPACE_CONTEXT_ARCHIVE_FILE, } from '../../session-system/index.js';
 import { isCoordinatorAgent } from '@mavis/shared/agent-coordination';
-import { PERMISSION_RUNTIME_DIRECTORY, PERMISSION_SPACE_CONTEXT_ARCHIVE, PERMISSION_SPACE_CONTEXT_FILE, PERMISSION_TASK_SPACE_FILES, } from '../../coordinator-text/index.js';
+import { resolvePermissionRuntimeDirectory, resolvePermissionSpaceContextArchive, resolvePermissionSpaceContextFile, resolvePermissionTaskSpaceFiles, } from '../../coordinator-text/index.js';
 /**
  * Bunny's runtime protected roots, for every Session, in the order they are checked:
  *
@@ -26,7 +26,9 @@ export function assignmentProtectedRoots(roots, roster) {
         },
         ...(roots.runtime ?? []).map((directory) => ({
             directory,
-            reason: PERMISSION_RUNTIME_DIRECTORY,
+            get reason() {
+                return resolvePermissionRuntimeDirectory();
+            },
         })),
         ...(roots.spaces
             ? [
@@ -34,17 +36,23 @@ export function assignmentProtectedRoots(roots, roster) {
                     directory: roots.spaces,
                     protects: protectsSpaceFiles,
                     exempts: (session) => isCoordinatorAgent(roster.coordinationOf(session?.agentName)),
-                    reason: PERMISSION_TASK_SPACE_FILES,
+                    get reason() {
+                        return resolvePermissionTaskSpaceFiles();
+                    },
                 },
                 {
                     directory: roots.spaces,
                     protects: protectsSpaceFile('context.md'),
-                    reason: PERMISSION_SPACE_CONTEXT_FILE,
+                    get reason() {
+                        return resolvePermissionSpaceContextFile();
+                    },
                 },
                 {
                     directory: roots.spaces,
                     protects: protectsSpaceFile(SPACE_CONTEXT_ARCHIVE_FILE),
-                    reason: PERMISSION_SPACE_CONTEXT_ARCHIVE,
+                    get reason() {
+                        return resolvePermissionSpaceContextArchive();
+                    },
                 },
             ]
             : []),

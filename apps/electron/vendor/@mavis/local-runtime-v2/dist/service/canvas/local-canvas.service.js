@@ -7,8 +7,11 @@ import { decodeSessionDeliverableCanvasReference, getCanvasAssetRelativePath, } 
 import { supportsCanvasImageAnnotation } from '@mavis/shared/media-asset-meta';
 import { and, eq } from 'drizzle-orm';
 import { canvasAssetReferences, canvasDocuments, canvasOperations, } from '../../infra/db/schema/canvas.js';
+import { applyCanvasLayerMutation, cloneCanvasElement, cloneCanvasLayer, removeCanvasItem, requireFileNode, requireUnusedCanvasId, updateCanvasLayout, validateCanvasHierarchy, validateCanvasLayerMutation, validateCanvasLayout, } from './canvas-elements.js';
 import { CanvasServiceError, } from './contracts.js';
 import { canvasImageBackgroundOutputName, canvasImageEnhanceOutputName, canvasImageEnhanceResultMimeType, requireSupportedCanvasImage, } from './image-tools.js';
+/** Asset projections a read checks at once; a document can hold hundreds of them. */
+const PROJECTION_BATCH = 16;
 export class LocalCanvasService {
     options;
     nowMs;
@@ -316,17 +319,20 @@ function operationChangesAssetReferences(operation) {
     return operation.mutations.some((mutation) => mutation.kind === 'add_file' || mutation.kind === 'remove_node');
 }
 async function validateFileReferences(context, operation, assets) {
-    const mutations = await Promise.all(operation.mutations.map((mutation) => validateFileReference(context, mutation, assets)));
+    const assetIds = new Set(operation.mutations.flatMap((mutation) => mutation.kind === 'add_file' && 'assetId' in mutation && mutation.assetId
+        ? [mutation.assetId]
+        : []));
+    const resolved = assetIds.size > 0
+        ? await assets.resolveMany({ sessionId: context.sessionId, assetIds: [...assetIds] })
+        : new Map();
+    const mutations = await Promise.all(operation.mutations.map((mutation) => validateFileReference(context, mutation, assets, resolved)));
     return { ...operation, mutations };
 }
-async function validateFileReference(context, mutation, assets) {
+async function validateFileReference(context, mutation, assets, resolved) {
     if (mutation.kind !== 'add_file')
         return mutation;
     if ('assetId' in mutation && mutation.assetId) {
-        const asset = await assets.resolve({
-            sessionId: context.sessionId,
-            assetId: mutation.assetId,
-        });
+        const asset = resolved.get(mutation.assetId);
         if (!asset)
             throw invalidFileReference(mutation.assetId);
         return prepareAssetMutation(context, mutation, asset, mutation.assetId);
@@ -445,14 +451,22 @@ async function replaceProjectedFile(sourcePath, tempPath, targetPath) {
     }
 }
 async function ensureAssetProjections(context, document, assets) {
-    for (const node of document.nodes) {
-        const assetId = node.file.assetId;
-        if (!assetId)
-            continue;
-        const asset = await assets.resolve({ sessionId: context.sessionId, assetId });
+    const assetIds = [
+        ...new Set(document.nodes.flatMap((node) => (node.file.assetId ? [node.file.assetId] : []))),
+    ];
+    if (assetIds.length === 0)
+        return;
+    const resolved = await assets.resolveMany({ sessionId: context.sessionId, assetIds });
+    const projections = assetIds.map((assetId) => {
+        const asset = resolved.get(assetId);
         if (!asset)
             throw invalidFileReference(assetId);
-        await materializeCanvasAsset(context.workspaceDir, asset, assetId);
+        return { assetId, asset };
+    });
+    for (let start = 0; start < projections.length; start += PROJECTION_BATCH) {
+        await Promise.all(projections
+            .slice(start, start + PROJECTION_BATCH)
+            .map(({ assetId, asset }) => materializeCanvasAsset(context.workspaceDir, asset, assetId)));
     }
 }
 async function removeFileIfPresent(path) {
@@ -484,66 +498,73 @@ function isWithinWorkspace(workspaceDir, candidate) {
     return !relativePath.startsWith(`..${sep}`);
 }
 function applyMutations(current, mutations, updatedAtMs) {
-    let nodes = current.nodes.map(cloneNode);
-    for (const mutation of mutations) {
-        const nodeIndex = nodes.findIndex((node) => node.id === mutation.nodeId);
-        if (mutation.kind === 'add_file') {
-            if (nodeIndex >= 0) {
-                throw new CanvasServiceError('NODE_ALREADY_EXISTS', `Canvas node already exists: ${mutation.nodeId}`);
-            }
-            nodes.push({
-                id: mutation.nodeId,
-                type: 'file_ref',
-                file: mutation.asset
-                    ? {
-                        relativePath: mutation.relativePath,
-                        assetId: mutation.asset.assetId,
-                        fileName: mutation.asset.fileName,
-                        mimeType: mutation.asset.mimeType,
-                        sizeBytes: mutation.asset.bytes,
-                        sha256: mutation.asset.sha256,
-                    }
-                    : { relativePath: mutation.relativePath },
-                layout: { ...mutation.layout },
-                annotations: [],
-            });
-            continue;
-        }
-        if (nodeIndex < 0) {
-            throw new CanvasServiceError('NODE_NOT_FOUND', `Canvas node not found: ${mutation.nodeId}`);
-        }
-        const node = nodes[nodeIndex];
-        if (!node) {
-            throw new CanvasServiceError('NODE_NOT_FOUND', `Canvas node not found: ${mutation.nodeId}`);
-        }
-        if (mutation.kind === 'remove_node') {
-            nodes = nodes.filter((candidate) => candidate.id !== mutation.nodeId);
-            continue;
-        }
-        if ('annotation' in mutation) {
-            nodes[nodeIndex] = applyAnnotationMutation(node, mutation);
-            continue;
-        }
-        if (mutation.kind === 'remove_annotation') {
-            nodes[nodeIndex] = removeAnnotation(node, mutation.annotationId);
-            continue;
-        }
-        nodes[nodeIndex] = {
-            ...node,
-            layout: { ...mutation.layout },
-        };
-    }
+    const draft = {
+        nodes: current.nodes.map(cloneNode),
+        elements: current.elements.map(cloneCanvasElement),
+    };
+    for (const mutation of mutations)
+        applyMutation(draft, mutation);
+    // Membership is checked once on the final state: UI history diffs remove, update and
+    // add related layers in that order inside one operation.
+    validateCanvasHierarchy(draft);
     return {
         ...current,
         changeSeq: current.changeSeq + 1,
-        nodes,
+        nodes: draft.nodes,
+        elements: draft.elements,
         updatedAtMs,
     };
 }
-function applyAnnotationMutation(node, mutation) {
-    return mutation.kind === 'add_annotation'
-        ? appendAnnotation(node, mutation.annotation)
-        : updateAnnotation(node, mutation.annotation);
+function applyMutation(draft, mutation) {
+    switch (mutation.kind) {
+        case 'add_file':
+            requireUnusedCanvasId(draft, mutation.nodeId);
+            draft.nodes.push(addedFileNode(mutation));
+            return;
+        case 'update_layout':
+            updateCanvasLayout(draft, mutation.nodeId, mutation.layout);
+            return;
+        case 'remove_node':
+            removeCanvasItem(draft, mutation.nodeId);
+            return;
+        case 'add_annotation':
+        case 'update_annotation':
+        case 'remove_annotation': {
+            const node = requireFileNode(draft, mutation.nodeId, mutation.kind);
+            draft.nodes[node.index] = annotatedNode(node.item, mutation);
+            return;
+        }
+        default:
+            applyCanvasLayerMutation(draft, mutation);
+    }
+}
+function addedFileNode(mutation) {
+    return {
+        id: mutation.nodeId,
+        type: 'file_ref',
+        file: mutation.asset
+            ? {
+                relativePath: mutation.relativePath,
+                assetId: mutation.asset.assetId,
+                fileName: mutation.asset.fileName,
+                mimeType: mutation.asset.mimeType,
+                sizeBytes: mutation.asset.bytes,
+                sha256: mutation.asset.sha256,
+            }
+            : { relativePath: mutation.relativePath },
+        layout: { ...mutation.layout },
+        annotations: [],
+    };
+}
+function annotatedNode(node, mutation) {
+    switch (mutation.kind) {
+        case 'add_annotation':
+            return appendAnnotation(node, mutation.annotation);
+        case 'update_annotation':
+            return updateAnnotation(node, mutation.annotation);
+        case 'remove_annotation':
+            return removeAnnotation(node, mutation.annotationId);
+    }
 }
 function removeAnnotation(node, annotationId) {
     if (!node.annotations.some((annotation) => annotation.id === annotationId)) {
@@ -593,15 +614,28 @@ function validateMutation(mutation) {
     if (mutation.nodeId.trim().length === 0) {
         throw new CanvasServiceError('INVALID_OPERATION', 'Canvas mutation node identity is invalid');
     }
-    if (mutation.kind === 'add_file')
-        validateAddFileIdentity(mutation);
-    if ('layout' in mutation)
-        validateLayout(mutation.layout);
-    if (mutation.kind === 'add_annotation' || mutation.kind === 'update_annotation') {
-        validateAnnotation(mutation.annotation);
-    }
-    if (mutation.kind === 'remove_annotation' && mutation.annotationId.trim().length === 0) {
-        throw new CanvasServiceError('INVALID_OPERATION', 'Canvas annotation identity is invalid');
+    switch (mutation.kind) {
+        case 'add_file':
+            validateAddFileIdentity(mutation);
+            validateCanvasLayout(mutation.layout, false);
+            return;
+        case 'update_layout':
+            // The target decides on apply whether an empty size is valid (lines, pens, groups).
+            validateCanvasLayout(mutation.layout, true);
+            return;
+        case 'add_annotation':
+        case 'update_annotation':
+            validateAnnotation(mutation.annotation);
+            return;
+        case 'remove_annotation':
+            if (mutation.annotationId.trim().length === 0) {
+                throw new CanvasServiceError('INVALID_OPERATION', 'Canvas annotation identity is invalid');
+            }
+            return;
+        case 'remove_node':
+            return;
+        default:
+            validateCanvasLayerMutation(mutation);
     }
 }
 function validateAddFileIdentity(mutation) {
@@ -637,15 +671,6 @@ function isValidNormalizedRect(rect) {
         rect.height > 0 &&
         rect.x + rect.width <= 1 &&
         rect.y + rect.height <= 1);
-}
-function validateLayout(layout) {
-    const values = [layout.x, layout.y, layout.width, layout.height, layout.zIndex];
-    if (values.some((value) => !Number.isFinite(value)) ||
-        layout.width <= 0 ||
-        layout.height <= 0 ||
-        !Number.isSafeInteger(layout.zIndex)) {
-        throw new CanvasServiceError('INVALID_OPERATION', 'Canvas node layout is invalid');
-    }
 }
 function readDocument(db, context) {
     const row = db
@@ -743,16 +768,13 @@ function emptyDocument(context, updatedAtMs) {
         sessionId: context.sessionId,
         changeSeq: 0,
         nodes: [],
+        elements: [],
         updatedAtMs,
     };
 }
 function parseDocument(raw, context) {
     const document = JSON.parse(raw);
-    if (document.schemaVersion !== 1 ||
-        document.canvasId !== context.canvasId ||
-        document.sessionId !== context.sessionId ||
-        !Number.isSafeInteger(document.changeSeq) ||
-        !Array.isArray(document.nodes)) {
+    if (!isStoredDocument(document, context)) {
         throw new Error('Stored Canvas document is invalid');
     }
     return {
@@ -761,7 +783,16 @@ function parseDocument(raw, context) {
             ...node,
             annotations: Array.isArray(node.annotations) ? node.annotations.map(cloneAnnotation) : [],
         })),
+        elements: (document.elements ?? []).map(cloneCanvasElement),
     };
+}
+function isStoredDocument(document, context) {
+    return (document.schemaVersion === 1 &&
+        document.canvasId === context.canvasId &&
+        document.sessionId === context.sessionId &&
+        Number.isSafeInteger(document.changeSeq) &&
+        Array.isArray(document.nodes) &&
+        (document.elements === undefined || Array.isArray(document.elements)));
 }
 function operationFingerprint(operation) {
     return createHash('sha256').update(JSON.stringify(operation)).digest('hex');
@@ -772,6 +803,7 @@ function cloneNode(node) {
         file: { ...node.file },
         layout: { ...node.layout },
         annotations: node.annotations.map(cloneAnnotation),
+        ...(node.layer ? { layer: cloneCanvasLayer(node.layer) } : {}),
     };
 }
 function cloneAnnotation(annotation) {

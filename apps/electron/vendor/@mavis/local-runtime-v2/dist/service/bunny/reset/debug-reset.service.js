@@ -1,4 +1,5 @@
 import { BUNNY_AGENT_NAME } from '@mavis/shared/agent-avatar';
+import { isBunnyEnglishLocale } from '@mavis/shared/bunny-task-report';
 import { resolveBunnyHomeDir } from '@mavis/shared/local-runtime-paths';
 import { existsSync } from 'node:fs';
 import { mkdir, readdir, rename, rm, rmdir } from 'node:fs/promises';
@@ -172,7 +173,9 @@ export class BunnyDebugResetService {
     assertNoRunningTasks(taskSessionIds) {
         const running = this.runningTaskSessions(taskSessionIds);
         if (running.length)
-            throw new BunnyDebugError(`有 ${running.length} 个任务正在运行，请先停止它们再重置`, 409, {
+            throw new BunnyDebugError(isBunnyEnglishLocale()
+                ? `${running.length} task${running.length === 1 ? ' is' : 's are'} running; stop them before resetting`
+                : `有 ${running.length} 个任务正在运行，请先停止它们再重置`, 409, {
                 runningTaskSessionIds: running,
             });
     }

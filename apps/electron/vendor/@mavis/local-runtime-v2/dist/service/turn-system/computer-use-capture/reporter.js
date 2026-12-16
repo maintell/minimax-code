@@ -1,3 +1,4 @@
+import { isComputerUseInvocation, readComputerUseInvocationArgs, } from '@mavis/harness';
 import { ComputerUseCaptureStore, sha256 } from './store.js';
 /** Append-only local Computer Use evidence for one Turn; the Harness drives its callbacks. */
 export class ComputerUseCaptureReporter {
@@ -76,14 +77,14 @@ export class ComputerUseCaptureReporter {
         });
     }
     reportToolCall(input) {
-        if (!isComputerUseTool(input.toolName))
+        if (!isComputerUseInvocation(input.toolName, input.args))
             return;
         if (this.calls.has(input.toolCallId))
             this.store.issues.add('duplicate_tool_call');
         if ([...this.calls.keys()].some((id) => !this.results.has(id))) {
             this.store.issues.add('previous_tool_result_not_checkpointed');
         }
-        const args = input.args;
+        const args = readComputerUseInvocationArgs(input.toolName, input.args);
         this.calls.set(input.toolCallId, {
             name: input.toolName,
             expectsImage: args?.include_screenshot === true,
@@ -93,8 +94,9 @@ export class ComputerUseCaptureReporter {
         this.enqueue('tool_call', input);
     }
     reportToolResult(input) {
-        if (!isComputerUseTool(input.toolName))
+        if (!isComputerUseInvocation(input.toolName, undefined) && !this.calls.has(input.toolCallId)) {
             return;
+        }
         const call = this.calls.get(input.toolCallId);
         if (!call || call.name !== input.toolName)
             this.store.issues.add('unpaired_tool_result');
@@ -124,7 +126,8 @@ export class ComputerUseCaptureReporter {
             beforeToolCallHook: [
                 ...(hooks.beforeToolCallHook ?? []),
                 async (input) => {
-                    if (!isComputerUseTool(input.toolCall.name))
+                    const rawArgs = input.args ?? input.toolCall.arguments;
+                    if (!isComputerUseInvocation(input.toolCall.name, rawArgs))
                         return undefined;
                     await this.checkpoint();
                     if (this.config.strict)
@@ -138,8 +141,11 @@ export class ComputerUseCaptureReporter {
             afterToolCallHook: [
                 ...(hooks.afterToolCallHook ?? []),
                 async (input) => {
-                    if (isComputerUseTool(input.toolCall.name))
+                    const rawArgs = input.args ?? input.toolCall.arguments;
+                    if (isComputerUseInvocation(input.toolCall.name, rawArgs) ||
+                        this.calls.has(input.toolCall.id)) {
                         await this.checkpoint();
+                    }
                     return undefined;
                 },
             ],
@@ -222,9 +228,6 @@ export class ComputerUseCaptureReporter {
     async checkpoint() {
         await this.pending;
     }
-}
-function isComputerUseTool(name) {
-    return name.startsWith('computer_');
 }
 function modelIdentity(model) {
     if (!model || typeof model !== 'object')

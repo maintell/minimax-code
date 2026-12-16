@@ -38,6 +38,7 @@ export function buildToolLoadingCatalog(input) {
         ...(input.inlineOnDemandToolNames
             ? { inlineOnDemandToolNames: input.inlineOnDemandToolNames }
             : {}),
+        ...(input.disabledSkillNames ? { disabledSkillNames: input.disabledSkillNames } : {}),
         ...(input.window ? { window: input.window } : {}),
         gatewaysExposed: Boolean(input.alwaysExpose || existing),
     });
@@ -48,20 +49,34 @@ export function buildToolLoadingCatalog(input) {
     const registry = plan.deferred ? plan.deferredRegistry : new Map();
     const index = plan.deferred
         ? plan.index
-        : buildOrReuseIndex([], { maxSchemaTextLen: input.options?.maxSchemaTextLen ?? 4096 });
+        : buildOrReuseIndex([], {
+            maxSchemaTextLen: input.options?.maxSchemaTextLen ?? 4096,
+            ...(input.disabledSkillNames ? { disabledSkillNames: input.disabledSkillNames } : {}),
+        });
     const invoke = createMcpInvokeTool(registry, existing?.referenceRegistry);
     const options = input.options;
     const directCall = Boolean(options?.directCall) && !input.ptc;
     const callForm = input.ptc ? 'ptc' : directCall ? 'direct' : 'mcp_invoke';
-    const catalogOptions = {
+    const baseCatalogOptions = {
         callForm,
         exactSelect: Boolean(options?.exactSelect),
         ...(options?.catalogBudgetTokens !== undefined
             ? { budgetTokens: options.catalogBudgetTokens }
             : {}),
     };
+    const noticeCatalogOptions = {
+        ...baseCatalogOptions,
+        ...(input.disabledSkillNames?.length ? { disabledSkillNames: input.disabledSkillNames } : {}),
+    };
+    const frozenDisabledSkillNames = plan.window
+        ? plan.window.window.disabledSkillNames
+        : input.disabledSkillNames;
+    const catalogOptions = {
+        ...baseCatalogOptions,
+        ...(frozenDisabledSkillNames?.length ? { disabledSkillNames: frozenDisabledSkillNames } : {}),
+    };
     const windowUpdate = plan.availability
-        ? renderToolAvailabilityNotice(plan.availability, catalogOptions)
+        ? renderToolAvailabilityNotice(plan.availability, noticeCatalogOptions)
         : undefined;
     // Nothing due: a notice already told states this deviation, in the very same words.
     const availabilityNotice = windowUpdate ?? (plan.window?.deviation.size ? input.window?.told.text : undefined);
@@ -69,6 +84,7 @@ export function buildToolLoadingCatalog(input) {
         topKDefault: options?.topKDefault ?? 5,
         topKMax: options?.topKMax ?? 20,
         ...(input.ptc ? { ptc: true } : {}),
+        ...(input.ptc && input.ptcDataTypes ? { ptcDataTypes: input.ptcDataTypes } : {}),
         ...(options?.exactSelect ? { exactSelect: true } : {}),
         ...(directCall ? { directCall: true } : {}),
         // A removed tool's stand-in is declared but not callable: not "already available".

@@ -20,5 +20,7 @@ export { SshAttachmentUploader, MAX_SSH_ATTACHMENT_BYTES } from "./attachment-up
 
 export { listRemoteDirectories } from "./remote-directory-list";
 
+export { buildRemoteDirectoryCreateCommand, createRemoteDirectory, parseRemoteDirectoryCreateOutput, resolveRemoteDirectoryTarget, validateRemoteDirectoryPath } from "./remote-directory-create";
+
 export { ProjectRuntimeRegistry } from "./project-runtime-registry";
 

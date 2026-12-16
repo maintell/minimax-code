@@ -435,6 +435,7 @@ export class UtilityBrowserBrokerClient {
                 turnId: context.turnId,
                 ...(context.toolCallId ? { toolCallId: context.toolCallId } : {}),
                 ...(context.browserEphemeral ? { ephemeral: true } : {}),
+                ...(context.bunnyBrowserHandoff ? { bunnyBrowserHandoff: true } : {}),
                 ...(context.browserAssets
                     ? {
                         browserAssets: context.browserAssets.map((asset) => ({

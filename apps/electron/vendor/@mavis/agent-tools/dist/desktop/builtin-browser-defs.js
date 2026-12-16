@@ -453,6 +453,23 @@ const BrowserTabIdField = Type.Integer({
     description: 'Browser tab ID returned by list_tabs or open_tab.',
 });
 const BrowserTabTargetInput = Type.Object({ tabId: BrowserTabIdField }, { additionalProperties: false });
+/** Electron only: reads the user's global built-in Browser history, never a page. */
+const BrowserHistoryInput = Type.Object({
+    text: Type.Optional(Type.String({
+        maxLength: 256,
+        description: 'history only: text to match in the page title or URL.',
+    })),
+    since: Type.Optional(Type.String({
+        minLength: 1,
+        maxLength: 64,
+        description: 'history only: ISO date (2026-11-20, local midnight) or date-time (2026-11-20T09:30, 2026-11-20T09:30:00Z); only visits at or after it.',
+    })),
+    limit: Type.Optional(Type.Integer({
+        minimum: 1,
+        maximum: 20,
+        description: 'history only: maximum pages returned, default 10.',
+    })),
+}, { additionalProperties: false });
 const BrowserTabRetention = Type.Union([Type.Literal('carryover'), Type.Literal('deliverable')], {
     description: "deliverable: the live page itself is the user-facing result (a page the user asked to look at themselves, something you created or edited, a submitted form's result) or the user asked to keep it open; it becomes the user's page. carryover: your work continues from this live page next turn; kept one turn, then listed as temporary again and closed at that turn's end unless marked again.",
 });
@@ -612,7 +629,12 @@ const BrowserProviderInput = Type.Object({
     limit: Type.Optional(Type.Integer({
         minimum: 1,
         maximum: 200,
-        description: 'Maximum entries for query kind="console"/"network"/"semantic", matches for kind="text"/"dom" with all=true, rows for kind="rows", or elements for inspect/snapshot/editable pagination.',
+        description: 'Maximum entries for query kind="console"/"network"/"semantic", matches for kind="text"/"dom" with all=true, rows for kind="rows", elements for inspect/snapshot/editable pagination, or pages for history (at most 20).',
+    })),
+    since: Type.Optional(Type.String({
+        minLength: 1,
+        maxLength: 64,
+        description: 'history only: ISO date (local midnight) or date-time; only visits at or after it.',
     })),
     url: Type.Optional(Type.String({
         description: 'Navigation URL or URL wait condition; follow the active Browser provider URL policy for navigation.',
@@ -635,7 +657,7 @@ const BrowserProviderInput = Type.Object({
     }), { minItems: 1, maxItems: 20 })),
     button: Type.Optional(BrowserProviderPointerButton),
     text: Type.Optional(Type.String({
-        description: 'Text to enter, wait for, or explicitly paste, or exact visible identity text for query kind="semantic".',
+        description: 'Text to enter, wait for, or explicitly paste, exact visible identity text for query kind="semantic", or text to match in history titles and URLs.',
     })),
     clear: Type.Optional(Type.Boolean({
         description: 'Clear the target before typing or pasting. Valid only for action="type" or action="paste"; fill always clears (clear:true is accepted as a no-op; use type to append instead of clear:false).',
@@ -693,6 +715,7 @@ export const LOCAL_BROWSER_ACTION_INPUT_CONTRACTS = {
     navigate: { schema: BrowserNavigateInput, optional: false },
     open_tab: { schema: BrowserOpenTabInput, optional: false },
     list_tabs: { schema: BrowserEmptyInput, optional: true },
+    history: { schema: BrowserHistoryInput, optional: true },
     select_tab: { schema: BrowserTabTargetInput, optional: false },
     close_tab: { schema: BrowserTabTargetInput, optional: false },
     mark_tab: { schema: BrowserMarkTabInput, optional: false },
@@ -731,6 +754,7 @@ export const LOCAL_BROWSER_ACTION_NAMES = [
     'navigate',
     'open_tab',
     'list_tabs',
+    'history',
     'select_tab',
     'close_tab',
     'mark_tab',
@@ -760,6 +784,14 @@ export const LOCAL_BROWSER_ACTION_NAMES = [
     'get_js_dialog',
     'handle_js_dialog',
 ];
+/**
+ * Actions a provider exposes only when its capabilities name them. A provider
+ * that declares no action list gets every other action, never these: the
+ * global history of the user's Electron Browser has no headless counterpart.
+ */
+export const LOCAL_BROWSER_DECLARED_ONLY_ACTIONS = new Set([
+    'history',
+]);
 const BrowserActionName = Type.String({
     enum: [...LOCAL_BROWSER_ACTION_NAMES],
     pattern: `^(?:${LOCAL_BROWSER_ACTION_NAMES.join('|')})$`,
@@ -840,7 +872,7 @@ export const LocalBrowserToolDef = {
         observe: Type.Optional(LocalBrowserObserveInput),
     }, {
         additionalProperties: false,
-        description: "Choose one Browser action and provide only that action's input fields, flat inside input; observe sits beside input, never inside it. Query requires input.kind; inspect, back, forward, reload, screenshot, list_tabs, show_tab, and release_tab may omit input.",
+        description: "Choose one Browser action and provide only that action's input fields, flat inside input; observe sits beside input, never inside it. Query requires input.kind; inspect, back, forward, reload, screenshot, list_tabs, history, show_tab, and release_tab may omit input.",
     }),
 };
 export const LocalBrowserInspectToolDef = {

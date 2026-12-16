@@ -366,7 +366,7 @@ let CloudTaskTool = (() => {
             }
             // Freeze the resolved identity with this execution. History/share viewers
             // may not have the original owner's Agent roster when they render receipts.
-            const targetDetails = taskTargetDetails(input, agentDisplayName);
+            const targetDetails = taskTargetDetails(input, agentDisplayName, resolved.config.model, ctx.parentAgentConfig?.model);
             // The foreground task result is intentionally held until the child turn
             // finishes, but a persisted child session is already addressable at this point.
             // Publish that handle as a partial tool result so the parent UI can open
@@ -1488,11 +1488,20 @@ function resolveTaskTarget(input) {
     const value = input.subagent_type ?? '';
     return value.trim() ? { kind: 'subagent_type', value } : undefined;
 }
-function taskTargetDetails(input, displayName) {
+function formatWireModelKey(model) {
+    const providerId = model?.provider_id?.trim();
+    const modelId = model?.model_id?.trim();
+    return modelId ? (providerId ? `${providerId}/${modelId}` : modelId) : undefined;
+}
+function taskTargetDetails(input, displayName, subModelRef, parentModelRef) {
+    const subModel = formatWireModelKey(subModelRef);
+    const parentModel = formatWireModelKey(parentModelRef);
     return {
         ...(input.agent_name !== undefined ? { agent_name: input.agent_name } : {}),
         ...(input.subagent_type !== undefined ? { subagent_type: input.subagent_type } : {}),
         ...(displayName?.trim() ? { agent_display_name: displayName.trim() } : {}),
+        ...(subModel ? { sub_model: subModel } : {}),
+        ...(parentModel ? { parent_model: parentModel } : {}),
     };
 }
 function taskError(input, code, message, details = {}) {

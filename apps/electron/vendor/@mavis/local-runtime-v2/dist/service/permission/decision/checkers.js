@@ -166,6 +166,25 @@ function unwrapCommand(tokens) {
     }
     return tokens.slice(cursor);
 }
+/**
+ * The attachment paths `sendIMMsg` would hand to the host. A notification can
+ * carry files the reply path never touches, so they go through the same
+ * sensitive-path scan every other file argument does.
+ */
+function sendImMsgAttachmentPaths(input) {
+    const files = input.files;
+    if (!Array.isArray(files))
+        return [];
+    const paths = [];
+    for (const entry of files) {
+        if (!entry || typeof entry !== 'object' || Array.isArray(entry))
+            continue;
+        const entryPath = entry.path;
+        if (typeof entryPath === 'string' && entryPath.trim().length > 0)
+            paths.push(entryPath);
+    }
+    return paths;
+}
 function collectPermissionPathOrCommandStrings(toolName, input) {
     const values = [
         input.path,
@@ -173,6 +192,7 @@ function collectPermissionPathOrCommandStrings(toolName, input) {
         input.file_path,
         toolName === 'grep' ? undefined : input.pattern,
         toolName.startsWith('space_') ? input.local_path : undefined,
+        ...(toolName === 'sendIMMsg' ? sendImMsgAttachmentPaths(input) : []),
     ].filter((value) => typeof value === 'string' && value.trim().length > 0);
     if (toolName === 'bash') {
         const command = readPermissionCommand(input);

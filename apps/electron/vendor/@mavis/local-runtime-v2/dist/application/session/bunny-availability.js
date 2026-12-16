@@ -44,6 +44,38 @@ export function bunnyCompositionOptions(options, lateBunny) {
         bindClosedTaskBackgroundRoute: (route) => backgroundTasks.bindClosedTaskRoute(route),
     };
 }
+/** What the coordinator takes from the channel system: the creator check and the final replies. */
+export function coordinatorChannelPorts(channelSystem) {
+    return {
+        ...coordinatorChannelCreatorCheck(channelSystem),
+        ...(channelSystem ? { finalReplies: channelSystem.finalReplies } : {}),
+    };
+}
+/**
+ * An IM Computer Use grant's sender check, for the Bunny composition: the address a task kept
+ * from an admitted direct message must still belong to a coordinator Bot and to that Bot's
+ * verified creator. Only Feishu and WeChat Bots carry a creator proof.
+ */
+function coordinatorChannelCreatorCheck(channelSystem) {
+    if (!channelSystem)
+        return {};
+    const infra = channelSystem.subsystem.wired.channelBridgeInfra;
+    return {
+        verifyCoordinatorChannelCreator: async (channel) => {
+            if (channel.platform !== 'feishu' && channel.platform !== 'wechat')
+                return false;
+            if (!channel.senderId)
+                return false;
+            return infra.isVerifiedCoordinatorCreator({
+                platform: channel.platform,
+                clientName: channel.clientName,
+                chatId: channel.chatId,
+                chatType: channel.chatType,
+                senderId: channel.senderId,
+            });
+        },
+    };
+}
 /**
  * The replay engine, 「先看第一步」 and 影子 Bunny with the gate of their routes. The runtime config
  * is read for production parity, which closes 影子 Bunny like a production build.

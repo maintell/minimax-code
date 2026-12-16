@@ -6,6 +6,7 @@ export const MARKETPLACE_CATEGORY_NAMES = [
     'Business',
     'Sales',
     'Productivity',
+    'Tools',
     'Science & Healthcare',
     'Education',
     'Other',

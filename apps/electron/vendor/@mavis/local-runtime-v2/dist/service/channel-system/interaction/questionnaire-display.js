@@ -196,7 +196,6 @@ export function autoSelectedText(language = resolveQuestionnaireDisplayLanguage(
         ? '当前问卷已按推荐项自动选择，请到桌面端查看。'
         : 'The recommended option was selected automatically. Check it on desktop.';
 }
-/** Short card-header tag for a questionnaire a human answered elsewhere. */
 export function answeredElsewhereCardLabel(language = resolveQuestionnaireDisplayLanguage()) {
     return language === 'zh' ? '✅ 已在其他端回答' : '✅ Answered elsewhere';
 }

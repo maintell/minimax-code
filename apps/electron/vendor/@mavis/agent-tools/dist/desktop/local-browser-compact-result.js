@@ -212,8 +212,31 @@ export function summarizeCompactActionResult(action, result) {
     // A fill/type target that lost focus: the field that takes the input instead.
     if (isRecord(result.inputTarget))
         summary.inputTarget = sanitizeBrowserResult(result.inputTarget);
+    if (action === 'history')
+        appendHistoryEntries(summary, result);
     appendTabControlFields(action, summary, result);
     return summary;
+}
+const COMPACT_HISTORY_ENTRY_LIMIT = 20;
+const COMPACT_HISTORY_STRING_LIMITS = { title: 256, url: 2_048, visitedAt: 64 };
+/** history: the pages the provider returned, each cut to its three fields. */
+function appendHistoryEntries(summary, result) {
+    if (!Array.isArray(result.entries))
+        return;
+    summary.entries = result.entries
+        .filter(isRecord)
+        .slice(0, COMPACT_HISTORY_ENTRY_LIMIT)
+        .map((entry) => {
+        const bounded = {};
+        for (const [key, limit] of Object.entries(COMPACT_HISTORY_STRING_LIMITS)) {
+            const value = entry[key];
+            if (typeof value === 'string')
+                bounded[key] = value.slice(0, limit);
+        }
+        return bounded;
+    });
+    if (typeof result.hasMore === 'boolean')
+        summary.hasMore = result.hasMore;
 }
 /** Dialog identity only; dialog text reaches the model through inspect's virtual modal. */
 export function boundedJsDialogIdentity(value) {

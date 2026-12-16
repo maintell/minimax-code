@@ -42,7 +42,7 @@ function hasWorkspaceProjectRunLocation(runLocation) {
  * Whether a stored Session is in the default Project. A stored record carries the flag it was
  * classified with; an explicit run location keeps its worktree Project even under a stale flag.
  */
-export function isStoredDefaultProjectSession(session) {
+function isStoredDefaultProjectSession(session) {
     return session.isDefaultWorkspace === true && session.runLocation === undefined;
 }
 /**

@@ -4,7 +4,7 @@ import { sessionLocks, isDeletionOwnerKind, turnIngress, turnIngressClientReques
 import { COMPACTION_DELETING_OWNER_KIND, DELETION_FENCE_EXPIRES_AT_MS, MAINTENANCE_DELETING_OWNER_KIND, MAINTENANCE_OWNER_KIND, recoverDeadLegacyOwnerInTransaction, recoverExpiredInTransaction, recoverProcessRestartInTransaction, shouldRecoverStalledLegacyTurnLease, SESSION_DELETION_OWNER_KIND, TURN_DELETING_OWNER_KIND, } from './turn-lease-recovery.js';
 import { pendingSettlementOf, recoverAdmissionPendingSettlementInTransaction, recoverPendingSettlementInTransaction, releaseOrPromoteDeletionFence, samePendingSettlement, } from './pending-settlement-recovery.js';
 import { createPluginHookSessionPersistence } from './plugin-hook-session.repository.js';
-import { findClientRequestBindings, findLatestExecutionTurn, findLatestTurnActivity, insertReceiptAliases, persistedTurnConsumesQueuePause, publishQueueFacts, } from './turn-ingress-persistence.js';
+import { findClientRequestBindings, findLatestExecutionTurn, findLatestTurnActivity, findTurnContinuedFrom, insertReceiptAliases, persistedTurnConsumesQueuePause, publishQueueFacts, } from './turn-ingress-persistence.js';
 const DEFAULT_LEASE_MS = 30 * 60 * 1_000;
 export function createTurnRepository(options) {
     const nowMs = options.nowMs ?? Date.now;
@@ -136,6 +136,7 @@ export function createTurnRepository(options) {
         findActiveTurn: async (sessionId) => findActiveTurn(options.db, sessionId, nowMs(), (ownerId) => isOwnedByOtherLiveRuntime(ownerId, { isLeaseOwnerAlive, isLeaseOwnerCurrent })),
         findLatestTurnActivity: async (sessionId) => findLatestTurnActivity(options.db, sessionId),
         findLatestExecutionTurn: async (sessionId) => findLatestExecutionTurn(options.db, sessionId),
+        findTurnContinuedFrom: async (sessionId, turnId) => findTurnContinuedFrom(options.db, sessionId, turnId),
         findPreviousTurnStartedAt: async (sessionId, turnId) => findPreviousTurnStartedAt(options.db, sessionId, turnId),
         ...pluginHookSessionPersistence,
         findSteeringReceipt: (input) => findSteeringReceipt(options, input),

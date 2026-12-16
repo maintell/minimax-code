@@ -224,3 +224,17 @@ export function revealMiniAppWindow(window) {
         window.show();
     window.focus();
 }
+/**
+ * Autostart's presentation: a hidden separate window goes to the Dock / taskbar minimized
+ * without taking focus; a window that is already shown or minimized is left exactly as it is.
+ * The window's own show/minimize listeners report the change to memory attention.
+ */
+export function presentMiniAppWindowMinimized(window) {
+    if (window.isVisible() || window.isMinimized())
+        return;
+    // `minimize()` alone on a hidden window would show it with SW_SHOWMINIMIZED on Windows, which
+    // activates it, and AppKit's miniaturize of a never-ordered-in window is not guaranteed on
+    // macOS; showing it inactive first is the safe path on both, at the cost of a brief flash.
+    window.showInactive();
+    window.minimize();
+}

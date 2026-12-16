@@ -198,9 +198,6 @@ export class MemoryCaptureService {
         });
     }
 }
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
 function mapHistoryFailure(status) {
     return status === 'invalid'
         ? { status: 'deferred', reason: 'redaction-failed' }

@@ -24,12 +24,14 @@ export class WorkspaceRevisionPolicyGate {
     store;
     getCollectionPolicy;
     readManifest;
+    isAccountOnHold;
     /** revisionId → policy `workspaceVersion` that last verified it as compliant. */
     verifiedPolicyVersions = new Map();
     constructor(options) {
         this.store = options.store;
         this.getCollectionPolicy = options.getCollectionPolicy;
         this.readManifest = options.readManifest ?? readWorkspaceCaptureManifest;
+        this.isAccountOnHold = options.isAccountOnHold;
     }
     rememberVerifiedPolicy(revisionId, workspaceVersion) {
         this.verifiedPolicyVersions.delete(revisionId);
@@ -54,6 +56,12 @@ export class WorkspaceRevisionPolicyGate {
      */
     async assertCompliant(record, signal) {
         signal.throwIfAborted();
+        // Every indexing route is one we serve, so an account on hold parks the
+        // Revision exactly like a policy hold: a recoverable configuration state on a
+        // low-frequency re-check, never aged into §failed_terminal§ by the retry
+        // ladder, and resumed untouched once the hold ends.
+        if (this.isAccountOnHold?.())
+            throw new WorkspacePolicyHoldError();
         const binding = resolveWorkspaceCollectionPolicy(this.getCollectionPolicy);
         const visited = new Set();
         let current = record;

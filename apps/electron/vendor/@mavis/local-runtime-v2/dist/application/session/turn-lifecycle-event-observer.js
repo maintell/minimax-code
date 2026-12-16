@@ -27,13 +27,31 @@ function combineTurnTerminalExtensions(...extensions) {
     };
 }
 export function createSessionTurnLifecycleEvents(input) {
-    const { captureAfterTurn, terminals = [], ...options } = input;
+    const { captureAfterTurn, evalCaptures, terminals = [], ...options } = input;
+    const captureEvalTurn = evalCaptures ? bindEvalTurnCaptures(evalCaptures) : undefined;
     const terminal = combineTurnTerminalExtensions(...terminals);
     return new SessionTurnLifecycleEventObserver({
         ...options,
         ...(terminal ? { terminal } : {}),
-        workspaceRevision: { captureAfterTurn },
+        workspaceRevision: {
+            captureAfterTurn: (sessionId) => captureAfterTurn(sessionId),
+            ...(captureEvalTurn ? { captureEvalTurnEnded: captureEvalTurn } : {}),
+        },
     });
+}
+/**
+ * Internal-build eval captures: the baseline is taken in the background when a
+ * Session is created, and the returned hook captures each ended Turn. Both are
+ * detached by the indexing owner and are no-ops on other builds.
+ */
+function bindEvalTurnCaptures({ facts, indexing, }) {
+    facts.bindSessionObserver((fact) => {
+        if (fact.kind === 'created' ||
+            (fact.kind === 'visibility-updated' && fact.session.visibility !== 'hidden')) {
+            indexing.captureEvalTurn(fact.session.sessionId, { trigger: 'session_created' });
+        }
+    });
+    return (sessionId, turn) => indexing.captureEvalTurn(sessionId, { trigger: 'turn_end', ...turn });
 }
 const MINIAPP_AUTHORING_PURPOSE = 'miniapp-authoring';
 /**
@@ -76,6 +94,13 @@ export class SessionTurnLifecycleEventObserver {
         const status = lifecycleStatus(input.event);
         if (!status)
             return;
+        if (status !== 'running') {
+            // Admit `turn_end` synchronously before the first `await`: `observeRuntimeEvent`
+            // runs detached from `RequiredAgentEventDelivery`, so waiting behind terminal
+            // memory/payload queries would let the next Turn's `beforeStart` (`turn_start`)
+            // enter the Session lane before `turn_end` registered.
+            this.captureEvalTurnEnded(input.context);
+        }
         try {
             const identity = await this.ensureStarted(input.context);
             if (status === 'running')
@@ -85,7 +110,7 @@ export class SessionTurnLifecycleEventObserver {
             const extras = status === 'completed' ? await this.terminalPayload(turn) : undefined;
             this.publishTerminal(turn, identity, input.event, extras);
             this.notifyTerminal((terminal) => terminal.published(turn));
-            await this.captureWorkspaceRevision(input.context.sessionId);
+            await this.captureWorkspaceRevision(input.context);
             if (identity.purpose === MINIAPP_AUTHORING_PURPOSE) {
                 await this.reconcileMiniAppCreation(input.context.sessionId);
             }
@@ -184,12 +209,26 @@ export class SessionTurnLifecycleEventObserver {
             // The creation is reconciled again on the next Launchpad read; the Turn outcome stands.
         }
     }
-    async captureWorkspaceRevision(sessionId) {
+    captureEvalTurnEnded(context) {
+        try {
+            this.options.workspaceRevision?.captureEvalTurnEnded?.(context.sessionId, {
+                turnId: context.turnId,
+                turnSequence: context.turnSequence,
+            });
+        }
+        catch {
+            // Eval captures are best-effort and cannot affect the Turn outcome.
+        }
+    }
+    async captureWorkspaceRevision(context) {
         const capture = this.options.workspaceRevision?.captureAfterTurn;
         if (!capture)
             return;
         try {
-            await capture(sessionId);
+            await capture(context.sessionId, {
+                turnId: context.turnId,
+                turnSequence: context.turnSequence,
+            });
         }
         catch {
             // Revision capture is best-effort and cannot affect the Turn outcome.

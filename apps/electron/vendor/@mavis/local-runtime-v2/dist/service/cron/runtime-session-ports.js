@@ -1,7 +1,7 @@
 import { decodeCronModel } from '@mavis/shared/cron-model';
 import { createCronSessionPurpose, formatCronRunTitle, isSelfReminderId, } from '@mavis/shared/cron-purpose';
 import { createHostCronSessionCreation } from './adapters/session-creation.adapter.js';
-import { NO_MAIN_CONVERSATION_AGENTS, } from './contracts.js';
+import { CRON_DELIVERY_HANDED_OFF, NO_MAIN_CONVERSATION_AGENTS, } from './contracts.js';
 import { deliverRuntimeCron } from './runtime-delivery.js';
 import { CronDeliveryDeferredError } from './errors.js';
 /** Binds Cron's session ports to the V2 Agent, Session, and Turn capabilities. */
@@ -82,6 +82,9 @@ export function createRuntimeCronSessionPorts(options) {
         },
         delivery: {
             deliver: async (request) => {
+                const handedOff = handOff(options.deliveryHandoff?.(), request);
+                if (handedOff)
+                    return handedOff;
                 const replyChannel = mainConversationAgents(request.agentName)
                     ? readScheduleOrigin(options.scheduleOrigin, request.cronId)
                     : undefined;
@@ -105,6 +108,30 @@ export function createRuntimeCronSessionPorts(options) {
             },
         },
     };
+}
+/**
+ * Hands the run to the owner of its Session when that owner takes it. A run already handed off
+ * is being delivered by that owner now; a hand-off that throws is delivered here as before.
+ */
+function handOff(handoff, request) {
+    if (!handoff || request.handedOff)
+        return undefined;
+    try {
+        if (!handoff.accepts(request.sessionId))
+            return undefined;
+        handoff.handOff({
+            cronId: request.cronId,
+            runId: request.runId,
+            sessionId: request.sessionId,
+            agentName: request.agentName,
+            ...(request.scheduledForMs === undefined ? {} : { scheduledForMs: request.scheduledForMs }),
+            selfReminder: isSelfReminderId(request.cronId),
+        });
+    }
+    catch {
+        return undefined;
+    }
+    return { delivered: false, handedOff: true, errorCode: CRON_DELIVERY_HANDED_OFF };
 }
 /** A lookup failure only keeps the run on the desktop. */
 function readScheduleOrigin(lookup, cronId) {

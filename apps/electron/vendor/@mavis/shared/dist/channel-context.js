@@ -8,9 +8,6 @@
  * for end-to-end message tracing from IM platform to agent response.
  */
 import { randomUUID, getRandomValues } from 'node:crypto';
-// ---------------------------------------------------------------------------
-// Factory: TraceContext
-// ---------------------------------------------------------------------------
 /**
  * Generate a 32-char hex trace ID (UUID without dashes).
  * Compatible with the existing `RequestContext.traceId` format.
@@ -24,7 +21,6 @@ function generateSpanId() {
     getRandomValues(bytes);
     return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
 }
-/** Create a root TraceContext for a new inbound message. */
 export function createTraceContext(platform, clientName, platformMessageId) {
     return {
         traceId: generateTraceId(),
@@ -82,7 +78,6 @@ export function createChannelContext(params, clientName) {
 export function toRequestContext(ctx) {
     return { traceId: ctx.trace.traceId };
 }
-/** Convert a standalone TraceContext to RequestContext. */
 export function traceToRequestContext(trace) {
     return { traceId: trace.traceId };
 }

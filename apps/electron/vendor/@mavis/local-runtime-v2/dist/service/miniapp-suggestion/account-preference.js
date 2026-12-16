@@ -1,7 +1,6 @@
 import { getRuntimeBuildEnv, getRuntimeRegion, } from '@mavis/config';
 import { readPreferenceValue, upsertPreferenceValue } from '../../infra/db/preference-values.js';
 const ACCOUNT_PREFERENCE_KEY_PREFIX = 'miniapp-suggestion.enabled.v1';
-/** The account-scoped key of the MiniApp suggestion switch. */
 function miniAppSuggestionAccountPreferenceKey(scope) {
     return `${ACCOUNT_PREFERENCE_KEY_PREFIX}:${JSON.stringify([scope.principalId, scope.deployment])}`;
 }

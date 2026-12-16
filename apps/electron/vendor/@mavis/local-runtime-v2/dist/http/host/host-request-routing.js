@@ -22,6 +22,8 @@ export function buildHostRouteApiInput(host, privateFields) {
         configUpdater: host.configUpdater,
         ptcDefault: host.ptcDefault,
         authContextGetter: host.authContextGetter,
+        accountHold: host.accountHold,
+        accountHoldReporter: host.accountHoldReporter,
         routingContextGetter: host.routingContextGetter,
         fetchImpl: host.fetchImpl,
         hostDiagnosticsProvider: privateFields.hostDiagnosticsProvider,
@@ -46,6 +48,7 @@ export function buildHostRouteApiInput(host, privateFields) {
         getProcessLocalRuntimeDiagnostics: () => host.getProcessLocalRuntimeDiagnostics(),
         permissionRouteContext: () => host.permissionRouteContext(),
         syncAcceptEditsSeed: () => resolveLocalPermissionService(privateFields.routeContextHost).syncAcceptEditsSeed(),
+        serializePermissionModeUpdate: (task) => host.serializePermissionModeUpdate(task),
     };
 }
 //# sourceMappingURL=host-request-routing.js.map

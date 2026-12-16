@@ -1,4 +1,5 @@
-import { formatPluginId, isBuiltInPluginMarketplace, LOCAL_PLUGIN_MARKETPLACE, OFFICIAL_PLUGIN_MARKETPLACE, pluginIdKey, } from '@mavis/shared';
+import { MAC_APPS_MARKETPLACE, isUserManagedPluginMarketplace } from '@mavis/shared/plugin-id';
+import { formatPluginId, LOCAL_PLUGIN_MARKETPLACE, OFFICIAL_PLUGIN_MARKETPLACE, pluginIdKey, } from '@mavis/shared';
 import { InstalledPluginSource, MarketplaceCategory, PluginInstallationPolicy, } from '@mavis/thrift-gen/generated/desktop-service/types';
 import { withConnectorCatalog } from '../../app/plugin-apps.js';
 import { findInstalledLocalPlugin, findLocalPlugin } from '../../plugin-system-helpers.js';
@@ -9,13 +10,15 @@ import { PluginRegistryClient } from './registry-client.js';
 import { effectiveInstallationPolicy } from './repository.js';
 import { builtInMarketplaces, catalogEntryDetail, catalogEntrySummary, installedIdentityFields, localMarketplaceSummary, marketplaceInfo, nameHolder, nameOwnerField, } from './wire/marketplace-views.js';
 import { categoryId, categoryName, declaredTransport, optionalPluginIcon, pluginPackageSummary, } from './wire/package-views.js';
+import { decodeInstalledCursor, decodeLocalCursor, encodeCursor, pageLimit, } from './wire/page-cursor.js';
+import { overlayOfficialMarketplaceSkills } from './wire/builtin-host-skills.js';
 import { installedOfficialPostInstall, withInstallPostInstall } from './wire/post-install.js';
 import { PluginDesktopFacadeError, readUserMarketplaceName, resolveCatalogTarget, resolvePluginTarget, userMarketplaceOf, } from './wire/plugin-selector.js';
+import { MacAppCatalog } from './wire/mac-app-catalog.js';
+import { localStandaloneSkillSummary } from './wire/standalone-skills.js';
 export { PluginDesktopFacadeError } from './wire/plugin-selector.js';
-const DEFAULT_LIMIT = 50;
 /** MCP discovery retries start at 10 s; one retry fits before the card reports loading. */
 const PLUGIN_CAPABILITY_READINESS_WAIT_MS = 20_000;
-const MAX_LIMIT = 200;
 const NO_MARKETPLACE_STATES = new Map();
 /**
  * Desktop projection over the Cloud registry, user-added marketplaces, and the
@@ -24,6 +27,7 @@ const NO_MARKETPLACE_STATES = new Map();
  */
 export class PluginDesktopFacade {
     options;
+    macApps = new MacAppCatalog();
     constructor(options) {
         this.options = options;
     }
@@ -40,6 +44,13 @@ export class PluginDesktopFacade {
         const target = resolveCatalogTarget(req);
         if (target.kind === 'official') {
             return this.projectStandaloneSkillAdded(await this.overlayOfficialMarketplaceState(await this.options.registryClient.listMarketplace(req)));
+        }
+        if (target.kind === 'user' && target.marketplace === MAC_APPS_MARKETPLACE) {
+            const snapshot = await this.options.system.refreshLocalPluginsForMarketplace({
+                reuseCached: true,
+            });
+            const summaries = await this.macApps.list(snapshot, req.keyword);
+            return { ...marketplaceSummaryPage(summaries, req), tagDefinitions: [] };
         }
         if (target.kind === 'user')
             return this.listUserMarketplace(target.marketplace, req);
@@ -81,6 +92,9 @@ export class PluginDesktopFacade {
                 ...response,
                 plugin: {
                     ...response.plugin,
+                    ...(response.plugin.skills && {
+                        skills: overlayOfficialMarketplaceSkills(response.plugin.summary.name, response.plugin.skills, { computerUseSupported: this.options.computerUseSupported }),
+                    }),
                     ...(postInstall ? { postInstall } : {}),
                     summary: overlayOfficialSummary(response.plugin.summary, installations, this.options.system.currentSnapshot, this.options.system.forbiddenPluginNames),
                 },
@@ -90,6 +104,9 @@ export class PluginDesktopFacade {
             reuseCached: true,
         });
         const marketplace = userMarketplaceOf(target.selector);
+        if (marketplace === MAC_APPS_MARKETPLACE) {
+            return { plugin: await this.macApps.detail(target.selector.name, localSnapshot) };
+        }
         if (marketplace) {
             return this.getUserMarketplacePlugin(localSnapshot, {
                 name: target.selector.name,
@@ -248,6 +265,10 @@ export class PluginDesktopFacade {
     }
     async removePluginMarketplace(req) {
         const result = await this.requireMarketplaces().remove(readUserMarketplaceName(req.marketplaceName));
+        // Even a removal that stops at a failed plugin has committed the earlier uninstalls.
+        for (const id of result.uninstalled) {
+            await this.releaseMiniAppAfterUninstall('uninstall', false, id.name, 'local');
+        }
         return {
             removed: result.removed,
             uninstalledPlugins: result.uninstalled.map(formatPluginId),
@@ -381,7 +402,7 @@ export class PluginDesktopFacade {
                 installationPolicy: response.installationPolicy ?? PluginInstallationPolicy.USER_MANAGED,
                 ...(response.package ? { package: response.package } : {}),
             }, scope);
-            this.forgetMiniAppPermissions(action, response.installExists, requestedName, 'official');
+            await this.releaseMiniAppAfterUninstall(action, response.installExists, requestedName, 'official');
             return await withInstallPostInstall(this.options.system, action, requestedName, response);
         }
         catch (error) {
@@ -392,11 +413,56 @@ export class PluginDesktopFacade {
             throw error;
         }
     }
-    /** A confirmed uninstall drops the Mini App switches; a reinstall starts fully enabled. */
-    forgetMiniAppPermissions(action, installExists, pluginName, source) {
+    /**
+     * A confirmed uninstall drops the Mini App grants of every account (a reinstall starts afresh)
+     * and releases what other owners keep for the Mini App.
+     */
+    async releaseMiniAppAfterUninstall(action, installExists, pluginName, source) {
         if (action !== 'uninstall' || installExists)
             return;
-        this.options.system.miniAppPublication.forgetPermissions(pluginName, source);
+        // The uninstall is already committed, so release is best effort and never fails it.
+        // A same-name copy, even disabled or withheld by the Host version gate, keeps the Mini App:
+        // its source keeps the permission switches, and either source keeps the plugin-wide state.
+        const remaining = await this.installedMiniAppSources(pluginName, source);
+        if (!(source === 'local' ? remaining.local : remaining.official)) {
+            try {
+                this.options.system.miniAppPublication.forgetPermissions(pluginName, source);
+            }
+            catch (error) {
+                this.options.logger?.warn({ pluginName, error: error instanceof Error ? error.message : String(error) }, 'Mini App uninstall could not forget its permission switches');
+            }
+        }
+        if (remaining.local || remaining.official)
+            return;
+        try {
+            await this.options.onMiniAppUninstalled?.(pluginName);
+        }
+        catch {
+            // The composition root logs the hook's own failures.
+        }
+    }
+    /** Which sources still install a Mini App named `pluginName`; unread sources count as none. */
+    async installedMiniAppSources(pluginName, source) {
+        // A local copy read before the official states failed still keeps the Mini App.
+        let local = false;
+        try {
+            const system = this.options.system;
+            await system.waitUntilReady();
+            local = system.currentSnapshot.localPlugins.some((entry) => entry.name === pluginName &&
+                entry.unavailableReason !== 'SOURCE_MISSING' &&
+                Boolean((entry.authoredPlugin ?? entry.plugin).miniapp));
+            // A remaining local copy already keeps the plugin-wide state; official is read only when
+            // its permission switches or that state depend on it.
+            const official = (source === 'official' || !local) &&
+                (await system.listOfficialPluginStates()).some((entry) => entry.installation.installed &&
+                    entry.installation.name === pluginName &&
+                    Boolean(entry.plugin?.miniapp));
+            return { local, official };
+        }
+        catch (error) {
+            this.options.logger?.warn({ pluginName, error: error instanceof Error ? error.message : String(error) }, 'Mini App uninstall could not read the remaining Mini Apps; releasing it');
+            return { local, official: false };
+        }
     }
     async mutateLocal(selector, action) {
         const marketplace = userMarketplaceOf(selector);
@@ -404,6 +470,18 @@ export class PluginDesktopFacade {
             // LOCAL packages arrive through files, Git import, or a user-added marketplace.
             if (!marketplace)
                 throw new PluginDesktopFacadeError('LOCAL_PLUGIN_INSTALL_UNSUPPORTED');
+            if (marketplace === MAC_APPS_MARKETPLACE) {
+                const pkg = await this.macApps.read(selector.name);
+                const installed = await this.options.system.localInstaller.link({
+                    id: { name: pkg.name, marketplace },
+                    rootPath: pkg.rootPath,
+                });
+                return {
+                    source: InstalledPluginSource.LOCAL,
+                    installExists: true,
+                    enabled: installed.enabled,
+                };
+            }
             const installed = await this.requireMarketplaces().install({
                 name: selector.name,
                 marketplace,
@@ -419,7 +497,7 @@ export class PluginDesktopFacade {
         const result = action === 'uninstall'
             ? await this.options.system.uninstallLocalPlugin(selector)
             : await this.options.system.setLocalPluginEnabled(selector, action === 'enable');
-        this.forgetMiniAppPermissions(action, result.installExists, selector.name, 'local');
+        await this.releaseMiniAppAfterUninstall(action, result.installExists, selector.name, 'local');
         return {
             source: InstalledPluginSource.LOCAL,
             installExists: result.installExists,
@@ -442,7 +520,7 @@ export class PluginDesktopFacade {
                 throw new PluginDesktopFacadeError('PLUGIN_NOT_FOUND');
             id = installed.id;
         }
-        if (isBuiltInPluginMarketplace(id.marketplace)) {
+        if (!isUserManagedPluginMarketplace(id.marketplace)) {
             throw new PluginDesktopFacadeError('PLUGIN_UPDATE_UNSUPPORTED');
         }
         const result = await this.requireMarketplaces().update(id);
@@ -519,7 +597,7 @@ export class PluginDesktopFacade {
     /** Marketplace facts are hints: listing never fails because they are unavailable. */
     async describeInstalled(snapshot) {
         const service = this.options.marketplaces;
-        const plugins = snapshot.localPlugins.filter((plugin) => !isBuiltInPluginMarketplace(plugin.id.marketplace));
+        const plugins = snapshot.localPlugins.filter((plugin) => isUserManagedPluginMarketplace(plugin.id.marketplace));
         if (!service || plugins.length === 0)
             return NO_MARKETPLACE_STATES;
         try {
@@ -564,49 +642,21 @@ function assertOfficialMutationResponse(response, requestedName) {
         throw new PluginDesktopFacadeError('PLUGIN_MUTATION_PACKAGE_INVALID');
     }
 }
-function localStandaloneSkillSummary(skill) {
-    return {
-        id: stableLocalSkillId(skill),
-        name: skill.name,
-        ...(skill.displayName ? { displayName: skill.displayName } : {}),
-        ...(skill.description ? { description: skill.description } : {}),
-        ...(skill.displayDescription ? { displayDescription: skill.displayDescription } : {}),
-        ...(skill.sourceType !== undefined ? { sourceType: skill.sourceType } : {}),
-        ...(skill.creatorInfo ? { creatorInfo: skill.creatorInfo } : {}),
-        ...(skill.createdAt !== undefined ? { createdAt: skill.createdAt } : {}),
-        ...(skill.updatedAt !== undefined ? { updatedAt: skill.updatedAt } : {}),
-        added: true,
-    };
-}
-/** Stable page identity for local Skills that do not own a Marketplace database id. */
-function stableLocalSkillId(skill) {
-    const identity = [skill.locationUri, skill.sourceKind, skill.agentName, skill.name]
-        .filter((value) => typeof value === 'string' && value.length > 0)
-        .join('\u0000');
-    let high = 0xdeadbeef;
-    let low = 0x41c6ce57;
-    for (let index = 0; index < identity.length; index += 1) {
-        const code = identity.charCodeAt(index);
-        high = Math.imul(high ^ code, 2_654_435_761);
-        low = Math.imul(low ^ code, 1_597_334_677);
-    }
-    high =
-        Math.imul(high ^ (high >>> 16), 2_246_822_507) ^ Math.imul(low ^ (low >>> 13), 3_266_489_909);
-    low =
-        Math.imul(low ^ (low >>> 16), 2_246_822_507) ^ Math.imul(high ^ (high >>> 13), 3_266_489_909);
-    const value = 4_294_967_296 * (low & 0x1fffff) + (high >>> 0);
-    return -(value || 1);
-}
 function localMarketplacePage(snapshot, req, states) {
     const filter = normalizedKeyword(req.keyword);
-    const category = req.category;
-    const categoryKey = category ?? -1;
-    const cursor = decodeLocalCursor(req.cursor, filter, categoryKey);
-    const limit = pageLimit(req.limit);
     const items = snapshot.localPlugins
         .filter((plugin) => pluginMatchesKeyword([plugin.id.name, plugin.name, plugin.displayName, plugin.description], filter))
-        .filter((plugin) => category === undefined || category === categoryId(plugin.plugin.category))
         .map((plugin) => localMarketplaceSummary(plugin, states.get(pluginIdKey(plugin.id))));
+    return marketplaceSummaryPage(items, req);
+}
+function marketplaceSummaryPage(summaries, req) {
+    const filter = normalizedKeyword(req.keyword);
+    const categoryKey = req.category ?? -1;
+    const cursor = decodeLocalCursor(req.cursor, filter, categoryKey);
+    const limit = pageLimit(req.limit);
+    const items = req.category === undefined
+        ? summaries
+        : summaries.filter((item) => item.category === req.category);
     const offset = cursor?.offset ?? 0;
     const plugins = items.slice(offset, offset + limit);
     const nextOffset = offset + plugins.length;
@@ -756,60 +806,6 @@ function isStandaloneSkillAdded(item, installed) {
     if (sourceUrl && installed.sourceUrls.has(sourceUrl))
         return true;
     return installed.names.has(normalizedName(item.name));
-}
-function decodeInstalledCursor(value, filter) {
-    if (!value)
-        return undefined;
-    const parsed = decodeCursor(value);
-    if (parsed.version !== 1 || parsed.kind !== 'installed' || parsed.filter !== filter) {
-        throw new PluginDesktopFacadeError('PLUGIN_CURSOR_INVALID');
-    }
-    return readInstalledStage(parsed, filter);
-}
-function readInstalledStage(parsed, filter) {
-    if (parsed.stage === 'snapshot' && isOffset(parsed.offset)) {
-        return { version: 1, kind: 'installed', filter, stage: 'snapshot', offset: parsed.offset };
-    }
-    throw new PluginDesktopFacadeError('PLUGIN_CURSOR_INVALID');
-}
-function decodeLocalCursor(value, filter, category) {
-    if (!value)
-        return undefined;
-    const parsed = decodeCursor(value);
-    if (parsed.version !== 1 ||
-        parsed.kind !== 'marketplace-local' ||
-        parsed.filter !== filter ||
-        parsed.category !== category ||
-        !isOffset(parsed.offset)) {
-        throw new PluginDesktopFacadeError('PLUGIN_CURSOR_INVALID');
-    }
-    return { version: 1, kind: 'marketplace-local', filter, category, offset: parsed.offset };
-}
-function encodeCursor(value) {
-    return Buffer.from(JSON.stringify(value), 'utf8').toString('base64url');
-}
-function decodeCursor(value) {
-    try {
-        const parsed = JSON.parse(Buffer.from(value, 'base64url').toString('utf8'));
-        if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
-            return parsed;
-        }
-    }
-    catch {
-        // Mapped to the stable cursor error below.
-    }
-    throw new PluginDesktopFacadeError('PLUGIN_CURSOR_INVALID');
-}
-function pageLimit(value) {
-    if (value === undefined)
-        return DEFAULT_LIMIT;
-    if (!Number.isInteger(value) || value <= 0) {
-        throw new PluginDesktopFacadeError('PLUGIN_LIMIT_INVALID');
-    }
-    return Math.min(value, MAX_LIMIT);
-}
-function isOffset(value) {
-    return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
 }
 function normalizedKeyword(value) {
     return normalizedName(value ?? '');

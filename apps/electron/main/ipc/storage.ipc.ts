@@ -1,19 +1,16 @@
-/**
- * 存储模块 IPC 处理
- * 使用 electron-store 存储配置
- */
 import path from "path";
 import fs from "fs";
 import { app, BrowserWindow, session, ipcMain } from "electron";
 import electronStore from "electron-store";
 import { isProd, isStaging, isTest, isDev, isZh, LOCALE, isEn } from "../config/env";
 import { IPC_CHANNELS, SHORTCUT_KEYS } from "../config/constants";
-import { setLocalRuntimeAuthContext, setLocalRuntimeContextWindowUsageEnabled, syncLocalRuntimeAuthContext } from "../modules/local-runtime";
+import { setLocalRuntimeAuthContext, setLocalRuntimeContextWindowUsageEnabled, setLocalRuntimeLocale, syncLocalRuntimeAuthContext } from "../modules/local-runtime";
 import { logger } from "../utils";
 import { scheduleMcodeToolsAuthorization, clearMcodeToolsAuthorization } from "../modules/mcode-tools";
 import { resolveAccountOnboardingInstallCohort, resolveDesktopOnboardingMode } from "../windows/accountOnboardingEligibility";
 import { DEFAULT_DESKTOP_TYPOGRAPHY, getDesktopTypographySnapshot, desktopTypographyEquals } from "../modules/desktop-typography";
 import { DEFAULT_DESKTOP_APPEARANCE_STATE, getDesktopAppearanceState, emitDesktopAppearanceCommitted, desktopAppearanceStatesEqual, mergeDesktopAppearancePatch } from "../modules/desktop-appearance";
+import { emitDesktopLanguageCommitted } from "../modules/desktop-language";
 import { OFFLINE_USER_ID, buildOfflineUser, configureOfflineIdentity, isOffline } from "../modules/connectivity/offline-mode";
 /**
  * 根据国内/海外版本和环境区分存储配置名称
@@ -40,7 +37,7 @@ function getEnvSuffix() {
         return '-test';
     if (isDev)
         return '-dev';
-    return ''; // 默认为线上
+    return '';
 }
 const ENV_SUFFIX = getEnvSuffix();
 const STORE_NAME = isZh
@@ -55,15 +52,12 @@ const HAD_EXISTING_DESKTOP_STORE = fs.existsSync(path.join(app.getPath('userData
 function getDefaultLanguage() {
     // 获取系统语言（如 'en-US', 'zh-CN', 'zh-TW' 等）
     const systemLocale = app.getLocale();
-    // 如果系统语言以 'zh' 开头，使用中文
     if (systemLocale?.toLowerCase().startsWith('zh')) {
         return 'zh';
     }
-    // 如果系统语言以 'en' 开头，使用英文
     if (systemLocale?.toLowerCase().startsWith('en')) {
         return 'en';
     }
-    // 其他情况使用构建时的语言环境
     return LOCALE;
 }
 const LEGACY_MINI_CHAT_SHORTCUT = 'Alt+A';
@@ -77,6 +71,7 @@ const defaultConfig = {
     runOnStartup: true,
     appModePreference: null,
     earlyAccessUpdateEnabled: false,
+    disableAutoUpdateCheck: false,
     webLinkOpenDestination: 'embedded',
     localLinkOpenDestination: 'embedded',
     mergeRequestLinkOpenDestination: 'panel',
@@ -102,7 +97,6 @@ const defaultConfig = {
     swimLaneName: '',
     chatPermissions: {},
     maxChatPermissions: 50,
-    /** 是否开启定时任务通知, 默认开启 */
     scheduleNotification: true,
 };
 const defaultLocalStorageConfig = {
@@ -113,7 +107,6 @@ const defaultLocalStorageConfig = {
         hadExistingDesktopStore: HAD_EXISTING_DESKTOP_STORE,
     }),
 };
-// 创建 store 实例
 const store = new electronStore({
     name: STORE_NAME,
     defaults: {
@@ -152,9 +145,6 @@ if (initialLocalStorageConfig.accountOnboardingInstallCohort === undefined) {
 export function getStoredMainWindowState() {
     return store.get('mainWindowState') ?? null;
 }
-/**
- * 记录主窗口几何状态。
- */
 export function setStoredMainWindowState(state) {
     store.set('mainWindowState', state);
 }
@@ -207,15 +197,9 @@ export function broadcastDesktopAppearanceSnapshot() {
     emitDesktopAppearanceCommitted(snapshot);
     return snapshot;
 }
-/**
- * 获取 tokens
- */
 export function getTokens() {
     return store.get('tokens') || {};
 }
-/**
- * 保存 tokens
- */
 export function setTokens(tokens) {
     store.set('tokens', tokens);
 }
@@ -236,15 +220,9 @@ export function bootstrapTokensFromManagedRuntimeEnv() {
     logger.info('[Storage] Bootstrapped access token from managed runtime env');
     return nextTokens;
 }
-/**
- * 清除 tokens
- */
 export function clearTokens() {
     store.set('tokens', {});
 }
-/**
- * 获取用户信息
- */
 export function getUserInfo() {
     return store.get(sharedAuthStorageEnabled ? 'sharedUser' : 'user') || {};
 }
@@ -307,9 +285,6 @@ function emitSwimLaneNameChanged(nextLane, previousLane) {
         }
     }
 }
-/**
- * 保存用户信息
- */
 export function setUserInfo(user) {
     store.set(sharedAuthStorageEnabled ? 'sharedUser' : 'user', {
         ...(getUserInfo() || {}),
@@ -345,9 +320,6 @@ export function replaceSharedUserInfo(user) {
         }
     }
 }
-/**
- * 清除用户信息
- */
 export function clearUserInfo() {
     store.set(sharedAuthStorageEnabled ? 'sharedUser' : 'user', {});
     emitUserInfoChanged();
@@ -504,11 +476,14 @@ export function getDesktopConfig() {
     }
     return config;
 }
-/**
- * 更新应用配置
- */
+function effectiveDesktopLanguage(value) {
+    if (value === 'en' || value === 'zh')
+        return value;
+    return defaultConfig.language === 'en' ? 'en' : 'zh';
+}
 export function setDesktopConfig(config) {
     const current = getDesktopConfig();
+    const previousLanguage = effectiveDesktopLanguage(current.language);
     const previousLane = effectiveSwimLaneName(current.swimLaneName);
     const previousTypography = getDesktopTypographySnapshot(current);
     const previousAppearance = getDesktopAppearanceState(current);
@@ -533,6 +508,10 @@ export function setDesktopConfig(config) {
     if (appearanceChanged) {
         emitDesktopAppearanceCommitted(appearanceSnapshot);
     }
+    const nextLanguage = effectiveDesktopLanguage(nextConfig.language);
+    if (nextLanguage !== previousLanguage) {
+        emitDesktopLanguageCommitted(nextLanguage, previousLanguage);
+    }
     const nextLane = effectiveSwimLaneName(nextConfig.swimLaneName);
     if (nextLane !== previousLane) {
         emitSwimLaneNameChanged(nextLane, previousLane);
@@ -540,6 +519,11 @@ export function setDesktopConfig(config) {
     if (config.contextWindowUsageEnabled !== undefined &&
         nextConfig.contextWindowUsageEnabled !== current.contextWindowUsageEnabled) {
         setLocalRuntimeContextWindowUsageEnabled(nextConfig.contextWindowUsageEnabled !== false);
+    }
+    if (config.language !== undefined &&
+        nextConfig.language !== current.language &&
+        (nextConfig.language === 'en' || nextConfig.language === 'zh')) {
+        setLocalRuntimeLocale(nextConfig.language);
     }
     return appearanceSnapshot;
 }
@@ -551,12 +535,12 @@ export function clearDesktopConfig() {
     const current = getDesktopConfig();
     store.set('config', {
         ...defaultConfig,
-        // 保留应用级设置（不随登出清除）
         runOnStartup: current.runOnStartup ?? defaultConfig.runOnStartup,
         menuBarVisible: current.menuBarVisible ?? defaultConfig.menuBarVisible,
         language: current.language ?? defaultConfig.language,
         appModePreference: current.appModePreference ?? defaultConfig.appModePreference,
         earlyAccessUpdateEnabled: current.earlyAccessUpdateEnabled ?? defaultConfig.earlyAccessUpdateEnabled,
+        disableAutoUpdateCheck: current.disableAutoUpdateCheck ?? defaultConfig.disableAutoUpdateCheck,
         webLinkOpenDestination: current.webLinkOpenDestination ?? defaultConfig.webLinkOpenDestination,
         localLinkOpenDestination: current.localLinkOpenDestination ?? defaultConfig.localLinkOpenDestination,
         mergeRequestLinkOpenDestination: current.mergeRequestLinkOpenDestination ?? defaultConfig.mergeRequestLinkOpenDestination,
@@ -588,17 +572,13 @@ export function clearDesktopConfig() {
         // Remote collection policy, not user data. Dropping it on sign-out would
         // silently re-open collection until Apollo is reachable again.
         collectionPolicy: current.collectionPolicy,
+        // Per-device window budget, not account data.
+        sessionWindowLimit: current.sessionWindowLimit,
     });
 }
-/**
- * 获取 localStorage 配置
- */
 export function getLocalStorageConfig() {
     return store.get('localStorageConfig') || {};
 }
-/**
- * 更新 localStorage 配置
- */
 export function setLocalStorageConfig(config) {
     const current = getLocalStorageConfig();
     store.set('localStorageConfig', { ...current, ...config });
@@ -723,16 +703,12 @@ export async function clearAll(options = {}) {
         await mcodeToolsCleanup;
     }
 }
-/**
- * 设置存储 IPC 处理器
- */
 export function setupStorageIPC(options = {}) {
     sharedAuthStorageEnabled = options.sharedAuthEnabled === true;
     const sharedCredentialError = {
         success: false,
         error: 'Legacy credential IPC is disabled while Shared MCode OAuth is enabled.',
     };
-    // 使用 ipcMain.on + event.returnValue 实现同步通信
     ipcMain.on(IPC_CHANNELS.STORAGE_GET_LANGUAGE_SYNC, (event) => {
         const config = getDesktopConfig();
         event.returnValue = config.language || (isEn ? 'en' : 'zh');
@@ -740,7 +716,6 @@ export function setupStorageIPC(options = {}) {
     ipcMain.on(IPC_CHANNELS.STORAGE_GET_DESKTOP_APPEARANCE_SYNC, (event) => {
         event.returnValue = buildDesktopAppearanceSnapshot(getDesktopConfig(), appearanceSyncRevision);
     });
-    // Token 相关
     ipcMain.handle(IPC_CHANNELS.STORAGE_GET_TOKENS, () => {
         return options.sharedAuthEnabled ? {} : getTokens();
     });
@@ -764,7 +739,6 @@ export function setupStorageIPC(options = {}) {
         }
         return { success: true };
     });
-    // 用户信息相关
     ipcMain.handle(IPC_CHANNELS.STORAGE_GET_USER, async () => {
         const user = getUserInfo();
         // Offline: the account backend cannot be reached, so a real user is
@@ -827,7 +801,6 @@ export function setupStorageIPC(options = {}) {
         }
         return { success: true };
     });
-    // 配置相关
     ipcMain.handle(IPC_CHANNELS.STORAGE_GET_DESKTOP_CONFIG, () => {
         return getDesktopConfig();
     });
@@ -837,14 +810,12 @@ export function setupStorageIPC(options = {}) {
             ? { success: true }
             : { success: true, appearanceSnapshot };
     });
-    // 清除所有数据
     ipcMain.handle(IPC_CHANNELS.STORAGE_CLEAR_ALL, async () => {
         if (options.sharedAuthEnabled)
             return sharedCredentialError;
         await clearAll();
         return { success: true };
     });
-    // localStorage 配置相关
     ipcMain.handle(IPC_CHANNELS.STORAGE_GET_LOCAL_STORAGE_CONFIG, () => {
         return getLocalStorageConfig();
     });

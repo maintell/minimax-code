@@ -44,7 +44,6 @@ function graphql(ref, document, context) {
 async function mutate(ref, document, field, context) {
     return mutationPayload(await graphql(ref, document, context), field, 'invalid');
 }
-// ---- Auto-merge ----
 /**
  * Turns auto-merge on for the confirmed head: GitHub refuses it once the head
  * moved, and decides itself what a later push does to it. Whether the head

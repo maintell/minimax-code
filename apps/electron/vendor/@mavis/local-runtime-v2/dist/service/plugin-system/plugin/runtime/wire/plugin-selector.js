@@ -1,4 +1,5 @@
-import { isBuiltInPluginMarketplace, isValidPluginMarketplaceName, LOCAL_PLUGIN_MARKETPLACE, OFFICIAL_PLUGIN_MARKETPLACE, } from '@mavis/shared';
+import { isPluginMarketplaceId } from '@mavis/shared/plugin-id';
+import { isBuiltInPluginMarketplace, LOCAL_PLUGIN_MARKETPLACE, OFFICIAL_PLUGIN_MARKETPLACE, } from '@mavis/shared';
 import { InstalledPluginSource } from '@mavis/thrift-gen/generated/desktop-service/types';
 export class PluginDesktopFacadeError extends Error {
     code;
@@ -79,7 +80,7 @@ function readMarketplace(value) {
     const marketplace = value?.trim();
     if (!marketplace)
         return undefined;
-    if (!isBuiltInPluginMarketplace(marketplace) && !isValidPluginMarketplaceName(marketplace)) {
+    if (!isBuiltInPluginMarketplace(marketplace) && !isPluginMarketplaceId(marketplace)) {
         throw new PluginDesktopFacadeError('PLUGIN_MARKETPLACE_INVALID');
     }
     return marketplace;

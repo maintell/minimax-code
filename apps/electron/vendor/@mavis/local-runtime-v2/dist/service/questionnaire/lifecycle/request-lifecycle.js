@@ -70,10 +70,7 @@ export class QuestionnaireRequestLifecycle {
             mode,
             modePayload,
         });
-        const admissionRejection = await this.deps.requestAdmission?.({ request, session });
-        if (admissionRejection) {
-            throw new LocalQuestionnaireError(admissionRejection.status ?? 403, admissionRejection.code ?? 'QUESTIONNAIRE_REQUEST_REJECTED', admissionRejection.message);
-        }
+        await this.admitRequest(input, request, session);
         const record = buildPendingRecord(input, {
             request,
             sessionId: session.sessionId,
@@ -89,6 +86,22 @@ export class QuestionnaireRequestLifecycle {
         this.announceSuperseded(record, beginResult.supersededRequestIds, createdAt);
         this.announceCreated(record, request, responseMode);
         return { requestId: request.id, schemaVersion: 2, stepCount: request.steps.length, record };
+    }
+    async admitRequest(input, request, session) {
+        const browserHandoff = input.toolInput.browserHandoffId;
+        if (browserHandoff && (!input.onBrowserHandoffBound || !this.deps.requestAdmission)) {
+            throw new LocalQuestionnaireError(403, 'BROWSER_HANDOFF_UNAVAILABLE', 'No Desktop Browser is available for this question.');
+        }
+        const admissionRejection = await this.deps.requestAdmission?.({
+            request,
+            session,
+            ...(browserHandoff && input.onBrowserHandoffBound
+                ? { browserHandoff: { id: browserHandoff, onBound: input.onBrowserHandoffBound } }
+                : {}),
+        });
+        if (admissionRejection) {
+            throw new LocalQuestionnaireError(admissionRejection.status ?? 403, admissionRejection.code ?? 'QUESTIONNAIRE_REQUEST_REJECTED', admissionRejection.message);
+        }
     }
     async persistPending(record, context) {
         const { claim, mode, createdAt } = context;

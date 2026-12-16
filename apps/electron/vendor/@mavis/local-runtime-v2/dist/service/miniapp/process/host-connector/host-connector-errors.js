@@ -68,13 +68,16 @@ export function staleToolWireError() {
         retryable: false,
     };
 }
+const PERMISSION_WIRE_MESSAGES = {
+    NOT_PERMITTED: 'Mini App Connector access is not permitted',
+    PERMISSION_DENIED: 'The user switched this Connector off for the Mini App',
+    APPROVAL_REQUIRED: 'The user has not chosen yet whether the Mini App may use this Connector',
+};
 /** The Mini App may not call this Connector tool now; nothing was sent. */
 export function permissionWireError(verdict) {
     return {
         code: verdict,
-        message: verdict === 'PERMISSION_DENIED'
-            ? 'The user switched this Connector off for the Mini App'
-            : 'Mini App Connector access is not permitted',
+        message: PERMISSION_WIRE_MESSAGES[verdict],
         disposition: 'not_dispatched',
         retryable: false,
     };

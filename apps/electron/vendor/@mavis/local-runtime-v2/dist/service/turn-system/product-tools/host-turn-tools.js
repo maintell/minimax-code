@@ -29,6 +29,7 @@ export async function buildLocalTurnToolSourcesForHost(input) {
         routingContextGetter: input.host.routingContextGetter,
         fetchImpl: input.host.fetchImpl,
         matrixLogger: input.host.matrixLogger,
+        ...accountHoldSources(input.host),
         ...managedWebToolSources(input.host),
         mcpService: input.host.mcpService,
         questionnaireContext: input.host.supportsInteraction('questionnaireReply')
@@ -58,6 +59,7 @@ export async function buildLocalTurnToolSourcesForHost(input) {
         sessionManageAdapter: input.sessionManageAdapter,
         appManageAdapter: input.appManageAdapter,
         uiRequestAdapter: input.uiRequestAdapter,
+        ...optionalImNotify(input),
         ...optionalToolCapabilities(input),
     });
     observeToolCatalog(input, sources);
@@ -87,6 +89,19 @@ function liveAuthSources(host) {
         ...(host.authContextInvalidator ? { authContextInvalidator: host.authContextInvalidator } : {}),
     };
 }
+/**
+ * 封控相关的宿主输入，整体展开。
+ *
+ * 这条链路（组合根 → host → 这里 → 前台 Bash 工具）每一层都手写对象字面量，
+ * 漏一个可选字段整条链就断，而各层自己的单测照样全绿。集中成一个展开，
+ * 新增封控输入时只需要改这一处。
+ */
+function accountHoldSources(host) {
+    return {
+        ...(host.accountHoldBashShimDir ? { accountHoldBashShimDir: host.accountHoldBashShimDir } : {}),
+        ...(host.accountHoldReporter ? { accountHoldReporter: host.accountHoldReporter } : {}),
+    };
+}
 /** Native tool behaviour counters, omitted entirely when the host wires no metrics sink. */
 function optionalHostMetrics(host) {
     return host.metricsClient ? { metricsClient: host.metricsClient } : {};
@@ -98,6 +113,10 @@ function optionalResourceSelectors(input, memoryAgentScopeEnabled) {
             ? {}
             : { memoryReadAgentNames: input.memoryReadAgentNames }),
     };
+}
+/** Proactive IM notification, omitted entirely on hosts without a bound IM subsystem. */
+function optionalImNotify(input) {
+    return input.imNotifyAdapter ? { imNotifyAdapter: input.imNotifyAdapter } : {};
 }
 function optionalToolCapabilities(input) {
     return {

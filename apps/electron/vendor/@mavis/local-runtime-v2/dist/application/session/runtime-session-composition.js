@@ -1,7 +1,6 @@
 import { bunnyRootOwnsModelDefaults } from './bunny-root-participant.js';
 import { settleInBackground } from '../../service/plugin-system/index.js';
 import { servesDesktopClients } from './runtime-client-capabilities.js';
-import { createTaskSuggestionService } from './task-suggestion-application.js';
 import { isLocalSourceProvenanceEnabled, resolveEffectivePtc } from '@mavis/config';
 import { incrementMetric } from '@mavis/shared/local-runtime-logging/metrics';
 import { BUNNY_LIBRARY_ROOT_AGENTS, projectBunnyGreetingOrigin, bunnyTaskHistoryObserver, } from '../../service/bunny/index.js';
@@ -26,7 +25,7 @@ import { createPinnedAgentLookup } from './pin-agent-lookup.js';
 import { ModelProviderApplication } from './model-provider-application.js';
 import { ChannelAgentModelSelectionError, previewChannelAgentModelSelection, resolveChannelAgentQueueModel, selectChannelAgentModel, } from './channel-agent-model-selection.js';
 import { createRuntimeCompactionFactSink } from './runtime-compaction-facts.js';
-import { createSessionTitlePolicy } from './session-title-policy.js';
+import { createSessionSystemByokChecker, createSessionTitlePolicy, } from './session-title-policy.js';
 import { describeError } from './turn-message-delivery.js';
 import { createQueueSubmissionRejectionDelivery, queryCollapseSteeringProjection, } from '../conversation/index.js';
 import { initializeSystemPromptOverride, } from '../../service/system-prompt-override/index.js';
@@ -43,10 +42,8 @@ export function createProductionSessionComposition(input) {
     const visibleInput = { ...input, modelConfig: visible.port };
     const tuiProductPolicy = input.runtimeOwnerKind === 'tui';
     let executionSessionSystem;
-    const taskSuggestions = createTaskSuggestionService(input, () => executionSessionSystem);
     const baseProduct = createRuntimeAgentProduct({
         baseProduct: input.baseProduct,
-        taskSuggestions,
         agentService: input.agentService,
         ensureSessionAgentDefinition: async (sessionId) => {
             const sessionSystem = executionSessionSystem;
@@ -105,10 +102,11 @@ export function createProductionSessionComposition(input) {
     const facts = createSessionFactPorts(input, goal);
     const archiveTitleModel = createProductionRootArchiveTitleModel({ agents: product.agents, preparation, safety: input.safety }, input.nowMs);
     const sessionPin = createSessionSystemPinBridge();
+    const isByokSession = createRuntimeByokChecker(visible.read, () => executionSessionSystem);
     const sessionSystem = initializeSessionSystem({
         onSubagentExecutionCommitted: (payload) => input.publishGlobalEvent({ type: 'subagent.execution', payload }),
         db: input.db,
-        ...bunnyStoreRepositories(input),
+        ...bunnyStoreRepositories(input, isByokSession),
         ...(input.coordinatorRoster ? { coordinatorRoster: input.coordinatorRoster } : {}),
         sourceProjectionEnabled: isLocalSourceProvenanceEnabled(input.runtimeOwnerKind),
         messageWriteObservers: bunnyMessageWriteObservers(input.bunnyDb),
@@ -117,11 +115,7 @@ export function createProductionSessionComposition(input) {
         rootAgents: input.agentSessionPorts.roots,
         ...sessionSurfaceOptions(input),
         defaultWorkspaceDir: input.compatibility.workspace.defaultDirectory,
-        titlePolicy: createSessionTitlePolicy({
-            config: visible.read,
-            safety: input.safety,
-            readDefinition: (sessionId) => sessionSystem.repositories.sessions.getSessionAgentDefinition(sessionId),
-        }),
+        titlePolicy: createRuntimeTitlePolicy(input, visible.read, () => executionSessionSystem),
         resolveRequestedModel: (model) => resolveRequestedSessionModel(visible.read(), model),
         toolCallMode: createRuntimeToolCallModePolicy(input),
         backfillDiagnostics: createSessionBackfillDiagnostics({
@@ -197,7 +191,6 @@ export function createProductionSessionComposition(input) {
         ...(tuiProductPolicy ? { implicitCustomProviderThinking: true } : {}),
     });
     return {
-        taskSuggestions,
         product,
         preparation,
         modelSystem,
@@ -214,6 +207,20 @@ export function createProductionSessionComposition(input) {
         bindGoalCronOwnerReader,
         ...composeSystemPromptOverride(input, product, preparation, sessionSystem),
     };
+}
+function createRuntimeByokChecker(config, getSessionSystem) {
+    return createSessionSystemByokChecker({
+        config,
+        getSessionSystem,
+        rootAgents: BUNNY_LIBRARY_ROOT_AGENTS,
+    });
+}
+function createRuntimeTitlePolicy(input, config, getSessionSystem) {
+    return createSessionTitlePolicy({
+        config,
+        safety: input.safety,
+        readDefinition: async (id) => getSessionSystem()?.repositories.sessions.getSessionAgentDefinition(id),
+    });
 }
 /**
  * The development System Prompt override, on the Electron owner only: every
@@ -283,7 +290,7 @@ function sessionSurfaceOptions(input) {
     };
 }
 /** The Session System's repositories over the Bunny store; it never holds that connection. */
-function bunnyStoreRepositories(input) {
+function bunnyStoreRepositories(input, isByokSession) {
     return {
         assignmentTasks: createAssignmentTaskRepository({
             db: input.bunnyDb,
@@ -297,7 +304,7 @@ function bunnyStoreRepositories(input) {
         // before the write, under its own scene; the gates log a degraded (fail-open) review.
         artifactLibrary: new ArtifactLibraryService(input.db, input.bunnyDb, input.dataDir, {
             rootAgents: BUNNY_LIBRARY_ROOT_AGENTS,
-            ...initializeBunnySpaceReview({ review: input.safety }),
+            ...initializeBunnySpaceReview({ review: input.safety, isByokSession }),
         }),
     };
 }
@@ -330,18 +337,21 @@ function composeAdvisorProduct(product, input, owners) {
 }
 /** 已提交事实的端口；撤回时经各自的服务重开问卷、删除目标。 */
 function createSessionFactPorts(input, goal) {
-    let observer;
+    const observers = [];
     const ports = createApplicationFactPorts({
         publish: input.publishGlobalEvent,
         questionnaires: input.compatibility.questionnaires,
         goals: goal.service,
         logger: input.logger,
-        observeSession: (fact) => observer?.(fact),
+        observeSession: (fact) => {
+            for (const observer of observers)
+                observer(fact);
+        },
     });
     return {
         ...ports,
         bindSessionObserver: (next) => {
-            observer = next;
+            observers.push(next);
         },
     };
 }

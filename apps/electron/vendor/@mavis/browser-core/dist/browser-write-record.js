@@ -102,7 +102,6 @@ export function browserWriteTarget(action, input) {
         : (locatorKey(input) ?? 'focused element');
     return target.slice(0, MAX_TARGET_TEXT);
 }
-/** Outcome of a write that returned a result. */
 export function classifyBrowserWriteResult(result) {
     if (!isRecord(result))
         return { outcome: 'succeeded' };

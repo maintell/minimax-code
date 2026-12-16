@@ -1,5 +1,5 @@
 import { ATTENTION_ASSIGNMENT_STATES, } from '../contracts.js';
-import { TASK_CATEGORY_LABEL, TASK_CLOSED_LABEL, TASK_CLOSURE_LABEL, TASK_STATE_LABEL, taskCountLine, taskRemovedRow, } from '../../coordinator-text/index.js';
+import { resolveTaskClosedLabel, TASK_CATEGORY_LABEL, TASK_CLOSURE_LABEL, TASK_STATE_LABEL, taskCountLine, taskRemovedRow, } from '../../coordinator-text/index.js';
 /** Task rows a delta block writes out; further changed tasks are only counted (spec 9.3). */
 const MAX_TASK_ROWS = 10;
 /** Baseline key prefix of a task. */
@@ -173,7 +173,7 @@ function closureLabel(completion) {
         return TASK_CLOSURE_LABEL.reReviewed;
     if (completion.reason)
         return TASK_CLOSURE_LABEL[completion.reason];
-    return completion.state === 'cancelled' ? TASK_CLOSURE_LABEL.cancelled : TASK_CLOSED_LABEL;
+    return completion.state === 'cancelled' ? TASK_CLOSURE_LABEL.cancelled : resolveTaskClosedLabel();
 }
 function stateLabel(task) {
     if (task.state === 'waiting_approval')

@@ -271,6 +271,16 @@ export class MergeRequestActionsService {
     async addGitHubStar() {
         await this.act(GITHUB_COM, 'github-star:add', (_adapter, call) => callApi(call, { host: GITHUB_COM.host, method: 'PUT', path: GITHUB_STAR_PATH }));
     }
+    /** Reads a GitLab 17.4+ Markdown upload image belonging to a visible merge request. */
+    async upload(sessionId, ref, url) {
+        await this.options.reads.requireVisible(sessionId, ref);
+        try {
+            return await this.options.gateway.upload(ref, url);
+        }
+        catch (error) {
+            throw toActionError(error);
+        }
+    }
     /**
      * Merge requests to offer in the link picker: suggestions for an empty query,
      * the one a number or link names, or title matches for words. Looks in the

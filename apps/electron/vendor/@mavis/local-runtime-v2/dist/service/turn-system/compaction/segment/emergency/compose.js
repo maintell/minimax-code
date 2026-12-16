@@ -1,4 +1,4 @@
-import { EMERGENCY_SAFETY_SUMMARY_NOTE } from '../../../../coordinator-text/index.js';
+import { resolveEmergencySafetySummaryNote } from '../../../../coordinator-text/index.js';
 import { buildHeaderMessage, renderHandoffHeader, } from '../algorithm/handoff-header.js';
 import { isRetainedFinalReply, planRetention } from '../algorithm/retention.js';
 import { coordinatorVisibleTexts, failedToolCallIds } from '../algorithm/transcript.js';
@@ -82,7 +82,7 @@ export function assembleEmergencySegment(input) {
         counter: input.counter,
         formatTime: input.formatTime,
         incidents: fitIncidents([input.incident, ...input.carried.incidents], input.counter),
-        ...(safety ? { noSummaryNote: EMERGENCY_SAFETY_SUMMARY_NOTE } : {}),
+        ...(safety ? { noSummaryNote: resolveEmergencySafetySummaryNote() } : {}),
         noteUnreadable: true,
     });
     const firstTurnEntry = input.entries.findIndex((entry) => entry.place === 'turn');

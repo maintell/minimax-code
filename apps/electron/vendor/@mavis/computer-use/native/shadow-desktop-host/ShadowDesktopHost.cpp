@@ -12,10 +12,12 @@
 //           frame, logoff, quit. launch answers err session_not_ready while the child session
 //           logon is still in progress, or when the task instance it started vanished without
 //           running (the scheduler dropped it); callers retry.
-//   frame TAB <maxEdge> : JPEG of the child desktop as rendered by the RDP control, scaled to fit
-//           maxEdge; answers mime=image/jpeg width=<n> height=<n> takeover=<0|1> data=<base64>.
-//           It reads the control through PrintWindow, which DWM serves from the window's
-//           redirection surface also while the window is offscreen.
+//   frame TAB <maxEdge> : JPEG of the child desktop scaled to fit maxEdge; answers
+//           mime=image/jpeg width=<n> height=<n> takeover=<0|1> data=<base64>. It first reads
+//           the top-level host window (then the control) through PrintWindow while rejecting
+//           unpainted all-black/all-white surfaces, and when offscreen redirection produces
+//           only a blank background (e.g. Windows 10), falls back to a same-user private pipe
+//           served inside the child session via direct desktop BitBlt.
 //
 // launch does not start the executable directly: the scheduled task runs this host again in
 // the child session as `--spawn-hidden <exe> [args]...`. That GUI-subsystem trampoline starts
@@ -57,8 +59,11 @@
 #include <wintrust.h>
 #include <softpub.h>
 #include <tlhelp32.h>
+#include <wincred.h>
+#include <lm.h>
 #include <wrl/client.h>
 #include <errno.h>
+#include <set>
 #include <stdio.h>
 #include <string>
 #include <vector>
@@ -78,6 +83,11 @@ constexpr DWORD kMaxDriverLogBytes = 512 * 1024;
 constexpr DWORD kLaunchCheckMs = 5000;
 // WTSLogoffSession is asynchronous; a new host waits this long for its own ending child to go.
 constexpr DWORD kLogoffSettleMs = 5000;
+constexpr DWORD kFramePipeConnectMs = 150;
+constexpr DWORD kFramePipeIoMs = 1500;
+constexpr DWORD kFrameServerRetryMs = 1500;
+const wchar_t kFramePipePrefix[] = L"\\\\.\\pipe\\minimax-shadow-frame-";
+const wchar_t kFrameMutexPrefix[] = L"Local\\MiniMaxShadowFrame-";
 
 const CLSID CLSID_MsRdpClient = {0xa0c63c30, 0xf08d, 0x4ab4, {0x90, 0x7c, 0x34, 0x90, 0x5d, 0x77, 0x0c, 0x7d}};
 const IID IID_IMsRdpExtendedSettings = {0x302D8188, 0x0052, 0x4807, {0x80, 0x6A, 0x36, 0x2B, 0x62, 0x8F, 0x9A, 0xC5}};
@@ -98,7 +108,9 @@ const wchar_t kTsKey[] = L"SYSTEM\\CurrentControlSet\\Control\\Terminal Server";
 const wchar_t kTsPolicyKey[] = L"SOFTWARE\\Policies\\Microsoft\\Windows NT\\Terminal Services";
 const wchar_t kRdpTcpKey[] = L"SYSTEM\\CurrentControlSet\\Control\\Terminal Server\\WinStations\\RDP-Tcp";
 const wchar_t kDenyValue[] = L"fDenyTSConnections";
+const wchar_t kUserAuthValue[] = L"UserAuthentication";
 const wchar_t kChildFile[] = L"child-session";
+const wchar_t kCredTargetPrefix[] = L"MiniMax/ShadowDesktop";
 // Window title and launch-task name. Desktop passes the title of its UI language; every title
 // starts with kTitlePrefix so any host can recognize launch tasks left by another language.
 const wchar_t kTitlePrefix[] = L"MiniMax Code - ";
@@ -107,6 +119,7 @@ const wchar_t kDefaultTitle[] = L"MiniMax Code - Background Desktop";
 struct Options {
   std::wstring pipe, log, driverLog, stateDir;
   std::wstring title = kDefaultTitle;
+  std::wstring credTarget = kCredTargetPrefix;
   DWORD parentPid = 0;
   long width = 1280, height = 800;
   bool restoreRegistryOnly = false;
@@ -124,14 +137,32 @@ DWORD g_quitAt = 0;
 int g_exitCode = 0;
 long g_lastConnected = -2;
 ULONG g_lastChild = 0;
+std::string g_lastAuthState;
+std::string g_authState;
+std::set<DWORD> g_credBrokerBefore;
+DWORD g_ownSession = 0;
+bool g_hasOwnSession = false;
+bool g_usedSavedCreds = false;
+FILETIME g_usedCredWritten{};
+ULONG64 g_usedCredDigest = 0;
+ULONG64 g_credSalt = 0;
+bool g_sawConnecting = false;
+int g_credBrokerTicks = 0;
 ULONG g_recordedChild = 0;
 ULONG64 g_recordedLogon = 0;
+bool g_loggingOff = false;
 // Set when this host connects while no child session exists: the child that then appears is its own.
 bool g_mayRecord = false;
 
 HANDLE g_pipe = INVALID_HANDLE_VALUE;
 CRITICAL_SECTION g_writeLock;
 HANDLE g_writeEvent = nullptr;
+HANDLE g_framePipe = INVALID_HANDLE_VALUE;
+HANDLE g_framePipeEvent = nullptr;
+ULONG g_framePipeChild = 0;
+ULONG g_frameServerChild = 0;
+DWORD g_frameServerAt = 0;
+const char* g_lastFrameSource = nullptr;
 
 // ---------- utilities ----------
 
@@ -592,18 +623,42 @@ std::wstring CurrentUserSid() {
   return result;
 }
 
-HANDLE CreatePipeServer() {
+HANDLE CreateUserPipeServer(const std::wstring& name, DWORD outBytes, DWORD inBytes) {
   std::wstring sid = CurrentUserSid();
   if (sid.empty()) return INVALID_HANDLE_VALUE;
   std::wstring sddl = L"D:P(A;;GA;;;" + sid + L")";
   SECURITY_ATTRIBUTES sa{sizeof sa};
   if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1, &sa.lpSecurityDescriptor, nullptr))
     return INVALID_HANDLE_VALUE;
-  HANDLE pipe = CreateNamedPipeW(g_opt.pipe.c_str(), PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
-                                 PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS, 1, 64 * 1024,
-                                 64 * 1024, 0, &sa);
+  HANDLE pipe = CreateNamedPipeW(name.c_str(), PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                                 PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS, 1, outBytes,
+                                 inBytes, 0, &sa);
   LocalFree(sa.lpSecurityDescriptor);
   return pipe;
+}
+
+HANDLE CreatePipeServer() { return CreateUserPipeServer(g_opt.pipe, 64 * 1024, 64 * 1024); }
+
+void CloseFramePipe() {
+  if (g_framePipe != INVALID_HANDLE_VALUE) {
+    CloseHandle(g_framePipe);
+    g_framePipe = INVALID_HANDLE_VALUE;
+  }
+  g_framePipeChild = 0;
+}
+
+// Cancels and drains pending kernel I/O on timeout/abort before returning so a stack OVERLAPPED
+// or buffer is never written after its frame returns.
+bool WaitOverlappedIo(HANDLE file, OVERLAPPED* ov, DWORD timeoutMs, HANDLE stopEvent, DWORD* transferred) {
+  *transferred = 0;
+  HANDLE handles[2] = {ov->hEvent, stopEvent};
+  DWORD count = stopEvent ? 2u : 1u;
+  if (WaitForMultipleObjects(count, handles, FALSE, timeoutMs) != WAIT_OBJECT_0) {
+    CancelIoEx(file, ov);
+    GetOverlappedResult(file, ov, transferred, TRUE);
+    return false;
+  }
+  return GetOverlappedResult(file, ov, transferred, FALSE) != FALSE;
 }
 
 DWORD WINAPI PipeThread(LPVOID) {
@@ -662,7 +717,250 @@ DWORD WINAPI Watchdog(LPVOID) {
   Log("watchdog: forced exit");
   RestoreSuppress();
   RestoreStartup();
-  ExitProcess(3);
+  ExitProcess(g_exitCode ? (UINT)g_exitCode : 3u);
+}
+
+// ---------- credentials (Windows Credential Manager) ----------
+
+struct SessionAccount {
+  bool microsoft = false;
+  std::wstring domain, user, provider, principal;
+};
+
+void WipeString(std::wstring* s) {
+  if (s && !s->empty()) {
+    SecureZeroMemory(s->data(), s->size() * sizeof(wchar_t));
+    s->clear();
+  }
+}
+
+void WipeNarrow(std::string* s) {
+  if (s && !s->empty()) {
+    SecureZeroMemory(s->data(), s->size());
+    s->clear();
+  }
+}
+
+bool ValidCredTarget(const std::wstring& target) {
+  if (target != kCredTargetPrefix && target.rfind(L"MiniMax/ShadowDesktop-", 0) != 0) return false;
+  if (target.size() > 128) return false;
+  for (wchar_t c : target)
+    if (c < 0x20 || c == L'\t') return false;
+  return true;
+}
+
+SessionAccount QuerySessionAccount() {
+  SessionAccount acc;
+  LPWSTR wtsUser = nullptr, wtsDom = nullptr;
+  DWORD bytes = 0;
+  if (WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, WTSUserName, &wtsUser, &bytes) && wtsUser) {
+    acc.user = wtsUser;
+    WTSFreeMemory(wtsUser);
+  }
+  if (WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, WTSDomainName, &wtsDom, &bytes) && wtsDom) {
+    acc.domain = wtsDom;
+    WTSFreeMemory(wtsDom);
+  }
+  if (!acc.user.empty()) {
+    USER_INFO_24* u24 = nullptr;
+    if (NetUserGetInfo(nullptr, acc.user.c_str(), 24, reinterpret_cast<LPBYTE*>(&u24)) == NERR_Success && u24) {
+      if (u24->usri24_internet_identity && u24->usri24_internet_principal_name && u24->usri24_internet_principal_name[0]) {
+        acc.microsoft = true;
+        acc.provider = (u24->usri24_internet_provider_name && u24->usri24_internet_provider_name[0])
+                           ? u24->usri24_internet_provider_name
+                           : L"MicrosoftAccount";
+        acc.principal = u24->usri24_internet_principal_name;
+      }
+      NetApiBufferFree(u24);
+    }
+  }
+  return acc;
+}
+
+std::wstring DefaultAccountUsername(const SessionAccount& acc) {
+  if (acc.microsoft) return acc.provider + L"\\" + acc.principal;
+  if (!acc.domain.empty() && !acc.user.empty()) return acc.domain + L"\\" + acc.user;
+  return acc.user;
+}
+
+// Per-process salted FNV-1a tag so an older failing Connect() never deletes a newer credential
+// saved while the connection was still in flight, even within the same FILETIME tick.
+ULONG64 CredentialDigest(const wchar_t* user, const wchar_t* pass, size_t passChars) {
+  if (!g_credSalt) {
+    LARGE_INTEGER qpc{};
+    QueryPerformanceCounter(&qpc);
+    g_credSalt = ((ULONG64)GetCurrentProcessId() << 32) ^ (ULONG64)qpc.QuadPart ^ GetTickCount64() ^ 0x9e3779b97f4a7c15ULL;
+  }
+  ULONG64 h = 14695981039346656037ULL ^ g_credSalt;
+  auto mix = [&](const void* data, size_t bytes) {
+    const auto* p = static_cast<const unsigned char*>(data);
+    for (size_t i = 0; i < bytes; ++i) { h ^= p[i]; h *= 1099511628211ULL; }
+  };
+  if (user) mix(user, wcslen(user) * sizeof(wchar_t));
+  const wchar_t sep = L'\n';
+  mix(&sep, sizeof sep);
+  if (pass && passChars) mix(pass, passChars * sizeof(wchar_t));
+  return h;
+}
+
+bool ReadSavedCredentials(
+    std::wstring* storedUser,
+    std::wstring* password,
+    FILETIME* written = nullptr,
+    ULONG64* digest = nullptr) {
+  PCREDENTIALW cred = nullptr;
+  if (!CredReadW(g_opt.credTarget.c_str(), CRED_TYPE_GENERIC, 0, &cred) || !cred) return false;
+  bool ok = cred->UserName && cred->UserName[0] && cred->CredentialBlob &&
+            cred->CredentialBlobSize >= sizeof(wchar_t) && (cred->CredentialBlobSize % sizeof(wchar_t)) == 0;
+  if (ok) {
+    size_t chars = cred->CredentialBlobSize / sizeof(wchar_t);
+    const auto* blob = reinterpret_cast<const wchar_t*>(cred->CredentialBlob);
+    if (storedUser) *storedUser = cred->UserName;
+    if (password) password->assign(blob, chars);
+    if (written) *written = cred->LastWritten;
+    if (digest) *digest = CredentialDigest(cred->UserName, blob, chars);
+  }
+  if (cred->CredentialBlob && cred->CredentialBlobSize)
+    SecureZeroMemory(cred->CredentialBlob, cred->CredentialBlobSize);
+  CredFree(cred);
+  return ok;
+}
+
+bool ClearSavedCredentials() {
+  return CredDeleteW(g_opt.credTarget.c_str(), CRED_TYPE_GENERIC, 0) || GetLastError() == ERROR_NOT_FOUND;
+}
+
+bool ClearSavedCredentialsIfUnchanged(const FILETIME& expectedWritten, ULONG64 expectedDigest) {
+  FILETIME currentWritten{};
+  ULONG64 currentDigest = 0;
+  if (!ReadSavedCredentials(nullptr, nullptr, &currentWritten, &currentDigest)) return true;
+  if (currentWritten.dwLowDateTime != expectedWritten.dwLowDateTime ||
+      currentWritten.dwHighDateTime != expectedWritten.dwHighDateTime ||
+      currentDigest != expectedDigest) {
+    return false;
+  }
+  return ClearSavedCredentials();
+}
+
+std::string SanitizeTabLine(std::string s) {
+  for (char& c : s)
+    if (c == '\t' || c == '\r' || c == '\n' || c == '\0') c = ' ';
+  return s;
+}
+
+int PrintAccountInfo() {
+  SessionAccount acc = QuerySessionAccount();
+  std::wstring savedUser;
+  bool saved = ReadSavedCredentials(&savedUser, nullptr);
+  std::string line = std::string("kind=") + (acc.microsoft ? "microsoft" : "local") + "\tusername=" +
+                     SanitizeTabLine(Narrow(DefaultAccountUsername(acc))) + "\tsaved=" + (saved ? "1" : "0");
+  if (saved) line += "\tsavedUser=" + SanitizeTabLine(Narrow(savedUser));
+  line += "\n";
+  HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
+  if (out && out != INVALID_HANDLE_VALUE) {
+    DWORD written = 0;
+    WriteFile(out, line.data(), (DWORD)line.size(), &written, nullptr);
+  }
+  return 0;
+}
+
+int SaveCredentialsFromStdin() {
+  HANDLE in = GetStdHandle(STD_INPUT_HANDLE);
+  if (!in || in == INVALID_HANDLE_VALUE) return 2;
+  std::string buf;
+  char chunk[512];
+  for (;;) {
+    DWORD read = 0;
+    BOOL ok = ReadFile(in, chunk, sizeof chunk, &read, nullptr);
+    if (read > 0) {
+      buf.append(chunk, read);
+      SecureZeroMemory(chunk, sizeof chunk);
+      if (buf.size() > 4096) { WipeNarrow(&buf); return 2; }
+    }
+    if (!ok || read == 0) break;
+  }
+  SecureZeroMemory(chunk, sizeof chunk);
+  size_t nl = buf.find('\n');
+  if (nl == std::string::npos) { WipeNarrow(&buf); return 2; }
+  std::string rawUser = buf.substr(0, nl);
+  std::string rawPass = buf.substr(nl + 1);
+  WipeNarrow(&buf);
+  if (!rawUser.empty() && rawUser.back() == '\r') rawUser.pop_back();
+  size_t nl2 = rawPass.find('\n');
+  if (nl2 != std::string::npos) {
+    std::string trimmed = rawPass.substr(0, nl2);
+    WipeNarrow(&rawPass);
+    rawPass.swap(trimmed);
+    WipeNarrow(&trimmed);
+  }
+  if (!rawPass.empty() && rawPass.back() == '\r') rawPass.pop_back();
+  std::wstring user = rawUser.empty() ? std::wstring{} : Widen(rawUser);
+  std::wstring pass = rawPass.empty() ? std::wstring{} : Widen(rawPass);
+  bool invalidUtf8 = (!rawUser.empty() && user.empty()) || (!rawPass.empty() && pass.empty());
+  WipeNarrow(&rawUser);
+  WipeNarrow(&rawPass);
+  if (invalidUtf8 || pass.empty() || pass.size() > 512 || user.size() > 512) { WipeString(&pass); return 2; }
+  while (!user.empty() && (user.front() == L' ' || user.front() == L'\t')) user.erase(user.begin());
+  while (!user.empty() && (user.back() == L' ' || user.back() == L'\t')) user.pop_back();
+  for (wchar_t c : user)
+    if (c < 0x20) { WipeString(&pass); return 2; }
+  for (wchar_t c : pass)
+    if (c == L'\0' || c == L'\r' || c == L'\n') { WipeString(&pass); return 2; }
+  if (user.empty()) user = DefaultAccountUsername(QuerySessionAccount());
+  if (user.empty()) { WipeString(&pass); return 15; }
+  CREDENTIALW cred{};
+  cred.Type = CRED_TYPE_GENERIC;
+  cred.TargetName = const_cast<LPWSTR>(g_opt.credTarget.c_str());
+  cred.Persist = CRED_PERSIST_LOCAL_MACHINE;
+  cred.UserName = const_cast<LPWSTR>(user.c_str());
+  cred.CredentialBlobSize = (DWORD)(pass.size() * sizeof(wchar_t));
+  cred.CredentialBlob = reinterpret_cast<LPBYTE>(pass.data());
+  BOOL ok = CredWriteW(&cred, 0);
+  WipeString(&pass);
+  return ok ? 0 : 15;
+}
+
+void ParseRdpUser(const std::wstring& stored, const SessionAccount& acc, std::wstring* domain, std::wstring* user) {
+  size_t slash = stored.find(L'\\');
+  if (slash != std::wstring::npos) {
+    *domain = stored.substr(0, slash);
+    *user = stored.substr(slash + 1);
+    if (*domain == L"." && !acc.domain.empty()) *domain = acc.domain;
+    return;
+  }
+  if (stored.find(L'@') != std::wstring::npos) {
+    if (acc.microsoft && !acc.principal.empty() && !_wcsicmp(stored.c_str(), acc.principal.c_str()))
+      *domain = acc.provider;
+    else
+      domain->clear();
+    *user = stored;
+    return;
+  }
+  *domain = acc.domain;
+  *user = stored;
+}
+
+std::set<DWORD> CredBrokerPids(DWORD session) {
+  std::set<DWORD> out;
+  HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+  if (snap == INVALID_HANDLE_VALUE) return out;
+  PROCESSENTRY32W entry{sizeof entry};
+  for (BOOL more = Process32FirstW(snap, &entry); more; more = Process32NextW(snap, &entry)) {
+    DWORD in = 0;
+    if (!_wcsicmp(entry.szExeFile, L"CredentialUIBroker.exe") &&
+        ProcessIdToSessionId(entry.th32ProcessID, &in) && in == session) {
+      out.insert(entry.th32ProcessID);
+    }
+  }
+  CloseHandle(snap);
+  return out;
+}
+
+bool HasNewCredBroker() {
+  if (!g_hasOwnSession) return false;
+  for (DWORD pid : CredBrokerPids(g_ownSession))
+    if (g_credBrokerBefore.find(pid) == g_credBrokerBefore.end()) return true;
+  return false;
 }
 
 // ---------- RDP ActiveX ----------
@@ -686,6 +984,14 @@ HRESULT PutBool(IDispatch* d, const wchar_t* n, bool v) { VARIANT a; VariantInit
 HRESULT PutString(IDispatch* d, const wchar_t* n, const wchar_t* v) {
   VARIANT a; VariantInit(&a); a.vt = VT_BSTR; a.bstrVal = SysAllocString(v);
   HRESULT hr = Invoke(d, n, DISPATCH_PROPERTYPUT, &a, nullptr);
+  VariantClear(&a);
+  return hr;
+}
+HRESULT PutSecretString(IDispatch* d, const wchar_t* n, const std::wstring& secret) {
+  VARIANT a; VariantInit(&a); a.vt = VT_BSTR;
+  a.bstrVal = SysAllocStringLen(secret.data(), (UINT)secret.size());
+  HRESULT hr = Invoke(d, n, DISPATCH_PROPERTYPUT, &a, nullptr);
+  if (a.bstrVal) SecureZeroMemory(a.bstrVal, SysStringByteLen(a.bstrVal));
   VariantClear(&a);
   return hr;
 }
@@ -821,13 +1127,78 @@ void Place(bool takeover) {
   Log("placement takeover=%d at %d,%d", takeover, x, y);
 }
 
+// A machine DWORD, or -1 when it is absent or unreadable.
+long MachineDword(const wchar_t* key, const wchar_t* name) {
+  DWORD value = 0, size = sizeof value;
+  LSTATUS st = RegGetValueW(HKEY_LOCAL_MACHINE, key, name, RRF_RT_REG_DWORD, nullptr, &value, &size);
+  return st == ERROR_SUCCESS ? (long)value : -1L;
+}
+
+// Group Policy overrides RDP-Tcp: 0 turns off Network Level Authentication (CredSSP SSO
+// delegation), so connecting without explicit credentials lands on an offscreen LogonUI prompt.
+bool RdpNlaEnabled() {
+  long policy = MachineDword(kTsPolicyKey, kUserAuthValue);
+  if (policy >= 0) return policy > 0;
+  return MachineDword(kRdpTcpKey, kUserAuthValue) != 0;
+}
+
 // Connect pumps COM messages, so a pipe request can re-enter while the call is still running.
 bool g_connectCalling = false;
+// Disconnect is asynchronous; a second Disconnect while one is in flight throws DISP_E_EXCEPTION.
+bool g_disconnecting = false;
+
+HRESULT DisconnectRdp() {
+  if (!g_rdp || GetLong(g_rdp, L"Connected") == 0) {
+    g_disconnecting = false;
+    return S_FALSE;
+  }
+  if (g_disconnecting) return S_FALSE;
+  g_disconnecting = true;
+  HRESULT hr = CallMethod(g_rdp, L"Disconnect");
+  if (FAILED(hr)) g_disconnecting = false;
+  return hr;
+}
 
 HRESULT Connect() {
+  g_disconnecting = false;
+  g_hasOwnSession = ProcessIdToSessionId(GetCurrentProcessId(), &g_ownSession) != FALSE;
+  g_credBrokerBefore = g_hasOwnSession ? CredBrokerPids(g_ownSession) : std::set<DWORD>{};
+  g_credBrokerTicks = 0;
+  g_authState.clear();
+  g_sawConnecting = false;
+  g_usedSavedCreds = false;
+  g_usedCredWritten = {};
+  g_usedCredDigest = 0;
+  std::wstring storedUser, password;
+  FILETIME credWritten{};
+  ULONG64 credDigest = 0;
+  if (ReadSavedCredentials(&storedUser, &password, &credWritten, &credDigest)) {
+    SessionAccount acc = QuerySessionAccount();
+    std::wstring domain, user;
+    ParseRdpUser(storedUser, acc, &domain, &user);
+    if (!user.empty()) {
+      PutString(g_rdp, L"Domain", domain.c_str());
+      PutString(g_rdp, L"UserName", user.c_str());
+      if (IDispatch* adv = GetDispatch(g_rdp, L"AdvancedSettings2")) {
+        PutSecretString(adv, L"ClearTextPassword", password);
+        adv->Release();
+      }
+      g_usedSavedCreds = true;
+      g_usedCredWritten = credWritten;
+      g_usedCredDigest = credDigest;
+      Log("credentials applied saved=1");
+    }
+    WipeString(&password);
+  }
+  if (!g_usedSavedCreds && !RdpNlaEnabled()) {
+    g_authState = "required";
+    Log("credentials required before connect: NLA disabled (UserAuthentication=0) and no saved credentials");
+    return S_FALSE;
+  }
   g_connectCalling = true;
   HRESULT hr = CallMethod(g_rdp, L"Connect");
   g_connectCalling = false;
+  if (SUCCEEDED(hr)) g_sawConnecting = true;
   return hr;
 }
 
@@ -968,15 +1339,41 @@ bool HostAlive(DWORD pid) {
   return alive;
 }
 
+// WTSGetChildSessionId keeps returning the last child session ID after an unauthenticated
+// (pre-logon) child WinStation tears down on disconnect without a user logoff. Query RDS for the
+// session's connect state so a destroyed WinStation (ERROR_FILE_NOT_FOUND /
+// ERROR_CTX_WINSTATION_NOT_FOUND) is not mistaken for a live foreign session; every live state
+// (including WTSDown) and other errors (including ERROR_ACCESS_DENIED on a SYSTEM-owned
+// pre-logon LogonUI session) stay conservative and treat the session as present.
+bool ChildSessionExists(ULONG id) {
+  static ULONG loggedStale = 0;
+  WTS_CONNECTSTATE_CLASS* state = nullptr;
+  DWORD bytes = 0;
+  if (WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE, id, WTSConnectState, (LPWSTR*)&state, &bytes)) {
+    if (state) WTSFreeMemory(state);
+    if (loggedStale == id) loggedStale = 0;
+    return true;
+  }
+  DWORD err = GetLastError();
+  if (err != ERROR_FILE_NOT_FOUND && err != ERROR_CTX_WINSTATION_NOT_FOUND) return true;
+  if (loggedStale != id) {
+    loggedStale = id;
+    Log("stale child session=%lu err=%lu", id, err);
+  }
+  return false;
+}
+
 // The RDP child session of this host, if one exists. A failed query, 0, the WTS_CURRENT_SESSION
-// sentinel (0xFFFFFFFF) and this host's own session are never a child: logging one of them off
-// would end the user's physical session.
+// sentinel (0xFFFFFFFF), this host's own session and a destroyed session ID still cached by
+// WTSGetChildSessionId are never a child: logging one of the first group off would end the user's
+// physical session, and a destroyed ID would block the next connect as a foreign session.
 bool ChildSession(ULONG* child) {
   *child = 0;
   ULONG id = 0;
   DWORD self = 0;
   if (!WTSGetChildSessionId(&id) || !id || id == WTS_CURRENT_SESSION) return false;
   if (!ProcessIdToSessionId(GetCurrentProcessId(), &self) || id == self) return false;
+  if (!ChildSessionExists(id)) return false;
   *child = id;
   return true;
 }
@@ -1009,6 +1406,16 @@ ULONG64 SessionLogonTime(ULONG id) {
   return logon;
 }
 
+bool ChildHasSignedInUser(ULONG id) {
+  if (SessionLogonTime(id) != 0) return true;
+  LPWSTR user = nullptr;
+  DWORD bytes = 0;
+  bool hasUser = WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE, id, WTSUserName, &user, &bytes) &&
+                 user && user[0] != L'\0';
+  if (user) WTSFreeMemory(user);
+  return hasUser;
+}
+
 void RecordChild(ULONG id, ULONG64 logon, bool loggingOff = false) {
   FILE* f = nullptr;
   if (_wfopen_s(&f, ChildRecordPath().c_str(), L"wb") || !f) return;
@@ -1022,6 +1429,7 @@ void RecordChild(ULONG id, ULONG64 logon, bool loggingOff = false) {
   }
   g_recordedChild = id;
   g_recordedLogon = logon;
+  g_loggingOff = loggingOff;
 }
 
 void ForgetChild() {
@@ -1029,18 +1437,22 @@ void ForgetChild() {
   DropChildMarker();
   g_recordedChild = 0;
   g_recordedLogon = 0;
+  g_loggingOff = false;
 }
 
 // Keeps the record in step with the child session: drops it once the child is gone, and records
 // the child that appeared after this host connected while none existed (g_mayRecord).
 void TrackChild(long connected, ULONG child) {
   if (!child) {
-    if (g_recordedChild) ForgetChild();
-  } else if (connected == 1 && g_mayRecord && !g_recordedChild) {
+    if (g_recordedChild) {
+      ForgetChild();
+      if (g_connectCalling || connected == 1 || connected == 2) g_mayRecord = true;
+    }
+  } else if ((connected == 1 || connected == 2) && g_mayRecord && !g_recordedChild) {
     RecordChild(child, SessionLogonTime(child));
     g_mayRecord = false;
   } else if (child == g_recordedChild && !g_recordedLogon) {
-    if (ULONG64 logon = SessionLogonTime(child)) RecordChild(child, logon);
+    if (ULONG64 logon = SessionLogonTime(child)) RecordChild(child, logon, g_loggingOff);
   }
 }
 
@@ -1119,7 +1531,64 @@ void DeleteLaunchTasks() {
   if (own || stale) Log("launch tasks deleted own=%d stale=%d", own, stale);
 }
 
+// Set when logoff was requested before Windows finished signing the user into the new child
+// WinStation (WTSLogoffSession returns ERROR_ACCESS_DENIED while SYSTEM still owns it).
+bool g_logoffPending = false;
+
+bool LogoffOwnedChild(ULONG child, DWORD* errorOut = nullptr) {
+  if (WTSLogoffSession(WTS_CURRENT_SERVER_HANDLE, child, FALSE)) {
+    g_logoffPending = false;
+    RecordChild(g_recordedChild, g_recordedLogon, true);
+    return true;
+  }
+  DWORD err = GetLastError();
+  if (errorOut) *errorOut = err;
+  if (err == ERROR_ACCESS_DENIED && !ChildHasSignedInUser(child)) {
+    g_logoffPending = true;
+    RecordChild(g_recordedChild, g_recordedLogon, true);
+    HRESULT hr = DisconnectRdp();
+    Log("logoff deferred while child session=%lu finishes pre-logon disconnect hr=0x%08X", child, hr);
+    return true;
+  }
+  return false;
+}
+
+void SettleDeferredLogoff(bool finalAttempt) {
+  if (!g_logoffPending) return;
+  ULONG child = 0;
+  if (!ChildSession(&child)) {
+    g_logoffPending = false;
+    ForgetChild();
+    Log("deferred logoff: child session ended");
+    return;
+  }
+  if (!OwnChild(child)) {
+    g_logoffPending = false;
+    Log("deferred logoff skipped: child session=%lu is not this host's", child);
+    return;
+  }
+  if (!finalAttempt && !ChildHasSignedInUser(child)) return;
+  if (WTSLogoffSession(WTS_CURRENT_SERVER_HANDLE, child, FALSE)) {
+    g_logoffPending = false;
+    RecordChild(g_recordedChild, g_recordedLogon, true);
+    Log("deferred logoff session=%lu ok=1", child);
+    return;
+  }
+  if (finalAttempt) {
+    DWORD err = GetLastError();
+    g_logoffPending = false;
+    RecordChild(g_recordedChild, g_recordedLogon, true);
+    if (err == ERROR_ACCESS_DENIED && !ChildHasSignedInUser(child))
+      Log("deferred logoff: pre-logon session=%lu tearing down (err=%lu)", child, err);
+    else
+      Log("deferred logoff session=%lu ok=0 err=%lu", child, err);
+  }
+}
+
 void Teardown() {
+  SettleDeferredLogoff(true);
+  CloseFramePipe();
+  if (g_framePipeEvent) { CloseHandle(g_framePipeEvent); g_framePipeEvent = nullptr; }
   // Before the tasks are deleted: launches younger than kLaunchCheckMs are checked now.
   RunLaunchChecks();
   DeleteLaunchTasks();
@@ -1137,7 +1606,7 @@ void BeginQuit(int code) {
   g_quitAt = GetTickCount();
   CloseHandle(CreateThread(nullptr, 0, Watchdog, nullptr, 0, nullptr));
   // Disconnect first: destroying the window while connected hangs mstscax.
-  HRESULT hr = GetLong(g_rdp, L"Connected") == 0 ? S_FALSE : CallMethod(g_rdp, L"Disconnect");
+  HRESULT hr = DisconnectRdp();
   Log("quit code=%d disconnect hr=0x%08X", code, hr);
 }
 
@@ -1148,11 +1617,14 @@ std::string StateFields() {
   char b[160];
   sprintf_s(b, "connected=%ld\tchild=%lu\treason=%ld\ttakeover=%d", connected, child,
             GetLong(g_rdp, L"ExtendedDisconnectReason"), g_takeover ? 1 : 0);
-  return b;
+  std::string out = b;
+  if (!g_authState.empty()) out += "\tauth=" + g_authState;
+  return out;
 }
 
 void Poll() {
   if (g_quitting) {
+    SettleDeferredLogoff(false);
     long connected = GetLong(g_rdp, L"Connected");
     if (connected <= 0 || GetTickCount() - g_quitAt > kQuitDisconnectWaitMs) {
       KillTimer(g_wnd, kPollTimer);
@@ -1162,13 +1634,59 @@ void Poll() {
     return;
   }
   long connected = GetLong(g_rdp, L"Connected");
+  if (connected == 0) g_disconnecting = false;
+  if (connected != 1) {
+    CloseFramePipe();
+    g_lastFrameSource = nullptr;
+  }
   ULONG child = 0;
   ChildSession(&child);
   TrackChild(connected, child);
+  SettleDeferredLogoff(false);
   CheckStartup(child);
-  if (connected != g_lastConnected || child != g_lastChild) {
+  if (connected == 1 && child > 0) {
+    g_authState.clear();
+    g_credBrokerTicks = 0;
+    g_sawConnecting = false;
+  } else if (g_authState.empty()) {
+    // Applies both to initial connects (child == 0) and reconnects of an existing child session
+    // (child > 0): once connected == 1 && child > 0 succeeded, g_sawConnecting was cleared, so a
+    // normal disconnect does not trip this branch until Connect() runs again.
+    if (connected == 2) {
+      g_sawConnecting = true;
+      if (HasNewCredBroker()) {
+        if (++g_credBrokerTicks >= 2) {
+          // CredentialUIBroker.exe is session-wide (another app such as browser WebAuthn or
+          // Outlook may also open it during a 60s connect), so never delete stored credentials
+          // from this signal alone; abort with auth=required (still permanent / no auto-retry)
+          // and clear stored credentials only when our own mstscax control disconnects below.
+          g_authState = "required";
+          Log("credentials prompt detected (CredentialUIBroker) saved=%d; kept saved credentials",
+              g_usedSavedCreds ? 1 : 0);
+        }
+      } else {
+        g_credBrokerTicks = 0;
+      }
+    } else if (connected == 0 && g_sawConnecting) {
+      g_sawConnecting = false;
+      long reason = GetLong(g_rdp, L"ExtendedDisconnectReason");
+      // Single-strike circuit breaker: never keep a stored password that failed to sign in,
+      // so automatic or subsequent runs cannot trigger an AD account lockout.
+      if (g_usedSavedCreds && reason != 1 && reason != 2 && reason != 5 && reason != 11 && reason != 12) {
+        bool cleared = ClearSavedCredentialsIfUnchanged(g_usedCredWritten, g_usedCredDigest);
+        g_authState = "rejected";
+        Log("credentials rejected on connect reason=%ld; saved credentials %s",
+            reason, cleared ? "cleared" : "kept (updated meanwhile)");
+      } else if (!g_usedSavedCreds && (reason == 10 || reason == 768)) {
+        g_authState = "required";
+        Log("credentials required on connect reason=%ld", reason);
+      }
+    }
+  }
+  if (connected != g_lastConnected || child != g_lastChild || g_authState != g_lastAuthState) {
     g_lastConnected = connected;
     g_lastChild = child;
+    g_lastAuthState = g_authState;
     Log("state %s", StateFields().c_str());
     PipeWrite("0\tevent\tstate\t" + StateFields());
   }
@@ -1343,8 +1861,44 @@ HANDLE OpenDriverLog(DWORD session) {
   return h;
 }
 
+std::wstring FramePipeName(DWORD hostPid, ULONG childSession) {
+  wchar_t buf[128];
+  swprintf_s(buf, L"%s%lu-%lu", kFramePipePrefix, hostPid, childSession);
+  return buf;
+}
+
+std::wstring FrameMutexName(DWORD hostPid, ULONG childSession) {
+  wchar_t buf[128];
+  swprintf_s(buf, L"%s%lu-%lu", kFrameMutexPrefix, hostPid, childSession);
+  return buf;
+}
+
+bool ParseFramePipeTail(const std::wstring& pipe, DWORD* hostPid, ULONG* childSession) {
+  const size_t prefixLen = wcslen(kFramePipePrefix);
+  if (pipe.size() <= prefixLen || pipe.size() > 120 || pipe.rfind(kFramePipePrefix, 0) != 0) return false;
+  const wchar_t* s = pipe.c_str() + prefixLen;
+  if (!IsDigit(s[0])) return false;
+  wchar_t* end = nullptr;
+  unsigned long pid = wcstoul(s, &end, 10);
+  if (!pid || !end || *end != L'-' || !IsDigit(end[1])) return false;
+  unsigned long sess = wcstoul(end + 1, &end, 10);
+  if (!sess || !end || *end != L'\0') return false;
+  if (hostPid) *hostPid = (DWORD)pid;
+  if (childSession) *childSession = (ULONG)sess;
+  return true;
+}
+
+bool ValidFramePipe(const std::wstring& pipe) { return ParseFramePipeTail(pipe, nullptr, nullptr); }
+
+struct FrameServerContext {
+  std::wstring pipeName;
+  DWORD hostPid = 0;
+  HANDLE stopEvent = nullptr;
+};
+DWORD WINAPI FrameServerThread(LPVOID param);
+
 // Runs inside the child session (see the file header). argv[first] is the executable.
-int SpawnHidden(int argc, LPWSTR* argv, int first) {
+int SpawnHidden(int argc, LPWSTR* argv, int first, const std::wstring& framePipe, DWORD hostPid) {
   // Logged before the signature checks, which can take long: a task that ran leaves this line.
   DWORD self = 0;
   ProcessIdToSessionId(GetCurrentProcessId(), &self);
@@ -1417,6 +1971,16 @@ int SpawnHidden(int argc, LPWSTR* argv, int first) {
   ProcessIdToSessionId(pi.dwProcessId, &session);
   Log("spawn: started pid=%lu session=%lu check_ms=%lu create_ms=%lu", pi.dwProcessId, session, checkMs, createMs);
   CloseHandle(pi.hThread);
+  // Applied only after CreateProcessW so the launched target starts with an untouched process
+  // state while this trampoline captures unscaled child-session pixels for frame fallback.
+  SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+  FrameServerContext frameCtx{framePipe, hostPid, nullptr};
+  HANDLE frameThread = nullptr;
+  if (!framePipe.empty() && hostPid) {
+    frameCtx.stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (frameCtx.stopEvent)
+      frameThread = CreateThread(nullptr, 0, FrameServerThread, &frameCtx, 0, nullptr);
+  }
   bool exited = false;
   for (DWORD start = GetTickCount(); GetTickCount() - start < kSpawnWatchMs;) {
     EnumWindows(CloseStartupError, 0);
@@ -1429,6 +1993,12 @@ int SpawnHidden(int argc, LPWSTR* argv, int first) {
   DWORD exitCode = 0;
   GetExitCodeProcess(pi.hProcess, &exitCode);
   CloseHandle(pi.hProcess);
+  if (frameThread) {
+    SetEvent(frameCtx.stopEvent);
+    WaitForSingleObject(frameThread, INFINITE);
+    CloseHandle(frameThread);
+  }
+  if (frameCtx.stopEvent) CloseHandle(frameCtx.stopEvent);
   Log("spawn: exited pid=%lu session=%lu code=0x%08lX lifetime_ms=%lu", pi.dwProcessId, session,
       (unsigned long)exitCode, GetTickCount() - startedAt);
   return 0;
@@ -1451,9 +2021,10 @@ std::wstring CurrentAccountName() {
   return result;
 }
 
-// Starts exe in the child session through a transient hidden Task Scheduler task
+// Starts this host executable in the child session through a transient hidden Task Scheduler task
 // (RunEx with TASK_RUN_USE_SESSION_ID), with the user's interactive token and no elevation.
-HRESULT LaunchInSession(ULONG session, const std::wstring& exe, const std::wstring& args, const std::wstring& cwd) {
+HRESULT ScheduleInSession(ULONG session, const std::wstring& hostArgs, const std::wstring& cwd,
+                          const std::wstring& checkTarget, bool waitStart) {
   ITaskService* service = nullptr;
   ITaskFolder* folder = nullptr;
   ITaskDefinition* def = nullptr;
@@ -1503,13 +2074,8 @@ HRESULT LaunchInSession(ULONG session, const std::wstring& exe, const std::wstri
     IExecAction* exec = nullptr;
     if (SUCCEEDED(hr = def->get_Actions(&actions)) && SUCCEEDED(hr = actions->Create(TASK_ACTION_EXEC, &action)) &&
         SUCCEEDED(hr = action->QueryInterface(IID_IExecAction, (void**)&exec))) {
-      // The trampoline (this executable) starts `exe` without a console window.
       std::wstring self = SelfPath();
-      std::wstring driverLog = g_opt.stateDir.empty() ? L"" : g_opt.stateDir + L"\\driver.log";
-      std::wstring trampoline = (g_opt.log.empty() ? L"" : L"--log " + QuoteArg(g_opt.log) + L" ") +
-                                (driverLog.empty() ? L"" : L"--driver-log " + QuoteArg(driverLog) + L" ") +
-                                L"--spawn-hidden " + QuoteArg(exe) + (args.empty() ? L"" : L" " + args);
-      BSTR p = SysAllocString(self.c_str()), a = SysAllocString(trampoline.c_str()), w = SysAllocString(cwd.c_str());
+      BSTR p = SysAllocString(self.c_str()), a = SysAllocString(hostArgs.c_str()), w = SysAllocString(cwd.c_str());
       exec->put_Path(p);
       exec->put_Arguments(a);
       if (!cwd.empty()) exec->put_WorkingDirectory(w);
@@ -1526,34 +2092,40 @@ HRESULT LaunchInSession(ULONG session, const std::wstring& exe, const std::wstri
       break;
     step = "run";
     if (FAILED(hr = task->RunEx(empty, TASK_RUN_USE_SESSION_ID, (LONG)session, nullptr, &running))) break;
-    // Right after the child logon the instance reads UNKNOWN or QUEUED until the engine starts
-    // the action. The task stays registered (see g_launchTasks), so a queued instance still starts
-    // late; the caller proves it through the driver PID file and session-of.
-    TASK_STATE state = TASK_STATE_UNKNOWN;
-    bool gone = false;
-    for (int i = 0; i < 50; i++) {
-      running->Refresh();
-      if (FAILED(running->get_State(&state))) { gone = true; break; }
-      if (state != TASK_STATE_QUEUED && state != TASK_STATE_UNKNOWN) break;
-      Sleep(100);
+    if (waitStart) {
+      // Right after the child logon the instance reads UNKNOWN or QUEUED until the engine starts
+      // the action. The task stays registered (see g_launchTasks), so a queued instance still starts
+      // late; the caller proves it through the driver PID file and session-of.
+      TASK_STATE state = TASK_STATE_UNKNOWN;
+      bool gone = false;
+      for (int i = 0; i < 50; i++) {
+        running->Refresh();
+        if (FAILED(running->get_State(&state))) { gone = true; break; }
+        if (state != TASK_STATE_QUEUED && state != TASK_STATE_UNKNOWN) break;
+        Sleep(100);
+      }
+      // While the child logon is still finishing, RunEx can also accept the run and then drop the
+      // instance without starting it: it vanishes and the task still reads "has not run". It never
+      // starts later, so this is reported like the E_INVALIDARG case and the caller retries.
+      LONG last = 0;
+      if (gone && SUCCEEDED(task->get_LastTaskResult(&last)) && last == SCHED_S_TASK_HAS_NOT_RUN) {
+        Log("launch dropped session=%lu", session);
+        hr = kLaunchDropped;
+        break;
+      }
+      Log("launch session=%lu state=%d", session, (int)state);
+    } else {
+      Log("schedule helper session=%lu", session);
     }
-    // While the child logon is still finishing, RunEx can also accept the run and then drop the
-    // instance without starting it: it vanishes and the task still reads "has not run". It never
-    // starts later, so this is reported like the E_INVALIDARG case and the caller retries.
-    LONG last = 0;
-    if (gone && SUCCEEDED(task->get_LastTaskResult(&last)) && last == SCHED_S_TASK_HAS_NOT_RUN) {
-      Log("launch dropped session=%lu", session);
-      hr = kLaunchDropped;
-      break;
-    }
-    Log("launch session=%lu state=%d", session, (int)state);
   } while (false);
   if (FAILED(hr)) Log("launch failed step=%s hr=0x%08X", step, hr);
   if (folder && task) {
     if (SUCCEEDED(hr)) {
       g_launchTasks.push_back(name);
-      g_launchChecks.push_back({name, FileName(exe), session, GetTickCount()});
-      if (g_wnd) SetTimer(g_wnd, kLaunchCheckTimer, kLaunchCheckMs, nullptr);
+      if (!checkTarget.empty()) {
+        g_launchChecks.push_back({name, checkTarget, session, GetTickCount()});
+        if (g_wnd) SetTimer(g_wnd, kLaunchCheckTimer, kLaunchCheckMs, nullptr);
+      }
     } else {
       folder->DeleteTask(bname, 0);
     }
@@ -1565,6 +2137,27 @@ HRESULT LaunchInSession(ULONG session, const std::wstring& exe, const std::wstri
   if (service) service->Release();
   SysFreeString(bname);
   return hr;
+}
+
+HRESULT LaunchInSession(ULONG session, const std::wstring& exe, const std::wstring& args, const std::wstring& cwd) {
+  std::wstring driverLog = g_opt.stateDir.empty() ? L"" : g_opt.stateDir + L"\\driver.log";
+  std::wstring framePipe = FramePipeName(GetCurrentProcessId(), session);
+  std::wstring trampoline = (g_opt.log.empty() ? L"" : L"--log " + QuoteArg(g_opt.log) + L" ") +
+                            (driverLog.empty() ? L"" : L"--driver-log " + QuoteArg(driverLog) + L" ") +
+                            L"--frame-pipe " + QuoteArg(framePipe) + L" --host-pid " +
+                            std::to_wstring(GetCurrentProcessId()) + L" --spawn-hidden " + QuoteArg(exe) +
+                            (args.empty() ? L"" : L" " + args);
+  return ScheduleInSession(session, trampoline, cwd, FileName(exe), true);
+}
+
+// Non-blocking fallback when no --spawn-hidden trampoline is currently serving the child frame
+// pipe (e.g. before the first driver launch or after a retired driver exited).
+void StartFrameServer(ULONG session) {
+  std::wstring framePipe = FramePipeName(GetCurrentProcessId(), session);
+  std::wstring helperArgs = (g_opt.log.empty() ? L"" : L"--log " + QuoteArg(g_opt.log) + L" ") +
+                            L"--frame-pipe " + QuoteArg(framePipe) + L" --host-pid " +
+                            std::to_wstring(GetCurrentProcessId()) + L" --frame-server";
+  ScheduleInSession(session, helperArgs, L"", L"", false);
 }
 
 // PIDs of the processes with this file name in the session, other than this process, or "none".
@@ -1631,9 +2224,23 @@ std::string Base64(const BYTE* data, size_t size) {
   return out;
 }
 
-// Reads the RDP control's pixels into a top-down 32bpp buffer. Returns false when nothing was drawn.
-bool CaptureControl(int* width, int* height, std::vector<BYTE>* pixels) {
-  HWND src = g_ax ? g_ax : g_wnd;
+// Rejects an unpainted all-black DIB, and optionally an all-white background-erase surface
+// (offscreen PrintWindow on Windows 10 mstscax). Step 97 is coprime to common widths (1280,
+// 1920, 3840) and samples ~10k pixels across top, middle and taskbar rows of a 1280x800 frame.
+bool HasPaintedPixels(const std::vector<BYTE>& pixels, bool rejectAllWhite) {
+  if (pixels.size() < 4) return false;
+  bool nonBlack = false;
+  bool nonWhite = false;
+  for (size_t i = 0; i + 2 < pixels.size(); i += 4 * 97) {
+    BYTE b = pixels[i], g = pixels[i + 1], r = pixels[i + 2];
+    if (b || g || r) nonBlack = true;
+    if (b != 0xFF || g != 0xFF || r != 0xFF) nonWhite = true;
+    if (nonBlack && (!rejectAllWhite || nonWhite)) return true;
+  }
+  return false;
+}
+
+bool CaptureWindowSurface(HWND src, int* width, int* height, std::vector<BYTE>* pixels) {
   RECT rc;
   if (!src || !GetClientRect(src, &rc) || rc.right <= 0 || rc.bottom <= 0) return false;
   int w = rc.right, h = rc.bottom;
@@ -1646,9 +2253,9 @@ bool CaptureControl(int* width, int* height, std::vector<BYTE>* pixels) {
   bi.bmiHeader.biCompression = BI_RGB;
   void* bits = nullptr;
   HDC screen = GetDC(nullptr);
-  HDC mem = CreateCompatibleDC(screen);
-  HBITMAP dib = CreateDIBSection(screen, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
-  ReleaseDC(nullptr, screen);
+  HDC mem = screen ? CreateCompatibleDC(screen) : nullptr;
+  HBITMAP dib = screen ? CreateDIBSection(screen, &bi, DIB_RGB_COLORS, &bits, nullptr, 0) : nullptr;
+  if (screen) ReleaseDC(nullptr, screen);
   bool ok = false;
   if (mem && dib && bits) {
     HGDIOBJ old = SelectObject(mem, dib);
@@ -1658,16 +2265,72 @@ bool CaptureControl(int* width, int* height, std::vector<BYTE>* pixels) {
     if (ok) {
       const BYTE* p = static_cast<const BYTE*>(bits);
       pixels->assign(p, p + (size_t)w * h * 4);
-      // A control that has not painted yet yields an all-black surface.
-      ok = false;
-      for (size_t i = 0; i < pixels->size(); i += 4 * 97)
-        if ((*pixels)[i] | (*pixels)[i + 1] | (*pixels)[i + 2]) { ok = true; break; }
+      ok = HasPaintedPixels(*pixels, true);
     }
   }
   if (dib) DeleteObject(dib);
   if (mem) DeleteDC(mem);
-  *width = w;
-  *height = h;
+  if (ok) {
+    *width = w;
+    *height = h;
+  }
+  return ok;
+}
+
+// Reads the RDP window's pixels into a top-down 32bpp buffer. Prefers the top-level host window
+// (which owns the DWM redirection surface) and falls back to the ActiveX child control; returns
+// false when neither has painted non-blank content.
+bool CaptureControl(int* width, int* height, std::vector<BYTE>* pixels) {
+  if (g_wnd && CaptureWindowSurface(g_wnd, width, height, pixels)) return true;
+  if (g_ax && g_ax != g_wnd && CaptureWindowSurface(g_ax, width, height, pixels)) return true;
+  return false;
+}
+
+// Captures the interactive desktop of the child session directly via BitBlt, bypassing offscreen
+// PrintWindow limitations on the parent host window.
+bool CaptureChildDesktop(int* width, int* height, std::vector<BYTE>* pixels) {
+  HDC screen = GetDC(nullptr);
+  if (!screen) return false;
+  int w = GetDeviceCaps(screen, DESKTOPHORZRES);
+  int h = GetDeviceCaps(screen, DESKTOPVERTRES);
+  if (w <= 0 || h <= 0) {
+    w = GetSystemMetrics(SM_CXSCREEN);
+    h = GetSystemMetrics(SM_CYSCREEN);
+  }
+  if (w <= 0 || h <= 0) {
+    ReleaseDC(nullptr, screen);
+    return false;
+  }
+  BITMAPINFO bi{};
+  bi.bmiHeader.biSize = sizeof bi.bmiHeader;
+  bi.bmiHeader.biWidth = w;
+  bi.bmiHeader.biHeight = -h;
+  bi.bmiHeader.biPlanes = 1;
+  bi.bmiHeader.biBitCount = 32;
+  bi.bmiHeader.biCompression = BI_RGB;
+  void* bits = nullptr;
+  HDC mem = CreateCompatibleDC(screen);
+  HBITMAP dib = CreateDIBSection(screen, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+  bool ok = false;
+  if (mem && dib && bits) {
+    HGDIOBJ old = SelectObject(mem, dib);
+    ok = BitBlt(mem, 0, 0, w, h, screen, 0, 0, SRCCOPY | CAPTUREBLT) != FALSE ||
+         BitBlt(mem, 0, 0, w, h, screen, 0, 0, SRCCOPY) != FALSE;
+    SelectObject(mem, old);
+    GdiFlush();
+    if (ok) {
+      const BYTE* p = static_cast<const BYTE*>(bits);
+      pixels->assign(p, p + (size_t)w * h * 4);
+      ok = HasPaintedPixels(*pixels, false);
+    }
+  }
+  if (dib) DeleteObject(dib);
+  if (mem) DeleteDC(mem);
+  ReleaseDC(nullptr, screen);
+  if (ok) {
+    *width = w;
+    *height = h;
+  }
   return ok;
 }
 
@@ -1731,6 +2394,296 @@ HRESULT EncodeJpeg(const std::vector<BYTE>& pixels, int w, int h, UINT maxEdge, 
   return hr;
 }
 
+// Waits for `ioEvent` to complete while watching `stopEvent` and `hostProc` (or polling
+// HostAlive when `hostProc` could not be opened), without cancelling pending pipe I/O until an
+// actual stop condition occurs.
+bool WaitFrameServerIo(HANDLE pipe, OVERLAPPED* ov, HANDLE stopEvent, HANDLE hostProc, DWORD hostPid,
+                       DWORD deadlineMs, DWORD* transferred) {
+  *transferred = 0;
+  DWORD start = GetTickCount();
+  for (;;) {
+    HANDLE handles[3] = {ov->hEvent, nullptr, nullptr};
+    DWORD count = 1;
+    if (stopEvent) handles[count++] = stopEvent;
+    if (hostProc) handles[count++] = hostProc;
+    DWORD slice = hostProc ? INFINITE : 1000u;
+    if (deadlineMs != INFINITE) {
+      DWORD elapsed = GetTickCount() - start;
+      if (elapsed >= deadlineMs) {
+        CancelIoEx(pipe, ov);
+        GetOverlappedResult(pipe, ov, transferred, TRUE);
+        return false;
+      }
+      DWORD left = deadlineMs - elapsed;
+      if (slice > left) slice = left;
+    }
+    DWORD wait = WaitForMultipleObjects(count, handles, FALSE, slice);
+    if (wait == WAIT_OBJECT_0) return GetOverlappedResult(pipe, ov, transferred, FALSE) != FALSE;
+    if (wait == WAIT_TIMEOUT && !hostProc && HostAlive(hostPid) && deadlineMs == INFINITE) continue;
+    CancelIoEx(pipe, ov);
+    GetOverlappedResult(pipe, ov, transferred, TRUE);
+    return false;
+  }
+}
+
+bool WritePipeAll(HANDLE pipe, OVERLAPPED* ov, const std::string& data, DWORD timeoutMs, HANDLE stopEvent) {
+  size_t offset = 0;
+  DWORD start = GetTickCount();
+  while (offset < data.size()) {
+    DWORD elapsed = GetTickCount() - start;
+    if (elapsed >= timeoutMs) return false;
+    DWORD chunk = data.size() - offset > 256 * 1024 ? 256u * 1024u : (DWORD)(data.size() - offset);
+    ResetEvent(ov->hEvent);
+    DWORD written = 0;
+    BOOL ok = WriteFile(pipe, data.data() + offset, chunk, &written, ov);
+    if (!ok) {
+      if (GetLastError() != ERROR_IO_PENDING || !WaitOverlappedIo(pipe, ov, timeoutMs - elapsed, stopEvent, &written))
+        return false;
+    }
+    if (!written) return false;
+    offset += written;
+  }
+  return true;
+}
+
+DWORD WINAPI FrameServerThread(LPVOID param) {
+  const FrameServerContext* ctx = static_cast<const FrameServerContext*>(param);
+  DWORD selfSession = 0;
+  DWORD pipeHost = 0;
+  ULONG pipeSession = 0;
+  if (!ctx || !ParseFramePipeTail(ctx->pipeName, &pipeHost, &pipeSession) || pipeHost != ctx->hostPid ||
+      !ProcessIdToSessionId(GetCurrentProcessId(), &selfSession) || selfSession != pipeSession) {
+    return 0;
+  }
+  HANDLE hostProc = OpenProcess(SYNCHRONIZE, FALSE, ctx->hostPid);
+  if (!hostProc && !HostAlive(ctx->hostPid)) return 0;
+
+  HANDLE mutex = CreateMutexW(nullptr, FALSE, FrameMutexName(ctx->hostPid, pipeSession).c_str());
+  if (!mutex) {
+    if (hostProc) CloseHandle(hostProc);
+    return 0;
+  }
+  bool ownsMutex = false;
+  for (;;) {
+    HANDLE waits[3] = {mutex, nullptr, nullptr};
+    DWORD count = 1;
+    if (ctx->stopEvent) waits[count++] = ctx->stopEvent;
+    if (hostProc) waits[count++] = hostProc;
+    DWORD w = WaitForMultipleObjects(count, waits, FALSE, hostProc ? INFINITE : 1000u);
+    if (w == WAIT_OBJECT_0 || w == WAIT_ABANDONED_0) { ownsMutex = true; break; }
+    if (w == WAIT_TIMEOUT && !hostProc && HostAlive(ctx->hostPid)) continue;
+    break;
+  }
+  if (!ownsMutex) {
+    CloseHandle(mutex);
+    if (hostProc) CloseHandle(hostProc);
+    return 0;
+  }
+
+  HRESULT hrCom = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+  HANDLE ioEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+  HANDLE pipe = ioEvent ? CreateUserPipeServer(ctx->pipeName, 256 * 1024, 4096) : INVALID_HANDLE_VALUE;
+  if (pipe == INVALID_HANDLE_VALUE) {
+    Log("frame server: pipe create failed err=%lu", GetLastError());
+  } else {
+    Log("frame server: ready session=%lu host=%lu", selfSession, ctx->hostPid);
+    DWORD startedAt = GetTickCount();
+    OVERLAPPED ov{};
+    ov.hEvent = ioEvent;
+    for (;;) {
+      if ((ctx->stopEvent && WaitForSingleObject(ctx->stopEvent, 0) == WAIT_OBJECT_0) ||
+          (hostProc ? WaitForSingleObject(hostProc, 0) == WAIT_OBJECT_0 : !HostAlive(ctx->hostPid))) {
+        break;
+      }
+      ResetEvent(ioEvent);
+      DWORD ignored = 0;
+      BOOL connected = ConnectNamedPipe(pipe, &ov);
+      if (!connected) {
+        DWORD err = GetLastError();
+        if (err == ERROR_PIPE_CONNECTED) connected = TRUE;
+        else if (err == ERROR_IO_PENDING)
+          connected = WaitFrameServerIo(pipe, &ov, ctx->stopEvent, hostProc, ctx->hostPid, INFINITE, &ignored);
+      }
+      if (!connected) break;
+      ULONG clientPid = 0;
+      if (!GetNamedPipeClientProcessId(pipe, &clientPid) || clientPid != ctx->hostPid) {
+        Log("frame server: rejected client pid=%lu expected=%lu", clientPid, ctx->hostPid);
+        DisconnectNamedPipe(pipe);
+        continue;
+      }
+      std::string pending;
+      char buf[128];
+      for (;;) {
+        ResetEvent(ioEvent);
+        DWORD readBytes = 0;
+        DWORD deadline = pending.empty() ? INFINITE : kFramePipeIoMs;
+        BOOL ok = ReadFile(pipe, buf, sizeof buf, &readBytes, &ov);
+        if (!ok) {
+          if (GetLastError() != ERROR_IO_PENDING ||
+              !WaitFrameServerIo(pipe, &ov, ctx->stopEvent, hostProc, ctx->hostPid, deadline, &readBytes))
+            break;
+        }
+        if (!readBytes) break;
+        pending.append(buf, readBytes);
+        if (pending.size() > 1024) break;
+        size_t nl = pending.find('\n');
+        if (nl == std::string::npos) continue;
+        std::string req = pending.substr(0, nl);
+        pending.erase(0, nl + 1);
+        if (!req.empty() && req.back() == '\r') req.pop_back();
+        unsigned long maxEdge = strtoul(req.c_str(), nullptr, 10);
+        std::string resp;
+        if (maxEdge < 64 || maxEdge > 3840) {
+          resp = "err\tbad_request\n";
+        } else {
+          if (GetTickCount() - startedAt < kSpawnWatchMs) EnumWindows(CloseStartupError, 0);
+          int cw = 0, ch = 0;
+          std::vector<BYTE> pixels;
+          if (!CaptureChildDesktop(&cw, &ch, &pixels)) {
+            resp = "unavailable\n";
+          } else {
+            UINT ow = 0, oh = 0;
+            std::string jpeg;
+            HRESULT hr = EncodeJpeg(pixels, cw, ch, (UINT)maxEdge, &ow, &oh, &jpeg);
+            if (FAILED(hr)) {
+              resp = "err\t" + Hex(hr) + "\n";
+            } else {
+              char hdr[64];
+              sprintf_s(hdr, "ok\t%u\t%u\t", ow, oh);
+              resp.reserve(strlen(hdr) + jpeg.size() + 1);
+              resp.append(hdr);
+              resp.append(jpeg);
+              resp.push_back('\n');
+            }
+          }
+        }
+        if (!WritePipeAll(pipe, &ov, resp, kFramePipeIoMs, ctx->stopEvent)) break;
+      }
+      DisconnectNamedPipe(pipe);
+    }
+    CloseHandle(pipe);
+  }
+  if (ioEvent) CloseHandle(ioEvent);
+  if (SUCCEEDED(hrCom)) CoUninitialize();
+  ReleaseMutex(mutex);
+  CloseHandle(mutex);
+  if (hostProc) CloseHandle(hostProc);
+  return 0;
+}
+
+int RunStandaloneFrameServer(const std::wstring& framePipe, DWORD hostPid) {
+  SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+  HANDLE stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+  if (!stopEvent) return 9;
+  FrameServerContext ctx{framePipe, hostPid, stopEvent};
+  FrameServerThread(&ctx);
+  CloseHandle(stopEvent);
+  return 0;
+}
+
+bool EnsureFramePipeConnected(ULONG child) {
+  if (g_framePipe != INVALID_HANDLE_VALUE && g_framePipeChild != child) CloseFramePipe();
+  if (g_framePipe != INVALID_HANDLE_VALUE) return true;
+  if (!g_framePipeEvent) {
+    g_framePipeEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!g_framePipeEvent) return false;
+  }
+  std::wstring pipeName = FramePipeName(GetCurrentProcessId(), child);
+  DWORD flags = SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION | FILE_FLAG_OVERLAPPED;
+  HANDLE pipe = CreateFileW(pipeName.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, flags, nullptr);
+  if (pipe == INVALID_HANDLE_VALUE && GetLastError() == ERROR_PIPE_BUSY) {
+    if (WaitNamedPipeW(pipeName.c_str(), kFramePipeConnectMs))
+      pipe = CreateFileW(pipeName.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, flags, nullptr);
+  }
+  if (pipe == INVALID_HANDLE_VALUE) {
+    DWORD now = GetTickCount();
+    if (g_frameServerChild != child || now - g_frameServerAt >= kFrameServerRetryMs) {
+      g_frameServerChild = child;
+      g_frameServerAt = now;
+      StartFrameServer(child);
+    }
+    return false;
+  }
+  ULONG serverPid = 0;
+  DWORD serverSession = 0;
+  if (!GetNamedPipeServerProcessId(pipe, &serverPid) || !ProcessIdToSessionId(serverPid, &serverSession) ||
+      serverSession != child) {
+    Log("frame pipe rejected server pid=%lu session=%lu expected=%lu", serverPid, serverSession, child);
+    CloseHandle(pipe);
+    return false;
+  }
+  g_framePipe = pipe;
+  g_framePipeChild = child;
+  return true;
+}
+
+bool RequestChildFrameOnce(UINT maxEdge, UINT* outW, UINT* outH, std::string* outData, bool* transportFailed) {
+  *transportFailed = false;
+  OVERLAPPED ov{};
+  ov.hEvent = g_framePipeEvent;
+  std::string req = std::to_string(maxEdge) + "\n";
+  if (!WritePipeAll(g_framePipe, &ov, req, kFramePipeIoMs, nullptr)) {
+    *transportFailed = true;
+    return false;
+  }
+  std::string line;
+  std::vector<char> buf(64 * 1024);
+  DWORD start = GetTickCount();
+  for (;;) {
+    DWORD elapsed = GetTickCount() - start;
+    if (elapsed >= kFramePipeIoMs) { *transportFailed = true; return false; }
+    ResetEvent(ov.hEvent);
+    DWORD readBytes = 0;
+    BOOL ok = ReadFile(g_framePipe, buf.data(), (DWORD)buf.size(), &readBytes, &ov);
+    if (!ok) {
+      if (GetLastError() != ERROR_IO_PENDING || !WaitOverlappedIo(g_framePipe, &ov, kFramePipeIoMs - elapsed, nullptr, &readBytes)) {
+        *transportFailed = true;
+        return false;
+      }
+    }
+    if (!readBytes) { *transportFailed = true; return false; }
+    line.append(buf.data(), readBytes);
+    if (line.size() > 16 * 1024 * 1024) { *transportFailed = true; return false; }
+    size_t nl = line.find('\n');
+    if (nl != std::string::npos) {
+      line.resize(nl);
+      if (!line.empty() && line.back() == '\r') line.pop_back();
+      break;
+    }
+  }
+  if (line == "unavailable") return false;
+  if (line.rfind("ok\t", 0) != 0) { *transportFailed = true; return false; }
+  size_t t1 = line.find('\t', 3);
+  size_t t2 = t1 == std::string::npos ? std::string::npos : line.find('\t', t1 + 1);
+  if (t2 == std::string::npos || t2 + 1 >= line.size()) { *transportFailed = true; return false; }
+  unsigned long w = strtoul(line.c_str() + 3, nullptr, 10);
+  unsigned long h = strtoul(line.c_str() + t1 + 1, nullptr, 10);
+  if (!w || !h) { *transportFailed = true; return false; }
+  *outW = (UINT)w;
+  *outH = (UINT)h;
+  *outData = line.substr(t2 + 1);
+  return true;
+}
+
+bool CaptureFromChildSession(ULONG child, UINT maxEdge, UINT* outW, UINT* outH, std::string* outData) {
+  bool hadCachedPipe = g_framePipe != INVALID_HANDLE_VALUE && g_framePipeChild == child;
+  if (!EnsureFramePipeConnected(child)) return false;
+  bool transportFailed = false;
+  if (RequestChildFrameOnce(maxEdge, outW, outH, outData, &transportFailed)) return true;
+  if (!transportFailed) return false;
+  CloseFramePipe();
+  if (!hadCachedPipe || !EnsureFramePipeConnected(child)) return false;
+  if (RequestChildFrameOnce(maxEdge, outW, outH, outData, &transportFailed)) return true;
+  if (transportFailed) CloseFramePipe();
+  return false;
+}
+
+void NoteFrameSource(const char* source, UINT w, UINT h) {
+  if (g_lastFrameSource == source) return;
+  g_lastFrameSource = source;
+  Log("frame source=%s size=%ux%u", source, w, h);
+}
+
 // ---------- request dispatch ----------
 
 void Handle(const std::string& line) {
@@ -1746,6 +2699,11 @@ void Handle(const std::string& line) {
   } else if (cmd == "status") {
     Reply(id, StateFields());
   } else if (cmd == "connect") {
+    if (!g_authState.empty()) {
+      Fail(id, g_authState == "rejected" ? "shadow_credentials_rejected" : "shadow_credentials_required",
+           "authentication failed");
+      return;
+    }
     // Connected: 0 disconnected, 1 connected, 2 connecting. Connect again throws DISP_E_EXCEPTION.
     long connected = GetLong(g_rdp, L"Connected");
     if (g_connectCalling || connected == 1 || connected == 2) { Reply(id); return; }
@@ -1754,14 +2712,23 @@ void Handle(const std::string& line) {
     ULONG child = 0;
     if (ChildSession(&child)) {
       if (!OwnChild(child)) { Fail(id, "child_session_foreign", "another child session exists"); return; }
+      g_logoffPending = false;
+      if (g_loggingOff) RecordChild(g_recordedChild, g_recordedLogon, false);
     } else {
+      g_logoffPending = false;
+      g_loggingOff = false;
       g_mayRecord = true;
     }
     HRESULT hr = Connect();
-    SUCCEEDED(hr) ? Reply(id) : Fail(id, "connect_failed", Hex(hr));
+    if (!g_authState.empty()) {
+      Fail(id, g_authState == "rejected" ? "shadow_credentials_rejected" : "shadow_credentials_required",
+           "authentication failed");
+    } else {
+      SUCCEEDED(hr) ? Reply(id) : Fail(id, "connect_failed", Hex(hr));
+    }
   } else if (cmd == "disconnect") {
-    if (GetLong(g_rdp, L"Connected") == 0) { Reply(id); return; }
-    HRESULT hr = CallMethod(g_rdp, L"Disconnect");
+    CloseFramePipe();
+    HRESULT hr = DisconnectRdp();
     SUCCEEDED(hr) ? Reply(id) : Fail(id, "disconnect_failed", Hex(hr));
   } else if (cmd == "takeover") {
     Place(true);
@@ -1775,14 +2742,28 @@ void Handle(const std::string& line) {
     if (GetLong(g_rdp, L"Connected") != 1) { Fail(id, "not_connected", "child session is not connected"); return; }
     int w = 0, h = 0;
     std::vector<BYTE> pixels;
-    if (!CaptureControl(&w, &h, &pixels)) { Fail(id, "frame_unavailable", "the child desktop has not rendered"); return; }
+    if (CaptureControl(&w, &h, &pixels)) {
+      UINT ow = 0, oh = 0;
+      std::string data;
+      HRESULT hr = EncodeJpeg(pixels, w, h, (UINT)maxEdge, &ow, &oh, &data);
+      if (FAILED(hr)) { Fail(id, "frame_failed", Hex(hr)); return; }
+      NoteFrameSource("control", ow, oh);
+      char b[96];
+      sprintf_s(b, "mime=image/jpeg\twidth=%u\theight=%u\ttakeover=%d\tdata=", ow, oh, g_takeover ? 1 : 0);
+      Reply(id, b + data);
+      return;
+    }
     UINT ow = 0, oh = 0;
     std::string data;
-    HRESULT hr = EncodeJpeg(pixels, w, h, (UINT)maxEdge, &ow, &oh, &data);
-    if (FAILED(hr)) { Fail(id, "frame_failed", Hex(hr)); return; }
-    char b[96];
-    sprintf_s(b, "mime=image/jpeg\twidth=%u\theight=%u\ttakeover=%d\tdata=", ow, oh, g_takeover ? 1 : 0);
-    Reply(id, b + data);
+    ULONG child = 0;
+    if (ChildSession(&child) && OwnChild(child) && CaptureFromChildSession(child, (UINT)maxEdge, &ow, &oh, &data)) {
+      NoteFrameSource("child_pipe", ow, oh);
+      char b[96];
+      sprintf_s(b, "mime=image/jpeg\twidth=%u\theight=%u\ttakeover=%d\tdata=", ow, oh, g_takeover ? 1 : 0);
+      Reply(id, b + data);
+      return;
+    }
+    Fail(id, "frame_unavailable", "the child desktop has not rendered");
   } else if (cmd == "launch") {
     // launch TAB <exe> TAB <args> TAB <cwd>
     ULONG child = 0;
@@ -1795,7 +2776,9 @@ void Handle(const std::string& line) {
     HRESULT hr = LaunchInSession(child, exe, f.size() > 3 ? Widen(f[3]) : L"", f.size() > 4 ? Widen(f[4]) : L"");
     if (SUCCEEDED(hr)) { char b[32]; sprintf_s(b, "session=%lu", child); Reply(id, b); }
     // RunEx rejects a child session whose logon is still in progress; the caller retries.
-    else if (hr == E_INVALIDARG || hr == kLaunchDropped) Fail(id, "session_not_ready", Hex(hr));
+    else if (hr == E_INVALIDARG || hr == kLaunchDropped) {
+      Fail(id, "session_not_ready", ChildHasSignedInUser(child) ? Hex(hr) : "unauthenticated: " + Hex(hr));
+    }
     else Fail(id, "launch_failed", Hex(hr));
   } else if (cmd == "session-of") {
     DWORD session = 0;
@@ -1807,14 +2790,15 @@ void Handle(const std::string& line) {
     sprintf_s(b, "session=%lu", session);
     Reply(id, image.empty() ? std::string(b) : std::string(b) + "\timage=" + image);
   } else if (cmd == "logoff") {
+    CloseFramePipe();
     ULONG child = 0;
     if (!ChildSession(&child)) { ForgetChild(); Reply(id, "session=0"); return; }
     if (!OwnChild(child)) { Fail(id, "not_owned", "child session was not created by this host"); return; }
-    BOOL ok = WTSLogoffSession(WTS_CURRENT_SERVER_HANDLE, child, FALSE);
-    if (ok) RecordChild(g_recordedChild, g_recordedLogon, true);
+    DWORD err = 0;
+    bool ok = LogoffOwnedChild(child, &err);
     char b[32];
     sprintf_s(b, "session=%lu", child);
-    ok ? Reply(id, b) : Fail(id, "logoff_failed", Hex(HRESULT_FROM_WIN32(GetLastError())));
+    ok ? Reply(id, b) : Fail(id, "logoff_failed", Hex(HRESULT_FROM_WIN32(err)));
   } else if (cmd == "quit") {
     Reply(id);
     BeginQuit(0);
@@ -1865,8 +2849,7 @@ LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
       if (l && !g_quitting) {
         ULONG child = 0;
         if (ChildSession(&child) && OwnChild(child)) {
-          BOOL ok = WTSLogoffSession(WTS_CURRENT_SERVER_HANDLE, child, FALSE);
-          if (ok) RecordChild(g_recordedChild, g_recordedLogon, true);
+          bool ok = LogoffOwnedChild(child);
           Log("orphan logoff session=%lu ok=%d", child, ok ? 1 : 0);
         } else if (child) {
           Log("orphan logoff skipped: child session=%lu is not this host's", child);
@@ -1933,6 +2916,10 @@ bool ParseOptions() {
     else if (a == L"--width" && next(&v)) g_opt.width = wcstol(v.c_str(), nullptr, 10);
     else if (a == L"--height" && next(&v)) g_opt.height = wcstol(v.c_str(), nullptr, 10);
     else if (a == L"--title" && next(&v)) g_opt.title = ValidTitle(v) ? v : kDefaultTitle;
+    else if (a == L"--cred-target" && next(&v)) {
+      if (!ValidCredTarget(v)) { LocalFree(argv); return false; }
+      g_opt.credTarget = v;
+    }
     else if (a == L"--restore-registry") g_opt.restoreRegistryOnly = true;
     else { LocalFree(argv); return false; }
   }
@@ -1941,13 +2928,6 @@ bool ParseOptions() {
   if (g_opt.restoreRegistryOnly) return true;
   return g_opt.pipe.rfind(L"\\\\.\\pipe\\", 0) == 0 && g_opt.parentPid != 0 && g_opt.width >= 640 &&
          g_opt.width <= 7680 && g_opt.height >= 480 && g_opt.height <= 4320;
-}
-
-// A machine DWORD, or -1 when it is absent or unreadable.
-long MachineDword(const wchar_t* key, const wchar_t* name) {
-  DWORD value = 0, size = sizeof value;
-  LSTATUS st = RegGetValueW(HKEY_LOCAL_MACHINE, key, name, RRF_RT_REG_DWORD, nullptr, &value, &size);
-  return st == ERROR_SUCCESS ? (long)value : -1L;
 }
 
 // This session's logon time and the time now, both from Remote Desktop Services.
@@ -2118,24 +3098,67 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
   // Load DLLs only from System32, never from the application directory or the working directory.
   SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
   {
-    // Trampoline mode: [--log <file>] [--driver-log <file>] --spawn-hidden <exe> [args]...
+    // Trampoline / helper modes: [--log <file>] [--driver-log <file>] [--frame-pipe <pipe> --host-pid <pid>]
+    //   --spawn-hidden <exe> [args]... | --frame-server
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     if (!argv) return 2;
+    std::wstring framePipe;
+    DWORD hostPid = 0;
     int i = 1;
     while (i + 1 < argc) {
       if (!wcscmp(argv[i], L"--log")) { g_opt.log = argv[i + 1]; i += 2; }
       else if (!wcscmp(argv[i], L"--driver-log")) { g_opt.driverLog = argv[i + 1]; i += 2; }
+      else if (!wcscmp(argv[i], L"--cred-target")) {
+        if (!ValidCredTarget(argv[i + 1])) { LocalFree(argv); return 2; }
+        g_opt.credTarget = argv[i + 1];
+        i += 2;
+      }
+      else if (!wcscmp(argv[i], L"--frame-pipe")) {
+        if (!ValidFramePipe(argv[i + 1])) { LocalFree(argv); return 2; }
+        framePipe = argv[i + 1];
+        i += 2;
+      }
+      else if (!wcscmp(argv[i], L"--host-pid")) {
+        if (!IsDigit(argv[i + 1][0])) { LocalFree(argv); return 2; }
+        wchar_t* end = nullptr;
+        unsigned long pid = wcstoul(argv[i + 1], &end, 10);
+        if (!pid || !end || *end) { LocalFree(argv); return 2; }
+        hostPid = (DWORD)pid;
+        i += 2;
+      }
       else break;
     }
     if (i < argc && !wcscmp(argv[i], L"--spawn-hidden")) {
-      int code = i + 1 < argc && argv[i + 1][0] ? SpawnHidden(argc, argv, i + 1) : 2;
+      if (framePipe.empty() != (hostPid == 0)) { LocalFree(argv); return 2; }
+      int code = i + 1 < argc && argv[i + 1][0] ? SpawnHidden(argc, argv, i + 1, framePipe, hostPid) : 2;
       LocalFree(argv);
       return code;
+    }
+    if (i + 1 == argc && !wcscmp(argv[i], L"--frame-server")) {
+      int code = !framePipe.empty() && hostPid ? RunStandaloneFrameServer(framePipe, hostPid) : 2;
+      LocalFree(argv);
+      return code;
+    }
+    if (!framePipe.empty() || hostPid) {
+      LocalFree(argv);
+      return 2;
     }
     if (i + 1 == argc && !wcscmp(argv[i], L"--check-support")) {
       LocalFree(argv);
       return Preflight(true);
+    }
+    if (i + 1 == argc && !wcscmp(argv[i], L"--account-info")) {
+      LocalFree(argv);
+      return PrintAccountInfo();
+    }
+    if (i + 1 == argc && !wcscmp(argv[i], L"--save-credentials")) {
+      LocalFree(argv);
+      return SaveCredentialsFromStdin();
+    }
+    if (i + 1 == argc && !wcscmp(argv[i], L"--clear-credentials")) {
+      LocalFree(argv);
+      return ClearSavedCredentials() ? 0 : 15;
     }
     bool enable = i < argc && !wcscmp(argv[i], L"--enable-child-sessions");
     bool elevatedCopy = enable && i + 2 == argc && !wcscmp(argv[i + 1], L"--elevated");
@@ -2146,6 +3169,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     LocalFree(argv);
     g_opt.log.clear();
     g_opt.driverLog.clear();
+    g_opt.credTarget = kCredTargetPrefix;
   }
   if (!ParseOptions()) return 2;
   if (g_opt.restoreRegistryOnly) {

@@ -1,3 +1,4 @@
+import { formatAttachmentPlaceholder } from '../../delivery/receipt-locale.js';
 /**
  * Resolve every `envelope.attachmentRefs` entry to an absolute on-disk
  * file via the adapter's `downloadAttachmentToLocal`. Per-ref failures
@@ -52,17 +53,9 @@ function settleUnifiedDownload(r, ref) {
  * assumptions intact ("the user sent something" instead of an empty turn).
  */
 export function ensureUnifiedInboundText(text, refs) {
-    if (text.trim())
-        return text;
-    if (!refs || refs.length === 0)
+    if (text.trim() || !refs || refs.length === 0)
         return text;
     const primary = refs[0];
-    if (primary.type === 'image')
-        return '[图片]';
-    if (primary.type === 'audio')
-        return '[语音]';
-    if (primary.type === 'video')
-        return '[视频]';
-    return `[文件] ${primary.name ?? primary.key ?? ''}`.trim();
+    return formatAttachmentPlaceholder(primary.type, { name: primary.name ?? primary.key });
 }
 //# sourceMappingURL=telegram-adapter-shared.js.map

@@ -6,7 +6,7 @@ import { ComputerUseError, record } from '../contracts.js';
 import { privateDirectory, processAlive } from '../desktop-lock.js';
 import { ShadowHostError, hasShadowRegistryBackup, restoreShadowRegistry, shadowBackupDirectories, startShadowHost, } from './host.js';
 import { shadowLaunchFailureReason } from './protocol.js';
-export { ShadowHostError, checkShadowSupport, enableShadowChildSessions, } from './host.js';
+export { ShadowHostError, checkShadowSupport, clearShadowCredentials, enableShadowChildSessions, readShadowAccountInfo, saveShadowCredentials, shadowAuthError, } from './host.js';
 export { detectShadowLaunchConflict, shadowLaunchedProcess, } from './launch-conflict.js';
 export class ShadowDesktopUnavailable extends Error {
     reason;
@@ -46,14 +46,17 @@ export async function openShadowSession(input) {
     await privateDirectory(stateDir);
     let host;
     try {
-        host = await startShadowHost({
-            executable,
-            stateDir,
-            logFile: path.join(stateDir, 'host.log'),
-            width: input.options.width,
-            height: input.options.height,
-            title: input.options.title,
-        });
+        host = input.startHost
+            ? await input.startHost()
+            : await startShadowHost({
+                executable,
+                stateDir,
+                logFile: path.join(stateDir, 'host.log'),
+                width: input.options.width,
+                height: input.options.height,
+                title: input.options.title,
+                credTarget: input.options.credTarget,
+            });
     }
     catch (error) {
         throw unavailable(error);
@@ -86,7 +89,20 @@ export async function openShadowSession(input) {
                     input.logger.warn('shadow_desktop', { outcome: 'host_exit', exitCode: event.code ?? -1 });
                 return;
             }
-            if (event.name !== 'state' || closed || reconnecting)
+            if (event.name !== 'state' || closed)
+                return;
+            if (event.state.auth === 'required' || event.state.auth === 'rejected') {
+                // Single-strike circuit breaker also governs reconnects: stop retrying and close the
+                // host so an expired or wrong saved password cannot repeat sign-in attempts.
+                input.logger.warn('shadow_desktop', {
+                    outcome: 'reconnect_auth_failed',
+                    auth: event.state.auth,
+                    reason: event.state.reason,
+                });
+                void shadow.close().catch(() => undefined);
+                return;
+            }
+            if (reconnecting)
                 return;
             if (event.state.connected === 0) {
                 // The child session and its apps survive a disconnect; reconnecting resumes them.
@@ -95,10 +111,13 @@ export async function openShadowSession(input) {
                 void host
                     .connect()
                     .catch((error) => {
-                    // Its own child ended and another product's child took the slot: never attach to
-                    // it. Closing makes the next control session admit the shadow desktop again.
-                    if (error instanceof ShadowHostError && error.code === 'child_session_foreign') {
-                        input.logger.warn('shadow_desktop', { outcome: 'child_session_foreign' });
+                    // Its own child ended and another product's child took the slot, or the host
+                    // latched an authentication failure: never attach or retry.
+                    if (error instanceof ShadowHostError &&
+                        (error.code === 'child_session_foreign' ||
+                            error.code === 'shadow_credentials_required' ||
+                            error.code === 'shadow_credentials_rejected')) {
+                        input.logger.warn('shadow_desktop', { outcome: error.code });
                         void shadow.close().catch(() => undefined);
                     }
                 })
@@ -123,7 +142,7 @@ function shadowLauncher(host, session) {
             launched = await host.launch(executable, args, path.dirname(executable));
         }
         catch (error) {
-            throw new ShadowDesktopUnavailable(shadowLaunchFailureReason(error instanceof ShadowHostError ? error.code : undefined), error instanceof Error ? error.message : 'Driver launch failed.');
+            throw new ShadowDesktopUnavailable(shadowLaunchFailureReason(error instanceof ShadowHostError ? error.code : undefined, error instanceof ShadowHostError ? error.message : undefined), error instanceof Error ? error.message : 'Driver launch failed.');
         }
         if (launched !== session)
             throw new ShadowDesktopUnavailable('shadow_identity_mismatch', 'Driver started in another session.');

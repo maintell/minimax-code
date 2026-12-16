@@ -1,11 +1,11 @@
-import { createCompactionReplaceMetadata, readCompactionTokenUsage, readPostCompactionContextUsage, } from './context-compaction.js';
+import { createCompactionReplaceMetadata, readCompactionTokenUsage, readPostCompactionContextUsage, withCompactedComputerUseHistory, } from './context-compaction.js';
 import { persistedCompactionTokenUsage } from './token-usage.js';
 export function createManualCompactionChange(input, previousMessages, result, attemptId) {
     return {
         sessionId: input.lease.sessionId,
         turnId: input.lease.turnId,
         reason: 'replaceMessages',
-        messages: cloneCompactionMessages(result.replacementMessages),
+        messages: withCompactedComputerUseHistory(previousMessages, cloneCompactionMessages(result.replacementMessages)),
         previousMessages: cloneCompactionMessages(previousMessages),
         metadata: createCompactionReplaceMetadata(result, 'manual', attemptId),
         operation: {

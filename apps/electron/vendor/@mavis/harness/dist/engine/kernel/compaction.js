@@ -31,6 +31,7 @@ export function createCompactionDependencies(dependencies, scope, state) {
         metricsClient: observability?.metricsClient,
         usageAnchor: state.usageAnchor,
         segments: host.segments,
+        ...(host.llmRetry ? { llmRetry: host.llmRetry } : {}),
     };
 }
 /**

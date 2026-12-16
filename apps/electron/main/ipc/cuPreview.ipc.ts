@@ -1,8 +1,8 @@
 import { BrowserWindow, ipcMain } from "electron";
 import { isDev } from "../config";
 import { DEV_SERVER_URL, DISPLAY_NAME } from "../config/constants";
-import { inspectCuaPreview, readCuaShadowFrame, readCuaShadowCard, onCuaShadowCardChange, setCuaShadowTakeover, holdCuaShadow, rearmCuaShadow } from "../modules/local-runtime/computer-use/cua-preview";
-import { readShadowDesktopSupport, enableShadowDesktop, signOutForShadowDesktop, readUseHostDesktopPreference, writeUseHostDesktopPreference, readHostDesktopChoicePreference, allowHostDesktopForSessionPreference } from "../modules/local-runtime/computer-use/shadow-desktop-setup";
+import { inspectCuaPreview, readCuaShadowFrame, readCuaShadowCard, onCuaShadowCardChange, setCuaShadowTakeover, holdCuaShadow, readCuaShadowFallbackReason, rearmCuaShadow } from "../modules/local-runtime/computer-use/cua-preview";
+import { readShadowDesktopSupport, readShadowDesktopAccount, saveShadowDesktopCredentials, clearShadowDesktopCredentials, enableShadowDesktop, signOutForShadowDesktop, readUseHostDesktopPreference, writeUseHostDesktopPreference, readHostDesktopChoicePreference, allowHostDesktopForSessionPreference } from "../modules/local-runtime/computer-use/shadow-desktop-setup";
 import { openScreenCaptureSettings, closeScreenCaptureGuide } from "../modules/screenshot/capture-permission";
 import { getScreenPermissionStatus } from "../modules/screenshot/permission";
 function trustedHostRenderer(event) {
@@ -36,19 +36,23 @@ export function setupCuPreviewIPC() {
         return inspectCuaPreview(sessionId, capture);
     });
     // Windows shadow desktop: frames and the user's takeover, scoped to the published target.
-    ipcMain.handle('cu:preview:frame', async (event, sessionId) => {
-        if (!trustedHostRenderer(event) || typeof sessionId !== 'string' || sessionId.length > 256)
-            return null;
-        return readCuaShadowFrame(sessionId).catch(() => null);
-    });
-    // The shadow desktop card outlives the turn: last frame, idle logoff and how it ended.
-    ipcMain.handle('cu:preview:shadow', async (event, sessionId, refresh) => {
+    ipcMain.handle('cu:preview:frame', async (event, sessionId, highRes) => {
         if (!trustedHostRenderer(event) ||
             typeof sessionId !== 'string' ||
             sessionId.length > 256 ||
-            typeof refresh !== 'boolean')
+            (highRes !== undefined && typeof highRes !== 'boolean'))
             return null;
-        return readCuaShadowCard(sessionId, refresh).catch(() => null);
+        return readCuaShadowFrame(sessionId, highRes === true).catch(() => null);
+    });
+    // The shadow desktop card outlives the turn: last frame, idle logoff and how it ended.
+    ipcMain.handle('cu:preview:shadow', async (event, sessionId, refresh, highRes) => {
+        if (!trustedHostRenderer(event) ||
+            typeof sessionId !== 'string' ||
+            sessionId.length > 256 ||
+            typeof refresh !== 'boolean' ||
+            (highRes !== undefined && typeof highRes !== 'boolean'))
+            return null;
+        return readCuaShadowCard(sessionId, refresh, highRes === true).catch(() => null);
     });
     // Phase changes only, never frames: the renderer decides whether a notice is useful.
     const stopShadowEvents = onCuaShadowCardChange((sessionId, phase) => {
@@ -78,6 +82,24 @@ export function setupCuPreviewIPC() {
     // Windows background desktop setup: read-only support check, and the user's explicit
     // "turn on" (one UAC prompt by the verified host; never started without this click).
     ipcMain.handle('cu:preview:shadowSupport', async (event) => trustedHostRenderer(event) ? readShadowDesktopSupport() : null);
+    ipcMain.handle('cu:preview:shadowFallbackReason', async (event) => trustedHostRenderer(event) ? readCuaShadowFallbackReason() : null);
+    ipcMain.handle('cu:preview:shadowAccount', async (event) => trustedHostRenderer(event) ? readShadowDesktopAccount() : null);
+    ipcMain.handle('cu:preview:saveShadowCredentials', async (event, input) => {
+        if (stopped || !trustedHostRenderer(event) || !input || typeof input !== 'object')
+            return null;
+        const { username, password } = input;
+        if (typeof password !== 'string' ||
+            !password ||
+            password.length > 512 ||
+            (username !== undefined && (typeof username !== 'string' || username.length > 512)))
+            return 'failed';
+        return saveShadowDesktopCredentials({ username, password }, rearmCuaShadow);
+    });
+    ipcMain.handle('cu:preview:clearShadowCredentials', async (event) => {
+        if (stopped || !trustedHostRenderer(event))
+            return false;
+        return clearShadowDesktopCredentials();
+    });
     ipcMain.handle('cu:preview:enableShadowDesktop', async (event) => {
         if (stopped || !trustedHostRenderer(event))
             return null;

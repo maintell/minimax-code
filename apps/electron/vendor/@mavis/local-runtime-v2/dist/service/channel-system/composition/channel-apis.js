@@ -626,6 +626,7 @@ export function createChannelApis(input) {
             ? { resolveAgentReadScope: input.resolveAgentReadScope }
             : {}),
         ...(input.accessControlStore ? { accessControlStore: input.accessControlStore } : {}),
+        ...(input.ownerStore ? { ownerStore: input.ownerStore } : {}),
     });
     /**
      * Bring ONE record online. Mirrors the per-record gates of the restore pass
@@ -644,6 +645,8 @@ export function createChannelApis(input) {
     const teardownPlatformTransport = async (platform, agentName) => {
         // `register: false`: tearing a loser down must not create a registry entry
         // for the very transport edge we are removing.
+        if (platform === 'qq')
+            return;
         if (platform === 'feishu') {
             getOrCreateFeishuAdapter(agentName, { register: false }).invalidateTransport();
             return;
@@ -759,6 +762,8 @@ function channelStartFailed() {
 }
 /** Winner start for one platform record; see `startPlatformTransport` docs. */
 async function startOnePlatformTransport(scope) {
+    if (scope.platform === 'qq')
+        return Promise.resolve();
     if (scope.platform === 'feishu')
         return startFeishuWinner(scope);
     if (scope.platform === 'telegram')
@@ -846,6 +851,8 @@ async function startWeChatWinner(scope) {
  */
 export function agentNameFromClientName(platform, clientName, fallbackAgentName) {
     let prefix = '';
+    if (platform === 'qq')
+        return fallbackAgentName;
     if (platform === 'telegram')
         prefix = 'telegram:';
     else if (platform === 'wechat')

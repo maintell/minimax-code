@@ -1,7 +1,6 @@
-/** The gateway's session reads and observers: `sessions`, `session` and `observe`. */
-import { readMiniAppAgentObserveTarget } from '@mavis/shared/miniapp-surface';
+import { readMiniAppAgentObserveTarget, } from '@mavis/shared/miniapp-surface';
 import { MINIAPP_AGENT_MAX_OBSERVERS_PER_PLUGIN, MiniAppAgentError, } from './contracts.js';
-import { AUDIT_MESSAGE, BUSY_MESSAGES, allowsRead, allowsRunOrRead, accessOf, authorize, readRefused, reject, refuse, unavailable, } from './gateway-admission.js';
+import { AUDIT_MESSAGE, BUSY_MESSAGES, admittedBy, allowsRead, allowsRunOrRead, accessOf, authorize, reject, refuse, unavailable, } from './gateway-admission.js';
 import { isId } from './gateway-input.js';
 export function endObservers(state, pluginId, permission) {
     const observers = state.observers.get(pluginId);
@@ -20,71 +19,85 @@ function auditRead(state, caller, fields) {
         ...fields,
     }, AUDIT_MESSAGE);
 }
+function throwIfAccountSwitched(state, caller, accountEpoch) {
+    if (state.accountEpoch === accountEpoch)
+        return;
+    throw reject(state, caller, new MiniAppAgentError('AGENT_UNAVAILABLE', 'Mini App Agent read is unavailable after an account switch', true), { reason: 'account-switch' });
+}
 /**
- * The Mini App's own session is readable with either capability; any other session needs
- * `session.read` and must be a visible root. Missing or switched-off access is refused
- * regardless of whether the session exists.
+ * Re-checks an admission after an await, before anything reaches the caller: its arena must
+ * still be the one admitted (a released or replaced generation, or account switch, gets nothing
+ * more, retryable AGENT_UNAVAILABLE), and at least one grant that admitted it must not have been
+ * denied since (PERMISSION_DENIED). A grant that did not admit it cannot keep it alive, whatever
+ * its state.
  */
-async function readableSession(state, admitted, caller, sessionId) {
-    let view;
+function confirmAdmission(state, caller, admitted, by) {
+    if (state.arenas.get(caller.pluginId) !== admitted.arena) {
+        throw reject(state, caller, new MiniAppAgentError('AGENT_UNAVAILABLE', 'Mini App Agent caller is out of date', true), { reason: 'arena-released' });
+    }
+    throwIfAccountSwitched(state, caller, admitted.accountEpoch);
+    // Only a deny stops admitted work; switching back to "not chosen yet" does not.
+    if (![...by].some(admitted.open)) {
+        throw refuse(state, caller, 'PERMISSION_DENIED', 'switched-off');
+    }
+}
+function readRule(own) {
+    return own ? allowsRunOrRead : allowsRead;
+}
+async function findView(state, caller, bound, sessionId) {
     try {
-        view = await admitted.bound.findSession(sessionId);
+        return await bound.findSession(sessionId);
     }
     catch (error) {
         throw unavailable(state, caller, error, { stage: 'session-lookup', sessionId });
     }
-    if (view && view.ownerPluginId === caller.pluginId)
-        return view;
-    if (!admitted.has('session.read'))
-        throw readRefused(state, caller, admitted);
+}
+/**
+ * Admits a read of `sessionId` under the rule of its target; without an id the read reaches
+ * beyond the Mini App's own sessions, so it needs `session.read`. The target's owner is looked
+ * up first only when the two rules can disagree (`agent.run` declared, `session.read` not
+ * allowed): any other target needs `session.read`, so a refusal names that grant and a wait is
+ * only ever for one whose approval can admit the read. A missing session reads as not the
+ * Mini App's own, so a refusal never tells whether it exists.
+ */
+async function admitRead(state, caller, sessionId) {
+    const accountEpoch = state.accountEpoch;
+    const access = accessOf(state, caller);
+    const ports = state.ports;
+    const lookup = sessionId !== undefined &&
+        isId(sessionId) &&
+        ports !== undefined &&
+        access?.declared('agent.run') === true &&
+        !access.has('session.read');
+    const view = lookup ? await findView(state, caller, ports, sessionId) : undefined;
+    // The preliminary lookup ran under the previous account; do not admit or prompt under the new one.
+    throwIfAccountSwitched(state, caller, accountEpoch);
+    const admitted = authorize(state, caller, readRule(view?.ownerPluginId === caller.pluginId));
+    // A read admitted without looking its target up may still turn out to be of an own session.
+    const ownerUnknown = !lookup && sessionId !== undefined && isId(sessionId);
+    const rule = ownerUnknown ? allowsRunOrRead : readRule(view?.ownerPluginId === caller.pluginId);
+    return { admitted, by: admittedBy(admitted.allowed, rule), ...(view ? { view } : {}) };
+}
+/**
+ * The target of an admitted read and the grants that admitted it. Access was decided at
+ * admission: the Mini App's own session needed either grant, anything else `session.read`,
+ * which the admission already holds, so nothing here judges a grant again. A target that is
+ * not the Mini App's own narrows the grants to `session.read`. Any other session must be a
+ * visible root.
+ */
+async function readableSession(state, caller, admission, sessionId) {
+    const view = admission.view ?? (await findView(state, caller, admission.admitted.bound, sessionId));
+    if (view && view.ownerPluginId === caller.pluginId) {
+        return { view, by: admission.by };
+    }
     if (!view?.listed) {
         throw reject(state, caller, new MiniAppAgentError('SESSION_NOT_FOUND', 'Mini App Agent session not found'), { sessionId });
     }
-    return view;
-}
-/**
- * Re-checks an admission after an await, before anything reaches the caller: its arena must
- * still be the one admitted (a released or replaced generation gets nothing more, retryable
- * AGENT_UNAVAILABLE) and the access must still be on (PERMISSION_DENIED once switched off).
- */
-function confirmAdmission(state, caller, admitted, permits) {
-    if (state.arenas.get(caller.pluginId) !== admitted.arena) {
-        throw reject(state, caller, new MiniAppAgentError('AGENT_UNAVAILABLE', 'Mini App Agent caller is out of date', true), { reason: 'arena-released' });
-    }
-    if (!permits(admitted.has)) {
-        throw refuse(state, caller, 'PERMISSION_DENIED', 'switched-off');
-    }
-}
-/** The Mini App's own session is readable with either access; any other needs `session.read`. */
-function readRule(view, caller) {
-    return view.ownerPluginId === caller.pluginId ? allowsRunOrRead : allowsRead;
-}
-/**
- * The refusal code of a read must name the grant the target needs, not an unrelated switch: when
- * the union gate fails while `session.read` is undeclared, a target that cannot be the caller's
- * own refuses as `NOT_PERMITTED` (declare `session.read`), while the caller's own session keeps
- * naming the switched-off `agent.run`. `session.read` declared is `PERMISSION_DENIED` either way.
- */
-function readRefusalRule(access, own) {
-    return own === false && !access.declared('session.read') ? allowsRead : allowsRunOrRead;
-}
-async function targetOwnership(state, caller, access, sessionId) {
-    // The lookup can only change the code when the union gate already fails and the two rules
-    // disagree: `session.read` undeclared while `agent.run` is declared.
-    if (sessionId === undefined || allowsRunOrRead(access.has))
-        return undefined;
-    if (access.declared('session.read') || !access.declared('agent.run'))
-        return undefined;
-    try {
-        const view = await state.ports?.findSession(sessionId);
-        return view?.ownerPluginId === caller.pluginId;
-    }
-    catch {
-        return undefined;
-    }
+    return { view, by: admittedBy(admission.by, readRule(false)) };
 }
 export async function listSessions(state, caller) {
     const admitted = authorize(state, caller, allowsRead);
+    const by = admittedBy(admitted.allowed, allowsRead);
     let sessions;
     try {
         sessions = await admitted.bound.listSessions();
@@ -92,31 +105,39 @@ export async function listSessions(state, caller) {
     catch (error) {
         throw unavailable(state, caller, error, { stage: 'sessions-list' });
     }
-    confirmAdmission(state, caller, admitted, allowsRead);
+    confirmAdmission(state, caller, admitted, by);
     auditRead(state, caller, { operation: 'sessions', count: sessions.length });
     return { sessions };
 }
-/** Admits a session read with the refusal code its target earns. */
-async function admitRead(state, caller, requested) {
+/**
+ * A page in no chat learns only that there is none, so it never waits. It is answered as it was
+ * before grants had three states, reading "switched on" as "not denied": either grant declared
+ * and not denied passes. A refusal names `session.read` while it is undeclared.
+ */
+function admitUnhosted(state, caller) {
     const access = accessOf(state, caller);
-    // No id reads the host chat (or every session), never the caller's own: it refuses with the
-    // read grant's code.
-    const own = requested === undefined
-        ? false
-        : access && (await targetOwnership(state, caller, access, requested));
-    return authorize(state, caller, allowsRunOrRead, access ? readRefusalRule(access, own) : allowsRunOrRead);
+    const rule = access && !access.declared('session.read') && !allowsRunOrRead(access.open)
+        ? allowsRead
+        : allowsRunOrRead;
+    authorize(state, caller, rule, { undecided: 'pass' });
 }
 export async function getSession(state, caller, input) {
     // Like `models().host`, the host chat comes from the tab Main resolved, never from the page.
     const forHost = input?.sessionId === undefined && caller.source === 'page';
-    const sessionId = forHost ? caller.hostSessionId : input?.sessionId;
-    const admitted = await admitRead(state, caller, input?.sessionId);
-    if (forHost && caller.hostSessionId === undefined)
+    if (forHost && caller.hostSessionId === undefined) {
+        admitUnhosted(state, caller);
         return undefined;
+    }
+    // The host chat is read like an explicit id: the rule follows its owner.
+    const sessionId = forHost ? caller.hostSessionId : input?.sessionId;
+    const admission = await admitRead(state, caller, sessionId);
+    const { admitted } = admission;
     if (!isId(sessionId)) {
         throw reject(state, caller, new MiniAppAgentError('INVALID_ARGUMENTS', 'Mini App Agent session needs a sessionId'));
     }
-    const view = await readableSession(state, admitted, caller, sessionId);
+    const { view, by } = await readableSession(state, caller, admission, sessionId);
+    // Nothing more of the session is read once what admitted the read is denied.
+    confirmAdmission(state, caller, admitted, by);
     let text;
     try {
         text = await admitted.bound.lastAssistantText(sessionId);
@@ -124,7 +145,7 @@ export async function getSession(state, caller, input) {
     catch (error) {
         throw unavailable(state, caller, error, { stage: 'session-reply', sessionId });
     }
-    confirmAdmission(state, caller, admitted, readRule(view, caller));
+    confirmAdmission(state, caller, admitted, by);
     auditRead(state, caller, {
         operation: 'session',
         sessionId,
@@ -136,18 +157,17 @@ export async function getSession(state, caller, input) {
 async function admitObserver(state, caller, input, options) {
     const target = readMiniAppAgentObserveTarget(input);
     const sessionId = target && 'sessionId' in target ? target.sessionId : undefined;
-    const admitted = await admitRead(state, caller, sessionId);
+    const admission = await admitRead(state, caller, sessionId);
     const onEvent = options?.onEvent;
     if (!target || (sessionId !== undefined && !isId(sessionId)) || typeof onEvent !== 'function') {
         throw reject(state, caller, new MiniAppAgentError('INVALID_ARGUMENTS', 'Mini App Agent observe needs onEvent and either a sessionId or all: true'));
     }
     if (sessionId === undefined) {
-        if (!admitted.has('session.read'))
-            throw readRefused(state, caller, admitted);
-        return { admitted, sessionId, onEvent, rule: allowsRead };
+        // `all: true` was admitted under `session.read` itself.
+        return { admitted: admission.admitted, sessionId, onEvent, by: admission.by };
     }
-    const view = await readableSession(state, admitted, caller, sessionId);
-    return { admitted, sessionId, onEvent, rule: readRule(view, caller) };
+    const { by } = await readableSession(state, caller, admission, sessionId);
+    return { admitted: admission.admitted, sessionId, onEvent, by };
 }
 /**
  * Observers are kept apart from `listeners` and from the run slots: watching a session never
@@ -158,7 +178,7 @@ export async function observe(state, caller, input, options) {
     const { admitted, sessionId, onEvent } = admission;
     const { arena, bound } = admitted;
     // The arena may have been released or the access switched off during the session lookup.
-    confirmAdmission(state, caller, admitted, admission.rule);
+    confirmAdmission(state, caller, admitted, admission.by);
     const observers = state.observers.get(caller.pluginId) ?? new Set();
     if (observers.size >= MINIAPP_AGENT_MAX_OBSERVERS_PER_PLUGIN) {
         throw reject(state, caller, new MiniAppAgentError('BUSY', BUSY_MESSAGES.observer_limit, true, 'observer_limit'), { reason: 'observer_limit' });

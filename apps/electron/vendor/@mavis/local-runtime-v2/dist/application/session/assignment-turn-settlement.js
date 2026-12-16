@@ -11,7 +11,7 @@ export function withAssignmentTurnSettlement(assignment, next) {
         settle: async (input) => {
             try {
                 if (await assignment.owns(input.sessionId))
-                    assignment.settled(input.sessionId);
+                    assignment.settled(input.sessionId, input.turnId);
             }
             catch {
                 // A task-state refresh must not fail the required settlement path.

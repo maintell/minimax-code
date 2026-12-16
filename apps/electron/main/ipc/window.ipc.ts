@@ -1,15 +1,23 @@
-/**
- * 窗口控制 IPC 处理
- */
-import { ipcMain, shell, clipboard } from "electron";
+import { BrowserWindow, ipcMain, shell, clipboard } from "electron";
 import { classifyDesktopLoginError } from "@mavis/shared/desktop-login-diagnostics";
 import { IPC_CHANNELS } from "../config/constants";
 import { openExternalTarget } from "../utils/open-external-target";
 import { openUrlInBrowser, locateNamedBrowser, launchNamedBrowser } from "../utils/open-url-in-browser";
-import { recordMcodeBrowserInstallSource, isMcodeBrowserStoreUrl, readChromeExtensionStatus, prepareManualExtensionFolder } from "../utils/mcode-browser-extension";
+import { recordMcodeBrowserInstallSource, isMcodeBrowserStoreUrl, readMcodeBrowserExtensionsStatus, prepareManualExtensionFolder } from "../utils/mcode-browser-extension";
 import { resolveLocalRuntimeDataDir } from "../modules/local-runtime/data-dir";
 import logger from "../utils/logger";
 import { getMainWindow } from "../windows/mainWindow";
+import { isSessionWindow } from "../windows/sessionWindowIdentity";
+/**
+ * Window controls act on the calling window when it is an independent Session
+ * window; every other caller keeps the historical main-window behavior.
+ */
+function controlTarget(event) {
+    const sender = BrowserWindow.fromWebContents(event.sender);
+    if (sender && !sender.isDestroyed() && isSessionWindow(sender))
+        return sender;
+    return getMainWindow();
+}
 function getExternalUrlLogContext(url) {
     try {
         const { protocol, hostname, pathname } = new URL(url);
@@ -25,25 +33,19 @@ function noteMcodeBrowserInstallSource() {
         logger.warn({ msg: '[WindowIPC] mcode-browser install source failed', error: String(error) });
     });
 }
-/**
- * 设置窗口控制 IPC 处理器
- */
 export function setupWindowIPC() {
-    // 最小化窗口
-    ipcMain.handle(IPC_CHANNELS.WINDOW_MINIMIZE, () => {
-        getMainWindow()?.minimize();
+    ipcMain.handle(IPC_CHANNELS.WINDOW_MINIMIZE, (event) => {
+        controlTarget(event)?.minimize();
     });
-    // 恢复窗口（从最小化状态恢复并聚焦）
-    ipcMain.handle(IPC_CHANNELS.WINDOW_RESTORE, () => {
-        const mainWindow = getMainWindow();
+    ipcMain.handle(IPC_CHANNELS.WINDOW_RESTORE, (event) => {
+        const mainWindow = controlTarget(event);
         if (mainWindow) {
             mainWindow.restore();
             mainWindow.focus();
         }
     });
-    // 最大化/还原窗口
-    ipcMain.handle(IPC_CHANNELS.WINDOW_MAXIMIZE, () => {
-        const mainWindow = getMainWindow();
+    ipcMain.handle(IPC_CHANNELS.WINDOW_MAXIMIZE, (event) => {
+        const mainWindow = controlTarget(event);
         if (mainWindow?.isMaximized()) {
             mainWindow.unmaximize();
         }
@@ -52,22 +54,19 @@ export function setupWindowIPC() {
         }
         return mainWindow?.isMaximized();
     });
-    // 关闭窗口
-    ipcMain.handle(IPC_CHANNELS.WINDOW_CLOSE, () => {
-        getMainWindow()?.close();
+    ipcMain.handle(IPC_CHANNELS.WINDOW_CLOSE, (event) => {
+        controlTarget(event)?.close();
     });
     // 检查窗口是否最大化（包括全屏状态）
-    ipcMain.handle(IPC_CHANNELS.WINDOW_IS_MAXIMIZED, () => {
-        const mainWindow = getMainWindow();
+    ipcMain.handle(IPC_CHANNELS.WINDOW_IS_MAXIMIZED, (event) => {
+        const mainWindow = controlTarget(event);
         // macOS 上点击绿色按钮是进入全屏，需要同时检查
         return mainWindow?.isMaximized();
     });
-    // 检查窗口是否全屏
-    ipcMain.handle(IPC_CHANNELS.WINDOW_IS_FULL_SCREEN, () => {
-        const mainWindow = getMainWindow();
+    ipcMain.handle(IPC_CHANNELS.WINDOW_IS_FULL_SCREEN, (event) => {
+        const mainWindow = controlTarget(event);
         return mainWindow?.isFullScreen();
     });
-    // 打开外部链接
     ipcMain.handle(IPC_CHANNELS.OPEN_EXTERNAL, async (_, url) => {
         try {
             await openExternalTarget(url);
@@ -114,11 +113,14 @@ export function setupWindowIPC() {
         }
         return result;
     });
-    // mcode-browser：Chrome 扩展状态（已启用 / 已停用 / 未安装 / 没装 Chrome）
+    // mcode-browser：Chrome / Edge 扩展状态（已启用 / 已停用 / 未安装 / 没装对应浏览器）
     ipcMain.handle(IPC_CHANNELS.MCODE_BROWSER_EXTENSION_STATUS, async () => {
         try {
-            const status = await readChromeExtensionStatus(async () => Boolean(await locateNamedBrowser('chrome')));
-            return { success: true, status };
+            const browsers = await readMcodeBrowserExtensionsStatus({
+                isChromeInstalled: async () => Boolean(await locateNamedBrowser('chrome')),
+                isEdgeInstalled: async () => Boolean(await locateNamedBrowser('edge')),
+            });
+            return { success: true, status: browsers.chrome, browsers };
         }
         catch (error) {
             logger.warn({
@@ -128,7 +130,7 @@ export function setupWindowIPC() {
             return { success: false, errorCode: 'read_failed' };
         }
     });
-    // mcode-browser：把插件里的扩展复制到固定文件夹，并在文件管理器里选中它（手动安装时拖进 Chrome）
+    // mcode-browser：把插件里的扩展复制到固定文件夹，并在文件管理器里选中它（手动安装时拖进 Chrome / Edge）
     ipcMain.handle(IPC_CHANNELS.MCODE_BROWSER_REVEAL_MANUAL_EXTENSION, async () => {
         noteMcodeBrowserInstallSource();
         const result = await prepareManualExtensionFolder(resolveLocalRuntimeDataDir());
@@ -142,12 +144,13 @@ export function setupWindowIPC() {
         shell.showItemInFolder(result.path);
         return { success: true };
     });
-    // mcode-browser：Chrome 不接受从外部打开 chrome:// 页面，先复制地址再启动 Chrome，由用户粘贴
-    ipcMain.handle(IPC_CHANNELS.MCODE_BROWSER_OPEN_CHROME_EXTENSIONS, async () => {
-        clipboard.writeText('chrome://extensions');
-        const result = await launchNamedBrowser('chrome');
+    // mcode-browser：浏览器不接受从外部打开内部扩展管理页，先复制地址再启动对应浏览器，由用户粘贴
+    ipcMain.handle(IPC_CHANNELS.MCODE_BROWSER_OPEN_CHROME_EXTENSIONS, async (_, rawBrowser) => {
+        const target = rawBrowser === 'edge' ? 'edge' : 'chrome';
+        clipboard.writeText(target === 'edge' ? 'edge://extensions' : 'chrome://extensions');
+        const result = await launchNamedBrowser(target);
         if (!result.success) {
-            logger.warn({ msg: '[WindowIPC] chrome launch failed', errorCode: result.errorCode });
+            logger.warn({ msg: `[WindowIPC] ${target} launch failed`, errorCode: result.errorCode });
         }
         return result;
     });

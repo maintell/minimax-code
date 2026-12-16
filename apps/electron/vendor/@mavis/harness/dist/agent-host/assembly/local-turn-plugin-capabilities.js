@@ -1,5 +1,6 @@
 import { formatPluginId, LOCAL_PLUGIN_MARKETPLACE } from '@mavis/shared';
-import { buildPluginId, parsePluginMentions } from '@mavis/shared/plugin-mention';
+import { isBrowserUseHostCapability } from '@mavis/shared/agent-coordination';
+import { buildPluginId, CANVAS_PLUGIN_NAME, isCanvasHostCapability, isCanvasDocumentCapability, parsePluginMentions, } from '@mavis/shared/plugin-mention';
 import { incrementMetric } from '@mavis/shared/local-runtime-logging/metric-registry';
 import { attachPluginCapabilityAttribution, normalizedPluginSkillAttributionKey, selectPreferredAppPluginOwners, } from '@mavis/agent-core/event-bridge';
 import { authorizeMcpInvokeReference, buildToolLoadingCatalog, createMcpInvokeTool, getMcpInvokeRegistries, revokeMcpInvokeReferenceAuthorization, resolveMcpInvokeTarget, } from '@mavis/agent-tools/mcp-disclosure';
@@ -7,6 +8,7 @@ import { mavisHookMatcherAliases, namespaceMetricLabel, PTC_TOP_LEVEL_NAMESPACED
 import { buildPluginReferenceReminder, detectPluginReferencesForMessages, } from '@mavis/system-reminder';
 import { InstalledPluginSource, PluginCapabilityType, } from '@mavis/protocol';
 import { pluginMcpRuleSubject, } from './turn-capability-lifecycle.js';
+import { getHostCapabilityTarget } from './host-capability/registry.js';
 import { withHostSkillContracts } from './host-capability/skill-disclosure.js';
 /**
  * Concrete mcp gateway adapter kept at the AgentHost assembly boundary.
@@ -121,6 +123,25 @@ export function findTrustedHostCapabilityPlugin(input) {
         turnPluginId(plugin) === input.pluginId &&
         plugin.hostCapabilities?.includes(input.capability) === true);
 }
+export function filterCanvasHostBindings(capabilities, access) {
+    const bindings = capabilities?.hostBindings;
+    if (!capabilities || !bindings)
+        return capabilities;
+    const retained = bindings.filter((binding) => !isCanvasHostCapability(binding.hostCapability.id) ||
+        (binding.pluginName === CANVAS_PLUGIN_NAME &&
+            binding.hostCapability.version === 1 &&
+            (access === 'interactive' ||
+                ((access === 'read' || access === 'background-read') &&
+                    binding.hostCapability.id === 'canvas.read') ||
+                (access === 'document' && isCanvasDocumentCapability(binding.hostCapability.id)))));
+    if ((access === 'document' || access === 'background-read') &&
+        retained.some((binding) => isCanvasHostCapability(binding.hostCapability.id))) {
+        return { ...capabilities, hostBindings: retained, canvasDocumentOnly: true };
+    }
+    return retained.length === bindings.length
+        ? capabilities
+        : { ...capabilities, hostBindings: retained };
+}
 /** Applies the v1 final-catalog precedence and explicit @Plugin reminder semantics in v2. */
 export function mergeAgentHostTurnCapabilities(input) {
     const merged = mergeTools(input);
@@ -162,10 +183,14 @@ export function mergeAgentHostTurnCapabilities(input) {
     const hostCapabilityUnavailable = new Set(input.hostCapabilityNeedsTools === true
         ? inventory.flatMap((plugin) => plugin.pluginId && hostCapabilityWithoutTools(plugin) ? [plugin.pluginId] : [])
         : []);
+    // A coordinator that blocks operator tools never owns Browser tools itself, while every task
+    // it dispatches has them by default: the reference is answered with that, not with a refusal.
+    const operatorDelegable = operatorDelegablePluginIds(capabilities, input.operatorToolsBlocked === true);
     const unavailable = [
         ...new Set(parsePluginMentions(input.userText).map((mention) => mention.pluginId)),
     ].filter((id) => !delegable.has(id) &&
-        (hostCapabilityUnavailable.has(id) ||
+        (operatorDelegable.has(id) ||
+            hostCapabilityUnavailable.has(id) ||
             !inventory.some((plugin) => plugin.pluginId === id &&
                 (plugin.skills.length > 0 ||
                     plugin.appCliProviders?.length ||
@@ -174,7 +199,9 @@ export function mergeAgentHostTurnCapabilities(input) {
                     plugin.hostTools?.some((group) => group.tools.length > 0)))));
     const unavailableHostCapabilities = unavailable.filter((id) => hostCapabilityUnavailable.has(id));
     const reminder = [
-        buildPluginReferenceReminder(detectPluginReferencesForMessages([{ content: input.userText }], input.userText, inventory.filter((plugin) => !plugin.pluginId || !hostCapabilityUnavailable.has(plugin.pluginId))), unavailable, pluginReminderOptions(input, unavailableHostCapabilities)),
+        buildPluginReferenceReminder(detectPluginReferencesForMessages([{ content: input.userText }], input.userText, inventory.filter((plugin) => !plugin.pluginId ||
+            (!hostCapabilityUnavailable.has(plugin.pluginId) &&
+                !operatorDelegable.has(plugin.pluginId)))), unavailable, pluginReminderOptions(input, unavailableHostCapabilities, [...operatorDelegable])),
         input.pluginAgentRoster === false
             ? undefined
             : renderPluginAgentRoster(capabilities.agents, merged.tools),
@@ -187,15 +214,35 @@ export function mergeAgentHostTurnCapabilities(input) {
  * PTC Turn: Tool Search results are called inside run_code, not via mcp_invoke. A host capability
  * this Session cannot run is delegable when the Turn froze a grant for its tasks.
  */
-function pluginReminderOptions(input, unavailableHostCapabilities) {
+function pluginReminderOptions(input, unavailableHostCapabilities, operatorDelegable) {
     const hostCapabilityIds = unavailableHostCapabilities.length > 0;
     return {
         ...(input.ptc ? { ptc: true } : {}),
-        ...(hostCapabilityIds ? { hostCapabilityUnavailablePluginIds: unavailableHostCapabilities } : {}),
+        ...(hostCapabilityIds
+            ? { hostCapabilityUnavailablePluginIds: unavailableHostCapabilities }
+            : {}),
         ...(hostCapabilityIds && input.computerUseGrantable === true
             ? { hostCapabilityDelegablePluginIds: unavailableHostCapabilities }
             : {}),
+        ...(operatorDelegable.length > 0 ? { operatorDelegablePluginIds: operatorDelegable } : {}),
     };
+}
+/**
+ * Plugin ids whose Host Binding is Browser Use, for a Session that blocks operator tools: the
+ * browser tools are not in this Turn's catalog and never will be here, while the tasks this
+ * Session dispatches have them by default and need no grant.
+ */
+function operatorDelegablePluginIds(capabilities, operatorToolsBlocked) {
+    if (!operatorToolsBlocked)
+        return new Set();
+    const names = new Set((capabilities.hostBindings ?? [])
+        .filter((binding) => isBrowserUseHostCapability(binding.hostCapability))
+        .map((binding) => normalizedName(binding.pluginName)));
+    if (names.size === 0)
+        return new Set();
+    return new Set(capabilities.plugins
+        .filter((plugin) => names.has(normalizedName(plugin.name)))
+        .map((plugin) => turnPluginId(plugin)));
 }
 /**
  * A trusted Plugin that declares a host capability gets a `hostTools` entry in the inventory
@@ -253,21 +300,36 @@ const ROSTER_ESCAPES = { '<': '&lt;', '>': '&gt;', '&': '&amp;' };
 function buildAttributionIndex(input) {
     const plugins = new Map(input.capabilities.plugins.map((plugin) => [normalizedName(plugin.name), plugin]));
     const finalTools = new Set(input.finalTools);
+    const deferredRegistry = input.plan.deferred ? input.plan.deferredRegistry : undefined;
     const directTools = new Map();
     const deferredTools = new Map();
-    for (const binding of input.capabilities.runtimeToolBindings) {
-        const toolName = binding.tool.def.name;
-        const owners = bindingOwners(binding, plugins, input.capabilities.plugins);
+    function addToolOwners(tool, owners, type) {
         if (owners.length === 0)
-            continue;
-        const capabilityType = binding.kind === 'mcp' ? PluginCapabilityType.MCP : PluginCapabilityType.APP;
-        const values = owners.map((plugin) => provenance(plugin, capabilityType, toolName));
-        if (finalTools.has(binding.tool))
-            appendProvenances(directTools, toolName, values);
-        if (input.plan.deferred && input.plan.deferredRegistry.get(toolName) === binding.tool) {
-            appendProvenances(deferredTools, toolName, values);
-        }
+            return;
+        const name = tool.def.name;
+        const values = owners.map((plugin) => provenance(plugin, type, name));
+        if (finalTools.has(tool))
+            appendProvenances(directTools, name, values);
+        if (deferredRegistry?.get(name) === tool)
+            appendProvenances(deferredTools, name, values);
     }
+    for (const binding of input.capabilities.runtimeToolBindings) {
+        addToolOwners(binding.tool, bindingOwners(binding, plugins, input.capabilities.plugins), binding.kind === 'mcp' ? PluginCapabilityType.MCP : PluginCapabilityType.APP);
+    }
+    const computerOwners = input.capabilities.plugins.filter((plugin) => (plugin.source === 'official' || plugin.source === 'builtin') &&
+        plugin.hostCapabilities?.includes('computer-use'));
+    // The protocol represents host tools as MCP capabilities.
+    new Set([...finalTools, ...(deferredRegistry?.values() ?? [])]).forEach((tool) => {
+        const target = getHostCapabilityTarget(tool);
+        if (target) {
+            const owner = plugins.get(normalizedName(target.pluginName));
+            if (owner)
+                addToolOwners(tool, [owner], PluginCapabilityType.MCP);
+        }
+        else if (tool.def.name.startsWith('computer_')) {
+            addToolOwners(tool, computerOwners, PluginCapabilityType.MCP);
+        }
+    });
     const skills = new Map();
     for (const skill of input.effectivePluginSkills) {
         const plugin = plugins.get(normalizedName(skill.pluginName));
@@ -282,7 +344,25 @@ function buildAttributionIndex(input) {
         const owners = appProviderOwners(provider, input.capabilities.plugins);
         appProviders.set(provider, owners.map((plugin) => provenance(plugin, PluginCapabilityType.APP, provider)));
     }
-    return { directTools, deferredTools, skills, appProviders };
+    return {
+        directTools,
+        deferredTools,
+        skills,
+        appProviders,
+        hostReferences: buildHostReferenceProvenances(input.finalTools, plugins),
+    };
+}
+function buildHostReferenceProvenances(tools, plugins) {
+    const owners = new Map();
+    const gateway = tools.find((tool) => tool.def.name === 'mcp_invoke');
+    const references = gateway && getMcpInvokeRegistries(gateway)?.referenceRegistry;
+    for (const [toolRef, target] of references ?? []) {
+        const plugin = plugins.get(normalizedName(target.pluginName));
+        if (plugin) {
+            owners.set(toolRef, [provenance(plugin, PluginCapabilityType.MCP, target.tool.def.name)]);
+        }
+    }
+    return owners;
 }
 function bindingOwners(binding, plugins, allPlugins) {
     if (binding.kind === 'mcp') {
@@ -366,7 +446,11 @@ function mergeTools(input) {
         // mcp_invoke. Their definitions stay `loading: 'on_demand'`, so the Skill
         // gate and the appended unlock block are unchanged.
         ...(input.ptc
-            ? { ptc: true, inlineOnDemandToolNames: PTC_TOP_LEVEL_NAMESPACED_TOOL_NAMES }
+            ? {
+                ptc: true,
+                inlineOnDemandToolNames: PTC_TOP_LEVEL_NAMESPACED_TOOL_NAMES,
+                ...(input.ptcDataTypes ? { ptcDataTypes: input.ptcDataTypes } : {}),
+            }
             : {}),
         ...toolSearchObservations(input),
     });
@@ -386,6 +470,7 @@ function ptcCapabilityFacts(input) {
  */
 function toolSearchObservations(input) {
     return {
+        ...(input.disabledSkillNames?.length ? { disabledSkillNames: input.disabledSkillNames } : {}),
         ...(input.metricsClient
             ? { onNamespaceSearch: namespaceSearchCounter(input.metricsClient) }
             : {}),
@@ -446,9 +531,9 @@ function buildCapabilityInventory(input) {
                 hostTools: [
                     {
                         source: 'computer-use',
-                        tools: input.finalTools
-                            .filter((tool) => tool.def.name.startsWith('computer_'))
-                            .map((tool) => tool.def.name),
+                        tools: computerUseInventoryToolNames(input.finalTools, searchableToolsAvailable && input.plan.deferred
+                            ? input.plan.deferredRegistry
+                            : undefined),
                     },
                 ],
             }
@@ -458,6 +543,18 @@ function buildCapabilityInventory(input) {
         mcpTools: groupTools(input.capabilities.runtimeToolBindings.filter((binding) => binding.kind === 'mcp' && binding.pluginName === plugin.name), access),
         skills: input.effectivePluginSkills.flatMap((skill) => skill.pluginName === plugin.name ? [skill.name] : []),
     }));
+}
+function computerUseInventoryToolNames(finalTools, deferredRegistry) {
+    const names = new Set();
+    for (const tool of finalTools) {
+        if (tool.def.name.startsWith('computer_'))
+            names.add(tool.def.name);
+    }
+    for (const tool of deferredRegistry?.values() ?? []) {
+        if (tool.def.name.startsWith('computer_'))
+            names.add(tool.def.name);
+    }
+    return [...names];
 }
 function groupTools(bindings, access) {
     const groups = new Map();

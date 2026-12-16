@@ -10,10 +10,6 @@ import { CDPDragError, CDPTextInputError, DEFAULT_CDP_TIMEOUT_MS, DRAG_CANCEL_DA
 import { buildBoundedConsoleDiagnosticMessage, MAX_CONSOLE_ARGUMENTS, sanitizeConsoleDiagnosticUrl, } from './console-diagnostic-sanitizer.js';
 export { DEFAULT_VIEWPORT } from './cdp-page-scanner.js';
 export { sanitizeConsoleDiagnosticUrl } from './console-diagnostic-sanitizer.js';
-/**
- * CDP Helper 类
- * 管理 CDP debugger 连接和相关操作
- */
 export class CDPHelper {
     getInputCoordinateScale;
     transport;
@@ -24,7 +20,6 @@ export class CDPHelper {
     interruptionRecoveryGuard;
     dragProbeSequence = 0;
     pageScanner;
-    // DOM 变化监听相关
     domListenerAttached = false;
     domListenerDesired = false;
     domListenerGeneration = 0;
@@ -56,7 +51,6 @@ export class CDPHelper {
     }
     /** Update the concrete provider transport without changing Browser semantics. */
     setTransport(transport) {
-        // 先清理旧的监听器
         this.stopDOMListener();
         void this.transport.close();
         this.transport = transport;
@@ -76,9 +70,6 @@ export class CDPHelper {
     getLastSemanticPageTree() {
         return this.pageScanner.getLastSemanticPageTree();
     }
-    /**
-     * 确保 CDP debugger 已连接
-     */
     async ensureAttached(signal, timeoutMs = BROWSER_TIMEOUTS.cdpCommand) {
         throwIfAborted(signal);
         if (this.debuggerResetPromise) {
@@ -88,9 +79,6 @@ export class CDPHelper {
         this.cdpDebuggerAttached = true;
         return true;
     }
-    /**
-     * 断开 CDP debugger
-     */
     detach() {
         this.domListenerDesired = false;
         this.removeDOMListener();
@@ -196,9 +184,6 @@ export class CDPHelper {
             this.lastInterruptionRecoverySucceeded = succeeded;
         }
     }
-    // ============================================
-    // DOM 变化监听机制
-    // ============================================
     /**
      * 启动 DOM 变化监听
      * 监听 DOM.childNodeInserted, DOM.childNodeRemoved, DOM.attributeModified 等事件
@@ -447,9 +432,6 @@ export class CDPHelper {
             this.consoleMainFrameId !== null &&
             this.network.mainFrameId !== null);
     }
-    /**
-     * 停止 DOM 变化监听
-     */
     stopDOMListener() {
         this.domListenerDesired = false;
         this.removeDOMListener();
@@ -684,21 +666,14 @@ export class CDPHelper {
             this.consoleMainFrameId !== null &&
             this.consoleExecutionContextFrames.get(executionContextId) === this.consoleMainFrameId);
     }
-    /**
-     * 标记 DOM 为脏（需要重新获取）
-     */
     markDirty() {
         this.isDirty = true;
         this.lastDOMChangeTime = Date.now();
         this.domChangeCount++;
-        // 触发回调
         if (this.onDOMChangeCallback) {
             this.onDOMChangeCallback();
         }
     }
-    /**
-     * 检查 DOM 是否需要更新
-     */
     needsUpdate() {
         return this.isDirty;
     }
@@ -709,9 +684,6 @@ export class CDPHelper {
         this.isDirty = false;
         this.domChangeCount = 0;
     }
-    /**
-     * 设置 DOM 变化回调
-     */
     onDOMChange(callback) {
         this.onDOMChangeCallback = callback;
     }
@@ -728,20 +700,15 @@ export class CDPHelper {
         const { timeout = 3000, stableTime = 200, minWait = 100, signal } = options || {};
         const startTime = Date.now();
         const startChangeCount = this.domChangeCount;
-        // 最小等待
         await this.sleep(minWait, signal);
-        // 等待 DOM 稳定
         while (Date.now() - startTime < timeout) {
             const timeSinceLastChange = Date.now() - this.lastDOMChangeTime;
-            // 如果距离上次变化已经超过 stableTime，认为 DOM 已稳定
             if (timeSinceLastChange >= stableTime) {
                 break;
             }
-            // 如果变化次数没有增加且已经等待了一段时间，也认为稳定
             if (this.domChangeCount === startChangeCount && Date.now() - startTime >= stableTime) {
                 break;
             }
-            // 继续等待
             await this.sleep(50, signal);
         }
         // 标记为脏，因为我们要获取新状态
@@ -1085,9 +1052,6 @@ export class CDPHelper {
     // ============================================
     // 基于 backendNodeId 的元素操作
     // ============================================
-    /**
-     * 通过 backendNodeId 获取元素的盒模型（边界框）
-     */
     async getBoxModelByBackendNodeId(backendNodeId, signal) {
         const result = (await this.sendCommand('DOM.getBoxModel', { backendNodeId }, BROWSER_TIMEOUTS.cdpCommand, signal));
         // content 是 [x1,y1, x2,y2, x3,y3, x4,y4] 四个角的坐标（顺时针）
@@ -1102,15 +1066,9 @@ export class CDPHelper {
         const centerY = y + height / 2;
         return { x, y, width, height, centerX, centerY };
     }
-    /**
-     * 通过 backendNodeId 滚动元素到视口
-     */
     async scrollIntoViewByBackendNodeId(backendNodeId, signal) {
         await this.sendCommand('DOM.scrollIntoViewIfNeeded', { backendNodeId }, BROWSER_TIMEOUTS.cdpCommand, signal);
     }
-    /**
-     * 通过 backendNodeId 聚焦元素
-     */
     async focusByBackendNodeId(backendNodeId) {
         await this.sendCommand('DOM.focus', {
             backendNodeId,
@@ -1131,9 +1089,6 @@ export class CDPHelper {
             throw new Error(`Failed to resolve nodeId: ${backendNodeId}`);
         return nodeId;
     }
-    /**
-     * 通过 backendNodeId 获取元素的属性
-     */
     async getAttributesByBackendNodeId(backendNodeId) {
         const nodeId = await this.resolveNodeId(backendNodeId);
         const result = (await this.sendCommand('DOM.getAttributes', {
@@ -1150,9 +1105,6 @@ export class CDPHelper {
         }
         return attrs;
     }
-    /**
-     * 通过 backendNodeId 设置元素的属性
-     */
     async setAttributeByBackendNodeId(backendNodeId, name, value) {
         const nodeId = await this.resolveNodeId(backendNodeId);
         await this.sendCommand('DOM.setAttributeValue', {
@@ -1161,9 +1113,6 @@ export class CDPHelper {
             value,
         });
     }
-    /**
-     * 通过 backendNodeId 获取元素的 outerHTML
-     */
     async getOuterHTMLByBackendNodeId(backendNodeId) {
         const result = (await this.sendCommand('DOM.getOuterHTML', {
             backendNodeId,
@@ -1183,7 +1132,6 @@ export class CDPHelper {
             : 1;
         const delay = options?.delay ?? 50;
         const signal = options?.signal;
-        // 移动鼠标
         await this.sendCommand('Input.dispatchMouseEvent', {
             type: 'mouseMoved',
             x: point.x,
@@ -1218,12 +1166,9 @@ export class CDPHelper {
      * 自动滚动到视口并点击元素中心
      */
     async clickByBackendNodeId(backendNodeId, options) {
-        // 1. 先滚动元素到视口
         await this.scrollIntoViewByBackendNodeId(backendNodeId, options?.signal);
         await this.sleep(100, options?.signal);
-        // 2. 获取元素位置
         const box = await this.getBoxModelByBackendNodeId(backendNodeId, options?.signal);
-        // 3. 点击元素中心
         await this.dispatchClickEvent(box.centerX, box.centerY, options);
         return { x: box.centerX, y: box.centerY };
     }
@@ -1252,26 +1197,21 @@ export class CDPHelper {
     async typeByBackendNodeId(backendNodeId, text, options) {
         const signal = options?.signal;
         throwIfAborted(signal);
-        // 1. 滚动到视口并聚焦
         await this.scrollIntoViewByBackendNodeId(backendNodeId);
         await this.sleep(50, signal);
         await this.focusByBackendNodeId(backendNodeId);
         await this.sleep(50, signal);
-        // 2. 如果需要清空，先全选再删除
         if (options?.clear) {
             await this.selectAllAtCurrentFocus({ signal });
             await this.sleep(50, signal);
         }
-        // 3. 输入文本
         if (options?.delay && options.delay > 0) {
-            // 逐字符输入
             for (const char of text) {
                 await this.sendCommand('Input.insertText', { text: char }, BROWSER_TIMEOUTS.cdpCommand, signal);
                 await this.sleep(options.delay, signal);
             }
         }
         else {
-            // 一次性输入
             await this.sendCommand('Input.insertText', { text }, BROWSER_TIMEOUTS.cdpCommand, signal);
         }
     }

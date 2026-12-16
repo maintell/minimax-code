@@ -1,4 +1,5 @@
-import { ROUND_INTERRUPTED_BY_RESTART } from '../../coordinator-text/index.js';
+import { isOrdinaryQuestionnaireResponseOrigin } from '@mavis/shared/questionnaire';
+import { resolveRoundInterruptedByRestart } from '../../coordinator-text/index.js';
 import {} from '../contracts.js';
 import { stoppedByRestart, } from '../../session-system/index.js';
 import { findSessionAncestor } from './session-ancestry.js';
@@ -51,6 +52,14 @@ export function createAssignmentFacts(options) {
                 ...errorOf(session),
             };
         },
+        async hasPendingQuestion(session) {
+            const pending = await options.questionnaires.getPending({
+                agentName: session.agentName,
+                sessionId: session.sessionId,
+                excludeSkipped: true,
+            });
+            return pending !== undefined;
+        },
         async lastTurn(id) {
             const [session, turn] = await Promise.all([
                 options.sessions.repositories.sessions.get(id),
@@ -64,7 +73,7 @@ export function createAssignmentFacts(options) {
         ...(background ? { hasRunningBackgroundTask: runningBackground } : {}),
         messages: (sessionId, turnId) => options.sessions.repositories.messages.listTurn(sessionId, turnId),
         async startedByUser(sessionId, turnId) {
-            const source = await options.sessions.repositories.messages.resolveTurnSource(sessionId, turnId);
+            const source = await resolveEffectiveUserTurnSource(options, sessionId, turnId);
             return source?.source !== undefined && USER_TYPED_SOURCES.has(source.source);
         },
     };
@@ -90,6 +99,57 @@ async function requestsOfTask(options, taskSessionId, pending) {
 }
 /** Input the user typed or edited in the session itself, not sent by Bunny or the runtime. */
 const USER_TYPED_SOURCES = new Set(['api', 'conversation-mutation', 'miniapp']);
+/** Bound continuation-chain traversal so malformed metadata can never loop. */
+const MAX_CONTINUATION_DEPTH = 8;
+/** Sources that continue a previous Turn and inherit its initiator rather than starting a new one. */
+const CONTINUATION_CHAIN_SOURCES = new Set([
+    'turn-continuation',
+    'background-task',
+    'questionnaire',
+]);
+function isContinuationTurnSource(source) {
+    if (source.source && CONTINUATION_CHAIN_SOURCES.has(source.source))
+        return true;
+    return isOrdinaryQuestionnaireResponseOrigin(source.sourceContext?.['origin']);
+}
+function readNonEmptyString(value) {
+    return typeof value === 'string' && value.length > 0 ? value : undefined;
+}
+function readOriginTurnId(nested) {
+    if (!nested || typeof nested !== 'object' || Array.isArray(nested))
+        return undefined;
+    return readNonEmptyString(nested['continuedFromTurnId']);
+}
+function liveContinuationOrigin(options, sessionId, turnId) {
+    if (options.inspection?.activeTurnId?.(sessionId) !== turnId)
+        return undefined;
+    const live = options.inspection.activeTurnProvenance?.(sessionId);
+    if (!live)
+        return undefined;
+    const nested = live.sourceContext?.['origin'];
+    if (!CONTINUATION_CHAIN_SOURCES.has(live.source) && !isOrdinaryQuestionnaireResponseOrigin(nested)) {
+        return undefined;
+    }
+    return readNonEmptyString(live.sourceContext?.['continuedFromTurnId']) ?? readOriginTurnId(nested);
+}
+async function resolveEffectiveUserTurnSource(options, sessionId, turnId) {
+    const visited = new Set();
+    let currentTurnId = turnId;
+    for (let depth = 0; currentTurnId && depth <= MAX_CONTINUATION_DEPTH; depth += 1) {
+        if (visited.has(currentTurnId))
+            return undefined;
+        visited.add(currentTurnId);
+        const source = await options.sessions.repositories.messages.resolveTurnSource(sessionId, currentTurnId);
+        if (source && !isContinuationTurnSource(source))
+            return source;
+        const nextTurnId = liveContinuationOrigin(options, sessionId, currentTurnId) ??
+            (await options.inspection?.continuedFromTurnId?.(sessionId, currentTurnId));
+        if (!nextTurnId)
+            return source;
+        currentTurnId = nextTurnId;
+    }
+    return undefined;
+}
 /**
  * A round the app's restart cut off reads as a failed round: nobody stopped it,
  * and Bunny gets it back as one (R6.5). Every other stop is someone's.
@@ -103,7 +163,7 @@ function terminalState(session) {
 }
 function errorOf(session) {
     if (stoppedByRestart(session))
-        return { errorMessage: ROUND_INTERRUPTED_BY_RESTART };
+        return { errorMessage: resolveRoundInterruptedByRestart() };
     return session.errorMessage ? { errorMessage: session.errorMessage } : {};
 }
 /** How many running tasks one read looks at; a task rarely has more than a few. */
@@ -114,11 +174,14 @@ const BACKGROUND_SCAN_LIMIT = 20;
  * not background work, so it never keeps a finished round open.
  */
 async function hasBackgroundWork(background, sessionId) {
-    const { items } = await background.list({
+    const result = await background.list({
         ownerSessionId: sessionId,
         statuses: ['running'],
         limit: BACKGROUND_SCAN_LIMIT,
     });
+    const items = Array.isArray(result)
+        ? result
+        : (result?.items ?? []);
     return items.some((task) => !(task.kind === 'bash' && task.metadata?.executionMode === 'managed_foreground'));
 }
 /** The round stopped producing output by itself; a stop or a running Turn is not that. */

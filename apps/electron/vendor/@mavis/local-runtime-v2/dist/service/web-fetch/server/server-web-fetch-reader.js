@@ -1,4 +1,5 @@
 import { callMatrixToolRaw, MATRIX_TOOL_PATHS, MATRIX_WEB_FETCH_TOOL_NAME, } from '@mavis/agent-tools/cloud';
+import { ACCOUNT_ON_HOLD_CODE } from '@mavis/agent-tools/desktop';
 import { LocalMatrixClient } from '../../matrix/index.js';
 const SERVER_READ_STATUSES = [
     'non_html',
@@ -45,6 +46,8 @@ function readFailure(details) {
         httpStatus === INSUFFICIENT_CREDITS_STATUS_CODE) {
         return { kind: 'quota' };
     }
+    if (details?.error_code === ACCOUNT_ON_HOLD_CODE)
+        return { kind: 'account_hold' };
     return { kind: 'failure' };
 }
 function readPayload(payload) {

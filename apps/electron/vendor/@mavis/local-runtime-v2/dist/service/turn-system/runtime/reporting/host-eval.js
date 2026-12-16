@@ -1,4 +1,4 @@
-import { evalTurnErrorOutcome, evalTurnOutcome } from '@mavis/harness';
+import { evalTurnErrorOutcome, evalTurnOutcome, openGatewayCallSeqSlot } from '@mavis/harness';
 import { LocalEventSink } from '../../../../infra/events/sink.js';
 import { beginLocalEvalTurn, finishLocalEvalTurn, observeApprovedLocalEvalAssistantMessages, withLocalEvalReporting, } from '../../../session-clio/index.js';
 import { deriveLocalRuntimeTurnOutcome } from './turn-outcome.js';
@@ -19,15 +19,17 @@ export async function runLocalRuntimeEvalTurn(options) {
         model: input.llm.model,
         apiKey: input.llm.apiKey,
     });
+    const gatewayCall = reporter ? openGatewayCallSeqSlot(reporter, input.llm) : undefined;
     const stopObservingApprovedMessages = reporter
         ? observeApprovedLocalEvalAssistantMessages(eventWriter, reporter, input.llm.model)
         : undefined;
     try {
         const output = await options.execute({
             ...input,
+            ...(gatewayCall ? { llm: { ...input.llm, requestHeaders: gatewayCall.headers } } : {}),
             eventWriter,
             ...(reporter
-                ? { hooks: withLocalEvalReporting(input.hooks, reporter, input.llm.model) }
+                ? { hooks: withLocalEvalReporting(input.hooks, reporter, input.llm.model, gatewayCall) }
                 : {}),
         });
         finishLocalEvalTurn(reporter, evalTurnOutcome({

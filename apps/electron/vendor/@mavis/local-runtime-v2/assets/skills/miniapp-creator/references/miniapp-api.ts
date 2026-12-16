@@ -68,8 +68,10 @@ export type HostConnectorErrorCode =
   | 'CONNECTOR_UNAVAILABLE'
   /** The manifest did not declare the required grant; not dispatched. */
   | 'NOT_PERMITTED'
-  /** The user switched this provider off for the Mini App; not dispatched. */
+  /** The user denied this provider for the Mini App; not dispatched. */
   | 'PERMISSION_DENIED'
+  /** The user has not chosen yet and cannot be asked now; not dispatched. */
+  | 'APPROVAL_REQUIRED'
   | 'CONNECTOR_OUTCOME_UNKNOWN';
 
 export interface HostConnectorError extends Error {
@@ -86,7 +88,7 @@ export interface HostConnectorError extends Error {
   };
 }
 
-/** What a call would meet now under the user's global permission rules; informational only. */
+/** What a call would meet now under this Mini App's grants and the user's global permission rules; informational only. */
 export type MiniAppToolPermission = 'allow' | 'ask' | 'deny';
 
 /**
@@ -138,9 +140,9 @@ export type MiniAppToolCallResult =
     };
 
 /**
- * Thrown with the `HostConnectorError` shape; Connector tools keep their Connector codes too. The
- * code names the cause; `disposition` alone says whether the tool may have run (`TOOL_TIMEOUT` and
- * `REQUEST_CANCELLED` can be either `not_dispatched` or `unknown_after_dispatch`).
+ * Errors follow the `HostConnectorError` structure. Connector tools retain their original codes.
+ * The code names the cause. Only `disposition` indicates whether the tool may have run.
+ * `TOOL_TIMEOUT` and `REQUEST_CANCELLED` can be either `not_dispatched` or `unknown_after_dispatch`.
  */
 export type MiniAppToolErrorCode =
   | HostConnectorErrorCode
@@ -158,9 +160,12 @@ export type MiniAppToolErrorCode =
 /**
  * Always present. Without `permissions.tool: ["call"]` (or the older `"toolAccess": ["call"]`),
  * every method rejects `NOT_PERMITTED`. With `tool:call` switched off, `call()` rejects
- * `PERMISSION_DENIED` while `list()` and `request()` resolve with `deny` for each tool. Every `call`
- * is judged by the user's global rules: `deny` is `PERMISSION_DENIED`, `ask` shows a Host prompt, and nobody to
- * ask is `TOOL_APPROVAL_REQUIRED`. `list` works before activation; call `call` only from request
+ * `PERMISSION_DENIED` while `list()` and `request()` resolve with `deny` for each tool. Tools of a
+ * Connector the user denied for this Mini App also reject `PERMISSION_DENIED` on `call()` and
+ * resolve as `deny` in `list()` and `request()` without a prompt. Every `call` is judged by the
+ * user's global rules and this Mini App's own tool grants: `deny` is `PERMISSION_DENIED`, `ask`
+ * shows a Host prompt (whose "always allow" is stored for this Mini App only), and nobody to ask
+ * is `TOOL_APPROVAL_REQUIRED`. `list` works before activation; call `call` only from request
  * handling after activation. Connector tools time out after 30 s and MCP tools after at most 120 s,
  * counted after any prompt. The Host never retries; reconcile an `unknown_after_dispatch` outcome
  * before repeating a write.
@@ -173,10 +178,11 @@ export interface MiniAppToolClient {
     options?: HostConnectorCallOptions,
   ): Promise<MiniAppToolCallResult>;
   /**
-   * One Host prompt for the named tools (1–10, from `list()`) still at `ask`; the user ticks which
-   * to always allow. Resolves every name's state afterwards (for your UI only). When nobody can be
-   * asked it rejects with `TOOL_APPROVAL_REQUIRED` whose error carries `permissions`. With
-   * `tool:call` switched off it answers `deny` for every name without a prompt.
+   * One Host prompt for the named tools (1-10, from `list()`) still at `ask`; the user ticks which
+   * to always allow for this Mini App. Resolves every name's state afterwards (for your UI only).
+   * When nobody can be asked it rejects with `TOOL_APPROVAL_REQUIRED` whose error carries
+   * `permissions`. With `tool:call` switched off, or for tools of a denied Connector, it answers
+   * `deny` without a prompt.
    * Needs `capabilities.has('tool.request')`.
    */
   request(
@@ -462,6 +468,7 @@ export interface MiniAppAgentRunOptions {
 export type MiniAppAgentErrorCode =
   | 'NOT_PERMITTED'
   | 'PERMISSION_DENIED'
+  | 'APPROVAL_REQUIRED'
   | 'BUSY'
   | 'SESSION_NOT_FOUND'
   | 'INVALID_ARGUMENTS'
@@ -533,10 +540,12 @@ export interface MiniAppAgentClient {
     options?: MiniAppAgentRunOptions,
   ): Promise<MiniAppAgentRunResult>;
   /**
-   * Decide a pending permission request. Never writes the user's global rules. Node replies
-   * have 16 separate pending slots; `run` / `answer` / `models` / `list` / `create` and Connector
-   * requests share another 16. Filling that ordinary budget still permits replies. A full reply
-   * budget rejects with retryable `AGENT_UNAVAILABLE`.
+   * Decide a pending permission request. Never writes the user's global rules. Does not wait when
+   * `agent:run` is undecided (only requires not denied). Node replies have 16 separate pending
+   * slots; `run` / `answer` / `models` / `list` / `create` and Connector requests share another 16
+   * (calls waiting for a user grant choice do not count against those 16; up to 16 calls per Mini
+   * App may wait for grants, page and Node together). Filling that ordinary budget still permits
+   * replies. A full reply budget rejects with retryable `AGENT_UNAVAILABLE`.
    */
   reply(input: {
     readonly sessionId: string;
@@ -593,8 +602,9 @@ export interface MiniAppAgentClient {
 /**
  * Always present. Read-only access to the user's conversations (the Desktop chat list).
  * Every method needs `permissions.session: ["read"]`, except that this Mini App's own sessions (those
- * `agent.create` / `agent.run` made) are readable under `permissions.agent: ["run"]` alone; while the
- * user has `read` switched off, calls on other sessions fail with `PERMISSION_DENIED` and running
+ * `agent.create` / `agent.run` made) are readable under `permissions.agent: ["run"]` alone. When
+ * undecided, calls wait while the Mini App has an open page or reject `APPROVAL_REQUIRED`. While
+ * `session:read` is denied, calls on other sessions fail with `PERMISSION_DENIED` and running
  * observers end. Check `context.capabilities?.has('session.list')` on Hosts that may predate it.
  * Neither grant implies the other; `observe({ all: true })` always needs `permissions.session: ["read"]`.
  */
@@ -610,11 +620,11 @@ export interface MiniAppSessionClient {
    * Watch the user's Agent at work (see `MiniAppAgentObserveTarget`). No request timeout; abort
    * `signal` to stop, after which `onEvent` gets nothing more. Resolves when the subscription
    * ended: `signal` aborted, the session was deleted, the process is stopping or being replaced,
-   * or `read` was switched off.
+   * or `session:read` was denied.
    * Rejects with a `MiniAppAgentError` when it could not start or failed: `INVALID_ARGUMENTS` (not
-   * exactly one target), `NOT_PERMITTED`, `PERMISSION_DENIED`, `SESSION_NOT_FOUND`, retryable `BUSY` past 4 observers
-   * per Mini App (`reason: 'observer_limit'`) or `AGENT_UNAVAILABLE`. Observers use no run slots
-   * and no ordinary request budget.
+   * exactly one target), `NOT_PERMITTED`, `PERMISSION_DENIED`, `APPROVAL_REQUIRED`,
+   * `SESSION_NOT_FOUND`, retryable `BUSY` past 4 observers per Mini App (`reason: 'observer_limit'`)
+   * or `AGENT_UNAVAILABLE`. Observers use no run slots and no ordinary request budget.
    */
   observe(
     target: MiniAppAgentObserveTarget,
@@ -651,8 +661,10 @@ export interface MiniAppContext {
   readonly capabilities?: MiniAppHostCapabilities;
   /**
    * Always present. Without `permissions.connector` (or the older `hostConnectorAccess`), every
-   * method rejects `NOT_PERMITTED`. A provider the user switched off is missing from `list()`
-   * and its calls reject with `PERMISSION_DENIED`.
+   * method rejects `NOT_PERMITTED`. `list()` omits denied providers and includes providers not
+   * chosen yet without waiting; `call()` waits while the Mini App has an open page when undecided,
+   * rejects `APPROVAL_REQUIRED` if the user cannot be asked, and rejects `PERMISSION_DENIED` when
+   * denied.
    */
   readonly connector: HostConnectorClient;
   /**
@@ -661,12 +673,13 @@ export interface MiniAppContext {
    * both as map keys.
    */
   readonly hostConnector: HostConnectorClient;
-  /** Always present. Calls installed MCP and Connector tools under the user's permission rules. */
+  /** Always present. Calls installed MCP and Connector tools under this Mini App's grants and the user's global permission rules. */
   readonly tool: MiniAppToolClient;
   /**
    * Always present, as on the page. Its methods need `permissions.agent: ["run"]`; they reject
-   * with `NOT_PERMITTED` if the manifest does not declare it and `PERMISSION_DENIED` if the user
-   * switched it off. Session aliases follow `context.session`'s rules.
+   * with `NOT_PERMITTED` if undeclared, `PERMISSION_DENIED` if denied, and (for `run`, `answer`,
+   * `create`) wait while a page is open or reject `APPROVAL_REQUIRED` when undecided. Session
+   * aliases follow `context.session`'s rules.
    */
   readonly agent: MiniAppAgentClient;
   /**

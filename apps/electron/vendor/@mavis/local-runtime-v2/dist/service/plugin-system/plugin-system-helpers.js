@@ -1,5 +1,6 @@
 import { settleInBackground as settleDetached } from '../../infra/async/settle.js';
 import { pluginIdKey } from '@mavis/shared';
+import { logger } from '../../infra/logging/logger.js';
 import { PluginSystemError } from './errors.js';
 export function deferred() {
     let resolve;
@@ -156,5 +157,88 @@ export function assertOfficialMutationScope(expected, desiredKey, current) {
     if (scopeKey(expected) !== desiredKey || scopeKey(expected) !== scopeKey(current)) {
         throw new PluginSystemError('SCOPE_CHANGED', 'official Plugin identity changed');
     }
+}
+/**
+ * Official reconciliation is skipped whole while the account is on hold, and caught up once
+ * the hold is released.
+ *
+ * What is actually blocked locally is narrower than "every official route": only the six
+ * POST classes in `isAccountHoldBlockedPluginRequest` (plugin actions, download
+ * authorization, the Connector tool call). The full-state GET that reconciliation reads is
+ * let through both here and by the server. Skipping the whole segment is the v5/v6
+ * trade-off: a package missing from the local cache needs download authorization, which is
+ * refused, and a reconciler that cannot get one retries forever (30s, then every 5min,
+ * unbounded). The cost is that an official Plugin the server revokes during a hold only
+ * disappears locally after the release catch-up — Installed Plugins keep loading from the
+ * local repository and cache until then.
+ */
+export function createPluginAccountHoldGate(options, hooks) {
+    let unsubscribe;
+    /**
+     * Which login the most recent held notification belonged to, or `undefined` while no hold
+     * is being tracked. A catch-up is owed only to that same login.
+     */
+    let heldUserKey;
+    const held = () => options.accountHold?.currentHold() !== undefined;
+    return {
+        get active() {
+            return held();
+        },
+        attach() {
+            unsubscribe ??= options.accountHold?.subscribe((change) => {
+                if (change.hold) {
+                    heldUserKey = change.userKey;
+                    return;
+                }
+                // Only "this same login went from held to not held" owes a catch-up. Every other
+                // no-hold notification — a first answer for a login that was never held, a switch to
+                // another login, a logout — clears the tracking and runs none, so a re-login does
+                // not pay for a second forced official reconciliation on top of the normal one.
+                const released = heldUserKey !== undefined && heldUserKey === change.userKey;
+                heldUserKey = undefined;
+                if (!released)
+                    return;
+                // One reconciliation per release. A hold that never lifts runs none; a hold
+                // that lifts while this Runtime is disposed runs none either. On logout readScope()
+                // is empty and the gate does nothing — that is a dependency this gate relies on
+                // deliberately, not an incidental early return: without it a release that lands
+                // while signed out would reconcile the previous login's scope.
+                if (hooks.isDisposed() || held())
+                    return;
+                if (!options.officialReconciler || !hooks.readScope())
+                    return;
+                // 'recovery' is the existing "reconcile again after the obstacle cleared"
+                // trigger: it bypasses the in-flight de-duplication and, if the catch-up
+                // itself fails, re-arms the bounded recovery schedule.
+                settleInBackground(ignoreFailure(hooks.synchronizeAfterRelease()));
+            });
+        },
+        detach() {
+            unsubscribe?.();
+            unsubscribe = undefined;
+        },
+        skipSync(trigger) {
+            logger.info({ trigger }, 'official plugin sync skipped: account on hold');
+            return Promise.resolve();
+        },
+    };
+}
+/** Every effective installed extension, whatever its package source. */
+/** Every effective installed extension, whatever its package source. */
+function installedExtensionsOf(snapshot) {
+    return snapshot.extensions;
+}
+/** Extension modules of the published snapshot's effective Plugins, whatever their source. */
+export function createInstalledExtensionSource(currentSnapshot, snapshotListeners) {
+    return {
+        current: () => installedExtensionsOf(currentSnapshot()),
+        subscribe: (listener) => {
+            const notify = (snapshot) => listener(installedExtensionsOf(snapshot));
+            snapshotListeners.add(notify);
+            return () => {
+                snapshotListeners.delete(notify);
+            };
+        },
+    };
 }
 //# sourceMappingURL=plugin-system-helpers.js.map

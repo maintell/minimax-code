@@ -162,8 +162,19 @@ function repairDeclaredNumbers(value, schema, path, notes) {
  */
 const ARGUMENT_ADJUSTMENTS = new Map();
 const MAX_REMEMBERED_ADJUSTMENTS = 32;
+function adjustmentKey(args) {
+    try {
+        return JSON.stringify(args);
+    }
+    catch {
+        return undefined;
+    }
+}
 function rememberArgumentAdjustments(args, notes) {
-    ARGUMENT_ADJUSTMENTS.set(JSON.stringify(args), notes);
+    const key = adjustmentKey(args);
+    if (key === undefined)
+        return;
+    ARGUMENT_ADJUSTMENTS.set(key, notes);
     while (ARGUMENT_ADJUSTMENTS.size > MAX_REMEMBERED_ADJUSTMENTS) {
         const oldest = ARGUMENT_ADJUSTMENTS.keys().next().value;
         if (oldest === undefined)
@@ -173,7 +184,9 @@ function rememberArgumentAdjustments(args, notes) {
 }
 /** The adjustment notes argument preparation recorded for these (validated) arguments. */
 export function takeBrowserArgumentAdjustments(args) {
-    const key = JSON.stringify(args);
+    const key = adjustmentKey(args);
+    if (key === undefined)
+        return [];
     const notes = ARGUMENT_ADJUSTMENTS.get(key) ?? [];
     ARGUMENT_ADJUSTMENTS.delete(key);
     return notes;

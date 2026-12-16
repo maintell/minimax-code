@@ -48,7 +48,6 @@ function historyCall(event) {
         return 'cancel';
     return undefined;
 }
-/** The abnormal kind one history event records. */
 function historyAbnormalKind(event) {
     if (event.type === 'task.stalled')
         return 'stalled';

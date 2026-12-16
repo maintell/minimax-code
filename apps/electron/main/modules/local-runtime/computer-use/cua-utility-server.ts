@@ -5,7 +5,7 @@ import { extractPreviewResultFrame, createPreviewTargetPublisher } from "./cua-p
 import { createCuaDisplayReader } from "./cua-displays";
 import { createCuaOverlayTargetTracker } from "./cua-overlay-target";
 import { createCuaStructuredLogger } from "./cua-logging";
-import { shadowDesktopEnabled, SHADOW_ADMISSION_TIMEOUT_MS, shadowDesktopTitle, CUA_LANGUAGE_ENV } from "./shadow-desktop-policy";
+import { shadowDesktopEnabled, isShadowDesktopSize, SHADOW_CONNECT_TIMEOUT_MS, SHADOW_ADMISSION_TIMEOUT_MS, shadowDesktopTitle, CUA_LANGUAGE_ENV } from "./shadow-desktop-policy";
 // Existing callers and mapping tests use this entry; execution is shared with TUI.
 export { mapRequestToCuaTool, validateClickAction } from "@mavis/computer-use/mapping";
 
@@ -20,12 +20,12 @@ export async function startCuaUtilityServer(input) {
     const active = new Map();
     input.parentPort.start?.();
     const shadowDesktop = shadowDesktopEnabled();
-    const shadowHost = await prepareDesktopShadowHost(input.dataDir);
+    const shadowHost = await prepareDesktopShadowHost(input.dataDir, (record) => logger.warn('component_repaired', { component: 'shadow_host', ...record }));
     if (shadowHost.errorCode && (shadowDesktop || shadowHost.errorCode !== 'shadow_host_missing'))
         logger.warn('shadow_desktop', { outcome: 'host_unavailable', errorCode: shadowHost.errorCode });
     const client = createComputerUseClient({
         dataDir: input.dataDir,
-        ...(await prepareDesktopComputerUseComponent(input.dataDir)),
+        ...(await prepareDesktopComputerUseComponent(input.dataDir, (record) => logger.warn('component_repaired', { component: 'computer_use', ...record }))),
         ownerId: `desktop:${process.pid}:${randomUUID()}`,
         sdkRuntimeDirectory: __dirname,
         logger,
@@ -33,8 +33,9 @@ export async function startCuaUtilityServer(input) {
         ...(shadowHost.hostExecutable ? { shadowHostExecutable: shadowHost.hostExecutable } : {}),
         // On by default on Windows: drive a background desktop instead of the user's own and fall
         // back to the physical desktop when this machine cannot run one.
-        ...(shadowDesktop ? { shadowDesktop: shadowDesktopOptions() } : {}),
+        ...(shadowDesktop ? { shadowDesktop: shadowDesktopOptions(input.shadowSize) } : {}),
         onShadowState: input.onShadowState,
+        onShadowTelemetry: input.onShadowTelemetry,
         readDisplays: createCuaDisplayReader(input.parentPort, input.generation),
         onActivityChange: input.onActivityChange,
         onOperation: (request) => input.onOperation?.(request, overlayTargets.targetFor(request.requestId)),
@@ -204,6 +205,8 @@ export async function startCuaUtilityServer(input) {
         try {
             if (stopped || !shadow)
                 return reply({ result: null });
+            if (message.action === 'fallback-reason')
+                return reply({ result: shadow.fallbackReason ?? null });
             if (message.action === 'rearm')
                 return reply({ result: shadow.rearm() });
             // Everything else answers only the session that controls the desktop when it runs.
@@ -282,10 +285,12 @@ export async function startCuaUtilityServer(input) {
     return { releaseLease };
 }
 /** Development only: `MINIMAX_CU_SHADOW_IDLE_MS` shortens the idle logoff, never below 10 s. */
-function shadowDesktopOptions() {
+function shadowDesktopOptions(size) {
     const raw = process.env.MINIMAX_CU_SHADOW_IDLE_MS;
     const value = raw && /^\d+$/.test(raw) ? Number(raw) : undefined;
     return {
+        ...(isShadowDesktopSize(size) ? { width: size.width, height: size.height } : {}),
+        connectTimeoutMs: SHADOW_CONNECT_TIMEOUT_MS,
         admissionTimeoutMs: SHADOW_ADMISSION_TIMEOUT_MS,
         // Fixed for this utility's lifetime; a language change applies from the next CUA start.
         title: shadowDesktopTitle(process.env[CUA_LANGUAGE_ENV]),

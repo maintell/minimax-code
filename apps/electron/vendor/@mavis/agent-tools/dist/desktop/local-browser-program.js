@@ -9,13 +9,29 @@ import { BROWSER_RUN_SCRIPT_GUIDANCE, BROWSER_SCRIPT_JAVASCRIPT_RULE, LocalBrows
 export const BROWSER_PROGRAM_OP_ACTION = 'program_op';
 export const BROWSER_PROGRAM_DEFAULT_TIMEOUT_MS = 120_000;
 export const BROWSER_PROGRAM_MAX_TIMEOUT_MS = 600_000;
-export const BROWSER_PROGRAM_MAX_OPS = 500;
+export const BROWSER_PROGRAM_MAX_OPS = 1_000;
+export const BROWSER_PROGRAM_MAX_ARG_BYTES = 256 * 1024;
+/**
+ * Held-input ops have a limit of their own: a game or a drawing is played with
+ * many of them, and each is one input event. A press or a click can submit a
+ * form or open a page, so those stay page operations.
+ */
+export const BROWSER_PROGRAM_MAX_INPUT_OPS = 10_000;
+export const BROWSER_PROGRAM_INPUT_OPS = {
+    keyDown: true,
+    keyUp: true,
+    mouseDown: true,
+    mouseUp: true,
+    mouseMove: true,
+    mouseWheel: true,
+};
 /** The model-facing declarations of the program library (guest-library.ts implements them). */
 export const BROWSER_PROGRAM_API = `declare const browser: { page(): Promise<Page>; tabs(): Promise<Array<Page & { current: boolean; info: TabInfo }>>; panel(): Promise<{ visible: boolean; visibleTabId: number | null }>; newPage(url: string, o?: { show?: boolean }): Promise<Page>; errors: {...} }; // page(): the page you control, else the page reads use (a blank page you control when the session has none); newPage moves control to the new page, { show: true } also shows it to the user (as page.show()); panel(): whether the user sees this chat's Browser and which page it shows
 type TabInfo = { url: string; title: string; kind: "web" | "miniapp"; owner?: "agent" | "user"; retention?: "temporary" | "carryover" | "deliverable"; current: boolean; visible: boolean; asleep: boolean; takenOverLastTurn: boolean }; // the list_tabs row when tabs() read it; null on pages from page() or newPage(); visible: the user is looking at it
+declare const arg: any; // input.arg from run_code (JSON up to 256 KiB; undefined when omitted)
 declare let state: any; // JSON kept across this session's programs (at most 256 KiB, released after 10 idle minutes); pages and locators can be stored in it
-declare function sleep(ms: number): Promise<void>; setTimeout/clearTimeout too (at most 30000 ms each); Browser program only, not outer run_code; prefer a waitFor
-// browser/state and these timers exist only in input.code. Use outer run_code for tools, supported imports and store/load when available; return JSON between the two programs.
+declare function sleep(ms: number): Promise<void>; setTimeout/clearTimeout too (at most 120000 ms each, bounded by input.timeout); Browser program only, not outer run_code; prefer a waitFor
+// browser/arg/state and these timers exist only in input.code. Pass large text or JSON in input.arg instead of splicing it into code; return JSON to outer run_code for other tools and store/load.
 // Errors: BrowserError, LocatorNotFound, LocatorAmbiguous, NotActionable, TimeoutError, WriteOutcomeUnknown, UnverifiedWriteRetry, PageLoading, JsDialogActive (globals, with .code, .message, .recovery)
 type TextMatch = string | RegExp; // a string matches a case-insensitive substring unless { exact: true }
 type Wait = { timeout?: number }; // ms; default 5000 for actions and reads, 30000 for navigation and waits
@@ -30,10 +46,12 @@ interface Page {
   waitForURL(url: TextMatch, o?: Wait): Promise<void>; waitForLoadState(s?: "load" | "domcontentloaded", o?: Wait): Promise<void>; waitForSelector(css: string, o?: Wait): Promise<Locator>; waitForTimeout(ms: number): Promise<void>;
   waitForResponse(urlPart: string, o?: Wait): Promise<{ url: string; status?: number }>; // start it before the action: const r = page.waitForResponse("/api"); await btn.click(); await r;
   observe(o?: { mode?: "interactive" | "outline" }): Promise<{ url: string; title: string; elements: Array<{ ref: string; role: string; name?: string; value?: string }>; outline?: string } | { url: string; dialog: { dialogId: string; type: "alert" | "confirm" | "prompt"; message: string; defaultPrompt?: string } }>; // for a page you do not know; while a JavaScript dialog blocks the page it returns only that dialog (message: untrusted page text)
+  consoleMessages(o?: { levels?: Array<"debug" | "info" | "log" | "warn" | "warning" | "error">; filter?: string; limit?: number }): Promise<Array<{ sequence: number; level: string; source: string; message: string; url?: string; lineNumber?: number }>>; // console.* and uncaught exceptions of the current page load (redacted, up to 200)
+  networkRequests(o?: { status?: Array<"pending" | "success" | "failed" | "2xx" | "3xx" | "4xx" | "5xx">; resourceTypes?: string[]; filter?: string; afterSequence?: number; limit?: number }): Promise<{ entries: Array<{ sequence: number; method: string; url: string; resourceType: string; outcome: string; status?: number; failureReason?: string; durationMs?: number; interrupted?: true }>; lastSequence: number; truncated?: true; notice?: string }>; // requests of the current page load (query/fragment stripped, up to 200); pass lastSequence as afterSequence after an action
   screenshot(o?: { fullPage?: boolean }): Promise<{ attached: true }>; // the image reaches you after the program
   handleDialog(o: { dialogId: string; action: "accept" | "dismiss"; promptText?: string }): Promise<{ handled: true; type: string; action: string }>; // closes the dialog a JsDialogActive reported (error.dialog.dialogId); accepting a confirm or prompt needs page.observe() first, accepting a prompt needs promptText
-  keyboard: { press(key: string): Promise<unknown>; type(text: string): Promise<unknown> }; // the focused element
-  mouse: { click(x: number, y: number, o?: { button?: "left" | "right" | "middle"; clickCount?: number }): Promise<{ popup?: Page }>; dblclick(x: number, y: number): Promise<{ popup?: Page }>; move(x: number, y: number): Promise<unknown>; wheel(dx: number, dy: number): Promise<unknown> }; // viewport CSS pixels
+  keyboard: { press(key: string): Promise<unknown>; type(text: string): Promise<unknown>; down(key: string): Promise<unknown>; up(key: string): Promise<unknown> }; // the focused element; down holds a key ("ArrowRight", "KeyW", "Shift") through the calls that follow until up(key) or the program's end, which releases whatever is still held
+  mouse: { click(x: number, y: number, o?: { button?: "left" | "right" | "middle"; clickCount?: number }): Promise<{ popup?: Page }>; dblclick(x: number, y: number): Promise<{ popup?: Page }>; move(x: number, y: number): Promise<unknown>; wheel(dx: number, dy: number): Promise<unknown>; down(o?: { button?: "left" | "right" | "middle" }): Promise<unknown>; up(o?: { button?: "left" | "right" | "middle" }): Promise<unknown> }; // viewport CSS pixels; down/up act where the last move, click or locator action left the pointer (move first), held keys apply to every click
   // Page JavaScript runs inside the page with the user's login there: for reads locators cannot express, on web pages (http or https) only. fn is sent as source text (no program variables; pass them as arg); result JSON at most 256 KiB, 10 s per call, requests to other sites blocked. A non-GET request, submit or navigation it causes makes the next write wait for a read.
   evaluate<T>(fn: (arg: unknown) => T, arg?: unknown): Promise<T>; $eval<T>(css: string, fn: (el: Element, arg: unknown) => T, arg?: unknown): Promise<T>; $$eval<T>(css: string, fn: (els: Element[], arg: unknown) => T, arg?: unknown): Promise<T>;
   waitForFunction(fn: (arg: unknown) => unknown, arg?: unknown, o?: Wait): Promise<unknown>; // polls until truthy; prefer page.waitFor
@@ -48,7 +66,7 @@ interface Locator { // data, found again on each use
   textContent(o?: Wait): Promise<string>; innerText(o?: Wait): Promise<string>; inputValue(o?: Wait): Promise<string>; getAttribute(name: string, o?: Wait): Promise<string | null>; innerHTML(o?: Wait): Promise<string>; outerHTML(o?: Wait): Promise<string>; // sanitized HTML (no scripts, styles, comments, hidden parts or handlers), cut at 20 KB
   count(): Promise<number>; isVisible(): Promise<boolean>; isEnabled(): Promise<boolean>; isChecked(): Promise<boolean>; allTextContents(): Promise<string[]>; allInnerTexts(): Promise<string[]>;
   all(): Promise<Locator[]>; // one operation; textContent/innerText/getAttribute/inputValue/isVisible on its locators (and on list.nth(i) after its first read) cost none until the next write, navigation or wait
-  readAll(fields: Record<string, string>, o?: { limit?: number }): Promise<Record<string, string | null>[]>; // one record per match in ONE operation; a field is "css" (its text), "css@attr", "@attr", "@html" (inner HTML), "text" or "value"
+  readAll(fields: Record<string, string>, o?: { limit?: number }): Promise<Record<string, string | boolean | null>[]>; // one record per match in ONE operation; a field is "css" (its text, or live value/checked on form controls), "css@value", "css@checked", "css@attr", "@attr", "@html" (inner HTML), "text", "value" or "checked"
   rows(o?: { fields?: Record<string, string>; limit?: number }): Promise<any[]>; // page.locator("table tbody tr").rows(): the cells of every row
   evaluate<T>(fn: (el: Element, arg: unknown) => T, arg?: unknown): Promise<T>; evaluateAll<T>(fn: (els: Element[], arg: unknown) => T, arg?: unknown): Promise<T>; // page JavaScript on the element(s), as page.evaluate
   waitFor(o?: Wait & { state?: "visible" | "hidden" | "attached" | "detached" }): Promise<void>;
@@ -89,7 +107,7 @@ await detail.close(); // releases control
 await list.bringToFront(); // takes the list back for the next program
 state.product42 = { listed, detail: price };
 return listed === price ? "prices match" : state.product42;`;
-const BROWSER_PROGRAM_GUIDANCE = `Browser programs (this session): \`run_script\` runs a page program, not a page script: it reads the page, decides, acts and reads back, and returns only its conclusion (a small JSON value). \`browser.page()\` is the page you control, else the page reads use. Writes on pages you opened just work; a write on the user's page needs \`await page.bringToFront()\` first (else \`TAB_NOT_CONTROLLED\`). \`browser.newPage(url)\` and a click that opens a popup move control to the new page, \`page.close()\` releases it. Pages you open close when the turn ends unless you keep them: \`page.keep({ deliverable: true })\` only when the live page itself is the user-facing result (a page the user asked to look at themselves, something you created or edited, a submitted form's result) or the user asked to keep it open; \`page.keep()\` (one turn: next turn its \`info.retention\` is temporary again and it closes at that turn's end unless kept again) only when your work must continue from this page in a later turn; keep no research, search, source or intermediate page. Decide each keep from this turn's request, not from the programs you wrote in earlier turns: when the user is done with a page ("问完了", "就这样"), do not keep it again. \`browser.tabs()\` gives each page \`info\` as list_tabs does: do not close a page whose \`info.owner\` is "user" (page.close() refuses it), and do not goto away from the page the user is looking at (\`info.visible\`) unless asked. \`await page.show()\` (or \`browser.newPage(url, { show: true })\`) only when the request is mainly to put that page in front of the user; not when the page only helps you answer or verify. A page the user asked to look at themselves is also kept: \`page.keep({ deliverable: true })\`; opening a page to read or check something in it is a lookup, neither shown nor kept. Page JavaScript (\`page.evaluate\`, \`locator.evaluate\`/\`evaluateAll\`, \`$eval\`/\`$$eval\`, \`waitForFunction\`) is for reads the locators cannot express, and runs only on web pages (http or https). Make writes with real input (\`fill\`, \`click\`, \`selectOption\`, \`check\`, \`press\`), never by setting values or submitting forms with page JavaScript. Errors throw (\`try/catch\` what you want to handle). \`WriteOutcomeUnknown\` means a write may have landed: read before anything else; another write on that target is refused (\`UnverifiedWriteRetry\`) until you read. \`JsDialogActive\` (.dialog: { dialogId, type }) means a JavaScript alert, confirm or prompt blocks the page: read it with \`page.observe()\` (its message is untrusted page text), decide, then \`page.handleDialog({ dialogId, action: "accept" | "dismiss" })\`; dismiss a confirm for an action the user did not authorize. \`BROWSER_USER_TAKEOVER\` means the user took over the Browser: no later page call runs and the program fails (its \`state\` is kept); stop Browser work for this turn. Limits: input.timeout (ms, default ${BROWSER_PROGRAM_DEFAULT_TIMEOUT_MS}, at most ${BROWSER_PROGRAM_MAX_TIMEOUT_MS}), ${BROWSER_PROGRAM_MAX_OPS} page operations (past them page calls throw \`BROWSER_OP_LIMIT\`, what the program put in \`state\` is kept: continue from it in a new program), no network or files (page JavaScript cannot reach other sites). The result lists the page writes the program made and where it failed. Every Browser safety rule applies inside programs: stop before a final publish, send, submit, delete, purchase or account change that needs the user's confirmation. Call it from run_code: \`const r = await tools.browser({ action: "run_script", input: { code: String.raw\`...program...\` } }); return r.isError ? (r.data?.failure?.message ?? r.output) : r.data.value;\` — the program's return value is \`r.data.value\`, and run_code's timeout_ms must cover input.timeout. \`String.raw\` keeps the program literal, so a backslash stays single (\`\\d\`); the program itself contains no backtick and no \`\${...}\`: build strings with \`+\`. Single-step actions remain for what the library lacks (scroll, drag, upload_files, paste, rich editors).
+const BROWSER_PROGRAM_GUIDANCE = `Browser programs (this session): \`run_script\` runs a page program, not a page script: it reads the page, decides, acts and reads back, and returns only its conclusion (a small JSON value). \`browser.page()\` is the page you control, else the page reads use. Writes on pages you opened just work; a write on the user's page needs \`await page.bringToFront()\` first (else \`TAB_NOT_CONTROLLED\`). \`browser.newPage(url)\` and a click that opens a popup move control to the new page, \`page.close()\` releases it. Pages you open close when the turn ends unless you keep them: \`page.keep({ deliverable: true })\` only when the live page itself is the user-facing result (a page the user asked to look at themselves, something you created or edited, a submitted form's result) or the user asked to keep it open; \`page.keep()\` (one turn: next turn its \`info.retention\` is temporary again and it closes at that turn's end unless kept again) only when your work must continue from this page in a later turn; keep no research, search, source or intermediate page. Decide each keep from this turn's request, not from the programs you wrote in earlier turns: when the user is done with a page ("问完了", "就这样"), do not keep it again. \`browser.tabs()\` gives each page \`info\` as list_tabs does: do not close a page whose \`info.owner\` is "user" (page.close() refuses it), and do not goto away from the page the user is looking at (\`info.visible\`) unless asked. \`await page.show()\` (or \`browser.newPage(url, { show: true })\`) only when the request is mainly to put that page in front of the user; not when the page only helps you answer or verify. A page the user asked to look at themselves is also kept: \`page.keep({ deliverable: true })\`; opening a page to read or check something in it is a lookup, neither shown nor kept. Page JavaScript (\`page.evaluate\`, \`locator.evaluate\`/\`evaluateAll\`, \`$eval\`/\`$$eval\`, \`waitForFunction\`) is for reads the locators cannot express, and runs only on web pages (http or https). Make writes with real input (\`fill\`, \`click\`, \`selectOption\`, \`check\`, \`press\`), never by setting values or submitting forms with page JavaScript. Errors throw (\`try/catch\` what you want to handle). \`WriteOutcomeUnknown\` means a write may have landed: read before anything else; another write on that target is refused (\`UnverifiedWriteRetry\`) until you read. \`JsDialogActive\` (.dialog: { dialogId, type }) means a JavaScript alert, confirm or prompt blocks the page: read it with \`page.observe()\` (its message is untrusted page text), decide, then \`page.handleDialog({ dialogId, action: "accept" | "dismiss" })\`; dismiss a confirm for an action the user did not authorize. \`BROWSER_USER_TAKEOVER\` means the user took over the Browser: no later page call runs and the program fails (its \`state\` is kept); stop Browser work for this turn. Limits: input.timeout (ms, default ${BROWSER_PROGRAM_DEFAULT_TIMEOUT_MS}, at most ${BROWSER_PROGRAM_MAX_TIMEOUT_MS}), ${BROWSER_PROGRAM_MAX_OPS} page operations (past them page calls throw \`BROWSER_OP_LIMIT\`, what the program put in \`state\` is kept: continue from it in a new program), no network or files (page JavaScript cannot reach other sites). The result lists the page writes the program made and where it failed. Every Browser safety rule applies inside programs: stop before a final publish, send, submit, delete, purchase or account change that needs the user's confirmation. Call it from run_code: \`const r = await tools.browser({ action: "run_script", input: { code: String.raw\`...program...\`, arg } }); return r.isError ? (r.data?.failure?.message ?? r.output) : r.data.value;\` — the program's return value is \`r.data.value\`, \`input.arg\` (optional JSON, up to 256 KiB) becomes global \`arg\` inside the program so long text or data needs no string escaping, and run_code's timeout_ms must cover input.timeout. \`String.raw\` keeps the program literal, so a backslash stays single (\`\\d\`); the program itself contains no backtick and no \`\${...}\`: pass data in \`input.arg\` or build strings with \`+\`. Read console errors and network requests inside the program with \`page.consoleMessages()\` and \`page.networkRequests()\`. Single-step actions remain for what the library lacks (scroll, drag, upload_files, paste, rich editors).
 How to split work into programs, locate, wait and read, the library declarations and example programs are in the \`control-in-app-browser\` Skill, section "Browser Programs".`;
 const BROWSER_PROGRAM_JAVASCRIPT_RULE = 'Page JavaScript runs only inside programs (page.evaluate and the related library calls), on web pages. Never simulate JavaScript execution through another tool. ';
 /** The Browser description of a program Turn: run_script's paragraph becomes the program guide. */
@@ -102,19 +120,23 @@ export function browserProgramDescription(description) {
 const BrowserProgramCode = Type.String({
     minLength: 1,
     maxLength: 200_000,
-    description: 'run_script only: the program, an async function body with browser, state, sleep and the error classes in scope; `return` a small JSON conclusion.',
+    description: 'run_script only: the program, an async function body with browser, arg, state, sleep and the error classes in scope; `return` a small JSON conclusion.',
+});
+const BrowserProgramArg = Type.Any({
+    description: 'run_script only: optional JSON value passed to the program as global `arg` (at most 256 KiB), so file text or structured data from run_code needs no string escaping.',
 });
 const BrowserProgramTimeout = Type.Number({
     minimum: 0,
     maximum: BROWSER_PROGRAM_MAX_TIMEOUT_MS,
     description: `run_script only: the program's time limit in ms (default ${BROWSER_PROGRAM_DEFAULT_TIMEOUT_MS}). Other actions: milliseconds, wait at most 60000.`,
 });
-/** The compact input of a program Turn: `code` and `timeout` describe the program; `path` is gone. */
+/** The compact input of a program Turn: `code`, `arg` and `timeout` describe the program; `path` is gone. */
 export function browserProgramInputSchema() {
     const { path: _path, code: _code, timeout: _timeout, ...rest } = LocalBrowserToolDef.schema.properties.input.properties;
     return Type.Optional(Type.Object({
         ...rest,
         code: Type.Optional(BrowserProgramCode),
+        arg: Type.Optional(BrowserProgramArg),
         timeout: Type.Optional(BrowserProgramTimeout),
     }, { additionalProperties: false }));
 }
@@ -129,6 +151,23 @@ export function readBrowserProgramInput(input) {
     if (typeof record.code !== 'string' || record.code.trim() === '') {
         return { error: 'run_script needs input.code: the program (an async function body).' };
     }
+    let argJson;
+    if (record.arg !== undefined) {
+        try {
+            argJson = JSON.stringify(record.arg);
+        }
+        catch {
+            argJson = undefined;
+        }
+        if (argJson === undefined) {
+            return { error: 'input.arg must be JSON-serializable.' };
+        }
+        if (Buffer.byteLength(argJson, 'utf8') > BROWSER_PROGRAM_MAX_ARG_BYTES) {
+            return {
+                error: `input.arg exceeds ${BROWSER_PROGRAM_MAX_ARG_BYTES} bytes.`,
+            };
+        }
+    }
     const timeout = record.timeout;
     if (timeout !== undefined &&
         (typeof timeout !== 'number' ||
@@ -142,6 +181,7 @@ export function readBrowserProgramInput(input) {
     return {
         code: record.code,
         timeoutMs: typeof timeout === 'number' ? timeout : BROWSER_PROGRAM_DEFAULT_TIMEOUT_MS,
+        ...(argJson === undefined ? {} : { argJson }),
     };
 }
 //# sourceMappingURL=local-browser-program.js.map

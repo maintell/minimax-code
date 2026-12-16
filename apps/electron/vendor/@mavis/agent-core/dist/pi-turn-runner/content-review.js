@@ -1,4 +1,5 @@
 import { streamSimple, } from '@earendil-works/pi-ai';
+import { LLM_AWAIT_PARTIAL_STREAM_RESET, LLM_IN_FLIGHT_REQUEST_HEADERS, } from '../protocol/stream-reset.js';
 /** action=4 时同一次模型调用默认最多重发几次（沿用 outputSafetyMaxRegenerations）。 */
 export const DEFAULT_CONTENT_REVIEW_MAX_REGENERATIONS = 3;
 /** 重发请求头：被打回那次请求的 request_id。 */
@@ -93,17 +94,34 @@ export function withContentReviewRequests(inner, state) {
     if (!state.options)
         return inner;
     return ((model, context, options) => {
-        const regeneration = state.active;
+        const initial = state.active;
         delete state.active;
-        if (!regeneration)
+        const hasHostReview = Boolean(state.options?.reviewResponse);
+        if (!initial && !hasHostReview) {
+            delete state.inFlight;
             return inner(model, context, options);
+        }
+        let current = initial;
+        state.inFlight = (next) => {
+            current = next;
+        };
         const callerOnPayload = options?.onPayload;
         return inner(model, context, {
             ...(options ?? {}),
-            headers: { ...(options?.headers ?? {}), ...regenerationHeaders(regeneration) },
+            ...(hasHostReview
+                ? {
+                    [LLM_AWAIT_PARTIAL_STREAM_RESET]: true,
+                    [LLM_IN_FLIGHT_REQUEST_HEADERS]: () => current ? regenerationHeaders(current) : undefined,
+                }
+                : {}),
+            ...(initial
+                ? { headers: { ...(options?.headers ?? {}), ...regenerationHeaders(initial) } }
+                : {}),
             onPayload: async (payload, payloadModel) => {
                 const shaped = (await callerOnPayload?.(payload, payloadModel)) ?? payload;
-                return withTextAppendedToLastUserMessage(shaped, guideReminder(regeneration.guidePrompt));
+                return current
+                    ? withTextAppendedToLastUserMessage(shaped, guideReminder(current.guidePrompt))
+                    : shaped;
             },
         });
     });

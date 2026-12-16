@@ -4,10 +4,11 @@
  * built-ins and quickjs-emscripten types.
  */
 /**
- * Longest single setTimeout/sleep, the same order as the longest Browser
- * wait. The program wall clock still bounds the sum.
+ * Longest single setTimeout/sleep, matching the single-op max timeout and
+ * default program timeout (2 minutes). Delays above it fail immediately with
+ * Wait guidance; the program's own input.timeout still bounds the run.
  */
-const GUEST_TIMER_MAX_DELAY_MS = 30_000;
+const GUEST_TIMER_MAX_DELAY_MS = 120_000;
 /**
  * `__programSleep(ms)`: a guest promise settled by a timer on this thread, so
  * the guest waits without running and without spending its compute budget.

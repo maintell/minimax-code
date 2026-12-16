@@ -2,6 +2,7 @@ import { readFile, realpath, stat } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isAgentBuiltinToolEnabled, resolveAgentCapabilities, } from '@mavis/config';
+import { resolveRuntimeProcessLocale } from '@mavis/shared/runtime-i18n';
 const LEGACY_AGENT_INSTRUCTIONS_FILE = '\x43\x4c\x41\x55\x44\x45.md';
 const PROJECT_INSTRUCTIONS_MAX_BYTES = 32 * 1024;
 const GLOBAL_INSTRUCTIONS_MAX_BYTES = 32 * 1024;
@@ -124,12 +125,7 @@ function shouldReadWindowsBase(configuredPlatform, capabilities) {
         isAgentBuiltinToolEnabled(capabilities, 'bash'));
 }
 export function resolveRuntimeLocale() {
-    const electron = process.env.MAVIS_ELECTRON_LOCALE?.trim();
-    if (electron === 'en' || electron === 'zh')
-        return electron;
-    return (Intl.DateTimeFormat().resolvedOptions().locale ||
-        process.env.LANG?.split('.')[0]?.replace('_', '-') ||
-        'en');
+    return resolveRuntimeProcessLocale();
 }
 async function requireAgentAssetsDir(explicit) {
     const root = await resolveAgentAssetsDir(explicit);

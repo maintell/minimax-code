@@ -144,7 +144,6 @@ export class PluginAppearanceService {
         this.lifecycleListeners = new Set();
         this.lastReducedMotion = null;
     }
-    // ─── Lifecycle ────────────────────────────────────────────────────────────
     /** Starts list tracking: one refresh once the runtime is ready, then push or revision polling. */
     start() {
         if (this.timer !== null)
@@ -209,7 +208,6 @@ export class PluginAppearanceService {
         this.queue = run.catch(() => undefined);
         return run;
     }
-    // ─── State ────────────────────────────────────────────────────────────────
     loadConfig() {
         if (!this.config)
             this.config = normalizePluginAppearanceConfig(this.deps.readConfig());
@@ -267,7 +265,6 @@ export class PluginAppearanceService {
         this.index = index;
         return index;
     }
-    // ─── Appearance snapshot ──────────────────────────────────────────────────
     /** The snapshot's `plugin` section; only items matching the stored appearance are included. */
     getSnapshotSection(state) {
         const index = this.ensureIndex();
@@ -686,7 +683,6 @@ export class PluginAppearanceService {
             faces.set(key, resolved);
             return resolved;
         };
-        // Theme.
         const themeRef = config.selections.theme;
         const themeEntry = enabledEntry(themeRef);
         const themeDeclaration = themeEntry?.contribution.themes.find((theme) => theme.id === themeRef?.itemId && isSafeItemId(theme.id));
@@ -742,7 +738,6 @@ export class PluginAppearanceService {
                 warn('theme', themeEntry, error);
             }
         }
-        // UI and code fonts.
         for (const kind of ['uiFont', 'codeFont']) {
             const ref = config.selections[kind];
             const entry = enabledEntry(ref);
@@ -765,7 +760,6 @@ export class PluginAppearanceService {
                 warn(kind, entry, error);
             }
         }
-        // Wallpaper.
         const wallpaperRef = config.selections.wallpaper;
         const wallpaperEntry = enabledEntry(wallpaperRef);
         const wallpaperDeclaration = wallpaperEntry?.contribution.wallpapers.find((wallpaper) => wallpaper.id === wallpaperRef?.itemId && isSafeItemId(wallpaper.id));
@@ -777,7 +771,6 @@ export class PluginAppearanceService {
                 warn('wallpaper', wallpaperEntry, error);
             }
         }
-        // Page slots.
         for (const slot of PAGE_SLOTS) {
             const ref = config.selections[slot];
             const entry = enabledEntry(ref);
@@ -909,7 +902,6 @@ export class PluginAppearanceService {
             }
         }
     }
-    // ─── Renderer API ─────────────────────────────────────────────────────────
     /**
      * Asks the runtime for the current list whenever it is ready, so plugins installed, changed or
      * removed through the local plugin folder show up when the renderer looks, without polling
@@ -1194,7 +1186,6 @@ export class PluginAppearanceService {
             selections: clone(config.selections),
         };
     }
-    // ─── Next wave: page slots (boot overlay, pet window) ─────────────────────
     /** Current page for a slot from the effective index, without touching the disk. */
     peekPageSlot(slot) {
         const page = this.ensureIndex().pages[slot];

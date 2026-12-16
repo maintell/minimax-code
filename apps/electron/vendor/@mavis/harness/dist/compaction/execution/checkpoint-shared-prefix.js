@@ -1,4 +1,4 @@
-import { createMainRequestProjection } from './request-projection.js';
+import { createMainRequestProjection, } from './request-projection/request-projection.js';
 /** The main-request prefix for a Host-selected `shared_prefix` request; otherwise none. */
 export function resolveCheckpointSharedPrefix(input, mainRequest = createMainRequestProjection().project) {
     if (input.checkpointRequestShape !== 'shared_prefix' || input.systemPrompt === undefined) {

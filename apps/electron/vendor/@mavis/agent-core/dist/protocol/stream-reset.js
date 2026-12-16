@@ -21,6 +21,28 @@
  * the frame carries, which keeps the abandoned attempt out of the model context.
  */
 export const LLM_PARTIAL_STREAM_RESET = Symbol('mavis.llmPartialStreamReset');
+/**
+ * Symbol-keyed option on `StreamFn` calls whose consumer reviews the abandoned
+ * partial output asynchronously (see `withdrawRejectedAbandonedAttempt`) and
+ * must finish that review — either cancelling the turn or staging a guide
+ * prompt — before `recoveringStream` dispatches the replacement attempt.
+ */
+export const LLM_AWAIT_PARTIAL_STREAM_RESET = Symbol('mavis.llmAwaitPartialStreamReset');
+/**
+ * Symbol-keyed getter on `StreamFn` options that supplies per-attempt headers
+ * staged mid-call (e.g. `X-Mavis-Regenerate-Attempt` after a partial stream
+ * fails review with Guide), regardless of intermediate wrappers that copy
+ * `options.headers`.
+ */
+export const LLM_IN_FLIGHT_REQUEST_HEADERS = Symbol('mavis.llmInFlightRequestHeaders');
+export function readInFlightRequestHeaders(options) {
+    if (typeof options !== 'object' || options === null)
+        return undefined;
+    const reader = options[LLM_IN_FLIGHT_REQUEST_HEADERS];
+    return typeof reader === 'function'
+        ? reader()
+        : undefined;
+}
 /** The abandoned attempt's message, or undefined when the frame carries no marker. */
 export function readAbandonedStreamAttempt(event) {
     if (typeof event !== 'object' || event === null)
@@ -32,6 +54,17 @@ export function readAbandonedStreamAttempt(event) {
     return typeof abandoned === 'object' && abandoned !== null
         ? abandoned
         : undefined;
+}
+/** Release a `recoveringStream` waiting on this reset frame, if any. */
+export function settleAbandonedStreamAttempt(event) {
+    if (typeof event !== 'object' || event === null)
+        return;
+    const marker = event[LLM_PARTIAL_STREAM_RESET];
+    if (typeof marker !== 'object' || marker === null)
+        return;
+    const settle = marker.settle;
+    if (typeof settle === 'function')
+        settle();
 }
 /** Whether a pi assistant-message event reports an abandoned streaming attempt. */
 export function isLLMPartialStreamResetEvent(event) {

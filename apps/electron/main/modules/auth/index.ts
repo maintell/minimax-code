@@ -1,4 +1,5 @@
 import { resolveMCodeOAuthEndpointConfig, createMCodeAuthManager, captureAuthTransportObserver } from "@mavis/oauth-core";
+import { powerMonitor, net } from "electron";
 import { DesktopAuthSession } from "./desktop-auth-session.js";
 import { resolveElectronNetFetch } from "../local-runtime/electron-net-fetch.js";
 import { createAuthRefreshDiagnosticsSink } from "./refresh-diagnostics.js";
@@ -9,6 +10,21 @@ import logger from "../../utils/logger.js";
  * 所以留出余量，不设得更短。
  */
 const DESKTOP_LOGIN_REQUEST_TIMEOUT_MS = 100000;
+/** 休眠唤醒后短暂等待网卡重建完成，避免 0ms 瞬时发刷新触发断连丢响应。 */
+const DESKTOP_WAKE_REFRESH_COOLDOWN_MS = 4000;
+// Wall time can jump on resume. Keep the diagnostic Unix timestamps out of this deadline.
+let wakeCooldownUntilMs = 0;
+let resumeListenerBound = false;
+function ensureWakeCooldownListener() {
+    if (resumeListenerBound)
+        return;
+    if (typeof powerMonitor?.on !== 'function')
+        return;
+    resumeListenerBound = true;
+    powerMonitor.on('resume', () => {
+        wakeCooldownUntilMs = performance.now() + DESKTOP_WAKE_REFRESH_COOLDOWN_MS;
+    });
+}
 export function createDesktopAuthSession(options, createSession = createDesktopAuthSessionFromCore) {
     return createSession({
         ...options,
@@ -23,12 +39,24 @@ function createDesktopAuthSessionFromCore(options) {
         buildEnv: options.buildEnv,
         region: options.region,
     });
+    ensureWakeCooldownListener();
     const core = createMCodeAuthManager({
         dataDir: options.dataDir,
         buildEnv: options.buildEnv,
         region: options.region,
         endpoints,
         loginRequestTimeoutMs: DESKTOP_LOGIN_REQUEST_TIMEOUT_MS,
+        refreshGuard: {
+            isOnline: () => {
+                try {
+                    return typeof net?.isOnline === 'function' ? net.isOnline() : true;
+                }
+                catch {
+                    return true;
+                }
+            },
+            getWakeCooldownRemainingMs: () => Math.max(0, wakeCooldownUntilMs - performance.now()),
+        },
         // The observer only reports lifecycle metadata of OAuth refresh requests;
         // requests outside a refresh capture nothing and keep the same transport.
         fetchImpl: resolveElectronNetFetch(undefined, {

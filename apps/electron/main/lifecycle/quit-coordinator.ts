@@ -1,5 +1,5 @@
 const RENDERER_ACK_TIMEOUT_MS = 12000;
-const UPDATE_WINDOW_CLOSE_TIMEOUT_MS = 12000;
+const WINDOW_CLOSE_TIMEOUT_MS = 12000;
 const CLEANUP_CUTOFF_MS = 16000;
 export let INSTALLER_HANDOFF_TIMEOUT_MS = 30000;
 // Best-effort budget for flushing buffered logs before a terminal exit. Kept
@@ -150,7 +150,9 @@ export class QuitCoordinator {
             this.logError('Lifecycle beforeQuit hooks failed', error);
         }
         this.armRendererAckTimer();
-        this.armUpdateWindowCloseTimer();
+        if (!this.rendererAckPending) {
+            this.armWindowCloseTimer();
+        }
     }
     confirmRendererQuit() {
         this.completeRendererAck('confirmed');
@@ -245,8 +247,16 @@ export class QuitCoordinator {
         });
     }
     claimPlan(plan, callAppQuit, intent, source) {
-        if (this.owned)
+        if (this.owned) {
+            if (!this.terminalStarted &&
+                intent === 'install-update' &&
+                plan.kind === 'install' &&
+                (this.owned.intent === 'normal' || this.owned.intent === 'external')) {
+                this.owned.plan = plan;
+                this.owned.intent = 'install-update';
+            }
             return this.owned.promise;
+        }
         const completion = deferred();
         this.owned = {
             plan,
@@ -335,22 +345,24 @@ export class QuitCoordinator {
         }
         catch (error) {
             this.logError('Failed to inspect the primary window during quit acknowledgement', error);
+            this.armWindowCloseTimer();
             return;
         }
-        if (!hasLivePrimary)
-            return;
-        try {
-            this.dependencies.window.setForceQuit(true);
+        if (hasLivePrimary) {
+            try {
+                this.dependencies.window.setForceQuit(true);
+            }
+            catch (error) {
+                this.logError('Failed to force the primary window to quit', error);
+            }
+            try {
+                this.dependencies.window.closePrimary();
+            }
+            catch (error) {
+                this.logError('Failed to close the primary window during quit', error);
+            }
         }
-        catch (error) {
-            this.logError('Failed to force the primary window to quit', error);
-        }
-        try {
-            this.dependencies.window.closePrimary();
-        }
-        catch (error) {
-            this.logError('Failed to close the primary window during quit', error);
-        }
+        this.armWindowCloseTimer();
     }
     recordRendererAckDuration() {
         if (this.rendererAckMs !== undefined || this.rendererAckStartedAtMs === undefined)
@@ -369,26 +381,24 @@ export class QuitCoordinator {
             this.logWarn('Failed to clear the renderer quit acknowledgement timer', error);
         }
     }
-    armUpdateWindowCloseTimer() {
-        // Only an explicitly requested update may force windows closed. A normal
-        // quit can also resolve to an install plan (silent update on exit).
-        if (this.owned?.intent !== 'install-update' || this.owned.plan.kind !== 'install')
+    armWindowCloseTimer() {
+        if (!this.owned || this.windowCloseTimer !== undefined)
             return;
         if (this.cleanupPromise || this.terminalStarted)
             return;
         try {
-            this.updateWindowCloseTimer = this.dependencies.timers.setTimeout(() => this.forceCloseUpdateWindows(), UPDATE_WINDOW_CLOSE_TIMEOUT_MS);
+            this.windowCloseTimer = this.dependencies.timers.setTimeout(() => this.forceCloseWindows(), WINDOW_CLOSE_TIMEOUT_MS);
         }
         catch (error) {
-            this.logError('Failed to arm the update window close timeout', error);
-            this.forceCloseUpdateWindows();
+            this.logError('Failed to arm the window close timeout', error);
+            this.forceCloseWindows();
         }
     }
-    forceCloseUpdateWindows() {
+    forceCloseWindows() {
         if (this.cleanupPromise || this.terminalStarted)
             return;
-        this.updateWindowCloseTimer = undefined;
-        this.logWarn(`Update windows did not close within ${UPDATE_WINDOW_CLOSE_TIMEOUT_MS}ms; forcing close`);
+        this.windowCloseTimer = undefined;
+        this.logWarn(`Application windows did not close within ${WINDOW_CLOSE_TIMEOUT_MS}ms; forcing close`);
         if (this.rendererAckPending) {
             this.rendererAckOutcome = 'timed-out';
             this.rendererAckPending = false;
@@ -396,31 +406,31 @@ export class QuitCoordinator {
             this.clearRendererAckTimer();
         }
         try {
-            this.dependencies.window.destroyAll();
+            this.dependencies.window.destroyAll?.();
         }
         catch (error) {
-            this.logError('Failed to force update windows closed', error);
+            this.logError('Failed to force application windows closed', error);
         }
         // A cancelled BrowserWindow.close() may have already aborted app.quit().
         // Destroying the window need not emit will-quit, so advance explicitly.
         this.startCleanup();
     }
-    clearUpdateWindowCloseTimer() {
-        if (this.updateWindowCloseTimer === undefined)
+    clearWindowCloseTimer() {
+        if (this.windowCloseTimer === undefined)
             return;
-        const timer = this.updateWindowCloseTimer;
-        this.updateWindowCloseTimer = undefined;
+        const timer = this.windowCloseTimer;
+        this.windowCloseTimer = undefined;
         try {
             this.dependencies.timers.clearTimeout(timer);
         }
         catch (error) {
-            this.logWarn('Failed to clear the update window close timeout', error);
+            this.logWarn('Failed to clear the window close timeout', error);
         }
     }
     startCleanup() {
         if (this.cleanupPromise)
             return;
-        this.clearUpdateWindowCloseTimer();
+        this.clearWindowCloseTimer();
         const completion = deferred();
         this.cleanupPromise = completion.promise;
         void this.executeCleanup().then(() => completion.resolve(), (error) => {
@@ -556,30 +566,41 @@ export class QuitCoordinator {
             })),
             renderer_ack: this.rendererAckOutcome,
         });
-        this.installerHandoffStartedAtMs = this.now();
-        try {
-            this.installerHandoffTimer = this.dependencies.timers.setTimeout(() => this.failInstallerHandoff(plan, 'timeout'), INSTALLER_HANDOFF_TIMEOUT_MS);
-        }
-        catch (error) {
-            this.observeShutdown('failed');
-            this.failInstallerHandoff(plan, 'throw', error);
-            this.settleOwned('failed');
-            return;
-        }
-        this.installerHandoffInFlight = true;
-        let terminalOutcome;
-        try {
-            this.dependencies.updater.quitAndInstall(plan.isSilent, plan.isForceRunAfter);
-            terminalOutcome = 'dispatched';
-            this.observeShutdown(terminalOutcome);
-            this.observeInstallerHandoff('dispatched');
-        }
-        catch (error) {
-            terminalOutcome = 'failed';
-            this.observeShutdown(terminalOutcome);
-            this.failInstallerHandoff(plan, 'throw', error);
-        }
-        this.settleOwned(terminalOutcome);
+        // `main-process-logs` disposes in parallel with `local-runtime`, so late
+        // runtime stop records (`[UtilityRuntime] stop completed`) and the handoff
+        // diagnostic above are still buffered on the async log queue when cleanup
+        // settles. Drain them before `quitAndInstall` spawns the installer and
+        // schedules `app.quit()`. Keep `installerHandoffInFlight` false until the
+        // flush finishes so a stray `will-quit` during the flush cannot terminate
+        // the process before `quitAndInstall` runs.
+        this.runAfterLogFlush(() => {
+            if (this.installerFailureHandled)
+                return;
+            this.installerHandoffStartedAtMs = this.now();
+            try {
+                this.installerHandoffTimer = this.dependencies.timers.setTimeout(() => this.failInstallerHandoff(plan, 'timeout'), INSTALLER_HANDOFF_TIMEOUT_MS);
+            }
+            catch (error) {
+                this.observeShutdown('failed');
+                this.failInstallerHandoff(plan, 'throw', error);
+                this.settleOwned('failed');
+                return;
+            }
+            this.installerHandoffInFlight = true;
+            let terminalOutcome;
+            try {
+                this.dependencies.updater.quitAndInstall(plan.isSilent, plan.isForceRunAfter);
+                terminalOutcome = 'dispatched';
+                this.observeShutdown(terminalOutcome);
+                this.observeInstallerHandoff('dispatched');
+            }
+            catch (error) {
+                terminalOutcome = 'failed';
+                this.observeShutdown(terminalOutcome);
+                this.failInstallerHandoff(plan, 'throw', error);
+            }
+            this.settleOwned(terminalOutcome);
+        });
     }
     failInstallerHandoff(plan, reason, error) {
         if (this.installerFailureHandled)
@@ -603,7 +624,9 @@ export class QuitCoordinator {
         else {
             this.logError(`Installer handoff failed for ${installerPath}`, error);
         }
+        this.observeShutdown('failed');
         this.observeInstallerHandoff(reason);
+        this.settleOwned('failed');
         this.exitOnce(1);
     }
     isDegradedCleanup(summary) {
@@ -677,41 +700,26 @@ export class QuitCoordinator {
             terminalOutcome,
         }));
     }
-    exitOnce(code) {
-        if (this.exitCalled)
-            return;
-        this.exitCalled = true;
-        // Drain buffered async log writes before terminating so an early-startup
-        // fatal still leaves its evidence on disk. A watchdog guarantees the
-        // process exits even if the flush hangs or throws — termination is never
-        // held hostage by logging.
-        const doExit = () => {
-            try {
-                this.dependencies.app.exit(code);
-            }
-            catch (error) {
-                this.logError(`Electron app.exit(${code}) failed`, error);
-            }
-        };
+    runAfterLogFlush(action) {
         const flush = this.dependencies.flushLogs;
         if (!flush) {
-            doExit();
+            action();
             return;
         }
-        let exited = false;
-        const exitOnce = () => {
-            if (exited)
+        let settled = false;
+        const finish = () => {
+            if (settled)
                 return;
-            exited = true;
-            doExit();
+            settled = true;
+            action();
         };
         let watchdog;
         try {
-            watchdog = this.dependencies.timers.setTimeout(exitOnce, EXIT_LOG_FLUSH_TIMEOUT_MS);
+            watchdog = this.dependencies.timers.setTimeout(finish, EXIT_LOG_FLUSH_TIMEOUT_MS);
         }
         catch (error) {
             this.logWarn('Failed to arm the exit log-flush watchdog', error);
-            doExit();
+            action();
             return;
         }
         const clearWatchdog = () => {
@@ -731,7 +739,24 @@ export class QuitCoordinator {
             .catch(() => undefined)
             .finally(() => {
             clearWatchdog();
-            exitOnce();
+            finish();
+        });
+    }
+    exitOnce(code) {
+        if (this.exitCalled)
+            return;
+        this.exitCalled = true;
+        // Drain buffered async log writes before terminating so an early-startup
+        // fatal still leaves its evidence on disk. A watchdog guarantees the
+        // process exits even if the flush hangs or throws — termination is never
+        // held hostage by logging.
+        this.runAfterLogFlush(() => {
+            try {
+                this.dependencies.app.exit(code);
+            }
+            catch (error) {
+                this.logError(`Electron app.exit(${code}) failed`, error);
+            }
         });
     }
     logError(message, error) {

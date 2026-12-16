@@ -1,4 +1,5 @@
-import { observeCompactionBestEffort, readCompactionAttemptId, readCompactionLifecycleMetadata, } from '../compaction/context-compaction.js';
+import { observeCompactionBestEffort, readCompactionAttemptId, readCompactionLifecycleMetadata, withCompactedComputerUseHistory, } from '../compaction/context-compaction.js';
+import { hasComputerUseHistory } from '../runner/eval-reporter.js';
 import { takeCompactionModelRole } from '../compaction/token-usage.js';
 import { endToolSearchWindow, forgetToolSearchAnnouncements } from '../tools/tool-search.js';
 import { endSkillCatalogWindow, forgetSkillCatalogAnnouncements, } from '../tools/skill-catalog-window.js';
@@ -156,10 +157,11 @@ export class AgentHostCommittedHistoryWriter {
     async commitSnapshot(plan) {
         const { context, change, metadata, compaction, onDurableCommitted } = plan;
         try {
-            const committed = captureSemanticSnapshot(await this.commitCanonical(change)).value;
-            validateCommittedSnapshot(committed, change.operation.id);
+            const preparedChange = await this.withCompactedComputerUseMarker(change);
+            const committed = captureSemanticSnapshot(await this.commitCanonical(preparedChange)).value;
+            validateCommittedSnapshot(committed, preparedChange.operation.id);
             const delivered = captureSemanticSnapshot({
-                ...change,
+                ...preparedChange,
                 committedRevision: committed.revision.trim(),
                 committedMessages: committed.messages,
                 ...(committed.identityVector ? { committedIdentityVector: committed.identityVector } : {}),
@@ -236,6 +238,22 @@ export class AgentHostCommittedHistoryWriter {
         catch {
             // Process-local trigger hints cannot affect durable History acknowledgement.
         }
+    }
+    async withCompactedComputerUseMarker(change) {
+        if (change.reason !== 'replaceMessages' ||
+            change.operation.kind !== 'compaction' ||
+            hasComputerUseHistory(change.messages)) {
+            return change;
+        }
+        const previous = Array.isArray(change.previousMessages)
+            ? change.previousMessages
+            : (await this.dependencies.history.read(change.sessionId)).messages;
+        if (!hasComputerUseHistory(previous))
+            return change;
+        return {
+            ...change,
+            messages: withCompactedComputerUseHistory(previous, change.messages),
+        };
     }
     commitCanonical(change) {
         if (change.reason === 'messageDelta')

@@ -1,6 +1,5 @@
 import { imLogger as logger } from '@mavis/shared/local-runtime-logging/im-logger';
 import { lostImAnswerEntryNoticeText } from './questionnaire-display.js';
-/** Normalize a transport context into the reply-target scope. */
 export function questionnaireReplyTargetOf(ctx) {
     const threadId = ctx.threadId?.trim();
     return {
@@ -47,7 +46,7 @@ export function resolveQuestionnaireCreatedAt(renderable, nowMs) {
  * they were rendered for.
  */
 export function questionnaireAnswerEntryPolicyFor(platform) {
-    return platform === 'wechat' ? 'newest-only' : 'per-questionnaire';
+    return platform === 'wechat' || platform === 'qq' ? 'newest-only' : 'per-questionnaire';
 }
 export class ImQuestionnaireAnswerEntryRegistry {
     holderByTarget = new Map();

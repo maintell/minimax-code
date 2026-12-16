@@ -1,3 +1,4 @@
+import { isDesktopSshRemoteBuildEnv } from "@mavis/shared/desktop-runtime";
 import { decodeRemoteAccount, decodeRemoteLogin } from "./remote-account";
 import { Duplex } from "node:stream";
 import { pathToFileURL } from "node:url";
@@ -11,7 +12,7 @@ import { parseProbeOutput } from "./host-probe";
 import { prepareSshAuthentication } from "./ssh-authentication";
 import { stopOwnedSsh, spawnOwnedSsh } from "./ssh-process.js";
 import { startSshPerfSpan, isSshPerfEnabled, recordSshPerf } from "./perf";
-import { startSshDiagnostic, sshAuthenticationDiagnosticFields } from "./diagnostics.js";
+import { startSshDiagnostic, sshAuthenticationDiagnosticFields, sanitizeSshDiagnosticText } from "./diagnostics.js";
 import { observeSshProcess } from "./process-diagnostics.js";
 import { resolveSshRuntimeEnvironment, buildSshAppServerSpawnSpec, SSH_BOOTSTRAP_PROBE_END } from "./ssh-command";
 const INITIALIZE_ID = 'mcode-desktop-initialize';
@@ -82,6 +83,11 @@ export class SshAppServerClient {
     getDaemonInstanceId() {
         const instanceId = this.ready ? this.bootstrapIdentity?.instanceId : undefined;
         return typeof instanceId === 'string' && instanceId.length > 0 ? instanceId : null;
+    }
+    /** Build environment reported by the ready remote daemon; absent while not ready. */
+    getRemoteBuildEnv() {
+        const buildEnv = this.ready ? this.bootstrapIdentity?.buildEnv : undefined;
+        return isDesktopSshRemoteBuildEnv(buildEnv) ? buildEnv : undefined;
     }
     /** Business features declared by the ready Runtime; older servers declare none. */
     getRuntimeFeatures() {
@@ -267,6 +273,9 @@ export class SshAppServerClient {
         return {
             ready: result.ready,
             activeTurnCount: typeof result.activeTurnCount === 'number' ? result.activeTurnCount : 0,
+            ...(typeof result.activeBackgroundTaskCount === 'number'
+                ? { activeBackgroundTaskCount: result.activeBackgroundTaskCount }
+                : {}),
         };
     }
     accountRequest(method, params) {
@@ -579,6 +588,10 @@ export class SshAppServerClient {
                         stderr,
                         stderrComplete: true,
                     });
+                    const redactedSummary = stderr
+                        ? sanitizeSshDiagnosticText(stderr, true).slice(-512)
+                        : '(empty)';
+                    this.options.logger?.warn(`[SshRuntime] bootstrap failed code=${failure.code} reason=${failure.details.reason} exitCode=${String(failure.details.exitCode ?? 'unknown')} summary=${redactedSummary}`);
                     throw failure;
                 }
                 if (isRecord(output) &&
@@ -587,10 +600,8 @@ export class SshAppServerClient {
                     ((typeof output.state.authMode === 'string' &&
                         output.state.authMode !== 'remote-oauth') ||
                         (typeof output.state.region === 'string' &&
-                            output.state.region !== environment.region) ||
-                        (typeof output.state.buildEnv === 'string' &&
-                            output.state.buildEnv !== environment.buildEnv))) {
-                    throw new SshRuntimeError('remote_mcode_profile_mismatch', 'The running MCode service uses a different environment or authentication mode.');
+                            output.state.region !== environment.region))) {
+                    throw new SshRuntimeError('remote_mcode_profile_mismatch', 'The running MCode service uses a different region or authentication mode.');
                 }
                 if (isRecord(output) &&
                     isRecord(output.state) &&
@@ -604,7 +615,7 @@ export class SshAppServerClient {
                     output.state.authMode !== 'remote-oauth' ||
                     output.state.protocolVersion !== protocol.APP_SERVER_PROTOCOL_VERSION ||
                     output.state.region !== environment.region ||
-                    output.state.buildEnv !== environment.buildEnv ||
+                    !isDesktopSshRemoteBuildEnv(output.state.buildEnv) ||
                     typeof output.state.instanceId !== 'string' ||
                     typeof output.state.version !== 'string') {
                     throw new SshRuntimeError('app_server_protocol_mismatch', 'The remote service did not return the required protocol and profile identity.');
@@ -711,19 +722,26 @@ export class SshAppServerClient {
             if (pending?.websocket === websocket && this.websocket === websocket && this.ready)
                 pending.finish();
         });
-        websocket.once('error', () => {
-            if (this.child === child && !this.stopping)
-                this.fail(classifySshFailure(this.stderrBuffer, this.ready));
+        const classifyWebSocketFailure = () => !this.ready && this.bootstrapIdentity !== null && this.stderrBuffer.trim() === ''
+            ? new SshRuntimeError('runtime_connection_lost', 'The SSH proxy WebSocket closed before initialization completed.')
+            : classifySshFailure(this.stderrBuffer, this.ready, this.outputProtocol?.hasStarted());
+        websocket.once('error', (error) => {
+            if (this.child !== child || this.stopping)
+                return;
+            this.options.logger?.warn(`[SshRuntime] WebSocket error ready=${String(this.ready)} bootstrapReady=${String(this.bootstrapIdentity !== null)} stderrBytes=${String(this.stderrBytes)} message=${sanitizeSshDiagnosticText(error instanceof Error ? error.message : String(error), true).slice(0, 256)}`);
+            this.fail(classifyWebSocketFailure());
         });
         websocket.once('close', (code, reason) => {
             if (this.child !== child || this.stopping)
                 return;
+            const reasonText = reason.toString('utf8');
             this.diagnostics?.record('websocket.closed', {
                 ...this.commandEvidence(),
                 code,
-                reason: reason.toString('utf8'),
+                reason: reasonText,
             });
-            this.fail(classifySshFailure(this.stderrBuffer, this.ready));
+            this.options.logger?.warn(`[SshRuntime] WebSocket closed code=${String(code)} ready=${String(this.ready)} bootstrapReady=${String(this.bootstrapIdentity !== null)} stderrBytes=${String(this.stderrBytes)}`);
+            this.fail(classifyWebSocketFailure());
         });
     }
     /**

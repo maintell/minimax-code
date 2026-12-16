@@ -9,7 +9,6 @@ import { toKeyboardEvent } from "./embedded-browser-host-shortcut";
  * accelerator never reloads the whole app window while the page owns the
  * focus. Outside a page the menu accelerator keeps reloading the app window.
  */
-/** The page reload accelerator of each platform. */
 const RELOAD_ACCELERATOR = {
     mac: 'Command+R',
     windows: 'Ctrl+R',

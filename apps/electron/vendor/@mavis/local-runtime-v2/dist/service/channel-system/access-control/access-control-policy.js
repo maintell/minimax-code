@@ -1,4 +1,4 @@
-const VALID_PLATFORMS = new Set(['feishu', 'telegram', 'wechat']);
+const VALID_PLATFORMS = new Set(['feishu', 'telegram', 'wechat', 'qq']);
 const P2P_CHAT_TYPES = new Set(['p2p', 'private', 'dm']);
 export function defaultAccessControl() {
     return {
@@ -117,15 +117,30 @@ function readAllowlist(value, fallback) {
         return fallback;
     const result = [];
     for (const item of value) {
-        if (typeof item !== 'string')
+        const text = readAllowlistEntry(item);
+        if (text === undefined)
             continue;
-        const trimmed = item.trim();
+        const trimmed = text.trim();
         if (trimmed.toUpperCase() === 'ALL')
             return 'ALL';
         if (trimmed)
             result.push(trimmed);
     }
     return result;
+}
+/**
+ * One allowlist entry as text, or `undefined` when it is not an id at all.
+ *
+ * A Telegram group id is negative, so a hand-written -5174547534 parses as a
+ * number and used to be dropped silently: the group then stayed closed with no
+ * trace of why.
+ */
+function readAllowlistEntry(item) {
+    if (typeof item === 'string')
+        return item;
+    if (typeof item === 'number' && Number.isFinite(item))
+        return String(item);
+    return undefined;
 }
 function readUserAllowlist(value, legacyOwnerOnly, fallback) {
     if (typeof value === 'string') {

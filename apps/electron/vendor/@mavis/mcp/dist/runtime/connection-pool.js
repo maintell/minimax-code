@@ -188,11 +188,12 @@ export class McpConnectionPool {
         catch {
             throw new Error(`MCP list tools aborted before dispatch: ${serverName}`);
         }
+        let conn;
         try {
             if (options?.signal?.aborted) {
                 throw new Error(`MCP list tools aborted before dispatch: ${serverName}`);
             }
-            const conn = await this.ensureConnection(serverName, connectionKey, tokenOverrides, options);
+            conn = await this.ensureConnection(serverName, connectionKey, tokenOverrides, options);
             if (conn.tools) {
                 conn.lastUsed = Date.now();
                 return conn.tools;
@@ -201,20 +202,25 @@ export class McpConnectionPool {
             return await this.fetchAndCacheTools(conn, { ...options, timeout: timeoutMs });
         }
         finally {
-            sem.release();
+            if (conn)
+                conn.lastUsed = Date.now();
+            this.releaseSemaphore(connectionKey, sem);
         }
     }
     async refreshTools(serverName, tokenOverrides) {
         const connectionKey = this.resolveConnectionKey(serverName, tokenOverrides);
         const sem = this.getSemaphore(connectionKey);
         await sem.acquire();
+        let conn;
         try {
-            const conn = await this.ensureConnection(serverName, connectionKey, tokenOverrides);
+            conn = await this.ensureConnection(serverName, connectionKey, tokenOverrides);
             conn.tools = null;
             return await this.fetchAndCacheTools(conn);
         }
         finally {
-            sem.release();
+            if (conn)
+                conn.lastUsed = Date.now();
+            this.releaseSemaphore(connectionKey, sem);
         }
     }
     async callTool(serverName, toolName, args, tokenOverrides, options) {
@@ -250,11 +256,12 @@ export class McpConnectionPool {
         // histogram stays a clean "MCP tool latency" series instead of mixing in
         // instant aborts and connect failures.
         const startMs = Date.now();
+        let conn;
         try {
             if (options?.signal?.aborted) {
                 throw new McpToolCallNotDispatchedError(serverName, toolName);
             }
-            const conn = await this.ensureConnection(serverName, connectionKey, tokenOverrides);
+            conn = await this.ensureConnection(serverName, connectionKey, tokenOverrides);
             conn.lastUsed = Date.now();
             if (!conn.client) {
                 throw new Error(`MCP client not available for "${serverName}"`);
@@ -310,7 +317,9 @@ export class McpConnectionPool {
             throw err;
         }
         finally {
-            sem.release();
+            if (conn)
+                conn.lastUsed = Date.now();
+            this.releaseSemaphore(connectionKey, sem);
         }
     }
     startIdleCheck() {
@@ -332,8 +341,17 @@ export class McpConnectionPool {
             ...this.connectingPromises.keys(),
         ]);
         await Promise.allSettled([...keys].map((key) => this.disconnectConnection(key)));
-        this.semaphores.clear();
-        this.connectionServerNames.clear();
+        for (const key of [...this.semaphores.keys()]) {
+            if (!this.isConnectionBusy(key)) {
+                this.semaphores.delete(key);
+                this.connectionServerNames.delete(key);
+            }
+        }
+        for (const key of [...this.connectionServerNames.keys()]) {
+            if (!this.isConnectionBusy(key)) {
+                this.connectionServerNames.delete(key);
+            }
+        }
         this.logger.info(`All MCP connections closed`, { count: keys.size });
     }
     async reconnect(serverName, tokenOverrides) {
@@ -362,9 +380,6 @@ export class McpConnectionPool {
             maxConcurrency: this.maxConcurrency,
         };
     }
-    // ---------------------------------------------------------------------------
-    // Private
-    // ---------------------------------------------------------------------------
     getSemaphore(connectionKey) {
         let sem = this.semaphores.get(connectionKey);
         if (!sem) {
@@ -372,6 +387,21 @@ export class McpConnectionPool {
             this.semaphores.set(connectionKey, sem);
         }
         return sem;
+    }
+    isConnectionBusy(connectionKey) {
+        const sem = this.semaphores.get(connectionKey);
+        return sem !== undefined && (sem.active > 0 || sem.pending > 0);
+    }
+    releaseSemaphore(connectionKey, sem) {
+        sem.release();
+        if (sem.active === 0 &&
+            sem.pending === 0 &&
+            this.semaphores.get(connectionKey) === sem &&
+            !this.connections.has(connectionKey) &&
+            !this.connectingPromises.has(connectionKey)) {
+            this.semaphores.delete(connectionKey);
+            this.connectionServerNames.delete(connectionKey);
+        }
     }
     resolveConnectionKey(serverName, tokenOverrides) {
         const requestedKey = tokenOverrides?.connectionKey;
@@ -752,8 +782,13 @@ export class McpConnectionPool {
         }
     }
     cleanupDisconnectedBookkeeping(connectionKey, options = {}) {
-        this.connectionServerNames.delete(connectionKey);
-        this.semaphores.delete(connectionKey);
+        // Keep the semaphore mapped until every in-flight and queued permit drains,
+        // otherwise callers arriving right after a disconnect create a parallel
+        // semaphore and exceed `maxConcurrency` against the reconnected server.
+        if (!this.isConnectionBusy(connectionKey)) {
+            this.connectionServerNames.delete(connectionKey);
+            this.semaphores.delete(connectionKey);
+        }
         if (!options.keepGeneration) {
             this.connectGenerations.delete(connectionKey);
         }
@@ -762,7 +797,9 @@ export class McpConnectionPool {
     cleanupIdleConnections() {
         const now = Date.now();
         const idleKeys = [...this.connections.entries()]
-            .filter(([key, conn]) => !this.connectingPromises.has(key) && now - conn.lastUsed >= this.idleTimeoutMs)
+            .filter(([key, conn]) => !this.connectingPromises.has(key) &&
+            !this.isConnectionBusy(key) &&
+            now - conn.lastUsed >= this.idleTimeoutMs)
             .map(([key]) => key);
         if (idleKeys.length === 0) {
             this.stopIdleCheckIfUnused();
@@ -786,9 +823,6 @@ export class McpConnectionPool {
         this.idleCheckTimer = null;
     }
 }
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
 function isRecord(value) {
     return typeof value === 'object' && value !== null && !Array.isArray(value);
 }

@@ -6,6 +6,7 @@ import { isSafeSshPort, isSafeSshHostname, isSafeSshUser, isSafeAbsoluteLocalPat
 import { SshConnectionRepositoryError } from "./connection-repository";
 import { discoverSshHosts } from "./host-discovery";
 import { sshCredentials, SshCredentialError, isValidSshPassword } from "./credentials.js";
+import { SshRuntimeError, sshFailureDetails } from "./errors";
 import { probeSshHost } from "./host-probe";
 import { setupRemoteMcodeCli } from "./cli-setup";
 import { stopRemoteService } from "./remote-service-control.js";
@@ -288,10 +289,67 @@ export class SshConnectionService {
         if (!connection.enabled)
             return { success: false, error: 'connection_disabled' };
         return this.operations.install(alias, async (verifying) => {
-            const result = await this.dependencies.setupCli(connection, verifying);
-            if (result.success)
-                await this.onCliSetupVerified?.(alias, result.probe);
-            return result;
+            let suspended = false;
+            const transport = this.transport;
+            try {
+                const result = await this.dependencies.setupCli(connection, verifying, {
+                    beforeVerify: async () => {
+                        if (transport) {
+                            await this.suspend(alias, transport);
+                            suspended = true;
+                        }
+                        const stopped = await this.dependencies.stopService(connection);
+                        if (!stopped.success && stopped.error !== 'cli_missing') {
+                            const stopErrorCode = stopped.error === 'command_timeout'
+                                ? 'ssh_command_timeout'
+                                : stopped.error === 'channel_invalid'
+                                    ? 'ssh_channel_invalid'
+                                    : stopped.error === 'cancelled'
+                                        ? 'ssh_cancelled'
+                                        : stopped.error === 'credential_unavailable'
+                                            ? 'credential_unavailable'
+                                            : stopped.error === 'credential_storage_unavailable'
+                                                ? 'credential_storage_unavailable'
+                                                : stopped.error === 'auth_failed'
+                                                    ? 'ssh_auth_failed'
+                                                    : stopped.error === 'host_unreachable'
+                                                        ? 'ssh_host_unreachable'
+                                                        : 'remote_mcode_start_failed';
+                            const message = `Failed to stop the previous remote MCode service (${stopped.error}).`;
+                            throw new SshRuntimeError(stopErrorCode, message, sshFailureDetails(stopErrorCode, {
+                                sshVerified: true,
+                                stage: 'bootstrap',
+                                stderr: message,
+                            }));
+                        }
+                    },
+                });
+                if (suspended && transport) {
+                    suspended = false;
+                    if (result.success) {
+                        if (this.onCliSetupVerified) {
+                            await this.onCliSetupVerified(alias, result.probe);
+                        }
+                        else {
+                            await this.reconnect(alias, transport);
+                        }
+                    }
+                    else {
+                        await transport.resumeHost?.(alias);
+                    }
+                }
+                else if (result.success) {
+                    await this.onCliSetupVerified?.(alias, result.probe);
+                }
+                return result;
+            }
+            catch (error) {
+                if (suspended && transport) {
+                    suspended = false;
+                    await transport.resumeHost?.(alias);
+                }
+                throw error;
+            }
         });
     }
     /**
@@ -368,6 +426,9 @@ export class SshConnectionService {
                     success: false,
                     error: 'tasks_running',
                     activeTurnCount: prepared.activeTurnCount,
+                    ...(prepared.activeBackgroundTaskCount !== undefined
+                        ? { activeBackgroundTaskCount: prepared.activeBackgroundTaskCount }
+                        : {}),
                 };
         }
         const stale = changed();

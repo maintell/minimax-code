@@ -1,4 +1,5 @@
 import { buildLocalCronTools } from './local-cron-tools.js';
+import { buildLocalImNotifyTools, } from './local-im-notify-tools.js';
 import { buildLocalAssignmentTools } from './local-assignment-tools.js';
 import { buildLocalSessionCreateTool } from './local-session-create-tool.js';
 import { buildLocalSidebarSectionTools } from './local-section-tools.js';
@@ -7,6 +8,7 @@ import { buildLocalSidebarManageTools, buildLocalSidebarUiTools, } from './local
 import { buildLocalSessionManageTools, buildLocalSessionOpenTool, } from './local-session-manage-tools.js';
 import { buildLocalAppUiTools, buildLocalPluginTools } from './local-app-manage-tools.js';
 import { buildLocalPanelTools } from './local-panel-tools.js';
+import { buildLocalDesktopNotifyTool } from './local-desktop-notify-tool.js';
 import { toRuntimeTool } from '@mavis/agent-core/tools';
 import { LocalAskUserTool } from '../ask-user/local-ask-user.js';
 import { LocalFeatureEnableTool } from '../ask-user/local-feature-enable.js';
@@ -59,6 +61,8 @@ export * from './local-mavis-ptc.js';
 export * from './local-mavis-namespaced-tools.js';
 export * from './local-bunny-space-tools.js';
 export * from './local-mavis-cron-adapter.js';
+export * from './local-im-notify-tools.js';
+export * from './local-desktop-notify-tool.js';
 export * from './local-memory.js';
 export * from './local-code-review.js';
 export * from './local-task-control.js';
@@ -75,6 +79,7 @@ export * from './local-webfetch.js';
 export * from './local-web-search.js';
 export * from './local-website-deploy.js';
 export * from './local-workspace-semantic-search.js';
+export * from '../account-hold.js';
 export * from './matrix-client.js';
 export * from './managed-routing.js';
 export * from './matrix-env.js';
@@ -87,14 +92,18 @@ export * from './subagent-roles.js';
 export * from '../shared/web-search.js';
 export { DEFAULT_BROAD_FILE_EXCLUDES, DEFAULT_SCAN_DIRECTORY_NAMES, isDefaultBroadFileExcluded, isDefaultScanNoisePath, } from '../shared/rg-scan-policy.js';
 export { isSensitiveSearchPath, isSensitiveSearchRoot } from './local-sensitive.js';
+/** grep / glob prune the profile's private directory from any search root containing it. */
+function privateRuntimeSearchOptions(deps) {
+    return deps.dataDir ? { privateRuntimeRoots: [deps.dataDir] } : {};
+}
 export function buildLocalToolRegistry(deps) {
     const tools = [
         toRuntimeTool(new LocalReadTool(deps.workspaceRoot)),
         toRuntimeTool(new LocalWriteTool(deps.workspaceRoot, deps.writeGuardCheckObserver)),
         toRuntimeTool(new LocalEditTool(deps.workspaceRoot)),
         toRuntimeTool(new LocalBashTool(deps.workspaceRoot, deps.bashAdapter, deps.bashEnvPolicy, deps.hostTrashRuntime, deps.sandboxOperationsFactory)),
-        toRuntimeTool(new LocalGrepTool(deps.workspaceRoot)),
-        toRuntimeTool(new LocalGlobTool(deps.workspaceRoot)),
+        toRuntimeTool(new LocalGrepTool(deps.workspaceRoot, privateRuntimeSearchOptions(deps))),
+        toRuntimeTool(new LocalGlobTool(deps.workspaceRoot, privateRuntimeSearchOptions(deps))),
         toRuntimeTool(new LocalTodoWriteTool(deps.todoEventSink)),
     ];
     if (deps.skillReader) {
@@ -139,6 +148,11 @@ export function buildLocalToolRegistry(deps) {
     if (deps.mavisAgentAdapter && deps.appManageAdapter) {
         tools.push(...buildLocalPluginTools(deps.appManageAdapter));
     }
+    // Only a host with a desktop window can raise a system notification, so the
+    // UI-request adapter alone gates it; cloud and UI-less CLI hosts never see it.
+    if (deps.uiRequestAdapter) {
+        tools.push(buildLocalDesktopNotifyTool(deps.uiRequestAdapter));
+    }
     if (deps.mavisAgentAdapter && deps.uiRequestAdapter) {
         tools.push(buildLocalSessionOpenTool(deps.uiRequestAdapter));
         tools.push(...buildLocalSidebarUiTools(deps.uiRequestAdapter));
@@ -150,6 +164,12 @@ export function buildLocalToolRegistry(deps) {
             agentAdapter: deps.mavisAgentAdapter,
             cronAdapter: deps.mavisCronAdapter,
             sessionAdapter: deps.mavisSessionAdapter,
+            workspaceRoot: deps.workspaceRoot,
+        }));
+    }
+    if (deps.imNotifyAdapter) {
+        tools.push(...buildLocalImNotifyTools({
+            adapter: deps.imNotifyAdapter,
             workspaceRoot: deps.workspaceRoot,
         }));
     }
@@ -201,6 +221,7 @@ export function buildLocalToolRegistry(deps) {
 }
 export { CloudSessionReader, CloudSessionReadError, readRemoteMessageResult, remoteMessageBody, } from './cloud-session-reader.js';
 export { RcSessionReader } from './rc-session-reader.js';
+export { buildCanvasPluginTools } from './canvas-plugin-tool.js';
 export { buildLocalCronTools } from './local-cron-tools.js';
 export { buildLocalSidebarSectionTools, sidebarSectionToolDefinitions, } from './local-section-tools.js';
 export { buildLocalSidebarManageTools, buildLocalSidebarUiTools, } from './local-sidebar-manage-tools.js';

@@ -1,6 +1,6 @@
 import { readFile, realpath, stat } from 'node:fs/promises';
 import { basename, extname, isAbsolute, relative, resolve, sep } from 'node:path';
-import { LOCAL_BROWSER_ACTION_NAMES, } from '@mavis/agent-tools/desktop';
+import { LOCAL_BROWSER_ACTION_NAMES, LOCAL_BROWSER_DECLARED_ONLY_ACTIONS, } from '@mavis/agent-tools/desktop';
 const MAX_BROWSER_UPLOAD_FILES = 20;
 const MAX_BROWSER_UPLOAD_TOTAL_BYTES = 512 * 1024 * 1024;
 const MAX_BROWSER_SCRIPT_BYTES = 200 * 1024;
@@ -11,8 +11,9 @@ const LEGACY_BROWSER_ACTIONS = [
     'verify_text',
     'inspect_editable_targets',
 ];
+/** A delegate that declares no capabilities gets every action except provider-specific ones. */
 const DEFAULT_BROWSER_ACTIONS = [
-    ...LOCAL_BROWSER_ACTION_NAMES,
+    ...LOCAL_BROWSER_ACTION_NAMES.filter((action) => !LOCAL_BROWSER_DECLARED_ONLY_ACTIONS.has(action)),
     ...LEGACY_BROWSER_ACTIONS,
 ];
 const MIME_TYPE_BY_EXTENSION = {

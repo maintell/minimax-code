@@ -6,8 +6,10 @@
 import { Buffer } from 'node:buffer';
 import { createHash } from 'node:crypto';
 const DEFAULT_UPLOAD_TIMEOUT_MS = 60_000;
-const MAX_ADAPTIVE_UPLOAD_TIMEOUT_MS = 90_000;
+const SMALL_MEDIA_MAX_ADAPTIVE_TIMEOUT_MS = 90_000;
+const MAX_ADAPTIVE_UPLOAD_TIMEOUT_MS = 10 * 60_000;
 const SLOW_UPLINK_FLOOR_BYTES_PER_SEC = 8 * 1024;
+const LARGE_MEDIA_UPLINK_FLOOR_BYTES_PER_SEC = 96 * 1024;
 const DEFAULT_MAX_CONCURRENCY = 2;
 const DEFAULT_MAX_PASS_DURATION_MS = 90_000;
 const FAST_UPLOAD_RECOVERY_MS = 10_000;
@@ -37,8 +39,7 @@ export function buildMessagesFileApiPatcher(options) {
         ttlSec: Number.isFinite(options.ttlSec) && options.ttlSec >= 0 ? options.ttlSec : 43_200,
         explicitUploadTimeoutMs,
         maxConcurrency: Math.max(1, Math.floor(positiveFiniteNumber(options.maxConcurrency) ?? DEFAULT_MAX_CONCURRENCY)),
-        maxPassDurationMs: positiveFiniteNumber(options.maxPassDurationMs) ??
-            Math.max(explicitUploadTimeoutMs ?? 0, DEFAULT_MAX_PASS_DURATION_MS),
+        explicitMaxPassDurationMs: positiveFiniteNumber(options.maxPassDurationMs),
         endpointHash,
         endpointForLog: redactEndpointForLog(options.uploadEndpoint),
         endpointState: { congested: false, soloTimeoutFailures: 0, cooldownUntilMs: 0 },
@@ -113,6 +114,7 @@ async function uploadUncachedGroups(runtime, groups, applyFileId) {
         groups,
         applyFileId,
         passStartedAtMs: runtime.nowMs(),
+        maxPassDurationMs: resolvePassDurationMs(runtime, groups),
         nextIndex: 0,
         stopFurtherUploads: false,
         uploadedAnyInPass: false,
@@ -144,7 +146,7 @@ function claimNextGroup(runtime, groups, state, workerIndex) {
     // Once congested, only worker 0 continues so the single remaining stream gets full uplink.
     if (workerIndex > 0 && runtime.endpointState.congested)
         return undefined;
-    if (state.nextIndex > 0 && runtime.nowMs() - state.passStartedAtMs >= runtime.maxPassDurationMs) {
+    if (state.nextIndex > 0 && runtime.nowMs() - state.passStartedAtMs >= state.maxPassDurationMs) {
         state.stopFurtherUploads = true;
         return undefined;
     }
@@ -154,7 +156,7 @@ function claimNextGroup(runtime, groups, state, workerIndex) {
 }
 async function executeGroupUpload(runtime, group, state, applyFileId) {
     const startedAtMs = runtime.nowMs();
-    const remainingPassMs = Math.max(1, runtime.maxPassDurationMs - (startedAtMs - state.passStartedAtMs));
+    const remainingPassMs = Math.max(1, state.maxPassDurationMs - (startedAtMs - state.passStartedAtMs));
     const handle = getOrCreateUpload(runtime, group, remainingPassMs);
     try {
         const fileId = await handle.promise;
@@ -261,12 +263,33 @@ async function runTrackedUpload(runtime, group, uploadTimeoutMs) {
         runtime.inFlight.delete(group.cacheKey);
     }
 }
+function estimateDecodedBytes(base64Data) {
+    return Math.floor((base64Data.length * 3) / 4);
+}
 function resolveUploadTimeoutMs(runtime, target) {
     if (runtime.explicitUploadTimeoutMs !== undefined)
         return runtime.explicitUploadTimeoutMs;
-    const estimatedBytes = Math.floor((target.source.data.length * 3) / 4);
-    const adaptiveMs = Math.ceil(estimatedBytes / SLOW_UPLINK_FLOOR_BYTES_PER_SEC) * 1_000;
-    return Math.min(MAX_ADAPTIVE_UPLOAD_TIMEOUT_MS, Math.max(DEFAULT_UPLOAD_TIMEOUT_MS, adaptiveMs));
+    const estimatedBytes = estimateDecodedBytes(target.source.data);
+    const smallMediaAdaptiveMs = Math.min(SMALL_MEDIA_MAX_ADAPTIVE_TIMEOUT_MS, Math.ceil(estimatedBytes / SLOW_UPLINK_FLOOR_BYTES_PER_SEC) * 1_000);
+    const largeMediaAdaptiveMs = DEFAULT_UPLOAD_TIMEOUT_MS +
+        Math.ceil(estimatedBytes / LARGE_MEDIA_UPLINK_FLOOR_BYTES_PER_SEC) * 1_000;
+    return Math.min(MAX_ADAPTIVE_UPLOAD_TIMEOUT_MS, Math.max(DEFAULT_UPLOAD_TIMEOUT_MS, smallMediaAdaptiveMs, largeMediaAdaptiveMs));
+}
+function resolvePassDurationMs(runtime, groups) {
+    if (runtime.explicitMaxPassDurationMs !== undefined)
+        return runtime.explicitMaxPassDurationMs;
+    if (runtime.explicitUploadTimeoutMs !== undefined) {
+        return Math.max(runtime.explicitUploadTimeoutMs, DEFAULT_MAX_PASS_DURATION_MS);
+    }
+    let maxSingleGroupMs = 0;
+    let totalEstimatedBytes = 0;
+    for (const group of groups) {
+        maxSingleGroupMs = Math.max(maxSingleGroupMs, resolveUploadTimeoutMs(runtime, group.representative));
+        totalEstimatedBytes += estimateDecodedBytes(group.representative.source.data);
+    }
+    const batchAdaptiveMs = DEFAULT_UPLOAD_TIMEOUT_MS +
+        Math.ceil(totalEstimatedBytes / LARGE_MEDIA_UPLINK_FLOOR_BYTES_PER_SEC) * 1_000;
+    return Math.min(MAX_ADAPTIVE_UPLOAD_TIMEOUT_MS, Math.max(DEFAULT_MAX_PASS_DURATION_MS, maxSingleGroupMs, batchAdaptiveMs));
 }
 function handleUploadFailure(runtime, target, error) {
     if (runtime.options.signal?.aborted)

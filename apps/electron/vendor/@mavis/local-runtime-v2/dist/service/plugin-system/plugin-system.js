@@ -1,11 +1,13 @@
 import { LOCAL_PLUGIN_MARKETPLACE } from '@mavis/shared';
+import { logger } from '../../infra/logging/logger.js';
 import { PluginSystemError } from './errors.js';
 import { PluginSystemMetrics } from './metrics.js';
 import { PluginCapabilityGenerationRegistry } from './mcp/generation-registry.js';
 import { PluginMcpRuntime } from './mcp/runtime.js';
 import { PluginMiniAppPublicationController } from './plugin/runtime/miniapp/controller.js';
 import { prepareMiniAppTurn } from './plugin/runtime/miniapp/turn-preparation.js';
-import { deferred, assertOfficialMutationScope, revokeOfficialPluginSelection, assertPluginSystemPublicationAttached, capturePluginSystemTurnCapabilities, ignoreFailure, runAfter, scopeKey, resolvePluginRepositoryScope, settleInBackground, toSelector, waitForScopedOperation, } from './plugin-system-helpers.js';
+import { deferred, assertOfficialMutationScope, revokeOfficialPluginSelection, assertPluginSystemPublicationAttached, capturePluginSystemTurnCapabilities, createPluginAccountHoldGate, createInstalledExtensionSource, ignoreFailure, runAfter, scopeKey, resolvePluginRepositoryScope, settleInBackground, toSelector, waitForScopedOperation, } from './plugin-system-helpers.js';
+import { restoreMacAppLinks } from './plugin/local/mac-app-roots.js';
 import { LocalPluginLifecycle } from './plugin/local/local-plugin-lifecycle.js';
 import { createLocalPluginDirectoryWatcher, } from './plugin/runtime/local-directory-watcher.js';
 import { MarketplacePreviewCache, PluginMarketplacePreview, } from './plugin/runtime/marketplace-preview.js';
@@ -15,10 +17,6 @@ import { PluginPackageStorage } from './plugin/runtime/package-storage.js';
 import { materializeOfficialPluginArchive, } from './plugin/package/archive-cache.js';
 import { PluginSnapshotBuilder, normalizedPluginNames, snapshotBuilderPolicy, EMPTY_PLUGIN_SNAPSHOT, withPluginMcpRuntime, withPluginSnapshotRevision, } from './plugin/runtime/snapshot-builder.js';
 import { assertPluginPublicationFence, completePluginPublication, commitPreparedPluginPublication, officialPublicationOptions, preparePluginPublication, recoverDestructivePluginPublication, throwRecoveredDestructivePublicationFailure, preparedPluginPublicationFinalizer, PluginMcpDiscoveryScheduler, rollbackPreparedPluginPublication, sameLocalPluginProjection, } from './publication.js';
-/** Every effective installed extension, whatever its package source. */
-function installedExtensionsOf(snapshot) {
-    return snapshot.extensions;
-}
 export class PluginSystem {
     options;
     builder;
@@ -64,19 +62,16 @@ export class PluginSystem {
     local;
     snapshotListeners = new Set();
     /** Extension modules of the published snapshot's effective Plugins, whatever their source. */
-    installedExtensions = {
-        current: () => installedExtensionsOf(this.snapshot),
-        subscribe: (listener) => {
-            const notify = (snapshot) => listener(installedExtensionsOf(snapshot));
-            this.snapshotListeners.add(notify);
-            return () => {
-                this.snapshotListeners.delete(notify);
-            };
-        },
-    };
+    installedExtensions = createInstalledExtensionSource(() => this.snapshot, this.snapshotListeners);
     forbiddenPluginNames;
+    accountHoldGate;
     constructor(options) {
         this.options = options;
+        this.accountHoldGate = createPluginAccountHoldGate(options, {
+            isDisposed: () => this.disposed,
+            readScope: () => this.readScope(),
+            synchronizeAfterRelease: () => this.synchronizeAfterAccountHoldRelease(),
+        });
         this.forbiddenPluginNames = normalizedPluginNames(options.forbiddenPluginNames);
         this.builder = new PluginSnapshotBuilder(options.mcpNames, snapshotBuilderPolicy(this.forbiddenPluginNames, options));
         this.metrics = new PluginSystemMetrics(options.metrics);
@@ -106,7 +101,8 @@ export class PluginSystem {
             packageStorage: this.packageStorage,
             builder: this.builder,
             isLocalEnabled: (root) => this.options.repository.isLocalPluginEnabled(root),
-            miniAppPermissions: this.options.repository,
+            accountId: () => this.options.authContextGetter()?.realUserID ?? '',
+            miniAppGrants: this.options.repository,
             recordReservations: (snapshot, reservations) => this.snapshotReservations.set(snapshot, reservations),
             initializeStarted: () => this.initializeStarted,
             isDisposed: () => this.disposed,
@@ -253,6 +249,7 @@ export class PluginSystem {
         this.attemptPublication();
     }
     authContextChanged() {
+        this.miniAppPublication.grants.authContextChanged();
         if (this.disposed || !this.initializeStarted)
             return;
         this.captureOfficialScope();
@@ -321,6 +318,21 @@ export class PluginSystem {
             scope,
             ...(reason ? { reason } : {}),
         });
+    }
+    /**
+     * 解封后的官方插件补对账。失败不能静默丢掉：记一条 warn 并把当前登录 scope 交给有界恢复器，
+     * 免得解封瞬间的网络抖动让封控期的官方插件状态永久不同步。
+     */
+    async synchronizeAfterAccountHoldRelease() {
+        try {
+            await this.synchronizeOfficialState(true, 'recovery');
+        }
+        catch (error) {
+            logger.warn({ error_name: error instanceof Error ? error.name : 'unknown' }, 'official plugin catch-up after account hold release failed; scheduling recovery');
+            const scope = this.readScope();
+            if (scope)
+                this.requestOfficialRecovery(scope);
+        }
     }
     requestOfficialRecovery(expectedScope) {
         if (this.disposed ||
@@ -410,6 +422,7 @@ export class PluginSystem {
         if (this.disposed)
             return;
         this.disposed = true;
+        this.accountHoldGate.detach();
         this.miniAppPublication.cancelPendingStarts();
         for (const plugin of this.snapshot.enabledPlugins)
             this.options.onPluginDeactivated?.(plugin.name);
@@ -437,7 +450,9 @@ export class PluginSystem {
         try {
             assertPluginSystemPublicationAttached(Boolean(this.publicationPort));
             this.desiredScopeKey = scopeKey(this.readScope());
+            await ignoreFailure(restoreMacAppLinks(this.packageStorage.links, this.options.repository));
             await this.localDirectoryWatcher.start();
+            this.accountHoldGate.attach();
             this.scheduleCachedRestore(true);
             settleInBackground(this.options.officialReconciler?.pruneUnreferencedCaches?.());
             this.initialization.resolve();
@@ -523,6 +538,8 @@ export class PluginSystem {
         }
     }
     synchronizeOfficialState(forcePublication = false, trigger = forcePublication ? 'manual' : 'startup') {
+        if (this.accountHoldGate.active)
+            return this.accountHoldGate.skipSync(trigger);
         const scope = this.readScope();
         const requestedScopeKey = scopeKey(scope);
         if (this.fullSyncTask) {
@@ -844,9 +861,7 @@ export class PluginSystem {
         if (!this.pendingMiniAppScopeRetirement)
             this.publishedScopeKey = publishedKey;
     }
-    readScope() {
-        return resolvePluginRepositoryScope(this.options);
-    }
+    readScope = () => resolvePluginRepositoryScope(this.options);
     runExclusive(operation) {
         const result = runAfter(this.operationTail, async () => {
             this.captureOfficialScope();

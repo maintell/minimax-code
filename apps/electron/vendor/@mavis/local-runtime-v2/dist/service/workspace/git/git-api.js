@@ -1,6 +1,6 @@
 import { rm } from 'node:fs/promises';
 import { extname, join, resolve } from 'node:path';
-import { git as runGitProcess } from '../operations/git-process.js';
+import { git as runGitProcess, isValidUtf8Bytes, } from '../operations/git-process.js';
 import { resolvePath } from '../files/path-utils.js';
 import { createWorkspaceGitWorktree, listWorkspaceGitWorktrees } from '../operations/worktrees.js';
 import { limitGitChangesFiles } from '../operations/changes.js';
@@ -178,9 +178,9 @@ async function readWorkspaceTextFileFromGitIndex(workspace, filePath) {
         return undefined;
     }
     const result = await git(['show', `:${normalizedPath}`], workspace);
-    if (result.code !== 0)
+    if (result.code !== 0 || !isValidUtf8Bytes(result.stdoutBytes))
         return undefined;
-    if (/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F\uFFFD]/u.test(result.stdout)) {
+    if (/[\u0000-\u0008\u000B\u000E-\u001F\u007F]/u.test(result.stdout)) {
         return undefined;
     }
     return { type: 'text', content: result.stdout };

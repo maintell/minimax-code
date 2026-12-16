@@ -1,32 +1,24 @@
-/**
- * 认证相关 IPC 处理
- */
 import { ipcMain } from "electron";
-import { requiresLocalCredentialReset } from "@mavis/oauth-core";
+import { requiresLocalCredentialReset, AuthLoginCancelledError } from "@mavis/oauth-core";
 import { classifyDesktopLoginError } from "@mavis/shared/desktop-login-diagnostics";
 import { IPC_CHANNELS } from "../config/constants";
 import { windowManager } from "../windows";
 import { resolveSharedOAuthAuthState } from "../windows/initial-auth";
 import { isOffline } from "../modules/connectivity/offline-mode";
 import { logger } from "../utils";
+import { isMainDocumentNavigation } from "../modules/browser/embedded-browser-manager-helpers";
 import { stopLocalRuntime, prepareLocalRuntime } from "../modules/local-runtime";
 import { clearSharedRuntimeProjection, refreshSharedRuntimeProjection } from "../modules/auth/runtime-projection";
 import { pluginAppearanceAccountInitDelay, pluginAppearanceAccountInitFault } from "../modules/plugin-appearance/startup-fault";
 import { clearUserInfo } from "./storage.ipc";
-/**
- * 设置认证 IPC 处理器
- */
 export function setupAuthIPC(options) {
-    // 退出登录
-    // 清除存储、停止本地 runtime 并切换到登录窗口
     ipcMain.handle(IPC_CHANNELS.AUTH_LOGOUT, async () => {
         try {
             await options.sharedAuthSession.logout(true);
             await clearSharedRuntimeProjection();
             clearUserInfo();
-            // 2. 停止本地 runtime 并重置状态（token 已失效，下次登录时重新初始化）
-            await stopLocalRuntime();
-            // 3. 切换到登录窗口（关闭主窗口）
+            // Token 已失效，等下次登录再初始化 Runtime。
+            await stopLocalRuntime({ holdUntilExplicitStart: true });
             await windowManager.switchToLoginWindow();
             return { success: true };
         }
@@ -34,7 +26,6 @@ export function setupAuthIPC(options) {
             return { success: false, error: String(error) };
         }
     });
-    // 检查登录状态
     ipcMain.handle(IPC_CHANNELS.AUTH_CHECK_STATUS, async () => {
         // Test-only (ignored in production builds): hold or fail account initialization (verify G6).
         await pluginAppearanceAccountInitDelay();
@@ -63,13 +54,32 @@ export function setupAuthIPC(options) {
     ipcMain.handle(IPC_CHANNELS.AUTH_LOGIN, async (event) => {
         const startedAtMs = Date.now();
         logger.info('[Auth] Login started');
+        const sender = event?.sender;
+        let senderExited = false;
+        const cancelForSenderExit = () => {
+            if (senderExited)
+                return;
+            senderExited = true;
+            void options.sharedAuthSession.cancelLogin().catch(() => undefined);
+        };
+        const onDidStartNavigation = (...args) => {
+            if (isMainDocumentNavigation(args))
+                cancelForSenderExit();
+        };
         try {
+            if (sender?.isDestroyed?.()) {
+                throw new AuthLoginCancelledError();
+            }
+            sender?.on?.('destroyed', cancelForSenderExit);
+            sender?.on?.('did-start-navigation', onDidStartNavigation);
             await options.sharedAuthSession.login((prompt) => {
+                if (senderExited || sender?.isDestroyed?.())
+                    return;
                 logger.info({
                     msg: '[Auth] Device authorization received',
                     elapsedMs: Date.now() - startedAtMs,
                 });
-                event.sender.send(IPC_CHANNELS.AUTH_DEVICE_AUTHORIZATION, prompt);
+                sender?.send(IPC_CHANNELS.AUTH_DEVICE_AUTHORIZATION, prompt);
             });
             logger.info({ msg: '[Auth] Login succeeded', elapsedMs: Date.now() - startedAtMs });
             return { success: true };
@@ -84,6 +94,10 @@ export function setupAuthIPC(options) {
                 logger.warn({ msg: '[Auth] Login failed', ...entry });
             }
             return { success: false, error: String(error), diagnostics };
+        }
+        finally {
+            sender?.removeListener?.('destroyed', cancelForSenderExit);
+            sender?.removeListener?.('did-start-navigation', onDidStartNavigation);
         }
     });
     ipcMain.handle(IPC_CHANNELS.AUTH_CANCEL_LOGIN, async () => {

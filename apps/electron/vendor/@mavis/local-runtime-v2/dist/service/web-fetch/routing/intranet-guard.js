@@ -6,7 +6,14 @@ const DEFAULT_DNS_CACHE_TTL_MS = 60_000;
  * Reserved names that can only mean this machine or a private network. Matching
  * them needs no DNS round trip, so they stay decidable offline.
  */
-const RESERVED_HOST_SUFFIXES = ['.local', '.internal', '.lan', '.corp', '.home.arpa'];
+const RESERVED_HOST_SUFFIXES = [
+    '.localhost',
+    '.local',
+    '.internal',
+    '.lan',
+    '.corp',
+    '.home.arpa',
+];
 const RESERVED_HOSTS = new Set(['localhost']);
 export class IntranetGuard {
     isLearnedIntranetHost;
@@ -47,7 +54,7 @@ export class IntranetGuard {
         const classification = await this.resolveDnsClassification(host);
         // A resolver failure says nothing lasting about the host (VPN DNS may be
         // reconnecting), so it is decided again on the next fetch.
-        if (classification === 'dns_error')
+        if (classification === 'dns_error' || this.dnsCacheTtlMs <= 0)
             return classification;
         this.dnsCache.set(host, {
             classification,

@@ -6,6 +6,7 @@ import { runCodeMavisRefusalTool } from '../../runner/policy/mavis-moved-refusal
 import { coordinatorHiddenToolRefusalTools, ptcMcpInvokeRefusalTool, } from './ptc-unavailable-tools.js';
 import { createPtcRunCodeTool, } from '../../runner/ptc/run-code-tool.js';
 import { isPtcSaveScriptAllowed, ptcScriptSupport, } from './local-turn-tool-ptc-scripts.js';
+import { getHostCapabilityTarget } from '../host-capability/registry.js';
 export function resolvedTurnCatalog(tools, ptc, options) {
     return ptc
         ? buildPtcCatalog(tools, {
@@ -59,7 +60,20 @@ function buildPtcCatalog(tools, options) {
     const onDemand = splitPtcOnDemandTools(tools);
     logPtcOnDemandTools(input, onDemand);
     const ptcChildren = onDemand.tools.filter(isPtcChildTool);
-    const observable = withPtcChildVariants(rules, ptcChildren, trustedNativeTools);
+    // Binding exposure replaces native objects, including hidden on-demand children.
+    // Trust only wrappers whose admitted target is in this turn's native catalog.
+    const nativeTargets = new Set(trustedNativeTools);
+    const boundNativeTools = [...ptcChildren, ...onDemand.callable].filter((tool) => {
+        const unattributed = onDemand.attributedTargets?.get(tool);
+        if (unattributed !== undefined && nativeTargets.has(unattributed))
+            return true;
+        const target = getHostCapabilityTarget(unattributed ?? tool)?.tool;
+        return target !== undefined && nativeTargets.has(target);
+    });
+    const observable = withPtcChildVariants(rules, ptcChildren, [
+        ...trustedNativeTools,
+        ...boundNativeTools,
+    ]);
     const { childTools, directTools } = withPtcMavisTools(observable.childTools, onDemand.tools.filter(isPtcDirectTool), observable.trustedNativeTools, { coordinator, rules });
     // The save tool is a run_code child like any other, so it is listed with them
     // and gated like one: the `tools` allowlist, `disallowedTools`, the model's

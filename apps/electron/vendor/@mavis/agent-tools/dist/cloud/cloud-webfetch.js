@@ -67,6 +67,7 @@ const WEB_FETCH_MAX_RESPONSE_BYTES = 5 * 1024 * 1024;
 const WEB_FETCH_RPC_TIMEOUT_MS = (60 + 30 + 10) * 1000;
 export const WebFetchToolDef = {
     name: 'web_fetch',
+    executionMode: 'parallel',
     description: 'Fetch URL content. Use `deep` mode only when a prior default fetch failed because of captcha, anti-bot blocking, or empty extracted content.',
     schema: Type.Object({
         url: Type.String({ description: 'URL to fetch.' }),

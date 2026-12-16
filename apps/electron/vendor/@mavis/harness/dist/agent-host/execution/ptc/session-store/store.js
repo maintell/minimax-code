@@ -196,7 +196,6 @@ export class PtcSessionStore {
             return;
         state.records = state.records.filter((record) => turnIds.has(record.turnId));
     }
-    /** Removes the Session's store directory and forgets its index. */
     async deleteSession(sessionId) {
         this.#sessions.delete(sessionId);
         await this.#files.removeSession(sessionId);

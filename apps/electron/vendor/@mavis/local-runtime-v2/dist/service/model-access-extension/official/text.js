@@ -1,4 +1,3 @@
-/** Text readers for delivered statements: strict JSON and package version order. */
 /**
  * Strict JSON reader for remotely delivered statements. JSON.parse keeps the last duplicate key,
  * while the server rejects duplicates; reading the same document differently would let a

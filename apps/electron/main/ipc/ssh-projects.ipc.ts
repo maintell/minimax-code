@@ -30,6 +30,38 @@ import { checkSshWorkspaceAvailability } from "../modules/ssh-runtime/workspace-
 import { sshExecution } from "../modules/ssh-runtime/ssh-execution";
 const logger = getCategoryLogger('archon', 'ssh-projects');
 const perfLogger = getCategoryLogger('main', 'ssh-perf');
+/**
+ * A directory listing reports more failure kinds than a workspace probe does. Everything a
+ * probe could not report before stays `probe_failed`, so project creation behaves as it did.
+ */
+function toWorkspaceProbeStatus(status) {
+    switch (status) {
+        case 'ready':
+            return 'ready';
+        case 'workspace_not_found':
+            return 'workspace_not_found';
+        case 'ssh_not_found':
+            return 'ssh_not_found';
+        case 'auth_failed':
+            return 'auth_failed';
+        case 'host_key_untrusted':
+            return 'host_key_untrusted';
+        case 'unreachable':
+            return 'unreachable';
+        case 'credential_unavailable':
+            return 'credential_unavailable';
+        case 'credential_storage_unavailable':
+            return 'credential_storage_unavailable';
+        case 'command_timeout':
+            return 'command_timeout';
+        case 'channel_invalid':
+            return 'channel_invalid';
+        case 'cancelled':
+            return 'cancelled';
+        default:
+            return 'probe_failed';
+    }
+}
 /** Registers project CRUD and project-scoped Runtime transport boundaries. */
 export function setupSshProjectsIPC(options) {
     // Perf records are opt-out in dev and opt-in elsewhere; installing the sink
@@ -61,10 +93,9 @@ export function setupSshProjectsIPC(options) {
             probeHost: (connection) => registry.ensureHost(connection.alias),
             probeWorkspace: async (connection, path) => {
                 const result = await registry.listDirectories(connection.alias, path);
-                return {
-                    status: result.status,
-                    ...(result.status === 'ready' ? { workspaceDir: result.path } : {}),
-                };
+                if (result.status === 'ready')
+                    return { status: 'ready', workspaceDir: result.path };
+                return { status: toWorkspaceProbeStatus(result.status) };
             },
         }, options.connections);
     const attachmentUploader = options.attachmentUploader ?? new SshAttachmentUploader(repository, options.connections);

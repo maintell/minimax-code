@@ -177,21 +177,26 @@ function finalizeTurn(state, event) {
     const reported = event.turn_status;
     if (reported !== EvalTurnStatus.Completed &&
         reported !== EvalTurnStatus.Failed &&
-        reported !== EvalTurnStatus.Canceled) {
-        throw new SessionClioContradictionError('invalid_turn_status', `terminal for turn ${event.turn_id} reported status ${String(reported)}; a source may only report Completed, Failed or Canceled`);
+        reported !== EvalTurnStatus.Canceled &&
+        reported !== EvalTurnStatus.Unfinished) {
+        throw new SessionClioContradictionError('invalid_turn_status', `terminal for turn ${event.turn_id} reported status ${String(reported)}; a source may only report Completed, Failed, Canceled or Unfinished`);
     }
     const turn = state.turns.find((candidate) => candidate.turn_id === event.turn_id);
     if (turn === undefined) {
         throw new SessionClioContradictionError('unknown_turn', `terminal for turn ${event.turn_id}, which never started`);
     }
     const finalResponse = event.final_response ?? null;
+    const effectiveStatus = event.turn_status === EvalTurnStatus.Completed &&
+        (!finalResponse || finalResponse.trim().length === 0)
+        ? EvalTurnStatus.Unfinished
+        : event.turn_status;
     const finalMessageIds = event.final_message_ids ?? null;
     if (turn.turn_status !== null) {
         const sameMessageIds = turn.final_message_ids === null || finalMessageIds === null
             ? turn.final_message_ids === finalMessageIds
             : turn.final_message_ids.length === finalMessageIds.length &&
                 turn.final_message_ids.every((id, index) => id === finalMessageIds[index]);
-        if (turn.turn_status !== event.turn_status ||
+        if (turn.turn_status !== effectiveStatus ||
             turn.final_response !== finalResponse ||
             !sameMessageIds) {
             throw new SessionClioContradictionError('terminal_conflict', `turn ${event.turn_id} is already finalized with a different outcome`);
@@ -200,7 +205,7 @@ function finalizeTurn(state, event) {
     }
     const finalized = {
         ...turn,
-        turn_status: event.turn_status,
+        turn_status: effectiveStatus,
         final_response: finalResponse,
         final_message_ids: finalMessageIds === null ? null : [...finalMessageIds],
     };

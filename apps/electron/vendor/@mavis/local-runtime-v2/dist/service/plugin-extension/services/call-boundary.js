@@ -10,6 +10,7 @@ const REJECTION_CODES = new Set([
     'PERMISSION_REQUIRED',
     'CANCELLED',
     'MCP_CALL_RATE_LIMITED',
+    'HTTP_FETCH_RATE_LIMITED',
     'GESTURE_QUEUE_FULL',
     'AGENT_CONCURRENCY_LIMIT',
     'COMMAND_UNKNOWN',
@@ -103,6 +104,7 @@ function auditDetailFields(detail) {
         ...(detail.errorKind ? { errorKind: detail.errorKind } : {}),
         ...(detail.mcp ? { mcp: detail.mcp } : {}),
         ...(detail.mcpResult ? { mcpResult: detail.mcpResult } : {}),
+        ...(detail.http ? { http: detail.http } : {}),
     };
 }
 export function auditCode(error) {
@@ -134,6 +136,7 @@ export const loggerAuditSink = {
             ...(entry.reason ? { reason: entry.reason } : {}),
             ...(entry.errorKind ? { error_kind: entry.errorKind } : {}),
             ...mcpLogFields(entry),
+            ...httpLogFields(entry.http),
             outcome: entry.outcome.status,
             outcome_code: entry.outcome.code ?? null,
             outcome_dispatch: entry.outcome.dispatch ?? null,
@@ -168,6 +171,16 @@ function mcpLogFields(entry) {
                 mcp_result_items: entry.mcpResult.content.length,
             }
             : {}),
+    };
+}
+function httpLogFields(http) {
+    if (!http)
+        return {};
+    return {
+        http_method: http.method,
+        http_host: http.host,
+        http_status: http.status ?? null,
+        http_bytes: http.bytes ?? null,
     };
 }
 //# sourceMappingURL=call-boundary.js.map

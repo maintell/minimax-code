@@ -1,6 +1,3 @@
-/**
- * 对话框相关工具函数
- */
 import { BrowserWindow } from "electron";
 import { browserGuestRegistry } from "../modules/browser/browser-guest-registry.js";
 /**
@@ -21,7 +18,6 @@ export async function showDialogWithoutOverlay(parentWindow, dialogFn) {
         return result;
     }
     finally {
-        // 恢复父窗口鼠标交互
         if (!parentWindow.isDestroyed()) {
             parentWindow.setIgnoreMouseEvents(false);
         }
@@ -37,7 +33,6 @@ export function getWindowFromEvent(event) {
         return guestOwner;
     if (event.sender.getType?.() === 'webview')
         return null;
-    // 尝试从 event.sender 获取窗口
     const senderWindow = BrowserWindow.fromWebContents(event.sender);
     if (senderWindow) {
         return senderWindow;
@@ -47,11 +42,9 @@ export function getWindowFromEvent(event) {
     // 但我们可以遍历所有窗口找到包含这个 webContents 的窗口
     const allWindows = BrowserWindow.getAllWindows();
     for (const win of allWindows) {
-        // 检查主窗口的 webContents
         if (win.webContents.id === event.sender.id) {
             return win;
         }
-        // 检查子视图
         const views = win.contentView?.children || [];
         for (const view of views) {
             if ('webContents' in view && view.webContents?.id === event.sender.id) {
@@ -73,7 +66,6 @@ export function getWindowFromEvent(event) {
  * @param getMainWindow 获取主窗口的函数
  */
 export function resolveParentWindow(event, getMainWindow) {
-    // 1. 优先从事件中获取发送方窗口
     const fromEvent = getWindowFromEvent(event);
     if (fromEvent)
         return fromEvent;
@@ -83,6 +75,5 @@ export function resolveParentWindow(event, getMainWindow) {
     const focused = BrowserWindow.getFocusedWindow();
     if (focused && !focused.isDestroyed())
         return focused;
-    // 3. 回退到主窗口
     return getMainWindow();
 }

@@ -261,6 +261,9 @@ export function buildSshCliSetupSpawnSpec(endpoint, target = null, runtimeEnviro
                 'export MCODE_NO_MODIFY_PATH=1',
                 'export MCODE_FORCE_MANAGED_NODE=1',
             ]),
+        ...(runtimeEnvironment.region === 'cn'
+            ? [`export MCODE_DOWNLOAD_MIRROR="\${MCODE_DOWNLOAD_MIRROR:-cn}"`]
+            : []),
         `installer="$(mktemp "\${TMPDIR:-/tmp}/mcode-install.XXXXXX")"`,
         `cleanup() { rm -f "$installer"; }`,
         'trap cleanup EXIT HUP INT TERM',
@@ -542,6 +545,7 @@ export function buildRemoteProbeCommand(configuredMcodePath, requiredRelativePat
         `mcode_path=''`,
         `for candidate in ${candidates}; do if [ -n "$candidate" ] && [ -x "$candidate" ]; then mcode_path="$candidate"; break; fi; done`,
         `printf 'mcode_path=%s\\n' "$mcode_path"`,
+        `mcode_server_channel=''; if [ -f "$mcode_server_dir/install.json" ]; then if grep -Eq '"distTag"[[:space:]]*:[[:space:]]*"preview"' "$mcode_server_dir/install.json" 2>/dev/null; then mcode_server_channel='preview'; elif grep -Eq '"distTag"[[:space:]]*:[[:space:]]*"test"' "$mcode_server_dir/install.json" 2>/dev/null; then mcode_server_channel='test'; elif grep -Eq '"distTag"[[:space:]]*:[[:space:]]*"latest"' "$mcode_server_dir/install.json" 2>/dev/null || grep -Eq '"packageName"[[:space:]]*:[[:space:]]*"@minimax-ai/code"' "$mcode_server_dir/install.json" 2>/dev/null; then mcode_server_channel='official'; fi; fi; printf 'mcode_server_channel=%s\\n' "$mcode_server_channel"`,
         ...(inspectVersion
             ? [
                 `if [ -n "$mcode_path" ]; then mcode_version="$("$mcode_path" --version </dev/null)"; printf 'mcode_version=%s\\n' "$mcode_version"; fi`,

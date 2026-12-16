@@ -341,10 +341,6 @@ function readManifestIcon(value, label = 'icon') {
     return icon;
 }
 function readManifestCategory(category) {
-    // Category id 8 / name "Tools" is retired. Keep old installed packages
-    // readable without exposing the retired category to current projections.
-    if (category === 'Tools')
-        return 'Other';
     if (typeof category !== 'string' ||
         !MARKETPLACE_CATEGORY_NAMES.includes(category)) {
         readerFail('MANIFEST_SCHEMA_INVALID', 'MiniMax Plugin category is invalid');

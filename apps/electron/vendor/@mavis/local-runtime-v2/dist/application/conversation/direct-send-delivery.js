@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import {} from '../../service/session-system/index.js';
+import { reportStartedTurn, } from '../../service/session-system/index.js';
 import {} from '../../service/turn-system/index.js';
 import {} from './workspace-snapshot-gate.js';
 import { activatedSteer, createTaskChildResumePreDelivery, settleTaskChildRound, taskChildConcurrencyRejectionFor, taskChildResumeRejection, taskChildResumeRequestedTurnId, } from './task-child-resume-port.js';
@@ -79,6 +79,7 @@ export class DirectSendDeliveryService {
                 return concurrency;
             return classifyQueuePauseBlock(this.options.queue, input.sessionId, result);
         }
+        reportStartedTurn(input.sessionId, result.turnId);
         binding?.registerCompletion({ turnId: result.turnId, completion: result.completion });
         observeCompletion(result.completion, reservation.complete);
         return {
@@ -158,6 +159,7 @@ export class DirectSendDeliveryService {
             ? await this.options.turns.deliverSideMessage(request, { recordUndelivered: false })
             : await this.options.turns.deliverSideMessage(request);
         const concurrency = await taskChildConcurrencyRejectionFor(this.options.taskChildResume, input.sessionId, result.status === 'rejected' ? result.reason : undefined);
+        reportSideMessageTurn(input.sessionId, result);
         await settleTaskChildRound(binding, {
             activated: activatedSideMessage(result),
             instead: result.status,
@@ -202,8 +204,11 @@ export class DirectSendDeliveryService {
             }),
         });
         const concurrency = await taskChildConcurrencyRejectionFor(this.options.taskChildResume, input.sessionId, result.delivered ? undefined : result.reason);
+        const activated = activatedSteer(result);
+        if (activated)
+            reportStartedTurn(input.sessionId, activated.turnId);
         await settleTaskChildRound(binding, {
-            activated: activatedSteer(result),
+            activated,
             instead: result.delivered ? result.mode : 'undelivered',
         });
         if (concurrency) {
@@ -257,6 +262,17 @@ export class DirectSendDeliveryService {
             this.pendingQueuePauseCleanups.delete(cleanupKey);
         }
     }
+}
+/**
+ * The Turn a composer steer started on an idle Session, or was queued to run as after it lost the
+ * race (event-driven spec 8.2). A repeat of a send already queued was reported by the first one.
+ */
+function reportSideMessageTurn(sessionId, result) {
+    const activated = activatedSideMessage(result);
+    if (activated)
+        reportStartedTurn(sessionId, activated.turnId);
+    if (result.status === 'queued' && result.race !== 'already-queued')
+        reportStartedTurn(sessionId, result.turnId);
 }
 function activatedSideMessage(result) {
     if (result.status !== 'delivered')

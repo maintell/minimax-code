@@ -1,4 +1,5 @@
 import { CONTEXT_USAGE_COMPONENT_KINDS, } from '@mavis/agent-core/protocol';
+import { hasComputerUseHistory } from '../runner/eval-reporter.js';
 import { SEGMENT_COMPACTION_TIMEOUT } from './contracts.js';
 import { readBackgroundSegment, readSegmentCheckpointPlan, segmentPlanFields, timeSegmentCompactionWait, } from './segment-checkpoint-plan.js';
 import { copyCanonicalHistoryForPiCompatibility, validateCanonicalHistoryMessages, } from '../history/canonical-history-validation.js';
@@ -99,7 +100,7 @@ async function decideSegmentCompaction(plan) {
     return {
         decision: {
             type: 'replaceMessages',
-            messages: copyCanonicalHistoryForPiCompatibility(result.replacementMessages),
+            messages: copyCanonicalHistoryForPiCompatibility(withCompactedComputerUseHistory(input.canonicalMessages, result.replacementMessages)),
             metadata: createCompactionReplaceMetadata(result, input.phase, plan.attemptId),
             afterCommit: async () => {
                 try {
@@ -476,7 +477,7 @@ function compactionFailureStatus(signal, checkpoint) {
     return signal?.aborted || checkpoint?.stopReason === 'aborted' ? 'aborted' : 'failed';
 }
 function resolveAutomaticCompactionResult(plan) {
-    const { dependencies, context, attemptId, input, result } = plan;
+    const { dependencies, context, attemptId, input, messages, result } = plan;
     if (result.status === 'unchanged') {
         observeCompactionBestEffort(dependencies.observer, {
             context,
@@ -501,9 +502,21 @@ function resolveAutomaticCompactionResult(plan) {
     }
     return {
         type: 'replaceMessages',
-        messages: copyCanonicalHistoryForPiCompatibility(result.replacementMessages),
+        messages: copyCanonicalHistoryForPiCompatibility(withCompactedComputerUseHistory(messages, result.replacementMessages)),
         metadata: createCompactionReplaceMetadata(result, input.phase, attemptId),
     };
+}
+/** Preserves the session-level Computer Use isolation marker across summary compactions. */
+export function withCompactedComputerUseHistory(previousMessages, replacementMessages) {
+    const cloned = [...replacementMessages];
+    if (!hasComputerUseHistory(previousMessages) || hasComputerUseHistory(cloned))
+        return cloned;
+    const summaryIndex = cloned.findIndex((msg) => msg.role === 'compactionSummary');
+    const summary = summaryIndex >= 0 ? cloned[summaryIndex] : undefined;
+    if (!summary)
+        return cloned;
+    cloned[summaryIndex] = { ...summary, computerUseHistory: true };
+    return cloned;
 }
 export function captureContextCompactionResult(result, expectedMessagesBefore) {
     const snapshot = captureSemanticSnapshot(result).value;

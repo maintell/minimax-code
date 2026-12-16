@@ -89,7 +89,7 @@ export function resolveGrepTarget(workspaceRoot, inputPath) {
  * default `kill()` is used without escalation.
  */
 export function runRg(args, cwd, opts = {}) {
-    const { signal, binary, timeoutMs, killGraceMs, maxStdoutBytes, stdoutLineRegex, maxStdoutLines, stdoutRecordSeparator, maxStdoutRecords, } = opts;
+    const { signal, binary, timeoutMs, killGraceMs, maxStdoutBytes, stdoutLineRegex, maxStdoutLines, stdoutRecordSeparator, stdoutRecordFilter, maxStdoutRecords, } = opts;
     const stdoutCap = maxStdoutBytes ?? MAX_RG_STDOUT_BYTES;
     return new Promise((resolvePromise, reject) => {
         if (signal?.aborted) {
@@ -161,8 +161,9 @@ export function runRg(args, cwd, opts = {}) {
             if (stdoutRecordSeparator) {
                 const complete = `${stdoutRecordRemainder}${text}`.split(stdoutRecordSeparator);
                 stdoutRecordRemainder = complete.pop() ?? '';
-                const remainingRecords = maxStdoutRecords === undefined ? complete.length : maxStdoutRecords - stdoutRecords;
-                const selected = complete.slice(0, Math.max(0, remainingRecords));
+                const matched = stdoutRecordFilter ? complete.filter(stdoutRecordFilter) : complete;
+                const remainingRecords = maxStdoutRecords === undefined ? matched.length : maxStdoutRecords - stdoutRecords;
+                const selected = matched.slice(0, Math.max(0, remainingRecords));
                 if (selected.length > 0) {
                     appendStdout(`${selected.join(stdoutRecordSeparator)}${stdoutRecordSeparator}`);
                     stdoutRecords += selected.length;
@@ -229,7 +230,22 @@ export function runRg(args, cwd, opts = {}) {
             if (!stdoutTruncated)
                 handleStdoutText(stdoutDecoder.end());
             if (!stdoutTruncated && stdoutRecordSeparator && stdoutRecordRemainder.length > 0) {
-                appendStdout(stdoutRecordRemainder, false);
+                if (!stdoutRecordFilter || stdoutRecordFilter(stdoutRecordRemainder)) {
+                    if (maxStdoutRecords !== undefined && stdoutRecords + 1 >= maxStdoutRecords) {
+                        if (stdoutRecords < maxStdoutRecords) {
+                            appendStdout(stdoutRecordRemainder, false);
+                            stdoutRecords += 1;
+                        }
+                        if (stdoutRecords >= maxStdoutRecords) {
+                            stdoutLimitReached = true;
+                            stdoutTruncated = true;
+                        }
+                    }
+                    else {
+                        appendStdout(stdoutRecordRemainder, false);
+                        stdoutRecords += 1;
+                    }
+                }
             }
             else if (!stdoutTruncated && stdoutLineRegex && stdoutRemainder.length > 0) {
                 if (stdoutLineRegex.test(normalizePathLine(stdoutRemainder))) {

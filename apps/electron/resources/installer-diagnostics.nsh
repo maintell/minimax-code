@@ -69,4 +69,9 @@
       !insertmacro customInstallerFunctions
     !endif
   !endif
+  !ifndef BUILD_UNINSTALLER
+    !ifmacrodef customOldUninstallFunctions
+      !insertmacro customOldUninstallFunctions
+    !endif
+  !endif
 !macroend

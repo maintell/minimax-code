@@ -1,14 +1,8 @@
-/**
- * File Tools IPC 处理器
- */
 import { ipcMain, app } from "electron";
 import { stageAttachment } from "../modules/file/stage-attachment";
 import { saveWorkbook } from "../modules/file/save-workbook.js";
 import { IPC_CHANNELS } from "../config/constants";
 import { readFileCommand, writeFileCommand, editFileCommand, multiEditFileCommand, globSearchCommand, grepSearchCommand, listDirectoryCommand, statFileCommand, deleteFileCommand, moveFileCommand, copyFileCommand, downloadFileCommand, uploadFileCommand, trashFileCommand, chmodFileCommand } from "../modules/file";
-/**
- * 设置 File Tools IPC 处理器
- */
 export function setupFileIPC() {
     ipcMain.handle(IPC_CHANNELS.FILE_STAGE_ATTACHMENT, async (_, fileName, bytes) => {
         return stageAttachment(app.getPath('userData'), fileName, bytes);

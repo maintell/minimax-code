@@ -61,6 +61,26 @@ export function isServiceStartTimeout(error) {
     const code = error?.code;
     return code === 'app_server_initialize_timeout' || code === 'host_connection_timeout';
 }
+/**
+ * `remote_mcode_start_failed` is `classifySshFailure`'s catch-all fallback. Deterministic
+ * permission/dependency failures still require immediate user action, while unrecognized
+ * startup failures share the bounded 3-attempt retry budget instead of halting on attempt 1.
+ */
+export function isRetryableUnknownStartFailure(error) {
+    if (!error || typeof error !== 'object')
+        return false;
+    const record = error;
+    if (record.code !== 'remote_mcode_start_failed')
+        return false;
+    const reason = record.details?.reason;
+    return reason !== 'permission' && reason !== 'dependency';
+}
+/** Whether a wake (`resume`) or network recovery (`online`) hint may re-probe this `action_required` error. */
+export function isWakeRetryableActionRequired(error) {
+    if (!error)
+        return false;
+    return isRetryableUnknownStartFailure(error) || isServiceStartTimeout(error);
+}
 export function classifyHostRecoveryError(error, unknownFailures = 1, serviceStartTimeouts = 0) {
     const record = typeof error === 'object' && error !== null ? error : {};
     const code = 'code' in record && typeof record.code === 'string'
@@ -72,9 +92,11 @@ export function classifyHostRecoveryError(error, unknownFailures = 1, serviceSta
         ? record.message
         : 'The SSH connection failed for an unknown reason.';
     const stuck = serviceStartTimeouts >= SERVICE_START_TIMEOUTS_BEFORE_ACTION;
+    const retryableUnknownStart = isRetryableUnknownStartFailure(error);
     const disposition = STOPPED_CODES.has(code)
         ? 'stopped'
-        : ACTION_REQUIRED_CODES.has(code) || (stuck && isServiceStartTimeout(error))
+        : (ACTION_REQUIRED_CODES.has(code) && !retryableUnknownStart) ||
+            (stuck && isServiceStartTimeout(error))
             ? 'action_required'
             : RETRYABLE_CODES.has(code) || unknownFailures < 3
                 ? 'retry'
@@ -89,6 +111,8 @@ export function classifyHostRecoveryError(error, unknownFailures = 1, serviceSta
     };
 }
 export function isUnknownHostRecoveryError(error) {
+    if (isRetryableUnknownStartFailure(error))
+        return true;
     const { code } = classifyHostRecoveryError(error);
     return !RETRYABLE_CODES.has(code) && !ACTION_REQUIRED_CODES.has(code) && !STOPPED_CODES.has(code);
 }

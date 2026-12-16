@@ -742,6 +742,34 @@ npm_root_for() {
   "$NPM_EXECUTABLE" root --global --prefix "$1"
 }
 
+prefix_modules_root() {
+  local prefix="$1" candidate npm_root=''
+  for candidate in "$prefix/lib/node_modules" "$prefix/lib64/node_modules" "$prefix/node_modules"; do
+    if [[ -d "$candidate/$MCODE_PACKAGE_NAME" ]]; then
+      printf '%s' "$candidate"
+      return 0
+    fi
+  done
+  if [[ -n "${NPM_EXECUTABLE:-}" ]]; then
+    npm_root="$(npm_root_for "$prefix" 2>/dev/null || true)"
+    if [[ -n "$npm_root" && -d "$npm_root/$MCODE_PACKAGE_NAME" ]]; then
+      printf '%s' "$npm_root"
+      return 0
+    fi
+  fi
+  for candidate in "$prefix/lib/node_modules" "$prefix/lib64/node_modules" "$prefix/node_modules" "$npm_root"; do
+    if [[ -n "$candidate" && -d "$candidate" ]]; then
+      printf '%s' "$candidate"
+      return 0
+    fi
+  done
+  printf '%s' "${npm_root:-$prefix/lib/node_modules}"
+}
+
+prefix_package_root() {
+  printf '%s/%s' "$(prefix_modules_root "$1")" "$MCODE_PACKAGE_NAME"
+}
+
 assert_no_legacy_install() {
   local root
   root="$(npm_root_for "$MCODE_INSTALL_DIR")"
@@ -769,8 +797,8 @@ read_installed_version() {
     release="$(tr -d '\r\n' <"$MCODE_INSTALL_DIR/current")"
   fi
   case "$release" in
-    ''|*[!0-9A-Za-z._-]*) manifest="$MCODE_INSTALL_DIR/lib/node_modules/@minimax/code/package.json" ;;
-    *) manifest="$MCODE_INSTALL_DIR/releases/$release/lib/node_modules/@minimax/code/package.json" ;;
+    ''|*[!0-9A-Za-z._-]*) manifest="$(prefix_package_root "$MCODE_INSTALL_DIR")/package.json" ;;
+    *) manifest="$(prefix_package_root "$MCODE_INSTALL_DIR/releases/$release")/package.json" ;;
   esac
   [[ -f "$manifest" ]] || return 1
   "$NODE_EXECUTABLE" -e '
@@ -822,16 +850,19 @@ legacy_receipt_is_healthy() {
 }
 
 verify_native_sqlite() {
-  local prefix="$1" node="$2"
+  local prefix="$1" node="$2" manifest
+  manifest="$(prefix_package_root "$prefix")/package.json"
+  [[ -f "$manifest" ]] || return 1
   "$node" --input-type=module --eval '
+    import { realpathSync } from "node:fs";
     import { createRequire } from "node:module";
-    const require = createRequire(process.argv[1]);
+    const require = createRequire(realpathSync(process.argv[1]));
     const Database = require("better-sqlite3");
     const database = new Database(":memory:");
     try {
       if (database.prepare("SELECT 1 AS value").get()?.value !== 1) process.exitCode = 1;
     } finally { database.close(); }
-  ' "$prefix/lib/node_modules/@minimax/code/package.json"
+  ' "$manifest"
 }
 
 read_installed_node() {
@@ -873,7 +904,7 @@ installed_toolchain_is_managed() {
 
 legacy_installation_is_healthy() {
   local launcher="$MCODE_INSTALL_DIR/bin/mcode" native_binding actual_version installed_node
-  native_binding="$MCODE_INSTALL_DIR/lib/node_modules/@minimax/code/node_modules/better-sqlite3/build/Release/better_sqlite3.node"
+  native_binding="$(prefix_package_root "$MCODE_INSTALL_DIR")/node_modules/better-sqlite3/build/Release/better_sqlite3.node"
   INSTALLED_VERSION="$(read_installed_version 2>/dev/null || true)"
   [[ -n "$INSTALLED_VERSION" && -x "$launcher" && -f "$native_binding" ]] || return 1
   actual_version="$("$NODE_EXECUTABLE" "$launcher" --version 2>/dev/null || true)"
@@ -891,7 +922,7 @@ installation_is_healthy() {
     release="$(tr -d '\r\n' <"$MCODE_INSTALL_DIR/current")"
   fi
   case "$release" in ''|*[!0-9A-Za-z._-]*) return 1 ;; esac
-  native_binding="$MCODE_INSTALL_DIR/releases/$release/lib/node_modules/@minimax/code/node_modules/better-sqlite3/build/Release/better_sqlite3.node"
+  native_binding="$(prefix_package_root "$MCODE_INSTALL_DIR/releases/$release")/node_modules/better-sqlite3/build/Release/better_sqlite3.node"
   [[ -n "$INSTALLED_VERSION" && -x "$mcode_bin" && -x "$mcode_tools_bin" && -f "$native_binding" ]] || return 1
   actual_version="$("$mcode_bin" --version 2>/dev/null || true)"
   [[ "$actual_version" == "$INSTALLED_VERSION" ]] || return 1
@@ -943,7 +974,8 @@ rebind_installed_version_with_managed_node() {
 }
 
 classify_install_action() {
-  local comparison current_manifest="$MCODE_INSTALL_DIR/lib/node_modules/@minimax/code/package.json"
+  local comparison current_manifest
+  current_manifest="$(prefix_package_root "$MCODE_INSTALL_DIR")/package.json"
   local current_launcher="$MCODE_INSTALL_DIR/bin/mcode" current_receipt="$MCODE_INSTALL_DIR/install.json"
   if installation_is_healthy; then
     comparison="$(compare_versions "$INSTALLED_VERSION" "$MCODE_PACKAGE_VERSION")"
@@ -1045,7 +1077,7 @@ npm_install_exact_version() {
 install_internal_native_sqlite() {
   local prefix="$1" package_root sqlite_root sqlite_version abi asset_name work packed attempt
   local manifest expected status=0 expected_sha expected_size archive entries
-  package_root="$prefix/lib/node_modules/$MCODE_PACKAGE_NAME"
+  package_root="$(prefix_package_root "$prefix")"
   sqlite_root="$package_root/node_modules/better-sqlite3"
   sqlite_version="$("$NODE_EXECUTABLE" -e '
     const path = require("node:path");
@@ -1174,7 +1206,7 @@ verify_prefix_installation() {
     const [file, version] = process.argv.slice(1);
     const manifest = JSON.parse(fs.readFileSync(file, "utf8"));
     if (manifest.name !== "@minimax/code" || manifest.version !== version) process.exit(1);
-  ' "$prefix/lib/node_modules/@minimax/code/package.json" "$MCODE_PACKAGE_VERSION" || return 1
+  ' "$(prefix_package_root "$prefix")/package.json" "$MCODE_PACKAGE_VERSION" || return 1
   verify_native_sqlite "$prefix" "$NODE_EXECUTABLE" || return 1
   "$NODE_EXECUTABLE" "$mcode_bin" app-server daemon --help | grep -q -- '--auth-mode'
 }
@@ -1210,12 +1242,12 @@ activate_staged_install() {
 }
 
 write_versioned_launchers() {
-  local release_prefix="$1"
+  local release_prefix="$1" manifest_file
+  manifest_file="$(prefix_package_root "$release_prefix")/package.json"
   "$NODE_EXECUTABLE" -e '
     const fs = require("node:fs");
     const path = require("node:path");
-    const [prefix, node, packageName] = process.argv.slice(1);
-    const manifestFile = path.join(prefix, "lib", "node_modules", ...packageName.split("/"), "package.json");
+    const [prefix, node, manifestFile] = process.argv.slice(1);
     const manifest = JSON.parse(fs.readFileSync(manifestFile, "utf8"));
     const commands = [
       ["mcode", manifest.bin?.mcode, ".mcode-launcher"],
@@ -1231,7 +1263,7 @@ write_versioned_launchers() {
       const relative = relativeEntry.replaceAll("\\", "/").replaceAll("\"", "\\\"").replaceAll("$", "\\$").replaceAll("`", "\\`");
       fs.writeFileSync(path.join(prefix, launcher), `#!/bin/sh\nset -eu\nroot=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)\nnode=${quote(node)}\nif [ ! -x "$node" ]; then\n  printf "%s\\n" "MCode: Node runtime is missing: $node" "MCode: a system upgrade such as brew upgrade may have removed it." "MCode: re-run the MCode installer to repair this installation." >&2\n  exit 127\nfi\nexec "$node" "$root/${relative}" "$@"\n`, { mode: 0o700 });
     }
-  ' "$release_prefix" "$NODE_EXECUTABLE" "$MCODE_PACKAGE_NAME"
+  ' "$release_prefix" "$NODE_EXECUTABLE" "$manifest_file"
 }
 
 stable_launchers_are_valid() {

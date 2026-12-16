@@ -1,4 +1,3 @@
-import { createTaskSuggestionCapability } from './suggestions/index.js';
 import { SessionTitleReviewService, } from './sessions/title/session-title-review-service.js';
 import path, { join } from 'node:path';
 import { deleteLegacyDaemonSessionMessages } from '../../infra/legacy-db/cleanup.js';
@@ -45,6 +44,7 @@ import { createSubagentExecutionEvents, } from './session-send/subagent-executio
 import { RootSessionInvariantService, } from './sessions/root/root-invariant-service.js';
 import { SessionTitleService, } from './sessions/index.js';
 import { SessionStreamService } from './stream/session-stream-service.js';
+import { createSessionStreamProjection } from './stream/projection-writer.js';
 import { createSessionUsageRepository } from './usage/repo/drizzle.js';
 import { recordCommittedPiUsage } from './usage/pi-usage.js';
 import { SessionUsageService } from './usage/service.js';
@@ -184,7 +184,7 @@ export function initializeSessionSystem(options) {
         stream,
         ...createSessionDirectoryOwners(historyLocations, sessions),
     });
-    const { agentProjection, conversationActions } = createAgentCapabilities({
+    const { agentProjection, conversationActions, streamProjection } = createAgentCapabilities({
         options,
         sessions,
         messages,
@@ -265,8 +265,9 @@ export function initializeSessionSystem(options) {
         reporting,
         llmCalls,
         agentProjection,
+        /** The stream projection's writer, which a capability owner may wrap (event-driven 6.4). */
+        streamProjection: { wrap: streamProjection.wrap },
         queryCollapse: { state: queryCollapseState },
-        taskSuggestions: createTaskSuggestionCapability(options.db, nowMs),
         ready: createSessionSystemReadyHandler(options, queryCollapseState),
         storageRetentionPolicies,
         close: createSessionSystemCloser([titles, titleReviews], stream, artifactCatalog, coordinatorOwnership.roster),
@@ -532,6 +533,7 @@ function createAgentCapabilities(input) {
         operations: input.operations,
         availability: input.conversationMutationState,
     });
+    const streamProjection = createSessionStreamProjection(input.stream);
     const agentProjection = createSessionSystemAgentProjection({
         subagentExecutions: createSubagentExecutionEvents({
             sessions: input.sessions,
@@ -543,6 +545,7 @@ function createAgentCapabilities(input) {
         sessions: input.sessions,
         messages: input.messages,
         stream: input.stream,
+        projectionStream: streamProjection.writer,
         conversationActions,
         conversationFacts: input.options.conversationFacts,
         ...createQueryCollapseAgentProjectionOptions(input.queryCollapseState, input.messages, input.stream),
@@ -556,7 +559,7 @@ function createAgentCapabilities(input) {
             : {}),
         nowMs: input.nowMs,
     });
-    return { agentProjection, conversationActions };
+    return { agentProjection, conversationActions, streamProjection };
 }
 function composeCompactionFactSink(reports, downstream) {
     return {

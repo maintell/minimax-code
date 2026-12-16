@@ -5,7 +5,9 @@ import { ExtensionServiceError } from '../../errors.js';
 import { activationIdOf, HostInvocationTable } from '../../host/invocation-table.js';
 import { ExtensionCommandService } from '../../services/command.service.js';
 import { parseAgentSpawnSpec } from '../../sdk/agent-request.js';
+import { readHttpFetchRequest } from '../../sdk/http-request.js';
 import { validate } from '../../sdk/model-request.js';
+import { nonNegativeCount } from '../../sdk/model-usage.js';
 import { validateSuggestionText } from '../../sdk/prompt-suggestion.js';
 import { answerFields } from '../../sdk/observe-answer.js';
 import { ExtensionHost } from '../../host/host.js';
@@ -21,6 +23,7 @@ const MOD_CALLS = [
     'agent.list',
     'model.complete',
     'mcp.call',
+    'http.fetch',
     'store.get',
     'store.set',
     'store.delete',
@@ -60,8 +63,8 @@ const DEFAULT_SPAWN_RECEIPT = { agentId: 'agent-1', model: 'test/model' };
 const DEFAULT_USAGE = { startedAt: 0, context: { window: 200_000 }, rateLimits: [] };
 /**
  * `/testing` driver: one real ExtensionHost per mounted site, its realms in the test Worker's own
- * thread, `ctx` services replaced by in-memory fakes and the injected `mcp`, and a fake clock by
- * default.
+ * thread, `ctx` services replaced by in-memory fakes and the injected `mcp` and `http`, and a fake
+ * clock by default.
  */
 export function createTestingDriver(input) {
     return {
@@ -182,7 +185,8 @@ async function mountSite(module, sites, mountSpec) {
             slot !== spec.slot &&
             isAbovePromptSlot(spec.slot) &&
             isAbovePromptSlot(slot);
-        if (bandPair || ((slot === undefined || slot === spec.slot) && (key === undefined || key === spec.key))) {
+        if (bandPair ||
+            ((slot === undefined || slot === spec.slot) && (key === undefined || key === spec.key))) {
             scheduleRender();
         }
     };
@@ -417,13 +421,12 @@ class FakeServices {
         return JSON.parse(JSON.stringify((await this.spec.agent?.list?.()) ?? []));
     }
     async call(pluginId, method, args) {
-        const [first, second, third] = args;
+        const [first, second] = args;
         if (method.startsWith('agent.'))
             return this.agentCall(pluginId, method, first);
-        if (method === 'model.complete')
-            return this.model(first);
-        if (method === 'mcp.call')
-            return this.mcp(String(first), String(second), third);
+        const answer = this.handled(method, args);
+        if (answer)
+            return answer;
         const read = this.read(method);
         if (read !== undefined)
             return read;
@@ -439,6 +442,17 @@ class FakeServices {
         if (effect.type === 'prompt.fill')
             return this.fill(effect);
         this.effects.push(effect);
+        return undefined;
+    }
+    /** The calls `mount`'s `model`, `mcp` and `http` answer; `undefined` for any other method. */
+    handled(method, args) {
+        const [first, second, third] = args;
+        if (method === 'model.complete')
+            return this.model(first);
+        if (method === 'mcp.call')
+            return this.mcp(String(first), String(second), third);
+        if (method === 'http.fetch')
+            return this.http(first, second);
         return undefined;
     }
     /** Like the renderer: a `replace` over a non-empty stand-in draft writes nothing. */
@@ -470,6 +484,21 @@ class FakeServices {
             throw new Error(`ctx.mcp.call(${server}, ${tool}): pass mount({ mcp }) to answer it`);
         return JSON.parse(JSON.stringify(await handler(server, tool, args ?? undefined)));
     }
+    /** Never sends: the same argument check as the host's service, then the test's own answer. */
+    async http(url, init) {
+        const { host, ...request } = readHttpFetchRequest(url, init);
+        const handler = this.spec.http;
+        if (!handler)
+            throw new Error(`ctx.http.fetch(${host}): pass mount({ http }) to answer it`);
+        const { status = 200, headers = {}, text = '' } = await handler(request);
+        const response = {
+            status,
+            ok: status >= 200 && status < 300,
+            headers: lowerCaseNames(headers),
+            text,
+        };
+        return JSON.parse(JSON.stringify(response));
+    }
     async spawnAgent(pluginId, raw) {
         parseAgentSpawnSpec(raw ?? null);
         const spec = JSON.parse(JSON.stringify(raw));
@@ -496,7 +525,18 @@ class FakeServices {
                 ...(validated.timeoutMs === undefined ? {} : { timeoutMs: validated.timeoutMs }),
             })
             : { isAnswered: false, reason: 'model-unavailable' };
-        return JSON.parse(JSON.stringify(reply));
+        const normalized = reply.usage
+            ? {
+                ...reply,
+                usage: {
+                    inputTokens: nonNegativeCount(reply.usage.inputTokens),
+                    outputTokens: nonNegativeCount(reply.usage.outputTokens),
+                    cacheReadTokens: nonNegativeCount(reply.usage.cacheReadTokens),
+                    cacheWriteTokens: nonNegativeCount(reply.usage.cacheWriteTokens),
+                },
+            }
+            : reply;
+        return JSON.parse(JSON.stringify(normalized));
     }
     notify(pluginId, key, value) {
         for (const listener of this.listeners.get(pluginId) ?? [])
@@ -554,6 +594,20 @@ function argField(value, name) {
     return typeof value === 'object' && value !== null && !Array.isArray(value)
         ? value[name]
         : undefined;
+}
+/**
+ * As `Headers` and the host's `responseHeaders`: lower-case names; values of one name joined in order,
+ * `set-cookie` with `\n`, any other with `, `.
+ */
+function lowerCaseNames(headers) {
+    const read = new Map();
+    for (const [name, value] of Object.entries(headers)) {
+        const key = name.toLowerCase();
+        const earlier = read.get(key);
+        const sep = key === 'set-cookie' ? '\n' : ', ';
+        read.set(key, earlier === undefined ? value : `${earlier}${sep}${value}`);
+    }
+    return Object.fromEntries(read);
 }
 /** Fake time shared by the host (deadlines, handle TTL) and the realm's `ctx.clock` timers. */
 class TestClock {

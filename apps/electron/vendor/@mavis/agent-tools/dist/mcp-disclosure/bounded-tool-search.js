@@ -168,10 +168,14 @@ export function createBoundedToolSearchTool(index, opts) {
             // notes, exceeds the budget; only then is it named `oversized` (later ones are left
             // for the next page). Such a page may exceed the budget by its notes and the
             // `not_found`/`already_available` lists, which the 512-character query bounds.
+            const decorateHit = (match) => {
+                const dataType = opts.ptc ? opts.ptcDataTypes?.[match.name] : undefined;
+                return dataType ? { ...match, ptc_data_type: dataType } : match;
+            };
             const aloneBytes = (match) => Buffer.byteLength(JSON.stringify({ hits: [match], total: matches.length, returned: 1 }), 'utf8');
             let consumed = Math.min(offset, matches.length);
             while (consumed < pageEnd) {
-                const match = matches[consumed];
+                const match = decorateHit(matches[consumed]);
                 hits.push(match);
                 if (Buffer.byteLength(serialize(consumed + 1), 'utf8') > budget) {
                     hits.pop();

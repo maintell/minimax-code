@@ -86,7 +86,10 @@ export function projectToolResultForWire(value, toolName, inlineBytes) {
     const truncated = truncateToolResult(slimmed, inlineBytes);
     if (truncated === undefined)
         return { value: slimmed };
-    return { value: truncated, originalBytes: serializedBytes(value) };
+    const originalBytes = slimmed === value && truncated.slimmedBytes !== undefined
+        ? truncated.slimmedBytes
+        : serializedBytes(value);
+    return { value: truncated.value, originalBytes };
 }
 /**
  * Applies {@link projectToolResultForWire} to every result field of a
@@ -202,15 +205,19 @@ function stripMessageRawJson(message) {
 function truncateToolResult(value, inlineBytes) {
     const keep = Math.floor(inlineBytes / 2);
     if (typeof value === 'string') {
-        if (Buffer.byteLength(value, 'utf8') <= inlineBytes)
+        const slimmedBytes = Buffer.byteLength(value, 'utf8');
+        if (slimmedBytes <= inlineBytes)
             return undefined;
-        return truncateSerializedResult(value, keep);
+        const truncated = truncateSerializedResult(value, keep);
+        return truncated === undefined ? undefined : { value: truncated, slimmedBytes };
     }
     if (!isRecord(value))
         return undefined;
-    if (Buffer.byteLength(JSON.stringify(value), 'utf8') <= inlineBytes)
+    const slimmedBytes = Buffer.byteLength(JSON.stringify(value), 'utf8');
+    if (slimmedBytes <= inlineBytes)
         return undefined;
-    return truncateContentText(value, keep);
+    const truncated = truncateContentText(value, keep);
+    return truncated === undefined ? undefined : { value: truncated, slimmedBytes };
 }
 function truncateSerializedResult(value, keep) {
     const parsed = parseJson(value);

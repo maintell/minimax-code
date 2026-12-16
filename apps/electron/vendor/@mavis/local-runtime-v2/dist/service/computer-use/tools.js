@@ -1,14 +1,16 @@
 import { setTimeout as sleep } from 'node:timers/promises';
 import { attachProgrammaticErrorData, defineRuntimeTool, repairRuntimeToolInput, withProgrammaticResult, } from '@mavis/agent-core/tools';
 import { Type } from '@sinclair/typebox';
+import { createComputerBatchTool, KEY_REPEAT_PROPERTY } from './batch-tool.js';
 import { isBackgroundInputRefusal } from './observation/background-refusal.js';
 import { computerUseToolResult } from './observation/client.js';
-import { ACTIONS, BATCH_FOREGROUND_INPUT, computerUseDescription, computerUseProperties, LINUX_FOREGROUND_INPUT, } from './actions.js';
+import { shouldAutoFallbackToWindowScreenshot } from './observation/interactive-compact.js';
+import { ACTIONS, computerUseDescription, computerUseProperties } from './actions.js';
 import { isElementRef, resolveElementRef, resolveWindowRef, sessionObservations, } from './observation/observation-cache.js';
 import { thrownComputerUseData } from './result/action-data.js';
 import { APP_LIST_PAGE_ARGUMENTS } from './result/app-list.js';
-import { describeBatchReread, describeReread, REREAD_FAILED, SCREENSHOT_MAY_BE_GONE, SCREENSHOT_REPLACED, ZOOM_DOES_NOT_RESTORE_PIXELS, } from './result/window-changes.js';
-import { withTurnFailureGuard } from './result/failure-guard.js';
+import { describeReread, REREAD_FAILED, SCREENSHOT_MAY_BE_GONE, SCREENSHOT_REPLACED, ZOOM_DOES_NOT_RESTORE_PIXELS, } from './result/window-changes.js';
+import { isAbortOrDisableError, withTurnFailureGuard, } from './result/failure-guard.js';
 import { isComputerUseEnabled, registerComputerUseCall } from './state.js';
 import { ZOOM_DESCRIPTION, ZOOM_PROPERTIES, zoomWindowObservation, } from './observation/zoom.js';
 /** Only a watched Turn may stop for the background desktop setup card. */
@@ -62,6 +64,80 @@ function refusedBeforeDispatch(caller, name, kind, input) {
         isError: true,
     }, { data: { code: FOREGROUND_GATE_CODE, completion: 'not_started' } });
 }
+function hasDeliveredDriverImage(value) {
+    if (!value || typeof value !== 'object')
+        return false;
+    const record = value;
+    return record.isError !== true && Array.isArray(record.images) && record.images.length > 0;
+}
+function mergeInitialDesktopFallback(initialValue, nextValue) {
+    if (!initialValue || typeof initialValue !== 'object')
+        return nextValue;
+    if (!nextValue || typeof nextValue !== 'object')
+        return nextValue;
+    const initial = initialValue;
+    const next = nextValue;
+    if (typeof initial.hostDesktopFallback !== 'string' || next.hostDesktopFallback !== undefined) {
+        return nextValue;
+    }
+    return {
+        ...next,
+        hostDesktopFallback: initial.hostDesktopFallback,
+        ...(typeof initial.hostDesktopFallbackWords === 'string'
+            ? { hostDesktopFallbackWords: initial.hostDesktopFallbackWords }
+            : {}),
+    };
+}
+function throwIfAborted(signal, caughtError) {
+    if (caughtError !== undefined) {
+        if (isAbortOrDisableError(caughtError, signal) || !isComputerUseEnabled())
+            throw caughtError;
+        return;
+    }
+    if (!isComputerUseEnabled())
+        throw new Error('computer_disabled');
+    if (signal.aborted)
+        throw signal.reason ?? new Error('computer_aborted');
+}
+async function maybeRetryAppStateWithAutoScreenshot(input) {
+    const { caller, kind, rawInput, initialValue, retryWithScreenshot, signal } = input;
+    const updateBaseline = caller.updateBaseline ?? true;
+    if (kind !== 'app_state' || caller.hostInternalRead || !updateBaseline || signal.aborted) {
+        return { value: initialValue, autoScreenshotFallback: false };
+    }
+    if (!shouldAutoFallbackToWindowScreenshot(initialValue, rawInput)) {
+        return { value: initialValue, autoScreenshotFallback: false };
+    }
+    try {
+        const withScreenshot = await retryWithScreenshot();
+        throwIfAborted(signal);
+        if (hasDeliveredDriverImage(withScreenshot)) {
+            return {
+                value: mergeInitialDesktopFallback(initialValue, withScreenshot),
+                autoScreenshotFallback: true,
+            };
+        }
+    }
+    catch (error) {
+        throwIfAborted(signal, error);
+        // Keep the initial AX observation if the fallback screenshot capture fails.
+    }
+    return { value: initialValue, autoScreenshotFallback: false };
+}
+function handleActionCatch(error, name, kind) {
+    const recovery = windowTargetRecovery(error);
+    const data = thrownComputerUseData(error);
+    if (!recovery) {
+        attachProgrammaticErrorData(error, data);
+        throw describeCompletion(error, kind);
+    }
+    return withProgrammaticResult({
+        tool_name: name,
+        text: recovery,
+        content: [{ type: 'text', text: recovery }],
+        isError: true,
+    }, { data: { ...data, code: error.message } });
+}
 /** One gated, abortable Computer Use call; shared by every tool and by computer_batch. */
 async function runComputerUseAction(caller, name, kind, input) {
     const { client, readSessionTitle, ctx, signal } = caller;
@@ -71,8 +147,6 @@ async function runComputerUseAction(caller, name, kind, input) {
     const combined = registerComputerUseCall(signal);
     try {
         const sessionTitle = await currentSessionTitle(readSessionTitle, ctx.sessionId);
-        // Re-check the gate after registration and the asynchronous title lookup.
-        // A toggle may have changed while this tool was being queued.
         if (!isComputerUseEnabled())
             throw new Error('computer_disabled');
         if (combined.signal.aborted)
@@ -82,36 +156,35 @@ async function runComputerUseAction(caller, name, kind, input) {
         const unseen = unseenPixelRefusal(observations, name, kind, payload);
         if (unseen)
             return unseen;
-        const value = await callDriver(client, {
+        const baseRequest = {
             kind,
             sessionId: ctx.sessionId,
             ...(sessionTitle != null ? { sessionTitle } : {}),
             turnId: ctx.turnId,
             ...attendedRequest(ctx),
             generation: 0,
-            payload,
-        }, { observations, signal: combined.signal });
-        if (isBackgroundInputRefusal(value, name))
+        };
+        const initialValue = await callDriver(client, { ...baseRequest, payload }, { observations, signal: combined.signal });
+        const rawInput = input;
+        const { value, autoScreenshotFallback } = await maybeRetryAppStateWithAutoScreenshot({
+            caller,
+            kind,
+            rawInput,
+            initialValue,
+            signal: combined.signal,
+            retryWithScreenshot: () => callDriver(client, { ...baseRequest, payload: { ...payload, include_screenshot: true } }, { observations, signal: combined.signal }),
+        });
+        if (isBackgroundInputRefusal(value, name)) {
             recordBackgroundRefusal(caller.backgroundAttempts, ctx.sessionId, kind, payload);
-        return computerUseToolResult(name, value, input, {
+        }
+        return computerUseToolResult(name, value, rawInput, {
             observations,
             updateBaseline: caller.updateBaseline ?? true,
+            ...(autoScreenshotFallback ? { autoScreenshotFallback: true } : {}),
         });
     }
     catch (error) {
-        const recovery = windowTargetRecovery(error);
-        // PTC data of a failure: the code and whether the action may have run.
-        const data = thrownComputerUseData(error);
-        if (!recovery) {
-            attachProgrammaticErrorData(error, data);
-            throw describeCompletion(error, kind);
-        }
-        return withProgrammaticResult({
-            tool_name: name,
-            text: recovery,
-            content: [{ type: 'text', text: recovery }],
-            isError: true,
-        }, { data: { ...data, code: error.message } });
+        return handleActionCatch(error, name, kind);
     }
     finally {
         combined.release();
@@ -170,7 +243,7 @@ function hadPixelContext(ctx, windowRef) {
  * background desktop note is not kept: it comes with every observation.
  */
 async function readUnseen(caller, name, kind, input) {
-    const read = await runComputerUseAction(caller, name, kind, input);
+    const read = await runComputerUseAction({ ...caller, hostInternalRead: true }, name, kind, input);
     const { hostDesktopFallback, note } = read.programmatic?.data ?? {};
     if (typeof hostDesktopFallback === 'string' && typeof note === 'string') {
         caller.unseenNotes.push({ hostDesktopFallback, note });
@@ -404,217 +477,27 @@ function thrownKeyPressFailure(error, press) {
         data,
     };
 }
-const KEY_REPEAT_PROPERTY = {
-    type: 'integer',
-    minimum: 1,
-    maximum: 50,
-    description: 'Press the same key or shortcut this many times in order (default 1). Stops at the first failed press.',
-};
-const BATCH_ACTION_KINDS = ['click', 'type', 'key', 'scroll', 'drag'];
-/** The single tools computer_batch runs, one per action item kind. */
-const BATCH_ENTRIES = ACTIONS.filter(([, , kind]) => BATCH_ACTION_KINDS.includes(kind));
-/** One OSWorld batch was refused at 21 items; stop-at-first-failure bounds a long one. */
-const BATCH_MAX_ITEMS = 40;
-const BATCH_DESCRIPTION = `Run up to ${BATCH_MAX_ITEMS} GUI steps in order in one call: click, type, key, scroll, drag and wait. Each action item takes \`tool\` (one of those action names) plus the same fields as the matching computer_* tool. A wait item is { tool: "wait", ms } and pauses 50-5000 ms before the next item, for example while a menu or dialog opens. Top-level pid, window_ref and scope are defaults for every item that omits them, so a batch on one window states its target once. Execution stops at the first failed action and later items are not sent. Use it for a known sequence, such as filling several fields, pressing keys or dragging several items. Read every coordinate from the latest screenshot; if an action will change the layout, end the batch after it and observe again. After a successful batch the result lists what changed in the last target window since your previous read of it. Set screenshot:true to receive a fresh observation of the last target after the actions instead: the window screenshot with what changed since your previous full read of that window, the whole window state when there is no such read or the batch stopped at a failed action, or the desktop screenshot for scope:"desktop".`;
-/** Top-level batch fields; each is the default of an item that omits it. */
-const BATCH_DEFAULT_PROPERTIES = {
-    pid: { type: 'integer', description: 'Default pid of every item that omits pid.' },
-    window_ref: {
-        type: 'string',
-        description: 'Default window_ref of every item that omits window_ref.',
-    },
-    scope: {
-        type: 'string',
-        enum: ['window', 'desktop'],
-        description: 'Default scope of every click, type and key item that omits scope. Items whose scope is desktop get no pid or window_ref default.',
-    },
-};
-const BATCH_WAIT_PROPERTIES = {
-    ms: {
-        type: 'integer',
-        minimum: 50,
-        maximum: 5000,
-        description: 'Milliseconds to pause before the next item.',
-    },
-};
-/** First line of an action receipt, without the host guidance that may follow it. */
-function receiptLine(result) {
-    const line = (result.text.split('\n').find((part) => part.trim()) ?? '').trim();
-    return line.length > 240 ? `${line.slice(0, 240)}…` : line;
-}
-function batchTool(client, readSessionTitle, backgroundAttempts, failureStreaks) {
-    // `tool` is the discriminator: computer_click already owns an `action` field.
-    const variants = [
-        ...BATCH_ENTRIES.map(([, , kind, properties]) => ({
-            type: 'object',
-            additionalProperties: false,
-            required: ['tool'],
-            properties: {
-                tool: { type: 'string', enum: [kind] },
-                ...computerUseProperties(kind, properties),
-                ...(kind === 'key' ? { repeat: KEY_REPEAT_PROPERTY } : {}),
-            },
-        })),
-        {
-            type: 'object',
-            additionalProperties: false,
-            required: ['tool', 'ms'],
-            properties: { tool: { type: 'string', enum: ['wait'] }, ...BATCH_WAIT_PROPERTIES },
-        },
-    ];
-    const schema = {
-        type: 'object',
-        additionalProperties: false,
-        required: ['actions'],
-        properties: {
-            ...BATCH_DEFAULT_PROPERTIES,
-            actions: {
-                type: 'array',
-                minItems: 1,
-                maxItems: BATCH_MAX_ITEMS,
-                items: { anyOf: variants },
-            },
-            screenshot: {
-                type: 'boolean',
-                description: 'Return a fresh observation of the last target after the actions.',
-            },
-        },
-    };
-    return defineRuntimeTool({
-        name: 'computer_batch',
-        // Every Linux input is foreground (no delivery_mode), so Linux states the one route.
-        description: `${BATCH_DESCRIPTION} ${process.platform === 'linux' ? LINUX_FOREGROUND_INPUT : BATCH_FOREGROUND_INPUT}`,
-        prepareArguments: (args) => prepareComputerUseArguments(args, schema),
-        schema: Type.Unsafe(schema),
-        execute: async (ctx, input, signal) => withTurnFailureGuard({ streaks: failureStreaks, ctx, name: 'computer_batch', signal }, async () => {
-            // The runtime validated `input` against the schema above before execute runs.
-            const { actions, screenshot, ...defaults } = withDriverWindowRefs(ctx, 'batch', input);
-            const caller = {
-                client,
-                readSessionTitle,
-                ctx,
-                signal,
-                backgroundAttempts,
-                unseenNotes: [],
-            };
-            const hadPixels = new Set([defaults.window_ref, ...actions.map((item) => item.window_ref)].filter((ref) => hadPixelContext(ctx, ref)));
-            const { lines, failed, last } = await runBatchItems(caller, BATCH_ENTRIES, actions, defaults);
-            // Whether the failed item took effect is its own line's to say: a thrown failure ends
-            // with its completion, and a key repeat with how many presses took effect.
-            const header = failed
-                ? `Stopped at action ${lines.length} of ${actions.length}${lines.length < actions.length ? '; later items were not sent' : ''}.`
-                : `Executed ${actions.length} of ${actions.length} actions.`;
-            const summary = [header, ...lines].join('\n');
-            let observed = {
-                text: summary,
-                content: [],
-            };
-            if (last && !signal?.aborted) {
-                if (screenshot)
-                    observed = await observeAfterBatch(caller, summary, last, failed);
-                else if (!failed) {
-                    const ref = last.window_ref;
-                    const before = typeof ref === 'string' && hadPixels.has(ref);
-                    observed = await withWindowChanges(caller, summary, last, before);
-                }
-            }
-            return withUnseenNotes(caller, {
-                tool_name: 'computer_batch',
-                text: observed.text,
-                content: [{ type: 'text', text: observed.text }, ...observed.content],
-                ...(failed ? { isError: true } : {}),
-            });
+function batchTool(client, readSessionTitle, state) {
+    return createComputerBatchTool({
+        onDemand: state.onDemand,
+        failureStreaks: state.failureStreaks,
+        createCaller: (ctx, signal) => ({
+            client,
+            readSessionTitle,
+            ctx,
+            signal,
+            backgroundAttempts: state.backgroundAttempts,
+            unseenNotes: [],
         }),
+        withDriverWindowRefs,
+        hadPixelContext,
+        runAction: runComputerUseAction,
+        runKeyAction,
+        observableWindowTarget,
+        settleAndRead,
+        withWindowChanges,
+        withUnseenNotes,
     });
-}
-/** Runs the items in order and stops at the first failure; later items are never sent. */
-async function runBatchItems(caller, entries, actions, defaults) {
-    const lines = [];
-    let last;
-    for (const [index, item] of actions.entries()) {
-        let step;
-        try {
-            step = await runBatchItem(caller, entries, item, defaults);
-        }
-        catch (error) {
-            const message = error instanceof Error ? error.message : String(error);
-            step = { line: `${String(item.tool)} failed: ${message}`, failed: true };
-        }
-        lines.push(`${index + 1}. ${step.line}`);
-        last = step.target ?? last;
-        if (step.failed)
-            return { lines, failed: true, last };
-    }
-    return { lines, failed: false, last };
-}
-async function runBatchItem(caller, entries, item, defaults) {
-    const { tool, ...args } = item;
-    if (tool === 'wait') {
-        await waitInBatch(caller.signal, args.ms);
-        return { line: `wait: ${String(args.ms)} ms`, failed: false };
-    }
-    const entry = entries.find(([, , k]) => k === tool);
-    if (!entry)
-        return { line: `${String(tool)} failed: not a batch action`, failed: true };
-    const [name, , kind, properties] = entry;
-    const target = withBatchDefaults(args, properties, defaults);
-    const run = (payload) => runComputerUseAction(caller, name, kind, payload);
-    const result = kind === 'key' ? await runKeyAction(run, target) : await run(target);
-    return result.isError
-        ? { line: `${kind} failed: ${result.text}`, failed: true, target }
-        : { line: `${kind}: ${receiptLine(result)}`, failed: false, target };
-}
-/**
- * Fills the target fields an item omits (or sets to null) from the top-level
- * defaults. scope only applies to the kinds that have one; a desktop item
- * takes no window target.
- */
-function withBatchDefaults(args, properties, defaults) {
-    const resolved = { ...args };
-    if ('scope' in properties && resolved.scope == null && defaults.scope !== undefined) {
-        resolved.scope = defaults.scope;
-    }
-    if (resolved.scope === 'desktop')
-        return resolved;
-    for (const key of ['pid', 'window_ref']) {
-        if (resolved[key] == null && defaults[key] !== undefined)
-            resolved[key] = defaults[key];
-    }
-    return resolved;
-}
-/** A wait item sleeps on the host and is aborted like any Computer Use call. */
-async function waitInBatch(signal, ms) {
-    const combined = registerComputerUseCall(signal);
-    try {
-        await sleep(ms, undefined, { signal: combined.signal });
-    }
-    catch {
-        // The batch row reports the same code as an aborted Computer Use call, not AbortError.
-        throw new Error('computer_aborted');
-    }
-    finally {
-        combined.release();
-    }
-}
-/**
- * Successful window batches reuse the model's baseline for a screenshot plus changes.
- * Failed batches, PTC children and incomparable reads retain the complete observation.
- */
-async function observeAfterBatch(caller, summary, last, failed) {
-    const target = observableWindowTarget(last);
-    const compact = !failed && !caller.ctx.parentToolCallId;
-    const changes = await settleAndRead(caller, target, {
-        screenshot: true,
-        before: compact && target
-            ? sessionObservations(caller.ctx.sessionId).baseline(target.windowRef)
-            : undefined,
-        describe: describeBatchReread,
-        failed: (error) => ({
-            text: `The observation after the actions failed: ${error instanceof Error ? error.message : String(error)}`,
-            images: [],
-        }),
-    });
-    return { text: `${summary}\n\n${changes.text}`, content: changes.images };
 }
 /**
  * A zoom while the model's full screenshot no longer applies gives it only a crop of the
@@ -632,7 +515,8 @@ function withZoomPixelNote(ctx, windowRef, zoomed) {
     };
 }
 /** computer_zoom: a crop of a fresh window screenshot of the exact window. */
-function zoomTool(client, readSessionTitle, backgroundAttempts, failureStreaks) {
+function zoomTool(client, readSessionTitle, state) {
+    const { backgroundAttempts, failureStreaks, onDemand } = state;
     const schema = {
         type: 'object',
         additionalProperties: false,
@@ -641,6 +525,7 @@ function zoomTool(client, readSessionTitle, backgroundAttempts, failureStreaks) 
     };
     return defineRuntimeTool({
         name: 'computer_zoom',
+        ...(onDemand ? { loading: 'on_demand' } : {}),
         description: ZOOM_DESCRIPTION,
         prepareArguments: (args) => prepareComputerUseArguments(args, schema),
         schema: Type.Unsafe(schema),
@@ -666,9 +551,12 @@ function zoomTool(client, readSessionTitle, backgroundAttempts, failureStreaks) 
 }
 export function buildComputerUseRuntimeTools(client, readSessionTitle, 
 // Tools are rebuilt every turn: the owner keeps this map so the gate remembers a session's refusals.
-backgroundAttempts = new Map(), failureStreaks = new Map()) {
+backgroundAttempts = new Map(), options) {
     if (!client)
         return [];
+    const opts = options instanceof Map ? { failureStreaks: options } : options;
+    const failureStreaks = opts?.failureStreaks ?? new Map();
+    const onDemand = opts?.onDemand === true;
     return [
         ...ACTIONS.map(([name, description, kind, properties]) => {
             const schema = {
@@ -684,6 +572,7 @@ backgroundAttempts = new Map(), failureStreaks = new Map()) {
             };
             return defineRuntimeTool({
                 name,
+                ...(onDemand ? { loading: 'on_demand' } : {}),
                 description: computerUseDescription(kind, description),
                 prepareArguments: (args) => prepareComputerUseArguments(args, schema),
                 schema: Type.Unsafe(schema),
@@ -713,13 +602,20 @@ backgroundAttempts = new Map(), failureStreaks = new Map()) {
                 }),
             });
         }),
-        zoomTool(client, readSessionTitle, backgroundAttempts, failureStreaks),
-        batchTool(client, readSessionTitle, backgroundAttempts, failureStreaks),
+        zoomTool(client, readSessionTitle, { backgroundAttempts, failureStreaks, onDemand }),
+        batchTool(client, readSessionTitle, { backgroundAttempts, failureStreaks, onDemand }),
     ];
 }
-/** app_list paging is done by the host; the driver and utility get the same payload as before. */
+const INTERACTIVE_ONLY_DEFAULT_MAX_ELEMENTS = 2000;
+/** Host-only options are stripped here so the driver and utility keep their wire contract. */
 function driverPayload(kind, input) {
     const payload = (input ?? {});
+    if (kind === 'app_state' && 'interactive_only' in payload) {
+        const { interactive_only: interactiveOnly, ...rest } = payload;
+        return interactiveOnly === true && rest.max_elements == null
+            ? { ...rest, max_elements: INTERACTIVE_ONLY_DEFAULT_MAX_ELEMENTS }
+            : rest;
+    }
     if (kind !== 'app_list' || !APP_LIST_PAGE_ARGUMENTS.some((key) => key in payload))
         return payload;
     return Object.fromEntries(Object.entries(payload).filter(([key]) => !APP_LIST_PAGE_ARGUMENTS.includes(key)));
@@ -743,7 +639,7 @@ function targetPid(payload) {
     return typeof pid === 'number' && Number.isSafeInteger(pid) && pid > 0 ? pid : undefined;
 }
 function isWindowBackgroundInput(kind, payload) {
-    return (FOREGROUND_GATED_INPUT_KINDS.has(kind) &&
+    return ((FOREGROUND_GATED_INPUT_KINDS.has(kind) || kind === 'set_value') &&
         payload.scope !== 'desktop' &&
         payload.delivery_mode !== 'foreground');
 }
@@ -766,7 +662,7 @@ function foregroundGateRefusal(kind, input, attempted) {
     if (pid !== undefined && attempted?.has(pid))
         return;
     const action = activation ? 'Activation' : 'Foreground input';
-    return `${FOREGROUND_GATE_CODE}: ${action} was not sent. On macOS, try background input on this app's exact window first; foreground takes focus from the user and can switch desktop Spaces. A window covered by other windows is normal: computer_app_state with include_screenshot:true captures the exact window even when it is occluded, and background element_token or screenshot x/y input reaches it without bringing it forward. Shell screen captures show whatever is on top of the screen, not the target window. Foreground is accepted only after the driver refuses background input on this app's window. If a background action did not have the intended effect, re-ground it on a fresh screenshot of the exact window and retry in the background; when that keeps failing, stop and tell the user what could not be done.`;
+    return `${FOREGROUND_GATE_CODE}: ${action} was not sent. On macOS, try background input on this app's exact window first; foreground takes focus from the user and can switch desktop Spaces. A window covered by other windows is normal: computer_app_state with include_screenshot:true captures the exact window even when it is occluded, and background element_token or screenshot x/y input reaches it without bringing it forward. Shell screen captures show whatever is on top of the screen, not the target window. Foreground is accepted only after a background input on this app's window is refused or returns unconfirmed/noop. For text fields that ignore AX input, try single-call background computer_type with window x/y (omitting element_token) first, then single-call delivery_mode:"foreground" (which briefly fronts the window and restores the user's frontmost app) rather than persistent computer_app_activate.`;
 }
 function recordBackgroundRefusal(attempts, sessionId, kind, payload) {
     if (!isWindowBackgroundInput(kind, payload))

@@ -9,7 +9,7 @@ export const DESKTOP_TYPOGRAPHY_PRESET_ORDER = [
 ];
 export const DESKTOP_TYPOGRAPHY_PRESETS = {
     small: { uiBaseFontSize: 12, codeFontSize: 11 },
-    standard: { uiBaseFontSize: 14, codeFontSize: 12 },
+    standard: { uiBaseFontSize: 14, codeFontSize: 13 },
     large: { uiBaseFontSize: 15, codeFontSize: 15 },
     extraLarge: { uiBaseFontSize: 16, codeFontSize: 17 },
 };
@@ -107,9 +107,9 @@ export const DESKTOP_TYPOGRAPHY_CODE_PRESET_DEFINITIONS = {
         terminal: [11, 13.2],
     },
     standard: {
-        block: [12, 20],
-        diff: [12, 21.6],
-        terminal: [12, 14.4],
+        block: [13, 20],
+        diff: [13, 23.4],
+        terminal: [13, 15.6],
     },
     large: {
         block: [15, 22.5],

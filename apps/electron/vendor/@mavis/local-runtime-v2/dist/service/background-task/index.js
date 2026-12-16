@@ -5,7 +5,7 @@ export { buildLocalBashAdapter, stopBackgroundLocalBashTask } from './execution/
 export { createChildBashLifecycle } from './execution/child-bash-lifecycle.js';
 export { createTaskSubagentWait } from './execution/task-subagent-wait.js';
 export { buildBackgroundTaskDeliveryPrompt } from './execution/delivery-prompt.js';
-export { admitBackgroundTask, abortAdmittedBackgroundTask, beginBackgroundTaskShutdown, drainBackgroundTasks, } from './control/lifecycle.js';
+export { admitBackgroundTask, abortAdmittedBackgroundTask, getActiveBackgroundTaskCount, closeBackgroundTaskAdmission, beginBackgroundTaskShutdown, drainBackgroundTasks, } from './control/lifecycle.js';
 export { openUserStopWindow, isTaskDeliverySuppressed, isUserStopWindowOpen, userStopAdmissionHold, runSerializedUserStop, } from './control/user-stop-suppression.js';
 export { stopSessionBackgroundWork } from './control/session-cascade.js';
 export { isCascadeDisabledByPolicy, logUserStopPolicy, readUserStopPolicy, } from './control/user-stop-policy.js';

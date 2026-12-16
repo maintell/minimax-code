@@ -1,6 +1,7 @@
 import { STORAGE_RETENTION_POLICY_NAMES, STORAGE_RETENTION_OUTCOMES } from '../storage-cleanup.js';
 import { LLM_ERROR_REASONS } from '../llm-error-classifier.js';
 import { LOCAL_RESOURCE_ERROR_KINDS } from '../local-resource-errors.js';
+import { ACCOUNT_HOLD_REVIEW_RESULTS, ACCOUNT_HOLD_REVIEW_SCENES, } from '../local-runtime-safety.js';
 import { METRICS_DROP_REASONS } from '../metrics-proxy.js';
 import { LEGACY_METRIC_NAMES } from './legacy-metric-names.js';
 /**
@@ -262,6 +263,17 @@ const BUNNY_STEER_OUTCOMES = [
 ];
 /** Copies `ContextCompactionPhase` in harness compaction/host-contracts.ts. */
 const CONTEXT_COMPACTION_PHASES = ['initial', 'iteration', 'manual'];
+/**
+ * `result` of `compaction_default_model_apply_total`: how a device's single chance to write the
+ * Apollo-configured default compaction model ended. See the metric's help for each value.
+ */
+export const COMPACTION_DEFAULT_MODEL_APPLY_RESULTS = [
+    'written',
+    'skipped_existing',
+    'skipped_user_configured',
+    'skipped_absent',
+    'skipped_disabled',
+];
 /** Copies `SegmentCompactionTrigger` in local-runtime-v2 compaction/segment/trace.ts. */
 const BUNNY_COMPACTION_TRIGGERS = [
     'soft_line',
@@ -318,6 +330,11 @@ export const BUNNY_FAILURE_CODES = [
     'bunny_memory_format_error',
     'bunny_memory_state_error',
     'conversation_search_scope_error',
+    'bunny_inbox_gave_up',
+    'bunny_inbox_test_fault',
+    'bunny_outbox_outlet_failed',
+    'bunny_outbox_test_fault',
+    'bunny_user_input_bypassed',
     'other',
 ];
 /**
@@ -335,8 +352,31 @@ export const BUNNY_TRACE_EVENTS = [
     'context_reset',
     'context_config',
     'round_budget_turn_summary',
+    'inbox_event',
     'other',
 ];
+/** Copies `BUNNY_INBOX_EVENT_TYPES` in local-runtime-v2 service/bunny-inbox/contracts.ts. */
+export const BUNNY_INBOX_EVENT_TYPES = [
+    'user_message',
+    'questionnaire_answer',
+    'approval_result',
+    'schedule_fired',
+    'reminder_fired',
+    'peer_message',
+    'background_task_ended',
+    'turn_ended',
+    'verdict_recorded',
+    'main_turn_ended',
+    'context_settled',
+];
+/** The terminal states of an inbox event (event-driven spec 2.3). */
+const BUNNY_INBOX_OUTCOMES = ['done', 'skipped', 'abandoned', 'expired', 'bypassed'];
+/** The user's own input the inbox takes first (event-driven spec 5). */
+const BUNNY_USER_INPUT_KINDS = ['user_message', 'questionnaire_answer', 'approval_result'];
+/** How an entry's wait for the inbox's Worker ended (event-driven spec 5.3, 8.2). */
+const BUNNY_USER_INPUT_TAKES = ['once', 'retried', 'bypassed', 'stopped'];
+/** Copies `BUNNY_OUTBOX_KINDS` in local-runtime-v2 infra/db/schema/bunny-store.ts. */
+export const BUNNY_OUTBOX_RECORD_KINDS = ['message', 'main_turn_ended'];
 /** Copies `EmergencyFailureCategory` in local-runtime-v2 compaction/segment/ports.ts. */
 const BUNNY_EMERGENCY_CATEGORIES = [
     'context_overflow',
@@ -506,6 +546,8 @@ const UI_REQUEST_OPERATIONS = [
     'app_update_check',
     'panel_open_file',
     'panel_open_review',
+    'notification_show',
+    'canvas_edit',
 ];
 const UI_REQUEST_STATUSES = ['ok', 'timeout', 'failed'];
 /**
@@ -530,6 +572,7 @@ const PERMISSION_DECISION_SOURCES = [
     'rule_ask',
     'rule_deny',
     'local_policy',
+    'local_policy_public_allow',
     'engine_allow',
     'engine_ask',
     'engine_deny',
@@ -1000,6 +1043,55 @@ export const METRIC_DEFINITIONS = {
         consumer: 'Login health panels',
         labels: {},
     },
+    ui_ssh_directory_list_total: {
+        type: 'counter',
+        unit: 'count',
+        help: 'Remote directory reads the SSH directory picker made for a user action, one per finished read. A hover prefetch and a listing served from the fresh cache are not counted. source: host for a configured host browse, session for a session file tree. outcome: the closed classification of the read, connection_error for any transport or credential failure, unknown for anything else.',
+        consumer: 'SSH directory picker owners, for remote directory read failures',
+        labels: {
+            source: ['host', 'session'],
+            outcome: [
+                'ready',
+                'not_found',
+                'access_denied',
+                'not_a_directory',
+                'invalid_path',
+                'timeout',
+                'too_large',
+                'stale_listing',
+                'connection_disabled',
+                'connection_error',
+                'unknown',
+            ],
+        },
+    },
+    ui_ssh_directory_create_total: {
+        type: 'counter',
+        unit: 'count',
+        help: 'Create-folder submissions of the SSH directory picker, one per finished submission. invalid_path is a path the renderer refused before any request; bridge_unavailable is an older preload bundle without the channel.',
+        consumer: 'SSH directory picker owners, for remote folder creation failures',
+        labels: {
+            outcome: [
+                'created',
+                'exists',
+                'invalid_path',
+                'not_a_directory',
+                'access_denied',
+                'connection_disabled',
+                'connection_error',
+                'bridge_unavailable',
+                'failed',
+            ],
+        },
+    },
+    ui_ssh_directory_create_ms: {
+        type: 'histogram',
+        unit: 'ms',
+        buckets: 'TOOL_CALL',
+        help: 'Duration of one create-folder request that reached the main process; a name the renderer refused records nothing.',
+        consumer: 'SSH directory picker owners, for remote folder creation cost',
+        labels: { outcome: ['created', 'failed'] },
+    },
     // Plugin snapshot gauge replaced (R4).
     plugin_snapshot_component_items: {
         type: 'histogram',
@@ -1146,7 +1238,17 @@ export const METRIC_DEFINITIONS = {
         help: "Failures of Bunny's modules by scope and code, from a closed list (BUNNY_FAILURE_CODES); anything else is other and the raw code is in the bunny.failure warn line.",
         consumer: BUNNY_CONSUMER,
         labels: {
-            scope: ['memory', 'ledger', 'search', 'delivery_baseline', 'first_use'],
+            scope: [
+                'memory',
+                'ledger',
+                'search',
+                'delivery_baseline',
+                'first_use',
+                'inbox',
+                'outbox',
+                'dispatch',
+                'user_input',
+            ],
             code: BUNNY_FAILURE_CODES,
         },
     },
@@ -1248,6 +1350,72 @@ export const METRIC_DEFINITIONS = {
         help: 'Bunny task telemetry facts the outbox dropped, by why: outbox_full for rows deleted past the outbox row limit, write_failed for a telemetry write that threw and was contained so the task mutation still succeeded.',
         consumer: BUNNY_CONSUMER,
         labels: { reason: ['outbox_full', 'write_failed'] },
+    },
+    bunny_inbox_event_total: {
+        type: 'counter',
+        unit: 'count',
+        help: 'Bunny inbox events that reached a terminal state, one each, by event type and outcome (event-driven spec 2.3): done, skipped, abandoned (tries ran out, or a user input whose writer is gone), expired, bypassed (a user input the Worker did not start in time).',
+        consumer: BUNNY_CONSUMER,
+        labels: { type: BUNNY_INBOX_EVENT_TYPES, outcome: BUNNY_INBOX_OUTCOMES },
+    },
+    bunny_inbox_event_ms: {
+        type: 'histogram',
+        unit: 'ms',
+        buckets: 'TOTAL',
+        help: 'From a Bunny inbox event being written to its terminal state, by event type and outcome; counted with bunny_inbox_event_total.',
+        consumer: BUNNY_CONSUMER,
+        labels: { type: BUNNY_INBOX_EVENT_TYPES, outcome: BUNNY_INBOX_OUTCOMES },
+    },
+    bunny_inbox_retry_total: {
+        type: 'counter',
+        unit: 'count',
+        help: 'Deliveries of a Bunny inbox event that failed and were scheduled again, by event type. An event that ran out of tries is abandoned in bunny_inbox_event_total.',
+        consumer: BUNNY_CONSUMER,
+        labels: { type: BUNNY_INBOX_EVENT_TYPES },
+    },
+    bunny_user_input_take_total: {
+        type: 'counter',
+        unit: 'count',
+        help: "The user's own input to Bunny's main conversation, one per submission, by how the wait for the inbox's Worker ended: once (it started the input at the first attempt), retried (at a later attempt), bypassed (it started none in time; the entry ran the input itself), stopped (the Session was stopped while waiting; the input never ran).",
+        consumer: BUNNY_CONSUMER,
+        labels: { kind: BUNNY_USER_INPUT_KINDS, take: BUNNY_USER_INPUT_TAKES },
+    },
+    bunny_user_input_wait_ms: {
+        type: 'histogram',
+        unit: 'ms',
+        buckets: 'TTFT',
+        help: "How long an entry waited for the Worker to start the user's input, or until it ran the input itself or the Session was stopped, by kind and take; counted with bunny_user_input_take_total.",
+        consumer: BUNNY_CONSUMER,
+        labels: { kind: BUNNY_USER_INPUT_KINDS, take: BUNNY_USER_INPUT_TAKES },
+    },
+    bunny_user_input_first_word_ms: {
+        type: 'histogram',
+        unit: 'ms',
+        buckets: 'VISIBLE',
+        help: "From an entry receiving a message or questionnaire answer for Bunny's main conversation to the first word of the Turn it started, or was queued to run as, being taken by the desktop's writer, one sample per such input (one joining a running Turn, or whose queued Turn never ran, is not sampled), timed in process memory: the end-to-end first-word wait, the wait for the Worker included.",
+        consumer: BUNNY_CONSUMER,
+        labels: {},
+    },
+    bunny_outbox_record_total: {
+        type: 'counter',
+        unit: 'count',
+        help: "Records written to Bunny's outbox, by kind: message (one send_to_user call), main_turn_ended.",
+        consumer: BUNNY_CONSUMER,
+        labels: { kind: BUNNY_OUTBOX_RECORD_KINDS },
+    },
+    bunny_outbox_fallback_total: {
+        type: 'counter',
+        unit: 'count',
+        help: "Writes of Bunny's outbox that failed after their retries in place, by operation and record kind (unknown when the record could not be read): the frame or event went on without its record (event-driven spec 6.9).",
+        consumer: BUNNY_CONSUMER,
+        labels: { op: ['append', 'update'], kind: [...BUNNY_OUTBOX_RECORD_KINDS, 'unknown'] },
+    },
+    bunny_dispatch_failure_total: {
+        type: 'counter',
+        unit: 'count',
+        help: "Records or frames an outlet of Bunny's outbox failed to hand over, by outlet: the IM final reply (not handed over again) or the desktop Session stream (its writer's error is thrown on).",
+        consumer: BUNNY_CONSUMER,
+        labels: { outlet: ['im_final_reply', 'desktop_stream', 'other'] },
     },
     // Skill catalog: system prompt prefix stability, the per-window catalog freeze and skill loads.
     prompt_section_change_total: {
@@ -1382,7 +1550,7 @@ export const METRIC_DEFINITIONS = {
     compact_model_selection_total: {
         type: 'counter',
         unit: 'count',
-        help: 'Context compactions by the model the decision picked and why, one per compaction, counted when the decision is made. use: turn for the conversation model, dedicated for a configured compaction model. reason: mode_off and no_model and same_model keep the conversation model; always, isolated_request, cache_expired and model_changed pick the dedicated one; cache_warm keeps the conversation model so the shared prefix still reads its prompt cache. A dedicated model that cannot be resolved, or whose request fails, is that compaction\'s own failure and is recorded by the compaction failure log.',
+        help: "Context compactions by the model the decision picked and why, one per compaction, counted when the decision is made. use: turn for the conversation model, dedicated for a configured compaction model. reason: mode_off and no_model and same_model keep the conversation model; always, isolated_request, cache_expired and model_changed pick the dedicated one; cache_warm keeps the conversation model so the shared prefix still reads its prompt cache. A dedicated model that cannot be resolved, or whose request fails, is that compaction's own failure and is recorded by the compaction failure log.",
         consumer: 'Context compaction owners, for the dedicated compaction model rollout watch',
         labels: {
             use: ['turn', 'dedicated'],
@@ -1397,6 +1565,14 @@ export const METRIC_DEFINITIONS = {
                 'cache_warm',
             ],
         },
+    },
+    // The Apollo-driven first write of a default compaction model on a fresh install.
+    compaction_default_model_apply_total: {
+        type: 'counter',
+        unit: 'count',
+        help: 'Devices whose single chance to write the Apollo-configured default compaction model ended, one per device. result: written (the model reached config.yaml), skipped_existing (the device was already used, so it never got a write), skipped_user_configured (the user saved a compaction model or Auto first), skipped_absent (Apollo configures no default) or skipped_disabled (Apollo turned it off). A device whose write failed keeps its chance and is counted when it settles.',
+        consumer: 'Context compaction owners, for the default compaction model rollout watch',
+        labels: { result: COMPACTION_DEFAULT_MODEL_APPLY_RESULTS },
     },
     // PTC (run_code) session store. The other ptc_* metrics predate the registry
     // and stay in legacy-metric-names.ts until their call sites change.
@@ -1588,6 +1764,13 @@ export const METRIC_DEFINITIONS = {
         consumer: 'Content-safety owners, for review-service availability alerts',
         labels: { stage: SAFETY_METRIC_STAGES, host: SAFETY_METRIC_HOSTS },
     },
+    account_hold_content_review_total: {
+        type: 'counter',
+        unit: 'count',
+        help: 'Content reviews an account with a confirmed hold settled in the local runtime, one per review; an account without a hold is never counted. scene: what was sent for review. result: pass, block (the reviewer rejected it), unavailable (no verdict came back) or skipped (the remote switch turned reviews off for held accounts).',
+        consumer: 'Content-safety owners, for how much a held account still sends for review',
+        labels: { scene: ACCOUNT_HOLD_REVIEW_SCENES, result: ACCOUNT_HOLD_REVIEW_RESULTS },
+    },
     ptc_child_review_skipped_total: {
         type: 'counter',
         unit: 'count',
@@ -1694,6 +1877,14 @@ export const METRIC_DEFINITIONS = {
         buckets: 'TTFT',
         help: "From the cloud run scope being created to the preparation of the run's first sandbox call being done: workspace sync and the packages that call waits for delivered, which reaches the sandbox whenever there is something to deliver. The call itself is not included. trigger: plugin_hook when a plugin Hook made the first call (it waits only for its own package), compute for any other call (it waits for every pending package). Runs that never use the sandbox record nothing.",
         consumer: 'Cloud plugin preparation owners, for sandbox cold start and delivery cost before the first sandbox call',
+        labels: { trigger: CLOUD_COMPUTE_READY_TRIGGERS },
+    },
+    cloud_runtime_compute_first_call_wait_duration_ms: {
+        type: 'histogram',
+        unit: 'ms',
+        buckets: 'TTFT',
+        help: "How long the run's first sandbox call waited for the gate: from the call reaching the gate (after the model decided to call a tool) to its preparation being done. Same preparation as cloud_runtime_compute_first_ready_duration_ms, which additionally counts the time from the run scope being created until that call arrives (model time to the first tool call) and therefore cannot be read as sandbox latency. The call itself is not included, so a sandbox launch that the first RPC triggers on demand is not counted here. trigger: plugin_hook when a plugin Hook made the first call, compute for any other call. Runs that never use the sandbox record nothing.",
+        consumer: 'Cloud plugin preparation owners: gate preparation cost on its own (workspace sync and pending package delivery, which reaches the sandbox only when something is pending), and, subtracted from cloud_runtime_compute_first_ready_duration_ms, the model time to its first tool call',
         labels: { trigger: CLOUD_COMPUTE_READY_TRIGGERS },
     },
 };

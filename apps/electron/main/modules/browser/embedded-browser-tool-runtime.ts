@@ -496,13 +496,49 @@ export class EmbeddedBrowserToolRuntime {
         void _untrustedPaths;
         return { ...authorizedArgs, files: authorizedFiles };
     }
+    resolveCaptureCssSize(tab, input, capture) {
+        let css;
+        if (typeof capture.cssWidth === 'number' &&
+            capture.cssWidth > 0 &&
+            typeof capture.cssHeight === 'number' &&
+            capture.cssHeight > 0) {
+            css = { width: Math.round(capture.cssWidth), height: Math.round(capture.cssHeight) };
+        }
+        else if (input.scope === 'fullPage') {
+            return undefined;
+        }
+        else if (typeof tab.controller.getCaptureCssSize === 'function') {
+            css = tab.controller.getCaptureCssSize(input);
+        }
+        else if (input.scope === 'clip' && isRecord(input.clip)) {
+            const width = Number(input.clip.width);
+            const height = Number(input.clip.height);
+            if (Number.isFinite(width) && width > 0 && Number.isFinite(height) && height > 0) {
+                css = { width: Math.max(1, Math.round(width)), height: Math.max(1, Math.round(height)) };
+            }
+        }
+        else if (tab.bounds?.width > 0 && tab.bounds?.height > 0) {
+            const zoom = tab.controller.getZoomFactor?.() || 1;
+            css = {
+                width: Math.max(1, Math.round(tab.bounds.width / zoom)),
+                height: Math.max(1, Math.round(tab.bounds.height / zoom)),
+            };
+        }
+        if (!css)
+            return undefined;
+        return capture.width > css.width || capture.height > css.height
+            ? { cssWidth: css.width, cssHeight: css.height }
+            : undefined;
+    }
     async captureElectronCoreScreenshot(tab, input) {
         const capture = await this.host.captureTabScreenshot(tab, input);
+        const cssSize = this.resolveCaptureCssSize(tab, input, capture);
         const result = {
             success: true,
             format: 'png',
             width: capture.width,
             height: capture.height,
+            ...(cssSize ?? {}),
             data: capture.data,
             ...(capture.timing ? { captureTiming: capture.timing } : {}),
         };
@@ -1830,11 +1866,13 @@ export class EmbeddedBrowserToolRuntime {
             case 'screenshot': {
                 const tab = await this.requireTab(args);
                 const capture = await this.host.withTabOperation(tab, 'screenshot', () => this.host.captureTabScreenshot(tab, controllerArgs), { signal });
+                const cssSize = this.resolveCaptureCssSize(tab, controllerArgs, capture);
                 const result = {
                     success: true,
                     format: 'png',
                     width: capture.width,
                     height: capture.height,
+                    ...(cssSize ?? {}),
                     data: capture.data,
                 };
                 if (typeof args.file_path === 'string') {
@@ -2265,7 +2303,7 @@ export function projectSharedCoreResult(tool, result) {
             'fullOutputRows',
             'fullOutputComplete',
         ],
-        screenshot: ['format', 'width', 'height', 'data', 'file_path'],
+        screenshot: ['format', 'width', 'height', 'cssWidth', 'cssHeight', 'data', 'file_path'],
         run_script: [
             'filename',
             'value',

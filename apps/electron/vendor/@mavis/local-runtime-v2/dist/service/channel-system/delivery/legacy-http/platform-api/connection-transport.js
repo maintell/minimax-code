@@ -98,6 +98,7 @@ const POLLED_TRANSPORT_LOGS = {
         operation: 'telegram_binding_transport',
         message: 'Telegram Connection transport status not reported',
     },
+    qq: { operation: 'qq_binding_transport', message: 'QQ Connection transport status not reported' },
     wechat: {
         operation: 'wechat_binding_transport',
         message: 'WeChat Connection transport status not reported',
@@ -109,7 +110,7 @@ const POLLED_TRANSPORT_LOGS = {
  * not report live state.
  */
 export function polledBindingTransport(connectionId, binding, snapshots) {
-    if (binding.channel !== 'telegram' && binding.channel !== 'wechat')
+    if (binding.channel !== 'telegram' && binding.channel !== 'wechat' && binding.channel !== 'qq')
         return {};
     // The platform Api lists only bindings whose receive channel should be
     // running right now (see `collectTransportClients`): no entry leaves both

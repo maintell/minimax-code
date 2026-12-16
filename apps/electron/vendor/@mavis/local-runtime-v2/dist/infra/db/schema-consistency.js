@@ -6,6 +6,7 @@ import { migration as sessionAutoResumeMigration } from './migrations/session/mi
 import { migration as skillUsageMigration } from './migrations/skill/migration-0069-create-skill-usage.js';
 import { migration as sessionMergeRequestsMigration } from './migrations/session/migration-0071-create-session-merge-requests.js';
 import { migration as shareInstallationMigration } from './migrations/share/migration-0075-create-share-installation.js';
+import { migration as miniAppGrantMigration } from './migrations/plugin/migration-0076-create-plugin-miniapp-grant.js';
 import { readName, readNullableString, readNumber, readSql, readString, } from './schema-consistency.metadata-rows.js';
 import { readIndexColumns, readIndexDefinition } from './schema-consistency.index-metadata.js';
 import { canonicalizeSqlContract as compactSql, canonicalizeSqlDefault, canonicalizeSqlDefinition as normalizeDefinition, canonicalizeSqlExpression, extractSqlCheckContracts, } from './sql-contract.js';
@@ -200,6 +201,7 @@ const TABLE_MIGRATIONS = new Map([
     ['local_runtime_session_file_syncs', 66],
     ['local_runtime_v2_session_merge_requests', sessionMergeRequestsMigration.version],
     ['local_runtime_share_installation', shareInstallationMigration.version],
+    ['local_runtime_plugin_miniapp_grant', miniAppGrantMigration.version],
 ]);
 function shouldSkipRequiredTableCheck(db, table) {
     const tableMigration = TABLE_MIGRATIONS.get(table);

@@ -1,5 +1,5 @@
 import { estimateCharsToTokensCjkAware } from '@mavis/context-manager';
-import { GLOBAL_CONSTRAINTS_TITLE, globalConstraintLine, ledgerDeltaLine, ledgerHeaderText, ledgerOmittedLine, ledgerWithdrawnLine, } from '../coordinator-text/index.js';
+import { globalConstraintLine, resolveGlobalConstraintsTitle, ledgerDeltaLine, ledgerHeaderText, ledgerOmittedLine, ledgerWithdrawnLine, } from '../coordinator-text/index.js';
 import { CLOSED_ENTRY_INJECTION_MS, FULL_BLOCK_LEDGER_TOKENS, GLOBAL_CONSTRAINT_EXCERPT_TOKENS, } from './contracts.js';
 /** The delivery key of a withdrawn entry: the model has been told it is gone. */
 const WITHDRAWN_DELIVERY_KEY = 'withdrawn';
@@ -144,7 +144,7 @@ function renderFullLedger(entries, nowMs, budgetTokens = FULL_BLOCK_LEDGER_TOKEN
  * token limit. Corrections, open questions and space-scoped entries stay with Bunny.
  */
 export function renderGlobalConstraintExcerpt(entries, maxTokens = GLOBAL_CONSTRAINT_EXCERPT_TOKENS) {
-    const title = GLOBAL_CONSTRAINTS_TITLE;
+    const title = resolveGlobalConstraintsTitle();
     const lines = [];
     let tokens = estimateWorkingStateTokens(title);
     const candidates = entries

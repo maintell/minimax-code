@@ -3,7 +3,6 @@
  *
  * These functions have no side effects and no access to stores or sessions.
  */
-/** Build the prompt sent to a producing agent. */
 export function buildTaskPrompt(task, ctx) {
     const p = [`## Task: ${task.title}`];
     if (task.description)
@@ -27,7 +26,6 @@ export function buildTaskPrompt(task, ctx) {
     }
     return p.join('\n');
 }
-/** Build the prompt sent to a verifier agent. */
 export function buildVerificationPrompt(task, verifierAgent, ctx) {
     const p = [
         `## Verify: "${task.title}"`,
@@ -65,7 +63,6 @@ export function buildVerificationPrompt(task, verifierAgent, ctx) {
         : 'The producer claims the above deliverable. Verify:', '1. Do the claimed changes actually exist in the workspace?', '2. Does the work match the task requirements?', '3. Is the quality acceptable?', '', '## Verdict', 'End your response with exactly one of:', '- VERDICT: PASS', '- VERDICT: FAIL', '', 'Alternatively, you may respond with a structured JSON verdict:', '```json', '{ "passed": true, "reason": "explanation", "issues": [] }', '```', 'The VERDICT keyword takes precedence if both are present.');
     return p.join('\n');
 }
-// ─── Verdict Parser ─────────────────────────────────────────────────
 /**
  * Parse a verifier's response for VERDICT: PASS/FAIL.
  * @deprecated Use parseVerifierResponse from structured-response.ts instead.
@@ -82,7 +79,6 @@ export function parseVerifierVerdict(content) {
     }
     return { passed: false, summary: 'No explicit VERDICT found' };
 }
-// ─── Cycle Report Formatter ─────────────────────────────────────────
 /** Format a CycleReport into a human-readable markdown string. */
 export function formatCycleReport(report, isFinal) {
     const p = [

@@ -6,7 +6,14 @@ import { createComputerUseTurnToolSafetyGuard, } from '../../service/computer-us
 import { isGitRepo } from '../../service/workspace/index.js';
 import { createModelAccessAuthoring, withCapabilityOwnedSkills, } from './capability-owned-skills.js';
 import { isPtcTurnEnabled } from '@mavis/config';
+import { parseBunnyAssignmentPurpose } from '@mavis/shared/bunny-assignment-purpose';
 import { readPromptOverrideTurnFacts, resolveAgentPromptSurface, createLocalStaticPromptReader, } from '../../service/turn-system/index.js';
+const QQ_FILE_DELIVERY_REMINDER = [
+    'QQ replies can carry native file attachments. When the user asks for a new local file in this conversation, create it in the conversation workspace.',
+    'Verify the file exists and is inside the conversation workspace or an eligible task workspace available through the task reporting flow. Attach its absolute path as <deliver-assets><media type="file" src="absolute local file path" /></deliver-assets>. If the file is outside those workspaces, explain the limit and ask the user to place a copy in the conversation workspace.',
+    'Keep Bunny task deliverables in their task workspaces and follow the existing task reporting rules.',
+    'Use send_to_user when available. For a local file, use a cloud download link only if the user requests a link.',
+].join(' ');
 /** Decorates product-owned AgentHost capabilities with process-local runtime adapters. */
 export function createRuntimeAgentProduct(options) {
     const { baseProduct, agentService, modelConfig, logger, nowMs, runtimeOwnerKind, capabilityProfile, miniappAvailable, pptPreviewAvailable, implicitCustomProviderThinking, systemPromptOverrides, agentReferenceProjection, inspector, promptSnapshots, internalTurnPromptReads, browserUse, globalInstructions, } = options;
@@ -17,6 +24,13 @@ export function createRuntimeAgentProduct(options) {
     const pluginRecommendationHost = ownsDesktopConversationCapabilities(runtimeOwnerKind);
     return {
         ...baseProduct,
+        turnRuntimeFacts: {
+            ...baseProduct.turnRuntimeFacts,
+            snapshot: () => ({
+                ...baseProduct.turnRuntimeFacts.snapshot(),
+                interactiveDesktop: runtimeOwnerKind === 'electron',
+            }),
+        },
         coordinatorConfigRepair: createCoordinatorConfigRepair(agentService),
         toolSources: {
             resolve: async (turnInput) => {
@@ -37,25 +51,24 @@ export function createRuntimeAgentProduct(options) {
                     turnId: turnInput.turnId,
                     surface: resolveAgentPromptSurface(turnInput.session, runtimeOwnerKind),
                     workspaceRoot: turnInput.session.workspaceDir,
+                    ...(parseBunnyAssignmentPurpose(turnInput.session.purpose)
+                        ? { bunnyAssignment: true }
+                        : {}),
                     baseTools: base.nativeTools,
                     // The same decision and Session mode as the PTC prompt section and catalog.
                     ptc: isPtcTurnEnabled({ requested: turnInput.session.toolCallMode === 'ptc' }),
                     ...(turnInput.desktopCapabilities
                         ? { desktopCapabilities: turnInput.desktopCapabilities }
                         : {}),
-                });
-                const suggestionTools = await readTaskSuggestions(options.taskSuggestions, (service) => service.tools(turnInput.session, turnInput.turnId), {
-                    empty: [],
-                    sessionId: turnInput.session.sessionId,
-                    message: 'task suggestion tools failed',
-                    logger,
+                    // Trusted coordinator capabilities: a profile that blocks operator tools gets no
+                    // Browser tools and no wrapped `skill` tool from this service.
+                    ...(turnInput.coordination?.blockOperatorTools === true
+                        ? { operatorToolsBlocked: true }
+                        : {}),
                 });
                 return {
                     ...base,
-                    nativeTools: [
-                        ...authoring.tools(capability.tools, turnInput.session),
-                        ...suggestionTools,
-                    ],
+                    nativeTools: authoring.tools(capability.tools, turnInput.session),
                 };
             },
         },
@@ -78,21 +91,13 @@ export function createRuntimeAgentProduct(options) {
                                 ? { desktopCapabilities: input.desktopCapabilities }
                                 : {}),
                         });
-                    // Left out without reading: an unread change stays pending for a later Turn.
-                    const cards = off.has('taskSuggestionChanges')
-                        ? ''
-                        : await readTaskSuggestions(options.taskSuggestions, (service) => service.changes(input.session.sessionId), {
-                            empty: '',
-                            sessionId: input.session.sessionId,
-                            message: 'task suggestion changes failed',
-                            logger,
-                        });
                     const diagnostic = mergeReminderDiagnostic(base.diagnostic, browser.diagnostic);
+                    const qqFileReminder = runtimeOwnerKind === 'electron' && input.channelPlatform === 'qq'
+                        ? QQ_FILE_DELIVERY_REMINDER
+                        : '';
                     return {
-                        // Card changes the user made are said here once and then stay in history and its
-                        // cache. The task suggestion rules ride at the tail of every main request instead
-                        // (`requestTailReminders` below), so history keeps no copy of them per turn.
-                        content: combineSystemReminderContent(base.content, [browser.content, cards]),
+                        content: combineSystemReminderContent(base.content, [browser.content, qqFileReminder]),
+                        ...(base.staticContent ? { staticContent: base.staticContent } : {}),
                         ...diagnostic,
                         ...(base.finalizeTelemetry ? { finalizeTelemetry: base.finalizeTelemetry } : {}),
                     };
@@ -160,7 +165,6 @@ export function createRuntimeAgentProduct(options) {
             // PTC state logs name the product surface. The TUI exec entry point is
             // known only to the host process, so exec reads `tui` here.
             ptcSurface: ptcSurfaceOf(runtimeOwnerKind),
-            ...taskSuggestionRequestState(options.taskSuggestions, baseProduct.executor),
         },
         normalExtensions: [browserUse.extension, ...(baseProduct.normalExtensions ?? [])],
     };
@@ -204,24 +208,6 @@ function combineSystemReminderContent(baseContent, extraContent) {
     const body = base.slice(opening.length, -closing.length).trim();
     return [opening, body, extra, closing].filter(Boolean).join('\n');
 }
-/**
- * What a turn reads of task suggestions: its tool, or the card changes it reports. A failed read is
- * logged and adds nothing: the turn never fails because of it.
- */
-async function readTaskSuggestions(suggestions, read, failure) {
-    if (!suggestions)
-        return failure.empty;
-    try {
-        return await read(suggestions);
-    }
-    catch (error) {
-        failure.logger.warn({
-            session_id: failure.sessionId,
-            error: error instanceof Error ? `${error.name}: ${error.message}` : String(error),
-        }, failure.message);
-        return failure.empty;
-    }
-}
 function mergeReminderDiagnostic(base, browser) {
     if (!browser)
         return base === undefined ? {} : { diagnostic: base };
@@ -262,16 +248,5 @@ function browserReminderEventAttributes(diagnostic) {
 }
 function isRecord(value) {
     return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-/** The task suggestion rules ride at the tail of every main request that offers suggest_task. */
-function taskSuggestionRequestState(suggestions, base) {
-    if (!suggestions)
-        return {};
-    return {
-        requestTailReminders: [
-            ...(base.requestTailReminders ?? []),
-            ({ sessionId, toolNames, }) => suggestions.reminder(sessionId, toolNames),
-        ],
-    };
 }
 //# sourceMappingURL=runtime-agent-product.js.map

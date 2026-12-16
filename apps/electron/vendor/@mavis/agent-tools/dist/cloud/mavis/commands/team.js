@@ -158,7 +158,6 @@ const TEAM_SHORT_COMMAND_ALIASES = new Set([
     'unblock',
     'cancel',
 ]);
-// ─── helper: ensure teamRuntime is wired ────────────────────────────
 function requireTeamRuntime(ctx) {
     if (!ctx.teamRuntime) {
         return {
@@ -197,7 +196,6 @@ function generatePlanId() {
         .padStart(8, '0');
     return `plan_${hex}`;
 }
-// ─── handlers ─────────────────────────────────────────────────────────
 /**
  * `team plan run` — initialize + start a new plan from a yaml file.
  *

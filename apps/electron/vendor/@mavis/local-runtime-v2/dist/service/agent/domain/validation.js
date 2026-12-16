@@ -1,4 +1,5 @@
 import { isCanonicalSubagentRole, resolveCanonicalSubagentRole, } from '@mavis/agent-tools/desktop/subagent-roles';
+import { resolveRuntimeProcessLocale } from '@mavis/shared/runtime-i18n';
 const PRIMARY_AGENT_NAME = 'mavis';
 const LEGACY_PRIMARY_AGENT_NAME = 'main';
 const NAME_COMPAT_ERROR_CODES = new Set([
@@ -88,10 +89,7 @@ export function stableTelemetryValue(value) {
     }
 }
 export function resolveLocale() {
-    return (process.env.MAVIS_ELECTRON_LOCALE?.trim() ||
-        Intl.DateTimeFormat().resolvedOptions().locale ||
-        process.env.LANG?.split('.')[0]?.replace('_', '-') ||
-        'en');
+    return resolveRuntimeProcessLocale();
 }
 /**
  * A builtin SubAgent running as a task child answers to its parent task, not to

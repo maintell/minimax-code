@@ -63,13 +63,19 @@ class CommittedMessageCollector {
             return;
         }
         this.finalMessages += 1;
+        this.armToolCallReset(message);
+        this.takeText(message);
         message.toolCalls?.forEach((toolCall) => this.takeToolCall(toolCall));
+        // Re-arm after taking this message's pre-tool text so a subsequent
+        // post-tool assistant reply still replaces it in result mode.
+        this.armToolCallReset(message);
+        if (message.thinking && this.filter.mode === 'full')
+            this.appendBody(message.thinking);
+    }
+    armToolCallReset(message) {
         if (message.toolCalls && message.toolCalls.length > 0 && this.filter.mode === 'result') {
             this.seenToolCall = true;
         }
-        this.takeText(message);
-        if (message.thinking && this.filter.mode === 'full')
-            this.appendBody(message.thinking);
     }
     takeText(message) {
         if (!message.text)

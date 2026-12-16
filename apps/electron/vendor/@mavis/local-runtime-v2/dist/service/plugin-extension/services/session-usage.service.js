@@ -66,6 +66,7 @@ export class ExtensionSessionUsageService {
             const event = {
                 sessionId,
                 context: current.context,
+                ...(current.totals ? { totals: current.totals } : {}),
                 rateLimits: [],
                 changed,
             };
@@ -96,7 +97,11 @@ export class ExtensionSessionUsageService {
             this.baselines.delete(oldest);
     }
     async read(sessionId) {
-        return { context: await this.context(sessionId) };
+        const [context, totals] = await Promise.all([
+            this.context(sessionId),
+            this.deps.port.totals(sessionId),
+        ]);
+        return { context, ...(totals ? { totals } : {}) };
     }
     async context(sessionId) {
         const snapshot = await this.deps.port.latestContext(sessionId);
@@ -128,6 +133,16 @@ function changedParts(previous, current) {
         before?.percent !== after.percent) {
         changed.push('context');
     }
+    if (!sameTotals(previous?.totals, current.totals))
+        changed.push('totals');
     return changed;
+}
+function sameTotals(before, after) {
+    if (before === undefined || after === undefined)
+        return before === after;
+    return (before.inputTokens === after.inputTokens &&
+        before.outputTokens === after.outputTokens &&
+        before.cacheReadTokens === after.cacheReadTokens &&
+        before.cacheWriteTokens === after.cacheWriteTokens);
 }
 //# sourceMappingURL=session-usage.service.js.map

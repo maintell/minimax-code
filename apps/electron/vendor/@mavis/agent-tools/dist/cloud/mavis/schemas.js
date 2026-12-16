@@ -40,7 +40,6 @@ const pageParamSchema = z.object({
     cursor: optionalString,
     limit: optionalNumber,
 });
-// ─── agent ─────────────────────────────────────────────────────────────
 export const agentListSchema = pageParamSchema;
 export const agentGetSchema = z.object({ agent_name: z.string().min(1) });
 // The server remains authoritative for legacy URL allowlisting. Reject emoji
@@ -79,7 +78,6 @@ export const agentUpdateSchema = z.object({
     avatar: agentAvatarSchema,
 });
 export const agentDeleteSchema = z.object({ agent_name: z.string().min(1) });
-// ─── cron ──────────────────────────────────────────────────────────────
 export const cronListSchema = z.object({
     agent_name: optionalString,
     cursor: optionalString,
@@ -175,7 +173,6 @@ export const cronSessionsSchema = z.object({
     cursor: optionalString,
     limit: optionalNumber,
 });
-// ─── session ───────────────────────────────────────────────────────────
 export const sessionListSchema = z.union([
     z.object({
         mode: z.literal('peers'),
@@ -257,13 +254,11 @@ export const communicationMessagesSchema = z
     .refine((v) => Boolean(v.to) || Boolean(v.from), {
     message: 'communication messages requires either `to` or `from`',
 });
-// ─── help ──────────────────────────────────────────────────────────────
 /**
  * Each `<group> help` accepts no args. Dispatcher normalizes `-h` aliases
  * (e.g. `agent -h`) to the canonical `agent help` before schema lookup.
  */
 export const helpSchema = z.object({});
-// ─── command → schema map ──────────────────────────────────────────────
 /**
  * 命令字符串 → zod schema 的统一表。dispatcher 用 command key 查 schema,
  * 一次校验,然后把已校验的 args 传给同名 handler。

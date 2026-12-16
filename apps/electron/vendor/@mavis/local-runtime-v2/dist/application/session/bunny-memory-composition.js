@@ -12,6 +12,7 @@ import { initializeBunnyWriteReview } from '../../service/write-review/index.js'
 import { clearDeliveryBaselines } from '../../service/assignment/index.js';
 import { createComputerUseTaskGrantStore, } from '../../service/computer-use/index.js';
 import { composeBunnyOwners } from './bunny-composition.js';
+import { createSessionSystemByokChecker, isUnmanagedModelSelection, } from './session-title-policy.js';
 import { isBunnyMainConversation, withShadowConclusions, } from './assignment-snapshot-product.js';
 import { createBunnyCompactionFeatures, readHandoffHeader } from './bunny-compaction-features.js';
 import { gateBunnyCommunication } from './bunny-enabled-gate.js';
@@ -45,7 +46,7 @@ function bunnyWriteReview(input, telemetry, scene) {
  * them, so they share one gate and a dispatch goes for review as one request. A field that gets a
  * scene of its own gets a gate of its own, and is then reviewed apart.
  */
-function taskWriteReviews(input, telemetry) {
+function taskWriteReviews(input, telemetry, byok) {
     const dispatch = bunnyWriteReview(input, telemetry, SAFETY_SCENE.BunnyTaskDispatch);
     return {
         taskTitle: dispatch,
@@ -56,6 +57,8 @@ function taskWriteReviews(input, telemetry) {
         cancelReason: bunnyWriteReview(input, telemetry, SAFETY_SCENE.BunnyTaskCancelReason),
         report: bunnyWriteReview(input, telemetry, SAFETY_SCENE.BunnyTaskReport),
         verdict: bunnyWriteReview(input, telemetry, SAFETY_SCENE.BunnyReviewConclusion),
+        ...(byok?.isByokSession ? { isByokSession: byok.isByokSession } : {}),
+        ...(byok?.isByokModel ? { isByokModel: byok.isByokModel } : {}),
     };
 }
 export function composeBunnyWithMemory(input, files, close, 
@@ -98,13 +101,22 @@ bindLate) {
         warn: (error) => telemetry?.failure({ scope: 'memory', error: memoryFailure(error) }),
     });
     const modelConfig = input.product.preparation.configBuilder.config;
+    const runtimeConfig = modelConfig;
+    const isByokSession = createSessionSystemByokChecker({
+        config: runtimeConfig,
+        getSessionSystem: () => input.sessionSystem,
+        rootAgents: [BUNNY_AGENT_NAME],
+    });
     const bunny = composeBunnyOwners({
         ...input.options,
         // Reset and restore replace the memory directory; a restored memory over the limit is evicted.
         withMemoryLock: (run) => memory.service.store.withReplacement(run),
         workingState: workingState.service,
-        // Task records and reports are reviewed too, whatever model the Session runs.
-        writeReview: taskWriteReviews(input, telemetry),
+        // Task records and reports are reviewed according to the Session's model (managed vs BYOK).
+        writeReview: taskWriteReviews(input, telemetry, {
+            isByokSession,
+            isByokModel: (selection) => isUnmanagedModelSelection(runtimeConfig(), selection),
+        }),
         ...(state
             ? {
                 bunnyState: {

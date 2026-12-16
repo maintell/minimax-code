@@ -1,8 +1,10 @@
 import { withProgrammaticResult } from '@mavis/agent-core/tools';
 import { emptyWindowListLine, hasForegroundEscalationSignal, heldBackgroundGuidance, parseStructuredRecord, readOperationalSignal, secondaryActionDispatchGuidance, unresolvedWindowRecoveryGuidance, } from './background-refusal.js';
 import { resultNote } from './desktop-note.js';
+import { compactApplicationMenus, filterInteractiveObservationRows, summarizeWindowButtons, windowInputElements, } from './interactive-compact.js';
 import { WindowObservations } from './observation-cache.js';
 import { notePixelRead, screenshotContextText } from './screenshot-context.js';
+import { transcodePngScreenshotToJpeg } from '../../../infra/util/model-image-preprocess.js';
 import { COMPUTER_ACTION_TOOLS, computerActionData, numberValue } from '../result/action-data.js';
 import { appListData, appListPage } from '../result/app-list.js';
 import { computerObservationData, launchedWithoutWindow } from '../result/observation-data.js';
@@ -127,6 +129,30 @@ export function createComputerUsePortClient(input) {
         },
     };
 }
+const AUTO_SCREENSHOT_FALLBACK_NOTE = 'No actionable AX controls were exposed inside this window; screenshot included automatically so you can target controls with background x/y coordinates.';
+const AUTO_SCREENSHOT_GEOMETRY_CONFLICT_NOTE = 'No actionable AX controls were exposed inside this window; screenshot included automatically for visual inspection only. Geometry conflict: the AX window frame disagrees with the reported capture bounds, so do not use this window pixel transform for coordinate input; use primary-desktop foreground recovery after announcing focus, or stop if background-only is required.';
+function appendTrustedResultImages(content, record, unresolved) {
+    for (const image of trustedResultImages(record, unresolved)) {
+        const resolved = computerUseResultImage(image);
+        // Oversized screenshots are re-encoded after the call like every tool image;
+        // a request leaves out any image still above the per-image provider limit.
+        if (resolved)
+            content.push({ type: 'image', ...resolved });
+    }
+}
+function recordHasGeometryConflict(record) {
+    const state = record ? parseStructuredRecord(record) : undefined;
+    return Boolean(state && hasWindowGeometryConflict(state));
+}
+function withAutoScreenshotNote(text, content, record, target) {
+    if (!target?.autoScreenshotFallback || !content.some((item) => item.type === 'image')) {
+        return text;
+    }
+    const note = recordHasGeometryConflict(record)
+        ? AUTO_SCREENSHOT_GEOMETRY_CONFLICT_NOTE
+        : AUTO_SCREENSHOT_FALLBACK_NOTE;
+    return `${note}\n\n${text}`;
+}
 export function computerUseToolResult(name, value, input, target) {
     const record = isRecord(value) ? value : undefined;
     const unresolved = name === 'computer_app_state' && isUnresolvedWindow(record);
@@ -137,18 +163,11 @@ export function computerUseToolResult(name, value, input, target) {
             observations,
             updateBaseline: target?.updateBaseline ?? true,
         });
-    let text = view.text;
-    const content = [{ type: 'text', text }];
-    const images = trustedResultImages(record, unresolved);
-    for (const image of images) {
-        const resolved = computerUseResultImage(image);
-        // Oversized screenshots are re-encoded after the call like every tool image;
-        // a request leaves out any image still above the per-image provider limit.
-        if (resolved)
-            content.push({ type: 'image', ...resolved });
-    }
-    text = describeScreenshotAvailability(name, text, content);
+    const content = [{ type: 'text', text: view.text }];
+    appendTrustedResultImages(content, record, unresolved);
+    let text = describeScreenshotAvailability(name, view.text, content);
     text = windowScreenshotCoordinateText(name, text, record, content);
+    text = withAutoScreenshotNote(text, content, record, target);
     const noteData = resultNote(name, record, unresolved);
     if (noteData)
         text = `${noteData.note}\n\n${text}`;
@@ -249,31 +268,52 @@ function isUnresolvedWindow(record) {
     return (typeof state?.degraded_reason === 'string' &&
         state.degraded_reason.startsWith('ax_window_unresolved'));
 }
+function resolveRepeatWindowRead(name, record, context) {
+    if (name !== 'computer_app_state' || !record || record.isError === true)
+        return false;
+    if (isUnresolvedWindow(record))
+        return false;
+    const state = parseStructuredRecord(record);
+    if (!state)
+        return false;
+    const pid = numberValue(context.input?.pid) ?? numberValue(state.pid);
+    const windowKey = observedWindowRef(context.input, state, pid);
+    return context.observations.noteWindowBoilerplate(windowKey, context.updateBaseline);
+}
+function normalizeNativeResultText(name, sourceText, record) {
+    const receiptText = COMPUTER_ACTION_TOOLS.has(name)
+        ? screenshotContextText(sourceText.replace(/;?\s*not verified — confirm with a screenshot\.?/gu, ''), record, parseStructuredRecord)
+        : sourceText;
+    const rawText = name === 'computer_window_list' ? formatWindowList(receiptText, record) : receiptText;
+    return name === 'computer_desktop_state' ? desktopCoordinateText(rawText, record) : rawText;
+}
+function appStateCoverageSection(record, nativeText, repeatWindowRead) {
+    const conflict = recordHasGeometryConflict(record);
+    return [
+        truncatedObservationText(nativeText, conflict),
+        windowCoverageText(record, nativeText),
+        backgroundRouteText(record, repeatWindowRead),
+        editableSnapshotFidelityText(record),
+    ]
+        .filter(Boolean)
+        .join('\n\n');
+}
 function computerUseResultText(name, value, record, context) {
     const sourceText = baseComputerUseResultText(value, record);
     const verification = verificationResultText(name, sourceText, record);
     if (verification !== undefined) {
         return { text: verification, menuOmitted: false, treeTruncated: false };
     }
-    // Drop the driver's per-receipt "not verified" tail on
-    // action results; it repeated on every click/key/type and only grew the context.
-    const receiptText = COMPUTER_ACTION_TOOLS.has(name)
-        ? screenshotContextText(sourceText.replace(/;?\s*not verified — confirm with a screenshot\.?/gu, ''), record, parseStructuredRecord)
-        : sourceText;
-    const rawText = name === 'computer_window_list' ? formatWindowList(receiptText, record) : receiptText;
-    const nativeText = name === 'computer_desktop_state' ? desktopCoordinateText(rawText, record) : rawText;
+    const nativeText = normalizeNativeResultText(name, sourceText, record);
+    const repeatWindowRead = resolveRepeatWindowRead(name, record, context);
     const body = name === 'computer_app_state'
-        ? windowObservationBody(exposeElementState(nativeText, record), nativeText, record, context)
+        ? windowObservationBody(exposeElementState(nativeText, record), nativeText, record, {
+            ...context,
+            repeatWindowRead,
+        })
         : { text: nativeText, menuOmitted: false, treeTruncated: false };
     const coverage = name === 'computer_app_state'
-        ? [
-            truncatedObservationText(nativeText),
-            windowCoverageText(record, nativeText),
-            backgroundRouteText(record),
-            editableSnapshotFidelityText(record),
-        ]
-            .filter(Boolean)
-            .join('\n\n')
+        ? appStateCoverageSection(record, nativeText, repeatWindowRead)
         : '';
     const appActivity = name === 'computer_app_list' ? appActivityText(record) : '';
     const observation = [appActivity, coverage, body.text].filter(Boolean).join('\n\n');
@@ -283,13 +323,17 @@ function computerUseResultText(name, value, record, context) {
 /** The window tree of app_state, and whether it was cut or reported incomplete. */
 function windowObservationBody(annotatedText, nativeText, record, context) {
     // Refs replace driver tokens, so the driver's note about its old snapshots means nothing.
-    const stateText = annotatedText.replace(/\n*Invalidated snapshots [^\n]*/u, '');
+    const rawStateText = annotatedText.replace(/\n*Invalidated snapshots [^\n]*/u, '');
     const state = record ? parseStructuredRecord(record) : undefined;
+    const interactiveOnly = context.input?.interactive_only === true;
+    const stateText = interactiveOnly
+        ? filterInteractiveObservationRows(rawStateText, state)
+        : rawStateText;
     const partial = isPartialObservation(state, context.input);
     const refs = recordWindowObservation({ stateText, record, state, partial }, context);
-    const guided = withRefGuidance(stateText, state, refs);
+    const guided = withRefGuidance(stateText, state, refs, context.repeatWindowRead === true);
     const compacted = compactApplicationMenus(guided, record);
-    const capped = partial ? { text: compacted, omitted: 0 } : capObservationRows(compacted);
+    const capped = partial && !interactiveOnly ? { text: compacted, omitted: 0 } : capObservationRows(compacted);
     const rowsText = summarizeWindowButtons(capped.text, record);
     // A walk cut by the driver's time budget reports truncated: true and has no
     // node-limit sentence; the sentence alone would report a partial tree as whole.
@@ -312,6 +356,7 @@ function windowObservationBody(annotatedText, nativeText, record, context) {
 function isPartialObservation(state, input) {
     return (typeof state?.filtered_element_count === 'number' ||
         (typeof input?.query === 'string' && input.query.length > 0) ||
+        input?.interactive_only === true ||
         typeof input?.max_depth === 'number' ||
         typeof input?.max_elements === 'number');
 }
@@ -360,10 +405,13 @@ function observationRows(text) {
     }
     return { rowBodies, textRows };
 }
-function withRefGuidance(text, state, refs) {
+function withRefGuidance(text, state, refs, repeatWindowRead = false) {
     if (!state || refs.size === 0)
         return text;
-    const geometryGuidance = hasWindowGeometryConflict(state)
+    const conflict = hasWindowGeometryConflict(state);
+    if (repeatWindowRead && !conflict)
+        return text;
+    const geometryGuidance = conflict
         ? ' Geometry conflict: the AX window frame disagrees with the reported capture bounds. Do not use AX frames or this window pixel transform for coordinate input, even though native screenshot_frame_valid is true. Fresh semantic element actions remain available if supported. For pixel recovery, announce foreground work, inspect computer_desktop_state, and use the visible target on the primary desktop with scope:desktop. Stop if the target cannot be observed there or background-only is required.'
         : '';
     return `Refs like e12 stay valid across reads of this window; pass one as element_token.${geometryGuidance}\n\n${text}`;
@@ -468,12 +516,12 @@ function observedFlag(value) {
     return JSON.stringify(value);
 }
 const MACOS_BACKGROUND_COORDINATE_TEXT = 'Background coordinate input: supported. x/y from this exact window screenshot is delivered to this window in the background without activating it, including when other windows cover it. For an unlabeled control, ground it on the screenshot and click its x/y in the background before considering foreground; the driver refuses a window it cannot reach in the background.';
-function backgroundRouteText(record) {
+function backgroundRouteText(record, repeatWindowRead = false) {
     const state = record ? parseStructuredRecord(record) : undefined;
     if (!state)
         return '';
     if (!isRecord(state.background_input))
-        return process.platform === 'darwin' && typeof state.window_id === 'number'
+        return !repeatWindowRead && process.platform === 'darwin' && typeof state.window_id === 'number'
             ? MACOS_BACKGROUND_COORDINATE_TEXT
             : '';
     const routes = state.background_input.routes;
@@ -507,64 +555,15 @@ function desktopCoordinateText(text, record) {
     // Preserve raw metadata for diagnostics; make the action-facing units unambiguous.
     return text.replace(/^desktop screenshot[^\n]*/u, `desktop screenshot ${width}x${height} px (screen ${screenWidth}x${screenHeight} pts; pixels per point: x=${width / screenWidth}, y=${height / screenHeight}). Desktop action x/y use these screenshot pixels; do not divide them by the pixels-per-point ratio.`);
 }
-/** Keep large application menus from externalizing the window's actionable controls. */
-function compactApplicationMenus(text, record) {
-    if (text.length <= 16_000)
-        return text;
-    const state = record ? parseStructuredRecord(record) : undefined;
-    // Explicit semantic queries may intentionally target a menu; preserve those results.
-    if (!state ||
-        typeof state.filtered_element_count === 'number' ||
-        !Array.isArray(state.elements)) {
-        return text;
-    }
-    const menu = state.elements.find((element) => isRecord(element) &&
-        element.role === 'AXMenuBar' &&
-        element.depth === 0 &&
-        Number.isInteger(element.element_index));
-    if (!menu)
-        return text;
-    const pattern = new RegExp(`^- \\[${menu.element_index}\\] AXMenuBar\\b`, 'mu');
-    const start = text.search(pattern);
-    if (start < 0)
-        return text;
-    // Never discard a subsequent window or a different surface.
-    if (/^- (?:\[[0-9]+\] )?AXWindow\b/mu.test(text.slice(start)))
-        return text;
-    return `${text.slice(0, start).trimEnd()}\n\nApplication menu subtree omitted from this large default observation. Window controls and their refs are retained. To inspect a menu, call computer_app_state with query set to the visible menu label (for example 文件 or File). The header total includes omitted menu elements.`;
-}
-/** Keep window-owned buttons discoverable when a large document tree is externalized. */
-function summarizeWindowButtons(text, record = {}) {
-    if (text.length <= 16_000 || record.isError === true || isUnresolvedWindow(record))
-        return text;
-    const state = parseStructuredRecord(record);
-    if (!state || typeof state.filtered_element_count === 'number' || !Array.isArray(state.elements))
-        return text;
-    const root = state.elements.find((node) => isRecord(node) && node.role === 'AXWindow' && node.depth === 0);
-    if (!isRecord(root) || !Number.isInteger(root.element_index))
-        return text;
-    const indices = new Set(state.elements
-        .filter((node) => isRecord(node) &&
-        node.role === 'AXButton' &&
-        node.parent_index === root.element_index &&
-        Number.isInteger(node.element_index))
-        .map((node) => node.element_index));
-    const lines = text
-        .split('\n')
-        .filter((line) => {
-        const match = /^\s*- \[(\d+)\] AXButton\b/u.exec(line);
-        return match && indices.has(Number(match[1]));
-    })
-        .slice(0, 12);
-    if (lines.length === 0)
-        return text;
-    return `Window AXButton controls (up to 12 under the rendered window root; native layout containers may be collapsed; not semantic labels). Identify controls from a fresh screenshot before acting; do not infer close/minimize from order or position alone.\n${lines.map((line) => line.trim()).join('\n')}\n\nFull window observation follows:\n${text}`;
-}
-/** The pinned native driver reports its walk limit in the observation text. */
-function truncatedObservationText(text) {
-    if (!/AX tree truncated at \d+ nodes/u.test(text))
+/** The pinned native driver reports its node-budget walk limit in the observation text. */
+function truncatedObservationText(text, geometryConflict = false) {
+    if (!/AX tree truncated at \d+ nodes|PARTIAL TREE: the max_elements node budget ran out after \d+ node\(s\)/u.test(text)) {
         return '';
-    return 'Incomplete AX observation: the native tree walk reached its node limit BEFORE semantic filtering. Zero query matches do not prove the control or menu is absent. Retry this exact window once with the same query, omitting max_elements and max_depth to use native defaults (or increase limits if already using defaults). Do not cycle through synonyms with the same or smaller limits. If the wider observation remains incomplete, use a fresh screenshot to locate the target; do not infer coordinates from this partial tree.';
+    }
+    const tail = geometryConflict
+        ? 'If the wider observation remains incomplete, inspect a fresh screenshot visually or use primary-desktop foreground recovery after announcing focus; do not use window pixel coordinates under a geometry conflict, and do not infer coordinates from this partial tree.'
+        : 'If the wider observation remains incomplete, locate the target on a fresh screenshot of this exact window and click its x/y directly in the background; do not infer coordinates from this partial tree.';
+    return `Incomplete AX observation: the native tree walk reached its node limit BEFORE semantic filtering. Zero query matches do not prove the control or menu is absent. Retry this exact window once with the same query, omitting max_elements and max_depth to use native defaults (or pass interactive_only:true / increase max_elements if already using defaults). Do not cycle through synonyms with the same or smaller limits. ${tail}`;
 }
 function windowCoverageText(record, text) {
     const state = record ? parseStructuredRecord(record) : undefined;
@@ -740,25 +739,6 @@ function hasWindowGeometryConflict(state) {
     // a capture conflict; an out-of-viewport child does not invalidate the frame.
     return pairs.some(([ax, captured]) => Math.abs(ax - captured) > 8);
 }
-function* windowInputElements(elements) {
-    let applicationMenuDepth;
-    for (const element of elements) {
-        if (!isRecord(element))
-            continue;
-        if (applicationMenuDepth !== undefined &&
-            typeof element.depth === 'number' &&
-            element.depth <= applicationMenuDepth) {
-            applicationMenuDepth = undefined;
-        }
-        if (element.role === 'AXMenuBar' && element.depth === 0)
-            applicationMenuDepth = 0;
-        // Mixed observations can contain both exact-window controls and the app's
-        // menu tree. Suppress the whole menu subtree, including Help text fields.
-        if (applicationMenuDepth !== undefined)
-            continue;
-        yield element;
-    }
-}
 function baseComputerUseResultText(value, record) {
     if (typeof value === 'string')
         return value;
@@ -923,7 +903,7 @@ function computerUseResultImage(value) {
     if (!data)
         return undefined;
     const mimeType = typeof value.mimeType === 'string' ? value.mimeType : 'image/png';
-    return { data, mimeType };
+    return transcodePngScreenshotToJpeg(data, mimeType) ?? { data, mimeType };
 }
 function isRecord(value) {
     return typeof value === 'object' && value !== null && !Array.isArray(value);

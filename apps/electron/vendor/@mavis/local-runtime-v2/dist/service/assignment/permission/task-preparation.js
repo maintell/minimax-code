@@ -1,15 +1,68 @@
 import { isBunnyAgentName } from '@mavis/shared/agent-avatar';
-import { assignmentModelUnavailable } from '../../coordinator-text/index.js';
+import { ASSIGNMENT_ERROR, assignmentModelUnavailable, takeoverClosed, } from '../../coordinator-text/index.js';
+import { isAssignedByBunny } from '../../session-system/index.js';
 import { COMPUTER_USE_GRANT_CONFIRMATION, } from '../contracts.js';
+import { coded } from '../state/assignment-refusals.js';
+import { bindDispatchScopeSession, currentDispatchDecision } from '../text-review/task-text.js';
 /**
- * The task model, checked before any directory or session exists: a model the
- * Runtime cannot resolve fails the create instead of a task that fails on its
- * first turn. Resolution only; no model request is sent.
+ * The task a new one takes over (R5.4): one of Bunny's tasks that is still
+ * open. Checked before anything is stopped or created.
  */
-export async function checkedAssignmentModel(options, input, caller) {
-    const model = options.taskModel
-        ? await options.taskModel(caller.agentName, input.model)
-        : input.model;
+export async function takeoverOriginal(options, sessionId) {
+    if (sessionId === undefined)
+        return undefined;
+    const session = await options.sessions.get(sessionId);
+    const assignment = session && !session.archived ? await options.tasks.get(sessionId) : undefined;
+    if (!isAssignedByBunny(assignment))
+        throw coded(ASSIGNMENT_ERROR.takeoverNotOwned, 'ASSIGNMENT_TAKEOVER_NOT_OWNED');
+    if (assignment.completion)
+        throw coded(takeoverClosed(assignment.completion.state), 'ASSIGNMENT_TAKEOVER_CLOSED');
+    return { sessionId, assignment };
+}
+function trimOptionalOverride(value, name) {
+    if (value === undefined)
+        return undefined;
+    const trimmed = value.trim();
+    if (!trimmed)
+        throw new Error(`${name} must not be empty`);
+    return trimmed;
+}
+function requireToolModelResolver(options, label) {
+    if (options.resolveToolModel)
+        return options.resolveToolModel;
+    throw Object.assign(new Error(`现在读不到可选模型，无法核对“${label ?? ''}”，任务没有派发。`), {
+        status: 409,
+        code: 'BUNNY_TASK_MODEL_CATALOG_UNAVAILABLE',
+    });
+}
+/**
+ * Resolves `model` / `effort` strings passed on `assignment_create` into a concrete
+ * `ConversationModelSelection` before pre-write review and Session creation.
+ */
+export async function resolveToolOverrideModel(options, caller, override) {
+    const wantedModel = trimOptionalOverride(override.model, 'model');
+    const wantedEffort = trimOptionalOverride(override.effort, 'effort');
+    const resolver = requireToolModelResolver(options, wantedModel ?? wantedEffort);
+    return resolver(caller.agentName, {
+        ...(wantedModel ? { model: wantedModel } : {}),
+        ...(wantedEffort ? { effort: wantedEffort } : {}),
+    });
+}
+async function resolveDispatchModel(options, input, caller) {
+    const pinned = currentDispatchDecision({ input });
+    if (pinned?.modelResolved)
+        return pinned.model;
+    return options.taskModel ? options.taskModel(caller.agentName, input.model) : input.model;
+}
+/**
+ * The task model, checked before any directory or session exists and before any taken-over task
+ * is stopped: an unlogged-in, disabled, retired or invalid model fails closed here instead of
+ * silently falling back to the global default or stopping the original task first.
+ */
+export async function checkedAssignmentModel(options, input, caller, sessionId) {
+    if (sessionId)
+        bindDispatchScopeSession(input, sessionId);
+    const model = await resolveDispatchModel(options, input, caller);
     if (!model || !options.checkModel)
         return model;
     try {

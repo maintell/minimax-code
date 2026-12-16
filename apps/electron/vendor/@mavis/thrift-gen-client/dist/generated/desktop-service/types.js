@@ -98,6 +98,11 @@ export const AuthState = {
     AUTH_MISMATCH: 5,
     ANONYMOUS: 6,
 };
+export const ContextWindowOptionBadgeStyle = {
+    Unknown: 0,
+    Outline: 1,
+    Filled: 2,
+};
 export const DriveNodeType = {
     Folder: 1,
     File: 2,
@@ -110,6 +115,10 @@ export const DriveNodeSource = {
 export const EntitlementDenialCode = {
     LIMIT_EXCEEDED: 1,
     NOT_INCLUDED: 2,
+};
+export const PluginDeliveryTarget = {
+    DESKTOP: 1,
+    CLOUD: 2,
 };
 export const PluginInstallationPolicy = {
     USER_MANAGED: 1,
@@ -418,6 +427,7 @@ export const FeedbackCategory = {
     MESSAGE_DISLIKE: 7,
     MULTIMODAL_ARTIFACT: 8,
     SAFETY_REVIEW: 9,
+    ACCOUNT_APPEAL: 99,
 };
 export const FeedbackDiagnosticLogStatus = {
     FEEDBACK_DIAGNOSTIC_LOG_STATUS_UNSPECIFIED: 0,

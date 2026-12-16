@@ -48,10 +48,9 @@ export class CodeHostScheduler {
         this.admit(state, options.priority);
         const run = this.enqueue(state, options.priority, async () => {
             // A user action goes out even inside the platform's backoff window, the same
-            // way it goes out past the hourly budget: the user asked for it. The platform
-            // answers with the wait it wants, which observeFailure records.
-            if (options.priority !== 'user')
-                this.assertNotRateLimited(state);
+            // way it goes out past the hourly budget: the user asked for it. A queued
+            // background read re-checks both the backoff and the budget spent ahead of it.
+            this.admit(state, options.priority);
             const sentAtMs = this.options.nowMs();
             try {
                 const value = await task();

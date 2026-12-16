@@ -12,9 +12,13 @@ export function composeProcessLocalApplication(input) {
         skills: {
             listSkills: (request) => input.listSkills(request),
             listRuntimeSkills: (request) => input.listRuntimeSkills(request),
+            setSkillEnabled: (request, enabled) => input.setSkillEnabled(request, enabled),
         },
         plugins: input.plugins,
-        miniApps: createProcessLocalMiniAppApplication(input.pluginControl, input.miniApp, input.miniAppMemory),
+        miniApps: createProcessLocalMiniAppApplication(input.pluginControl, input.miniApp, input.miniAppMemory, {
+            grantWaits: input.miniAppGrantWaits,
+            autostart: input.miniAppAutostart,
+        }),
         workspace: { ...input.compatibility.peripherals.workspace },
         plan: { isEntryEnabled: input.planEntryEnabled },
         ...(input.sessionReports ? { sessionReports: input.sessionReports } : {}),
@@ -30,7 +34,9 @@ export function composeProcessLocalApplication(input) {
         ...(input.pluginHookSessions ? { pluginHookSessions: input.pluginHookSessions } : {}),
         ...(input.mcpAuth ? { mcpAuth: input.mcpAuth } : {}),
         ...(input.miniAppAgent
-            ? { miniAppAgent: createProcessLocalMiniAppAgentApplication(input.miniAppAgent) }
+            ? {
+                miniAppAgent: createProcessLocalMiniAppAgentApplication(input.miniAppAgent, input.miniAppGrantWaits),
+            }
             : {}),
         ...(tools
             ? {

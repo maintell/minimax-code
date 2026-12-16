@@ -39,8 +39,8 @@ export class TestRealm {
                 return found;
             },
         });
-        // `mount`'s spec nests the test's own callbacks (`mcp`, `model`, `agent`, `composer`, `core`,
-        // `mods`) that the driver calls later with host values; they cross as boundary wrappers.
+        // `mount`'s spec nests the test's own callbacks (`mcp`, `http`, `model`, `agent`, `composer`,
+        // `core`, `mods`) that the driver calls later with host values; they cross as boundary wrappers.
         const mount = ((spec) => options.testing.mount(boundary.toHostTree(spec)));
         modules.set(options.specifiers.testing, Object.freeze({ ...options.testing, mount }));
         const module = boundary.object();

@@ -2,7 +2,9 @@ import { homedir } from 'node:os';
 import { isAbsolute, resolve as resolvePath } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseBatchDeleteResult, parseBatchItemResults, parseDeletePreview, parseDriveNode, parseNodeList, parseNodeWithPath, parsePreparedUpload, requireDownloadUrl, SpaceError, spaceErrorFromHttpStatus, throwIfDriveBusinessFailure, toDriveNumber, } from '../space/index.js';
-import { DesktopGatewayHttpError, DesktopMatrixAuthError, } from './matrix-client.js';
+import { accountOnHoldToolText, isAccountOnHoldErrorCode, isAccountOnHoldPayload, readAccountHoldWindowFromPayload, } from '../account-hold.js';
+import { readMatrixAuthRequiredReason } from '../cloud/matrix-tools/types.js';
+import { DesktopGatewayHttpError, DesktopMatrixAuthError, readGatewayErrorMessage, } from './matrix-client.js';
 /** archon-biz drive routes, the same API the Space page uses, on the managed gateway host. */
 export const DESKTOP_SPACE_DRIVE_PREFIX = '/minimax-cloud/api/v1/drive';
 /** Classic library download on the same gateway; drive routes reject classic (`cs_`) items. */
@@ -99,7 +101,12 @@ export class DesktopSpaceDriveBackend {
         await this.post(filePath(nodeId, 'rename'), { new_name: newName }, signal);
     }
     async previewDelete(nodeId, signal) {
-        return parseDeletePreview(await this.request({ method: 'DELETE', route: filePath(nodeId), query: { dry_run: true }, signal }));
+        return parseDeletePreview(await this.request({
+            method: 'DELETE',
+            route: filePath(nodeId),
+            query: { dry_run: true },
+            signal,
+        }));
     }
     async deleteNode(nodeId, signal) {
         await this.request({ method: 'DELETE', route: filePath(nodeId), signal });
@@ -149,7 +156,17 @@ export class DesktopSpaceDriveBackend {
         catch (error) {
             throw gatewayFailure(error);
         }
-        throwIfDriveBusinessFailure(response);
+        // The gateway answers a hold with HTTP 200 and `errorCode`, so it is read
+        // before the drive business-failure mapping.
+        const serverMessage = readGatewayErrorMessage(response);
+        if (isAccountOnHoldPayload(response)) {
+            throw accountOnHoldSpaceError(readAccountHoldWindowFromPayload(response)?.endAt, serverMessage);
+        }
+        throwIfDriveBusinessFailure(response, serverMessage);
+        const gatewayCode = toDriveNumber(response.errorCode ?? response.error_code);
+        if (gatewayCode) {
+            throw new SpaceError('UPSTREAM', serverMessage ?? 'Space request failed', false, undefined, serverMessage);
+        }
         return response;
     }
 }
@@ -175,33 +192,36 @@ function filePath(nodeId, suffix) {
     const base = `file/${encodeURIComponent(nodeId)}`;
     return suffix ? `${base}/${suffix}` : base;
 }
+function accountOnHoldSpaceError(endAtMs, serverMessage) {
+    return new SpaceError('ACCOUNT_ON_HOLD', accountOnHoldToolText(endAtMs), false, undefined, serverMessage);
+}
 function gatewayFailure(error) {
+    if (readMatrixAuthRequiredReason(error) === 'account_on_hold') {
+        const endAt = error.accountHoldEndAt;
+        return accountOnHoldSpaceError(typeof endAt === 'number' ? endAt : undefined);
+    }
     if (error instanceof DesktopMatrixAuthError) {
         return new SpaceError('UNAUTHORIZED', 'Not signed in to MiniMax Code. Ask the user to sign in, then retry.');
     }
     if (error instanceof DesktopGatewayHttpError) {
-        if (error.statusCode === 401) {
-            return new SpaceError('UNAUTHORIZED', 'Authentication failed. Ask the user to sign in to MiniMax Code again, then retry.');
+        if (isAccountOnHoldErrorCode(error.errorCode)) {
+            return accountOnHoldSpaceError(readHoldEndAtFromText(error.responsePreview), error.serverMessage);
         }
-        return spaceErrorFromHttpStatus(error.statusCode, `${httpErrorMessage(error.responsePreview) ?? `HTTP ${error.statusCode}`} (path=${error.pathname})`);
+        if (error.statusCode === 401) {
+            return spaceErrorFromHttpStatus(error.statusCode, 'Authentication failed. Ask the user to sign in to MiniMax Code again, then retry.', error.serverMessage);
+        }
+        return spaceErrorFromHttpStatus(error.statusCode, `${error.serverMessage ?? `HTTP ${error.statusCode}`} (path=${error.pathname})`, error.serverMessage);
     }
     // Network failures and timeouts: toSpaceError marks them retryable UPSTREAM.
     return error;
 }
-function httpErrorMessage(text) {
-    if (!text.trim())
-        return undefined;
+/** Hold end carried by a non-2xx body preview, which is text rather than a parsed object. */
+function readHoldEndAtFromText(text) {
     try {
-        const body = JSON.parse(text);
-        const baseResp = body.base_resp;
-        for (const value of [body.error, body.message, baseResp?.status_msg]) {
-            if (typeof value === 'string' && value.trim())
-                return value.trim();
-        }
+        return readAccountHoldWindowFromPayload(JSON.parse(text))?.endAt;
     }
     catch {
-        // Not JSON (a proxy page, a truncated body); fall back to the status.
+        return undefined;
     }
-    return undefined;
 }
 //# sourceMappingURL=space-drive-backend.js.map

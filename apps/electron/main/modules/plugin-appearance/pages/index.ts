@@ -1,14 +1,16 @@
 import * as path from "node:path";
-import { Menu, session, nativeTheme, WebContentsView, BrowserWindow, screen, ipcMain, app } from "electron";
+import { Menu, BrowserWindow, session, nativeTheme, WebContentsView, screen, ipcMain, app } from "electron";
 import { LOCAL_DESKTOP_RUNTIME_ID } from "@mavis/shared/desktop-runtime";
 import { IPC_CHANNELS } from "../../../config/constants";
 import { LOCALE } from "../../../config/env";
 import logger from "../../../utils/logger";
 import { getMainWindow } from "../../../windows/mainWindow";
 import { isRegisteredMainRenderer } from "../../../windows/desktopRendererWindow";
+import { registerTransparentWindow } from "../../../windows/utils";
 import { holdWindowsTitlebarForBootOverlay } from "../../../windows/windows-titlebar";
 import { getDesktopConfig } from "../../../ipc/storage.ipc";
 import { getDesktopAppearanceState, onDesktopAppearanceCommitted } from "../../desktop-appearance";
+import { onDesktopLanguageCommitted } from "../../desktop-language";
 import { isUtilityRuntimeReady } from "../../local-runtime/utility";
 import { pluginBootLinks } from "../boot-link";
 import { pluginDetailsLinks } from "../details-link";
@@ -20,7 +22,7 @@ import { PAGE_CHANNELS } from "./contract";
 import { pageWebPreferences, captureContents } from "./page-contents";
 import { resolvePageAppearance } from "./page-appearance";
 import { configurePageSession, pageSessionPartition } from "./page-session";
-import { PetWindowController, petBrowserWindowOptions } from "./pet-window";
+import { petBrowserWindowOptions, PetWindowController } from "./pet-window";
 export { shouldCreateBootOverlay } from "./boot-overlay";
 
 const PRELOAD_PATH = path.join(__dirname, 'page-preload.js');
@@ -94,6 +96,19 @@ function popupNativeMenu(window, items) {
         });
     });
 }
+/**
+ * Creates the transparent desktop pet window and registers it so native theme background sync
+ * never paints an opaque background over it (Electron drops alpha in `getBackgroundColor()`).
+ */
+export function createPetBrowserWindow(bounds, preloadPath = PRELOAD_PATH) {
+    const window = new BrowserWindow(petBrowserWindowOptions(bounds, preloadPath));
+    registerTransparentWindow(window);
+    window.setAlwaysOnTop(true, 'floating');
+    // macOS: keep the pet out of the Window menu (it never gets its own Dock entry).
+    if (process.platform === 'darwin')
+        window.excludedFromShownWindowsMenu = true;
+    return window;
+}
 function sender(event) {
     return event.senderFrame && event.senderFrame === event.sender.mainFrame ? event.sender.id : null;
 }
@@ -161,12 +176,7 @@ export function setupPluginAppearancePages(service) {
         router,
         createWindow: (bounds) => {
             ensureSession('pet');
-            const window = new BrowserWindow(petBrowserWindowOptions(bounds, PRELOAD_PATH));
-            window.setAlwaysOnTop(true, 'floating');
-            // macOS: keep the pet out of the Window menu (it never gets its own Dock entry).
-            if (process.platform === 'darwin')
-                window.excludedFromShownWindowsMenu = true;
-            return window;
+            return createPetBrowserWindow(bounds, PRELOAD_PATH);
         },
         setScope: (scope) => {
             scopes.pet = scope;
@@ -220,6 +230,7 @@ export function setupPluginAppearancePages(service) {
         pet.sendEvent('appearance', info);
     };
     const disposeAppearance = onDesktopAppearanceCommitted(broadcastAppearance);
+    const disposeLanguage = onDesktopLanguageCommitted(broadcastAppearance);
     nativeTheme.on('updated', broadcastAppearance);
     // Plugin details deep link (spec 8.2): the pet's way in, once the main interface is up.
     pluginDetailsLinks.setLogger((message) => logger.info(message));
@@ -250,6 +261,7 @@ export function setupPluginAppearancePages(service) {
         disposeSlot();
         disposeReset();
         disposeAppearance();
+        disposeLanguage();
         nativeTheme.removeListener('updated', broadcastAppearance);
         ipcMain.removeHandler(PAGE_CHANNELS.init);
         ipcMain.removeHandler(PAGE_CHANNELS.call);

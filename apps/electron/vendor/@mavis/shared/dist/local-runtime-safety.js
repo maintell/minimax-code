@@ -34,6 +34,27 @@ export const SAFETY_SCENE = {
     BunnyReviewConclusion: 'bunny-review-conclusion',
     UserInput: 300,
 };
+/**
+ * `scene` label values of `account_hold_content_review_total`. A closed set: the
+ * metric registry enumerates them, so an unlisted value fails to compile.
+ */
+export const ACCOUNT_HOLD_REVIEW_SCENES = [
+    'user_input',
+    'config_text',
+    'agent_name',
+    'agent_avatar',
+    'cron_title',
+    'project_name',
+    'settings_text',
+    'image',
+    'other',
+];
+/** `result` label values of `account_hold_content_review_total`. */
+export const ACCOUNT_HOLD_REVIEW_RESULTS = ['pass', 'block', 'unavailable', 'skipped'];
+/** Whether a caller-supplied value names a scene the metric accepts. */
+export function isAccountHoldReviewScene(value) {
+    return (typeof value === 'string' && ACCOUNT_HOLD_REVIEW_SCENES.includes(value));
+}
 export function reviewBlocks(result) {
     return !result.pass && result.errorKind !== 'api_error';
 }
@@ -66,7 +87,13 @@ export function createDeferredContentSafetyCapability() {
                     return { pass: false, errorKind: 'local_error' };
                 return current.review(...args);
             },
-            reviewText: async (input) => current ? current.reviewText(input) : { pass: false, errorKind: 'local_error' },
+            reviewText: async (input, sceneHint) => current
+                ? // Forward the hint only when there is one: a caller that passes none must
+                    // see the owner's arity unchanged.
+                    sceneHint === undefined
+                        ? current.reviewText(input)
+                        : current.reviewText(input, sceneHint)
+                : { pass: false, errorKind: 'local_error' },
             reviewV2: async (input) => requireOwner().reviewV2(input),
         },
         bind: (owner) => {

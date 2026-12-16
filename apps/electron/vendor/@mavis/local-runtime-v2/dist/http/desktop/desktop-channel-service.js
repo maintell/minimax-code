@@ -61,6 +61,11 @@ export class DesktopChannelServiceBase extends DesktopServiceMemoryBase {
         // The old mapping resolved the physical binding via the Connection view first.
         return this.channelRouteGone('/channel/connections');
     }
+    beginQQBotPairing(ctx, req) {
+        void ctx;
+        void req;
+        return this.channelRouteGone('/channel/qq/pairing');
+    }
     bindTelegram(ctx, req) {
         void ctx;
         void req;

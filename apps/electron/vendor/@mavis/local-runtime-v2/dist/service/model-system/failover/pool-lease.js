@@ -548,7 +548,6 @@ export class ModelAccessFailoverLease {
         entry.detach();
         this.prepareLeft = { entry, reason: verdict === 'reauth' ? 'reauth' : 'unavailable' };
     }
-    /** Puts the member aside for the reason it failed. */
     rest(current, reason, retryAt, revoked = false) {
         if (reason === 'reauth')
             this.markMember(current, 'reauth', undefined, revoked);

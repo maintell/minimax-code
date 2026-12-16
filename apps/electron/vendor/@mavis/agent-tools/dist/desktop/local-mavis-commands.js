@@ -88,11 +88,11 @@ export const BUNNY_MAVIS_COMMAND_DOCS = {
     },
     'task model list': {
         args: [],
-        summary: 'Read current and available task models from settings. If no model was set, current is absent. Each models entry includes name, providerId and modelId. If the catalog is unavailable, models is empty. No arguments.',
+        summary: 'Read current and available task models from settings. If no model was set, current is absent. Each models entry includes name, providerId, modelId, and efforts when the model offers selectable thinking efforts. If the catalog is unavailable, models is empty. No arguments.',
     },
     'task model set': {
         args: ['model'],
-        summary: 'Set the task model after the user selects one. Pass their selection or custom entry verbatim in model. Returns {model, confirmed} after reading back settings. An exact name, model ID or provider/model match is required. Nothing is saved on BUNNY_TASK_MODEL_NOT_FOUND, BUNNY_TASK_MODEL_AMBIGUOUS or BUNNY_TASK_MODEL_CATALOG_UNAVAILABLE.',
+        summary: 'Set the global default task model in settings only when the user explicitly asks to change the default task model (use assignment_create’s model for a per-task override). Pass their selection or custom entry verbatim in model. Returns {model, confirmed} after reading back settings. An exact name, model ID or provider/model match is required. Nothing is saved on BUNNY_TASK_MODEL_NOT_FOUND, BUNNY_TASK_MODEL_AMBIGUOUS or BUNNY_TASK_MODEL_CATALOG_UNAVAILABLE.',
     },
 };
 /** Internal command vocabulary reused by the standalone Cron adapters. */

@@ -120,6 +120,7 @@ export async function bindImConnection(operations, input) {
             clientName,
             expectedPendingLegacyRouteKeys,
             migration: input.migration === true,
+            expectedPlatformSessionId: input.expectedPlatformSessionId,
         });
         if (existing)
             return existing;
@@ -147,9 +148,7 @@ async function checkBindPreconditions(operations, check) {
         assertLegacyRouteKeysUnchanged(existing.migratedLegacyRouteKeys, expectedPendingLegacyRouteKeys);
         return existing;
     }
-    const authorization = getImAuthorization(operations, current.connectionId);
-    if (!check.migration &&
-        (!authorization || authorization.channel !== current.channel || authorization.errorCode)) {
+    if (!check.migration && !hasCurrentAuthorization(operations, current, check.expectedPlatformSessionId)) {
         throw new LocalImConnectionError(409, 'CHANNEL_CONNECTION_AUTHORIZATION_REQUIRED', 'The Channel Connection no longer has an active authorization.');
     }
     // Connection lane serializes one Connection; nested transport lane
@@ -159,6 +158,15 @@ async function checkBindPreconditions(operations, check) {
         throw new LocalImConnectionError(409, 'CHANNEL_EXTERNAL_ALREADY_BOUND', 'The external Channel account is already bound.');
     }
     return undefined;
+}
+function hasCurrentAuthorization(operations, connection, expectedPlatformSessionId) {
+    const authorization = getImAuthorization(operations, connection.connectionId);
+    if (!authorization || authorization.channel !== connection.channel || authorization.errorCode)
+        return false;
+    if (expectedPlatformSessionId === undefined)
+        return true;
+    return authorization.platformSessionId === expectedPlatformSessionId &&
+        authorization.expiresAt != null && authorization.expiresAt > operations.options.nowMs();
 }
 /** CAS guard: the caller-observed legacy route keys must still be current. */
 function assertLegacyRouteKeysUnchanged(actual, expected) {

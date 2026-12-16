@@ -1,7 +1,6 @@
 import { dialogReviewUnavailable } from '@mavis/shared/local-runtime-safety';
 import { SAFETY_SCENE } from '../content-safety/index.js';
 import { WriteReviewBlockedError, } from './contracts.js';
-import { narrowBlockedSpan, trimSpan } from './narrow.js';
 /** Cap on the reviews one write sends at once; a long section list must not flood the gateway. */
 const MAX_REVIEWS_IN_FLIGHT = 4;
 /** Runs `run` over `items` with at most `limit` pending at once; results keep input order. */
@@ -59,7 +58,13 @@ export function createWriteReviewGate(options) {
         return { kind: 'allow-degraded', reason: 'deadline' };
     };
     const reportDegraded = (info) => options.onDegraded?.(info);
-    const check = async (text, checkOptions = {}, onDegraded = reportDegraded) => {
+    const wholeHit = (text) => ({
+        fragment: text,
+        index: 0,
+        length: text.length,
+        scene,
+    });
+    const check = async (text, _checkOptions = {}, onDegraded = reportDegraded) => {
         // Nothing to judge, and nothing to store that could be replayed into a later prompt.
         if (!text.trim())
             return { kind: 'allow' };
@@ -78,55 +83,13 @@ export function createWriteReviewGate(options) {
             onDegraded({ reason, scene, length: text.length });
             return { kind: 'allow-degraded', reason };
         }
-        // Blocked. The gateway names no substring, so narrow one out of the same text: the writer
-        // is told where to rewrite. The location is only reported, never stored.
-        if (checkOptions.locate === false)
-            return { kind: 'block', hit: unlocated(text) };
-        return { kind: 'block', hit: await locate(text) };
-    };
-    const probe = async (slice) => {
-        if (!slice.trim())
-            return false;
-        const sliceResult = await reviewOnce(slice);
-        if (!sliceResult)
-            return undefined;
-        const sliceVerdict = verdictOf(sliceResult);
-        if (sliceVerdict === 'unavailable')
-            return undefined;
-        return sliceVerdict === 'block';
-    };
-    const unlocated = (text) => ({
-        fragment: text,
-        index: 0,
-        length: text.length,
-        scene,
-        located: false,
-    });
-    const locate = async (text) => {
-        try {
-            const span = await narrowBlockedSpan(text, probe, { maxProbes: options.maxProbes });
-            const window = span ? trimSpan(text, span) : { fragment: text, index: 0 };
-            // A window narrowing could not finish is still a real blocked range, reported as one.
-            return {
-                fragment: window.fragment,
-                index: window.index,
-                length: window.fragment.length,
-                scene,
-                located: span?.exact === true,
-            };
-        }
-        catch (error) {
-            // Narrowing is a convenience; a failure inside it must still refuse the write.
-            options.warn?.(error);
-            return unlocated(text);
-        }
+        // Blocked in one review request; no binary-search slicing probes are sent.
+        return { kind: 'block', hit: wholeHit(text) };
     };
     const checkAll = async (texts, checkOptions) => {
         const until = checkOptions?.until;
         if (!until)
             return boundedMap(texts, MAX_REVIEWS_IN_FLIGHT, (text) => check(text, checkOptions));
-        // A deadline only judges (see `until`), whatever `locate` the caller passed.
-        const judgeOnly = { ...checkOptions, locate: false };
         let returned = false;
         // A text the deadline overtook already counts as `deadline`: it must not report a second
         // degraded reason when its review finally fails.
@@ -139,7 +102,7 @@ export function createWriteReviewGate(options) {
         // waiting. Never rejects, so the part that runs on after the return cannot go unhandled.
         const reviews = boundedMap(texts.map((text, index) => ({ text, index })), MAX_REVIEWS_IN_FLIGHT, async ({ text, index }) => {
             try {
-                const outcome = await check(text, judgeOnly, whileOpen);
+                const outcome = await check(text, checkOptions, whileOpen);
                 if (!returned)
                     settled[index] = outcome;
                 else if (outcome.kind === 'block') {

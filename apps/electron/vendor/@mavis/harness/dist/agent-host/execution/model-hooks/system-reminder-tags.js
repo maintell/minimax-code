@@ -1,6 +1,6 @@
 /**
- * The system-reminder tag rule every reminder owner and the request tail share, with no other
- * dependency, so any module can use it without an import cycle.
+ * The system-reminder tag rule every reminder owner shares, with no other dependency, so any
+ * module can use it without an import cycle.
  */
 /**
  * Any opening or closing system-reminder tag, however spaced, also one that ends the text: wrapped
@@ -18,10 +18,6 @@ const SYSTEM_REMINDER_TAG = tagPattern(['system-reminder']);
  */
 export function escapeQuotedTags(text, names) {
     return text.replace(new RegExp(tagPattern(names), 'giu'), '<\\$1');
-}
-/** Text carried inside a reminder block, with every system-reminder tag in it made inert. */
-export function escapeSystemReminderTags(text) {
-    return escapeQuotedTags(text, ['system-reminder']);
 }
 /** One `<system-reminder>` block with text and no other system-reminder tag inside. */
 export function isCompleteSystemReminderBlock(content) {

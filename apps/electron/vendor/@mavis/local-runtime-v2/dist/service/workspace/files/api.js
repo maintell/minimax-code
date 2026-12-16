@@ -9,9 +9,10 @@ import { classifyExistingPathError } from './path-error.js';
 import { buildWorkspaceFileThumbnail, normalizeThumbnailMaxEdge, resetWorkspaceFileThumbnailCache, } from './preview/thumbnail.js';
 import { WorkspaceGitChangesCoordinator } from '../git/workspace-git-changes-coordinator.js';
 import { defaultGitChangesCoordinator, git, readWorkspaceFileForDiffScope, getGitChanges, routeGitApi, } from '../git/git-api.js';
+import { isValidUtf8Bytes, splitGitDiffBuffers } from '../operations/git-process.js';
 import { routeFsApi, listFileTree, searchFiles } from './file-search.js';
 import { requiredQuery, json, gitDiffScopes, readJsonBody, readString, notFound, normalizeGitActionPath, resolveWorkspace, resolveInside, isPathInside, } from './file-api-shared.js';
-import { remoteControlFileContentLimitResponse, readWorkspaceFile, readWorkspaceFileOutcome, streamWorkspaceMedia, serveFilePreview, readWorkspaceTextLines, } from './file-content.js';
+import { remoteControlFileContentLimitResponse, readWorkspaceFileOutcome, streamWorkspaceMedia, serveFilePreview, readWorkspaceTextLines, } from './file-content.js';
 import { runOpenCommand } from './open-command.js';
 const VIDEO_PREVIEW_MIME_TYPES = new Map([
     ['.m4v', 'video/x-m4v'],
@@ -157,13 +158,14 @@ async function routeFileMedia(request, url) {
     }
     return streamWorkspaceMedia(resolved.absolute, contentType, request.headers.get('range'));
 }
-async function readDiffFallback(workspace, filePath, scope, diff) {
-    if (diff.trim())
-        return { binary: isBinaryDiff(diff), addedDiff: undefined };
-    if (scope === 'staged')
+async function readDiffFallback(input) {
+    if (input.diff.trim()) {
+        return { binary: Boolean(input.lossyUtf8) || isBinaryDiff(input.diff), addedDiff: undefined };
+    }
+    if (input.scope === 'staged')
         return { binary: false, addedDiff: undefined };
-    const addedDiff = await buildAddedFileDiff(workspace, filePath);
-    const binary = await isUntrackedBinaryFile(workspace, filePath);
+    const addedDiff = await buildAddedFileDiff(input.workspace, input.filePath);
+    const binary = await isUntrackedBinaryFile(input.workspace, input.filePath);
     return { addedDiff, binary };
 }
 function diffPreview(binary, diff, empty) {
@@ -184,7 +186,14 @@ async function routeFileDiff(url) {
     const hasHead = (await git(['rev-parse', '--verify', 'HEAD'], workspace)).code === 0;
     const content = await readWorkspaceFileForDiffScope(workspace, filePath, scope);
     const diff = await git(gitDiffArgs(scope, hasHead, [filePath]), workspace);
-    const { addedDiff, binary } = await readDiffFallback(workspace, filePath, scope, diff.stdout);
+    const lossyDiff = diff.code === 0 && !isValidUtf8Bytes(diff.stdoutBytes);
+    const { addedDiff, binary } = await readDiffFallback({
+        workspace,
+        filePath,
+        scope,
+        diff: diff.stdout,
+        lossyUtf8: lossyDiff,
+    });
     const diffText = diff.code === 0 && diff.stdout.trim() ? diff.stdout : addedDiff?.diff;
     return json({
         ...content,
@@ -214,13 +223,19 @@ async function routeFileDiffs(url, gitChangesCoordinator) {
     const diffBlocksByScope = new Map();
     await Promise.all(requestedScopes.map(async (diffScope) => {
         const diff = await git(gitDiffArgs(diffScope, changes.hasHead), workspace);
-        diffBlocksByScope.set(diffScope, splitDiffBlocksByFile(diff.stdout));
+        diffBlocksByScope.set(diffScope, splitDiffBlocksByFile(diff.stdout, diff.stdoutBytes));
     }));
     const files = changes.files.filter((file) => file.changeScope && requestedScopes.includes(file.changeScope));
     return json(await Promise.all(files.map(async (file) => {
         const fileScope = file.changeScope;
-        const block = diffBlocksByScope.get(fileScope)?.get(file.path);
-        const { addedDiff, binary } = await readDiffFallback(workspace, file.path, fileScope, block ?? '');
+        const entry = diffBlocksByScope.get(fileScope)?.get(file.path);
+        const { addedDiff, binary } = await readDiffFallback({
+            workspace,
+            filePath: file.path,
+            scope: fileScope,
+            diff: entry?.diff ?? '',
+            lossyUtf8: entry?.lossyUtf8 ?? false,
+        });
         return {
             file: file.path,
             ...(file.originalPath ? { originalPath: file.originalPath } : {}),
@@ -228,7 +243,7 @@ async function routeFileDiffs(url, gitChangesCoordinator) {
             deletions: file.deletions,
             status: file.status,
             changeScope: fileScope,
-            ...diffPreview(binary, block ?? addedDiff?.diff, { previewState: 'no_diff' }),
+            ...diffPreview(binary, entry?.diff ?? addedDiff?.diff, { previewState: 'no_diff' }),
         };
     })));
 }
@@ -346,12 +361,18 @@ async function readTextFromGitIndex(workspace, filePath) {
         return undefined;
     }
     const result = await git(['show', `:${normalizedPath}`], workspace);
-    if (result.code !== 0 || !isDiffContextTextContent(result.stdout))
+    if (result.code !== 0 ||
+        !isValidUtf8Bytes(result.stdoutBytes) ||
+        !isDiffContextTextContent(result.stdout)) {
         return undefined;
+    }
     return result.stdout;
 }
 async function readTextForWorkspaceDiff(workspace, filePath) {
-    const content = await readWorkspaceFile(workspace, filePath);
+    const outcome = await readWorkspaceFileOutcome(workspace, filePath);
+    if (!outcome.readSucceeded || outcome.lossyUtf8)
+        return undefined;
+    const content = outcome.value;
     if (content.type !== 'text' || typeof content.content !== 'string')
         return undefined;
     return isDiffContextTextContent(content.content) ? content.content : undefined;
@@ -360,7 +381,7 @@ function readGitDiffScope(scope) {
     return scope === 'staged' || scope === 'unstaged' || scope === 'all' ? scope : 'all';
 }
 function isDiffContextTextContent(content) {
-    return (content.length > 0 && !/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F\uFFFD]/u.test(content));
+    return content.length > 0 && !/[\u0000-\u0008\u000B\u000E-\u001F\u007F]/u.test(content);
 }
 function gitDiffArgs(scope, hasHead, paths = []) {
     const args = ['diff', '--no-ext-diff', '--unified=3'];
@@ -380,15 +401,21 @@ function gitDiffArgs(scope, hasHead, paths = []) {
     args.push('--', ...paths);
     return args;
 }
-function splitDiffBlocksByFile(diff) {
+function splitDiffBlocksByFile(diff, diffBytes) {
     const blocks = new Map();
-    for (const block of diff.split(/(?=^diff --git )/mu)) {
-        if (!block.trim())
+    const textBlocks = diff.split(/(?=^diff --git )/mu).filter((block) => Boolean(block.trim()));
+    const byteBlocks = diffBytes ? splitGitDiffBuffers(diffBytes) : undefined;
+    for (let index = 0; index < textBlocks.length; index += 1) {
+        const block = textBlocks[index];
+        if (!block)
             continue;
         const match = /^diff --git "?a\/(.+?)"? "?b\/(.+?)"?$/mu.exec(block);
         const filePath = match?.[2] ?? match?.[1];
+        const lossyUtf8 = byteBlocks && byteBlocks.length === textBlocks.length
+            ? !isValidUtf8Bytes(byteBlocks[index])
+            : !isValidUtf8Bytes(diffBytes);
         if (filePath)
-            blocks.set(unquoteGitPath(filePath), block.trimEnd());
+            blocks.set(unquoteGitPath(filePath), { diff: block.trimEnd(), lossyUtf8 });
     }
     return blocks;
 }
@@ -397,6 +424,9 @@ function isBinaryDiff(diff) {
 }
 async function buildAddedFileDiff(workspace, filePath) {
     if (!(await isUntrackedWorkspacePath(workspace, filePath)))
+        return undefined;
+    const outcome = await readWorkspaceFileOutcome(workspace, filePath);
+    if (!outcome.readSucceeded || outcome.lossyUtf8)
         return undefined;
     const lines = await readWorkspaceTextLines(workspace, filePath);
     if (!lines)
@@ -418,8 +448,8 @@ async function buildAddedFileDiff(workspace, filePath) {
 async function isUntrackedBinaryFile(workspace, filePath) {
     if (!(await isUntrackedWorkspacePath(workspace, filePath)))
         return false;
-    const content = await readWorkspaceFile(workspace, filePath);
-    return content.type === 'binary';
+    const outcome = await readWorkspaceFileOutcome(workspace, filePath);
+    return outcome.value.type === 'binary' || outcome.lossyUtf8 === true;
 }
 async function isUntrackedWorkspacePath(workspace, filePath) {
     const untracked = await git(['ls-files', '--others', '-z', '--exclude-standard', '--', filePath], workspace);

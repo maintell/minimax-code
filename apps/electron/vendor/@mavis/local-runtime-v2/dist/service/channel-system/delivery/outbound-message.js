@@ -37,24 +37,28 @@ function executionFailureReplyText(error) {
 }
 /**
  * Rebase relative media paths to `<workspace>/<path>` so IM senders don't ENOENT
- * on bare basenames. `undefined` when the turn failed or carried no media.
+ * on bare basenames, and keep their authorized workspaces with them.
  */
-function collectedMedia(collected, workspaceDir) {
-    if (collected.error || !collected.media || collected.media.length === 0)
-        return undefined;
-    return collected.media.map((ref) => rebaseMediaPath(ref, workspaceDir));
+function collectedMedia(collected, { workspaceDir, taskFileWorkspaces }) {
+    if (collected.error || !collected.media?.length)
+        return {};
+    return {
+        media: collected.media.map((ref) => rebaseMediaPath(ref, workspaceDir)),
+        ...(workspaceDir ? { workspaceDir } : {}),
+        ...(taskFileWorkspaces ? { taskFileWorkspaces } : {}),
+    };
 }
 /** The outbound message a collected turn response becomes, or nothing to send. */
 export function buildCollectedOutbound(send) {
     const { ctx, sessionId, queueItemId, collected } = send;
     const text = collected.error ? '' : collected.text.trim();
-    const media = collectedMedia(collected, send.workspaceDir);
-    if (!text && !media && !collected.error)
+    const attachments = collectedMedia(collected, send);
+    if (!text && !attachments.media && !collected.error)
         return undefined;
     return {
         ctx,
         text,
-        ...(media ? { media } : {}),
+        ...attachments,
         sessionId,
         queueItemId,
         ...(collected.error ? { error: collected.error } : {}),

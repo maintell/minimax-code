@@ -34,6 +34,7 @@ export async function showRendererIncidentDialog({ parentWindow, title, message,
             ]
             : undefined;
         const result = await uploadLog(extraFiles);
+        const postUploadButtons = isEn ? ['Reload', 'Later'] : ['重新加载', '稍后处理'];
         if (result.success) {
             const uploadId = result.uploadId ?? '';
             if (uploadId) {
@@ -41,28 +42,34 @@ export async function showRendererIncidentDialog({ parentWindow, title, message,
             }
             const userInfo = getUserInfo();
             const uid = userInfo?.realUserID || userInfo?.userID || '';
-            await showMessageBox({
+            const { response: followUp } = await showMessageBox({
                 type: 'info',
                 title: isEn ? 'Logs uploaded' : '日志上传成功',
                 message: isEn ? 'The diagnostic logs were uploaded.' : '异常日志已上传。',
                 detail: `${uid ? `UID: ${uid}\n` : ''}${uploadId ? `UploadId: ${uploadId}` : ''}`,
-                buttons: [isEn ? 'OK' : '知道了'],
+                buttons: postUploadButtons,
                 defaultId: 0,
-                cancelId: 0,
+                cancelId: 1,
                 noLink: true,
             });
+            if (followUp === 0) {
+                onReload();
+            }
         }
         else {
-            await showMessageBox({
+            const { response: followUp } = await showMessageBox({
                 type: 'error',
                 title: isEn ? 'Log upload failed' : '日志上传失败',
                 message: isEn ? 'Log upload failed. Please try again later.' : '日志上传失败，请稍后重试。',
                 detail: result.error,
-                buttons: [isEn ? 'OK' : '知道了'],
+                buttons: postUploadButtons,
                 defaultId: 0,
-                cancelId: 0,
+                cancelId: 1,
                 noLink: true,
             });
+            if (followUp === 0) {
+                onReload();
+            }
         }
         return;
     }

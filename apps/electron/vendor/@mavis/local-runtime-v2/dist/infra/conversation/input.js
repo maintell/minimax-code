@@ -127,9 +127,6 @@ function readOptionalProtocolMetadata(data) {
         ...(origin !== undefined ? { origin } : {}),
     };
 }
-/**
- * Read optional `channelContext` from an inbound body.
- */
 function readOptionalChannelContext(data) {
     const raw = data.channelContext ?? data.channel_context;
     if (!raw || typeof raw !== 'object' || Array.isArray(raw))

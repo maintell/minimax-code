@@ -8,6 +8,9 @@
 import { detach, settleQuietly } from '../../../settle.js';
 import { LocalChannelClientUnavailableError, } from '../../../ingress/runner.js';
 import { prepareChannelOutboundMessage } from '../../../delivery/outbound-message.js';
+import { assembleTelegramNotify } from '../../../notify/notify-format.js';
+import { NOTIFY_CONTENT_TIMEOUT_MS, NOTIFY_MEDIA_TIMEOUT_MS, withNotifyTimeout, } from '../../../notify/notify-failure.js';
+import { ImNotifyPartialContentError, } from '../../../notify/notify-sender.js';
 import { sendTelegramQuestionnaireFallback } from '../questionnaire/telegram-questionnaire-legacy-delivery.js';
 import { SingleReplyQuote, toTelegramReplyAnchor } from './telegram-sender.js';
 export class LocalTelegramChannelClient {
@@ -23,6 +26,76 @@ export class LocalTelegramChannelClient {
         this.resolveSend = resolveSend;
         this.adapter = adapter;
         this.id = clientName.trim();
+    }
+    /**
+     * Bot display name recorded at bind time. Set by the owner that constructed
+     * this client so the constructor stays at four parameters.
+     */
+    setBotNameResolver(resolve) {
+        this.resolveBotName = resolve;
+    }
+    resolveBotName;
+    // ── Proactive notification edge (delivery/notify-sender.ts) ───────────────
+    notifyContext(chatId) {
+        return {
+            platform: 'telegram',
+            chatType: 'private',
+            chatId,
+            senderId: chatId,
+            clientName: this.id,
+        };
+    }
+    async deliveryChatId() {
+        return undefined;
+    }
+    /** Telegram bots can open a DM at any time. */
+    hasPrivateContext() {
+        return true;
+    }
+    async botName() {
+        return this.resolveBotName?.();
+    }
+    async groupName(groupId) {
+        const resolved = await this.resolveSend(this.notifyContext(groupId));
+        return resolved ? resolved.sender.getChatTitle(groupId) : undefined;
+    }
+    /**
+     * Telegram records no registration creator, so a coordinator route has no
+     * verified identity to notify. Inbound is refused for the same reason.
+     */
+    async verifiedCreator() {
+        return undefined;
+    }
+    async sendNotifyContent(input) {
+        if (input.content.type !== 'telegram_rich') {
+            throw new Error(`Telegram notifications require telegram_rich content, got ${input.content.type}`);
+        }
+        const resolved = await this.resolveSend(this.notifyContext(input.receiveId));
+        if (!resolved) {
+            throw new LocalChannelClientUnavailableError({ platform: 'telegram', clientName: this.id });
+        }
+        const markdown = assembleTelegramNotify(input.content.markdown ?? '', input.footer);
+        let sent = 0;
+        try {
+            // A proactive notification answers nothing, so it never quotes an
+            // inbound message; only the chunk counter is passed.
+            await withNotifyTimeout(resolved.sender.sendRichTextTracked(resolved.chatId, markdown, (count) => {
+                sent = count;
+            }), NOTIFY_CONTENT_TIMEOUT_MS, 'telegram body');
+        }
+        catch (error) {
+            const message = error instanceof Error ? error.message : String(error);
+            if (sent === 0)
+                throw error;
+            throw new ImNotifyPartialContentError(sent, message);
+        }
+    }
+    async sendNotifyMedia(input) {
+        const resolved = await this.resolveSend(this.notifyContext(input.receiveId));
+        if (!resolved) {
+            throw new LocalChannelClientUnavailableError({ platform: 'telegram', clientName: this.id });
+        }
+        await withNotifyTimeout(resolved.sender.sendMedia(resolved.chatId, input.ref), NOTIFY_MEDIA_TIMEOUT_MS, 'telegram media');
     }
     /** Per-chat typing-refresh timers; Telegram clears chat actions after ~5s. */
     typingTimers = new Map();

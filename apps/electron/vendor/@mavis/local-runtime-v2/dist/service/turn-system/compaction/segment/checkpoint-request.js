@@ -1,5 +1,5 @@
 import { omitUnsampleableVideosForModel, projectAgentMessagesForModel, } from '@mavis/agent-core/pi-turn-runner';
-import { SEGMENT_PROTOCOL, buildSegmentControlText, buildSegmentSharedPrefixControlText, } from '../../../coordinator-text/index.js';
+import { resolveSegmentProtocol, buildSegmentControlText, buildSegmentSharedPrefixControlText, } from '../../../coordinator-text/index.js';
 import { buildIsolatedTranscript } from './algorithm/transcript.js';
 import { fingerprintRequest, firstRequestDifference, } from './request-fingerprint.js';
 /**
@@ -60,7 +60,7 @@ function buildSharedContext(input, prefix) {
 function buildIsolatedContext(input) {
     const projected = projectAgentMessagesForModel(buildIsolatedTranscript(input.records, input.facts), input.model).messages;
     return {
-        systemPrompt: SEGMENT_PROTOCOL,
+        systemPrompt: resolveSegmentProtocol(),
         messages: [...projected, controlMessage(buildSegmentControlText(input.control), projected)],
     };
 }

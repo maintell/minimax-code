@@ -30,7 +30,6 @@ import { EngineReporting } from './engine-reporting.js';
 import { runProductionPhase } from './engine-production.js';
 import { runVerificationPhase } from './engine-verification.js';
 import { isVerifySkippedTaskAutoContinuable } from './engine-floor-validator.js';
-// ─── Engine ─────────────────────────────────────────────────────────
 const failClosedGateRunner = {
     async run() {
         return {
@@ -51,7 +50,6 @@ export class CycleEngine {
     activeEngines = new Set();
     /** Tracks running cycle loops so cancel() can await graceful shutdown. */
     loopPromises = new Map();
-    // ── Extracted modules ───────────────────────────────────────────
     sessions;
     reporting;
     constructor(agentManager, sessionService, bridge, communication, store, workspace, nudgeRegistry, gateRunner = failClosedGateRunner) {
@@ -66,7 +64,6 @@ export class CycleEngine {
         this.sessions = new EngineSessionManager(agentManager, sessionService, bridge, communication, store);
         this.reporting = new EngineReporting(sessionService, communication, store, workspace);
     }
-    // ─── Public API ────────────────────────────────────────────────────
     async start(planId) {
         const ctx = backgroundCtx();
         const state = this.store.getState(planId);
@@ -202,7 +199,6 @@ export class CycleEngine {
         const state = this.store.getState(planId);
         if (!state)
             return;
-        // 1. Apply last_cycle verdicts
         for (const item of decision.last_cycle) {
             const result = state.results.find((r) => r.task_id === item.task_id);
             if (!result)
@@ -282,17 +278,14 @@ export class CycleEngine {
                     return s;
                 });
             }
-            // Ensure task is in ready state for next cycle
             const result = this.store.getState(planId)?.results.find((r) => r.task_id === next.task_id);
             if (result && result.status === 'blocked') {
                 this.store.updateTaskResult(planId, next.task_id, { status: 'ready' });
             }
         }
-        // 3. Relay message to user
         if (decision.message_to_user) {
             await this.reporting.sendToOwner(state, decision.message_to_user);
         }
-        // 4. Plan complete
         if (decision.plan_complete) {
             this.store.updateState(planId, (s) => ({ ...s, status: 'completed' }));
             await this.reporting.archiveEngineSessions(planId);
@@ -324,7 +317,6 @@ export class CycleEngine {
         if (engineSessions.length === 0) {
             return { steered_sessions: [], failed_sessions: [] };
         }
-        // Filter to active sessions
         const activeSessions = [];
         for (const [sessionId, info] of engineSessions) {
             const session = await this.sessionService.getSession(sessionId);
@@ -345,7 +337,6 @@ export class CycleEngine {
         }));
         // Brief delay for abort propagation
         await new Promise((r) => setTimeout(r, 500));
-        // Send steering message to each session
         for (const { sessionId, agentName } of activeSessions) {
             try {
                 await this.bridge.sendMessage({ ...ctx, callerSession: state.owner_session_id }, agentName, sessionId, {
@@ -491,7 +482,6 @@ export class CycleEngine {
             }
         }
     }
-    // ─── Core Cycle Loop ──────────────────────────────────────────────
     async cycleLoop(planId) {
         const ctx = backgroundCtx();
         this.activeEngines.add(planId);
@@ -523,7 +513,6 @@ export class CycleEngine {
                     await this.reporting.sendToOwner(state, 'Engine auto-paused: max cycles reached.');
                     break;
                 }
-                // ── Phase 1: Determine batch ────────────────────────────────
                 this.store.updateState(planId, (s) => ({ ...s, phase: 'determining' }));
                 let batch;
                 if (nextBatchTasks) {
@@ -532,7 +521,6 @@ export class CycleEngine {
                     nextBatchTasks = null;
                 }
                 else {
-                    // Cycle 1: derive from plan
                     this.resolveTaskReadiness(ctx, planId);
                     batch = this.determineBatch(planId, plan);
                 }
@@ -624,7 +612,6 @@ export class CycleEngine {
                     if (this.store.getState(planId)?.status !== 'running')
                         break;
                 }
-                // ── Phase 3: Verify ─────────────────────────────────────────
                 this.store.updateState(planId, (s) => ({ ...s, phase: 'verifying' }));
                 await runVerificationPhase(planId, plan, {
                     store: this.store,
@@ -645,7 +632,6 @@ export class CycleEngine {
                 this.store.updateState(planId, (s) => ({ ...s, phase: 'evaluating' }));
                 const finalState = this.store.getState(planId);
                 const report = this.reporting.buildCycleReport(planId, plan, finalState);
-                // Collect blocker entries from plan board
                 report.board_blockers = await this.reporting.collectBoardBlockers(finalState);
                 // Consecutive failure tracking — only count cycles where verifiers actually rejected tasks.
                 const newlyVerified = report.awaiting_verdict.length;
@@ -663,7 +649,6 @@ export class CycleEngine {
                     // Reset when tasks completed or when all verified tasks passed
                     this.store.updateState(planId, (s) => ({ ...s, consecutive_failures: 0 }));
                 }
-                // Memory write for done tasks
                 for (const d of report.done) {
                     await this.reporting.triggerMemoryWrite(planId, d.task_id);
                 }
@@ -685,7 +670,6 @@ export class CycleEngine {
                 const allCompletedThisCycleAutoContinuable = completedThisCycle.length > 0 &&
                     autoContinuableSkippedTasks.length === completedThisCycle.length &&
                     !hasPendingOwnerVerdicts;
-                // ── Detect verifier failures for arbitration ──
                 const failedTasks = report.awaiting_verdict.filter((t) => t.verifier_results.some((v) => !v.passed));
                 const hasVerifierFailures = failedTasks.length > 0;
                 // ── auto_reject_retries: split failures by retry budget ──
@@ -819,7 +803,6 @@ export class CycleEngine {
                     await this.reporting.sendToOwner(finalState, 'Plan paused: owner unresponsive.');
                     break;
                 }
-                // Apply decision (verdicts + stage next tasks)
                 await this.applyDecision(ctx, planId, decision);
                 if (decision.plan_complete)
                     break;
@@ -857,7 +840,6 @@ export class CycleEngine {
             logger.info(ctx, `[team-engine] Cycle loop ended: planId=${planId}`);
         }
     }
-    // ─── Task Scheduling ──────────────────────────────────────────────
     resolveTaskReadiness(ctx, planId) {
         void ctx; // keeps RequestContext import semantically explicit
         this.store.updateState(planId, (state) => {
@@ -910,7 +892,6 @@ export class CycleEngine {
         assertValidTaskTransition(result.status, to, taskId);
         this.store.updateTaskResult(planId, taskId, { status: to });
     }
-    // ─── Auto-reject reason builder ───────────────────────────────────
     /**
      * Build the `reason` string for an auto-reject decision.
      *

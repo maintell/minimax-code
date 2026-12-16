@@ -336,6 +336,14 @@ export class MergeRequestController extends MergeRequestControllerBase {
         await invoke(() => this.actions.addGitHubStar());
         return {};
     }
+    async getMergeRequestUpload(_ctx, req) {
+        const sessionId = requireText(req.sessionId, 'sessionId');
+        const ref = fromWireRef(req.ref);
+        const url = requireText(req.url, 'url').trim();
+        if (url.length > MAX_QUERY_LENGTH)
+            throw invalid('url is too long');
+        return invoke(() => this.actions.upload(sessionId, ref, url));
+    }
 }
 async function invoke(run) {
     try {

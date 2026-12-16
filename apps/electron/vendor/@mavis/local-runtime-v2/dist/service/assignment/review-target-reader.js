@@ -1,3 +1,20 @@
+/**
+ * Reads a `<review-target>` off the task a dispatch asks to review.
+ *
+ * Nothing here is written by a model: every field comes from the checked task's own stored
+ * state, so the reviewer reads what the task really recorded instead of a hand-copied version.
+ *
+ * `user_selection_refs` is read back out of the dispatching turn's stored user input. The
+ * structured anchors behind a chat-stream reference live only in the UI's localStorage
+ * (`packages/ui/src/store/chat-stream-selection-context.ts`), and the UI→runtime send path
+ * carries one plain string (`packages/ui/src/components/layout/ChatPanel/composer/
+ * useChatSendFlow.ts` sends `transportContent` as `content`; the runtime commits it verbatim as
+ * the user row's `msg_content`). The reference block that string carries does spell out the
+ * referenced message ID, so the refs are parsed from the stored text rather than from a new
+ * column: that needs no change to the send contract, the commit contract, the message row or
+ * any of its producers, and it reads references a message was already sent with.
+ */
+import { CHAT_MESSAGE_QUOTE_PREFIX_RE, decodeChatMessageQuoteText } from '@mavis/shared/navigation-text';
 import { finalReply } from './text-review/report-reply.js';
 import { lastReply, replyRefused } from './text-review/task-text.js';
 /** How far back this turn's user input is looked for when the dispatch names no Turn. */
@@ -11,8 +28,8 @@ export async function readReviewTarget(sources, input) {
     const { sessionId, reportKey } = input.reviewOf;
     const assignment = await read(() => sources.tasks.get(sessionId));
     const materials = reportKey
-        ? await readNamedReport(sources, sessionId, reportKey)
-        : await readLatestRound(sources, sessionId);
+        ? await readNamedReport(sources, sessionId, reportKey, input)
+        : await readLatestRound(sources, sessionId, input);
     const refs = await readSelectionRefs(sources, input);
     return {
         sessionId,
@@ -61,13 +78,13 @@ function roundFiles(files) {
  * carries the error text in place of the round state — names no round this can find, and
  * neither does a key whose round recorded nothing: both degrade explicitly instead.
  */
-async function readNamedReport(sources, sessionId, reportKey) {
+async function readNamedReport(sources, sessionId, reportKey, dispatch) {
     const turnId = reportKeyTurn(sessionId, reportKey);
     const messages = turnId ? await read(() => sources.facts.messages(sessionId, turnId)) : undefined;
     if (!turnId || !messages?.length)
         return { reply: [], files: undefined, unavailable: true };
     return {
-        ...(await boundReply(sources, messages, sessionId)),
+        ...(await boundReply(sources, messages, sessionId, dispatch)),
         files: await read(() => sources.assets(sessionId, turnId)),
     };
 }
@@ -86,13 +103,13 @@ async function readNamedReport(sources, sessionId, reportKey) {
  * named. That line promises no other round's reply or files were injected, and both paths keep
  * that promise.
  */
-async function readLatestRound(sources, sessionId) {
+async function readLatestRound(sources, sessionId, dispatch) {
     const last = await read(() => sources.facts.lastTurn(sessionId));
     if (!last)
         return { reply: [], files: undefined, unavailable: true };
     const messages = await read(() => sources.facts.messages(sessionId, last.turnId));
     return {
-        ...(await boundReply(sources, messages ?? [], sessionId)),
+        ...(await boundReply(sources, messages ?? [], sessionId, dispatch)),
         // Delivered files are read with the same round as the reply, never across the Session.
         files: await read(() => sources.assets(sessionId, last.turnId)),
         turnId: last.turnId,
@@ -113,9 +130,10 @@ function reportKeyTurn(sessionId, reportKey) {
  * Bunny got, which points at a task the reviewer cannot open. The report already reviewed this
  * text, and the shared gate remembers that verdict.
  */
-async function boundReply(sources, messages, sessionId) {
+async function boundReply(sources, messages, sessionId, dispatch) {
     const raw = lastReply(messages);
-    if (await replyRefused(sources.writeReview?.report, raw))
+    const byok = (await sources.writeReview?.isByokDispatch?.(dispatch)) === true;
+    if (!byok && (await replyRefused(sources.writeReview?.report, raw)))
         return { reply: [], withheld: true };
     return { reply: raw.trim() ? finalReply(raw, sessionId) : [] };
 }
@@ -157,7 +175,6 @@ function messageText(message) {
 // The reference block's shape is owned by the UI formatters; these read it back the same way
 // `packages/ui/src/store/chat-context-display.ts` does.
 const SURFACE_LINE = /^Surface:\s*([\w-]+)\s*$/u;
-const WHOLE_MESSAGE_LINE = /^Quoted message\s*\(message ([^,]+?), part ([^,]*?)(?:, segment \d+ of \d+ in that reply)?(?:, task card)?, full text\):\s*"/u;
 const EXCERPT_LINE = /^Quoted excerpt(?:\s+\d+)?\s*\(message ([^,]+?), part (\d+)\)(\s+\[activity card\])?:\s*"/u;
 /**
  * Every reference the text carries, in order, each once per message and part.
@@ -187,7 +204,7 @@ export function parseSelectionRefs(text) {
 }
 /** A whole-message quote wins over an excerpt on the same line; neither is not a quote. */
 function matchQuoteLine(line) {
-    return WHOLE_MESSAGE_LINE.exec(line) ?? EXCERPT_LINE.exec(line);
+    return CHAT_MESSAGE_QUOTE_PREFIX_RE.exec(line) ?? EXCERPT_LINE.exec(line);
 }
 /**
  * Records the reference `match` names, unless it names none or repeats one already read.
@@ -197,8 +214,8 @@ function matchQuoteLine(line) {
 function appendSelectionRef(scan, index, match, surface) {
     // Read the quote first: it decides where the scan resumes, even for a reference this
     // scan records nothing for.
-    const quoted = readQuoted(scan.lines, index, match[0].length);
     const messageId = match[1]?.trim();
+    const quoted = readQuoted(scan.lines, index, match[0].length, messageId);
     if (!messageId)
         return quoted.lastLine;
     const part = match[2]?.trim() ?? '';
@@ -217,18 +234,18 @@ function appendSelectionRef(scan, index, match, surface) {
  * The quoted text that starts at `start` on `lines[index]`, up to its unescaped closing quote.
  * The formatter escapes `\` and `"` (`quoteText`), so an escaped quote does not end it.
  */
-function readQuoted(lines, index, start) {
+function readQuoted(lines, index, start, messageId) {
     let text = (lines[index] ?? '').slice(start);
     let cursor = index;
     for (;;) {
         const end = closingQuote(text);
         if (end >= 0)
-            return { text: unquote(text.slice(0, end)), lastLine: cursor };
+            return { text: decodeChatMessageQuoteText(text.slice(0, end), messageId), lastLine: cursor };
         cursor += 1;
         const next = lines[cursor];
         // An unterminated quote is a truncated or edited block; keep what it does carry.
         if (next === undefined)
-            return { text: unquote(text), lastLine: cursor - 1 };
+            return { text: decodeChatMessageQuoteText(text, messageId), lastLine: cursor - 1 };
         text += `\n${next}`;
     }
 }
@@ -244,10 +261,6 @@ function closingQuote(text) {
             return index;
     }
     return -1;
-}
-/** Undoes the formatter's `quoteText` escaping. */
-function unquote(value) {
-    return value.replace(/\\"/gu, '"').replace(/\\\\/gu, '\\').trim();
 }
 /** The first sentence, so a reference line stays one line however long the quote is. */
 function firstSentence(text) {

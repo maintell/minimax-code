@@ -1,8 +1,3 @@
-/**
- * EngineReporting — owner communication and reporting for the CycleEngine.
- *
- * Handles: decision queue, report sending, memory triggers, session archival.
- */
 import { backgroundCtx, logger } from './host-utils.js';
 import { createEngineMessenger, sendError, sendFailed, } from './engine-communication.js';
 const DEFAULT_ENGINE_OWNER_MESSAGE_TYPE = 'team-engine-notice';
@@ -191,7 +186,6 @@ export class EngineReporting {
     async sendArbitrationRequest(state, failedTasks) {
         const ctx = backgroundCtx();
         const arbitrationWaitMs = 90_000; // 90 seconds
-        // Build arbitration request message
         const lines = [
             '## Arbitration Required — Verifier Rejected',
             '',
@@ -214,7 +208,6 @@ export class EngineReporting {
         }
         lines.push('---', '', 'Submit a decision within 90 seconds:', `- Use \`override_accept\` if the reviewer is wrong (task is fine)`, `- Use \`manual_retry\` if the producer needs to fix (include correction instructions in reason)`, '', `If no response in 90s, engine will auto-retry all failed tasks.`);
         const arbitrationText = lines.join('\n');
-        // Send arbitration request
         try {
             const result = await this.sendWrappedOwnerPrompt(state, arbitrationText, {
                 type: 'arbitration-request',
@@ -226,7 +219,6 @@ export class EngineReporting {
         catch (err) {
             logger.error(ctx, `[team-engine] Failed to send arbitration request: err=${String(err)} planId=${state.plan_id}`);
         }
-        // Poll for decision with 90s timeout
         const deadline = Date.now() + arbitrationWaitMs;
         while (Date.now() < deadline) {
             const currentState = this.store.getState(state.plan_id);
@@ -264,7 +256,6 @@ export class EngineReporting {
             plan_complete: false,
         };
     }
-    /** Build a CycleReport from current plan state. */
     buildCycleReport(planId, plan, state) {
         const allTasks = this.store.getAllTasks(planId);
         const findTask = (id) => allTasks.find((t) => t.id === id);
@@ -272,7 +263,6 @@ export class EngineReporting {
             plan_id: planId,
             plan_name: plan.plan.name,
             cycle: state.cycle,
-            // Tasks already done (from previous cycles)
             done: state.results
                 .filter((r) => r.status === 'done')
                 .map((r) => ({
@@ -339,7 +329,6 @@ export class EngineReporting {
                 return blockers;
             if (!content.trim())
                 return blockers;
-            // Parse board entries (separated by ---)
             const entries = content.split(/^---$/m).filter((e) => e.trim());
             // Find entries with 'blocked' status
             for (const entry of entries) {
@@ -379,7 +368,6 @@ export class EngineReporting {
             logger.error(ctx, `[team-engine] Failed to send to owner: err=${String(err)}`);
         }
     }
-    /** Trigger memory write for a completed task's producer session. */
     async triggerMemoryWrite(planId, taskId) {
         const state = this.store.getState(planId);
         const result = state?.results.find((r) => r.task_id === taskId);
@@ -428,7 +416,6 @@ export class EngineReporting {
         return this.createMessenger(state).sendOwnerPrompt(wrapEngineOwnerMessage(state, content, options));
     }
 }
-// ─── Utility ────────────────────────────────────────────────────────
 function wrapEngineOwnerMessage(state, content, options) {
     const type = options.type ?? DEFAULT_ENGINE_OWNER_MESSAGE_TYPE;
     return (`<engine-message source="team-engine" type="${escapeXmlAttr(type)}" plan="${escapeXmlAttr(state.plan_id)}">\n` +

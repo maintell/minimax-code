@@ -1,4 +1,5 @@
 import { join } from 'node:path';
+import { createMiniAppGrantWaits, } from './grant/index.js';
 import { createMiniAppHostRequestActivityTracker, createMiniAppMemoryCoordinator, } from './memory/index.js';
 import { createMiniAppToolGateway } from './tool-gateway.js';
 import { initializeMiniAppSupervisor, } from './initialize.js';
@@ -60,8 +61,10 @@ export async function composeMiniAppRuntimeCapability(input) {
     let miniApp;
     let miniAppTools;
     let miniAppMemory;
+    let miniAppGrantWaits;
     try {
         if (input.options) {
+            miniAppGrantWaits = createMiniAppGrantWaits({ grants: input.plugin.miniAppGrants });
             miniAppTools = composeMiniAppToolGateway({
                 ...input,
                 servingGrant: (pluginId) => miniApp?.servingToolGrant(pluginId),
@@ -72,7 +75,8 @@ export async function composeMiniAppRuntimeCapability(input) {
                 ...input.options,
                 db: input.db,
                 connectorGateway: input.plugin.hostConnectorGateway,
-                permissionSwitches: input.plugin.miniAppPermissionSwitches,
+                grants: input.plugin.miniAppGrants,
+                grantWaits: miniAppGrantWaits,
                 toolGateway: miniAppTools,
                 hostRequestActivity: activity,
                 ...(input.agentGateway ? { agentGateway: input.agentGateway } : {}),
@@ -84,6 +88,8 @@ export async function composeMiniAppRuntimeCapability(input) {
                 nowMs: input.nowMs,
             });
             miniApp = supervisor;
+            // This-run grants end with the last backend; a replacement generation keeps them.
+            supervisor.onRunEnded(({ pluginId }) => input.plugin.miniAppGrants.runEnded(pluginId));
             input.plugin.attachMiniAppPublication({
                 supervisor,
                 onRuntimeExit: (listener) => supervisor.onRuntimeExit(listener),
@@ -94,6 +100,7 @@ export async function composeMiniAppRuntimeCapability(input) {
     }
     catch (error) {
         miniAppMemory?.close();
+        miniAppGrantWaits?.close();
         await closeAfterInitializationFailure(miniApp, input.closeOwners);
         throw error;
     }
@@ -103,10 +110,11 @@ export async function composeMiniAppRuntimeCapability(input) {
                 miniApp,
                 ...(miniAppTools ? { miniAppTools } : {}),
                 ...(miniAppMemory ? { miniAppMemory } : {}),
+                ...(miniAppGrantWaits ? { miniAppGrantWaits } : {}),
             }
             : {},
         ready: createCombinedReady(miniApp, input.readyOwners),
-        close: createCombinedClose(input.closeOwners, miniApp, miniAppMemory),
+        close: createCombinedClose(input.closeOwners, miniApp, miniAppMemory, miniAppGrantWaits),
     };
 }
 function composeMiniAppMemory(input, supervisor, activity) {
@@ -129,8 +137,8 @@ function composeMiniAppToolGateway(input) {
         ...(tools?.localMcp ? { localMcp: tools.localMcp } : {}),
         ...(tools?.permissions ? { permissions: tools.permissions } : {}),
         ...(tools?.approvals ? { approvals: tools.approvals } : {}),
-        // The same switches the Connector and Agent gateways read (`tool:call`).
-        permissionSwitches: input.plugin.miniAppPermissionSwitches,
+        // The same grants the Connector and Agent gateways judge (`tool:call`).
+        grants: input.plugin.miniAppGrants,
         audit: {
             // Audit is log-only; a logger without `info` still records it as a warning.
             record: (event) => {
@@ -161,18 +169,20 @@ async function closeAfterInitializationFailure(miniApp, closeOwners) {
         }
     }
 }
-function createCombinedClose(closeOwners, miniApp, miniAppMemory) {
+function createCombinedClose(closeOwners, miniApp, miniAppMemory, miniAppGrantWaits) {
     let closePromise;
     return () => {
-        closePromise ??= closeOwnersAndMiniApp(closeOwners, miniApp, miniAppMemory);
+        closePromise ??= closeOwnersAndMiniApp(closeOwners, miniApp, miniAppMemory, miniAppGrantWaits);
         return closePromise;
     };
 }
-async function closeOwnersAndMiniApp(closeOwners, miniApp, miniAppMemory) {
+async function closeOwnersAndMiniApp(closeOwners, miniApp, miniAppMemory, miniAppGrantWaits) {
     let firstError;
     try {
         // First: no pressure sleep or admission may stop a backend while the owners shut down.
         miniAppMemory?.close();
+        // Nobody is asked any more: waiting calls end unanswered instead of holding shutdown.
+        miniAppGrantWaits?.close();
     }
     catch (error) {
         firstError = error;

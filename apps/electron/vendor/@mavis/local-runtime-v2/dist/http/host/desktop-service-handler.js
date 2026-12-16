@@ -1,4 +1,4 @@
-import { getRuntimeBuildEnv, getRuntimePresetKey, getRuntimeRegion, isManagedRuntime, replaceLocalManagedMinimaxProvider, } from '@mavis/config';
+import { getRuntimeBuildEnv, getRuntimePresetKey, getRuntimeRegion, isBackgroundTelemetryDisabled, isManagedRuntime, replaceLocalManagedMinimaxProvider, } from '@mavis/config';
 import { DesktopService } from '../desktop/server.js';
 import { createDesktopServiceRequestHandler, } from '../desktop/routes.js';
 import { compareAndSetLocalModelContext, updateLocalByokConfig, } from '../../infra/config/update.js';
@@ -54,7 +54,9 @@ export function buildDesktopServiceHandler(host) {
                 warn: (fields, message) => logger.warn(fields, message),
             },
         });
-        host.bindOfficialModelConfigRefresh(() => officialModelConfigSync.refreshIfStale());
+        host.bindOfficialModelConfigRefresh(() => isBackgroundTelemetryDisabled(host.configGetter())
+            ? Promise.resolve()
+            : officialModelConfigSync.refreshIfStale());
     }
     const updateSession = async (sessionId, fields) => {
         if (!host.runtimeConversation) {

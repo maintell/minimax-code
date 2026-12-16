@@ -1,4 +1,3 @@
-import { TASK_SUGGESTION_TOOL_NAME } from '@mavis/shared/task-suggestions';
 import { SPACE_REMOTE_WRITE_TOOL_NAMES } from '../space/tool-names.js';
 import { isCanonicalSubagentRole } from './subagent-roles.js';
 /**
@@ -18,8 +17,11 @@ const READ_ONLY_CANONICAL_BLOCKED_TOOL_NAMES = new Set([
     'ask_user',
     'request_feature_enable',
     'request_plugin',
-    // A card is product state, and its work would start in a session of the same read-only Agent.
-    TASK_SUGGESTION_TOOL_NAME,
+    // Outward-facing delivery: a read-only role may not push anything off this
+    // machine, and a notification has no reply to collect.
+    'listIMBots',
+    'sendIMMsg',
+    'sendDesktopNotification',
     // Explore and Verifier may read Space but never change it.
     ...SPACE_REMOTE_WRITE_TOOL_NAMES,
 ]);

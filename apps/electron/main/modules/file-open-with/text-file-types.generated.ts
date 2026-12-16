@@ -48,8 +48,6 @@ export let ENHANCED_OPEN_WITH_EXTENSIONS = [
     'bash',
     'zsh',
     'ps1',
-    'bat',
-    'cmd',
     'lua',
     'r',
     'dart',
@@ -91,3 +89,4 @@ export let ENHANCED_OPEN_WITH_EXTENSIONS = [
     'dockerignore',
     'skill',
 ];
+export let EXCLUDED_OPEN_WITH_EXTENSIONS = ['bat', 'cmd'];

@@ -31,7 +31,7 @@ async function hostExecutable() {
     if (!dataDir)
         return undefined;
     const { prepareDesktopShadowHost } = await import('./packaged-component');
-    return (await prepareDesktopShadowHost(dataDir)).hostExecutable;
+    return (await prepareDesktopShadowHost(dataDir, (record) => logger.warn('shadow_desktop_host_repaired', { ...record }))).hostExecutable;
 }
 /** Read-only preflight through the verified host; never prompts. */
 export async function readShadowDesktopSupport() {
@@ -188,6 +188,60 @@ export async function allowHostDesktopForSessionPreference(sessionId) {
     await allowHostDesktopForSession(dataDir, sessionId);
     logger.info('shadow_desktop_use_host_desktop_once', {});
     return true;
+}
+/** Account kind, default username and whether a credential is stored; never returns a password. */
+export async function readShadowDesktopAccount() {
+    if (process.platform !== 'win32' || !shadowDesktopEnabled())
+        return null;
+    try {
+        const executable = await hostExecutable();
+        if (!executable)
+            return null;
+        const { readShadowAccountInfo } = await import('@mavis/computer-use');
+        return await readShadowAccountInfo(executable);
+    }
+    catch {
+        return null;
+    }
+}
+/** Saves background-desktop credentials into Windows Credential Manager and rearms a live client. */
+export async function saveShadowDesktopCredentials(input, onSaved) {
+    if (process.platform !== 'win32' || !shadowDesktopEnabled())
+        return 'failed';
+    try {
+        const executable = await hostExecutable();
+        if (!executable)
+            return 'failed';
+        const { saveShadowCredentials } = await import('@mavis/computer-use');
+        const result = await saveShadowCredentials(executable, {
+            username: input.username,
+            password: input.password,
+        });
+        logger.info('shadow_desktop_credentials_save', { result });
+        if (result === 'saved')
+            onSaved();
+        return result;
+    }
+    catch {
+        return 'failed';
+    }
+}
+/** Removes any stored background-desktop credential from Windows Credential Manager. */
+export async function clearShadowDesktopCredentials() {
+    if (process.platform !== 'win32' || !shadowDesktopEnabled())
+        return false;
+    try {
+        const executable = await hostExecutable();
+        if (!executable)
+            return false;
+        const { clearShadowCredentials } = await import('@mavis/computer-use');
+        const cleared = await clearShadowCredentials(executable);
+        logger.info('shadow_desktop_credentials_clear', { cleared });
+        return cleared;
+    }
+    catch {
+        return false;
+    }
 }
 export function resetShadowDesktopSetupForTests() {
     enabling = undefined;

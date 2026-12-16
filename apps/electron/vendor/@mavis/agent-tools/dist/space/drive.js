@@ -53,7 +53,7 @@ export function isFolderNode(node) {
     return node.node_type === DRIVE_NODE_TYPE_FOLDER;
 }
 /** Business failures arrive as a successful response with a non-zero `base_resp.status_code`. */
-export function throwIfDriveBusinessFailure(response) {
+export function throwIfDriveBusinessFailure(response, serverMessage) {
     const baseResp = response.base_resp;
     if (!baseResp || typeof baseResp !== 'object' || Array.isArray(baseResp))
         return;
@@ -64,7 +64,7 @@ export function throwIfDriveBusinessFailure(response) {
     const message = typeof record.status_msg === 'string' && record.status_msg.trim()
         ? record.status_msg.trim()
         : 'Space request failed';
-    throw spaceErrorFromBusinessStatus(statusCode, message);
+    throw spaceErrorFromBusinessStatus(statusCode, message, serverMessage);
 }
 /** Accept a JSON number or a decimal string (i64 fields). */
 export function toDriveNumber(value) {

@@ -410,14 +410,12 @@ export class LocalRuntimeUtilityProcessManager {
         const pid = state.child.pid;
         return typeof pid === 'number' && Number.isInteger(pid) && pid > 0 ? pid : null;
     }
-    /** Drops the power demand held by `child`, if any, and tells the host. */
     releasePowerDemandOf(child) {
         if (this.powerDemandChild !== child)
             return;
         this.powerDemandChild = null;
         this.notifyHost('onRuntimePowerDemand', () => this.options.onRuntimePowerDemand?.(false));
     }
-    /** True when `child` is the one the CURRENT state refers to. */
     ownsChild(child) {
         const state = this.state;
         return ((state.phase === 'starting' ||
@@ -475,6 +473,8 @@ export class LocalRuntimeUtilityProcessManager {
      * post-ready crash loop is equally immune to reconnect-driven forking.
      */
     async ensureStarted(options = {}) {
+        if (options.canStart && !options.canStart())
+            return false;
         const stopGate = this.stopPromise;
         if (stopGate) {
             await stopGate;
@@ -483,6 +483,8 @@ export class LocalRuntimeUtilityProcessManager {
         const state = this.state;
         if (state.phase === 'ready')
             return true;
+        if (options.canStart && !options.canStart())
+            return false;
         if (state.phase === 'failed')
             return false;
         if (state.phase === 'cooldown') {
@@ -526,9 +528,12 @@ export class LocalRuntimeUtilityProcessManager {
      * the other to the renderer. Main holds no reference afterwards — the
      * data plane is renderer <-> utility only.
      */
-    async connectRenderer(target) {
+    async connectRenderer(target, options) {
         const generation = this.rendererGenerations.get(target.id) ?? 0;
-        const ready = await this.ensureStarted();
+        const canStart = options?.canStart;
+        if (canStart && !canStart())
+            return false;
+        const ready = await this.ensureStarted(canStart ? { canStart } : undefined);
         const state = this.state;
         if (!ready ||
             state.phase !== 'ready' ||
@@ -604,6 +609,14 @@ export class LocalRuntimeUtilityProcessManager {
     async setMiniAppPermission(input) {
         return this.miniAppBroker.setPermission(await this.readyApplicationTarget(), input);
     }
+    /** One Mini App checklist, stored in one write; resolves with the stored list. */
+    async submitMiniAppPermissions(input) {
+        return this.miniAppBroker.submitPermissions(await this.readyApplicationTarget(), input);
+    }
+    /** Plugin-detail start-with-app switch; resolves with the stored state. */
+    async setMiniAppAutostart(input) {
+        return this.miniAppBroker.setAutostart(await this.readyApplicationTarget(), input);
+    }
     /**
      * Main's Mini App tab report. Describes in-memory runtime state only, so it never waits for
      * or starts a runtime: skipped unless ready; the full snapshot is resent on every ready.
@@ -622,8 +635,8 @@ export class LocalRuntimeUtilityProcessManager {
         return this.miniAppBroker.replyAgent(await this.readyApplicationTarget(), input);
     }
     /** Page-path side-panel check; `input.caller` was resolved by Main from the sending tab. */
-    async openMiniAppAgent(input) {
-        return this.miniAppBroker.openAgent(await this.readyApplicationTarget(), input);
+    async openMiniAppAgent(input, options) {
+        return this.miniAppBroker.openAgent(await this.readyApplicationTarget(), input, options);
     }
     /** Page-path model catalog; `input.caller` was resolved by Main from the sending tab. */
     async modelsMiniAppAgent(input) {
@@ -633,8 +646,8 @@ export class LocalRuntimeUtilityProcessManager {
         return this.miniAppBroker.agentsAgent(await this.readyApplicationTarget(), input);
     }
     /** Page-path session creation without a turn. */
-    async createMiniAppAgent(input) {
-        return this.miniAppBroker.createAgent(await this.readyApplicationTarget(), input);
+    async createMiniAppAgent(input, options) {
+        return this.miniAppBroker.createAgent(await this.readyApplicationTarget(), input, options);
     }
     /** Host-reported side panel change for a Mini App session; no tab caller. */
     async reportMiniAppAgentPanel(method, input) {
@@ -649,11 +662,11 @@ export class LocalRuntimeUtilityProcessManager {
     async observeMiniAppAgent(input, options) {
         return this.miniAppBroker.observeAgent(await this.readyApplicationTarget(), input, options);
     }
-    async listMiniAppAgentSessions(input) {
-        return this.miniAppBroker.listAgentSessions(await this.readyApplicationTarget(), input);
+    async listMiniAppAgentSessions(input, options) {
+        return this.miniAppBroker.listAgentSessions(await this.readyApplicationTarget(), input, options);
     }
-    async getMiniAppAgentSession(input) {
-        return this.miniAppBroker.getAgentSession(await this.readyApplicationTarget(), input);
+    async getMiniAppAgentSession(input, options) {
+        return this.miniAppBroker.getAgentSession(await this.readyApplicationTarget(), input, options);
     }
     /** Page-path questionnaire answer; the continuation turn is followed like `runMiniAppAgent`. */
     async answerMiniAppAgent(input, options) {
@@ -768,6 +781,17 @@ export class LocalRuntimeUtilityProcessManager {
             (this.options.logger ?? noopLogger).warn('[UtilityRuntime] Context Usage preference post failed');
         }
     }
+    setLocale(locale) {
+        const state = this.state;
+        if (state.phase !== 'starting' && state.phase !== 'ready')
+            return;
+        try {
+            state.child.postMessage({ type: 'runtime-locale', locale });
+        }
+        catch {
+            (this.options.logger ?? noopLogger).warn('[UtilityRuntime] locale update post failed');
+        }
+    }
     setRunawayGuardConfig(config) {
         const state = this.state;
         if (state.phase !== 'starting' && state.phase !== 'ready')
@@ -777,6 +801,17 @@ export class LocalRuntimeUtilityProcessManager {
         }
         catch {
             (this.options.logger ?? noopLogger).warn('[UtilityRuntime] Runaway Guard config post failed');
+        }
+    }
+    setAccountHoldPolicy(policy) {
+        const state = this.state;
+        if (state.phase !== 'starting' && state.phase !== 'ready')
+            return;
+        try {
+            state.child.postMessage({ type: 'runtime-account-hold-policy', policy });
+        }
+        catch {
+            (this.options.logger ?? noopLogger).warn('[UtilityRuntime] Account hold policy post failed');
         }
     }
     setBunnyPolicy(policy) {
@@ -1205,7 +1240,7 @@ export class LocalRuntimeUtilityProcessManager {
             }
             if (state.phase === 'stopped' || state.phase === 'failed')
                 return { status: 'exited' };
-            break; // ready
+            break;
         }
         const state = this.state;
         if (state.phase !== 'ready')
@@ -1215,6 +1250,7 @@ export class LocalRuntimeUtilityProcessManager {
         if (this.pendingBunnyPolicy?.child === child)
             this.settleBunnyPolicy(false);
         this.releaseChildCapabilities(child);
+        this.notifyHost('onRuntimeStopped', () => this.options.onRuntimeStopped?.());
         const graceMs = this.options.drainGraceMs ?? DEFAULT_DRAIN_GRACE_MS;
         const logger = this.options.logger ?? noopLogger;
         const exited = new Promise((resolve) => {
@@ -1419,7 +1455,6 @@ export class LocalRuntimeUtilityProcessManager {
         this.incidentOpen = true;
         this.initFailureCount = 0;
     }
-    /** Closes the incident window (recovered / interrupted). */
     closeIncident() {
         this.incidentOpen = false;
     }
@@ -1617,6 +1652,7 @@ export class LocalRuntimeUtilityProcessManager {
                 const startupExecutionPolicy = this.options.getStartupExecutionPolicy?.();
                 const miniAppSurfaceEnabled = this.isMiniAppSurfaceEnabled();
                 const runawayGuardConfig = this.options.getRunawayGuardConfig?.();
+                const accountHoldPolicy = this.options.getAccountHoldPolicy?.();
                 const promptSuggestionPolicy = this.options.getPromptSuggestionPolicy?.();
                 const advisorPolicy = this.options.getAdvisorPolicy?.();
                 const bunnyPolicy = this.options.getBunnyPolicy?.();
@@ -1624,11 +1660,13 @@ export class LocalRuntimeUtilityProcessManager {
                 const bunnyContextConfig = this.options.getBunnyContextConfig?.();
                 const collectionPolicy = this.options.getCollectionPolicy?.();
                 const promptConfigKey = this.options.getPromptConfigKey?.();
+                const locale = this.options.getLocale?.();
                 const init = {
                     type: 'runtime-init',
                     dataDir,
                     runtimeStartupToken: startupToken,
                     appVersion: this.activeAppVersion,
+                    ...(locale ? { locale } : {}),
                     ...(startupExecutionPolicy ? { startupExecutionPolicy } : {}),
                     hostCapabilities: {
                         browser: Boolean(this.activeBrowserAdapter),
@@ -1639,6 +1677,7 @@ export class LocalRuntimeUtilityProcessManager {
                     ...(promptConfigKey ? { promptConfigKey: [...promptConfigKey] } : {}),
                     contextWindowUsageEnabled: this.options.getContextWindowUsageEnabled?.() === true,
                     ...(runawayGuardConfig ? { runawayGuardConfig } : {}),
+                    ...(accountHoldPolicy ? { accountHoldPolicy } : {}),
                     ...(promptSuggestionPolicy ? { promptSuggestionPolicy } : {}),
                     ...(advisorPolicy ? { advisorPolicy } : {}),
                     ...(bunnyPolicy ? { bunnyPolicy } : {}),
@@ -1655,6 +1694,9 @@ export class LocalRuntimeUtilityProcessManager {
                     ...(collectionPolicy ? { collectionPolicy } : {}),
                     ...(this.routingContext ? { routingContext: this.routingContext } : {}),
                     ...(evalCapture ? { evalCapture } : {}),
+                    ...(this.options.getWorkspaceEvalTurnCaptures?.()
+                        ? { workspaceEvalTurnCaptures: true }
+                        : {}),
                 };
                 const computerChannel = this.options.getComputerUseChannel?.();
                 if (computerChannel) {
@@ -1776,8 +1818,18 @@ export class LocalRuntimeUtilityProcessManager {
                 this.notifyHost('onMiniAppCreationObservation', () => this.options.onMiniAppCreationObservation?.(raw));
                 return;
             }
+            if (raw.type === 'runtime-miniapp-permissions-changed') {
+                this.notifyHost('onMiniAppPermissionsChanged', () => this.options.onMiniAppPermissionsChanged?.(raw));
+                return;
+            }
             if (raw.type === 'runtime-network-fallback-unhealthy') {
                 this.handleNetworkFallbackUnhealthy(child, startupToken, raw.origin);
+                return;
+            }
+            if (raw.type === 'runtime-dev-reload-ready') {
+                if (state.phase === 'ready') {
+                    this.notifyHost('onDevReloadReady', () => this.options.onDevReloadReady?.());
+                }
                 return;
             }
             if (raw.type === 'runtime-agent-shell-discovery') {

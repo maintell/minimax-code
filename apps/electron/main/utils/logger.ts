@@ -31,7 +31,6 @@ import { installConsoleTransportEpipeGuard } from "./console-transport-guard";
  *   - Windows: %USERPROFILE%\AppData\Roaming\MiniMax Agent\logs\
  *   - Linux: ~/.config/MiniMax Agent/logs/
  */
-// 初始化 electron-log（如果 initialize 方法存在）
 if (typeof electronLog.initialize === 'function') {
     electronLog.initialize();
 }
@@ -45,7 +44,6 @@ if (internalSmokeLogsDir) {
     }
     electronLog.transports.file.resolvePathFn = (variables) => path.join(internalSmokeLogsDir, variables.fileName ?? `main-${getDateString()}.log`);
 }
-// 控制台配置 - 始终输出到终端
 electronLog.transports.console.level = isDev ? 'debug' : 'info';
 electronLog.transports.console.format = isDev
     ? '[{h}:{i}:{s}.{ms}] [{level}] {text}'
@@ -77,13 +75,8 @@ function isComputerUseLog(category, prefix) {
         prefix !== undefined &&
         ['computer-use', 'computer-use-preview', 'computer-use-permission-guide'].includes(prefix));
 }
-// 默认日志文件名（main 类别）
 electronLog.transports.file.fileName = `main-${getDateString()}.log`;
-// 错误捕获 - 记录未捕获的异常
 electronLog.errorHandler.startCatching();
-/**
- * 获取日志目录路径
- */
 export function getLogDir() {
     const logFile = electronLog.transports.file.getFile();
     return path.dirname(logFile.path);
@@ -212,9 +205,6 @@ export function flushLogs() {
         flushResolvers.push(resolve);
     });
 }
-/**
- * 格式化日志数据对象
- */
 function formatLogData(data) {
     if (typeof data === 'string') {
         return data;
@@ -325,17 +315,9 @@ export let LOG_FILE_PREFIXES = [
     'remoteControl-',
     'document-preview-',
 ];
-/**
- * 判断文件名是否为日志文件
- */
 export function isLogFile(fileName) {
     return (fileName.endsWith('.log') && LOG_FILE_PREFIXES.some((prefix) => fileName.startsWith(prefix)));
 }
-/**
- * Re-export the external log source helpers (actual implementation lives in
- * `extra-log-source.ts`) so they can be unit-tested without pulling in the
- * import-time side effects of `electron-log`.
- */
 export { resolveRuntimeLogsDir, getExtraLogSources } from "./extra-log-source";
 
 // Legacy remoteControl archives are cleaned but not newly included in uploads.

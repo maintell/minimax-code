@@ -49,6 +49,7 @@ const KNOWN_ABORT_SOURCES = new Set([
     'timeout',
     'max_steps',
     // Safety review and Runtime-internal stops.
+    'computer_use_isolated',
     'input_safety',
     'output_safety',
     'lifecycle',
@@ -204,6 +205,7 @@ export function buildLocalEvalMetaInfoStep(metaInfo, sensitiveValues) {
 export function buildReportEvalStepBodies(input, ...legacyArgs) {
     const normalized = normalizeReportEvalStepBodiesInput(input, legacyArgs);
     const { trajectoryId, steps, maxSteps, maxBodyBytes, sessionMetadata = {} } = normalized;
+    const maxSingleStepBodyBytes = Math.max(normalized.maxSingleStepBodyBytes ?? maxBodyBytes, maxBodyBytes);
     const envelope = JSON.stringify({
         trajectory_id: trajectoryId,
         capture_origin: LOCAL_PI_CAPTURE_ORIGIN,
@@ -237,6 +239,16 @@ export function buildReportEvalStepBodies(input, ...legacyArgs) {
         batchSteps = [];
         batchBytes = envelopeBytes;
     };
+    // A step too large for a shared batch goes out alone (the current batch is already flushed) or is dropped.
+    const sendAlone = (step, serializedStep, stepBytes) => {
+        if (envelopeBytes + stepBytes > maxSingleStepBodyBytes) {
+            droppedStepIndexes.push(step.stepIndex);
+            return;
+        }
+        serializedSteps.push(serializedStep);
+        batchSteps.push(step);
+        flush();
+    };
     for (const step of steps) {
         const serializedStep = JSON.stringify(projectEvalStep(step));
         const stepBytes = Buffer.byteLength(serializedStep, 'utf8');
@@ -246,7 +258,7 @@ export function buildReportEvalStepBodies(input, ...legacyArgs) {
             flush();
         }
         if (envelopeBytes + stepBytes > maxBodyBytes) {
-            droppedStepIndexes.push(step.stepIndex);
+            sendAlone(step, serializedStep, stepBytes);
             continue;
         }
         batchBytes += (serializedSteps.length === 0 ? 0 : 1) + stepBytes;
@@ -287,6 +299,7 @@ function projectEvalStep(step) {
         duration_ms: step.durationMs,
         usage_json: step.usageJson ?? step.rawJson,
         client_produced_ts: step.clientProducedTs,
+        turn_id: step.turnId,
     };
 }
 /**
@@ -300,7 +313,23 @@ function projectEvalStep(step) {
  */
 export function buildClioStepsBody(input) {
     const steps = input.steps.map((step) => `{"seq":${step.seq},"step_type":${step.stepType},"client_produced_ts":${step.clientProducedTs},"clio_payload":${step.payloadJson}}`);
-    return `{"trajectory_id":${JSON.stringify(input.trajectoryId)},"capture_origin":${input.captureOrigin},"steps":[${steps.join(',')}]}`;
+    const meta = input.sessionMetadata;
+    if (!meta) {
+        return `{"trajectory_id":${JSON.stringify(input.trajectoryId)},"capture_origin":${input.captureOrigin},"steps":[${steps.join(',')}]}`;
+    }
+    const envelope = JSON.stringify({
+        trajectory_id: input.trajectoryId,
+        capture_origin: input.captureOrigin,
+        agent_name: meta.agentName,
+        session_kind: meta.sessionKind,
+        session_type: meta.sessionType,
+        parent_trajectory_id: meta.parentTrajectoryId,
+        session_origin: meta.sessionOrigin,
+        session_created_at_ms: meta.sessionCreatedAtMs,
+        is_default_workspace: meta.isDefaultWorkspace,
+        session_purpose: meta.sessionPurpose,
+    });
+    return `${envelope.slice(0, -1)},"steps":[${steps.join(',')}]}`;
 }
 export function buildLocalTrajectoryId(sessionId) {
     const normalized = sessionId.replace(/[^A-Za-z0-9._-]/gu, '_');
@@ -454,7 +483,8 @@ export function describeModel(model) {
 }
 /** Normalize capture budgets once, retaining the wire field/body hard caps. */
 export function localEvalCaptureLimits(input) {
-    const stepLimit = 1 << 20;
+    // Eight MiB matches the MaxCompute single-column limit, so biz-gateway never has to cut a step field.
+    const stepLimit = 8 << 20;
     const snapshotLimit = 16 << 20;
     return {
         stepBytes: Math.min(normalizePositiveInteger(input.maxStepFieldBytes, stepLimit), stepLimit),

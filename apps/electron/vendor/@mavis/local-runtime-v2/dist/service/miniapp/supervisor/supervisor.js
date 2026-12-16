@@ -6,7 +6,15 @@ import { assertGenerationRunCurrent, assertReusableRuntimeCurrent, isReusableGen
 import { assertColdStartupAvailable, capturePublicationMemory, createSupervisorPreparation, disablePreparationCancellation, disableRolledBackError, explicitStartRequiredJson, persistedErrorDetail, persistExplicitStartFence, removeRetiringGeneration, restorePublicationMemory, restorePublicationPersistence, rollbackCommittedGeneration, } from './supervisor-transition.js';
 import { SupervisorCutoverCoordinator } from './supervisor-cutover.js';
 import { MiniAppSupervisorDiagnostics } from './supervisor-diagnostics.js';
+import { SupervisorRunTracker } from './supervisor-runs.js';
 import { statusFor } from './supervisor-status.js';
+/** Every step before the start call checks for cancellation, so a cancelled attempt never starts. */
+function abandonOnAbort(attempt, signal) {
+    if (signal.aborted)
+        attempt.abandon();
+    else
+        signal.addEventListener('abort', attempt.abandon, { once: true });
+}
 export class DefaultMiniAppSupervisor {
     options;
     active = new Map();
@@ -30,13 +38,13 @@ export class DefaultMiniAppSupervisor {
     observations = new Set();
     runtimeExitListeners = new Set();
     cutover;
+    runs;
     closed = false;
     closePromise;
     capacity = () => this.options.nodeRuntime.capacity();
     constructor(options) {
         this.options = options;
         this.diagnostics = new MiniAppSupervisorDiagnostics({
-            nodeRuntime: options.nodeRuntime,
             nowMs: () => this.nowMs(),
             ...(options.logger ? { logger: options.logger } : {}),
             ...(options.logCapacity !== undefined ? { logCapacity: options.logCapacity } : {}),
@@ -51,6 +59,9 @@ export class DefaultMiniAppSupervisor {
             isClosed: () => this.closed,
             assertCurrentPreparation: (pluginId, preparation) => this.assertCurrentPreparation(pluginId, preparation),
             quarantineCleanupFailure: (pluginId, error) => this.quarantineCleanupFailure(pluginId, error),
+        });
+        this.runs = new SupervisorRunTracker({
+            onListenerFailure: (pluginId, error) => options.logger?.error({ pluginId, error }, 'Mini App run-end listener failed'),
         });
     }
     async ready() {
@@ -78,7 +89,15 @@ export class DefaultMiniAppSupervisor {
         }
         const preparation = createSupervisorPreparation(options.signal);
         this.preparations.set(candidate.pluginId, preparation);
-        preparation.promise = this.prepareAfterSuperseding(candidate, options, preparation, existing);
+        const prepare = (attempt) => this.prepareAfterSuperseding(candidate, { ...options, attempt }, preparation, existing);
+        // A start holds the run from here, before it supersedes or stops the backend it replaces.
+        preparation.promise =
+            options.forceStart || options.startIfCold
+                ? this.runs.attempt(candidate.pluginId, (attempt) => {
+                    abandonOnAbort(attempt, preparation.controller.signal);
+                    return prepare(attempt);
+                })
+                : prepare();
         return preparation.promise;
     }
     async prepareAfterSuperseding(candidate, options, preparation, existing) {
@@ -90,6 +109,7 @@ export class DefaultMiniAppSupervisor {
             }
             catch (error) {
                 if (!(error instanceof MiniAppError) || error.code !== 'SUPERSEDED') {
+                    options.attempt?.abandon();
                     this.clearPreparation(candidate.pluginId, preparation);
                     throw error;
                 }
@@ -101,12 +121,13 @@ export class DefaultMiniAppSupervisor {
         return this.prepareOwned(candidate, options, preparation);
     }
     async prepareOwned(candidate, options, preparation) {
-        const miniAppGeneration = this.makeMiniAppGeneration();
+        let miniAppGeneration;
         let reusable;
         let runtime;
         let ownsRuntime = false;
         let crossedPonr = options.forceStart === true && this.explicitlyStopped.has(candidate.pluginId);
         try {
+            miniAppGeneration = this.makeMiniAppGeneration();
             this.assertCurrentPreparation(candidate.pluginId, preparation);
             if (this.quarantined.has(candidate.pluginId)) {
                 throw new MiniAppError('QUARANTINED', 'Mini App cleanup ownership is unproven');
@@ -117,7 +138,7 @@ export class DefaultMiniAppSupervisor {
             runtime = await this.prepareCandidateRuntime(candidate, preparation, {
                 miniAppGeneration,
                 reusable,
-                forceStart: [options.forceStart, options.startIfCold].includes(true),
+                attempt: options.attempt,
                 startIfCold: options.startIfCold === true,
                 deadlineMs: this.resolveDrainDeadline(options.deadlineMs),
                 onPonr: () => {
@@ -130,6 +151,8 @@ export class DefaultMiniAppSupervisor {
             this.assertCurrentPreparation(candidate.pluginId, preparation);
         }
         catch (error) {
+            // Before its start, the attempt ends here; after it, its hold already ended as start settled.
+            options.attempt?.abandon();
             const failure = await cleanup.withPendingRuntimeOperation(this.pendingRuntimeOperations, candidate.pluginId, async () => {
                 this.clearPreparation(candidate.pluginId, preparation);
                 const reason = preparation.controller.signal.reason;
@@ -226,7 +249,10 @@ export class DefaultMiniAppSupervisor {
                         previousGeneration,
                         previousAccepting,
                         persistenceCompensation,
-                        restoreMemory: () => restorePublicationMemory(this.publicationMemory, candidate.pluginId, rollbackSnapshot),
+                        restoreMemory: () => {
+                            this.cutover.ownershipChanged(candidate.pluginId);
+                            restorePublicationMemory(this.publicationMemory, candidate.pluginId, rollbackSnapshot);
+                        },
                         reusableGeneration: reusable?.generation,
                         runtimeWasReused: Boolean(reusable),
                         cleanupRuntime: (ownedRuntime) => this.cleanupOrQuarantine(candidate.pluginId, ownedRuntime),
@@ -248,13 +274,16 @@ export class DefaultMiniAppSupervisor {
         };
     }
     async prepareCandidateRuntime(candidate, preparation, options) {
-        if (options.reusable)
+        if (options.reusable) {
+            // The reused backend is live and holds the run; this attempt starts nothing.
+            options.attempt?.abandon();
             return options.reusable.runtime;
-        if (!options.forceStart)
+        }
+        const { attempt } = options;
+        if (!attempt)
             return undefined;
-        const pluginId = candidate.pluginId;
         if (options.startIfCold) {
-            assertColdStartupAvailable(this.cutover.runtimeOwners(pluginId));
+            assertColdStartupAvailable(this.cutover.runtimeOwners(candidate.pluginId));
         }
         for (const generation of this.cutover.runtimeOwners(candidate.pluginId)) {
             await this.cutover.prepare({
@@ -268,13 +297,18 @@ export class DefaultMiniAppSupervisor {
                     this.assertCurrentPreparation(candidate.pluginId, preparation);
                 },
                 onPonr: options.onPonr,
+                abandonStart: attempt.abandon,
             });
         }
+        // A cancelled attempt has already abandoned its start, so it must not reach it.
+        this.assertCurrentPreparation(candidate.pluginId, preparation);
         return this.diagnostics.prepare({
             candidate,
             processGeneration: this.makeProcessGeneration(),
             signal: preparation.controller.signal,
-        }, options.miniAppGeneration);
+        }, options.miniAppGeneration, 
+        // Innermost, so the tracker holds the runtime before diagnostics does.
+        (input) => attempt.start(() => this.options.nodeRuntime.prepare(input)));
     }
     async acceptPreparedRuntime(candidate, runtime, ownsRuntime) {
         return cleanup.acceptRuntimePersistence({
@@ -429,6 +463,7 @@ export class DefaultMiniAppSupervisor {
                     onPonr: () => {
                         crossedPonr = true;
                     },
+                    abandonStart: () => undefined,
                 });
             }
             else {
@@ -535,6 +570,7 @@ export class DefaultMiniAppSupervisor {
                     removeRetiringGeneration(this.retiring, pluginId, previousGeneration);
                     previousGeneration.accepting = previousAccepting;
                     this.active.set(pluginId, previousGeneration);
+                    this.cutover.ownershipChanged(pluginId);
                 }
                 restorePublicationMemory(this.publicationMemory, pluginId, memorySnapshot);
                 this.restorePersistedState(pluginId, previousState);
@@ -630,6 +666,9 @@ export class DefaultMiniAppSupervisor {
             this.runtimeExitListeners.delete(listener);
         };
     }
+    onRunEnded(listener) {
+        return this.runs.onEnded(listener);
+    }
     close() {
         this.closePromise ??= this.closeOwned();
         return this.closePromise;
@@ -691,6 +730,7 @@ export class DefaultMiniAppSupervisor {
     async cleanupRetiredGeneration(pluginId, generation) {
         try {
             await cleanup.cleanupRuntime(generation.runtime);
+            removeRetiringGeneration(this.retiring, pluginId, generation);
         }
         catch (error) {
             if (!errors.isMiniAppCleanupUnproven(error) && errors.isMiniAppRootTerminationProven(error)) {
@@ -703,7 +743,9 @@ export class DefaultMiniAppSupervisor {
             }
             throw error;
         }
-        removeRetiringGeneration(this.retiring, pluginId, generation);
+        finally {
+            this.cutover.ownershipChanged(pluginId);
+        }
     }
     recordFailure(pluginId, code) {
         this.failures.set(pluginId, code);
@@ -795,6 +837,7 @@ export class DefaultMiniAppSupervisor {
         this.recordFailure(pluginId, 'RUNTIME_EXITED');
         generation.runtime = undefined;
         generation.view = publishedView(generation.candidate, generation.view.miniAppGeneration, undefined);
+        this.cutover.ownershipChanged(pluginId);
         for (const listener of this.runtimeExitListeners) {
             try {
                 listener({ pluginId });

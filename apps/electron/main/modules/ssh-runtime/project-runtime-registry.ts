@@ -7,7 +7,8 @@ import { sshProjectIdFromRuntimeId, sshProjectRuntimeId } from "@mavis/shared/de
 import { sshFailureAutoRepairsOnce } from "@mavis/shared/ssh-failure-catalog";
 import { RUNTIME_FAILED_CHANNEL, RUNTIME_TRANSPORT_LOST_CHANNEL } from "../local-runtime/utility/control";
 import { isSafeAbsoluteRemotePath, resolveSshRuntimeTarget } from "./config";
-import { SshRuntimeError } from "./errors";
+import { sshOperationStatus, SshRuntimeError } from "./errors";
+import { sanitizeSshLogField } from "./diagnostics";
 import { PROJECT_RUNTIME_STATUS_CHANNEL } from "./project-runtime-channels";
 import { isDedicatedAppServerLauncherPath } from "./ssh-command";
 import { SshRuntimeManager } from "./ssh-runtime-manager";
@@ -47,6 +48,7 @@ export class ProjectRuntimeRegistry {
                 configRevision: this.hostRevisions.get(host) ?? 0,
                 attemptTimeoutMs: () => this.connectOptions.get(host)?.timeoutMs,
                 getDaemonInstanceId: (manager) => manager.getDaemonInstanceId?.() ?? null,
+                getRemoteBuildEnv: (manager) => manager.getRemoteBuildEnv?.(),
                 getRuntimeFeatures: (manager) => manager.getRuntimeFeatures?.() ?? [],
                 run: async (context) => {
                     // A restart is stopping this host's service; connecting now would reach the old one.
@@ -264,16 +266,26 @@ export class ProjectRuntimeRegistry {
     }
     /** Browse through the established service. Optional API failures never retire the host. */
     async listDirectories(host, path) {
-        const failed = { alias: host, path, status: 'probe_failed' };
+        const startedAt = Date.now();
+        const failed = (status, httpStatus) => {
+            this.options.logger?.warn(`[SshDirectoryList] alias=${sanitizeSshLogField(host)} path=${sanitizeSshLogField(path)} status=${status}${httpStatus === undefined ? '' : ` httpStatus=${String(httpStatus)}`} durationMs=${String(Date.now() - startedAt)}`);
+            return {
+                alias: host,
+                path,
+                status,
+                ...(httpStatus === undefined ? {} : { httpStatus }),
+            };
+        };
         if (!isSafeAbsoluteRemotePath(path))
-            return failed;
+            return failed('invalid_path');
+        let signal;
         try {
             await this.ensureHost(host);
             const manager = this.hostManagers.get(host);
             if (!manager?.isReady())
-                return failed;
+                return failed('probe_failed');
             const isCurrent = () => this.options.connections.get(host)?.enabled && this.hostManagers.get(host) === manager;
-            const signal = AbortSignal.timeout(15000);
+            signal = AbortSignal.timeout(15000);
             const normalized = posix.normalize(path);
             const directories = [];
             const cursors = new Set();
@@ -286,21 +298,35 @@ export class ProjectRuntimeRegistry {
                     url.searchParams.set('cursor', cursor);
                 const response = await manager.fetch(new Request(url, { signal }));
                 if (!isCurrent())
-                    return failed;
-                if (!response.ok)
-                    return {
-                        ...failed,
-                        status: response.status === 404 ? 'workspace_not_found' : 'probe_failed',
-                    };
+                    return failed('probe_failed');
+                if (!response.ok) {
+                    const code = await readResponseErrorCode(response);
+                    const status = response.status;
+                    if (status === 404)
+                        return failed('workspace_not_found', status);
+                    // The service answers a traversal attempt with 403, so the code decides first.
+                    if (code === 'PATH_TRAVERSAL' || code === 'INVALID_PATH')
+                        return failed('invalid_path', status);
+                    if (status === 403 || code === 'FILE_ACCESS_DENIED')
+                        return failed('access_denied', status);
+                    if (code === 'NOT_A_DIRECTORY' || status === 422)
+                        return failed('not_a_directory', status);
+                    // A cursor the remote no longer knows means the listing moved on, not a bad path.
+                    if (cursor !== undefined && status === 400)
+                        return failed('stale_listing', status);
+                    if (status === 400)
+                        return failed('invalid_path', status);
+                    return failed('probe_failed', status);
+                }
                 const body = await response.json();
                 if (!isCurrent() || !body || typeof body !== 'object')
-                    return failed;
+                    return failed('probe_failed');
                 const entries = body.entries ?? [];
                 if (!Array.isArray(entries))
-                    return failed;
+                    return failed('probe_failed');
                 for (const entry of entries) {
                     if (!entry || typeof entry !== 'object')
-                        return failed;
+                        return failed('probe_failed');
                     if (entry.type !== 'directory')
                         continue;
                     if (typeof entry.name !== 'string' ||
@@ -309,17 +335,17 @@ export class ProjectRuntimeRegistry {
                         entry.name === '..' ||
                         entry.name.includes('/') ||
                         /[\u0000-\u001f\u007f]/u.test(entry.name))
-                        return failed;
+                        return failed('probe_failed');
                     directories.push({ name: entry.name, path: posix.join(normalized, entry.name) });
                 }
                 const nextCursor = body.next_cursor ?? body.nextCursor;
                 cursor = typeof nextCursor === 'string' && nextCursor ? nextCursor : undefined;
                 if (cursor && cursors.has(cursor))
-                    return failed;
+                    return failed('probe_failed');
                 if (cursor)
                     cursors.add(cursor);
                 if (cursors.size > 200)
-                    return failed;
+                    return failed('too_large');
             } while (cursor);
             return {
                 alias: host,
@@ -328,8 +354,11 @@ export class ProjectRuntimeRegistry {
                 directories: directories.sort((a, b) => a.name.localeCompare(b.name)),
             };
         }
-        catch {
-            return failed;
+        catch (error) {
+            // Only this read owns the timeout signal, so an abort here is the 15s listing budget.
+            if (signal?.aborted)
+                return failed('listing_timeout');
+            return failed(listDirectoriesFailureStatus(error));
         }
     }
     /** Configuration/install changes preserve active project demand, not old resources. */
@@ -667,7 +696,8 @@ export class ProjectRuntimeRegistry {
         await this.authorizationFor(alias)?.connected();
     }
     authorizationFor(alias) {
-        if (this.stopped || !this.options.openAuthorizationUrl)
+        const openAuthorizationUrl = this.options.openAuthorizationUrl;
+        if (this.stopped || !openAuthorizationUrl)
             return undefined;
         const existing = this.authorizations.get(alias);
         if (existing)
@@ -684,9 +714,16 @@ export class ProjectRuntimeRegistry {
                 (this.hostRevisions.get(alias) ?? 0) === revision &&
                 JSON.stringify(current.endpoint) === endpoint);
         };
+        let lastRemoteBuildEnv;
         const authorization = new RemoteAccountAuthorization({
             isCurrent,
-            openBrowser: this.options.openAuthorizationUrl,
+            openBrowser: (url) => {
+                const manager = this.hostManagers.get(alias);
+                const buildEnv = (manager?.isReady() ? manager.getRemoteBuildEnv?.() : undefined) ??
+                    lastRemoteBuildEnv ??
+                    this.recovery.peek(alias)?.getSnapshot().remoteBuildEnv;
+                return openAuthorizationUrl(url, buildEnv ? { buildEnv } : undefined);
+            },
             request: async (input) => {
                 if (!isCurrent())
                     throw new Error('The SSH connection changed.');
@@ -695,7 +732,10 @@ export class ProjectRuntimeRegistry {
                     const manager = this.hostManagers.get(alias);
                     if (!manager?.isReady() || !isCurrent())
                         throw new Error('The SSH host is unavailable.');
-                    return await manager.remoteAccount(input);
+                    const buildEnv = manager.getRemoteBuildEnv?.();
+                    const account = await manager.remoteAccount(input);
+                    lastRemoteBuildEnv = manager.getRemoteBuildEnv?.() ?? buildEnv;
+                    return account;
                 }
                 finally {
                     release();
@@ -971,6 +1011,59 @@ export class ProjectRuntimeRegistry {
     }
 }
 
+/**
+ * A failed listing still names why the read failed, so the picker can say which fix applies
+ * instead of asking the user to check the connection, the path and the permissions at once.
+ */
+function listDirectoriesFailureStatus(error) {
+    const operationStatus = sshOperationStatus(error);
+    if (operationStatus)
+        return operationStatus;
+    const code = error && typeof error === 'object' && 'code' in error ? error.code : undefined;
+    switch (code) {
+        case 'ssh_not_found':
+            return 'ssh_not_found';
+        case 'ssh_auth_failed':
+            return 'auth_failed';
+        case 'ssh_host_key_untrusted':
+            return 'host_key_untrusted';
+        case 'ssh_algorithm_unsupported':
+            return 'algorithm_unsupported';
+        case 'ssh_connection_rejected':
+            return 'connection_rejected';
+        case 'ssh_host_unreachable':
+        case 'runtime_connection_lost':
+            return 'unreachable';
+        case 'remote_mcode_not_found':
+            return 'cli_missing';
+        case 'remote_mcode_incompatible':
+        case 'app_server_protocol_mismatch':
+            return 'cli_incompatible';
+        // `ensureHost` rethrows the controller's `DesktopSshHostError` as a plain Error, so
+        // `sshOperationStatus` cannot classify these bounded-operation codes.
+        case 'ssh_command_timeout':
+            return 'command_timeout';
+        case 'ssh_channel_invalid':
+            return 'channel_invalid';
+        case 'ssh_cancelled':
+            return 'cancelled';
+        default:
+            return 'probe_failed';
+    }
+}
+/** A failed answer may not be JSON, and a parse failure must not replace the HTTP status. */
+async function readResponseErrorCode(response) {
+    try {
+        const body = await response.json();
+        if (!body || typeof body !== 'object')
+            return undefined;
+        const code = body.code;
+        return typeof code === 'string' ? code : undefined;
+    }
+    catch {
+        return undefined;
+    }
+}
 /**
  * The failure catalog decides which codes allow an unattended repair; this only limits it to the
  * Desktop-owned server package. A user's own CLI is never reinstalled without a click.

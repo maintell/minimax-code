@@ -1,15 +1,29 @@
 import { randomUUID } from 'node:crypto';
 import { backgroundTaskNotificationReceiptId } from '@mavis/agent-tools/desktop';
+import { ConversationTurnRejectedError } from '@mavis/conversation-contract';
 import { settleInBackground } from '../../infra/async/settle.js';
 import { isAssignedByBunny, } from '../session-system/index.js';
 import { resolveTurnReplyChannel, sameReplyChannel, } from '../channel-system/index.js';
-import { isTerminalEvent } from './state/origin-routing.js';
+import { isTerminalEvent } from './report-inbox/report-events.js';
 /** Task history event: a background task the task started finished after the task closed. */
 const TASK_BACKGROUND_FINISHED = 'task.background_finished';
 const WAKE_RETRY_MS = 5_000;
 const MAX_WAKE_RETRY_MS = 60_000;
 const MAX_PENDING_OWNERS = 128;
 const MAX_PENDING_RESULTS_PER_OWNER = 64;
+function partitionClosedTaskResults(finished, closedAt) {
+    if (closedAt === undefined)
+        return { stale: [], late: finished };
+    const stale = [];
+    const late = [];
+    for (const task of finished) {
+        if (task.endedAt !== undefined && task.endedAt <= closedAt)
+            stale.push(task);
+        else
+            late.push(task);
+    }
+    return { stale, late };
+}
 /** Raised from `preDelivery` when delivery needs to be checked again. */
 class ClosedTaskWakeDeferredError extends Error {
     name = 'AbortError';
@@ -92,7 +106,12 @@ export class ClosedTaskBackgroundService {
         const assignment = await this.closedAssignment(ownerSessionId);
         if (!assignment)
             return 'unhandled';
-        for (const task of finished) {
+        const { stale, late } = partitionClosedTaskResults(finished, assignment.completion?.at);
+        if (stale.length > 0)
+            await pending.onDelivered?.(stale.map((task) => task.taskId));
+        if (late.length === 0)
+            return 'delivered';
+        for (const task of late) {
             await this.options.tasks.appendEvent(ownerSessionId, {
                 type: TASK_BACKGROUND_FINISHED,
                 payload: backgroundPayload(task),
@@ -100,7 +119,7 @@ export class ClosedTaskBackgroundService {
             });
         }
         const target = await this.options.agents.currentRoot(assignment.assignerAgentName);
-        const wake = { ...pending, assignment };
+        const wake = { ...pending, assignment, finished: late };
         if (await this.wake(target, wake))
             return 'delivered';
         if (!this.queue(wake))
@@ -251,63 +270,66 @@ export class ClosedTaskBackgroundService {
         const session = await this.options.sessions.get(ownerSessionId);
         const title = session?.title?.trim() || ownerSessionId;
         const taskIds = finished.map((task) => task.taskId);
-        const names = finished.map((task) => task.description?.trim() || task.taskId);
         const replyChannel = assignment.originChannel;
+        const steer = () => this.options.conversation.ingress.steer({
+            sessionId: target,
+            source: 'background-task',
+            // The trusted background producer keeps the origin, which marks the input as a
+            // background-task wake even when it joins a running Turn.
+            producerId: 'background-task-delivery',
+            idempotencyKey: `closed-task-background:${ownerSessionId}:${[...taskIds].sort().join(',')}`,
+            receiptAliases: taskIds.map(backgroundTaskNotificationReceiptId),
+            requestedTurnId: `turn_closed_task_background_${randomUUID()}`,
+            message: {
+                content: renderClosedTaskBackground({
+                    title,
+                    taskSessionId: ownerSessionId,
+                    completion: assignment.completion,
+                    finished,
+                }),
+                attachments: [],
+                hideUserMessage: true,
+                origin: {
+                    kind: 'background-task-terminal',
+                    taskIds,
+                    // A task dispatched from an IM chat: this wake's final reply is also sent there.
+                    ...(replyChannel ? { replyChannel } : {}),
+                },
+            },
+            // A running Turn of ANOTHER chat must never absorb this wake: the whole
+            // Turn's final reply would go to that chat and this task's own chat would
+            // hear nothing. Withholding here leaves the wake to the queue above, which
+            // runs it as a Turn of its own once the conversation is free.
+            preDelivery: {
+                accept: async (admission) => {
+                    if (readEligible) {
+                        const eligible = await readEligible(taskIds);
+                        if (!eligible || taskIds.some((taskId) => !eligible.has(taskId)))
+                            throw new ClosedTaskWakeDeferredError();
+                    }
+                    if (admission.mode !== 'steered')
+                        return;
+                    if (await this.foreignActiveTurn(target, admission.turnId, replyChannel))
+                        throw new ClosedTaskWakeDeferredError();
+                },
+            },
+        });
         let steered;
         try {
-            steered = await this.options.conversation.ingress.steer({
-                sessionId: target,
-                source: 'background-task',
-                // The trusted background producer keeps the origin, which marks the input as a
-                // background-task wake even when it joins a running Turn.
-                producerId: 'background-task-delivery',
-                idempotencyKey: `closed-task-background:${ownerSessionId}:${[...taskIds].sort().join(',')}`,
-                receiptAliases: taskIds.map(backgroundTaskNotificationReceiptId),
-                requestedTurnId: `turn_closed_task_background_${randomUUID()}`,
-                activationDisplayContent: finished
-                    .map((task, index) => `Background task “${names[index]}” of closed task “${title}”: ${task.status}.`)
-                    .join('\n'),
-                message: {
-                    content: renderClosedTaskBackground({
-                        title,
-                        taskSessionId: ownerSessionId,
-                        completion: assignment.completion,
-                        finished,
-                    }),
-                    attachments: [],
-                    hideUserMessage: true,
-                    origin: {
-                        kind: 'background-task-terminal',
-                        taskIds,
-                        // `tasks` is the display snapshot the conversation shows as a background-task
-                        // notice row; without it the wake reads as a message the user typed.
-                        tasks: finished.map((task, index) => ({
-                            taskId: task.taskId,
-                            name: names[index],
-                            status: task.status,
-                        })),
-                        // A task dispatched from an IM chat: this wake's final reply is also sent there.
-                        ...(replyChannel ? { replyChannel } : {}),
-                    },
-                },
-                // A running Turn of ANOTHER chat must never absorb this wake: the whole
-                // Turn's final reply would go to that chat and this task's own chat would
-                // hear nothing. Withholding here leaves the wake to the queue above, which
-                // runs it as a Turn of its own once the conversation is free.
-                preDelivery: {
-                    accept: async (admission) => {
-                        if (readEligible) {
-                            const eligible = await readEligible(taskIds);
-                            if (!eligible || taskIds.some((taskId) => !eligible.has(taskId)))
-                                throw new ClosedTaskWakeDeferredError();
-                        }
-                        if (admission.mode !== 'steered')
-                            return;
-                        if (await this.foreignActiveTurn(target, admission.turnId, replyChannel))
-                            throw new ClosedTaskWakeDeferredError();
-                    },
-                },
-            });
+            // The wake is the main conversation's input: written to its inbox, delivered there as before.
+            steered = this.options.inboxHand
+                ? await this.options.inboxHand.hand({
+                    type: 'background_task_ended',
+                    producer: 'runtime',
+                    targetSessionId: target,
+                    dedupeKey: `background_task_ended:${ownerSessionId}:${[...taskIds].sort().join(',')}:${randomUUID()}`,
+                    payload: { taskSessionId: ownerSessionId, taskIds },
+                }, steer, () => ({ kind: 'done' }), 
+                // The conversation's refusal, and a wake withheld for now (another chat's Turn, or
+                // results not yet readable), are answers, as before; any other error is tried again.
+                (error) => error instanceof ConversationTurnRejectedError ||
+                    error instanceof ClosedTaskWakeDeferredError)
+                : await steer();
         }
         catch (error) {
             if (error instanceof ClosedTaskWakeDeferredError)

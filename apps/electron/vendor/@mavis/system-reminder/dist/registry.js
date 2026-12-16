@@ -9,7 +9,6 @@
  * `appendFor()`. At build time, default providers run first, followed by any
  * framework-specific providers.
  */
-// ─── Registry ───────────────────────────────────────────────────────────────
 export class SystemReminderRegistry {
     defaults = [];
     perFramework = new Map();

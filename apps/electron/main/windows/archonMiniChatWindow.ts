@@ -1,7 +1,3 @@
-/**
- * Archon Mini Chat Window
- * Lightweight quick-input window for archon mode.
- */
 import * as path from "path";
 import { shell } from "electron";
 import { IPC_CHANNELS, PAGE_URLS, isDev } from "../config";

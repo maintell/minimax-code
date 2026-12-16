@@ -1,13 +1,15 @@
 import { logger } from '../../infra/logging/logger.js';
 import { localPermissionRuleToolName } from './host-rules.js';
-import { serializePermissionRequest } from './request-contracts.js';
+import { permissionReason, serializePermissionRequest } from './request-contracts.js';
 import { makeId } from '../../infra/transport/host-http.js';
 import { emitAskReplyMetric, emitAskShownMetric, emitAskWaitMetric, } from './approval/permission-metrics.js';
 import { findPendingLocalPermissionRequest, } from './approval/permission-request-helpers.js';
+import { runUserInput } from '../session-system/index.js';
 export class LocalPermissionApprovalService {
     deps;
     pendingPermissionRequests = new Map();
     requestStates = new Map();
+    pendingReplyOwners = new Map();
     origins = new Map();
     /**
      * Metrics-only Session kind and asking layer per pending request, supplied
@@ -75,12 +77,52 @@ export class LocalPermissionApprovalService {
     listPending() {
         return [...this.pendingPermissionRequests.values()].map((record) => serializePermissionRequest(record));
     }
+    /**
+     * Settles the user's decision on every request it names. One submission may name several
+     * requests (event-driven spec 2.5, 5.1): each request of a coordinator's main conversation is
+     * written to its inbox, whose Worker then settles the whole submission once; the answer to the
+     * caller stays exactly what it was. Without such a request it is settled in this same tick.
+     */
     async reply(requestIds, decision) {
+        const replyToken = Symbol('permission-reply');
+        const ownedIds = [];
+        const submissions = requestIds.flatMap((requestId) => {
+            const record = this.pendingPermissionRequests.get(requestId);
+            if (!record ||
+                this.requestStates.get(requestId) !== 'pending' ||
+                this.pendingReplyOwners.has(requestId)) {
+                return [];
+            }
+            this.pendingReplyOwners.set(requestId, replyToken);
+            ownedIds.push(requestId);
+            return [
+                {
+                    kind: 'approval_result',
+                    targetSessionId: record.sessionId,
+                    dedupeKey: `approval_result:${requestId}`,
+                    // The submission as made: every request it names and the decision (spec 2.4, 2.5).
+                    payload: { requestIds: [...requestIds], decision },
+                },
+            ];
+        });
+        try {
+            return await runUserInput(this.deps.userInputInbox?.(), submissions, () => this.settleReply(requestIds, decision, replyToken));
+        }
+        finally {
+            for (const requestId of ownedIds) {
+                if (this.pendingReplyOwners.get(requestId) === replyToken) {
+                    this.pendingReplyOwners.delete(requestId);
+                }
+            }
+        }
+    }
+    async settleReply(requestIds, decision, replyToken) {
         const processed = [];
         const skipped = [];
         for (const requestId of requestIds) {
             const record = this.pendingPermissionRequests.get(requestId);
-            if (!record || !this.claim(record)) {
+            const ownsReply = this.pendingReplyOwners.get(requestId) === replyToken;
+            if (!ownsReply || !record || !this.claim(record)) {
                 skipped.push(requestId);
                 logger.info({
                     request_id: requestId,
@@ -236,7 +278,7 @@ export class LocalPermissionApprovalService {
                     toolName: record.toolName,
                     ...channelToolDescription(record),
                     ...(record.toolInput ? { toolInput: record.toolInput } : {}),
-                    reason: record.parentToolCallId ? `来自 PTC：${record.reason}` : record.reason,
+                    reason: permissionReason(record),
                     ruleContents: record.ruleContents,
                     createdAt: record.createdAt,
                 },

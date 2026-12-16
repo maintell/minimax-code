@@ -38,7 +38,9 @@ export class SessionContentApplication {
             const displayed = page.messages.filter((message) => !isUndeliveredRetryCopy(message));
             const queryCollapseViews = await this.readQueryCollapseViews(request.id, displayed);
             const inlineBytes = toolResultInlineBytes(request.toolResultInlineBytes);
-            const messages = (await this.toSessionMessageViews(request.id, displayed)).map((view) => toWireSessionMessageView(view, inlineBytes));
+            const messages = await this.toSessionMessageViews(request.id, displayed, {
+                inlineBytes,
+            });
             const lastMsgId = messages.at(-1)?.msgId;
             return {
                 messages,
@@ -150,7 +152,7 @@ export class SessionContentApplication {
         catch (error) {
             if (error instanceof SpaceContextConflictError)
                 throw new AppError(409, error.code, error.message);
-            // The message names position and length only, never the refused text.
+            // The message names field and length only, never the refused text.
             if (error instanceof WriteReviewBlockedError)
                 throw new AppError(422, error.code, error.message);
             if (error instanceof ArtifactCatalogError)
@@ -340,7 +342,7 @@ export class SessionContentApplication {
             }),
         };
     }
-    async toSessionMessageViews(sessionId, messages) {
+    async toSessionMessageViews(sessionId, messages, wireOptions) {
         const sourceSessionIds = [
             ...new Set(messages.flatMap((message) => {
                 const sourceSessionId = forkOriginSourceSessionId(message);
@@ -354,12 +356,12 @@ export class SessionContentApplication {
         return Promise.all(messages.map(async (message, index) => {
             const sourceSessionId = forkOriginSourceSessionId(message);
             if (!sourceSessionId)
-                return toSessionMessageView(message);
+                return toSessionMessageView(message, undefined, wireOptions);
             const sourceMessageId = await this.resolveForkSourceMessageId(sessionId, messages, index);
             return toSessionMessageView(message, {
                 sourceMessageId,
                 sourceTitle: sourceTitles.get(sourceSessionId) ?? sourceSessionId,
-            });
+            }, wireOptions);
         }));
     }
     async resolveForkSourceMessageId(sessionId, messages, originIndex) {
@@ -431,9 +433,10 @@ function displayMessageId(message) {
     return message ? maybeString(firstDefined([message.msgId, message.msg_id])) : undefined;
 }
 /** Maps one persisted display message to the generated DesktopService view. */
-export function toSessionMessageView(message, forkOriginPresentation) {
+export function toSessionMessageView(message, forkOriginPresentation, wireOptions) {
     const forkOrigin = forkOriginView(message, forkOriginPresentation);
     const queryKey = maybeString(firstDefined([message.queryKey, message.query_key]));
+    const rawJson = toSessionMessageRawJson(message, queryKey);
     return {
         msgId: maybeString(firstDefined([message.msgId, message.msg_id])) ?? '',
         parentMsgId: maybeString(firstDefined([message.parentMsgId, message.parent_msg_id])),
@@ -446,7 +449,7 @@ export function toSessionMessageView(message, forkOriginPresentation) {
         thinkingContent: maybeString(firstDefined([message.thinkingContent, message.thinking_content])),
         thinkingDurationMs: maybeNumber(firstDefined([message.thinkingDurationMs, message.thinking_duration_ms])),
         finishReason: maybeString(firstDefined([message.finishReason, message.finish_reason])),
-        toolCalls: asArray(firstDefined([message.toolCalls, message.tool_calls])).map(toSessionToolCallView),
+        toolCalls: asArray(firstDefined([message.toolCalls, message.tool_calls])).map((toolCall) => toSessionToolCallView(toolCall, wireOptions)),
         attachments: asArray(message.attachments).map(toAttachmentView),
         usage: toSessionMessageUsageView(message.usage),
         source: maybeString(message.source),
@@ -468,35 +471,7 @@ export function toSessionMessageView(message, forkOriginPresentation) {
             message.communication_infos,
             message.communicationInfos,
         ])),
-        rawJson: toSessionMessageRawJson(message, queryKey),
-    };
-}
-/**
- * History page wire projection. Source detail keeps the stored result, so this
- * stays outside the shared tool call mapper.
- */
-function toWireSessionMessageView(view, inlineBytes) {
-    let changed = false;
-    const toolCalls = view.toolCalls?.map((toolCall) => {
-        const result = projectToolResultForWire(toolCall.toolCallResultData, toolCall.toolName, inlineBytes);
-        if (result.value === toolCall.toolCallResultData)
-            return toolCall;
-        changed = true;
-        return {
-            ...toolCall,
-            toolCallResultData: result.value,
-            ...(result.originalBytes === undefined
-                ? {}
-                : { toolCallResultOriginalBytes: result.originalBytes }),
-        };
-    });
-    const rawJson = stripRawJsonToolResultsForWire(view.rawJson);
-    if (!changed && rawJson === view.rawJson)
-        return view;
-    return {
-        ...view,
-        ...(toolCalls ? { toolCalls } : {}),
-        ...(rawJson === undefined ? {} : { rawJson }),
+        rawJson: wireOptions ? stripRawJsonToolResultsForWire(rawJson) : rawJson,
     };
 }
 /**
@@ -664,11 +639,24 @@ function toSessionSourceRecordView(source) {
         createdAt: source.createdAtMs,
     };
 }
-function toSessionToolCallView(value) {
+function toSessionToolCallView(value, wireOptions) {
     const toolCall = asRecord(value);
+    const toolName = maybeString(firstDefined([toolCall.toolName, toolCall.tool_name, toolCall.name])) ?? '';
     const pluginProvenances = toPluginCapabilityProvenanceViews(firstDefined([toolCall.pluginProvenances, toolCall.plugin_provenances]));
+    const rawResult = firstDefined([
+        toolCall.toolCallResultDataJson,
+        toolCall.tool_call_result_data_json,
+        toolCall.toolCallResultData,
+        toolCall.tool_call_result_data,
+        toolCall.result,
+    ]);
+    // Project directly on the structured display object before stringifying so multi-megabyte tool
+    // results are never serialized into a giant string only to be JSON.parsed back and truncated.
+    const projectedResult = wireOptions
+        ? projectToolResultForWire(rawResult, toolName, wireOptions.inlineBytes)
+        : { value: rawResult, originalBytes: undefined };
     return {
-        toolName: maybeString(firstDefined([toolCall.toolName, toolCall.tool_name, toolCall.name])) ?? '',
+        toolName,
         toolCallId: maybeString(firstDefined([toolCall.toolCallId, toolCall.tool_call_id, toolCall.id])) ?? '',
         toolCallStatus: maybeNumber(firstDefined([toolCall.toolCallStatus, toolCall.tool_call_status, toolCall.status])),
         toolCallArgs: jsonStringOrString(firstDefined([
@@ -678,13 +666,10 @@ function toSessionToolCallView(value) {
             toolCall.tool_call_args,
             toolCall.input,
         ])),
-        toolCallResultData: jsonStringOrString(firstDefined([
-            toolCall.toolCallResultDataJson,
-            toolCall.tool_call_result_data_json,
-            toolCall.toolCallResultData,
-            toolCall.tool_call_result_data,
-            toolCall.result,
-        ])),
+        toolCallResultData: jsonStringOrString(projectedResult.value),
+        ...(projectedResult.originalBytes !== undefined
+            ? { toolCallResultOriginalBytes: projectedResult.originalBytes }
+            : {}),
         ...(pluginProvenances ? { pluginProvenances } : {}),
     };
 }

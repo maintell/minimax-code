@@ -24,6 +24,7 @@ const PRERELEASE_COMMIT_TIMEOUT_MS = 2_000;
 export function createSteeringRequeue(options) {
     const inflight = new Map();
     const settled = new WeakMap();
+    const releasedBatches = new WeakSet();
     const pending = new Map();
     // Never rejects: the persist lanes shield their own failures and the wake
     // is detached above, so `drain` can `Promise.all` the tracked entries safely.
@@ -104,6 +105,17 @@ export function createSteeringRequeue(options) {
             const key = batchIdentity(batch, messages);
             if (pending.has(key) || settled.get(batch.turnReleased)?.has(key))
                 return;
+            detachedWakes.add((async () => {
+                try {
+                    await batch.turnReleased;
+                }
+                catch {
+                    // A rejected release still settles the Turn lifecycle.
+                }
+                finally {
+                    releasedBatches.add(batch);
+                }
+            })());
             const retry = { batch, messages, route: resolveRoute(batch) };
             pending.set(key, retry);
             logHandOver(options, retry);
@@ -170,11 +182,16 @@ export function createSteeringRequeue(options) {
             }
             return false;
         },
-        async drain() {
+        async drain(drainOptions) {
             await Promise.all([...inflight.values()]);
             // Shutdown commits sequentially; send order across batches of the same
             // Turn follows the earliest admitted member, not the discard order.
             for (const [key, retry] of drainOrder(pending)) {
+                if (drainOptions?.unreleasedRoute === 'requeue' &&
+                    retry.route === 'teardown' &&
+                    !releasedBatches.has(retry.batch)) {
+                    retry.route = 'requeue';
+                }
                 await start(key, retry);
                 if (retry.route === 'teardown' && pending.has(key)) {
                     retry.route = 'requeue';

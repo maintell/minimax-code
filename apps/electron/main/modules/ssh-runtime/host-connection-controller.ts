@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { sshFailureDetails } from "./errors.js";
-import { isUnknownHostRecoveryError, isServiceStartTimeout, classifyHostRecoveryError, hostRecoveryDelayMs } from "./recovery-policy.js";
+import { isWakeRetryableActionRequired, isUnknownHostRecoveryError, isServiceStartTimeout, classifyHostRecoveryError, hostRecoveryDelayMs } from "./recovery-policy.js";
 /** Default attempt budget when the caller does not pass one; see startAttempt. */
 export let HOST_ATTEMPT_STALL_TIMEOUT_MS = 60000;
 export let HOST_ATTEMPT_TOTAL_TIMEOUT_MS = 180000;
@@ -191,12 +191,15 @@ export class HostConnectionController {
             return;
         if (this.snapshot.state === 'disabled')
             return;
-        if (this.snapshot.state === 'action_required' && reason !== 'manual')
+        const wakeFromActionRequired = this.snapshot.state === 'action_required' &&
+            reason !== 'manual' &&
+            isWakeRetryableActionRequired(this.snapshot.error);
+        if (this.snapshot.state === 'action_required' && reason !== 'manual' && !wakeFromActionRequired)
             return;
         if (this.clock.monotonicNow() - this.lastHintAt < 1000)
             return;
         this.lastHintAt = this.clock.monotonicNow();
-        if (reason === 'manual') {
+        if (reason === 'manual' || wakeFromActionRequired) {
             this.resetFailures();
             this.snapshot = { ...this.snapshot, attempt: 0 };
         }
@@ -302,6 +305,7 @@ export class HostConnectionController {
             this.publish({
                 state: 'ready',
                 daemonInstanceId: this.options.getDaemonInstanceId?.(value) ?? null,
+                remoteBuildEnv: this.options.getRemoteBuildEnv?.(value),
                 runtimeFeatures: runtimeFeatures?.length ? [...runtimeFeatures] : undefined,
                 phase: 'ready',
                 lastSuccessAtMs: this.clock.now(),
@@ -373,6 +377,7 @@ export class HostConnectionController {
             generation: this.snapshot.generation + 1,
             state: 'idle',
             daemonInstanceId: null,
+            remoteBuildEnv: undefined,
             runtimeFeatures: undefined,
         };
         const pending = this.pending;
@@ -419,7 +424,12 @@ export class HostConnectionController {
             ...patch,
             ...((patch.state ?? this.snapshot.state) === 'ready'
                 ? {}
-                : { daemonInstanceId: null, runtimeFeatures: undefined, slowSinceMs: undefined }),
+                : {
+                    daemonInstanceId: null,
+                    remoteBuildEnv: undefined,
+                    runtimeFeatures: undefined,
+                    slowSinceMs: undefined,
+                }),
             revision: this.snapshot.revision + 1,
             phaseStartedAtMs: patch.phase !== undefined && patch.phase !== this.snapshot.phase
                 ? this.clock.now()

@@ -1,4 +1,5 @@
 import { performance } from 'node:perf_hooks';
+import { accountHoldOf } from '../account-hold/index.js';
 import { compileConnectorArgumentsValidator } from './arguments-validator.js';
 import { ConnectorGatewayError } from './errors.js';
 const CONNECTOR_PROVIDER = /^[a-z0-9_-]{1,64}$/u;
@@ -266,7 +267,10 @@ export class HostConnectorGateway {
         }
     }
     requireCredential() {
-        if (this.credential)
+        // 封控在每次使用凭据时判定，不在捕获时判定：封控期间捕获到的凭据仍然留着，
+        // 解封后下一次列工具或调用自动恢复，不需要再等一次登录态变化。
+        // 封控期间这里抛出的错误和未登录完全一样，请求不会被发出。
+        if (this.credential && !accountHoldOf(this.options.credentialGetter()))
             return this.credential;
         throw new ConnectorGatewayError('AUTH_REQUIRED', 'Connector access requires login', 'not_dispatched');
     }
@@ -388,7 +392,8 @@ export class HostConnectorGateway {
         }
     }
 }
-function captureAuthContext(value) {
+/** @internal Exported only for focused tests. */
+export function captureAuthContext(value) {
     const accessToken = value?.accessToken?.trim();
     const realUserID = value?.realUserID?.trim();
     const credential = accessToken && realUserID ? Object.freeze({ accessToken, realUserID }) : undefined;
@@ -397,6 +402,8 @@ function captureAuthContext(value) {
     }
     if (value?.authState === 'logged_out' || !credential)
         return { state: 'logged_out' };
+    // 凭据捕获只看登录态。封控不在这里判定，改在 requireCredential() 每次使用时判定，
+    // 否则封控期间捕获到的「无凭据」会一直留到下一次登录态变化。
     return { state: 'authenticated', credential };
 }
 /** `undefined` admits every provider. */

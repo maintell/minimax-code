@@ -1,4 +1,4 @@
-import { skillForNamespace, summaryForNamespace } from '../shared/builtin-tool-namespaces.js';
+import { enabledUnlockingNamespacesForTool, isBuiltinSkillDisabled, skillForNamespace, summaryForNamespace, } from '../shared/builtin-tool-namespaces.js';
 import { tokenize } from './tokenize.js';
 const BM25_K1 = 1.5;
 const BM25_B = 0.75;
@@ -45,11 +45,21 @@ function fnv1a(s) {
  * The namespace is part of the signature: without it a cache hit could hand back
  * an index built before the tool was namespaced.
  */
-export function computeIndexSignature(candidates) {
-    return fnv1a([...candidates]
+export function computeIndexSignature(candidates, disabledSkillNames) {
+    const base = [...candidates]
         .map((e) => `${e.tool.def.name}:${e.tool.def.namespace ?? ''}:${fnv1a(JSON.stringify(e.tool.def.schema ?? {}))}:${fnv1a(e.tool.def.description ?? '')}`)
         .sort()
-        .join('|'));
+        .join('|');
+    const disabled = disabledSkillNames
+        ? [
+            ...new Set(disabledSkillNames
+                .map((name) => name.trim().normalize('NFKC').toLocaleLowerCase('en-US'))
+                .filter(Boolean)),
+        ]
+            .sort()
+            .join(',')
+        : '';
+    return fnv1a(disabled ? `${base}||disabled:${disabled}` : base);
 }
 /** Generic BM25 lexical index; callers keep their own identity and state on `item`. */
 export function buildTextSearchIndex(items, textOf, opts = {}) {
@@ -93,9 +103,13 @@ export function buildTextSearchIndex(items, textOf, opts = {}) {
     function search(input) {
         let pool = docs;
         const namespace = input.namespace?.trim();
-        if (namespace && opts.namespaceOf) {
-            const namespaceOf = opts.namespaceOf;
-            pool = pool.filter((d) => matchesNamespace(namespaceOf(d.item), namespace));
+        if (namespace && (opts.namespacesOf || opts.namespaceOf)) {
+            pool = pool.filter((d) => {
+                const values = opts.namespacesOf
+                    ? opts.namespacesOf(d.item)
+                    : [opts.namespaceOf?.(d.item)].filter((v) => v !== undefined);
+                return values.some((value) => matchesNamespace(value, namespace));
+            });
         }
         if (input.regex) {
             const re = new RegExp(input.regex, 'i');
@@ -164,11 +178,25 @@ export function buildIndex(candidates, opts) {
     const tools = candidates.map((e) => {
         const def = e.tool.def;
         const schemaText = flattenSchema(def.schema, opts.maxSchemaTextLen);
-        const namespace = def.namespace;
+        const ownNamespace = def.namespace;
+        const ownSkill = ownNamespace === undefined ? undefined : skillForNamespace(ownNamespace);
+        const ownDisabled = isBuiltinSkillDisabled(ownSkill, opts.disabledSkillNames);
+        const enabledUnlocking = ownDisabled
+            ? enabledUnlockingNamespacesForTool(def.name, {
+                namespace: ownNamespace,
+                disabledSkillNames: opts.disabledSkillNames,
+            })
+            : [];
+        const namespace = ownDisabled ? enabledUnlocking[0] : ownNamespace;
+        const searchableNamespaces = ownNamespace === undefined ? [] : ownDisabled ? enabledUnlocking : [ownNamespace];
+        const listedNamespace = ownDisabled ? undefined : ownNamespace;
+        const namespacePrefix = searchableNamespaces.length === 0 ? '' : `${searchableNamespaces.join(' ')} `;
         return {
             name: def.name,
             description: def.description ?? '',
             input_schema: def.schema,
+            ...(listedNamespace === undefined ? {} : { listedNamespace }),
+            searchableNamespaces,
             ...(namespace === undefined
                 ? { skillRequired: false }
                 : {
@@ -181,14 +209,14 @@ export function buildIndex(candidates, opts) {
             // The namespace is indexed text as well as a filter, so a keyword search
             // for "sidebar" reaches the tools it groups. A tool without one keeps the
             // original text, so an anchored regex such as `^github_` still matches.
-            raw: `${namespace === undefined ? '' : `${namespace} `}${def.name} ${def.description ?? ''} ${schemaText}`,
+            raw: `${namespacePrefix}${def.name} ${def.description ?? ''} ${schemaText}`,
             lowerName: def.name.toLowerCase(),
             bareName: bareToolName(def.name).toLowerCase(),
         };
     });
     const index = buildTextSearchIndex(tools, (tool) => tool.raw, {
         exactNamesOf: (tool) => [tool.lowerName, tool.bareName],
-        namespaceOf: (tool) => tool.namespace,
+        namespacesOf: (tool) => tool.searchableNamespaces,
     });
     const byName = new Map(tools.map((t) => [t.name, t]));
     const byLowerName = new Map();
@@ -231,12 +259,12 @@ export function buildIndex(candidates, opts) {
         withPrefix,
         names: () => tools.map((t) => t.name),
         size: index.size,
-        signature: computeIndexSignature(candidates),
+        signature: computeIndexSignature(candidates, opts.disabledSkillNames),
         namespaces: collectNamespaces(tools),
     };
 }
 function collectNamespaces(entries) {
-    const names = [...new Set(entries.map((e) => e.namespace).filter((n) => n !== undefined))];
+    const names = [...new Set(entries.map((e) => e.listedNamespace).filter((n) => n !== undefined))];
     return names.sort().map((namespace) => {
         const summary = summaryForNamespace(namespace);
         return summary === undefined ? { namespace } : { namespace, summary };
@@ -276,7 +304,7 @@ export function serverOfToolEntry(entry) {
 const CACHE_MAX = 16;
 const indexCache = new Map();
 export function buildOrReuseIndex(candidates, opts) {
-    const sig = computeIndexSignature(candidates);
+    const sig = computeIndexSignature(candidates, opts.disabledSkillNames);
     const hit = indexCache.get(sig);
     if (hit !== undefined) {
         // Move to most-recent: delete + re-set so iteration order tracks recency.

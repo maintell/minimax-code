@@ -1,13 +1,12 @@
 import { createHash } from 'node:crypto';
 import { isSelfReminderId } from '@mavis/shared/cron-purpose';
+import { SESSION_DELIVERY_ERROR, sanitizeBoundaryError, sanitizeErrorCode, } from './boundary-error.js';
 import { CRON_DEFINITION_DELETED, CRON_DEFINITION_DELETED_ERROR, CRON_DEFINITION_PAUSED, CRON_DEFINITION_PAUSED_ERROR, CRON_DELIVERY_RETRY_EXHAUSTED, CRON_DELIVERY_RETRY_EXHAUSTED_ERROR, CRON_RUN_EXPIRED, CRON_RUN_EXPIRED_ERROR, } from '../errors.js';
 const SESSION_CREATE_FAILED = 'SESSION_CREATE_FAILED';
 const SESSION_DELIVERY_FAILED = 'SESSION_DELIVERY_FAILED';
 const PROCESS_RESTARTED = 'PROCESS_RESTARTED';
 const SESSION_CREATE_ERROR = 'Cron session creation failed';
-const SESSION_DELIVERY_ERROR = 'Cron session delivery failed';
 const PROCESS_RESTARTED_ERROR = 'Cron run abandoned by a previous process';
-const MAX_BOUNDARY_ERROR_LENGTH = 256;
 /**
  * A scheduled Run older than this is settled instead of delivered: the moment it was
  * planned for is long gone, so waking a session with it is noise rather than a reminder.
@@ -17,7 +16,8 @@ const MAX_BOUNDARY_ERROR_LENGTH = 256;
 const SCHEDULED_RUN_MAX_AGE_MS = 30 * 60 * 1_000;
 /** Backoff saturates at 30s per attempt; this bounds the whole retry chain (~2.5 min). */
 const MAX_DELIVERY_RETRY_ATTEMPTS = 8;
-const MIN_REQUEST_TEXT_FRAGMENT_LENGTH = 24;
+/** Handed-off runs whose first delivery has not reported yet, remembered this many. */
+const MAX_HANDED_OFF_STARTS = 256;
 const TARGET_SESSION_FAILURE_MESSAGES = {
     CRON_SESSION_TARGET_NOT_FOUND: 'Cron target session was not found',
     CRON_SESSION_TARGET_ARCHIVED: 'Cron target session is archived',
@@ -47,6 +47,7 @@ export class CronExecutor {
     pumpScheduled = false;
     closed = false;
     retryTimers = new Map();
+    handedOffStarts = new Map();
     constructor(deps) {
         this.deps = deps;
     }
@@ -395,6 +396,7 @@ export class CronExecutor {
         const startedAtMs = Date.now();
         let agentName = 'unknown';
         let outcome;
+        let handedOff = false;
         try {
             // A missed moment is not replayed: a scheduled Run whose planned time is long gone
             // is settled here, before a session is created or a turn is admitted. Manual Runs
@@ -415,36 +417,134 @@ export class CronExecutor {
                 return outcome;
             }
             agentName = executionInput.agentName;
-            let sessionId;
-            try {
-                sessionId =
-                    this.targetsMainConversation(executionInput.agentName) &&
-                        !isSelfReminderId(claimed.cronId)
-                        ? await this.createExecutionSession(claimed, executionInput)
-                        : (claimed.sessionId ?? (await this.createExecutionSession(claimed, executionInput)));
-            }
-            catch (error) {
-                const failure = targetSessionFailure(error);
-                outcome = settlePrepared(settleReady, this.finishFailed(claimed, failure.code, failure.message, ''));
-                return outcome;
-            }
-            if (!this.deps.runs.attachSession(claimed.runId, sessionId, executionInput, {
-                replaceSession: this.targetsMainConversation(executionInput.agentName),
-            })) {
-                outcome = settlePrepared(settleReady, this.resolveConflict(claimed, 'session-attach-conflict', 'pending'));
+            const target = await this.attachRunSession(claimed, executionInput);
+            if ('settled' in target) {
+                outcome = settlePrepared(settleReady, target.settled);
                 return outcome;
             }
             settleReady({ kind: 'ready', run: this.requireRun(claimed.runId) });
-            outcome = await this.deliverClaimed(executionInput, claimed, sessionId);
+            // A run handed off reports when its taker delivers it, once per attempt as a retry here does.
+            this.rememberHandedOffStart(claimed.runId, startedAtMs, triggerMetric);
+            outcome = await this.deliverClaimed(executionInput, claimed, target.sessionId, () => {
+                handedOff = true;
+            });
             return outcome;
         }
         finally {
-            this.reportExecutionMetrics(agentName, outcome, startedAtMs, triggerMetric);
+            if (!handedOff) {
+                this.handedOffStarts.delete(claimed.runId);
+                this.reportExecutionMetrics(agentName, outcome, startedAtMs, triggerMetric);
+            }
         }
     }
-    async deliverClaimed(input, run, sessionId) {
+    /**
+     * The Session a run goes to on this attempt, attached to the run. A main-conversation schedule
+     * (not a self reminder) resolves the Agent's current Root on every attempt, so a Root replaced
+     * since the run was claimed takes it; any other run keeps the Session it has.
+     */
+    async attachRunSession(run, input) {
+        const mainConversation = this.targetsMainConversation(input.agentName);
+        let sessionId;
+        try {
+            sessionId =
+                mainConversation && !isSelfReminderId(run.cronId)
+                    ? await this.createExecutionSession(run, input)
+                    : (run.sessionId ?? (await this.createExecutionSession(run, input)));
+        }
+        catch (error) {
+            const failure = targetSessionFailure(error);
+            return { settled: this.finishFailed(run, failure.code, failure.message, '') };
+        }
+        if (!this.deps.runs.attachSession(run.runId, sessionId, input, {
+            replaceSession: mainConversation,
+        })) {
+            return { settled: this.resolveConflict(run, 'session-attach-conflict', 'pending') };
+        }
+        return { sessionId };
+    }
+    /** Where a run handed off this attempt started, for the taker's first delivery to report. */
+    rememberHandedOffStart(runId, startedAtMs, triggerMetric) {
+        this.handedOffStarts.set(runId, { startedAtMs, ...(triggerMetric ? { triggerMetric } : {}) });
+        if (this.handedOffStarts.size > MAX_HANDED_OFF_STARTS) {
+            const oldest = this.handedOffStarts.keys().next().value;
+            if (oldest !== undefined)
+                this.handedOffStarts.delete(oldest);
+        }
+    }
+    /**
+     * Delivers a run its session ports handed off, once, for the taker that holds it. The checks
+     * and the retry budget are the ones a run delivered here goes through: its retries spent or its
+     * planned moment 30 minutes past, it is settled undelivered; a Session that cannot take it now
+     * defers it as the next retry of this run (1 s doubling to 30 s, at most 8), and the taker is
+     * told when to try again instead of this executor scheduling the retry.
+     */
+    async deliverHandedOff(runId) {
+        const run = this.deps.runs.get(runId);
+        const input = run?.deliveryInput;
+        if (!run || run.status !== 'pending' || !run.sessionId || !input)
+            return { result: 'settled' };
+        // The first attempt reports from the moment the run was claimed, with its trigger.
+        const first = this.handedOffStarts.get(runId);
+        this.handedOffStarts.delete(runId);
+        const startedAtMs = first?.startedAtMs ?? Date.now();
+        const settled = await this.settleHandedOff(run, input);
+        const outcome = settled.run ?? this.deps.runs.get(runId);
+        this.reportExecutionMetrics(input.agentName, outcome, startedAtMs, first?.triggerMetric);
+        if (settled.run)
+            this.retireAfterSelfReminderRun(settled.run);
+        return settled.result;
+    }
+    async settleHandedOff(run, input) {
+        const ended = handedOffEnd(run, this.deps.nowMs());
+        if (ended) {
+            const failed = this.finishFailed(run, ended.code, ended.error, '');
+            return {
+                run: failed,
+                result: { result: failed.status === 'failed' ? ended.result : 'settled' },
+            };
+        }
+        const target = await this.attachRunSession(run, input);
+        if ('settled' in target) {
+            const settled = target.settled;
+            return {
+                run: settled,
+                result: { result: settled.status === 'failed' ? 'failed' : 'settled' },
+            };
+        }
+        const delivery = await this.deliver(input, run, target.sessionId, true);
+        return this.settleHandedOffDelivery(run, input, delivery);
+    }
+    /** How one delivery a taker asked for settles the run. */
+    settleHandedOffDelivery(run, input, delivery) {
+        if (delivery.delivered) {
+            const delivered = this.deps.runs.markDelivered(run.runId, this.deps.nowMs())
+                ? this.requireRun(run.runId)
+                : this.resolveConflict(run, 'terminal-conflict', 'delivered');
+            return {
+                run: delivered,
+                result: { result: delivered.status === 'delivered' ? 'delivered' : 'settled' },
+            };
+        }
+        if (delivery.retryable) {
+            const deferred = this.deferDelivery(run, false);
+            if (deferred.status === 'pending' && deferred.retryAtMs !== undefined)
+                return { result: { result: 'busy', retryAtMs: deferred.retryAtMs } };
+            return { run: deferred, result: { result: 'settled' } };
+        }
+        const failed = this.finishFailed(run, delivery.errorCode, delivery.error, input.prompt);
+        return {
+            run: failed,
+            result: { result: isWithdrawal(delivery.errorCode) ? 'withdrawn' : 'failed' },
+        };
+    }
+    async deliverClaimed(input, run, sessionId, onHandedOff) {
         const delivery = await this.deliver(input, run, sessionId);
         if (!delivery.delivered) {
+            // Its taker delivers it later; no retry is scheduled meanwhile.
+            if (delivery.handedOff) {
+                onHandedOff();
+                return this.requireRun(run.runId);
+            }
             if (delivery.retryable)
                 return this.deferDelivery(run);
             return this.finishFailed(run, delivery.errorCode, delivery.error, input.prompt);
@@ -454,7 +554,8 @@ export class CronExecutor {
         }
         return this.requireRun(run.runId);
     }
-    deferDelivery(run) {
+    /** The next retry of a run the Session could not take; scheduled here unless a taker holds it. */
+    deferDelivery(run, scheduleRetry = true) {
         if ((run.retryAttempt ?? 0) >= MAX_DELIVERY_RETRY_ATTEMPTS) {
             return this.finishFailed(run, CRON_DELIVERY_RETRY_EXHAUSTED, CRON_DELIVERY_RETRY_EXHAUSTED_ERROR, '');
         }
@@ -463,7 +564,8 @@ export class CronExecutor {
             return this.resolveConflict(run, 'terminal-conflict', 'pending');
         }
         const deferred = this.requireRun(run.runId);
-        this.scheduleRetry(deferred);
+        if (scheduleRetry)
+            this.scheduleRetry(deferred);
         return deferred;
     }
     async createExecutionSession(claimed, executionInput) {
@@ -550,7 +652,7 @@ export class CronExecutor {
         const target = executionInput.sessionTarget;
         return target.mode === 'sessionId' && (target.sessionId?.trim() ?? '') !== '';
     }
-    async deliver(executionInput, pending, sessionId) {
+    async deliver(executionInput, pending, sessionId, handedOff = false) {
         // A conversation the user already owns keeps its own model: the definition neither overrides
         // this run nor leaves a different one behind. Only a conversation the run creates takes it.
         const model = this.deliversIntoExistingConversation(executionInput, pending.cronId)
@@ -565,6 +667,8 @@ export class CronExecutor {
                 cronName: executionInput.cronName,
                 text: executionInput.prompt,
                 ...(model === undefined ? {} : { model }),
+                ...(handedOff ? { handedOff: true } : {}),
+                ...(pending.scheduledForMs === undefined ? {} : { scheduledForMs: pending.scheduledForMs }),
                 beforeDelivery: async () => {
                     const current = this.deps.definitions.get(pending.cronId);
                     // A soft-deleted definition withdraws every Run, manual included.
@@ -733,6 +837,25 @@ function isExpiredScheduledRun(run, nowMs) {
     const plannedAtMs = run.scheduledForMs ?? run.createdAtMs;
     return nowMs - plannedAtMs >= SCHEDULED_RUN_MAX_AGE_MS;
 }
+/**
+ * How a handed-off run ends without being delivered, in the order a retry here checks: its retry
+ * budget spent, then a scheduled run's planned moment 30 minutes (or more) past.
+ */
+function handedOffEnd(run, nowMs) {
+    if ((run.retryAttempt ?? 0) >= MAX_DELIVERY_RETRY_ATTEMPTS)
+        return {
+            code: CRON_DELIVERY_RETRY_EXHAUSTED,
+            error: CRON_DELIVERY_RETRY_EXHAUSTED_ERROR,
+            result: 'exhausted',
+        };
+    if (isExpiredScheduledRun(run, nowMs))
+        return { code: CRON_RUN_EXPIRED, error: CRON_RUN_EXPIRED_ERROR, result: 'expired' };
+    return undefined;
+}
+/** A delivery refused because its schedule was deleted or paused while the run waited. */
+function isWithdrawal(errorCode) {
+    return errorCode === CRON_DEFINITION_DELETED || errorCode === CRON_DEFINITION_PAUSED;
+}
 function executionMetricResult(run) {
     if (run?.status === 'delivered')
         return 'success';
@@ -746,58 +869,5 @@ function triggerMetricOutcome(run) {
     if (run?.status === 'pending')
         return 'skipped';
     return 'error';
-}
-function sanitizeErrorCode(value, requestText) {
-    if (typeof value !== 'string' || !/^[A-Z][A-Z0-9_]{0,63}$/.test(value))
-        return undefined;
-    if (containsRequestText(value, requestText) ||
-        containsRequestText(value.replaceAll('_', ' '), requestText)) {
-        return undefined;
-    }
-    return value;
-}
-function sanitizeBoundaryError(value, requestText) {
-    if (typeof value !== 'string')
-        return undefined;
-    const compact = compactBoundaryText(value);
-    if (compact.length === 0)
-        return undefined;
-    if (containsSensitiveErrorData(compact) || containsRequestText(compact, requestText)) {
-        return SESSION_DELIVERY_ERROR;
-    }
-    return compact.slice(0, MAX_BOUNDARY_ERROR_LENGTH);
-}
-function compactBoundaryText(value) {
-    return value
-        .replace(/[\u0000-\u001f\u007f]+/g, ' ')
-        .replace(/\s+/g, ' ')
-        .trim();
-}
-function containsRequestText(error, requestText) {
-    const request = compactBoundaryText(requestText);
-    if (request.length === 0)
-        return false;
-    const normalizedError = error.toLowerCase();
-    const normalizedRequest = request.toLowerCase();
-    if (normalizedError.includes(normalizedRequest))
-        return true;
-    if (normalizedError.length < MIN_REQUEST_TEXT_FRAGMENT_LENGTH ||
-        normalizedRequest.length < MIN_REQUEST_TEXT_FRAGMENT_LENGTH) {
-        return false;
-    }
-    for (let start = 0; start <= normalizedError.length - MIN_REQUEST_TEXT_FRAGMENT_LENGTH; start += 1) {
-        const fragment = normalizedError.slice(start, start + MIN_REQUEST_TEXT_FRAGMENT_LENGTH);
-        if (normalizedRequest.includes(fragment))
-            return true;
-    }
-    return false;
-}
-function containsSensitiveErrorData(value) {
-    return (/\b(?:authorization|bearer|credential|password|prompt|secret|token|api[_-]?key)\b\s*[:=]/i.test(value) ||
-        /\bBearer\s+[A-Za-z0-9._~+/=-]+/i.test(value) ||
-        /\bsk-[A-Za-z0-9_-]{8,}\b/.test(value) ||
-        /\bfile:\/\/\S+/i.test(value) ||
-        /(?:^|\s|\()(?:\/(?:Users|home|private|tmp|var|etc)\/|[A-Za-z]:\\)/.test(value) ||
-        /\s+at\s+[^\s]+\s+\([^)]*:\d+:\d+\)/.test(value));
 }
 //# sourceMappingURL=executor.js.map

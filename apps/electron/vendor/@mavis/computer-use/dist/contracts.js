@@ -1,11 +1,34 @@
+/** Relative component entry only; rejects host paths, drive letters and parent segments. */
+export function sanitizeComponentDiagnosticEntry(value) {
+    if (typeof value !== 'string' || !value || value.length > 256)
+        return undefined;
+    if (value.startsWith('/') ||
+        value.includes('\\') ||
+        value.includes(':') ||
+        value.includes('\0') ||
+        value.split('/').some((part) => !part || part === '..')) {
+        return undefined;
+    }
+    if (value === '.' || /^[A-Za-z0-9._/ -]{1,128}$/.test(value))
+        return value;
+    const ext = /(\.[A-Za-z0-9]{1,16})$/.exec(value)?.[1];
+    return ext ? `*${ext}` : '<redacted>';
+}
 export class ComputerUseError extends Error {
     code;
     completion;
     name = 'ComputerUseError';
-    constructor(code, message, completion = 'not_started') {
+    details;
+    constructor(code, message, completion = 'not_started', details) {
         super(`${code}: ${message}`);
         this.code = code;
         this.completion = completion;
+        if (details)
+            this.details = Object.freeze({ ...details });
+    }
+    withStage(stage) {
+        this.details = Object.freeze({ ...this.details, stage });
+        return this;
     }
 }
 export function record(value) {

@@ -20,7 +20,6 @@ const MavisArgsSchema = Type.Object({
     // paging
     cursor: Type.Optional(Type.String({ description: 'Opaque pagination cursor.' })),
     limit: Type.Optional(Type.Number({ description: 'Non-negative integer page size.' })),
-    // agent
     agent_name: Type.Optional(Type.String({ description: 'Agent display name, or "me".' })),
     name: Type.Optional(Type.String({ description: 'New agent display name.' })),
     new_name: Type.Optional(Type.String({ description: 'Replacement name/title for rename.' })),
@@ -30,7 +29,6 @@ const MavisArgsSchema = Type.Object({
     avatar: Type.Optional(Type.String({
         description: 'Built-in portrait marker mavis-agent-avatar://default/v1/<0-9>. Omit on create to select a default portrait; omit on update to preserve it. Existing server-allowed legacy image URLs are also accepted. Do not supply emoji or invent URLs.',
     })),
-    // session
     mode: Type.Optional(Type.Union([Type.Literal('sessions'), Type.Literal('peers')], {
         description: 'session_list mode. sessions is the default; peers lists reachable peers.',
     })),

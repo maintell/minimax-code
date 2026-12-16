@@ -1,4 +1,5 @@
-import { DesktopGatewayHttpError, DesktopMatrixMediaClient, } from '@mavis/agent-tools/desktop';
+import { ACCOUNT_ON_HOLD_CODE, accountOnHoldToolText, DesktopGatewayHttpError, DesktopMatrixMediaClient, isAccountOnHoldErrorCode, isAccountOnHoldPayload, readAccountHoldWindowFromPayload, } from '@mavis/agent-tools/desktop';
+import { readMatrixAuthRequiredReason } from '@mavis/agent-tools/cloud';
 import { CanvasServiceError, } from './contracts.js';
 /** Server-side tool work is bounded at 120s; the download shares the same bound. */
 const MATRIX_IMAGE_TOOL_TIMEOUT_MS = 120_000;
@@ -81,9 +82,19 @@ async function runMatrixImageTool(options, tool, input) {
  */
 function readSuccessfulOutputUrl(response, tool) {
     const baseResp = typeof response.base_resp === 'object' ? (response.base_resp ?? {}) : {};
-    const statusCode = integerOr(baseResp.status_code, 0) || integerOr(response.code, 0);
+    // 服务端兜底：本地标记过期时请求已经发出去了，网关回 HTTP 200 加 errorCode 40321。
+    // 不认出来就会退化成一次普通的 UPSTREAM_FAILED。
+    if (isAccountOnHoldPayload(response)) {
+        throw new CanvasServiceError(ACCOUNT_ON_HOLD_CODE, accountOnHoldToolText(readAccountHoldWindowFromPayload(response)?.endAt));
+    }
+    const gatewayStatusCode = integerOr(baseResp.status_code, 0);
+    const statusCode = gatewayStatusCode || integerOr(response.code, 0);
     if (statusCode !== 0) {
-        const serverMessage = stringOr(baseResp.status_msg) ?? stringOr(response.message) ?? tool.failedMessage;
+        // A successful gateway envelope can wrap a failed tool payload. Its "success"
+        // message must not replace the failure from the layer that supplied the code.
+        const serverMessage = (gatewayStatusCode !== 0
+            ? (stringOr(baseResp.status_msg) ?? stringOr(response.message))
+            : stringOr(response.message)) ?? tool.failedMessage;
         throw new CanvasServiceError(errorCodeForStatus(statusCode), serverMessage, {
             upstreamCode: statusCode,
         });
@@ -97,6 +108,10 @@ function readSuccessfulOutputUrl(response, tool) {
 function upstreamError(error, fallbackMessage) {
     if (error instanceof CanvasServiceError)
         return error;
+    const holdEndAt = accountHoldEndAtOf(error);
+    if (holdEndAt !== undefined || isAccountHoldRejection(error)) {
+        return new CanvasServiceError(ACCOUNT_ON_HOLD_CODE, accountOnHoldToolText(holdEndAt));
+    }
     if (error instanceof DesktopGatewayHttpError) {
         return new CanvasServiceError(errorCodeForStatus(error.statusCode), fallbackMessage, {
             upstreamCode: error.statusCode,
@@ -105,6 +120,28 @@ function upstreamError(error, fallbackMessage) {
     return new CanvasServiceError('UPSTREAM_FAILED', fallbackMessage, {
         cause: error instanceof Error ? error.message : String(error),
     });
+}
+/** The hold end a locally raised account-hold error carries, when it has one. */
+function accountHoldEndAtOf(error) {
+    if (!(error instanceof Error))
+        return undefined;
+    const endAt = error.accountHoldEndAt;
+    return typeof endAt === 'number' && Number.isFinite(endAt) ? endAt : undefined;
+}
+/** A hold refusal, whether this client raised it or the gateway answered with 40321. */
+function isAccountHoldRejection(error) {
+    if (readMatrixAuthRequiredReason(error) === 'account_on_hold')
+        return true;
+    if (!(error instanceof DesktopGatewayHttpError))
+        return false;
+    if (isAccountOnHoldErrorCode(error.errorCode))
+        return true;
+    try {
+        return (readAccountHoldWindowFromPayload(JSON.parse(error.responsePreview)) !== undefined);
+    }
+    catch {
+        return false;
+    }
 }
 function errorCodeForStatus(status) {
     switch (status) {

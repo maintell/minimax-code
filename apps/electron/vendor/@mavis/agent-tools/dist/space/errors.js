@@ -17,14 +17,18 @@ export class SpaceError extends Error {
     code;
     retryable;
     statusCode;
+    /** Text from a structured service response that can be shown in the Desktop UI. */
+    serverMessage;
     constructor(code, message, retryable = false, 
     /** Drive business status when the failure came from one. */
-    statusCode) {
+    statusCode, serverMessage) {
         super(message);
         this.code = code;
         this.retryable = retryable;
         this.statusCode = statusCode;
         this.name = 'SpaceError';
+        if (serverMessage)
+            this.serverMessage = sanitizeMessage(serverMessage);
     }
 }
 const BUSINESS_CODES = {
@@ -38,29 +42,23 @@ const BUSINESS_CODES = {
     [DRIVE_STATUS.DEPTH_EXCEEDED]: 'DEPTH_EXCEEDED',
     [DRIVE_STATUS.CONTENT_VIOLATION]: 'CONTENT_VIOLATION',
 };
-export function spaceErrorFromBusinessStatus(statusCode, message) {
-    return new SpaceError(BUSINESS_CODES[statusCode] ?? 'UPSTREAM', sanitizeMessage(message), statusCode === DRIVE_STATUS.UPLOAD_NOT_READY, statusCode);
+export function spaceErrorFromBusinessStatus(statusCode, message, serverMessage) {
+    return new SpaceError(BUSINESS_CODES[statusCode] ?? 'UPSTREAM', sanitizeMessage(message), statusCode === DRIVE_STATUS.UPLOAD_NOT_READY, statusCode, serverMessage);
 }
-export function spaceErrorFromHttpStatus(status, message) {
-    const safe = sanitizeMessage(message);
-    if (status === 401)
-        return new SpaceError('UNAUTHORIZED', safe);
-    if (status === 403)
-        return new SpaceError('FORBIDDEN', safe);
-    if (status === 429)
-        return new SpaceError('RATE_LIMITED', safe, true);
-    if (status >= 500)
-        return new SpaceError('UPSTREAM', safe, true);
-    if (status === 400)
-        return new SpaceError('INVALID_ARGS', safe);
-    if (status === 413)
-        return new SpaceError('TOO_LARGE', safe);
-    return new SpaceError('UPSTREAM', safe);
+const HTTP_CODES = {
+    400: 'INVALID_ARGS',
+    401: 'UNAUTHORIZED',
+    403: 'FORBIDDEN',
+    413: 'TOO_LARGE',
+    429: 'RATE_LIMITED',
+};
+export function spaceErrorFromHttpStatus(status, message, serverMessage) {
+    return new SpaceError(HTTP_CODES[status] ?? 'UPSTREAM', sanitizeMessage(message), status === 429 || status >= 500, undefined, serverMessage);
 }
 /** Map any failure to the stable contract. Unknown failures are UPSTREAM. */
 export function toSpaceError(error) {
     if (error instanceof SpaceError) {
-        return new SpaceError(error.code, sanitizeMessage(error.message), error.retryable, error.statusCode);
+        return new SpaceError(error.code, sanitizeMessage(error.message), error.retryable, error.statusCode, error.serverMessage);
     }
     const message = sanitizeMessage(error instanceof Error ? error.message : String(error));
     if (isLocalFileSystemError(error))

@@ -1,18 +1,20 @@
 import { executionLocationLabel } from './execution-location.js';
 import { BUNNY_AGENT_NAME } from '../../bunny/index.js';
-import { ROUND_INTERRUPTED_BY_RESTART } from '../../coordinator-text/index.js';
+import { resolveRoundInterruptedByRestart } from '../../coordinator-text/index.js';
 import { stoppedByRestart, stoppedByUser, } from '../../session-system/index.js';
 import { refusalCooldownMs } from '@mavis/agent-core/pi-turn-runner';
-import { ConversationTurnRejectedError } from '@mavis/conversation-contract';
-import { classifyFinishStepError } from '@mavis/shared/llm-error-classifier';
 import { deliveredArtifacts, } from '../contracts.js';
 import { reviewConclusionHeld } from '../state/conclusion-facts.js';
 import { reportDeliveries } from '../review-checks/review-block.js';
 import { OffChainReviews, renderTaskReport, reviewedReport, } from '../text-review/report-reply.js';
-import { lastReply } from '../text-review/task-text.js';
-import { assignmentReportOrigin, canReport, checkedByBunny, isTerminalEvent, recordReports, reportKey, reportRound, reportSignal, roundEnded, sameAssignment, sameOrigin, } from '../state/origin-routing.js';
+import { lastReply, markReviewSummaryChecked } from '../text-review/task-text.js';
+import { assignmentReportOrigin, checkedByBunny } from '../state/origin-routing.js';
 import { isVerdictGated } from '../verdict/verdict-gate.js';
 import { VerdictWakeDelivery } from '../verdict/verdict-wake.js';
+import { MainTurnEnds } from '../report-inbox/main-turn-ends.js';
+import { ReportBatchDelivery } from '../report-inbox/report-delivery.js';
+import { ReviewedReplyCache } from '../report-inbox/reviewed-reply-cache.js';
+import { HELD_REVIEW_END, isSkipEvent, isTerminalEvent, newestPerTask, readReportPayload, recordReports, reportKey, reportPayload, reportRound, reportSignal, REVIEW_RESULT, ROUND_STATE, roundEnded, roundErrorKind, } from '../report-inbox/report-events.js';
 import { ReportVerdictWiring } from '../verdict/verdict-wiring.js';
 import { givenUpError, MAX_REVIEW_RETRIES, reviewErrorFor, reviewRetry, } from '../verdict/review-give-up.js';
 /**
@@ -25,10 +27,21 @@ import { givenUpError, MAX_REVIEW_RETRIES, reviewErrorFor, reviewRetry, } from '
  */
 const BACKSTOP_INTERVAL_MS = 5 * 60_000;
 const MAX_BACKSTOP_RETRIES = 6;
+const MAX_REVIEWED_REPLIES = 256;
+/** Fallback wake when an uncached report reply is reviewed off-chain; `dueNow` wakes it at once. */
+const UNREVIEWED_RETRY_MS = 5_000;
 /**
- * Owns observation, restart recovery, coalescing and delivery. A coordinator
- * gets its reports as a Turn of their own: while it runs a Turn they wait in
- * their batch and go out once that Turn has ended (3.3), never into it.
+ * The round a reply review is for. One round's reply is one text, however its report is reached:
+ * the capture beside the chain and a leftover event's own deferral share one gateway review.
+ */
+function roundKey(sessionId, turnId) {
+    return `${sessionId}:${turnId ?? ''}`;
+}
+/**
+ * Owns observation, restart recovery, coalescing and delivery. A finished round is written to
+ * Bunny's inbox as a `turn_ended` event; the processor this service registers there delivers
+ * them. A coordinator gets its reports as a Turn of their own: while it runs a Turn they wait in
+ * the inbox and go out once that Turn has ended (3.3), never into it.
  */
 /** Round end states that report back to the assigner. */
 const REPORTED_ROUND_STATES = new Set([
@@ -39,7 +52,6 @@ const REPORTED_ROUND_STATES = new Set([
 export class AssignmentReportService {
     options;
     onDelivered;
-    batches = new Map();
     /** Verdict wakes: separate from report batches, a wake is not a task report. */
     verdicts;
     /** The verdict path's report-side wiring; see verdict/verdict-wiring.ts. */
@@ -52,15 +64,21 @@ export class AssignmentReportService {
      */
     askedThisTurn = new Set();
     /**
-     * Failed rounds of Bunny's tasks whose report reached Bunny: the task and the
-     * Bunny Turn handling its error. A failure has no review to record; process
-     * memory only, like a held report.
+     * Failed rounds of Bunny's tasks whose report reached Bunny: the task and the Bunny Turn
+     * handling its error. A failure has no review to record; process memory only, like a held report.
      */
     handling = new Map();
     /** Backstop retries spent per report; only reports still outstanding stay here. */
     backstopRetries = new Map();
     backstopTimer;
+    /** Report batches out of the inbox; see report-inbox/report-delivery.ts. */
+    delivery;
+    /** Main-conversation Turn ends; see report-inbox/main-turn-ends.ts. */
+    mainTurnEnds;
     unsubscribe;
+    /** Reviewed replies remembered by reportKey so delivery never calls the gateway on the chain. */
+    replyCache = new ReviewedReplyCache(MAX_REVIEWED_REPLIES);
+    writeRetryTimers = new Map();
     work = Promise.resolve();
     offChain;
     closed = false;
@@ -72,9 +90,28 @@ export class AssignmentReportService {
             options,
             reportTarget: (assignment) => this.reportTarget(assignment),
             track: (run) => this.track(run),
+            serialized: (run) => this.serialized(run),
             isClosed: () => this.closed,
             onDelivered,
         });
+        this.delivery = new ReportBatchDelivery({
+            options,
+            reported: this.reported,
+            reportable: (sessionId) => this.reportable(sessionId),
+            // A report read back from its event carries its reply reviewed again (see deliveredReport).
+            makePending: (session, assignment, signal, initiator) => this.deliveredReport({ session, assignment }, signal, initiator),
+            currentTarget: (assigner) => this.currentTarget(assigner),
+            message: (items) => this.reportMessage(items),
+            acknowledge: (pending, target, turnId) => this.acknowledge(pending, target, turnId),
+        });
+        this.mainTurnEnds = new MainTurnEnds(options, BUNNY_AGENT_NAME);
+        // Reports leave the inbox one batch per coordinator, in this service's own order of work.
+        options.inbox.register('turn_ended', {
+            batch: true,
+            process: (events) => this.processReportEvents(events),
+        });
+        // The one startup scan (2.15): rounds the last process left unreported become events.
+        options.inbox.addReconciliation('task-reports', () => this.reconcile());
         this.unsubscribe = options.events.subscribe({
             next: (event) => this.track(() => this.observe(event)),
         });
@@ -87,50 +124,47 @@ export class AssignmentReportService {
             offChainInOrder: (task, review, apply) => this.offChain.inOrder(task, review, apply),
         });
     }
+    restartContinuation;
     /** @see ReportVerdictWiring.bind */
     bindVerdictPort(port) {
         this.verdictWiring.bind(port);
+    }
+    bindRestartContinuation(fn) {
+        this.restartContinuation = fn;
     }
     /** A round that ended outside a terminal event: a failed queued start, or a background stop. */
     ended(signal, state) {
         this.captureOffChain({ ...signal, state });
     }
-    /**
-     * Whether this task's finished round has a report the coordinator has not
-     * received yet. Process memory only; restart recovery captures it again.
-     */
+    /** Whether this task's finished round has a report the coordinator has not received yet. */
     awaiting(sessionId) {
-        for (const batch of this.batches.values())
-            if (batch.pending.has(sessionId))
-                return true;
-        return false;
+        return this.openReports(sessionId).length > 0;
     }
     /**
-     * Whether Bunny is about to check or is handling this task's last round: its
-     * report waits to reach Bunny, or the failed round's report is in Bunny's
-     * Turn. A round the user started is not Bunny's to check. The review of a
-     * finished round is on the task itself.
+     * Whether Bunny is about to check or is handling this task's last round: its report waits to
+     * reach Bunny, or the failed round's report is in Bunny's Turn. A round the user started is not
+     * Bunny's to check. The review of a finished round is on the task itself.
      */
     reviewing(sessionId) {
         if (this.handling.has(sessionId))
             return true;
-        for (const batch of this.batches.values()) {
-            const pending = batch.pending.get(sessionId);
-            if (pending && checkedByBunny(pending))
-                return true;
-        }
-        return false;
+        return this.openReports(sessionId).some((event) => event.payload['checked'] === true);
     }
-    /**
-     * A Turn of `sessionId` has settled. When it was a coordinator holding
-     * reports, they go out now: its terminal event may have come while the
-     * Session still read as running.
-     */
-    settled(sessionId) {
-        const batch = this.batches.get(sessionId);
-        if (batch?.pending.size)
-            this.schedule(sessionId, batch);
-        this.verdicts.settled(sessionId);
+    /** The task's report events still waiting in the inbox; none when it cannot be read. */
+    openReports(sessionId) {
+        try {
+            const open = this.options.inbox.open({ type: 'turn_ended', taskSessionId: sessionId });
+            return this.delivery.waiting(open);
+        }
+        catch (error) {
+            this.options.logger.warn({ sessionId, error: error instanceof Error ? error.message : String(error) }, 'Assignment report inbox unreadable');
+            return [];
+        }
+    }
+    /** @see MainTurnEnds.settled and MainTurnEnds.freeWaiting */
+    settled(sessionId, turnId) {
+        this.mainTurnEnds.settled(sessionId, turnId);
+        this.track(() => this.mainTurnEnds.freeWaiting(sessionId, turnId));
     }
     /**
      * A review verdict was stored: wake the checked task's assigner in a Turn of its own,
@@ -143,34 +177,47 @@ export class AssignmentReportService {
     verdictRecorded(sessionId, verdict) {
         this.verdicts.recorded(sessionId, verdict);
     }
+    /** Startup recovery; the rounds left unreported are reconciled by the inbox's recovery. */
     async ready() {
         this.startBackstop();
+    }
+    /**
+     * The startup scan: every task's last round the previous process did not report, and every
+     * stored verdict nobody woke, become inbox events. One already written is not written again.
+     */
+    async reconcile() {
         for (const { sessionId, assignment } of await this.options.tasks.list({ archived: false })) {
-            if (!assignment.reportBack)
-                continue;
-            const session = await this.options.sessions.get(sessionId);
-            if (!session || session.archived || session.status === 'started')
-                continue;
-            // A verdict-gated task's review is the review task's, not a coordinator Turn's: the
-            // sweep below owns whether it gave up, so the old review recovery must not touch it.
-            // Its report still recovers like any other task's.
-            if (!isVerdictGated(assignment) &&
-                assignment.review &&
-                !(await this.recoverReview({ session, assignment })))
-                continue;
-            await this.recoverRound(session, undefined, { settled: true });
+            if (assignment.reportBack)
+                await this.reconcileTask(sessionId, assignment);
         }
-        // A verdict stored before the last shutdown is woken again; the batches that held it
-        // died with the previous process, and nothing else would pick it up.
         await this.verdicts.recover();
         await this.verdictWiring.sweep();
+    }
+    async reconcileTask(sessionId, assignment) {
+        const session = await this.options.sessions.get(sessionId);
+        if (!session || session.archived || session.status === 'started')
+            return;
+        if (!isVerdictGated(assignment) &&
+            assignment.review &&
+            !(await this.recoverReview({ session, assignment })))
+            return;
+        if (await this.delivery.recoverInterruptedDelivery(session, assignment))
+            return;
+        if (await this.tryRestartContinuation(session))
+            return;
+        await this.recoverRound(session, undefined, { settled: true });
+    }
+    async tryRestartContinuation(session) {
+        if (!stoppedByRestart(session) || !this.restartContinuation)
+            return false;
+        return (await this.restartContinuation(session.sessionId)) !== 'fallback';
     }
     /**
      * Reports the task's last round if the previous process did not. A round the
      * app's restart cut off goes back to Bunny as a failed round, once for its
      * Turn; it is never run again by itself.
      */
-    async recoverRound(session, detail, { settled = false } = {}) {
+    async recoverRound(session, detail, { backstop = false, settled = false } = {}) {
         const last = await this.options.facts.lastTurn(session.sessionId);
         if (!last)
             return;
@@ -182,12 +229,12 @@ export class AssignmentReportService {
             turnId: last.turnId,
             state: last.state,
             key: `${session.sessionId}:${last.turnId}:${last.state}`,
-            ...(interrupted ? { detail: ROUND_INTERRUPTED_BY_RESTART, interrupted } : {}),
+            ...(interrupted ? { detail: resolveRoundInterruptedByRestart(), interrupted } : {}),
             ...(!interrupted && detail ? { detail } : {}),
         };
         // At startup the session's state is settled: most last rounds reported long ago, and only one
         // that still reports is reviewed. The review runs beside the chain, so verdicts recover at once.
-        this.captureOffChain(signal, undefined, settled);
+        this.captureOffChain(signal, backstop ? { backstop } : {}, settled);
     }
     startBackstop() {
         if (this.closed || this.backstopTimer)
@@ -217,8 +264,10 @@ export class AssignmentReportService {
                 this.releaseHandling(coordinatorId);
         // A review that will never report releases the gate it holds, so no task waits for good.
         await this.verdictWiring.sweep();
-        // A verdict wake held by a busy assigner is retried here too.
-        this.verdicts.retryAll();
+        // A verdict wake held by a busy assigner is retried here too, and one given up is written
+        // again: the wake was retried until it went out (spec 3.6).
+        await this.verdicts.recover();
+        this.verdicts.retryAll({ backstop: true });
     }
     /** One task's backstop retry. Returns the key of the report still outstanding. */
     async retryTask(sessionId, assignment) {
@@ -239,7 +288,7 @@ export class AssignmentReportService {
         }
         const key = await this.unreportedRound(session, assignment);
         if (key && this.spendBackstopRetry(sessionId, key))
-            await this.recoverRound(session, session.errorMessage);
+            await this.recoverRound(session, session.errorMessage, { backstop: true });
         return key;
     }
     spendBackstopRetry(sessionId, key) {
@@ -272,13 +321,22 @@ export class AssignmentReportService {
     }
     /** The task's last round, when it finished and nothing still holds the task. */
     async settledRound(session, assignment) {
-        if (assignment.completion || assignment.pendingStart || !roundEnded(session))
+        if (assignment.pendingStart || !roundEnded(session))
+            return undefined;
+        if (assignment.completion && assignment.completion.reason !== 'user_round')
             return undefined;
         const last = await this.options.facts.lastTurn(session.sessionId);
-        if (!last || (last.state !== 'completed' && last.state !== 'failed'))
+        if (!last || !(await this.allowsSettledBackstopRound(session.sessionId, assignment, last)))
             return undefined;
         const status = await this.options.facts.status(session);
         return status.state === last.state && !status.pendingQuestionCount ? last : undefined;
+    }
+    async allowsSettledBackstopRound(sessionId, assignment, last) {
+        if (last.state !== 'completed' && last.state !== 'failed')
+            return false;
+        if (!assignment.completion)
+            return true;
+        return last.state === 'completed' && (await this.userTurn({ sessionId, turnId: last.turnId }));
     }
     /**
      * How a review held after its Turn ended comes out, once its coordinator is
@@ -355,19 +413,20 @@ export class AssignmentReportService {
         this.unsubscribe();
         if (this.backstopTimer)
             clearInterval(this.backstopTimer);
-        for (const batch of this.batches.values())
-            if (batch.timer)
-                clearTimeout(batch.timer);
-        this.verdicts.close();
+        for (const timer of this.writeRetryTimers.values())
+            clearTimeout(timer);
+        this.writeRetryTimers.clear();
         await this.offChain.settled();
         await this.work;
     }
-    track(run) {
+    track(run, skipped) {
         const previous = this.work;
         this.work = (async () => {
             await previous;
-            if (this.closed)
+            if (this.closed) {
+                skipped?.();
                 return;
+            }
             try {
                 await run();
             }
@@ -376,12 +435,30 @@ export class AssignmentReportService {
             }
         })();
     }
+    /** Runs `run` in this service's order of work and answers what it answers, or its error. */
+    serialized(run) {
+        return new Promise((resolve, reject) => {
+            this.track(async () => {
+                try {
+                    resolve(await run());
+                }
+                catch (error) {
+                    reject(error);
+                }
+            }, () => reject(new Error('Assignment report service is closed')));
+        });
+    }
     /**
      * Reviews a round's reply beside the chain, then captures its report on it, a task's rounds in
      * the order they ended. Capture checks there whether the round still reports.
      */
-    captureOffChain(signal, notBeforeMs, settled = false) {
-        this.offChain.inOrder(signal.sessionId, () => this.reviewRound(signal, settled), (reviewed) => this.track(() => this.capture(signal, notBeforeMs, reviewed)));
+    captureOffChain(signal, options = {}, settled = false) {
+        this.offChain.inOrderOnce({
+            key: roundKey(signal.sessionId, signal.turnId),
+            task: signal.sessionId,
+            review: () => this.reviewRound(signal, settled),
+            apply: (reviewed) => this.track(() => this.capture(signal, options, reviewed)),
+        });
     }
     /**
      * The round's reply as its report would carry it; nothing for a round that never reports, so no
@@ -396,7 +473,9 @@ export class AssignmentReportService {
             ? await this.options.facts.messages(signal.sessionId, signal.turnId)
             : [];
         const completed = signal.state === 'completed';
-        return reviewedReport(this.options.writeReview, lastReply(messages), gate.task.session.sessionId, completed);
+        const targetSessionId = 'target' in gate ? gate.target : await this.safeReportTarget(gate.task.assignment);
+        const reply = await reviewedReport(this.options.writeReview, lastReply(messages), gate.task.session.sessionId, { completed, targetSessionId });
+        return { targetSessionId, reply };
     }
     async observe(event) {
         // A new round of a task leaves the error Bunny was handling behind.
@@ -409,14 +488,15 @@ export class AssignmentReportService {
         if (isTerminalEvent(event))
             await this.verdictWiring.reviewVerdict(event);
         await this.reviewEvent(event);
+        if (isTerminalEvent(event))
+            await this.mainTurnEnds.ended(event);
         const signal = reportSignal(event);
         if (signal)
             this.captureOffChain(signal);
+        // Every held report and verdict wake is read again, as before; one that waits for its
+        // Session to go idle keeps waiting for that Session's idle signal (spec 3.7).
         if (isTerminalEvent(event)) {
-            // A terminal may free a target whose reports were held while it ran.
-            for (const [target, batch] of this.batches)
-                if (batch.pending.size)
-                    this.schedule(target, batch);
+            this.options.inbox.recheckAll('turn_ended');
             this.verdicts.retryAll();
         }
     }
@@ -558,7 +638,10 @@ export class AssignmentReportService {
         }
         this.onDelivered?.(sessionId);
         if (retry)
-            await this.redeliver(sessionId, review.reportKey, reviewCooldownMs(event));
+            await this.redeliver(sessionId, review.reportKey, {
+                retryCount: reviewRetries?.count ?? 0,
+                cooldownMs: reviewCooldownMs(event),
+            });
     }
     /**
      * Bunny's review ended without a conclusion: the report's summary stands for it. The
@@ -583,38 +666,58 @@ export class AssignmentReportService {
             this.options.logger.warn({ sessionId: task.session.sessionId, reportKey: task.assignment.review.reportKey }, 'Assignment review kept failing; the report waits for the user');
         return retry;
     }
-    /** A retry of a review a refusal cool-down failed waits `cooldownMs` before it goes out. */
-    async redeliver(sessionId, deliveredKey, cooldownMs) {
+    /**
+     * A failed review's report goes out again as an event of its own, keyed by its retry count; a
+     * refusal cool-down that failed it is its earliest processing time (spec 4.2).
+     */
+    async redeliver(sessionId, deliveredKey, retry) {
+        const { retryCount, cooldownMs } = retry;
         this.reported.delete(deliveredKey);
         const last = await this.options.facts.lastTurn(sessionId);
+        const nowMs = this.options.nowMs();
         if (last)
             this.captureOffChain({
                 sessionId,
                 turnId: last.turnId,
                 state: last.state,
                 key: `${sessionId}:${last.turnId}:${last.state}`,
-            }, cooldownMs === undefined ? undefined : this.options.nowMs() + cooldownMs);
+            }, {
+                // The delivered report's event ended; its retry is an event of its own.
+                generation: `retry-${retryCount}`,
+                ...(cooldownMs === undefined ? {} : { holdUntilMs: nowMs + cooldownMs }),
+            });
     }
     /**
      * Every finished, failed or stopped round reports back, marked with who started it. A round the
      * user started in the task is never reviewed: it closes here as completed by the user (R5.3). A
      * reviewed round is already on its way, so the user marking the task done keeps its report.
      */
-    async capture(signal, notBeforeMs, reviewed) {
-        const gate = reviewed && (await this.reportGate(signal, true));
+    async capture(signal, options, reviewed) {
+        const gate = await this.reportGate(signal, true);
         if (!gate)
             return;
         const { task, key, initiator, target } = gate;
-        const made = await this.makePending(task, { ...signal, key }, initiator, reviewed);
+        const { session } = task;
+        this.replyCache.remember(key, reviewed);
+        const made = await this.makePending(task, { ...signal, key }, initiator, reviewed.reply);
         const pending = await this.closeUserRound(made);
-        const batch = this.batches.get(target) ?? newBatch();
-        batch.pending.set(task.session.sessionId, pending);
-        this.batches.set(target, batch);
-        if (notBeforeMs !== undefined)
-            holdBatch(batch, notBeforeMs);
+        let written = false;
+        try {
+            written = this.delivery.write({
+                type: 'turn_ended',
+                producer: 'worker',
+                targetSessionId: target,
+                taskSessionId: session.sessionId,
+                payload: reportPayload(pending, signal, options.holdUntilMs),
+            }, `turn_ended:${key}${options.generation ? `:${options.generation}` : ''}`, options.backstop === true);
+        }
+        catch (error) {
+            this.scheduleReportWriteRetry(session.sessionId, pending.assignment);
+            throw error;
+        }
         // The task now waits for its report to reach the assigner; its status shows that.
-        this.onDelivered?.(task.session.sessionId);
-        this.schedule(target, batch);
+        if (written)
+            this.onDelivered?.(session.sessionId);
     }
     /** What the task record alone says of whether a round reports. */
     async recordGate(signal, alreadyPending = false) {
@@ -648,6 +751,19 @@ export class AssignmentReportService {
             ? this.options.agents.currentRoot(assignment.assignerAgentName)
             : this.currentTarget(assigner);
     }
+    async safeReportTarget(assignment) {
+        try {
+            return await this.reportTarget(assignment);
+        }
+        catch (error) {
+            this.options.logger.warn({ assignerSessionId: assignment.assignerSessionId, error }, 'Assignment report target unreadable; reviewing the reply in full');
+            return undefined;
+        }
+    }
+    async currentReportTarget(sessionId, fallback) {
+        const task = await this.reportable(sessionId);
+        return task ? this.safeReportTarget(task.assignment) : fallback;
+    }
     /** Whether the user typed this round's input in the task; an unreadable source reads as Bunny's. */
     async userTurn(signal) {
         if (!signal.turnId)
@@ -680,6 +796,149 @@ export class AssignmentReportService {
         const assignment = session && (await this.options.tasks.get(sessionId));
         return session && assignment ? { session, assignment } : undefined;
     }
+    /**
+     * Delivers due `turn_ended` events. An uncached reply (an event left from before a restart) is
+     * reviewed off-chain first and deferred until `dueNow`, so neither `serialized` nor the target's
+     * inbox lane waits on a write-review gateway call.
+     */
+    scheduleReportWriteRetry(sessionId, assignment) {
+        if (this.closed || this.writeRetryTimers.has(sessionId))
+            return;
+        const timer = setTimeout(() => {
+            this.writeRetryTimers.delete(sessionId);
+            if (this.closed)
+                return;
+            this.track(async () => {
+                const latest = (await this.options.tasks.get(sessionId)) ?? assignment;
+                await this.retryTask(sessionId, latest);
+            });
+        }, 1_000);
+        timer.unref?.();
+        this.writeRetryTimers.set(sessionId, timer);
+    }
+    async processReportEvents(events) {
+        if (!this.options.writeReview) {
+            return this.serialized(() => this.delivery.deliverReports(events));
+        }
+        const outcomes = new Map();
+        const unpins = [];
+        try {
+            const ready = await this.collectReadyReportEvents(events, outcomes, unpins);
+            if (ready.length > 0) {
+                const readyOutcomes = await this.serialized(() => this.delivery.deliverReports(ready));
+                ready.forEach((event, index) => {
+                    outcomes.set(event.seq, readyOutcomes[index] ?? { kind: 'wait' });
+                });
+            }
+            return events.map((event) => outcomes.get(event.seq) ?? { kind: 'wait' });
+        }
+        finally {
+            for (const unpin of unpins)
+                unpin();
+        }
+    }
+    async collectReadyReportEvents(events, outcomes, unpins) {
+        const ready = [];
+        const newestSeqs = new Set([...newestPerTask(events).newest.values()].map((item) => item.seq));
+        const pendingWarm = [];
+        const parsed = events.map((rawEvent) => {
+            if (!newestSeqs.has(rawEvent.seq))
+                return undefined;
+            const event = this.delivery.currentEvent(rawEvent);
+            const sessionId = event.taskSessionId;
+            const payload = sessionId ? readReportPayload(event.payload) : undefined;
+            if (sessionId && !payload)
+                this.options.logger.warn({ seq: event.seq, taskSessionId: sessionId }, 'Report event payload is unreadable; its review is skipped');
+            if (!sessionId || !payload)
+                return undefined;
+            if (this.replyCache.has(payload.key))
+                unpins.push(this.replyCache.pinOne(payload.key));
+            return { event, sessionId, payload };
+        });
+        const targets = await Promise.all(parsed.map((item) => item ? this.currentReportTarget(item.sessionId, item.event.targetSessionId) : undefined));
+        events.forEach((rawEvent, index) => {
+            const item = parsed[index];
+            const currentTarget = targets[index];
+            if (!item || this.hasReviewedForTarget(item.payload.key, currentTarget)) {
+                ready.push(rawEvent);
+                return;
+            }
+            pendingWarm.push(async () => {
+                const failed = this.replyCache.takeFailure(item.payload.key);
+                if (failed.found)
+                    return void outcomes.set(rawEvent.seq, { kind: 'failed', error: failed.error });
+                if (!(await this.delivery.stillCurrent(item.sessionId, item.payload)))
+                    return void ready.push(rawEvent);
+                this.warmReplyReview(item.sessionId, item.payload, item.event, currentTarget);
+                outcomes.set(rawEvent.seq, { kind: 'later', atMs: this.options.nowMs() + UNREVIEWED_RETRY_MS });
+            });
+        });
+        await Promise.all(pendingWarm.map((run) => run()));
+        return ready;
+    }
+    warmReplyReview(sessionId, payload, event, targetSessionId) {
+        const dedupeKeys = this.replyCache.beginReview(payload.key, event.dedupeKey);
+        if (!dedupeKeys)
+            return;
+        const key = roundKey(sessionId, payload.turnId);
+        // Startup recovery reviews this very round beside the chain: one gateway call serves both,
+        // and the row that waited for it hears the answer at once.
+        this.offChain.inOrderOnce({
+            key,
+            task: key,
+            review: () => this.reviewUncachedReply(sessionId, payload, targetSessionId),
+            apply: (reviewed) => this.replyCache.remember(payload.key, reviewed),
+            after: () => this.reviewedOffChain(payload.key, dedupeKeys),
+        });
+    }
+    /** The reply a leftover report carries, reviewed; a failure is kept for its next deferral. */
+    async reviewUncachedReply(sessionId, payload, targetSessionId) {
+        try {
+            const messages = payload.turnId
+                ? await this.options.facts.messages(sessionId, payload.turnId)
+                : [];
+            const reply = await reviewedReport(this.options.writeReview, lastReply(messages), sessionId, {
+                completed: payload.state === 'completed',
+                targetSessionId,
+            });
+            return { targetSessionId, reply };
+        }
+        catch (error) {
+            this.replyCache.recordFailure(payload.key, error);
+            throw error;
+        }
+    }
+    /** A reply reviewed beside the chain: every row that waited for it is due now. */
+    reviewedOffChain(key, dedupeKeys) {
+        this.replyCache.finishReview(key);
+        if (this.closed)
+            return;
+        for (const dedupeKey of dedupeKeys)
+            this.options.inbox.dueNow(dedupeKey);
+    }
+    hasReviewedForTarget(key, targetSessionId) {
+        const cached = this.replyCache.get(key);
+        return cached !== undefined && cached.targetSessionId === targetSessionId;
+    }
+    /**
+     * A report read back from its inbox event at delivery: uses the reply reviewed off-chain at
+     * capture or by `warmReplyReview` before entering `serialized`.
+     */
+    async deliveredReport(task, signal, initiator) {
+        const targetSessionId = await this.safeReportTarget(task.assignment);
+        const cached = this.replyCache.get(signal.key);
+        if (cached && cached.targetSessionId === targetSessionId) {
+            return this.makePending(task, signal, initiator, cached.reply);
+        }
+        const messages = signal.turnId
+            ? await this.options.facts.messages(signal.sessionId, signal.turnId)
+            : [];
+        const reply = await reviewedReport(this.options.writeReview, lastReply(messages), task.session.sessionId, {
+            completed: signal.state === 'completed',
+            targetSessionId,
+        });
+        return this.makePending(task, signal, initiator, reply);
+    }
     async makePending({ session, assignment }, signal, initiator, reply) {
         const item = {
             worklineId: this.options.worklines.sessionSpace(session.sessionId),
@@ -709,79 +968,10 @@ export class AssignmentReportService {
             spaceName,
         };
     }
-    schedule(target, batch) {
-        if (this.closed || batch.timer || batch.delivering)
-            return;
-        const now = this.options.nowMs();
-        while (batch.deliveries.length && (batch.deliveries[0] ?? 0) <= now - 60_000)
-            batch.deliveries.shift();
-        const nextAvailable = (batch.deliveries[0] ?? now) + 60_000 - now;
-        const delay = Math.max(batch.deliveries.length >= 3 ? Math.max(2000, nextAvailable) : 2000, (batch.notBeforeMs ?? now) - now);
-        batch.timer = setTimeout(() => {
-            batch.timer = undefined;
-            this.track(() => this.flush(target, batch));
-        }, delay);
-        batch.timer.unref?.();
-    }
     currentTarget(assigner) {
         if (assigner.sessionType === 'root' || assigner.origin === 'root-repair')
             return this.options.agents.currentRoot(assigner.agentName);
         return Promise.resolve(assigner.sessionId);
-    }
-    async redirect(target, batch, session) {
-        const rootAssignment = [...batch.pending.values()].find((pending) => pending.assignment.assignerWasRoot)?.assignment;
-        const currentTarget = rootAssignment
-            ? await this.options.agents.currentRoot(rootAssignment.assignerAgentName)
-            : await this.currentTarget(session);
-        if (currentTarget === target)
-            return false;
-        const current = this.batches.get(currentTarget) ?? newBatch(batch.deliveries);
-        for (const [id, pending] of batch.pending)
-            if (!current.pending.has(id))
-                current.pending.set(id, pending);
-        if (batch.notBeforeMs !== undefined)
-            holdBatch(current, batch.notBeforeMs);
-        batch.pending.clear();
-        this.batches.set(currentTarget, current);
-        this.schedule(currentTarget, current);
-        return true;
-    }
-    async flush(target, batch) {
-        if (!batch.pending.size || this.closed)
-            return;
-        const targetSession = await this.options.sessions.get(target);
-        if (!targetSession)
-            return;
-        if (await this.redirect(target, batch, targetSession))
-            return;
-        // A busy assigner is never interrupted: its reports wait for that Turn to end and
-        // go out on its terminal event or settlement (3.3).
-        if (targetSession.status === 'started')
-            return;
-        const items = sameOrigin(await this.currentReports(batch));
-        if (!items.length)
-            return;
-        batch.delivering = true;
-        let held = false;
-        try {
-            // The reports are a Turn of their own, never sent through the visible Session queue.
-            // An assigner that cannot take them now keeps them here until its next terminal event.
-            const delivery = await this.deliver(target, items);
-            held = delivery.kind === 'held';
-            if (delivery.kind !== 'delivered')
-                return;
-            const { turnId } = delivery;
-            batch.deliveries.push(this.options.nowMs());
-            await this.acknowledgeAll(batch, items, target, turnId);
-        }
-        finally {
-            this.finishDelivery(target, batch, held);
-        }
-    }
-    finishDelivery(target, batch, held) {
-        batch.delivering = false;
-        if (batch.pending.size && !held)
-            this.schedule(target, batch);
     }
     reportMessage(items) {
         const reports = items.map(renderTaskReport);
@@ -792,80 +982,7 @@ export class AssignmentReportService {
             origin: assignmentReportOrigin(items, MAX_REVIEW_RETRIES),
         };
     }
-    async deliver(target, items) {
-        try {
-            const result = await this.options.conversation.ingress.submit({
-                sessionId: target,
-                source: 'communication',
-                allowQueue: false,
-                message: this.reportMessage(items),
-            });
-            if ('accepted' in result && result.accepted === false)
-                return { kind: 'held' };
-            return 'turnId' in result ? { kind: 'delivered', turnId: result.turnId } : { kind: 'held' };
-        }
-        catch (error) {
-            if (!(error instanceof ConversationTurnRejectedError))
-                throw error;
-            return { kind: error.reason === 'compaction-active' ? 'compacting' : 'held' };
-        }
-    }
-    async currentReports(batch) {
-        const current = [];
-        for (const pending of batch.pending.values()) {
-            if (await this.supersededByNewerTurn(pending)) {
-                batch.pending.delete(pending.item.sessionId);
-                continue;
-            }
-            const task = await this.reportable(pending.item.sessionId);
-            if (canReport(task, {
-                key: pending.key,
-                reported: this.reported,
-                initiator: pending.item.initiator,
-                state: pending.item.state,
-                alreadyPending: true,
-            }) &&
-                sameAssignment(task.assignment, pending.assignment))
-                current.push({ ...pending, assignment: task.assignment });
-            else
-                batch.pending.delete(pending.item.sessionId);
-        }
-        return current;
-    }
-    async supersededByNewerTurn(pending) {
-        if (!pending.turnId)
-            return false;
-        const latest = await this.options.facts.latestTurn?.(pending.item.sessionId);
-        if (!latest || latest.turnId === pending.turnId)
-            return false;
-        try {
-            await this.options.tasks.appendEvent(pending.item.sessionId, {
-                type: 'task.report_dropped',
-                payload: {
-                    turnId: pending.turnId,
-                    latestTurnId: latest.turnId,
-                    state: pending.item.state,
-                },
-                dedupeKey: `report_dropped:${pending.key}:${latest.turnId}`,
-            });
-        }
-        catch {
-            // Best-effort history audit; never block report delivery on event write.
-        }
-        return true;
-    }
-    /** The batch is already delivered: one failed acknowledgement must not hold the rest. */
-    async acknowledgeAll(batch, items, target, turnId) {
-        for (const pending of items) {
-            try {
-                await this.acknowledge(batch, pending, target, turnId);
-            }
-            catch (error) {
-                this.options.logger.warn({ error: error instanceof Error ? error.message : String(error), target }, 'Assignment report acknowledgement failed');
-            }
-        }
-    }
-    async acknowledge(batch, pending, target, turnId) {
+    async acknowledge(pending, target, turnId) {
         this.reported.add(pending.key);
         if (this.reported.size > 1000) {
             const oldest = this.reported.values().next().value;
@@ -883,76 +1000,22 @@ export class AssignmentReportService {
             // Only Bunny's own round is reviewed; the user's round is not an approval to check.
             ...(checked && !gated && pending.item.state === 'completed'
                 ? {
-                    review: {
+                    review: markReviewSummaryChecked({
                         sessionId: target,
                         turnId,
                         reportKey: pending.key,
                         summary: pending.summary,
-                    },
+                    }),
                 }
                 : {}),
         });
         if (checked && pending.item.state === 'failed')
             this.handling.set(pending.item.sessionId, { coordinatorId: target, turnId });
-        if (batch.pending.get(pending.item.sessionId)?.key === pending.key)
-            batch.pending.delete(pending.item.sessionId);
         this.onDelivered?.(pending.item.sessionId);
     }
-}
-/**
- * A v2 skip: the question stays pending and answerable but has `dismissedAt`
- * set, so it no longer holds the task. Later state events of the same question
- * (answered, injected) also carry `dismissedAt`; only a pending one is the skip.
- */
-function isSkipEvent(event) {
-    return (event.type === 'questionnaire.state' &&
-        event.payload.state.status === 'pending' &&
-        event.payload.state.dismissedAt !== undefined);
-}
-const REVIEW_RESULT = {
-    'session.finish': 'passed',
-    'session.error': 'failed',
-    'session.abort': 'stopped',
-};
-/** The terminal event a review held past its Turn would have seen, by how that Turn ended. */
-const HELD_REVIEW_END = {
-    completed: 'session.finish',
-    failed: 'session.error',
-    stopped: 'session.abort',
-};
-const ROUND_STATE = {
-    'session.finish': 'completed',
-    'session.error': 'failed',
-    'session.abort': 'aborted',
-};
-/**
- * Why a failed round failed, kept in its history only as a closed enum: `network` when the
- * error reads as a lost connection, nothing otherwise. The error text itself is not stored.
- */
-function roundErrorKind(event) {
-    if (event.type !== 'session.error')
-        return undefined;
-    const { error, errorCode } = event.payload;
-    const reason = classifyFinishStepError({
-        ...(typeof error === 'string' ? { errorMessage: error } : {}),
-        ...(typeof errorCode === 'number' ? { statusCode: errorCode } : {}),
-    });
-    return reason === 'network' ? 'network' : undefined;
-}
-/** Holds a batch until `notBeforeMs`; a delivery already scheduled sooner is moved back. */
-function holdBatch(batch, notBeforeMs) {
-    if ((batch.notBeforeMs ?? 0) >= notBeforeMs)
-        return;
-    batch.notBeforeMs = notBeforeMs;
-    if (batch.timer)
-        clearTimeout(batch.timer);
-    batch.timer = undefined;
 }
 /** The refusal cool-down a failed review names, if any (dogfood fixes spec 5.4). */
 function reviewCooldownMs(event) {
     return event.type === 'session.error' ? refusalCooldownMs(event.payload.error) : undefined;
-}
-function newBatch(deliveries = []) {
-    return { pending: new Map(), deliveries, delivering: false };
 }
 //# sourceMappingURL=report.service.js.map

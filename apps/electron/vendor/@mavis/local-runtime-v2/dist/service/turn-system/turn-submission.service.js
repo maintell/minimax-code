@@ -113,21 +113,24 @@ async function submitQueued(options, input, makeTurnId) {
     const messageKey = input.delivery?.messageKey ?? `turn:${requestedTurnId}`;
     const userMessageId = input.userMessageId ?? createUserMessageId({ sessionId: input.sessionId, messageKey });
     let completion = options.completions.register(requestedTurnId, input.sessionId);
-    let committed;
+    let enqueued;
     try {
-        const session = await options.queue.requireMutableSession(input.sessionId);
-        committed = await options.queue.enqueue(toQueueInput(input, { requestedTurnId, userMessageId, agentName: session.agentName, source }));
+        enqueued = await enqueueDurableSubmission(options, input, {
+            requestedTurnId,
+            userMessageId,
+            source,
+        });
     }
     catch (error) {
         options.completions.discard(requestedTurnId);
         await recordModelSubmissionRejection(options, input, userMessageId, error);
         throw error;
     }
-    if (!committed) {
+    if (!enqueued.committed) {
         options.completions.discard(requestedTurnId);
         return { accepted: false, reason: 'invalid-input' };
     }
-    const turnId = committed.item.requestedTurnId ?? requestedTurnId;
+    const { committed, turnId, replayed } = enqueued;
     completion = rebindCompletion(options, completion, {
         requestedTurnId,
         turnId,
@@ -153,8 +156,22 @@ async function submitQueued(options, input, makeTurnId) {
             position: committed.position,
             ahead,
             dispatched,
+            ...(replayed ? { replayed: true } : {}),
         },
     };
+}
+async function enqueueDurableSubmission(options, input, meta) {
+    const session = await options.queue.requireMutableSession(input.sessionId);
+    // Whether the clientRequestId replayed an item already queued is the enqueue's own commit's to
+    // say: a lookup before it could see a row the dispatcher accepts in between.
+    const decision = { replayed: false };
+    const committed = await options.queue.enqueue(toQueueInput(input, { ...meta, agentName: session.agentName }), (decided) => {
+        decision.replayed = decided.replayed;
+    });
+    if (!committed)
+        return { committed: undefined };
+    const turnId = committed.item.requestedTurnId ?? meta.requestedTurnId;
+    return { committed, turnId, replayed: decision.replayed };
 }
 function validQueueSource(input) {
     if (input.outputContract ||
@@ -400,6 +417,7 @@ const QUEUE_SOURCES = new Set([
     'channel:wechat',
     'channel:feishu',
     'channel:telegram',
+    'channel:qq',
     'miniapp',
 ]);
 //# sourceMappingURL=turn-submission.service.js.map

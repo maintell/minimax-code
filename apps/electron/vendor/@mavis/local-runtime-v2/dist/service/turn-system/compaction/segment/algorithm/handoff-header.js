@@ -1,12 +1,18 @@
-import { HANDOFF_NO_OPEN_SPACES, HANDOFF_NO_OPEN_TASKS, HANDOFF_NO_SUMMARY, HANDOFF_SPACES_UNREAD, HANDOFF_STATUS_CUT_NOTE, HANDOFF_STATUS_UNREAD, HANDOFF_SUMMARY_CUT_NOTE, HANDOFF_TIME_UNREAD, handoffHeaderText, handoffOtherSpaces, handoffSpaceHead, handoffStatusHeading, handoffSummarySection, handoffTimeLine, } from '../../../../coordinator-text/index.js';
+import { handoffHeaderText, handoffOtherSpaces, handoffSpaceHead, handoffStatusHeading, handoffSummarySection, handoffTimeLine, resolveHandoffNoOpenSpaces, resolveHandoffNoOpenTasks, resolveHandoffNoSummary, resolveHandoffSpacesUnread, resolveHandoffStatusCutNote, resolveHandoffStatusUnread, resolveHandoffSummaryCutNote, resolveHandoffTimeUnread, } from '../../../../coordinator-text/index.js';
 const MAX_DETAILED_SPACES = 4;
 /** Most of the summary share the retrieval hints may take when the body overflows. */
 const LAST_SECTION_RESERVE = 0.25;
 /** An emergency rebuild's notes (emergency rebuild spec 7.3); its ledger note comes with the material. */
 const EMERGENCY_UNREAD_TEXT = {
-    status: HANDOFF_STATUS_UNREAD,
-    spaces: HANDOFF_SPACES_UNREAD,
-    time: HANDOFF_TIME_UNREAD,
+    get status() {
+        return resolveHandoffStatusUnread();
+    },
+    get spaces() {
+        return resolveHandoffSpacesUnread();
+    },
+    get time() {
+        return resolveHandoffTimeUnread();
+    },
 };
 /**
  * Renders the handoff header (12.9). The summary, status and spaces are each
@@ -52,7 +58,7 @@ export function renderHandoffHeader(input) {
     // The fixed scaffolding is paid from the summary share so the header never
     // exceeds the sum of its shares.
     const scaffold = counter.countText(compose('', false));
-    const noSummary = input.noSummaryNote ?? HANDOFF_NO_SUMMARY;
+    const noSummary = input.noSummaryNote ?? resolveHandoffNoSummary();
     const summary = input.checkpoint.sections.length === 0
         ? { text: noSummary, tokens: counter.countText(noSummary) }
         : fitSummary(input.checkpoint.sections, Math.max(0, shares.summary - scaffold), counter);
@@ -79,9 +85,9 @@ export function renderStatusSection(material, share, counter, formatTime) {
         handoffStatusHeading(formatTime(cutoff)),
         ...(material.status && material.status.lines.length > 0
             ? material.status.lines
-            : [HANDOFF_NO_OPEN_TASKS]),
+            : [resolveHandoffNoOpenTasks()]),
     ];
-    const fitted = fitLines(lines, share, counter, HANDOFF_STATUS_CUT_NOTE);
+    const fitted = fitLines(lines, share, counter, resolveHandoffStatusCutNote());
     return { text: fitted.text, tokens: fitted.tokens };
 }
 /**
@@ -94,8 +100,10 @@ export function renderSpacesSection(spaces, share, counter) {
     const open = spaces
         .filter((space) => space.hasOpenTasks)
         .sort((left, right) => right.lastActiveAtMs - left.lastActiveAtMs);
-    if (open.length === 0)
-        return { text: HANDOFF_NO_OPEN_SPACES, tokens: counter.countText(HANDOFF_NO_OPEN_SPACES) };
+    if (open.length === 0) {
+        const emptySpaces = resolveHandoffNoOpenSpaces();
+        return { text: emptySpaces, tokens: counter.countText(emptySpaces) };
+    }
     const detailed = open.slice(0, MAX_DETAILED_SPACES);
     const others = open.slice(MAX_DETAILED_SPACES);
     const othersLine = others.length > 0 ? handoffOtherSpaces(others.map((space) => space.name)) : '';
@@ -145,12 +153,13 @@ function fitSummary(sections, share, counter) {
     const all = sections.flatMap(linesOf);
     const hints = sections.at(-1);
     const full = all.join('\n');
+    const summaryCutNote = resolveHandoffSummaryCutNote();
     if (hints === undefined || sections.length < 2 || counter.countText(full) <= share)
-        return fitLines(all, share, counter, HANDOFF_SUMMARY_CUT_NOTE);
+        return fitLines(all, share, counter, summaryCutNote);
     const last = linesOf(hints);
     const reserve = Math.min(counter.countText(last.join('\n')), Math.floor(share * LAST_SECTION_RESERVE));
-    const head = fitLines(sections.slice(0, -1).flatMap(linesOf), Math.max(0, share - reserve), counter, HANDOFF_SUMMARY_CUT_NOTE);
-    const tail = fitLines(last, reserve, counter, HANDOFF_SUMMARY_CUT_NOTE);
+    const head = fitLines(sections.slice(0, -1).flatMap(linesOf), Math.max(0, share - reserve), counter, summaryCutNote);
+    const tail = fitLines(last, reserve, counter, summaryCutNote);
     const text = [head.text, tail.text].join('\n');
     return { text, tokens: counter.countText(text) };
 }

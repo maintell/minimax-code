@@ -321,8 +321,10 @@ export interface MiniAppAgentRunOptions {
 /**
  * Absent on older Hosts. `run` / `reply` / `answer` / `open` / `models` / `list` / `create`
  * require `permissions.agent: ["run"]` (or the older `agentAccess: ["session.run"]`).
- * They reject with `NOT_PERMITTED` if the grant is undeclared and `PERMISSION_DENIED` if the
- * user switched it off. `cancel` needs no grant and stops this page's own
+ * They reject with `NOT_PERMITTED` if undeclared and `PERMISSION_DENIED` if denied; when
+ * undecided, `run` / `answer` / `open` / `create` wait while the page is open or reject with
+ * `APPROVAL_REQUIRED` if the user cannot be asked, while `models` / `list` / `reply` do not wait.
+ * `cancel` needs no grant and stops this page's own
  * in-flight run or observer; the deprecated `observe` / `sessions` / `session` are the
  * `miniapp.session` methods and follow its rule (see agent-interaction.md). A new session uses
  * the Agent of the chat this page is open in; a page without a host chat uses the primary Agent
@@ -344,9 +346,10 @@ export interface MiniAppAgentRunOptions {
  * times that many, see `run.queued`), and `cancel` on a waiting call rejects it with `cancelled`.
  * `busy` means the session is running a turn, compacting, or has messages queued ahead (never with
  * `whenBusy`; the text reached no turn) or the wait queue is full.
- * Failures reject with `{ code, message }`: `code` is `INVALID_ARGUMENTS`, `NOT_PERMITTED`, `PERMISSION_DENIED`, `BUSY`,
- * `SESSION_NOT_FOUND`, `RUNTIME_UNAVAILABLE`, `CANCELLED`, `RESULT_UNKNOWN` or `REQUEST_NOT_FOUND`,
- * and `message` keeps the old lower-case string.
+ * Failures reject with `{ code, message }`: `code` is `INVALID_ARGUMENTS`, `NOT_PERMITTED`,
+ * `PERMISSION_DENIED`, `APPROVAL_REQUIRED`, `BUSY`, `SESSION_NOT_FOUND`, `RUNTIME_UNAVAILABLE`,
+ * `CANCELLED`, `RESULT_UNKNOWN` or `REQUEST_NOT_FOUND`, and `message` keeps the old lower-case
+ * string.
  * `RUNTIME_UNAVAILABLE` means nothing was started; `RESULT_UNKNOWN` means
  * the turn may have run (or ended without the Host knowing whether a question is pending), so
  * never repeat it automatically.
@@ -413,15 +416,19 @@ export interface MiniAppAgentAPI {
  * The user's own conversations (the Desktop chat list), read-only. Absent on Hosts that predate
  * it: check `capabilities?.has('session.list')`. Every method needs `permissions.session: ["read"]`,
  * except that this Mini App's own sessions (those `agent.create` / `agent.run` made) are readable
- * under `permissions.agent: ["run"]` alone; while the user has `read` switched off, calls on other
- * sessions reject with `PERMISSION_DENIED` and running observers end.
+ * under `permissions.agent: ["run"]` alone. When undecided, calls wait while the page is open or
+ * reject with `APPROVAL_REQUIRED` (except `get()` without an id outside a chat tab, which resolves
+ * `undefined` without waiting). While `session:read` is denied, calls on other sessions reject with
+ * `PERMISSION_DENIED` and running observers end.
  * Neither grant implies the other; `observe({ all: true })` always needs `permissions.session: ["read"]`.
  */
 export interface MiniAppSessionAPI {
   /** The user's visible root conversations, most recently updated first (at most 50). */
   list(): Promise<MiniAppAgentSessions>;
   /**
-   * The chat this page is open in; undefined when the page is not in a chat tab. The Agent's
+   * The chat this page is open in. Outside a chat tab it never waits: undefined while `agent:run`
+   * or `session:read` is declared and not denied, else `NOT_PERMITTED` (`session.read` undeclared)
+   * or `PERMISSION_DENIED` (`session:read` denied). The Agent's
    * `run` / `create` cannot target it: it is the user's conversation, not this Mini App's.
    */
   get(): Promise<MiniAppAgentSessionDetail | undefined>;
@@ -430,9 +437,10 @@ export interface MiniAppSessionAPI {
   /**
    * Watch the user's Agent at work (see `MiniAppAgentObserveTarget`). Pass a `requestId` to be
    * able to stop it with `agent.cancel(requestId)`. Resolves when the subscription ended:
-   * cancelled, the session was deleted, the page or Mini App stopped, or `read` was switched off.
+   * cancelled, the session was deleted, the page or Mini App stopped, or `session:read` was denied.
    * Rejects with `INVALID_ARGUMENTS` (not exactly one target), `NOT_PERMITTED`, `PERMISSION_DENIED`,
-   * `SESSION_NOT_FOUND`, or `BUSY` past 4 observers per Mini App. Observers use no run slots.
+   * `APPROVAL_REQUIRED`, `SESSION_NOT_FOUND`, or `BUSY` past 4 observers per Mini App. Observers
+   * use no run slots.
    */
   observe(
     target: MiniAppAgentObserveTarget & { readonly requestId?: string },
@@ -441,23 +449,22 @@ export interface MiniAppSessionAPI {
 }
 
 /**
- * Page entry for asking "always allow" ahead of time, while the user is present, so later Node
- * calls need no prompt. Listing and calling tools is Node `context.tool` only. Needs
- * `permissions.tool: ["call"]` (or the older `"toolAccess": ["call"]`) and a running Node
- * process; check
- * `capabilities.has('tool.request')`.
+ * Page entry for asking "always allow" ahead of time (remembered for this Mini App only), while
+ * the user is present, so later Node calls need no prompt. Listing and calling tools is Node
+ * `context.tool` only. Needs `permissions.tool: ["call"]` (or the older `"toolAccess": ["call"]`)
+ * and a running Node process; check `capabilities.has('tool.request')`.
  */
 export interface MiniAppToolRequestAPI {
   /**
    * Shows one Host prompt for the named tools (runtime names from Node `context.tool.list()`)
-   * that are still `ask`; the user ticks which to always allow. Resolves each name's state
-   * afterwards; the Host never trusts this map back. Only inside a user gesture
-   * (`navigator.userActivation.isActive`), 1–10 distinct names, else `invalid_request`.
-   * With `tool:call` switched off, resolves with `deny` for every name. Other rejections:
-   * `NOT_PERMITTED` (no `permissions.tool`), `APPROVAL_REQUIRED` (no Host window can show the prompt),
-   * `RUNTIME_UNAVAILABLE` (Node process not running), `RESULT_UNKNOWN`. If the switch turns off
-   * while the names are being resolved, the request rejects with `PERMISSION_DENIED`; a change
-   * after that leaves the open prompt alone.
+   * that are still `ask`; the user ticks which to always allow for this Mini App. Resolves each
+   * name's state afterwards; the Host never trusts this map back. Only inside a user gesture
+   * (`navigator.userActivation.isActive`), 1-10 distinct names, else `invalid_request`.
+   * With `tool:call` switched off, or for tools of a denied Connector, resolves with `deny` without
+   * a prompt. Other rejections: `NOT_PERMITTED` (no `permissions.tool`), `APPROVAL_REQUIRED` (no
+   * Host window can show the prompt), `RUNTIME_UNAVAILABLE` (Node process not running),
+   * `RESULT_UNKNOWN`. If the switch turns off while the names are being resolved, the request
+   * rejects with `PERMISSION_DENIED`; a change after that leaves the open prompt alone.
    */
   request(names: readonly string[]): Promise<Record<string, 'allow' | 'ask' | 'deny'>>;
 }

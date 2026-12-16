@@ -24,7 +24,6 @@ const LOCAL_CONFIG_MUTABLE_FIELDS = new Set([
     'agents',
     'dataContribution',
     'askUser',
-    'taskSuggestion',
     'promptSuggestion',
     'quotaAutoResume',
     'nextStepBox',
@@ -54,7 +53,6 @@ const EXACT_DOTTED_MUTABLE_ROOTS = new Set([
     'review',
     'dataContribution',
     'askUser',
-    'taskSuggestion',
     'promptSuggestion',
     'quotaAutoResume',
     'nextStepBox',
@@ -76,7 +74,6 @@ const EXACT_DOTTED_MUTABLE_FIELDS = new Set([
     'review.turnDiffCard',
     'dataContribution.enabled',
     ...ASK_USER_POLICY_FIELDS,
-    'taskSuggestion.enabled',
     'promptSuggestion.enabled',
     'quotaAutoResume.enabled',
     'nextStepBox.enabled',
@@ -198,10 +195,6 @@ const LOCAL_CONFIG_VALUE_VALIDATORS = new Map([
     ],
     ['defaultModelVariant', (value) => validateModelVariant(value)],
     [
-        'taskSuggestion.enabled',
-        (value) => validateBoolean(value, 'taskSuggestion.enabled must be a boolean'),
-    ],
-    [
         'promptSuggestion.enabled',
         (value) => validateBoolean(value, 'promptSuggestion.enabled must be a boolean'),
     ],
@@ -238,10 +231,6 @@ const LOCAL_CONFIG_VALUE_VALIDATORS = new Map([
     ],
     [
         'nextStepBox',
-        (value, field) => validateEnabledOnlyConfigRecord(field, requireConfigRecord(field, value)),
-    ],
-    [
-        'taskSuggestion',
         (value, field) => validateEnabledOnlyConfigRecord(field, requireConfigRecord(field, value)),
     ],
     [
@@ -288,7 +277,7 @@ function validateModelVariant(value) {
 function validateDataContributionConfigRecord(value) {
     return validateEnabledOnlyConfigRecord('dataContribution', value);
 }
-/** Sections that hold only the user's `enabled` choice (dataContribution, promptSuggestion, nextStepBox, taskSuggestion). */
+/** Sections that hold only the user's `enabled` choice (dataContribution, promptSuggestion, nextStepBox, smartCleanup). */
 export function validateEnabledOnlyConfigRecord(field, value) {
     const invalidKey = Object.keys(value).find((key) => key !== 'enabled');
     if (invalidKey) {

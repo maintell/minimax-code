@@ -8,7 +8,7 @@ import { callCuaToolWithDeliveryMode, mapRequestToCuaTool, normalizeCuaResult } 
 import { observeLaunchedWindows } from './cua-launch-observation.js';
 import { DAEMON_STOP_TIMEOUT_MS, reclaimProfileDaemons, startOwnedDaemon, stopOrphanDaemon, requestComponentPermissions, } from './daemon.js';
 import { acquireDesktopLock, desktopLockRoot, processAlive, } from './desktop-lock.js';
-import { detectShadowLaunchConflict, openShadowSession, probeShadowCapture, reclaimShadowRegistry, shadowFallbackReason, shadowLaunchedProcess, ShadowDesktopUnavailable, ShadowHostError, verifyShadowDriverSession, waitProcessExit, } from './shadow-desktop/index.js';
+import { detectShadowLaunchConflict, openShadowSession, probeShadowCapture, reclaimShadowRegistry, shadowAuthError, shadowFallbackReason, shadowLaunchedProcess, ShadowDesktopUnavailable, ShadowHostError, verifyShadowDriverSession, waitProcessExit, } from './shadow-desktop/index.js';
 import { isHostDesktopAllowedForSessionSync, readHostDesktopChoiceSync, readUseHostDesktopSync, } from './shadow-desktop/host-desktop-preference.js';
 import { ComputerUseError, record, structured, } from './contracts.js';
 export const DEFAULT_CALL_TIMEOUT_MS = 30_000;
@@ -78,11 +78,27 @@ const SHADOW_PERMANENT_WORDS = {
     shadow_host_invalid: 'the installed background desktop component is damaged or incomplete',
     shadow_identity_mismatch: 'the background desktop failed a safety check when it started',
     shadow_driver_untrusted: 'the Computer Use component failed its signature check on the background desktop',
+    shadow_credentials_required: "Windows needs the user's account password to sign in to the background desktop",
+    shadow_credentials_rejected: 'Windows rejected the saved password for the background desktop, and the saved password was cleared',
 };
 // Read from the words above, so a new permanent reason cannot go without them.
 const SHADOW_PERMANENT_REASONS = new Set(Object.keys(SHADOW_PERMANENT_WORDS));
-// The user can change these: turn the background desktop on, or sign out once it is on.
-const SHADOW_SETUP_REASONS = new Set(['shadow_not_enabled', 'shadow_relogon_required']);
+// The user can change these: turn it on, sign out once it is on, or save sign-in credentials.
+const SHADOW_SETUP_REASONS = new Set([
+    'shadow_not_enabled',
+    'shadow_relogon_required',
+    'shadow_credentials_required',
+    'shadow_credentials_rejected',
+]);
+// Cheap preflight reasons re-checked before refusing; credential changes rearm explicitly.
+const SHADOW_PREFLIGHT_RECHECK_REASONS = new Set(['shadow_not_enabled', 'shadow_relogon_required']);
+// Reasons lifted when the user enables child sessions or saves background-desktop credentials.
+const SHADOW_REARMABLE_REASONS = new Set([
+    'shadow_not_enabled',
+    'shadow_credentials_required',
+    'shadow_credentials_rejected',
+    'shadow_connect_timeout',
+]);
 /**
  * Plain words for the model; it explains the reason to the user in their own language. The only
  * copy: a result on the user's own desktop carries them to the runtime as
@@ -92,11 +108,12 @@ const SHADOW_FALLBACK_WORDS = {
     ...SHADOW_PERMANENT_WORDS,
     shadow_child_session_foreign: 'another program is already using the background desktop',
     shadow_busy: 'the background desktop is busy',
+    shadow_connect_timeout: 'connecting to the background desktop timed out',
 };
 function shadowFallbackWords(reason) {
     return SHADOW_FALLBACK_WORDS[reason] ?? 'the background desktop could not start this time';
 }
-const HOST_DESKTOP_SETTING = '"Use my desktop when the background desktop isn\'t available" (Chinese UI: "后台桌面不可用时，直接用我的桌面") in the Computer Use plugin settings';
+const HOST_DESKTOP_SETTING = '"Use my desktop when the background desktop isn\'t available" (Chinese UI: "后台桌面不可用时，直接用我的桌面") in Settings > Computer Use (Chinese UI: "设置 → 电脑操控")';
 /** Computer Use does not touch the user's own desktop once the user turned the setting off. */
 function hostDesktopNotAllowedMessage(reason) {
     const plain = shadowFallbackWords(reason);
@@ -105,12 +122,16 @@ function hostDesktopNotAllowedMessage(reason) {
             `Stop using Computer Use for this task. Tell the user in plain words that the background desktop is not turned on on this computer, end your reply with <genui-computer-desktop-setup /> on its own line and wait: it lets them turn it on or let you use their own desktop (also ${HOST_DESKTOP_SETTING}). Try again after they choose.`
         : reason === 'shadow_relogon_required'
             ? `Stop using Computer Use for this task. Tell the user in plain words that the background desktop takes effect after they sign out of Windows or restart the computer, end your reply with <genui-computer-desktop-setup /> on its own line and wait: it lets them use their own desktop until then (also ${HOST_DESKTOP_SETTING}). Try again after they choose.`
-            : reason === 'shadow_policy_blocked'
-                ? `Stop using Computer Use for this task. Tell the user in plain words that their organization's policy turns off Remote Desktop on this computer, so there is no background desktop and only their IT administrator can change that. End your reply with <genui-computer-desktop-setup /> on its own line and wait: it lets them use their own desktop (also ${HOST_DESKTOP_SETTING}). Try again after they choose.`
-                : SHADOW_PERMANENT_REASONS.has(reason)
-                    ? // Trying again never brings this background desktop back; only the setting lets it run.
-                        `Stop using Computer Use for this task. Tell the user in plain words that trying again will not help: Computer Use can continue only on their own desktop, after they turn on ${HOST_DESKTOP_SETTING}.`
-                    : `Stop using Computer Use for this task. Tell the user the reason in plain words: they can try again later, or turn on ${HOST_DESKTOP_SETTING}.`;
+            : reason === 'shadow_credentials_required'
+                ? `Stop using Computer Use for this task. Tell the user in plain words that Windows needs their account password (not their Windows Hello PIN) to sign in to the background desktop, end your reply with <genui-computer-desktop-setup reason="credentials_required" /> on its own line and wait: it lets them save their Windows password or use their own desktop (also ${HOST_DESKTOP_SETTING}). Try again after they choose.`
+                : reason === 'shadow_credentials_rejected'
+                    ? `Stop using Computer Use for this task. Tell the user in plain words that Windows rejected the saved username or password for the background desktop (it was cleared and will not be retried automatically, to avoid locking their account; note that it needs the account password, not a Windows Hello PIN). End your reply with <genui-computer-desktop-setup reason="credentials_rejected" /> on its own line and wait: it lets them enter the password again or use their own desktop (also ${HOST_DESKTOP_SETTING}). Try again after they choose.`
+                    : reason === 'shadow_policy_blocked'
+                        ? `Stop using Computer Use for this task. Tell the user in plain words that their organization's policy turns off Remote Desktop on this computer, so there is no background desktop and only their IT administrator can change that. End your reply with <genui-computer-desktop-setup /> on its own line and wait: it lets them use their own desktop (also ${HOST_DESKTOP_SETTING}). Try again after they choose.`
+                        : SHADOW_PERMANENT_REASONS.has(reason)
+                            ? // Trying again never brings this background desktop back; only the setting lets it run.
+                                `Stop using Computer Use for this task. Tell the user in plain words that trying again will not help: Computer Use can continue only on their own desktop, after they turn on ${HOST_DESKTOP_SETTING}.`
+                            : `Stop using Computer Use for this task. Tell the user the reason in plain words: they can try again later, or turn on ${HOST_DESKTOP_SETTING}.`;
     return [
         `The background desktop cannot be used: ${plain} (code ${reason}). The user has turned off Computer Use on their own desktop, so nothing ran.`,
         next,
@@ -124,7 +145,11 @@ function hostDesktopSetupMessage(reason) {
     const plain = shadowFallbackWords(reason);
     const next = reason === 'shadow_relogon_required'
         ? `Stop using Computer Use for this task. Tell the user in plain words that the background desktop takes effect after they sign out of Windows or restart the computer, end your reply with <genui-computer-desktop-setup /> on its own line and wait: it lets them use their own desktop for this conversation until then (also ${HOST_DESKTOP_SETTING}). Try again after they choose.`
-        : `Stop using Computer Use for this task. Tell the user in plain words that the background desktop is not turned on on this computer, end your reply with <genui-computer-desktop-setup /> on its own line and wait: it lets them turn it on, or choose "Later" to let you use their own desktop (also ${HOST_DESKTOP_SETTING}). Try again after they choose.`;
+        : reason === 'shadow_credentials_required'
+            ? `Stop using Computer Use for this task. Tell the user in plain words that Windows needs their account password (not their Windows Hello PIN) to sign in to the background desktop, end your reply with <genui-computer-desktop-setup reason="credentials_required" /> on its own line and wait: it lets them save their Windows password, or choose "Later" to let you use their own desktop (also ${HOST_DESKTOP_SETTING}). Try again after they choose.`
+            : reason === 'shadow_credentials_rejected'
+                ? `Stop using Computer Use for this task. Tell the user in plain words that Windows rejected the saved username or password for the background desktop (it was cleared and will not be retried automatically, to avoid locking their account; note that it needs the account password, not a Windows Hello PIN). End your reply with <genui-computer-desktop-setup reason="credentials_rejected" /> on its own line and wait: it lets them enter the password again, or choose "Later" to let you use their own desktop (also ${HOST_DESKTOP_SETTING}). Try again after they choose.`
+                : `Stop using Computer Use for this task. Tell the user in plain words that the background desktop is not turned on on this computer, end your reply with <genui-computer-desktop-setup /> on its own line and wait: it lets them turn it on, or choose "Later" to let you use their own desktop (also ${HOST_DESKTOP_SETTING}). Try again after they choose.`;
     return [
         `The background desktop cannot be used: ${plain} (code ${reason}). The user has not chosen yet whether Computer Use may run on their own desktop, so nothing ran.`,
         next,
@@ -229,8 +254,14 @@ export function createComputerUseClient(options) {
     // The desktop the current daemon controls. Without shadowDesktop it is always 'host'.
     let target = 'host';
     let fallbackReason;
+    // Underlying failure reason of the latest shadow attempt, kept across rearm() so an in-flight
+    // or mid-session call still checks host-desktop refusal and explains why it used the host.
+    let lastShadowFailureReason;
     let shadowRetries = 0;
     let shadowFailedAt = 0;
+    // Incremented whenever the user updates shadow setup/credentials so an older in-flight
+    // connect or reconnect failure does not permanently lock out the new credentials.
+    let rearmRevision = 0;
     // A counted retry waits for the next runtime start to try the shadow desktop.
     let shadowRetryQueued = false;
     // Spans connection generations: a poisoned driver is replaced inside the same child session.
@@ -243,6 +274,7 @@ export function createComputerUseClient(options) {
     // Input is already refused while a takeover waits for native input to drain.
     let shadowTakeoverPending = false;
     let shadowWatched;
+    const shadowSessionAuthReasons = new WeakMap();
     // Presentation only: who last controlled the shadow desktop and what became of it.
     let shadowOwner;
     let shadowIdleAt;
@@ -253,6 +285,28 @@ export function createComputerUseClient(options) {
     let shadowReconnectTimer;
     let shadowEnded;
     let shadowPublished;
+    const shadowTelemetryRecords = new WeakMap();
+    function emitShadowTelemetry(event) {
+        if (!options.onShadowTelemetry)
+            return;
+        notify(() => options.onShadowTelemetry?.(event));
+    }
+    function emitShadowEnd(session, endReason) {
+        const entry = session ? shadowTelemetryRecords.get(session) : undefined;
+        if (!entry || entry.endReported)
+            return;
+        entry.endReported = true;
+        if (!entry.lastSessionId)
+            return;
+        emitShadowTelemetry({
+            stage: 'end',
+            sessionId: entry.lastSessionId,
+            resultType: endReason === 'idle_logoff' || endReason === 'app_quit' ? '1' : '0',
+            endReason,
+            durationMs: Math.max(0, Date.now() - entry.connectedAt),
+            takeoverCount: entry.takeoverCount,
+        });
+    }
     function publishShadowState() {
         if (!shadowOwner || !options.onShadowState)
             return;
@@ -370,6 +424,7 @@ export function createComputerUseClient(options) {
             });
             // The shared close also resets takeover, idle and reconnect state and reports the ended
             // desktop as logged off.
+            emitShadowEnd(session, 'unexpected_disconnect');
             return logOffShadowDriver({
                 timeoutMs: SHADOW_DRIVER_EXIT_TIMEOUT_MS,
                 reason: 'logged_off',
@@ -565,6 +620,9 @@ export function createComputerUseClient(options) {
         shadowTakenOver = value;
         logger.emit('info', 'shadow_desktop', { outcome: value ? 'takeover' : 'handback' });
         if (value) {
+            const entry = shadowSession ? shadowTelemetryRecords.get(shadowSession) : undefined;
+            if (entry)
+                entry.takeoverCount += 1;
             clearShadowIdle();
             publishShadowState();
             return;
@@ -582,17 +640,42 @@ export function createComputerUseClient(options) {
         if (shadowWatched === session)
             return;
         shadowWatched = session;
+        let reconnectRearmRevision = rearmRevision;
         session.host.onEvent((event) => {
             if (shadowSession !== session)
                 return;
             if (event.name === 'state') {
+                const authError = shadowAuthError(event.state.auth);
+                if (authError) {
+                    const rawReason = authError.code;
+                    shadowSessionAuthReasons.set(session, rawReason);
+                    lastShadowFailureReason = rawReason;
+                    const rearmed = rearmRevision !== reconnectRearmRevision && SHADOW_REARMABLE_REASONS.has(rawReason);
+                    fallbackReason = rearmed ? 'shadow_setup_changed' : rawReason;
+                    shadowFailedAt = rearmed ? 0 : Date.now();
+                    if (rearmed)
+                        shadowRetries = 0;
+                    emitShadowEnd(session, 'reconnect_auth_failed');
+                    poison('shadow_reconnect_auth_failed', authError);
+                    void closeShadowSession('disconnected');
+                    logger.warn('shadow_desktop', {
+                        outcome: 'fallback',
+                        reason: fallbackReason,
+                        reconnect: true,
+                    });
+                    return;
+                }
                 // The host reconnects a dropped child session by itself (shadow-desktop/index.ts).
-                if ((event.state.connected === 1) === shadowReconnecting)
+                if ((event.state.connected === 1) === shadowReconnecting) {
+                    if (event.state.connected !== 1)
+                        reconnectRearmRevision = rearmRevision;
                     setShadowReconnecting(event.state.connected !== 1);
+                }
                 return;
             }
             if (event.name === 'exit') {
                 // closeShadowSession detaches first, so only an unrequested host exit gets here.
+                emitShadowEnd(session, 'unexpected_disconnect');
                 shadowEnded ??= 'disconnected';
                 clearShadowIdle();
                 setShadowReconnecting(false);
@@ -674,6 +757,11 @@ export function createComputerUseClient(options) {
             // Input is already refused while a requested takeover waits for native input to drain.
             return shadowTakenOver || shadowTakeoverPending;
         },
+        get fallbackReason() {
+            return (target === 'host' || !activeShadowSession()) && fallbackReason
+                ? fallbackReason
+                : null;
+        },
         async frame(sessionId, maxEdge) {
             const session = ownedShadowSession(sessionId);
             if (!session)
@@ -742,13 +830,25 @@ export function createComputerUseClient(options) {
             return true;
         },
         rearm() {
-            // Only the user's own setup change lifts this reason; other permanent reasons stay final.
-            if (fallbackReason !== 'shadow_not_enabled')
+            // Only the user's own setup/credential change lifts these; other permanent reasons stay final.
+            if (fallbackReason) {
+                if (!SHADOW_REARMABLE_REASONS.has(fallbackReason)) {
+                    if (fallbackReason !== 'shadow_setup_changed' || !starting)
+                        return false;
+                }
+                fallbackReason = 'shadow_setup_changed';
+                shadowRetries = 0;
+                shadowFailedAt = 0;
+                rearmRevision += 1;
+                logger.emit('info', 'shadow_desktop', { outcome: 'rearm' });
+                return true;
+            }
+            // An admission or active shadow session is in progress: record the credential/setup update
+            // so an older in-flight connect failure does not permanently latch over the new state.
+            if (!starting && target !== 'shadow')
                 return false;
-            fallbackReason = 'shadow_setup_changed';
-            shadowRetries = 0;
-            shadowFailedAt = 0;
-            logger.emit('info', 'shadow_desktop', { outcome: 'rearm' });
+            rearmRevision += 1;
+            logger.emit('info', 'shadow_desktop', { outcome: 'rearm', inFlight: !!starting });
             return true;
         },
     };
@@ -769,7 +869,10 @@ export function createComputerUseClient(options) {
     }
     /** Returns false after a complete fallback cleanup; the caller then starts the host daemon. */
     async function startShadowRuntime(selected) {
-        const deadline = Date.now() + (shadowOptions?.admissionTimeoutMs ?? SHADOW_ADMISSION_BUDGET_MS);
+        const attemptRearmRevision = rearmRevision;
+        const admissionStartedAt = Date.now();
+        const hadOpenSession = !!shadowSession && !shadowSession.closed;
+        const deadline = admissionStartedAt + (shadowOptions?.admissionTimeoutMs ?? SHADOW_ADMISSION_BUDGET_MS);
         const remaining = () => Math.max(0, deadline - Date.now());
         /** Every admission step shares one budget; a result that arrives late is disposed of. */
         async function withinBudget(step, dispose) {
@@ -790,6 +893,7 @@ export function createComputerUseClient(options) {
                     void step.then((value) => dispose(value)).catch(() => undefined);
             }
         }
+        let attemptSession;
         try {
             if (shadowSession?.closed)
                 shadowSession = undefined;
@@ -799,13 +903,19 @@ export function createComputerUseClient(options) {
                     dataDir: options.dataDir,
                     options: {
                         ...shadowOptions,
-                        connectTimeoutMs: Math.min(shadowOptions?.connectTimeoutMs ?? 20_000, remaining()),
+                        // Keep at least 15s of a larger admission budget for driver launch and first capture;
+                        // a fast connect still leaves up to SHADOW_DRIVER_START_TIMEOUT_MS for cold start.
+                        connectTimeoutMs: Math.min(shadowOptions?.connectTimeoutMs ??
+                            (shadowOptions?.admissionTimeoutMs && shadowOptions.admissionTimeoutMs > 35_000
+                                ? shadowOptions.admissionTimeoutMs - 15_000
+                                : 20_000), remaining()),
                     },
                     logger,
                 }), (late) => late.close());
                 shadowEnded = undefined;
                 setShadowReconnecting(false);
             }
+            attemptSession = shadowSession;
             watchShadowSession(shadowSession);
             open();
             daemon = await withinBudget(startOwnedDaemon(selected, options.dataDir, options.ownerId, shadowSession.launcher(), {
@@ -823,15 +933,35 @@ export function createComputerUseClient(options) {
             await withinBudget(probeShadowCapture(runtime, { timeoutMs: remaining() }), () => undefined);
             open();
             fallbackReason = undefined;
+            lastShadowFailureReason = undefined;
             shadowRetries = 0;
+            if (!hadOpenSession) {
+                const connectedAt = Date.now();
+                shadowTelemetryRecords.set(shadowSession, {
+                    connectedAt,
+                    unconsumedColdDurationMs: Math.max(0, connectedAt - admissionStartedAt),
+                    takeoverCount: 0,
+                    endReported: false,
+                });
+            }
             logger.emit('info', 'shadow_desktop', { outcome: 'ready', session: shadowSession.session });
             return true;
         }
         catch (error) {
-            const reason = shadowFallbackReason(error);
+            // Closing the host on a reconnect auth failure also aborts a pending driver start/capture;
+            // keep the terminal auth reason so it is not overwritten by shadow_launch_failed.
+            const rawReason = (attemptSession && shadowSessionAuthReasons.get(attemptSession)) ??
+                shadowFallbackReason(error);
+            lastShadowFailureReason = rawReason;
+            const rearmed = rearmRevision !== attemptRearmRevision && SHADOW_REARMABLE_REASONS.has(rawReason);
+            const reason = rearmed ? 'shadow_setup_changed' : rawReason;
             // Recorded first: a cleanup that cannot confirm the driver exit still honours the cooldown.
             fallbackReason = reason;
-            shadowFailedAt = Date.now();
+            shadowFailedAt = rearmed ? 0 : Date.now();
+            if (rearmed)
+                shadowRetries = 0;
+            if (hadOpenSession)
+                emitShadowEnd(attemptSession, 'unexpected_disconnect');
             if (daemon) {
                 poisoned = true;
                 await retireAdmissionDriver();
@@ -875,8 +1005,10 @@ export function createComputerUseClient(options) {
         if (closed || !shadowSession || lease || operation || starting || cleaning || shadowRetiring)
             return;
         shadowRetiring = (async () => {
+            const idleSession = shadowSession;
             if (daemon && target === 'shadow')
                 await retireRuntime();
+            emitShadowEnd(idleSession, 'idle_logoff');
             await closeShadowSession('logged_off');
             logger.emit('info', 'shadow_desktop', { outcome: 'idle_logoff' });
         })()
@@ -897,7 +1029,7 @@ export function createComputerUseClient(options) {
      */
     function shadowRetryDue() {
         if (!shadowOptions ||
-            target !== 'host' ||
+            (target !== 'host' && fallbackReason !== 'shadow_setup_changed') ||
             !fallbackReason ||
             SHADOW_PERMANENT_REASONS.has(fallbackReason))
             return false;
@@ -936,7 +1068,7 @@ export function createComputerUseClient(options) {
         return (!!shadowOptions &&
             target === 'host' &&
             !!fallbackReason &&
-            SHADOW_SETUP_REASONS.has(fallbackReason) &&
+            SHADOW_PREFLIGHT_RECHECK_REASONS.has(fallbackReason) &&
             hostDesktopRefusal(request, fallbackReason) !== undefined);
     }
     /**
@@ -1311,10 +1443,14 @@ export function createComputerUseClient(options) {
         const work = (async () => {
             try {
                 clearShadowIdle();
+                let callPrepareDurationMs = 0;
                 if (!active.lock) {
                     // The shadow desktop has its own lock; the target is only known once the runtime runs.
-                    if (shadowOptions)
+                    if (shadowOptions) {
+                        const prepareStartedAt = Date.now();
                         await prepareRuntime(request);
+                        callPrepareDurationMs = Math.max(0, Date.now() - prepareStartedAt);
+                    }
                     requestSignal.throwIfAborted();
                     active.lockTarget = target;
                     active.lock = await acquireLock(request, target);
@@ -1322,6 +1458,10 @@ export function createComputerUseClient(options) {
                         // A new control session answers any waiting takeover prompt.
                         shadowHoldUntil = 0;
                         shadowOwner = request.sessionId;
+                        const currentShadow = activeShadowSession();
+                        const entry = currentShadow ? shadowTelemetryRecords.get(currentShadow) : undefined;
+                        if (entry)
+                            entry.lastSessionId = request.sessionId;
                         publishShadowState();
                     }
                 }
@@ -1330,12 +1470,46 @@ export function createComputerUseClient(options) {
                 if (active.lockTarget !== target)
                     throw new ComputerUseError('computer_target_changed', 'The Computer Use desktop changed. Inspect the desktop again before sending input; prior actions were not replayed.');
                 // With the setting turned off, nothing (not even a screenshot) runs on the user's own desktop.
-                const refusal = shadowOptions && active.lockTarget !== 'shadow' && fallbackReason
-                    ? hostDesktopRefusal(request, fallbackReason)
+                // An in-flight rearm() reserves 'shadow_setup_changed' for the next control session, while
+                // this request still answers to why its own shadow attempt could not run.
+                const admissionReason = fallbackReason === 'shadow_setup_changed'
+                    ? (lastShadowFailureReason ?? fallbackReason)
+                    : fallbackReason;
+                const refusal = shadowOptions && active.lockTarget !== 'shadow' && admissionReason
+                    ? hostDesktopRefusal(request, admissionReason)
                     : undefined;
+                if (shadowOptions && !active.admissionReported) {
+                    active.admissionReported = true;
+                    const targetDesktop = active.lockTarget === 'shadow' ? 'shadow' : refusal ? 'refused' : 'host';
+                    let reused = false;
+                    let durationMs = callPrepareDurationMs;
+                    if (targetDesktop === 'shadow') {
+                        const currentShadow = activeShadowSession();
+                        const entry = currentShadow ? shadowTelemetryRecords.get(currentShadow) : undefined;
+                        if (entry && entry.unconsumedColdDurationMs !== undefined) {
+                            durationMs = entry.unconsumedColdDurationMs;
+                            entry.unconsumedColdDurationMs = undefined;
+                            reused = false;
+                        }
+                        else {
+                            durationMs = 0;
+                            reused = true;
+                        }
+                    }
+                    emitShadowTelemetry({
+                        stage: 'admission',
+                        sessionId: request.sessionId,
+                        interactive: request.interactive === true,
+                        targetDesktop,
+                        resultType: targetDesktop === 'shadow' ? '1' : '0',
+                        fallbackReason: targetDesktop === 'shadow' ? 'none' : (admissionReason ?? 'other'),
+                        reused,
+                        durationMs,
+                    });
+                }
                 if (refusal) {
                     // The refusal explains the reason; a later run on the user's desktop need not repeat it.
-                    toldFallbacks.add(JSON.stringify([request.sessionId, fallbackReason]));
+                    toldFallbacks.add(JSON.stringify([request.sessionId, admissionReason]));
                     throw new ComputerUseError('computer_host_desktop_not_allowed', refusal);
                 }
                 // An embedded driver has no separate process to reclaim: the host exit is the proof.
@@ -1580,7 +1754,7 @@ export function createComputerUseClient(options) {
                         return { ...marked, shadowDesktop: true };
                     // Once per reason in each conversation: the runtime tells the model why this runs on the
                     // user's own desktop, so the user is never surprised by it.
-                    const reason = fallbackReason;
+                    const reason = fallbackReason === 'shadow_setup_changed' ? lastShadowFailureReason : fallbackReason;
                     const told = reason && JSON.stringify([request.sessionId, reason]);
                     if (marked &&
                         shadowOptions &&
@@ -1692,6 +1866,7 @@ export function createComputerUseClient(options) {
                         await daemon?.stop();
                     }
                     finally {
+                        emitShadowEnd(shadowSession, 'app_quit');
                         await closeShadowSession();
                     }
                 }

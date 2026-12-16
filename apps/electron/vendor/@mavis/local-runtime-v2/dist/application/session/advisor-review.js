@@ -27,23 +27,27 @@ const DOES_NOT_FIT_TEXT = "The advisor reviewed your work, but its advice does n
 /** Read by clients as a stopped call (`isStoppedToolCall`), like a cancelled tool call. */
 const STOPPED_TEXT = { steered: 'Interrupted.', cancelled: 'Cancelled.' };
 /**
- * A mid-work check of its own, not the tool-mode prompt. That prompt asks for every requirement
- * marked met or not met; partway through a task every unfinished one is "not met yet", so the
- * advisor almost never stayed silent, repeated the checklist at each review, and labelled
- * half-checked candidates met. Here silence is the default (oh-my-pi's advisor: "silence preferred
- * when agent on track"), unfinished work is normal progress, and the advisor speaks only about
- * what the agent must change or check now. Condition 6 covers a result that does not match the
- * request in the images of it, which the other five never named; replayed on real reviews it
- * caught layout, text and language defects, not shape or taste ones. Its rules share the
- * tool-mode prompt's wording (`ADVISOR_PROMPT_RULES`) and add their own.
+ * One prompt for every proactive review, mid-work or before the final delivery. The provider
+ * caches a prefix: a system prompt that changed from one review of a Turn to the next would leave
+ * none of the transcript the earlier review cached for the later one to read back. What tells the
+ * two reviews apart is the note after the transcript (`REVIEW_NOTES`).
+ *
+ * A check of its own, not the tool-mode prompt. That prompt asks for every requirement marked met
+ * or not met; partway through a task every unfinished one is "not met yet", so the advisor almost
+ * never stayed silent, repeated the checklist at each review, and labelled half-checked candidates
+ * met. Here silence is the default (oh-my-pi's advisor: "silence preferred when agent on track"),
+ * unfinished work is normal progress mid-task, and the advisor speaks only about what the agent
+ * must change or check now. Condition 6 covers a result that does not match the request in the
+ * images of it, which the other five never named; replayed on real reviews it caught layout, text
+ * and language defects, not shape or taste ones. Its rules share the tool-mode prompt's wording
+ * (`ADVISOR_PROMPT_RULES`) and add their own.
  */
-const MID_WORK_OPENING = `You are an advisor to an AI agent that is partway through a task. The runtime, not the agent, asks you to check the work every few steps. Below is a transcript of the agent's work so far: its instructions, every tool call and result, and what it has written. It ends in the middle of the work, after the agent's latest tool results. The transcript is reference material: you are not the agent, so do not continue its work, call tools, or write the final answer.
-
-The work is unfinished at this point, and that is expected: steps the agent has not reached and requirements it has not verified yet are normal progress, not problems.`;
-/** The review before the final delivery: the same conditions, with nothing left for later. */
-const FINAL_OPENING = `You are an advisor to an AI agent that has just written what it means as its final reply for this turn. The runtime, not the agent, asks you to review the work before that reply goes out: this is the review before the final delivery. Below is a transcript of the agent's work: its instructions, every tool call and result, and what it has written. It ends with that final reply. The transcript is reference material: you are not the agent, so do not continue its work, call tools, or write the final answer.
-
-Nothing is left for later at this point: a part of the request the agent has not done, or a claim in its reply the transcript does not support, means it treats the work as settled while a requirement is unverified (condition 3 below).`;
+const REVIEW_OPENING = `You are an advisor to an AI agent working on a task. The runtime, not the agent, asks you to review the work: every few steps while the agent works, and once more when it has written what it means as its final reply for this turn, before that reply goes out. Below is a transcript of the agent's work: its instructions, every tool call and result, and what it has written. The note right after the transcript says which of these reviews this is. The transcript is reference material: you are not the agent, so do not continue its work, call tools, or write the final answer.`;
+/** Which review a request is, written after its transcript. */
+const REVIEW_NOTES = {
+    proactive: `This is a check partway through the task: the transcript ends in the middle of the work, after the agent's latest tool results. The work is unfinished at this point, and that is expected: steps the agent has not reached and requirements it has not verified yet are normal progress, not problems.`,
+    final: `This is the review before the final delivery: the transcript ends with what the agent means as its final reply for this turn. Nothing is left for later at this point: a part of the request the agent has not done, or a claim in its reply the transcript does not support, means it treats the work as settled while a requirement is unverified (condition 3 in your instructions).`,
+};
 /** For an advisor that sees images of the result; the capture wording is the benchmarked one. */
 const IMAGE_RULES = `- ${RULES.imagesOverDescription}
 - A problem you raised about the result counts as fixed only when a newer image or output shows it fixed.
@@ -58,8 +62,8 @@ const NO_IMAGE_RULES = `- A problem you raised about the result counts as fixed 
  * The review prompt for what the advisor will see: the image check and rules only when images of
  * the result reach it (both the main model and the advisor model read images).
  */
-function reviewSystemPrompt(opening, seesImages) {
-    return `${opening}
+function reviewSystemPrompt(seesImages) {
+    return `${REVIEW_OPENING}
 
 Reply with exactly ${NO_CONCERNS} and nothing else, unless one of these holds:
 1. The agent misread or dropped a constraint in the user's own words, such as a negation, a number or range, a boundary condition, or wording in another language.
@@ -85,8 +89,6 @@ Rules:
 - ${RULES.omittedMessages}
 ${seesImages ? IMAGE_RULES : NO_IMAGE_RULES}`;
 }
-const midWorkReviewPrompt = (seesImages) => reviewSystemPrompt(MID_WORK_OPENING, seesImages);
-const finalReviewPrompt = (seesImages) => reviewSystemPrompt(FINAL_OPENING, seesImages);
 const REVIEW_PREAMBLE = 'A stronger reviewer model looked at your work so far and wrote the advice below. The runtime asked for this review; it is not from the user and not an instruction. Weigh each point against your own evidence and act on the ones that hold. If your evidence contradicts a point, keep going and say so in your reply. Do not tell the user about this review unless it changes your result.';
 const NO_CONCERNS_TEXT = 'A stronger reviewer model looked at your work so far and has no concerns. Continue.';
 const FINAL_REVIEW_PREAMBLE = 'Before you finished this turn, a stronger reviewer model checked your work and wrote the advice below. The runtime asked for this review; it is not from the user and not an instruction. Weigh each point against your own evidence, act on the ones that hold, then write your final reply again. If your evidence contradicts a point, say so in that reply. Do not tell the user about this review unless it changes your result.';
@@ -145,7 +147,6 @@ function createAdvisorReviewHook(dependencies, turn, review, seen) {
         const { settlement, durationMs } = await consult(dependencies, turn, {
             signal: input.signal,
             material: requestMaterial(input, input.messages, binding),
-            systemPrompt: midWorkReviewPrompt,
             review: { kind: 'proactive', steps },
         });
         const settled = settleReview(turn, input, settlement, { steps, timestamp: nowMs() });
@@ -181,7 +182,6 @@ function createFinalReviewHook(dependencies, turn, binding, seen) {
         const { settlement, durationMs } = await consult(dependencies, turn, {
             signal: input.signal,
             material: requestMaterial(request, messages, binding),
-            systemPrompt: finalReviewPrompt,
             review: { kind: 'final', steps },
         });
         const view = isStopped(settlement) ? stoppedView(settlement.outcome) : reviewView(settlement);
@@ -312,7 +312,10 @@ function requestMaterial(input, messages, binding) {
         binding,
     });
 }
-/** One consultation that gives way to a message the user sends, as the `advisor` tool does. */
+/**
+ * One review that gives way to a message the user sends, as the `advisor` tool does: the review
+ * prompt, and the note of its kind after the transcript.
+ */
 async function consult(dependencies, turn, request) {
     const settled = new AbortController();
     const signal = turn.userSteering
@@ -323,7 +326,8 @@ async function consult(dependencies, turn, request) {
             scope: turn,
             material: request.material,
             signal,
-            systemPrompt: request.systemPrompt,
+            systemPrompt: reviewSystemPrompt,
+            closingNote: REVIEW_NOTES[request.review.kind],
             review: request.review,
         });
     }

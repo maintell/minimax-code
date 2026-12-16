@@ -16,6 +16,7 @@ function isValidGroupHeading(heading) {
         heading !== null &&
         isHeadingText(heading.label) &&
         isHeadingText(heading.activity) &&
+        (heading.inactive === undefined || typeof heading.inactive === 'boolean') &&
         (heading.tooltip === undefined ||
             (typeof heading.tooltip === 'string' &&
                 heading.tooltip.length <= MAX_MODEL_MENU_TOOLTIP_LENGTH)));
@@ -65,7 +66,11 @@ function validatePresentation(data) {
                 (!Array.isArray(row.context.options) || !row.context.options.every(Number.isFinite))) ||
             (row.effort &&
                 (!Array.isArray(row.effort.options) ||
-                    !row.effort.options.every((value) => typeof value === 'string'))))) {
+                    !row.effort.options.every((value) => typeof value === 'string'))) ||
+            (row.subagentRuleNote !== undefined &&
+                (data.kind !== undefined ||
+                    typeof row.subagentRuleNote !== 'string' ||
+                    row.subagentRuleNote.length > MAX_MODEL_MENU_TOOLTIP_LENGTH)))) {
         throw new TypeError('Invalid model menu presentation');
     }
 }

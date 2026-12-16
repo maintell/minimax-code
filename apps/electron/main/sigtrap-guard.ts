@@ -33,7 +33,6 @@ let installed = false;
 const warned = new Set();
 /** Pristine registration methods, kept so tests can fully uninstall the guard. */
 const originals = new Map();
-/** True only inside the Electron main (browser) process. */
 export function isElectronMainProcess() {
     return process.versions.electron !== undefined && process.type === 'browser';
 }

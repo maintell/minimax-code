@@ -207,7 +207,7 @@ function isString(value) {
     return typeof value === 'string' && value.trim().length > 0;
 }
 function normalizePlatform(value) {
-    return value === 'feishu' || value === 'telegram' || value === 'wechat'
+    return value === 'feishu' || value === 'telegram' || value === 'wechat' || value === 'qq'
         ? value
         : undefined;
 }

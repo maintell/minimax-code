@@ -198,7 +198,6 @@ export function gitHubState(value) {
         return 'closed';
     return 'open';
 }
-/** owner and name of an owner/repo path. */
 export function splitRepository(projectPath) {
     const slash = projectPath.indexOf('/');
     return { owner: projectPath.slice(0, slash), name: projectPath.slice(slash + 1) };
@@ -241,7 +240,6 @@ export async function readGitHubPullRequest(ref, fields, context) {
 export function gitHubPullRequestPath(ref) {
     return `repos/${ref.projectPath}/pulls/${String(ref.number)}`;
 }
-// ---- Changes ----
 async function readChanges(ref, context) {
     const head = await readGitHubPullRequest(ref, 'headRefOid changedFiles', context);
     const items = [];
@@ -291,7 +289,6 @@ function patchOf(item, status) {
         ? { binary: true }
         : {};
 }
-// ---- Merge ----
 /**
  * Merges at the confirmed head, or adds the pull request to the base branch's
  * merge queue. After a direct merge the head branch goes when asked, unless it
@@ -371,7 +368,6 @@ async function deleteBranch(ref, branch, call) {
         // See above: deleting the branch never turns a merge into a failure.
     }
 }
-// ---- Retry ----
 const RETRY_REFUSALS = [
     { statuses: [403, 422], pattern: /re-?run|retry|cannot|unable/iu, kind: 'cannot_retry' },
     { statuses: [404], kind: 'cannot_retry' },
@@ -510,7 +506,6 @@ async function comment(ref, body, call) {
         throw new CodeHostRequestError('upstream', 'GitHub returned no comment');
     return discussion;
 }
-// ---- Update ----
 /** Title, description and state in one REST update, then the draft flag and reviewers. */
 async function update(ref, input, context) {
     const { change } = input;
@@ -599,7 +594,6 @@ async function projectDefaults(project, context) {
         defaultBranch: asString(asRecord(repository['defaultBranchRef'])?.['name']),
     });
 }
-// ---- Create ----
 const CREATE_REFUSALS = [
     { statuses: [422], pattern: /already exists/iu, kind: 'already_exists' },
 ];

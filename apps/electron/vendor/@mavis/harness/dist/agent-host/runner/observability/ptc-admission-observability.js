@@ -18,6 +18,7 @@ const REPORTED_SOURCES = new Set([
     'channel:wechat',
     'channel:feishu',
     'channel:telegram',
+    'channel:qq',
     'miniapp',
     /** Explicit Continue of an interrupted Turn. */
     'turn-continuation',

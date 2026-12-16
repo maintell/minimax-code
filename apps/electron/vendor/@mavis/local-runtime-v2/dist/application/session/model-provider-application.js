@@ -1,7 +1,7 @@
 import { publishBestEffort } from '../events.js';
 import { ThinkingLevel } from '@mavis/protocol';
 import { getRuntimePresetKey, resolveModelAvailability, resolveModelReplacement, } from '@mavis/config';
-import { LocalModelProviderError, MANAGED_MINIMAX_PROVIDER_ID, formatModelKey, freezeManagedQueueModel, savedSessionModel, isLegacyMinimaxProvider, listLocalRuntimeModels, modelConfigForRef, modelRefForModel, parseSourceQualifiedModelKey, resolveLegacyMinimaxModel, validateAdvisorModel, isAdvisorReleased, } from '../../service/model-system/index.js';
+import { LocalModelProviderError, MANAGED_MINIMAX_PROVIDER_ID, formatModelKey, freezeManagedQueueModel, savedSessionModel, isLegacyMinimaxProvider, isThinkingEffortDisabled, listLocalRuntimeModels, modelConfigForRef, modelRefForModel, parseSourceQualifiedModelKey, resolveLegacyMinimaxModel, sanitizeStoredModelParameters, validateAdvisorModel, isAdvisorReleased, } from '../../service/model-system/index.js';
 import { AgentServiceError } from '../../service/agent/index.js';
 import { advisorWriteNeedsValidation, nextAdvisorSelection, readStoredAdvisor, toAdvisorSelectionError, toAdvisorSelectionView, toDefaultAdvisorConfig, toDefaultAdvisorSelectionView, } from './model-provider-advisor.js';
 /** Cross-capability model catalog and selection workflow owned by Runtime V2. */
@@ -47,10 +47,12 @@ export class ModelProviderApplication {
         // Stale extension catalogs (account changed/signed out) must not offer the old subject's models.
         const unavailable = this.deps.providers.unavailableModelAccessProviderIds?.() ?? new Set();
         const catalog = models.filter((model) => !isLegacyMinimaxProvider(config, model.providerId) && !unavailable.has(model.providerId));
+        const catalogConfig = this.deps.providers.modelCatalogConfig?.() ?? config;
+        const sanitizeStored = !input.sessionId;
         return {
             models: state.bypassStoredProjection
                 ? catalog
-                : projectStoredParameters(catalog, state.stored),
+                : projectStoredParameters(catalogConfig, catalog, state.stored, sanitizeStored),
             session,
             config,
         };
@@ -166,7 +168,7 @@ export class ModelProviderApplication {
             selected,
             catalogSelection: selected,
             stored: sessionId ? session : defaultModelStoredParameters(config),
-            bypassStoredProjection: bypassStoredParameters(sessionId, session, selected),
+            bypassStoredProjection: bypassStoredParameters(sessionId, session, config, selected),
         };
     }
     /**
@@ -581,11 +583,59 @@ function sessionLimitUpdate(config, session, scope) {
             : { effectiveModelContextWindow: input.contextLimit }),
     };
 }
-function projectStoredParameters(catalog, stored) {
-    const contextLimit = stored?.effectiveModelContextWindow;
-    const thinking = stored?.effectiveModelThinking;
-    const context = contextLimit && Number.isSafeInteger(contextLimit) && contextLimit > 0 ? { contextLimit } : {};
-    return catalog.map((entry) => entry.selected ? { ...entry, ...context, ...(thinking ? { thinking } : {}) } : entry);
+function projectStoredParameters(config, catalog, stored, sanitizeStored) {
+    if (!sanitizeStored) {
+        const contextLimit = stored?.effectiveModelContextWindow;
+        const thinking = stored?.effectiveModelThinking;
+        const context = contextLimit && Number.isSafeInteger(contextLimit) && contextLimit > 0
+            ? { contextLimit }
+            : {};
+        return catalog.map((entry) => entry.selected ? { ...entry, ...context, ...(thinking ? { thinking } : {}) } : entry);
+    }
+    return catalog.map((entry) => entry.selected ? projectSelectedEntryParameters(config, entry, stored) : entry);
+}
+function projectSelectedEntryParameters(config, entry, stored) {
+    const rawContextLimit = stored?.effectiveModelContextWindow;
+    const rawThinking = stored?.effectiveModelThinking;
+    const sanitized = sanitizeStoredModelParameters(config, entry.providerId, entry.modelId, {
+        ...(rawContextLimit && Number.isSafeInteger(rawContextLimit) && rawContextLimit > 0
+            ? { contextLimit: rawContextLimit }
+            : {}),
+        ...(rawThinking ? { thinking: rawThinking } : {}),
+    });
+    const contextLimit = projectedEntryContextLimit(entry, sanitized.contextLimit);
+    const thinking = projectedEntryThinking(entry, sanitized.thinking);
+    return {
+        ...entry,
+        ...(contextLimit === undefined ? {} : { contextLimit }),
+        ...(thinking === undefined ? {} : { thinking }),
+    };
+}
+function projectedEntryContextLimit(entry, contextLimit) {
+    if (contextLimit === undefined)
+        return undefined;
+    if (entry.contextWindowOptions?.includes(contextLimit))
+        return contextLimit;
+    if (entry.providerKind !== 'minimax-managed') {
+        const maxLimit = entry.defaultContextLimit ?? entry.contextLimit;
+        if (maxLimit !== undefined && contextLimit <= maxLimit)
+            return contextLimit;
+    }
+    return entry.contextWindowOptions?.length ? undefined : contextLimit;
+}
+function projectedEntryThinking(entry, thinking) {
+    if (!thinking)
+        return undefined;
+    const effort = thinking.effort;
+    if (!effort)
+        return thinking;
+    if (entry.providerKind !== 'minimax-managed' && isThinkingEffortDisabled(effort)) {
+        return thinking;
+    }
+    if (!entry.effortOptions?.length)
+        return thinking;
+    const matched = entry.effortOptions.some((option) => option.toLowerCase() === effort.toLowerCase());
+    return matched ? thinking : undefined;
 }
 function thinkingSelectionUpdate(session, modelKey, input) {
     if (input.thinking !== undefined)
@@ -635,10 +685,15 @@ function defaultModelStoredParameters(config) {
         effectiveModelThinking: config.defaultModelThinking,
     };
 }
-function bypassStoredParameters(sessionId, session, selected) {
-    if (!sessionId || !selected || session?.sessionKind === 'channel')
+function bypassStoredParameters(sessionId, session, config, selected) {
+    if (!selected || session?.sessionKind === 'channel')
         return false;
-    return session?.effectiveModel !== `${selected.providerId}/${selected.modelId}`;
+    const selectedKey = `${selected.providerId}/${selected.modelId}`;
+    if (!sessionId) {
+        const configured = parseSourceQualifiedModelKey(config.defaultModel);
+        return !configured || `${configured.providerId}/${configured.modelId}` !== selectedKey;
+    }
+    return session?.effectiveModel !== selectedKey;
 }
 function storedChannelSelection(selection) {
     return {

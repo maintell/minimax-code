@@ -10,12 +10,13 @@ import { ClosedTaskBackgroundService } from './closed-task-background.service.js
 import { rememberingAssignmentReviews } from './text-review/memo-gate.js';
 import { passedReads, withheldTaskMessages } from './text-review/task-read.js';
 import { reviewTaskWrites } from './text-review/guarded-tasks.js';
+import { isByokOutboundPair, resolveInDispatchScope } from './text-review/task-text.js';
 export function initializeAssignments(input, publishUpdate) {
     // Every assignment service sees only coordinator-owned work, and writes its tasks through the
     // write review: one gate per kind of write, each shared so a text reviewed by a service is not
     // reviewed again.
     const reviews = input.writeReview && rememberingAssignmentReviews(input.writeReview);
-    const writeReview = reviews?.writes;
+    const writeReview = reviews?.writes && withAssignmentByokContext(reviews.writes, input);
     const readReview = reviews && { ...reviews.taskRead, passed: passedReads() };
     const options = {
         ...input,
@@ -45,6 +46,7 @@ export function initializeAssignments(input, publishUpdate) {
         record: (review) => service.recordReviewerVerdict(review),
         abandon: (release) => service.abandonVerdictReview(release),
     });
+    reports.bindRestartContinuation((id) => service.continueAfterRestart(id));
     updates = new AssignmentUpdateService({
         sessions: options.sessions,
         tasks: options.tasks,
@@ -103,10 +105,24 @@ export function initializeAssignments(input, publishUpdate) {
          * message whose returned fields the write review refuses is withheld, and one an earlier read
          * let through unchanged is not reviewed again.
          */
-        screenTaskMessages: (taskId, messages, view) => withheldTaskMessages(readReview, taskId, messages, view),
+        screenTaskMessages: async (taskId, messages, view, callerSessionId) => {
+            let byokCaller = false;
+            if (callerSessionId !== undefined) {
+                try {
+                    byokCaller = (await writeReview?.isByokSession?.(callerSessionId)) === true;
+                }
+                catch {
+                    byokCaller = false;
+                }
+            }
+            if (byokCaller)
+                return messages;
+            return withheldTaskMessages(readReview, taskId, messages, view);
+        },
         /**
          * Startup recovery, never readiness: submits work queued before the last
-         * shutdown and redelivers reports the previous process left undelivered.
+         * shutdown, then recovers Bunny's inbox, which redelivers the wakes the previous
+         * process left undelivered.
          */
         recover: async (signal) => {
             if (signal?.aborted)
@@ -116,6 +132,11 @@ export function initializeAssignments(input, publishUpdate) {
             if (signal?.aborted)
                 return;
             await reports.ready();
+            if (signal?.aborted)
+                return;
+            // The inbox's one startup scan: claims of the last process go back, the wakes it left
+            // unwritten are written, and every event left open is taken up (event-driven spec 2.15).
+            await options.inbox.recover(signal);
         },
         close: async () => {
             unsubscribe();
@@ -128,6 +149,51 @@ export function initializeAssignments(input, publishUpdate) {
                 releasing,
             ]);
         },
+    };
+}
+function withAssignmentByokContext(writes, input) {
+    const customDispatch = writes.isByokDispatch;
+    let isByokDispatch;
+    if (customDispatch) {
+        isByokDispatch = async (dispatch) => (await resolveInDispatchScope(async () => {
+            try {
+                return {
+                    modelResolved: false,
+                    byok: (await customDispatch(dispatch)) === true,
+                };
+            }
+            catch {
+                return { modelResolved: false, byok: false };
+            }
+        })).byok;
+    }
+    else if (writes.isByokSession && writes.isByokModel) {
+        isByokDispatch = async (dispatch) => (await resolveInDispatchScope(async () => {
+            let model = dispatch.model;
+            let modelResolved = false;
+            const byok = await isByokOutboundPair(writes, dispatch.callerSessionId, async () => {
+                try {
+                    const caller = dispatch.callerSessionId && (await input.sessions.get(dispatch.callerSessionId));
+                    if (!caller)
+                        return false;
+                    model = input.taskModel
+                        ? await input.taskModel(caller.agentName, dispatch.model)
+                        : dispatch.model;
+                    modelResolved = true;
+                    return (await writes.isByokModel?.(model)) === true;
+                }
+                catch {
+                    modelResolved = false;
+                    return false;
+                }
+            });
+            return { model, modelResolved, byok };
+        })).byok;
+    }
+    return {
+        ...writes,
+        currentRoot: writes.currentRoot ?? ((agentName) => input.agents.currentRoot(agentName)),
+        ...(isByokDispatch ? { isByokDispatch } : {}),
     };
 }
 /** Approval and question events: a subagent's request belongs to the task above it. */

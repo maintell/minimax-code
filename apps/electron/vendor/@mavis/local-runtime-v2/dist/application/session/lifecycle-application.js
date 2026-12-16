@@ -228,6 +228,9 @@ export class SessionLifecycleApplication {
             else {
                 await this.options.lifecycle.archiveSession(sessionId, archived);
             }
+            if (archived) {
+                this.stopBackgroundTasksForArchive(sessionId);
+            }
             if (archived && this.options.endPluginHookSession) {
                 await waitWithinForegroundBudget(this.options.endPluginHookSession(sessionId, 'archive'), pluginHookDeadlineAtMs);
             }
@@ -244,6 +247,14 @@ export class SessionLifecycleApplication {
         }
         catch {
             // Archiving is authoritative; pausing its Goal is a best-effort side effect.
+        }
+    }
+    stopBackgroundTasksForArchive(sessionId) {
+        try {
+            this.options.stopArchivedSessionBackgroundTasks?.(sessionId);
+        }
+        catch {
+            // Archiving already committed; background task teardown stays best effort.
         }
     }
     async invoke(operation) {

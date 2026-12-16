@@ -106,11 +106,13 @@ export function verifySinkLineage(sink, sessionId, active) {
     return verifyHistoryLineage(lineageSource(sink, sessionId, active));
 }
 function lineageSource(sink, sessionId, active) {
+    const scan = sink.scanArchive;
     return {
         active,
         codec: sink.codec,
         listArchives: () => sink.listArchives(sessionId),
         readArchive: (entry) => sink.readArchive(sessionId, entry),
+        ...(scan ? { scanArchive: (entry) => scan.call(sink, sessionId, entry) } : {}),
     };
 }
 /** Stores a Rewind whose snapshots are the source chain up to `generation`. */

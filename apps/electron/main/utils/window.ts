@@ -8,20 +8,16 @@ import { getMainWindow, windowManager } from "../windows";
 export const bringToFront = (options = {}) => {
     const { createIfNotExists = true } = options;
     let mainWindow = getMainWindow();
-    // 检查窗口是否存在且未被销毁
     if (!mainWindow || mainWindow.isDestroyed()) {
         if (createIfNotExists) {
-            // 如果窗口不存在或已销毁，创建新窗口
             windowManager.createInitialWindow();
             mainWindow = getMainWindow();
         }
         else {
-            // 不创建新窗口，直接返回
             return;
         }
     }
     if (mainWindow && !mainWindow.isDestroyed()) {
-        // 如果窗口最小化了，恢复它
         if (mainWindow.isMinimized()) {
             mainWindow.restore();
         }
@@ -33,7 +29,6 @@ export const bringToFront = (options = {}) => {
             app.dock?.show();
             app.focus({ steal: true });
         }
-        // 聚焦窗口
         mainWindow.focus();
     }
 };
@@ -45,20 +40,16 @@ export const bringToFront = (options = {}) => {
 export const bringToFrontAsync = async (options = {}) => {
     const { createIfNotExists = true } = options;
     let mainWindow = getMainWindow();
-    // 检查窗口是否存在且未被销毁
     if (!mainWindow || mainWindow.isDestroyed()) {
         if (createIfNotExists) {
-            // 如果窗口不存在或已销毁，创建新窗口
             await windowManager.createInitialWindow();
             mainWindow = getMainWindow();
         }
         else {
-            // 不创建新窗口，直接返回
             return;
         }
     }
     if (mainWindow && !mainWindow.isDestroyed()) {
-        // 如果窗口最小化了，恢复它
         if (mainWindow.isMinimized()) {
             mainWindow.restore();
         }
@@ -70,15 +61,10 @@ export const bringToFrontAsync = async (options = {}) => {
             app.dock?.show();
             app.focus({ steal: true });
         }
-        // 聚焦窗口
         mainWindow.focus();
     }
 };
 
-/**
- * 窗口工具函数
- * 等待服务器就绪
- */
 export const waitForServer = async (url, maxAttempts = 90) => {
     // First compile of heavy pages (mermaid/langium) can take 50-100s in dev.
     // Use a longer per-request timeout so we don't abandon requests mid-compile.

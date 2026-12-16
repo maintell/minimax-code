@@ -1,6 +1,6 @@
-import { isBunnyAgentName } from '@mavis/shared/agent-avatar';
 import { json, notFound, readFirstString, readJsonBody } from '../http-helpers.js';
 import { AgentContractHttpError, isAgentContractLikeError } from '../agent-contract-error.js';
+import { isCoordinatorAgentName } from '../../../ingress/coordinator-inbound.js';
 import { captureConnectionBindingCompensation, logConnectionBindingState, } from './connection-binding.js';
 import { LocalFeishuOnboardHttpClient } from './feishu-onboard-http.js';
 import { LocalImConnectionError, } from '../../../binding/im-connection-types.js';
@@ -213,11 +213,17 @@ export class LocalFeishuOnboardService {
         }
         if (poll.pending)
             return;
-        if (isBunnyAgentName(session.agentName) && !poll.creatorOpenId?.startsWith('ou_')) {
+        const creatorOpenId = poll.creatorOpenId?.startsWith('ou_') ? poll.creatorOpenId : undefined;
+        if (!creatorOpenId && (session.skipUserAuth || isCoordinatorAgentName(session.agentName))) {
+            // Nothing later in this flow can name the human behind the bot, so the
+            // binding would stay unclaimed and every inbound denied. A coordinator
+            // (Bunny) binding needs the app-registration proof itself: the later
+            // OAuth identity is never accepted in its place, so it fails closed here
+            // instead of binding a bot its Creator Gate can never satisfy.
             this.markError(session, 'FEISHU_CREATOR_IDENTITY_UNAVAILABLE');
             return;
         }
-        session.registrationCreatorOpenId = poll.creatorOpenId;
+        session.registrationCreatorOpenId = creatorOpenId;
         session.appId = poll.appId;
         session.appSecret = poll.appSecret;
         if (!(await this.bindBotWithCompensation(session)))
@@ -310,8 +316,18 @@ export class LocalFeishuOnboardService {
         }
         if (poll.pending)
             return;
+        const userOpenId = poll.openId?.startsWith('ou_') ? poll.openId : undefined;
+        if (!userOpenId) {
+            this.markError(session, 'FEISHU_CREATOR_IDENTITY_UNAVAILABLE');
+            return;
+        }
         session.userOpenId = poll.openId;
         session.userName = poll.name;
+        // The app registration named no creator, so this scan is what proves who
+        // the human behind the bot is; without an owner the binding is unusable.
+        if (!session.registrationCreatorOpenId && session.clientName) {
+            await this.feishu.claimOwner(session.clientName, userOpenId);
+        }
         this.finish(session);
     }
     finish(session) {

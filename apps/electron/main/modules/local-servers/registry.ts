@@ -1,4 +1,6 @@
-import { extractLocalServerOrigins } from "./url-extractor";
+import * as http from "node:http";
+import * as https from "node:https";
+import { extractLocalServerOrigins, MAX_LOCAL_SERVER_HINTS } from "./url-extractor";
 import { LOCAL_DESKTOP_RUNTIME_ID } from "@mavis/shared/desktop-runtime";
 const MAX_SERVERS_PER_SESSION = 20;
 const PARTIAL_LINE_CAP = 2048;
@@ -11,16 +13,58 @@ const FORWARD_FAILURE_TTL_MS = 30000;
  * holds more forwards than a host allows (SSH_PORT_FORWARD_MAX_PER_HOST) for suggestions alone.
  */
 const MAX_FORWARDED_PROBES_PER_SESSION = 4;
-async function defaultProbe(origin) {
-    try {
-        // Any HTTP response (any status, including redirects) means something is
-        // listening; only network-level failures count as offline.
-        await fetch(origin, { signal: AbortSignal.timeout(PROBE_TIMEOUT_MS), redirect: 'manual' });
-        return true;
-    }
-    catch {
-        return false;
-    }
+/**
+ * Uses node:http/https HEAD with `Connection: close` instead of global `fetch`
+ * (undici): discarding an unconsumed `fetch` Response body can trip undici's
+ * `assert(!this.paused)` in socket callbacks on multi-chunk loopback responses.
+ */
+export function defaultProbe(origin) {
+    return new Promise((resolve) => {
+        let settled = false;
+        let req;
+        const finish = (online) => {
+            if (settled)
+                return;
+            settled = true;
+            clearTimeout(deadline);
+            resolve(online);
+        };
+        const deadline = setTimeout(() => {
+            finish(false);
+            req?.destroy();
+        }, PROBE_TIMEOUT_MS);
+        deadline.unref?.();
+        try {
+            const url = new URL(origin);
+            if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+                finish(false);
+                return;
+            }
+            const client = url.protocol === 'https:' ? https : http;
+            req = client.request(url, {
+                method: 'HEAD',
+                agent: false,
+                headers: { connection: 'close' },
+            }, (res) => {
+                const closeTimer = setTimeout(() => res.destroy(), PROBE_TIMEOUT_MS);
+                closeTimer.unref?.();
+                res.on('error', () => { });
+                res.once('close', () => clearTimeout(closeTimer));
+                res.once('data', () => {
+                    res.destroy();
+                    req?.destroy();
+                });
+                res.resume();
+                // Any HTTP status (including redirects or 405/501) proves a server is listening.
+                finish(true);
+            });
+            req.on('error', () => finish(false));
+            req.end();
+        }
+        catch {
+            finish(false);
+        }
+    });
 }
 /**
  * Per-session registry of dev server origins seen in terminal output.
@@ -67,21 +111,64 @@ export class LocalServerRegistry {
             this.record(sessionId, origin, event.runtimeId, event.terminalId);
         }
     }
+    /** Records loopback origins mentioned in Agent tool output or replies of `sessionId`. */
+    ingestHints(event) {
+        if (typeof event.runtimeId !== 'string' || !event.runtimeId)
+            return;
+        const sessionId = event.sessionId;
+        if (!sessionId || !Array.isArray(event.hints) || event.hints.length === 0)
+            return;
+        const now = this.now();
+        const existingServers = this.bySession.get(sessionId);
+        for (const hint of event.hints.slice(0, MAX_LOCAL_SERVER_HINTS)) {
+            if (!hint || typeof hint.origin !== 'string')
+                continue;
+            const extracted = extractLocalServerOrigins(hint.origin);
+            const [origin] = extracted;
+            if (extracted.length !== 1 || !origin)
+                continue;
+            const rawSeenAtMs = typeof hint.seenAtMs === 'number' && Number.isFinite(hint.seenAtMs) && hint.seenAtMs > 0
+                ? Math.floor(hint.seenAtMs)
+                : 0;
+            const existing = existingServers?.get(serverKey(event.runtimeId, origin));
+            if (existing) {
+                if (rawSeenAtMs === 0)
+                    continue;
+                if (existing.rawHintSeenAtMs !== undefined && existing.rawHintSeenAtMs >= rawSeenAtMs) {
+                    continue;
+                }
+            }
+            const seenAtMs = rawSeenAtMs > 0 ? Math.min(rawSeenAtMs, now) : now;
+            if (existing && existing.lastSeenMs >= seenAtMs) {
+                if (rawSeenAtMs > (existing.rawHintSeenAtMs ?? 0)) {
+                    existing.rawHintSeenAtMs = rawSeenAtMs;
+                }
+                continue;
+            }
+            const nextRawHintSeenAtMs = rawSeenAtMs > 0
+                ? Math.max(rawSeenAtMs, existing?.rawHintSeenAtMs ?? 0)
+                : existing?.rawHintSeenAtMs;
+            this.record(sessionId, origin, event.runtimeId, existing?.terminalId ?? 'agent-session', seenAtMs, nextRawHintSeenAtMs);
+        }
+    }
     removeTerminal(terminalId) {
         this.partialLines.delete(terminalId);
     }
-    async list(sessionId) {
+    async list(sessionId, runtimeId) {
         if (!sessionId)
             return [];
         const servers = this.bySession.get(sessionId);
         if (!servers || servers.size === 0)
             return [];
-        const forwardedProbes = new Set(Array.from(servers.entries())
+        const entries = Array.from(servers.entries()).filter(([, seen]) => runtimeId === undefined || seen.runtimeId === runtimeId);
+        if (entries.length === 0)
+            return [];
+        const forwardedProbes = new Set(entries
             .filter(([, seen]) => seen.runtimeId !== LOCAL_DESKTOP_RUNTIME_ID)
             .sort(([, a], [, b]) => b.lastSeenMs - a.lastSeenMs)
             .slice(0, MAX_FORWARDED_PROBES_PER_SESSION)
             .map(([key]) => key));
-        const results = await Promise.all(Array.from(servers.entries()).map(async ([key, seen]) => {
+        const results = await Promise.all(entries.map(async ([key, seen]) => {
             const local = seen.runtimeId === LOCAL_DESKTOP_RUNTIME_ID;
             const probed = local || forwardedProbes.has(key) ? await this.probeCached(key, seen) : { online: false };
             return {
@@ -95,17 +182,20 @@ export class LocalServerRegistry {
         }));
         return results.sort((a, b) => a.online === b.online ? b.lastSeenMs - a.lastSeenMs : a.online ? -1 : 1);
     }
-    record(sessionId, origin, runtimeId, terminalId) {
+    record(sessionId, origin, runtimeId, terminalId, seenAtMs = this.now(), rawHintSeenAtMs) {
         let servers = this.bySession.get(sessionId);
         if (!servers) {
             servers = new Map();
             this.bySession.set(sessionId, servers);
         }
+        const previousRaw = servers.get(serverKey(runtimeId, origin))?.rawHintSeenAtMs;
+        const effectiveRaw = rawHintSeenAtMs ?? previousRaw;
         servers.set(serverKey(runtimeId, origin), {
             origin,
             runtimeId,
-            lastSeenMs: this.now(),
+            lastSeenMs: seenAtMs,
             terminalId,
+            ...(effectiveRaw !== undefined ? { rawHintSeenAtMs: effectiveRaw } : {}),
         });
         if (servers.size > MAX_SERVERS_PER_SESSION) {
             let oldestKey = null;

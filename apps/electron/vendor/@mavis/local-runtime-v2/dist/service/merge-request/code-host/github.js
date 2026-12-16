@@ -141,6 +141,9 @@ export function createGitHubAdapter(nowMs) {
             return { queued: false, autoMergeEnabled: true };
         },
         ...gitHubReviewActions(nowMs),
+        upload: async () => {
+            throw new CodeHostRequestError('unsupported', 'GitHub signs pull request uploads in bodyHTML');
+        },
     };
 }
 /** @internal Exported only for focused tests. */

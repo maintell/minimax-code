@@ -27,11 +27,14 @@
  * 持久化的 jsonl。如果某个 tool 的响应过大,后续 truncation wrapper
  * (`withToolResultTruncation`)会按 token budget 自动截断。
  */
+import { ACCOUNT_ON_HOLD_CODE, accountOnHoldToolText, isAccountOnHoldErrorCode, isAccountOnHoldPayload, readAccountHoldWindowFromPayload, } from '../../account-hold.js';
 import { readMatrixAuthRequiredReason, readMatrixGatewayBackend, } from './types.js';
 import { MATRIX_TOOL_TIMEOUTS } from './tool-defs.js';
 const MATRIX_TOOL_REQUEST_FAILED = 'MATRIX_TOOL_REQUEST_FAILED';
 const MATRIX_TOOL_AUTH_REQUIRED = 'MATRIX_TOOL_AUTH_REQUIRED';
 const MATRIX_TOOL_BUSINESS_FAILED = 'MATRIX_TOOL_BUSINESS_FAILED';
+/** Account hold: the platform refuses this account, so retrying cannot help. */
+const MATRIX_TOOL_ACCOUNT_ON_HOLD = ACCOUNT_ON_HOLD_CODE;
 const MATRIX_TOOL_REQUEST_FAILED_TEXT = 'MATRIX_TOOL_REQUEST_FAILED: Matrix tool request failed.';
 const MATRIX_TOOL_BUSINESS_FAILED_TEXT = 'MATRIX_TOOL_BUSINESS_FAILED: Matrix tool request was rejected.';
 const MATRIX_TOOL_AUTH_REQUIRED_TEXT = {
@@ -56,6 +59,10 @@ export async function callMatrixTool(opts) {
         if (signal?.aborted)
             throw err;
         return matrixRequestFailure(toolName, path, failure);
+    }
+    // A hold can arrive as HTTP 200 with `errorCode`, so it is read before base_resp.
+    if (isAccountOnHoldPayload(resp)) {
+        return accountHoldFailure(toolName, path, readAccountHoldWindowFromPayload(resp)?.endAt);
     }
     const baseResp = isRecord(resp.base_resp) ? resp.base_resp : undefined;
     const statusCode = baseResp?.status_code ?? 0;
@@ -94,6 +101,12 @@ export async function callMatrixToolRaw(opts) {
         if (signal?.aborted)
             throw err;
         return { ok: false, result: matrixRequestFailure(toolName, path, failure) };
+    }
+    if (isAccountOnHoldPayload(resp)) {
+        return {
+            ok: false,
+            result: accountHoldFailure(toolName, path, readAccountHoldWindowFromPayload(resp)?.endAt),
+        };
     }
     const baseResp = isRecord(resp.base_resp) ? resp.base_resp : undefined;
     const statusCode = baseResp?.status_code ?? 0;
@@ -156,10 +169,30 @@ function matrixRequestFailure(toolName, path, failure) {
             failure_cause: failure.cause,
             ...(failure.authReason !== undefined ? { auth_reason: failure.authReason } : {}),
             ...(failure.httpStatus !== undefined ? { http_status: failure.httpStatus } : {}),
+            ...(failure.holdEndAt !== undefined ? { account_hold_end_at: failure.holdEndAt } : {}),
+        },
+    };
+}
+/** The one fixed account-hold result, whether it came from a local judgement or the server. */
+function accountHoldFailure(toolName, path, endAtMs) {
+    const text = accountOnHoldToolText(endAtMs);
+    return {
+        tool_name: toolName,
+        text,
+        content: [{ type: 'text', text }],
+        details: {
+            ok: false,
+            path,
+            error_code: MATRIX_TOOL_ACCOUNT_ON_HOLD,
+            failure_cause: 'account_on_hold',
+            auth_reason: 'account_on_hold',
+            ...(endAtMs !== undefined ? { account_hold_end_at: endAtMs } : {}),
         },
     };
 }
 function requestFailureCode(failure) {
+    if (failure.cause === 'account_on_hold')
+        return MATRIX_TOOL_ACCOUNT_ON_HOLD;
     return failure.cause === 'auth_required' ? MATRIX_TOOL_AUTH_REQUIRED : MATRIX_TOOL_REQUEST_FAILED;
 }
 /**
@@ -168,8 +201,12 @@ function requestFailureCode(failure) {
  */
 function requestFailureText(failure) {
     switch (failure.cause) {
+        case 'account_on_hold':
+            return accountOnHoldToolText(failure.holdEndAt);
         case 'auth_required':
-            return MATRIX_TOOL_AUTH_REQUIRED_TEXT[failure.authReason ?? 'managed_login'];
+            return MATRIX_TOOL_AUTH_REQUIRED_TEXT[failure.authReason === 'account_on_hold'
+                ? 'managed_login'
+                : (failure.authReason ?? 'managed_login')];
         case 'http_error':
             return `MATRIX_TOOL_REQUEST_FAILED: Matrix tool request failed (HTTP ${failure.httpStatus}).${httpFailureHint(failure)}`;
         case 'timeout':
@@ -211,8 +248,15 @@ function classifyRequestFailure(error, timeoutMs, callerAborted) {
     if (callerAborted)
         return { cause: 'aborted' };
     const authReason = readMatrixAuthRequiredReason(error);
+    if (authReason === 'account_on_hold') {
+        return { cause: 'account_on_hold', authReason, ...holdEndAtField(readErrorHoldEndAt(error)) };
+    }
     if (authReason)
         return { cause: 'auth_required', authReason };
+    const serverHold = readServerHold(error);
+    if (serverHold) {
+        return { cause: 'account_on_hold', ...holdEndAtField(serverHold.endAt) };
+    }
     const httpStatus = httpStatusFromError(error);
     if (httpStatus !== undefined) {
         const backend = readMatrixGatewayBackend(error);
@@ -246,6 +290,39 @@ function matrixBusinessFailure(toolName, path, input) {
             ...(input.payloadCode !== undefined ? { code: input.payloadCode } : {}),
         },
     };
+}
+function holdEndAtField(endAt) {
+    return endAt === undefined ? {} : { holdEndAt: endAt };
+}
+/** The hold end a locally raised account-hold error carries. */
+function readErrorHoldEndAt(error) {
+    if (!(error instanceof Error))
+        return undefined;
+    const endAt = error.accountHoldEndAt;
+    return typeof endAt === 'number' && Number.isFinite(endAt) ? endAt : undefined;
+}
+/**
+ * A non-2xx answer that carries the account-hold platform code. Duck-typed on
+ * purpose: this module must not import the Desktop client that raises it.
+ */
+function readServerHold(error) {
+    if (!(error instanceof Error))
+        return undefined;
+    const code = error.errorCode;
+    const preview = error.responsePreview;
+    const payload = typeof preview === 'string' ? tryParseJson(preview) : undefined;
+    if (!isAccountOnHoldErrorCode(code) && !isAccountOnHoldPayload(payload))
+        return undefined;
+    const window = readAccountHoldWindowFromPayload(payload);
+    return { ...(window?.endAt !== undefined ? { endAt: window.endAt } : {}) };
+}
+function tryParseJson(text) {
+    try {
+        return JSON.parse(text);
+    }
+    catch {
+        return undefined;
+    }
 }
 function httpStatusFromError(error) {
     if (!(error instanceof Error))

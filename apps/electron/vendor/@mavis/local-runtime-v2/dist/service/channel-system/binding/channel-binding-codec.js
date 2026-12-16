@@ -250,7 +250,7 @@ function normalizeStrategy(value) {
         : 'root';
 }
 function normalizePlatform(value) {
-    return value === 'feishu' || value === 'telegram' || value === 'wechat' ? value : undefined;
+    return value === 'feishu' || value === 'telegram' || value === 'wechat' || value === 'qq' ? value : undefined;
 }
 function normalizeProjectKey(value) {
     return value === 'default' || value?.startsWith('workspace:') ? value : 'default';
