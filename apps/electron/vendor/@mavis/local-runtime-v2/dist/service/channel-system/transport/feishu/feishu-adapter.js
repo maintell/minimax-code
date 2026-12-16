@@ -1,14 +1,27 @@
 import { prepareChannelOutboundMessage } from '../../delivery/outbound-message.js';
 import { feishuClientId, } from './feishu-store.js';
 import { feishuMessageSnapshotToQuotedMessage, parseLocalFeishuEvent } from './feishu-events.js';
-import { buildQuestionnaireCard, buildReplyCard, unwrapMaybeEncryptedFeishuEvent, } from './cards/feishu-card.js';
+import { unwrapMaybeEncryptedFeishuEvent } from './cards/feishu-card.js';
+import { resolveFeishuCardBotName } from './cards/feishu-card-header.js';
+import { ImQuestionnaireAnswerEntryRegistry } from '../../interaction/questionnaire-answer-entry.js';
+import { restoreFeishuQuestionnaireAnswerEntry } from './cards/feishu-questionnaire-recovery.js';
 import { buildPermissionCard, extractPermissionActionValue, } from './cards/feishu-permission-card.js';
-import { FeishuSender, } from './outbound/feishu-sender.js';
+import { FeishuSender } from './outbound/feishu-sender.js';
 import { enrichFeishuSenderName } from './outbound/feishu-sender-name.js';
-import { makeFeishuWsAttachmentDownloader, removeAckReaction, startFeishuEventDispatcher, } from './feishu-ws.js';
-import { errorMessage, isUsableFeishuBinding, normalizeMode, pickString, } from './feishu-adapter-utils.js';
+import { buildFeishuReplyDeliveryDeps, buildFeishuReplyDeliveryInput, deliverFeishuReply, resolveFeishuThreadReply, settleUnansweredFeishuCard, } from './outbound/feishu-reply-delivery.js';
+import { markFeishuReactionExecuting, } from './outbound/feishu-reactions.js';
+import { makeFeishuWsAttachmentDownloader, startFeishuEventDispatcher, } from './feishu-ws.js';
+import { errorMessage, isUsableFeishuBinding, sameWsCredentials, validateFeishuBindCredentials, pickString, } from './feishu-adapter-utils.js';
+import { applyFeishuQuestionnaireState, } from './cards/feishu-questionnaire-state.js';
 import { imLogger as logger } from '@mavis/shared/local-runtime-logging/im-logger';
-import { buildFeishuSdkLoggerBridge, } from './feishu-sdk-logger.js';
+import { buildFeishuSdkLoggerBridge, clearFeishuWsError, describeFeishuWsStatus, transitionFeishuWsStatus, } from './feishu-sdk-logger.js';
+import { summarizeFeishuSdkMessage } from './feishu-sdk-message-summary.js';
+/**
+ * Numeric value of the SDK's `LoggerLevel.debug` (SDK 1.60.0 enum:
+ * fatal=0 … info=3, debug=4, trace=5). Fallback for an SDK build that does
+ * not export the enum.
+ */
+const FEISHU_SDK_LOGGER_LEVEL_DEBUG = 4;
 /**
  * Concrete adapter instance bound to a single agentName. Re-bind through
  * the store rotates credentials in-place; the cached sender + WS client are
@@ -17,27 +30,42 @@ import { buildFeishuSdkLoggerBridge, } from './feishu-sdk-logger.js';
 export class FeishuPlatformAdapter {
     platform = 'feishu';
     clientName;
+    cardBotName;
     store;
     agentName;
     defaultAgentName;
     senderOptions;
     wsClientFactory;
     onQuestionnaireRendered;
+    questionnaireInteraction;
     onPermissionRendered;
     onBindingChanged;
     pendingThinkingStore;
     pendingReactionStore;
-    botName;
+    resolvePatchReminderEnabled;
     wsAttachmentDownloader;
     attachmentDownloader;
     sender;
     senderForCredentials;
     wsClient;
+    wsForCredentials;
+    wsClientPromise;
+    wsGeneration = 0;
     /** Last detached WS close; observable for tests/drain, never awaited inline. */
     wsClosePromise;
-    /** Live WS transport state — see {@link FeishuWsStatusInfo}. */
-    wsStatus = 'idle';
-    wsLastError;
+    /**
+     * Live WS transport state — see {@link FeishuWsStatusInfo}. One mutable
+     * object shared with the SDK logger bridge so SDK-signalled transitions
+     * (handshake success / failure, drops) land where `getWsStatus` reads.
+     * Status writes go through {@link transitionWs} only.
+     */
+    ws = { status: 'idle' };
+    /**
+     * `retire()` of each SDK logger bridge, keyed by the client it logs for,
+     * so teardown detaches exactly the client it closes. Only the default
+     * factory registers here; injected factories bring no bridge.
+     */
+    wsBridgeRetirers = new WeakMap();
     constructor(input, options = {}) {
         this.store = input.store;
         this.agentName = input.agentName.trim() || 'mavis';
@@ -49,11 +77,17 @@ export class FeishuPlatformAdapter {
         // exactOptionalPropertyTypes-friendly: only assign what was provided.
         this.attachmentDownloader = options.attachmentDownloader;
         this.onQuestionnaireRendered = options.onQuestionnaireRendered;
+        this.questionnaireInteraction = options.questionnaireInteraction;
         this.onPermissionRendered = options.onPermissionRendered;
         this.onBindingChanged = options.onBindingChanged;
         this.pendingThinkingStore = options.pendingThinkingStore;
         this.pendingReactionStore = options.pendingReactionStore;
-        this.botName = options.botName;
+        this.resolvePatchReminderEnabled = options.resolvePatchReminderEnabled;
+        this.cardBotName = resolveFeishuCardBotName({
+            botName: options.botName,
+            agentName: this.agentName,
+            clientName: this.clientName,
+        });
         this.wsAttachmentDownloader = options.wsAttachmentDownloader;
     }
     /**
@@ -69,62 +103,35 @@ export class FeishuPlatformAdapter {
     async createDefaultWsClient(factoryInput) {
         const sdkSpecifier = '@larksuiteoapi/node-sdk';
         const sdk = (await import(sdkSpecifier));
-        const sdkLogger = buildFeishuSdkLoggerBridge({
+        // Debug, not the SDK default `info`: the SDK filters by level BEFORE
+        // calling our logger, and the handshake verdicts (`ws connect success`,
+        // `reconnect success`, `client closed`) are debug lines — at `info` the
+        // bridge never sees a connection come up. Trace (ping/pong) stays off.
+        const sdkDebugLevel = sdk.LoggerLevel?.debug;
+        const loggerLevel = sdkDebugLevel ?? FEISHU_SDK_LOGGER_LEVEL_DEBUG;
+        logger.info({
             agentName: this.agentName,
-            getStatus: () => this.wsStatus,
-            setStatus: (next, err) => {
-                this.wsStatus = next;
-                if (err !== undefined)
-                    this.wsLastError = err;
-            },
-        });
-        return new sdk.WSClient({
+            platform: 'feishu',
+            sdkLoggerLevel: loggerLevel,
+            // `fallback` means the SDK build did not export `LoggerLevel`; the
+            // numeric value then comes from FEISHU_SDK_LOGGER_LEVEL_DEBUG.
+            sdkLoggerLevelSource: sdkDebugLevel === undefined ? 'fallback' : 'sdk',
+        }, 'Feishu WS SDK client constructing');
+        const sdkBridge = buildFeishuSdkLoggerBridge({ agentName: this.agentName, state: this.ws });
+        const client = new sdk.WSClient({
             appId: factoryInput.appId,
             appSecret: factoryInput.appSecret,
             ...(factoryInput.domain ? { domain: factoryInput.domain } : {}),
-            logger: sdkLogger,
+            logger: sdkBridge.logger,
+            loggerLevel,
         });
-    }
-    /** Credential + mode gates for bind(); mock mode is rejected outright. */
-    validateBindCredentials(credentials) {
-        const appId = pickString(credentials, ['appId', 'app_id']);
-        const appSecret = pickString(credentials, ['appSecret', 'app_secret']);
-        if (!appId || !appSecret) {
-            return {
-                error: {
-                    ok: false,
-                    clientName: this.clientName,
-                    error: 'appId and appSecret are required',
-                    code: 'VALIDATION_ERROR',
-                },
-            };
-        }
-        const requestedMode = pickString(credentials, ['mode'])?.toLowerCase();
-        if (requestedMode === 'mock') {
-            return {
-                error: {
-                    ok: false,
-                    clientName: this.clientName,
-                    error: 'mock channel mode is not supported',
-                    code: 'CHANNEL_MOCK_MODE_UNSUPPORTED',
-                },
-            };
-        }
-        if (requestedMode && !['webhook', 'websocket', 'ws'].includes(requestedMode)) {
-            return {
-                error: {
-                    ok: false,
-                    clientName: this.clientName,
-                    error: 'unsupported channel mode',
-                    code: 'VALIDATION_ERROR',
-                },
-            };
-        }
-        return { appId, appSecret, mode: normalizeMode(requestedMode) };
+        // One bridge per client: `invalidateTransport` retires it before close().
+        this.wsBridgeRetirers.set(client, sdkBridge.retire);
+        return client;
     }
     async bind(input) {
         const credentials = input.credentials ?? {};
-        const validated = this.validateBindCredentials(credentials);
+        const validated = validateFeishuBindCredentials(credentials, this.clientName);
         if ('error' in validated)
             return validated.error;
         const { appId, appSecret, mode } = validated;
@@ -277,33 +284,15 @@ export class FeishuPlatformAdapter {
         }
     }
     /**
-     * Compute the thread-reply option for an outbound send. When the ctx lives
-     * inside a Feishu thread/topic (`ctx.threadId` set) AND we hold a concrete
-     * anchor message ID inside that thread, the send is routed through the
-     * `reply` endpoint (`reply_in_thread`). The anchor prefers the triggering
-     * message ID; falls back to the pending thinking card's inbound message ID.
-     * No threadId / no anchor → `undefined` (top-level send, unchanged).
-     * Shared by {@link sendMessage} and {@link renderPermission} so permission
-     * cards route exactly like normal replies.
-     */
-    resolveThreadReply(ctx) {
-        const threadAnchorId = ctx.sourceMessageId ?? this.pendingThinkingStore?.get(ctx.chatId)?.inboundMessageId;
-        return ctx.threadId && threadAnchorId ? { replyToMessageId: threadAnchorId } : undefined;
-    }
-    /**
-     * Send an outbound message. The three message parts (`text` / `media` /
-     * `questionnaire`) are additive per the contract:
-     *   - `questionnaire` present → interactive card first
-     *   - then per-media uploads (best-effort: one failure does not block
-     *     the others, but the overall result reports the FIRST error so the
-     *     caller's retry policy still kicks in)
-     *   - then plain text (if non-empty)
+     * Send an outbound message through the shared Feishu delivery, so this
+     * adapter and `LocalFeishuChannelClient` quote the inbound message, patch
+     * only that message's placeholder card and settle its ack reaction
+     * identically.
      *
      * Returns the platform message id of the LAST successful send, or
      * `'error'` status with the first failure surfaced.
      */
     async sendMessage(input) {
-        const executionFailure = Boolean(input.error);
         const outbound = prepareChannelOutboundMessage(input);
         const record = await this.store.get(this.agentName);
         if (!isUsableFeishuBinding(record)) {
@@ -313,150 +302,80 @@ export class FeishuPlatformAdapter {
                 error: 'feishu binding is not configured',
             };
         }
-        const sender = this.ensureSender(record);
-        const chatId = outbound.ctx.chatId;
-        // Thread-aware reply: when the inbound message lived inside a Feishu
-        // thread/topic (`ctx.threadId` set), route every outbound send through the
-        // `reply` endpoint anchored on a message ID inside that thread, so the
-        // reply lands in the thread instead of the top-level conversation.
-        const thread = this.resolveThreadReply(outbound.ctx);
-        // Inbound message id whose 👀 `OnIt` ack reaction should be revoked once
-        // the reply is delivered. MUST be resolved before the questionnaire path
-        // below deletes the pending thinking card (its `inboundMessageId` is the
-        // fallback when the ctx carries no `sourceMessageId`).
-        const ackInboundMessageId = outbound.ctx.sourceMessageId ?? this.pendingThinkingStore?.get(chatId)?.inboundMessageId;
-        const revokeAckReaction = () => removeAckReaction({
-            store: this.pendingReactionStore,
-            inboundMessageId: ackInboundMessageId,
-            remove: (m, r) => sender.removeReaction(m, r),
-        });
-        const state = { lastId: '' };
-        if (outbound.questionnaire) {
-            await this.sendQuestionnairePart({
-                questionnaire: outbound.questionnaire,
-                sender,
-                chatId,
-                thread,
-                revokeAckReaction,
-                state,
-            });
+        const result = await deliverFeishuReply(buildFeishuReplyDeliveryDeps({
+            sender: this.ensureSender(record),
+            clientName: this.clientName,
+            botName: this.cardBotName,
+            ...(this.pendingThinkingStore ? { pendingThinkingStore: this.pendingThinkingStore } : {}),
+            ...(this.pendingReactionStore ? { pendingReactionStore: this.pendingReactionStore } : {}),
+            resolvePatchReminderEnabled: this.resolvePatchReminderEnabled,
+            ...(this.onQuestionnaireRendered
+                ? { onQuestionnaireRendered: this.onQuestionnaireRendered }
+                : {}),
+        }), buildFeishuReplyDeliveryInput(outbound));
+        if (result.firstError) {
+            return { id: result.lastMessageId, status: 'error', error: result.firstError };
         }
-        await this.sendMediaParts(outbound, sender, thread, state);
-        // Feishu Card 2.0 form already carries the question text inside the card.
-        // Avoid double-posting a tail text when a questionnaire is rendered —
-        // historical behaviour (`feat/im-genui-full-mr`) was card-only.
-        if (outbound.text.trim() && !outbound.questionnaire) {
-            await this.sendReplyCardPart({
-                text: outbound.text,
-                executionFailure,
-                sender,
-                chatId,
-                thread,
-                revokeAckReaction,
-                state,
-            });
-        }
-        if (state.firstError) {
-            return {
-                id: state.lastId,
-                status: 'error',
-                error: state.firstError,
-            };
-        }
-        return { id: state.lastId, status: 'sent' };
+        return { id: result.lastMessageId, status: 'sent' };
     }
     /**
-     * Questionnaire bubble: consume any pending "🤔 思考中…" grey card by
-     * patching it into the questionnaire card so the chat stays at one bubble
-     * per turn; fall back to a fresh card.
+     * A queued message started executing: its `OneSecond` reaction goes back to
+     * `OnIt`. An entry still on `OnIt` only records that the turn started, which
+     * is what stops a late queued notice from downgrading it again.
+     *
+     * Best-effort like every reaction transition: a failure is logged and never
+     * surfaces to the turn.
      */
-    async sendQuestionnairePart(part) {
-        const { questionnaire, sender, chatId, thread, state } = part;
+    async notifyTurnStart(ctx) {
+        const inboundMessageId = ctx.sourceMessageId?.trim();
+        if (!inboundMessageId || !this.pendingReactionStore?.has(inboundMessageId))
+            return;
         try {
-            const card = buildQuestionnaireCard(questionnaire);
-            const pendingThinking = this.pendingThinkingStore?.get(chatId);
-            let messageId;
-            if (pendingThinking) {
-                this.pendingThinkingStore?.delete(chatId);
-                try {
-                    await sender.patchCard(pendingThinking.messageId, card);
-                    messageId = pendingThinking.messageId;
-                }
-                catch {
-                    /* patch failed — fall through to fresh card send */
-                }
-            }
-            if (!messageId) {
-                const result = await sender.sendCard(chatId, card, 'chat_id', thread);
-                messageId = result?.messageId;
-            }
-            if (messageId) {
-                state.lastId = messageId;
-                this.onQuestionnaireRendered?.({ chatId, request: questionnaire, messageId });
-                // Questionnaire delivered — revoke the 👀 inbound ack reaction.
-                await part.revokeAckReaction();
-            }
+            const record = await this.store.get(this.agentName);
+            if (!isUsableFeishuBinding(record))
+                return;
+            const sender = this.ensureSender(record);
+            await markFeishuReactionExecuting({
+                store: this.pendingReactionStore,
+                inboundMessageId,
+                add: (messageId, emojiType) => sender.addReaction(messageId, emojiType),
+                remove: (messageId, reactionId) => sender.removeReaction(messageId, reactionId),
+            });
         }
         catch (err) {
-            state.firstError ??= errorMessage(err);
-        }
-    }
-    /** Media refs are sent in order; each failure records the first error only. */
-    async sendMediaParts(outbound, sender, thread, state) {
-        for (const ref of outbound.media ?? []) {
-            try {
-                const result = await sender.sendMedia(outbound.ctx.chatId, ref, 'chat_id', thread);
-                if (result?.messageId)
-                    state.lastId = result.messageId;
-            }
-            catch (err) {
-                state.firstError ??= errorMessage(err);
-            }
+            logger.warn({ clientName: this.clientName, inboundMessageId, err: errorMessage(err) }, 'Feishu turn-start reaction update failed');
         }
     }
     /**
-     * Tail reply: wrap the text in a Card 2.0 "回复" card (green header,
-     * `chat_outlined` icon, `回复` tag) to match the historical
-     * `feat/im-genui-full-mr` style. Plain `msg_type: text` would show as a
-     * bare text bubble — inconsistent with how Ask user / media render. On an
-     * execution failure the pending thinking card is patched in place first so
-     * the failure replaces the grey bubble.
+     * This inbound message gets no reply of its own — its Turn ended without
+     * output, it never became a Turn, or it was consumed as an answer. Rewrite
+     * its "🤔 思考中…" card into the terminal card and drop the store entry;
+     * `kind` picks the wording ("已结束，本轮没有回复内容" vs "✅ 已收到你的回答").
+     *
+     * A no-op once a reply or a notice already consumed the card, which is what
+     * keeps it from racing a delivery that is still to come. Best-effort like
+     * every other placeholder transition.
      */
-    async sendReplyCardPart(part) {
-        const { sender, chatId, thread, state } = part;
+    async settleUnansweredInbound(ctx, kind = 'unanswered') {
+        const store = this.pendingThinkingStore;
+        const inboundMessageId = ctx.sourceMessageId?.trim();
+        if (!store || !inboundMessageId)
+            return;
+        if (!store.getCard(this.clientName, inboundMessageId))
+            return;
         try {
-            const replyCard = buildReplyCard(part.text);
-            let patchedFailureReply = false;
-            if (part.executionFailure) {
-                patchedFailureReply = await this.patchFailureIntoThinkingCard(sender, chatId, replyCard, state);
-            }
-            if (!patchedFailureReply) {
-                const result = await sender.sendCard(chatId, replyCard, 'chat_id', thread);
-                if (result?.messageId)
-                    state.lastId = result.messageId;
-            }
-            // Reply card delivered — revoke the 👀 inbound ack reaction.
-            await part.revokeAckReaction();
+            const record = await this.store.get(this.agentName);
+            if (!isUsableFeishuBinding(record))
+                return;
+            await settleUnansweredFeishuCard({
+                sender: this.ensureSender(record),
+                clientName: this.clientName,
+                botName: this.cardBotName,
+                pendingThinkingStore: store,
+            }, ctx, kind);
         }
         catch (err) {
-            state.firstError ??= errorMessage(err);
-        }
-    }
-    /** PATCH the failure reply over the grey card; expired cards fall through. */
-    async patchFailureIntoThinkingCard(sender, chatId, replyCard, state) {
-        const pendingThinking = this.pendingThinkingStore?.get(chatId);
-        if (!pendingThinking)
-            return false;
-        this.pendingThinkingStore?.delete(chatId);
-        try {
-            await sender.patchCard(pendingThinking.messageId, replyCard);
-            state.lastId = pendingThinking.messageId;
-            return true;
-        }
-        catch {
-            // The pre-existing card may have expired. Fall through to a
-            // thread-aware fresh reply so the failure remains visible.
-            return false;
+            logger.warn({ clientName: this.clientName, inboundMessageId, err: errorMessage(err) }, 'Feishu unanswered inbound settle failed');
         }
     }
     async resolveQuotedMessageForEnvelope(envelope, record) {
@@ -560,11 +479,48 @@ export class FeishuPlatformAdapter {
     setWsAttachmentDownloader(downloader) {
         this.wsAttachmentDownloader = downloader;
     }
+    /**
+     * Project a committed `questionnaire.state` onto a rendered card. Narrow by
+     * contract (requestId + state, no chat target) and best-effort; the projection
+     * itself lives in `feishu-questionnaire-interaction.ts`.
+     */
+    async applyQuestionnaireState(input) {
+        await applyFeishuQuestionnaireState({
+            interaction: this.questionnaireInteraction,
+            requestId: input.requestId,
+            state: input.state,
+            ...(input.answeredAutomatically !== undefined
+                ? { answeredAutomatically: input.answeredAutomatically }
+                : {}),
+            ...(input.dismissReason !== undefined ? { dismissReason: input.dismissReason } : {}),
+            // Identify this bot: every registered Feishu adapter receives every
+            // state event while the pending map is shared, so a card rendered by
+            // another client must be left completely alone instead of burning a
+            // PATCH that can only fail and then deleting its pending entry.
+            clientName: this.clientName,
+            botName: this.cardBotName,
+            patchCard: (messageId, card) => this.patchCard(messageId, card),
+        });
+    }
     async patchCard(messageId, card) {
         const record = await this.store.get(this.agentName);
         if (!isUsableFeishuBinding(record))
             throw new Error('feishu patchCard: not bound');
         await this.ensureSender(record).patchCard(messageId, card);
+    }
+    /**
+     * Restart recovery: rebuild the pending for a card this chat already has on
+     * screen, WITHOUT sending or editing anything. The rebuild itself lives in
+     * `cards/feishu-questionnaire-recovery.ts`; this only supplies the
+     * composition-owned interaction it writes into.
+     */
+    async restoreQuestionnaireAnswerEntry(input) {
+        await restoreFeishuQuestionnaireAnswerEntry({
+            interaction: this.questionnaireInteraction,
+            clientName: this.clientName,
+            ctx: input.ctx,
+            request: input.request,
+        });
     }
     /**
      * Render a pending permission ask into the bound Feishu conversation as an
@@ -594,15 +550,24 @@ export class FeishuPlatformAdapter {
         if (!chatId)
             return {};
         try {
-            const card = buildPermissionCard(input.renderable, this.botName);
+            const card = buildPermissionCard(input.renderable, this.cardBotName);
             // Thread-aware delivery: same anchor resolution as `sendMessage`, so a
             // thread-originated ask renders its card inside the thread instead of
             // the top-level conversation. Non-thread ctx → undefined → unchanged.
-            const thread = this.resolveThreadReply(input.ctx);
+            const thread = resolveFeishuThreadReply({
+                ctx: input.ctx,
+                clientName: this.clientName,
+                pendingThinkingStore: this.pendingThinkingStore,
+            });
             const result = await this.ensureSender(record).sendCard(chatId, card, 'chat_id', thread);
             const messageId = result?.messageId;
             if (messageId) {
-                this.onPermissionRendered?.({ chatId, renderable: input.renderable, messageId });
+                this.onPermissionRendered?.({
+                    chatId,
+                    chatType: input.ctx.chatType,
+                    renderable: input.renderable,
+                    messageId,
+                });
                 return { outboundMessageId: messageId };
             }
         }
@@ -632,47 +597,78 @@ export class FeishuPlatformAdapter {
             return null;
         return { behavior: value.behavior };
     }
+    /**
+     * Start (or restart) the Feishu long connection for this agent.
+     *
+     * Resolves `true` once the SDK client was DISPATCHED — not when the
+     * handshake succeeded: SDK 1.60.0 `WSClient.start()` fires its connect
+     * without awaiting it. Callers (`composition/channel-apis.ts`,
+     * `restore-platforms.ts` `wsSucceeded`) count dispatches with it; the
+     * handshake outcome is tracked in {@link getWsStatus}. `false` means the
+     * start was skipped (binding unusable / factory disabled); a throw means
+     * dispatch itself failed.
+     */
     async startWebSocket(input) {
         // Track the live transport state so status APIs stop echoing only the
         // persisted `connected: true` (which is bind-time, not transport-time).
-        const prevStatus = this.wsStatus;
-        this.wsStatus = 'connecting';
-        this.wsLastError = undefined;
+        const attempt = { generation: this.wsGeneration };
+        const prevStatus = this.ws.status;
         logger.info({ agentName: this.agentName, platform: 'feishu', prevStatus }, 'Feishu WS start attempt');
+        // A new attempt starts clean so an error from a previous attempt is
+        // never reported as the cause of this one.
+        clearFeishuWsError(this.ws);
+        this.transitionWs('connecting', 'start_requested');
         const record = await this.readStartableWsRecord();
-        if (!record)
+        if (!record || attempt.generation !== this.wsGeneration)
             return false;
+        const source = { clientName: this.clientName, appId: record.appId };
         const sender = this.ensureSender(record);
         try {
-            this.wsClient = await startFeishuEventDispatcher({
+            const startedClient = await startFeishuEventDispatcher({
                 record,
-                clientFactory: () => this.ensureWsClient(record),
-                normalizeInbound: (data) => this.normalizeInbound({ clientName: this.clientName, raw: data }),
+                clientFactory: () => this.ensureWsClient(record, attempt),
+                normalizeInbound: async (data) => {
+                    const envelope = await this.normalizeInbound({ clientName: this.clientName, raw: data });
+                    return { ...envelope, ctx: { ...envelope.ctx, feishuWsSource: source } };
+                },
                 dispatchInbound: input.dispatchInbound,
                 ...(input.preflightInbound ? { preflightInbound: input.preflightInbound } : {}),
                 sender,
                 ...(this.pendingThinkingStore ? { pendingThinkingStore: this.pendingThinkingStore } : {}),
                 ...(this.pendingReactionStore ? { pendingReactionStore: this.pendingReactionStore } : {}),
-                ...(this.botName ? { botName: this.botName } : {}),
+                botName: this.cardBotName,
                 ...(this.wsAttachmentDownloader
                     ? { attachmentDownloader: this.wsAttachmentDownloader }
                     : {}),
-                ...(input.onCardAction ? { onCardAction: input.onCardAction } : {}),
+                onCardAction: (data) => input.onCardAction?.(data, source),
             });
+            if (this.wsClient !== startedClient) {
+                this.wsBridgeRetirers.get(startedClient)?.();
+                await this.closeWsQuietly(startedClient);
+                return false;
+            }
         }
         catch (err) {
             // Record the failure for `getWsStatus` and re-throw — callers own the
             // error logging (host-channels `startFeishuWs` / `onBindingChanged`).
-            this.recordWsStartFailure(err);
+            this.recordWsStartFailure(err, attempt.generation);
             throw err;
         }
-        this.wsStatus = 'connected';
-        logger.info({ agentName: this.agentName, platform: 'feishu' }, 'Feishu WS connected');
+        // No status write here on purpose: the SDK logger bridge owns the verdict
+        // (`ws connect success` → connected, `connect failed` → error). If it
+        // already arrived we keep it; otherwise the status stays `connecting`
+        // (or whatever a concurrent teardown set) until the SDK reports.
+        logger.info({ agentName: this.agentName, platform: 'feishu', status: this.ws.status }, 'Feishu WS start dispatched');
         return true;
     }
-    recordWsStartFailure(err) {
-        this.wsStatus = 'error';
-        this.wsLastError = errorMessage(err);
+    recordWsStartFailure(err, generation) {
+        if (generation !== this.wsGeneration)
+            return;
+        // Raw text for the status API, safe summary for logs / UI — written
+        // together, like every other error write.
+        this.ws.lastError = errorMessage(err);
+        this.ws.lastErrorSummary = summarizeFeishuSdkMessage([err]);
+        this.transitionWs('error', 'start_threw');
         const code = err && typeof err === 'object' ? err.code : undefined;
         logger.error({
             agentName: this.agentName,
@@ -686,10 +682,11 @@ export class FeishuPlatformAdapter {
      * {@link FeishuWsStatusInfo} for the state semantics.
      */
     getWsStatus() {
-        return {
-            status: this.wsStatus,
-            ...(this.wsLastError ? { lastError: this.wsLastError } : {}),
-        };
+        return describeFeishuWsStatus(this.ws);
+    }
+    /** Single write path for the WS status: every change is logged with a fixed reason. */
+    transitionWs(next, reason) {
+        transitionFeishuWsStatus({ state: this.ws, agentName: this.agentName, next, reason });
     }
     /**
      * Tear down cached sender + WS client. Safe to call when nothing is
@@ -698,6 +695,9 @@ export class FeishuPlatformAdapter {
      * credentials.
      */
     invalidateTransport() {
+        this.wsGeneration += 1;
+        this.wsForCredentials = undefined;
+        this.wsClientPromise = undefined;
         if (this.sender) {
             this.sender.invalidateToken();
         }
@@ -705,19 +705,26 @@ export class FeishuPlatformAdapter {
         this.senderForCredentials = undefined;
         const ws = this.wsClient;
         this.wsClient = undefined;
-        // Mark this teardown as intentional. When the SDK's `client closed`
-        // log fires shortly after, an operator grepping the log can tell it
-        // was caused by our side (this line) rather than a server-initiated
-        // drop (SDK closed with no adapter teardown log preceding it).
+        const retireSdkBridge = ws ? this.wsBridgeRetirers.get(ws) : undefined;
+        // Mark this teardown as intentional. The SDK's own line for it follows
+        // as `client_closed_manually` tagged `stale: true`, which tells it apart
+        // from a server-side drop (`client_closed`, untagged). `hasSdkBridge` is
+        // false for injected factories (no bridge) or when no client existed.
         logger.info({
             clientName: this.clientName,
             agentName: this.agentName,
             hadWsClient: Boolean(ws),
-            prevStatus: this.wsStatus,
+            hasSdkBridge: Boolean(retireSdkBridge),
+            prevStatus: this.ws.status,
             reason: 'adapter-invalidate',
         }, 'Feishu WS transport teardown (intentional)');
-        this.wsStatus = 'idle';
-        this.wsLastError = undefined;
+        // Retire the client's SDK logger bridge BEFORE close(): whatever the SDK
+        // still reports for this client afterwards — its own close line, or a
+        // first connect close() cannot cancel (see the bridge handle's `retire`)
+        // — is logged tagged `stale: true` and can no longer write `this.ws`.
+        retireSdkBridge?.();
+        clearFeishuWsError(this.ws);
+        this.transitionWs('idle', 'adapter_teardown');
         if (ws && typeof ws.close === 'function') {
             // Detached on purpose: teardown must not block the caller on socket IO.
             // The promise is kept on the instance so tests (and a future drain
@@ -749,12 +756,12 @@ export class FeishuPlatformAdapter {
                 hasAppId: Boolean(record?.appId),
                 hasAppSecret: Boolean(record?.appSecret),
             }, 'Feishu WS start skipped: binding is not usable');
-            this.wsStatus = 'idle';
+            this.transitionWs('idle', 'start_skipped');
             return undefined;
         }
         if (this.wsClientFactory === false) {
             logger.info({ agentName: this.agentName, platform: 'feishu' }, 'Feishu WS start skipped: factory disabled');
-            this.wsStatus = 'idle';
+            this.transitionWs('idle', 'start_skipped');
             return undefined;
         }
         return record;
@@ -776,19 +783,53 @@ export class FeishuPlatformAdapter {
         this.senderForCredentials = { appId: record.appId, appSecret: record.appSecret };
         return this.sender;
     }
-    async ensureWsClient(record) {
-        if (!isUsableFeishuBinding(record)) {
-            throw new Error('feishu binding is not configured');
+    async ensureWsClient(record, attempt) {
+        if (!isUsableFeishuBinding(record) || this.wsClientFactory === false) {
+            throw new Error('feishu WS binding is unavailable');
         }
+        const current = await this.store.get(this.agentName);
+        if (!sameWsCredentials(current, record) ||
+            (attempt && attempt.generation !== this.wsGeneration)) {
+            throw new Error('feishu WS binding changed before client creation');
+        }
+        this.prepareWsCredentials(record, attempt);
         if (this.wsClient)
             return this.wsClient;
-        if (this.wsClientFactory === false) {
-            throw new Error('feishu WS client factory is disabled');
+        if (this.wsClientPromise)
+            return this.wsClientPromise;
+        const pending = this.createCredentialBoundWsClient(record, this.wsGeneration, this.wsClientFactory);
+        this.wsClientPromise = pending;
+        try {
+            return await pending;
         }
-        const client = await this.wsClientFactory({
-            appId: record.appId,
-            appSecret: record.appSecret,
-        });
+        finally {
+            if (this.wsClientPromise === pending)
+                this.wsClientPromise = undefined;
+        }
+    }
+    /** Select the credential epoch without resetting a first connection's pending status. */
+    prepareWsCredentials(record, attempt) {
+        if (sameWsCredentials(this.wsForCredentials, record))
+            return;
+        if (this.wsForCredentials) {
+            this.invalidateTransport();
+            if (attempt) {
+                attempt.generation = this.wsGeneration;
+                this.transitionWs('connecting', 'start_requested');
+            }
+        }
+        this.wsForCredentials = { appId: record.appId, appSecret: record.appSecret };
+    }
+    async createCredentialBoundWsClient(record, generation, factory) {
+        const client = await factory({ appId: record.appId, appSecret: record.appSecret });
+        const current = await this.store.get(this.agentName);
+        if (generation !== this.wsGeneration ||
+            !isUsableFeishuBinding(current) ||
+            !sameWsCredentials(current, record)) {
+            this.wsBridgeRetirers.get(client)?.();
+            await this.closeWsQuietly(client);
+            throw new Error('feishu WS binding changed during client creation');
+        }
         this.wsClient = client;
         return client;
     }

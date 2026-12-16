@@ -1,6 +1,6 @@
 import { createRunawayGuard, } from '@mavis/runaway-guard';
 // Keep the existing adapter API stable for hosts and offline Bench consumers.
-export { replayRunawayGuardTrajectory, } from '@mavis/runaway-guard';
+export { createProductionRunawayGuardToolPolicies, replayRunawayGuardTrajectory, } from '@mavis/runaway-guard';
 /** Observation-only adapter over the same Turn-local domain detector. */
 export function runawayGuardShadowExtension(options = {}) {
     return createRunawayGuardExtension(options);

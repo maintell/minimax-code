@@ -1,6 +1,6 @@
 import type { RuntimeTool } from '@mavis/agent-core/tools';
 
-import { MatrixWebSearchToolDef } from '../cloud/matrix-tools/tool-defs.js';
+import { SPACE_REMOTE_WRITE_TOOL_NAMES } from '../space/tool-names.js';
 import { isCanonicalSubagentRole } from './subagent-roles.js';
 
 /**
@@ -10,6 +10,7 @@ import { isCanonicalSubagentRole } from './subagent-roles.js';
 export const DELEGATION_TOOL_NAMES: ReadonlySet<string> = new Set(['task', 'task_append']);
 const READ_ONLY_CANONICAL_BLOCKED_TOOL_NAMES = new Set([
   'write',
+  'ppt_preview',
   'edit',
   'website_deploy',
   'todowrite',
@@ -18,11 +19,14 @@ const READ_ONLY_CANONICAL_BLOCKED_TOOL_NAMES = new Set([
   'memory',
   'ask_user',
   'request_feature_enable',
+  'request_plugin',
+  // Explore and Verifier may read Space but never change it.
+  ...SPACE_REMOTE_WRITE_TOOL_NAMES,
 ]);
 
-/** Computer-use tools share the desktop_* namespace across native and MCP paths. */
+/** Computer-use tools share the computer_* namespace across native and MCP paths. */
 export function isComputerUseRuntimeToolName(name: string): boolean {
-  return name.startsWith('desktop_');
+  return name.startsWith('computer_');
 }
 
 /**
@@ -47,28 +51,6 @@ export function filterCanonicalNativeToolCeiling<T extends RuntimeTool>(
       !isComputerUseRuntimeToolName(tool.def.name) &&
       (canonicalRole !== 'explore' ||
         !['task_query', 'task_output', 'task_stop'].includes(tool.def.name)),
-  );
-}
-
-/**
- * Apply the canonical builtin role MCP ceiling to source-tagged entries.
- * Explore and Verifier retain only Matrix web search; Worker and custom or
- * untrusted agents retain the configured entry set.
- */
-export function filterCanonicalBuiltinMcpEntries<
-  T extends { readonly source: string; readonly tool: RuntimeTool },
->(entries: readonly T[], canonicalRole?: string, builtinAgent?: boolean): T[] {
-  if (
-    builtinAgent !== true ||
-    canonicalRole === undefined ||
-    !isCanonicalSubagentRole(canonicalRole) ||
-    (canonicalRole !== 'explore' && canonicalRole !== 'verifier')
-  ) {
-    return [...entries];
-  }
-  return entries.filter(
-    (entry) =>
-      entry.source === 'builtin-matrix' && entry.tool.def.name === MatrixWebSearchToolDef.name,
   );
 }
 

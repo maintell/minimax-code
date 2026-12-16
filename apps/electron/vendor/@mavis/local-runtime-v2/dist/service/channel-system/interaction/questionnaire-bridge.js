@@ -1,3 +1,4 @@
+import { imLogger as logger } from '@mavis/shared/local-runtime-logging/im-logger';
 /**
  * Bridge instance. Stateless apart from the injected hooks — safe to share
  * across all platform adapters and all clientNames.
@@ -84,6 +85,15 @@ export function toRenderableQuestionnaire(questionnaire) {
     return {
         requestId: questionnaire.id,
         ...(questionnaire.title ? { title: questionnaire.title } : {}),
+        // AskUser v2 display + IM-ordering fields. `createdAt` is what decides
+        // which questionnaire may be answered from IM, so it must survive the
+        // projection; the rest are static statements the transports render.
+        ...(typeof questionnaire.createdAt === 'number' ? { createdAt: questionnaire.createdAt } : {}),
+        ...(questionnaire.responseMode ? { responseMode: questionnaire.responseMode } : {}),
+        ...(typeof questionnaire.expiresAt === 'number' ? { expiresAt: questionnaire.expiresAt } : {}),
+        ...(typeof questionnaire.syncWaiting === 'boolean'
+            ? { syncWaiting: questionnaire.syncWaiting }
+            : {}),
         steps: questionnaire.steps.map((step) => ({
             stepId: step.id,
             question: step.question,
@@ -94,6 +104,8 @@ export function toRenderableQuestionnaire(questionnaire) {
                 optionId: option.id,
                 label: option.label,
                 ...(option.description ? { description: option.description } : {}),
+                // Display-only marker; it never authorizes an automatic answer.
+                ...(option.recommended === true ? { recommended: true } : {}),
             })),
         })),
     };
@@ -130,6 +142,40 @@ export function decodeQuestionnaireOptionToken(value) {
     if (parsed.o !== null && typeof parsed.o !== 'string')
         return undefined;
     return { v: 1, r: parsed.r, s: parsed.s, o: parsed.o };
+}
+/**
+ * Project one committed `questionnaire.state` onto every adapter that rendered
+ * the request.
+ *
+ * Takes the adapter list rather than the bridge infra so the questionnaire
+ * projection stays a platform-agnostic concern; the composition supplies the
+ * live registry. Iterated at event time, so an adapter that binds later is
+ * covered without a second subscription. Best-effort: the questionnaire service
+ * stays authoritative, a failing adapter is logged and skipped, and nothing
+ * here can roll back a saved answer or re-inject one.
+ */
+export async function projectQuestionnaireStateToAdapters(adapters, facts) {
+    for (const adapter of adapters) {
+        if (!adapter.applyQuestionnaireState)
+            continue;
+        try {
+            const { requestId, state, answeredAutomatically, dismissReason } = facts;
+            await adapter.applyQuestionnaireState({
+                requestId,
+                state,
+                answeredAutomatically,
+                ...(dismissReason ? { dismissReason } : {}),
+            });
+        }
+        catch (err) {
+            logger.warn({
+                err,
+                requestId: facts.requestId,
+                platform: adapter.platform,
+                clientName: adapter.clientName,
+            }, 'Channel questionnaire state projection failed');
+        }
+    }
 }
 function parseTokenLike(value) {
     if (value && typeof value === 'object' && !Array.isArray(value)) {

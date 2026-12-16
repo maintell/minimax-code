@@ -6,14 +6,38 @@ interface FrozenAgentExecutionDefinitionBase {
   readonly systemPrompt: string;
   readonly promptSnapshot?: AgentPromptSnapshot;
   readonly capabilities: Readonly<{
-    /** Every expansion-capable bucket is an explicit captured upper bound. */
+    /**
+     * Captured upper bound for internal tools. A list without `mcp__*` names
+     * names no MCP or Plugin tool: those follow `mcpServers` / `disallowedTools` live.
+     */
     readonly tools: readonly string[];
     readonly disallowedTools?: readonly string[];
+    /**
+     * Always present (releases up to v3.1.4 require it). With `selectorVersion`
+     * 2 it is the Agent's own selector: `[]` = unrestricted, `[":none"]` = no
+     * MCP. Older snapshots recorded the servers ready at capture and keep that
+     * meaning (`[]` = no MCP). See README "Desktop Local Agent 定义".
+     */
     readonly mcpServers: readonly string[];
+    /**
+     * Skills ready at capture. Always present (older releases require it and
+     * read it as an upper bound); current releases never read it back.
+     */
     readonly skills: readonly string[];
+    /** Same as `skills`, for older releases only. */
     readonly extensionSkills: readonly string[];
+    /**
+     * The Agent's `skills` preload list. Older releases ignore it; a snapshot
+     * without it preloads none. See README "Desktop Local Agent 定义".
+     */
+    readonly preloadSkills?: readonly string[];
+    /** `2` on snapshots captured with the current selector rules; absent on older ones. */
+    readonly selectorVersion?: FrozenSelectorVersion;
   }>;
 }
+
+/** The only selector version written today; see README "Desktop Local Agent 定义". */
+type FrozenSelectorVersion = 2;
 
 /** V1 was written only for Task Sessions. Keep it decodable during the rollout. */
 export interface LegacyFrozenAgentExecutionDefinition extends FrozenAgentExecutionDefinitionBase {
@@ -31,6 +55,8 @@ export interface FrozenAgentExecutionDefinition extends FrozenAgentExecutionDefi
   readonly definitionVersion: 2;
   readonly exactOwnerName: string;
   readonly ownerInstanceId?: string;
+  /** Plugin identity for a Plugin subagent; `exactOwnerName` is its scoped name. */
+  readonly pluginSource?: FrozenPluginAgentSource;
   readonly model: Readonly<{
     readonly parameterSnapshot?: {
       readonly context: 'default' | 'selection' | 'legacy';
@@ -38,6 +64,12 @@ export interface FrozenAgentExecutionDefinition extends FrozenAgentExecutionDefi
     };
     readonly providerId: string;
     readonly modelId: string;
+    /**
+     * Why this model was chosen, when a rule chose it. Frozen with the
+     * definition so reopening the child Session never recomputes it.
+     */
+    readonly modelSource?: 'subagent_model_rule';
+    readonly modelRuleId?: string;
     readonly variant?: string;
     readonly thinking?: ConversationModelThinkingSelection;
     readonly contextWindow?: number;
@@ -48,6 +80,22 @@ export interface FrozenAgentExecutionDefinition extends FrozenAgentExecutionDefi
     readonly isDefaultWorkspace: boolean;
   }>;
 }
+
+export interface FrozenPluginAgentSource {
+  readonly kind: 'plugin';
+  readonly pluginName: string;
+  readonly format: 'minimax' | '\u0063\u006c\u0061\u0075\u0064\u0065';
+  readonly agentName: string;
+  readonly scopedName: string;
+  readonly packageDigest: string;
+  /**
+   * Package origin at capture time. Optional so definitions frozen before
+   * official Plugin subagents existed (always LOCAL) keep decoding.
+   */
+  readonly origin?: FrozenPluginAgentOrigin;
+}
+
+export type FrozenPluginAgentOrigin = 'official' | 'local';
 
 export type AnyFrozenAgentExecutionDefinition =
   | LegacyFrozenAgentExecutionDefinition
@@ -151,15 +199,19 @@ function decodeFrozenDefinition(value: unknown): AnyFrozenAgentExecutionDefiniti
   if (!exactOwnerName) throw new Error('Frozen Session Agent owner is invalid.');
   const model = decodeModel(value.model);
   const project = decodeProject(value.project);
-  const ownerInstanceId = optionalNonEmptyString(value.ownerInstanceId, 'ownerInstanceId');
-  return freezeDefinition({
+  const definition: FrozenAgentExecutionDefinition = {
     definitionVersion: 2,
     exactOwnerName,
-    ...(ownerInstanceId ? { ownerInstanceId } : {}),
+    ...frozenOwnerFields(
+      optionalNonEmptyString(value.ownerInstanceId, 'ownerInstanceId'),
+      value.pluginSource,
+    ),
     model,
     project,
     ...base,
-  });
+  };
+  validatePluginSourceOwner(definition);
+  return freezeDefinition(definition);
 }
 
 function validateFrozenDefinition(definition: AnyFrozenAgentExecutionDefinition): void {
@@ -167,12 +219,7 @@ function validateFrozenDefinition(definition: AnyFrozenAgentExecutionDefinition)
     throw new Error('Frozen Session Agent definition is invalid.');
   }
   if (definition.promptSnapshot !== undefined) decodeAgentPromptSnapshot(definition.promptSnapshot);
-  for (const field of REQUIRED_FROZEN_CAPABILITY_FIELDS) {
-    validateStringArray(definition.capabilities[field]);
-  }
-  if (definition.capabilities.disallowedTools !== undefined) {
-    validateStringArray(definition.capabilities.disallowedTools);
-  }
+  validateCapabilities(definition.capabilities);
   if (definition.definitionVersion === 1) return;
   if (definition.definitionVersion !== 2 || !definition.exactOwnerName.trim()) {
     throw new Error('Frozen Session Agent owner is invalid.');
@@ -182,6 +229,39 @@ function validateFrozenDefinition(definition: AnyFrozenAgentExecutionDefinition)
   if (definition.ownerInstanceId !== undefined && !definition.ownerInstanceId.trim()) {
     throw new Error('Frozen Session Agent owner instance is invalid.');
   }
+  validatePluginSourceOwner(definition);
+}
+
+function validateCapabilities(
+  capabilities: FrozenAgentExecutionDefinitionBase['capabilities'],
+): void {
+  for (const field of REQUIRED_FROZEN_CAPABILITY_FIELDS) {
+    validateStringArray(capabilities[field]);
+  }
+  if (capabilities.disallowedTools !== undefined) validateStringArray(capabilities.disallowedTools);
+  if (capabilities.preloadSkills !== undefined) validateStringArray(capabilities.preloadSkills);
+  decodeSelectorVersion(capabilities.selectorVersion);
+}
+
+/** A Plugin Agent has no Custom Agent incarnation and is owned by its scoped name. */
+function validatePluginSourceOwner(definition: FrozenAgentExecutionDefinition): void {
+  if (definition.pluginSource === undefined) return;
+  const source = decodePluginSource(definition.pluginSource);
+  if (definition.ownerInstanceId || source.scopedName !== definition.exactOwnerName) {
+    throw new Error('Frozen Session Agent Plugin source is invalid.');
+  }
+}
+
+function frozenOwnerFields(
+  ownerInstanceId: string | undefined,
+  pluginSource: unknown,
+): Pick<FrozenAgentExecutionDefinition, 'ownerInstanceId' | 'pluginSource'> {
+  return {
+    ...(ownerInstanceId ? { ownerInstanceId } : {}),
+    ...(pluginSource === undefined
+      ? {}
+      : { pluginSource: Object.freeze(decodePluginSource(pluginSource)) }),
+  };
 }
 
 function freezeDefinition(
@@ -192,15 +272,7 @@ function freezeDefinition(
     ...(definition.promptSnapshot === undefined
       ? {}
       : { promptSnapshot: decodeAgentPromptSnapshot(definition.promptSnapshot) }),
-    capabilities: Object.freeze({
-      tools: Object.freeze([...definition.capabilities.tools]),
-      ...(definition.capabilities.disallowedTools === undefined
-        ? {}
-        : { disallowedTools: Object.freeze([...definition.capabilities.disallowedTools]) }),
-      mcpServers: Object.freeze([...definition.capabilities.mcpServers]),
-      skills: Object.freeze([...definition.capabilities.skills]),
-      extensionSkills: Object.freeze([...definition.capabilities.extensionSkills]),
-    }),
+    capabilities: freezeCapabilities(definition.capabilities),
   };
   if (definition.definitionVersion === 1) {
     return Object.freeze({ definitionVersion: 1, ...base });
@@ -208,13 +280,20 @@ function freezeDefinition(
   return Object.freeze({
     definitionVersion: 2,
     exactOwnerName: definition.exactOwnerName,
-    ...(definition.ownerInstanceId ? { ownerInstanceId: definition.ownerInstanceId } : {}),
+    ...frozenOwnerFields(definition.ownerInstanceId, definition.pluginSource),
     model: Object.freeze({
       providerId: definition.model.providerId,
       modelId: definition.model.modelId,
       ...(definition.model.parameterSnapshot
         ? { parameterSnapshot: Object.freeze({ ...definition.model.parameterSnapshot }) }
         : {}),
+      ...(definition.model.modelSource === undefined
+        ? {}
+        : { modelSource: definition.model.modelSource }),
+      ...(definition.model.modelRuleId === undefined
+        ? {}
+        : { modelRuleId: definition.model.modelRuleId }),
+
       ...(definition.model.variant === undefined ? {} : { variant: definition.model.variant }),
       ...(definition.model.thinking ? { thinking: freezeThinking(definition.model.thinking) } : {}),
       ...(definition.model.contextWindow === undefined
@@ -229,16 +308,45 @@ function freezeDefinition(
   });
 }
 
+function freezeCapabilities(
+  capabilities: FrozenAgentExecutionDefinitionBase['capabilities'],
+): FrozenAgentExecutionDefinitionBase['capabilities'] {
+  return Object.freeze({
+    tools: Object.freeze([...capabilities.tools]),
+    ...(capabilities.disallowedTools === undefined
+      ? {}
+      : { disallowedTools: Object.freeze([...capabilities.disallowedTools]) }),
+    mcpServers: Object.freeze([...capabilities.mcpServers]),
+    skills: Object.freeze([...capabilities.skills]),
+    extensionSkills: Object.freeze([...capabilities.extensionSkills]),
+    ...(capabilities.preloadSkills === undefined
+      ? {}
+      : { preloadSkills: Object.freeze([...capabilities.preloadSkills]) }),
+    ...(capabilities.selectorVersion === undefined
+      ? {}
+      : { selectorVersion: capabilities.selectorVersion }),
+  });
+}
+
 function decodeCapabilities(
   capabilities: Record<string, unknown>,
 ): FrozenAgentExecutionDefinitionBase['capabilities'] {
+  const selectorVersion = decodeSelectorVersion(capabilities.selectorVersion);
   return {
     tools: requiredStringArray(capabilities, 'tools'),
     ...optionalStringArray(capabilities, 'disallowedTools'),
     mcpServers: requiredStringArray(capabilities, 'mcpServers'),
     skills: requiredStringArray(capabilities, 'skills'),
     extensionSkills: requiredStringArray(capabilities, 'extensionSkills'),
+    ...optionalStringArray(capabilities, 'preloadSkills'),
+    ...(selectorVersion === undefined ? {} : { selectorVersion }),
   };
+}
+
+function decodeSelectorVersion(value: unknown): FrozenSelectorVersion | undefined {
+  if (value === undefined) return undefined;
+  if (value !== 2) throw new Error('Frozen Task Agent capability selectorVersion is invalid.');
+  return value;
 }
 
 function decodeModel(value: unknown): FrozenAgentExecutionDefinition['model'] {
@@ -246,6 +354,8 @@ function decodeModel(value: unknown): FrozenAgentExecutionDefinition['model'] {
   const providerId = requiredNonEmptyString(value.providerId, 'providerId');
   const modelId = requiredNonEmptyString(value.modelId, 'modelId');
   const variant = optionalString(value.variant, 'variant');
+  const modelSource = decodeModelSource(value.modelSource);
+  const modelRuleId = optionalNonEmptyString(value.modelRuleId, 'modelRuleId');
   const thinking = decodeThinking(value.thinking);
   const contextWindow = optionalPositiveInteger(value.contextWindow, 'contextWindow');
   const maxOutputTokens = optionalPositiveInteger(value.maxOutputTokens, 'maxOutputTokens');
@@ -254,6 +364,8 @@ function decodeModel(value: unknown): FrozenAgentExecutionDefinition['model'] {
     providerId,
     modelId,
     ...(parameterSnapshot ? { parameterSnapshot } : {}),
+    ...(modelSource === undefined ? {} : { modelSource }),
+    ...(modelRuleId === undefined ? {} : { modelRuleId }),
     ...(variant === undefined ? {} : { variant }),
     ...(thinking ? { thinking } : {}),
     ...(contextWindow === undefined ? {} : { contextWindow }),
@@ -277,6 +389,14 @@ function decodeParameterSnapshot(
   };
 }
 
+function decodeModelSource(value: unknown): 'subagent_model_rule' | undefined {
+  if (value === undefined) return undefined;
+  if (value !== 'subagent_model_rule') {
+    throw new Error('Frozen model source is invalid.');
+  }
+  return value;
+}
+
 function decodeProject(value: unknown): FrozenAgentExecutionDefinition['project'] {
   if (!isRecord(value)) throw new Error('Frozen Session Agent project is invalid.');
   const workspaceDir = requiredNonEmptyString(value.workspaceDir, 'workspaceDir');
@@ -290,6 +410,8 @@ function validateModel(model: FrozenAgentExecutionDefinition['model']): void {
   decodeParameterSnapshot(model.parameterSnapshot);
   requiredNonEmptyString(model.providerId, 'providerId');
   requiredNonEmptyString(model.modelId, 'modelId');
+  if (model.modelSource !== undefined) decodeModelSource(model.modelSource);
+  if (model.modelRuleId !== undefined) optionalNonEmptyString(model.modelRuleId, 'modelRuleId');
   if (model.variant !== undefined && typeof model.variant !== 'string') {
     throw new Error('Frozen Session Agent variant is invalid.');
   }
@@ -298,6 +420,32 @@ function validateModel(model: FrozenAgentExecutionDefinition['model']): void {
     optionalPositiveInteger(model.contextWindow, 'contextWindow');
   if (model.maxOutputTokens !== undefined)
     optionalPositiveInteger(model.maxOutputTokens, 'maxOutputTokens');
+}
+
+const PLUGIN_SOURCE_FORMATS = new Set(['minimax', '\u0063\u006c\u0061\u0075\u0064\u0065']);
+const PLUGIN_SOURCE_ORIGINS: Record<FrozenPluginAgentOrigin, true> = {
+  official: true,
+  local: true,
+};
+
+function decodePluginSource(value: unknown): FrozenPluginAgentSource {
+  if (
+    !isRecord(value) ||
+    value.kind !== 'plugin' ||
+    !PLUGIN_SOURCE_FORMATS.has(String(value.format)) ||
+    (value.origin !== undefined && !Object.hasOwn(PLUGIN_SOURCE_ORIGINS, String(value.origin)))
+  ) {
+    throw new Error('Frozen Session Agent Plugin source is invalid.');
+  }
+  return {
+    kind: 'plugin',
+    pluginName: requiredNonEmptyString(value.pluginName, 'pluginSource.pluginName'),
+    format: value.format as FrozenPluginAgentSource['format'],
+    agentName: requiredNonEmptyString(value.agentName, 'pluginSource.agentName'),
+    scopedName: requiredNonEmptyString(value.scopedName, 'pluginSource.scopedName'),
+    packageDigest: requiredNonEmptyString(value.packageDigest, 'pluginSource.packageDigest'),
+    ...(value.origin === undefined ? {} : { origin: value.origin as FrozenPluginAgentOrigin }),
+  };
 }
 
 function validateProject(project: FrozenAgentExecutionDefinition['project']): void {
@@ -400,7 +548,7 @@ const REQUIRED_FROZEN_CAPABILITY_FIELDS = [
 
 function optionalStringArray(
   source: Record<string, unknown>,
-  field: 'disallowedTools',
+  field: 'disallowedTools' | 'preloadSkills',
 ): Partial<FrozenAgentExecutionDefinition['capabilities']> {
   const value = source[field];
   if (value === undefined) return {};

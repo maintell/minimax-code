@@ -1,37 +1,38 @@
-import { createHash } from 'node:crypto';
-import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { activeHistoryGeneration, assertAppendIdentityBoundary, assertCanonicalRecordChange, assertCompactionCommitted, canonicalHistoryMessage, canonicalRecord, historyArchive, markHistoryArtifact, messageIdFromSeed, placeCompaction, planAppend, planCompaction, planReplacement, safeCompactionId, semanticHistoryRevision, storedHistoryGeneration, withoutHistoryArtifact, } from '@mavis/harness';
 import { canonicalActiveHistoryRevision, canonicalHistoryRevision, JsonlAppendCommitUncertainError, } from '../../sessions/representation/canonical-history-contract.js';
 import { createCanonicalHistoryFileAdapter } from '../../sessions/representation/canonical-history.js';
 import { repairCanonicalHistory } from './canonical-history-recovery.js';
 import { deleteSessionHistory } from './session-history-paths.js';
 import { createSessionHistoryLocationResolver, } from './session-history-location.js';
 import { ensureCanonicalHistoryMaterialized, } from './canonical-history-materializer.js';
-import { CanonicalHistoryIndexWriteError, createCanonicalHistoryIndexAdapter, } from './mutation/canonical-history-index.js';
-import { HistoryScannerError, scanCanonicalHistoryArtifacts, } from './mutation/canonical-history-scanner.js';
-import { isUserMessageId } from '../../shared/user-message-id.js';
+import { canonicalSnapshotCodec, canonicalSnapshotEntry, HistoryScannerError, verifyCompactionParent, } from './mutation/canonical-history-scanner.js';
+import { readSegmentId } from './segment/segment-prefix.js';
+import { segmentReplacementEnvelopes } from './segment/segment-replacement.js';
 import { createSessionHistoryIoLane, } from './mutation/session-history-coordination.js';
+import { repairCorruptedCanonicalHistory, } from './mutation/canonical-history-repair.js';
+import { resetCanonicalHistory, restoreCanonicalHistoryResetBackup, } from './mutation/canonical-history-reset.js';
 const MAX_CANONICAL_WRITE_ATTEMPTS = 3;
 const CANONICAL_RETRY_DELAYS_MS = [25, 50];
+export { SegmentCheckpointConflictError, } from './segment/segment-checkpoint.js';
+export { CanonicalHistoryRepairError, } from './mutation/canonical-history-repair.js';
 function historySnapshot(records, useActiveRevision) {
     return {
         revision: useActiveRevision
             ? canonicalActiveHistoryRevision(records)
             : canonicalHistoryRevision(records),
-        messages: records.map(({ message }) => detached(message)),
+        // The reader's records are deeply frozen and owned by it; share them instead of copying.
+        messages: Object.freeze(records.map(({ message }) => message)),
         identityVector: records.map(({ message_id }) => message_id),
+        turnIdVector: records.map(({ turn_id }) => turn_id),
     };
 }
 function isMissingParentScannerError(error) {
     return error instanceof HistoryScannerError && error.code === 'parent-snapshot-missing';
 }
-async function scanCompactionLineageAllowingMissingParent(paths, sessionId) {
+async function verifyCompactionParentAllowingMissing(paths, activeRecords) {
     try {
-        await scanCanonicalHistoryArtifacts({
-            activePath: paths.messages,
-            snapshotsPath: paths.snapshots,
-            sessionId,
-        });
+        await verifyCompactionParent({ activeRecords, snapshotsPath: paths.snapshots });
     }
     catch (error) {
         if (!isMissingParentScannerError(error))
@@ -50,35 +51,56 @@ export function createSessionSystemCanonicalHistoryProvider(options) {
     const ioLane = options.ioLane ?? createSessionHistoryIoLane();
     const locations = options.locations ??
         createSessionHistoryLocationResolver({ dataDir: options.dataDir, sessions: options.sessions });
-    const indexes = new Map();
     const verifiedRecovery = new WeakMap();
+    let beforeSettledRead;
     return {
-        read: (sessionId) => inLane(sessionId, () => readSnapshot(sessionId, false)),
+        bindBeforeSettledRead: (hook) => {
+            beforeSettledRead = hook;
+        },
+        read: (sessionId) => readSettledSnapshot({
+            sessionId,
+            beforeSettledRead,
+            inLane,
+            detectPendingRunCode: () => hasPendingRunCodeInSession(sessionId),
+            readSettled: () => readSnapshot(sessionId, false),
+        }),
         readActive: (sessionId) => inLane(sessionId, () => readSnapshot(sessionId, true)),
         inspectActive: (sessionId) => inLane(sessionId, () => inspectActiveSnapshot(sessionId)),
+        readSegment: (sessionId) => inLane(sessionId, async () => {
+            const paths = await ensureInitialized(sessionId);
+            const active = await files.readActiveStrict(paths.messages);
+            return {
+                segmentId: readSegmentId(active),
+                generation: activeHistoryGeneration(active),
+                // The reader's records are deeply frozen and owned by it; share them instead of copying.
+                records: active.map(({ message_id, turn_id, message }) => ({
+                    message_id,
+                    turn_id,
+                    message,
+                })),
+            };
+        }),
         initialize: (sessionId) => inLane(sessionId, async () => {
-            const paths = await ensureInitialized(sessionId, 'allocate');
-            await syncIndex(sessionId, paths);
+            await ensureInitialized(sessionId, 'allocate');
         }),
         delete: (sessionId) => inLane(sessionId, async () => {
             const located = await locations.resolveSession(sessionId);
             if (!located)
                 return;
             deleteSessionHistory(options.dataDir, located.session, located.paths);
+            files.forget?.(located.paths.messages);
             options.activity?.notify(sessionId);
         }),
         append: (change) => inLane(change.sessionId, async () => {
             await persistCanonical(async () => {
-                assertChange(change, 'messageDelta');
+                assertCanonicalRecordChange(change, 'messageDelta');
                 const paths = await ensureInitialized(change.sessionId);
                 const existing = await files.readActiveStrict(paths.messages);
-                const appended = appendEnvelopes(change);
-                assertAppendIdentityBoundary(existing, appended);
                 await appendWithInterruptedToolRoundRecovery({
                     files,
                     path: paths.messages,
                     existing,
-                    appended,
+                    appended: canonicalEnvelopes(planAppend(existing, change)),
                 });
             }, retryDelay);
             const committed = await readSnapshot(change.sessionId, true);
@@ -87,58 +109,54 @@ export function createSessionSystemCanonicalHistoryProvider(options) {
         }),
         replace: (change) => inLane(change.sessionId, async () => {
             await persistCanonical(async () => {
-                assertChange(change, 'replaceMessages');
+                assertCanonicalRecordChange(change, 'replaceMessages');
                 const paths = await ensureInitialized(change.sessionId);
                 const existing = await files.readStrict(paths.messages);
-                const snapshotId = replacementSnapshotId(change.metadata);
-                if (snapshotId) {
-                    const generation = activeGeneration(existing);
-                    await files.publishSnapshot(join(paths.snapshots, `g${String(generation).padStart(12, '0')}--${safeCompactionId(snapshotId)}.jsonl`), existing);
-                }
-                await files.replace(paths.messages, replacementEnvelopes(change, existing));
+                const plan = planReplacement(existing, change, activeHistoryGeneration(existing));
+                if (plan.archive)
+                    await publishArchive(files, paths, plan.archive);
+                await files.replace(paths.messages, canonicalEnvelopes(plan.active));
             }, retryDelay);
             const committed = await readSnapshot(change.sessionId, true);
             options.activity?.notify(change.sessionId);
             return committed;
         }),
+        repairCorrupted: (sessionId, repairOptions) => inLane(sessionId, () => repairCorruptedCanonicalHistory({
+            files,
+            paths: () => ensureInitialized(sessionId),
+            read: () => readSnapshot(sessionId, false),
+            notify: () => options.activity?.notify(sessionId),
+        }, repairOptions)),
+        resetActive: (sessionId, input) => inLane(sessionId, () => resetCanonicalHistory(resetDependencies(sessionId), resetEnvelope(input))),
+        restoreResetBackup: (sessionId, backupFile) => inLane(sessionId, () => restoreCanonicalHistoryResetBackup(resetDependencies(sessionId), backupFile)),
         compact: (change) => inLane(change.sessionId, async () => {
             const paths = await ensureInitialized(change.sessionId);
+            // The snapshot and the replacement rewrite the whole file, so start from a full disk read.
+            files.forget?.(paths.messages);
             const active = await files.readActiveStrict(paths.messages);
-            await scanCompactionLineageAllowingMissingParent(paths, change.sessionId);
-            const generation = activeGeneration(active);
-            const compactionId = safeCompactionId(change.compactionId);
-            const snapshotPath = join(paths.snapshots, `g${String(generation).padStart(12, '0')}--${compactionId}.jsonl`);
-            const preRevision = canonicalActiveHistoryRevision(active);
-            const replacement = compactionReplacementEnvelopes(change, active);
-            const marker = {
-                schemaVersion: 1,
-                generation: generation + 1,
-                producedBy: change.method,
-                parentSnapshot: {
-                    generation,
-                    compactionId,
-                    revision: preRevision,
-                },
-            };
-            const markedReplacement = markHistoryArtifact(replacement, marker);
-            await files.publishSnapshot(snapshotPath, active);
-            await files.replaceActive(paths.messages, markedReplacement);
+            await verifyCompactionParentAllowingMissing(paths, active);
+            const plan = planCanonicalCompaction(active, change);
+            // The record marker names the pre-image itself, so placement reads no other archive.
+            const placement = placeCompaction(canonicalSnapshotCodec(paths.snapshots), { entries: [] }, plan);
+            for (const archive of placement.archives)
+                await publishArchive(files, paths, archive);
+            await files.replaceActive(paths.messages, canonicalEnvelopes(plan.active));
             const committed = await files.readActiveStrict(paths.messages);
-            const committedGeneration = activeGeneration(committed);
-            if (committedGeneration !== generation + 1) {
-                throw new Error(`Canonical compaction generation verification failed: ${change.sessionId}`);
-            }
-            await syncIndex(change.sessionId, paths, true, committed);
+            const committedGeneration = assertCompactionCommitted(storedHistoryGeneration(committed), placement, change.sessionId);
             const result = {
                 revision: canonicalActiveHistoryRevision(committed),
                 generation: committedGeneration,
-                messages: committed.map(({ message }) => detached(message)),
+                messages: Object.freeze(committed.map(({ message }) => message)),
                 identityVector: committed.map(({ message_id }) => message_id),
             };
             options.activity?.notify(change.sessionId);
             return result;
         }),
     };
+    async function hasPendingRunCodeInSession(sessionId) {
+        const paths = await ensureInitialized(sessionId);
+        return hasTrailingPendingRunCode(await files.readEnvelopesStrict(paths.messages));
+    }
     async function readSnapshot(sessionId, allowPendingToolCallTail) {
         const paths = await ensureInitialized(sessionId);
         const decoded = await files.readEnvelopesStrict(paths.messages);
@@ -148,7 +166,6 @@ export function createSessionSystemCanonicalHistoryProvider(options) {
             verifiedRecovery,
             notify: () => options.activity?.notify(sessionId),
         });
-        await syncIndex(sessionId, paths, true, records);
         return historySnapshot(records, allowPendingToolCallTail);
     }
     async function inspectActiveSnapshot(sessionId) {
@@ -174,31 +191,58 @@ export function createSessionSystemCanonicalHistoryProvider(options) {
         });
         return paths;
     }
-    async function syncIndex(sessionId, paths, allowMissingParent = false, verifiedRecords) {
-        const active = verifiedRecords ?? (await files.readActiveStrict(paths.messages));
-        const adapter = indexes.get(sessionId) ?? createCanonicalHistoryIndexAdapter(paths.sessionDir);
-        indexes.set(sessionId, adapter);
-        try {
-            await adapter.loadOrRebuild({
-                sessionId,
-                activeGeneration: activeGeneration(active),
-                activeRevision: canonicalActiveHistoryRevision(active),
-            }, 
-            // Only the default reader owns reusable immutable records. Preserve the
-            // independent on-disk scanner for externally supplied adapters.
-            (scannerPaths) => scanCanonicalHistoryArtifacts(scannerPaths, options.files ? undefined : files), { activePath: paths.messages, snapshotsPath: paths.snapshots, sessionId });
-        }
-        catch (error) {
-            if (error instanceof CanonicalHistoryIndexWriteError)
-                return;
-            if (allowMissingParent && isMissingParentScannerError(error))
-                return;
-            throw error;
-        }
-    }
     async function inLane(sessionId, operation) {
         return ioLane.run(sessionId, operation);
     }
+    function resetDependencies(sessionId) {
+        const notify = () => options.activity?.notify(sessionId);
+        return { files, paths: () => ensureInitialized(sessionId), notify };
+    }
+}
+async function readSettledSnapshot(input) {
+    if (input.beforeSettledRead &&
+        (await input.inLane(input.sessionId, input.detectPendingRunCode))) {
+        await input.beforeSettledRead(input.sessionId);
+    }
+    return input.inLane(input.sessionId, input.readSettled);
+}
+function hasTrailingPendingRunCode(records) {
+    const completedToolCalls = new Set();
+    for (let index = records.length - 1; index >= 0; index -= 1) {
+        const message = records[index]?.message;
+        if (!message)
+            return false;
+        if (message.role === 'toolResult') {
+            if (typeof message.toolCallId === 'string')
+                completedToolCalls.add(message.toolCallId);
+            continue;
+        }
+        return (message.role === 'assistant' && hasUnansweredRunCodeCall(message.content, completedToolCalls));
+    }
+    return false;
+}
+function hasUnansweredRunCodeCall(content, completedToolCalls) {
+    if (!Array.isArray(content))
+        return false;
+    return content.some((part) => Boolean(part) &&
+        typeof part === 'object' &&
+        Reflect.get(part, 'type') === 'toolCall' &&
+        Reflect.get(part, 'name') === 'run_code' &&
+        typeof Reflect.get(part, 'id') === 'string' &&
+        !completedToolCalls.has(Reflect.get(part, 'id')));
+}
+/** The handoff header a context reset leaves as the whole active history (context reset spec 4.1). */
+function resetEnvelope(input) {
+    const resetId = safeCompactionId(input.resetId);
+    const header = canonicalHistoryMessage(input.header);
+    return {
+        resetId,
+        header: canonicalEnvelope({
+            message_id: messageIdFromSeed(`${resetId}:0:${JSON.stringify(header)}`),
+            turn_id: `${input.turnId}:compaction`,
+            message: header,
+        }),
+    };
 }
 async function persistCanonical(operation, retryDelay, attempt = 1) {
     try {
@@ -214,376 +258,83 @@ async function persistCanonical(operation, retryDelay, attempt = 1) {
     }
 }
 async function appendWithInterruptedToolRoundRecovery(input) {
-    const combined = [...input.existing, ...input.appended];
-    const recovery = repairCanonicalHistory(combined, { allowPendingToolCallTail: true });
+    if (!repairedCommittedTail(input.existing, input.appended)) {
+        await input.files.append(input.path, input.appended, input.existing);
+        return;
+    }
+    // The repair rewrites the whole file, so decide it again from a full disk read.
+    input.files.forget?.(input.path);
+    const existing = await input.files.readActiveStrict(input.path);
+    assertAppendIdentityBoundary(existing, input.appended);
+    const repaired = repairedCommittedTail(existing, input.appended);
+    if (repaired)
+        await input.files.replaceActive(input.path, repaired);
+    else
+        await input.files.append(input.path, input.appended, existing);
+}
+/** The repaired records when the only issue is an interrupted tool round already on disk. */
+function repairedCommittedTail(existing, appended) {
+    const recovery = repairCanonicalHistory([...existing, ...appended], {
+        allowPendingToolCallTail: true,
+    });
     const [issue] = recovery.issues;
     const repairsCommittedTail = recovery.issues.length === 1 &&
         issue?.kind === 'interrupted-tool-round' &&
-        issue.recordIndex < input.existing.length;
-    if (repairsCommittedTail) {
-        await input.files.replaceActive(input.path, recovery.records);
-        return;
-    }
-    await input.files.append(input.path, input.appended, input.existing);
+        issue.recordIndex < existing.length;
+    return repairsCommittedTail ? recovery.records : undefined;
 }
-function appendEnvelopes(change) {
-    const identityHints = appendIdentityHints(change);
-    return change.messages.map((message, index) => envelope({
-        change,
-        message,
-        turnId: change.turnId,
-        index,
-        identityHint: identityHints.get(index),
-    }));
+async function publishArchive(files, paths, archive) {
+    const { path } = canonicalSnapshotEntry(paths.snapshots, archive);
+    await files.publishSnapshot(path, canonicalEnvelopes(archive.records));
 }
-function appendIdentityHints(change) {
-    const hints = new Map();
-    for (const hint of change.identityHints ?? []) {
-        if (!Number.isSafeInteger(hint.index) ||
-            hint.index < 0 ||
-            hint.index >= change.messages.length) {
-            throw new TypeError(`Canonical history identity hint index is invalid: ${String(hint.index)}`);
-        }
-        if (hints.has(hint.index)) {
-            throw new TypeError(`Canonical history identity hint index is duplicated: ${String(hint.index)}`);
-        }
-        assertAppendIdentityHint(hint, historyMessage(change.messages[hint.index]));
-        hints.set(hint.index, hint);
-    }
-    if (new Set([...hints.values()].map(({ messageId }) => messageId)).size !== hints.size) {
-        throw new TypeError('Canonical history identity hint message id is duplicated.');
-    }
-    return hints;
-}
-function assertAppendIdentityHint(hint, message) {
-    if (!hint.messageId.trim() || !/^msg-.+/u.test(hint.messageId)) {
-        throw new TypeError('Canonical history identity hint message id is invalid.');
-    }
-    if (hint.source === 'display-user') {
-        if (message.role !== 'user' || !isUserMessageId(hint.messageId)) {
-            throw new TypeError('Canonical display user identity hint is invalid.');
-        }
-        return;
-    }
-    if (hint.source !== 'preserved' && hint.source !== 'internal-new') {
-        throw new TypeError('Canonical history identity hint source is invalid.');
-    }
-    if (hint.source === 'internal-new' && isUserMessageId(hint.messageId)) {
-        throw new TypeError('Canonical internal identity cannot use an external user id.');
-    }
-}
-function assertAppendIdentityBoundary(existing, appended) {
-    const identities = new Set(existing.map(({ message_id }) => message_id));
-    for (const { message_id } of appended) {
-        if (identities.has(message_id)) {
-            throw new TypeError(`Canonical history append identity is duplicated: ${message_id}`);
-        }
-        identities.add(message_id);
-    }
-}
-function replacementEnvelopes(change, existing) {
-    const entries = change.replacementEntries;
-    if (!entries || entries.length !== change.messages.length) {
-        throw new TypeError('Canonical history replacement identity plan is required.');
-    }
-    const existingById = new Map();
-    for (const record of existing) {
-        if (existingById.has(record.message_id)) {
-            throw new TypeError(`Canonical history contains duplicate message id: ${record.message_id}`);
-        }
-        existingById.set(record.message_id, record);
-    }
-    const used = new Set();
-    const replacement = entries.map((entry, index) => {
-        const normalized = historyMessage(entry.message);
-        const { messageId, previous } = resolveReplacementIdentity({
-            entry,
-            normalized,
-            existingById,
-            change,
-            index,
-        });
-        if (used.has(messageId))
-            throw new TypeError(`Canonical history replacement identity is duplicated: ${messageId}`);
-        used.add(messageId);
-        return {
-            ...(previous ?? {}),
-            message_id: messageId,
-            turn_id: previous?.turn_id ??
-                (normalized.role === 'user' ? `${change.turnId}:${String(index)}` : change.turnId),
-            message: normalized,
-        };
+/**
+ * A summary checkpoint is planned by the shared rules. A segment checkpoint keeps its
+ * planned source records verbatim and is stored as a summary checkpoint: on disk it is a
+ * summary at index 0, and readers find segments by that record, never by the producer.
+ * Writing the summary producer keeps the file readable by releases that predate segments.
+ */
+function planCanonicalCompaction(active, change) {
+    const generation = activeHistoryGeneration(active);
+    if (change.method !== 'llm_segment_checkpoint')
+        return planCompaction(active, change, generation);
+    const compactionId = safeCompactionId(change.compactionId);
+    const revision = semanticHistoryRevision(active);
+    const replacement = segmentReplacementEnvelopes(change, active, {
+        create: (message, index) => canonicalEnvelope(canonicalRecord({ change, message, turnId: `${change.turnId}:compaction`, index })),
+        keep: (source) => canonicalEnvelope(withoutHistoryArtifact(source)),
+        roleOf: (message) => canonicalHistoryMessage(message).role,
     });
-    return preserveHistoryArtifact(existing, replacement);
-}
-function resolveReplacementIdentity(input) {
-    const { entry } = input;
-    if (entry.identity.kind === 'preserve') {
-        const previous = input.existingById.get(entry.identity.messageId);
-        if (!previous) {
-            throw new TypeError(`Canonical history identity is missing: ${entry.identity.messageId}`);
-        }
-        return { messageId: entry.identity.messageId, previous };
-    }
-    if (entry.identity.kind === 'external-user') {
-        assertExternalUserIdentity(entry.identity.messageId, input.normalized, input.existingById);
-        return { messageId: entry.identity.messageId };
-    }
-    if (!entry.identity.seed.trim()) {
-        throw new TypeError('Canonical history new identity seed is required.');
-    }
+    const marker = {
+        schemaVersion: 1,
+        generation: generation + 1,
+        producedBy: 'llm_checkpoint',
+        parentSnapshot: { generation, compactionId, revision },
+    };
+    const next = markHistoryArtifact(replacement, marker);
     return {
-        messageId: messageIdFromSeed(`${input.change.operation.id}:${entry.identity.seed}:${String(input.index)}`),
+        archive: historyArchive({
+            generation,
+            compactionId,
+            records: active,
+            successor: next,
+            revision,
+        }),
+        active: next,
     };
 }
-function assertExternalUserIdentity(messageId, message, existingById) {
-    if (message.role !== 'user' || !isUserMessageId(messageId)) {
-        throw new TypeError(`External user identity requires a user message: ${messageId}`);
-    }
-    if (existingById.has(messageId)) {
-        throw new TypeError(`External user identity already exists; use preserve: ${messageId}`);
-    }
+/** The shared rules validate every message they emit, so their records are canonical envelopes. */
+function canonicalEnvelopes(records) {
+    return records;
 }
-function envelope(input) {
-    const normalized = historyMessage(input.message);
-    return {
-        message_id: input.identityHint?.messageId ??
-            (input.change.operation.kind === 'worktree-reminder'
-                ? `msg-control-${createHash('sha256')
-                    .update(`${input.change.operation.id}:${String(input.index)}`)
-                    .digest('base64url')}`
-                : messageIdFromSeed(`${input.change.operation.id}:${String(input.index)}:${JSON.stringify(normalized)}`)),
-        turn_id: input.turnId,
-        message: normalized,
-    };
+function canonicalEnvelope(record) {
+    return record;
 }
-function messageIdFromSeed(seed) {
-    return `msg-${createHash('sha256').update(seed).digest('base64url')}`;
-}
-function historyMessage(value) {
-    if (!value || typeof value !== 'object' || Array.isArray(value)) {
-        throw new TypeError('Canonical history contains a non-object message.');
-    }
-    const minimal = readMinimalCompactionSummary(value);
-    if (minimal)
-        return minimal;
-    const role = Reflect.get(value, 'role');
-    const timestamp = Reflect.get(value, 'timestamp');
-    if (typeof role !== 'string' ||
-        !role ||
-        typeof timestamp !== 'number' ||
-        !Number.isFinite(timestamp)) {
-        throw new TypeError('Canonical history contains an invalid Pi message.');
-    }
-    return detached(value);
-}
-function readMinimalCompactionSummary(value) {
-    if (Reflect.get(value, 'role') !== 'compactionSummary')
-        return undefined;
-    const summary = Reflect.get(value, 'summary');
-    if (typeof summary !== 'string' ||
-        Object.hasOwn(value, 'timestamp') ||
-        Object.hasOwn(value, 'tokensBefore') ||
-        Object.keys(value).some((key) => key !== 'role' && key !== 'summary')) {
-        return undefined;
-    }
-    return { role: 'compactionSummary', summary };
-}
-function assertChange(change, reason) {
-    if (change.reason !== reason || !change.operation.id.trim()) {
-        throw new TypeError(`Canonical history ${reason} change is invalid.`);
-    }
-}
-function compactionReplacementEnvelopes(change, active) {
-    const currentUserTail = readCurrentUserTail(change, active);
-    const baseMessages = currentUserTail?.baseMessages ?? change.messages;
-    if (change.method === 'llm_checkpoint') {
-        const replacement = baseMessages.map((message, index) => envelope({ change, message, turnId: `${change.turnId}:compaction`, index }));
-        if (replacement.length !== 1 || replacement[0]?.message.role !== 'compactionSummary') {
-            throw new TypeError('Canonical checkpoint compaction must contain one native summary.');
-        }
-        return currentUserTail ? [...replacement, ...currentUserTail.envelopes] : replacement;
-    }
-    const sourceIndexes = validateToolReplacementSourceIndexes(change, active, baseMessages.length);
-    const retainedExternalUsers = new Set();
-    const replacement = baseMessages.map((message, index) => {
-        const sourceIndex = sourceIndexes[index];
-        const source = sourceIndex === undefined ? undefined : active[sourceIndex];
-        if (!source)
-            throw new TypeError('Canonical ToolResult compaction source identity is missing.');
-        const normalized = historyMessage(message);
-        assertToolReplacementMessage(source, normalized);
-        if (isUserMessageId(source.message_id))
-            retainedExternalUsers.add(source.message_id);
-        return { ...withoutHistoryArtifact(source), message: normalized };
+/** The repair rewrites the whole file, so it is computed again from a full disk read. */
+async function replaceRecoveredHistory(files, path, allowPendingToolCallTail) {
+    files.forget?.(path);
+    const { records } = repairCanonicalHistory(await files.readEnvelopesStrict(path), {
+        allowPendingToolCallTail,
     });
-    if (currentUserTail)
-        retainedExternalUsers.add(currentUserTail.user.message_id);
-    const missingExternalUser = active.find(({ message_id }) => isUserMessageId(message_id) && !retainedExternalUsers.has(message_id));
-    if (missingExternalUser) {
-        throw new TypeError(`Canonical ToolResult compaction dropped an external user identity: ${missingExternalUser.message_id}`);
-    }
-    return currentUserTail ? [...replacement, ...currentUserTail.envelopes] : replacement;
-}
-function readCurrentUserTail(change, active) {
-    const sourceIndex = change.currentUserSourceIndex;
-    if (sourceIndex === undefined)
-        return undefined;
-    if (!Number.isSafeInteger(sourceIndex) || sourceIndex < 0 || sourceIndex >= active.length) {
-        throw new TypeError('Canonical current-user tail source lineage is invalid.');
-    }
-    if (change.messages.length < 2) {
-        throw new TypeError('Canonical current-user tail is incomplete.');
-    }
-    const marker = change.messages.at(-2);
-    const userMessage = change.messages.at(-1);
-    const source = requireExternalCurrentUserSource(active[sourceIndex]);
-    const normalizedMarker = requireHiddenTypedCustom(marker);
-    const normalizedUser = requireExactCurrentUserMessage(userMessage, source);
-    return {
-        baseMessages: change.messages.slice(0, -2),
-        user: source,
-        envelopes: [
-            envelope({
-                change,
-                message: normalizedMarker,
-                turnId: `${change.turnId}:compaction`,
-                index: change.messages.length - 2,
-            }),
-            { ...withoutHistoryArtifact(source), message: normalizedUser },
-        ],
-    };
-}
-function requireExternalCurrentUserSource(source) {
-    if (!source || !isUserMessageId(source.message_id) || source.message.role !== 'user') {
-        throw new TypeError('Canonical current-user tail source is not an external user.');
-    }
-    return source;
-}
-function requireHiddenTypedCustom(value) {
-    if (!isHiddenTypedCustom(value)) {
-        throw new TypeError('Canonical current-user tail marker is invalid.');
-    }
-    return historyMessage(value);
-}
-function requireExactCurrentUserMessage(value, source) {
-    const normalized = historyMessage(value);
-    if (normalized.role !== 'user' || !sameJson(source.message, normalized)) {
-        throw new TypeError(`Canonical current-user tail changed external user payload: ${source.message_id}`);
-    }
-    return normalized;
-}
-function isHiddenTypedCustom(value) {
-    return (!!value &&
-        typeof value === 'object' &&
-        !Array.isArray(value) &&
-        Reflect.get(value, 'role') === 'custom' &&
-        Reflect.get(value, 'display') === false &&
-        typeof Reflect.get(value, 'customType') === 'string' &&
-        Boolean(Reflect.get(value, 'customType').trim()) &&
-        typeof Reflect.get(value, 'timestamp') === 'number' &&
-        Number.isFinite(Reflect.get(value, 'timestamp')));
-}
-function validateToolReplacementSourceIndexes(change, active, expectedLength) {
-    const indexes = change.replacementSourceIndexes;
-    if (!Array.isArray(indexes) || indexes.length !== expectedLength) {
-        throw new TypeError('Canonical ToolResult compaction source lineage is incomplete.');
-    }
-    let previous = -1;
-    indexes.forEach((index) => {
-        if (!Number.isSafeInteger(index) ||
-            index <= previous ||
-            index >= active.length ||
-            index === change.currentUserSourceIndex) {
-            throw new TypeError('Canonical ToolResult compaction source lineage is invalid.');
-        }
-        previous = index;
-    });
-    return indexes;
-}
-function assertToolReplacementMessage(source, replacement) {
-    if (source.message.role !== replacement.role) {
-        throw new TypeError('Canonical ToolResult compaction changed a message role.');
-    }
-    if (isUserMessageId(source.message_id) && !sameJson(source.message, replacement)) {
-        throw new TypeError(`Canonical ToolResult compaction changed external user payload: ${source.message_id}`);
-    }
-    if (source.message.role !== 'user' &&
-        source.message.role !== 'toolResult' &&
-        !sameJson(source.message, replacement)) {
-        throw new TypeError(`Canonical ToolResult compaction changed a non-result message: ${source.message_id}`);
-    }
-    if (source.message.role === 'toolResult' &&
-        !sameJson(withoutContent(source.message), withoutContent(replacement))) {
-        throw new TypeError(`Canonical ToolResult compaction changed tool result identity: ${source.message_id}`);
-    }
-}
-function withoutContent(message) {
-    const semanticMessage = { ...message };
-    delete semanticMessage['content'];
-    return semanticMessage;
-}
-function sameJson(left, right) {
-    return JSON.stringify(left) === JSON.stringify(right);
-}
-function preserveHistoryArtifact(existing, replacement) {
-    const artifact = existing[0]?.history_artifact;
-    if (!artifact)
-        return [...replacement];
-    return replacement.map((record, index) => {
-        const semanticEnvelope = withoutHistoryArtifact(record);
-        return index === 0 ? { ...semanticEnvelope, history_artifact: artifact } : semanticEnvelope;
-    });
-}
-function markHistoryArtifact(replacement, marker) {
-    if (replacement.length === 0) {
-        throw new TypeError('Canonical compaction replacement cannot be empty.');
-    }
-    return replacement.map((record, index) => {
-        const semanticEnvelope = withoutHistoryArtifact(record);
-        return index === 0 ? { ...semanticEnvelope, history_artifact: marker } : semanticEnvelope;
-    });
-}
-function withoutHistoryArtifact(record) {
-    return {
-        message_id: record.message_id,
-        turn_id: record.turn_id,
-        message: record.message,
-        ...(record.turn_config ? { turn_config: record.turn_config } : {}),
-    };
-}
-function activeGeneration(records) {
-    const artifactGeneration = records[0]?.history_artifact?.generation;
-    if (artifactGeneration !== undefined)
-        return artifactGeneration;
-    const first = records[0]?.message;
-    if (!first || first.role !== 'user')
-        return 0;
-    const marker = Reflect.get(first, 'archonCompaction');
-    if (!marker || typeof marker !== 'object' || Array.isArray(marker))
-        return 0;
-    const generation = Reflect.get(marker, 'generation');
-    return typeof generation === 'number' && Number.isSafeInteger(generation) && generation >= 0
-        ? generation
-        : 0;
-}
-function safeCompactionId(value) {
-    const sanitized = value.trim().replaceAll(/[^A-Za-z0-9._-]/gu, '-');
-    if (!sanitized)
-        throw new TypeError('Compaction id is required.');
-    const normalized = /^[A-Za-z0-9]/u.test(sanitized) ? sanitized : `c${sanitized}`;
-    return normalized.slice(0, 120);
-}
-function replacementSnapshotId(metadata) {
-    if (!metadata || typeof metadata !== 'object' || Array.isArray(metadata))
-        return undefined;
-    const value = Reflect.get(metadata, 'replacementId');
-    return typeof value === 'string' && value.trim() ? value : undefined;
-}
-function detached(value) {
-    return structuredClone(value);
-}
-async function replaceRecoveredHistory(files, path, records, allowPendingToolCallTail) {
     if (allowPendingToolCallTail) {
         await files.replaceActive(path, records);
         return files.readActiveStrict(path);
@@ -599,8 +350,7 @@ async function recoverReadHistory(files, path, decoded, options) {
     if ((verifiedModes & recoveryMode) === 0) {
         const recovery = repairCanonicalHistory(decoded, { allowPendingToolCallTail });
         if (recovery.issues.length > 0) {
-            records = recovery.records;
-            records = await replaceRecoveredHistory(files, path, records, allowPendingToolCallTail);
+            records = await replaceRecoveredHistory(files, path, allowPendingToolCallTail);
             options.notify();
         }
         else if (reusable) {

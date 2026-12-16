@@ -9,17 +9,11 @@
  */
 import crypto from 'node:crypto';
 import { ilinkFetch } from './ilink-fetch.js';
-import { buildIlinkBaseInfo, buildIlinkCommonHeaders } from './ilink-wire.js';
-// ---------------------------------------------------------------------------
-// Constants
-// ---------------------------------------------------------------------------
+import { buildIlinkBaseInfo, buildIlinkCommonHeaders, parseIlinkJson } from './ilink-wire.js';
 const DEFAULT_BASE_URL = 'https://ilinkai.weixin.qq.com';
 const DEFAULT_LONG_POLL_TIMEOUT_MS = 35_000;
 const DEFAULT_API_TIMEOUT_MS = 15_000;
 const DEFAULT_CONFIG_TIMEOUT_MS = 10_000;
-// ---------------------------------------------------------------------------
-// ILinkClient
-// ---------------------------------------------------------------------------
 export class ILinkClient {
     baseUrl;
     token;
@@ -48,7 +42,7 @@ export class ILinkClient {
      * Long-poll for new messages. Server holds the connection up to `longPollTimeoutMs`.
      * On client-side timeout (AbortError) returns an empty response with ret=0.
      */
-    async getUpdates(getUpdatesBuf, timeoutMs) {
+    async getUpdates(getUpdatesBuf, timeoutMs, signal) {
         try {
             const text = await this.apiFetch({
                 endpoint: 'ilink/bot/getupdates',
@@ -58,8 +52,10 @@ export class ILinkClient {
                 },
                 timeoutMs: timeoutMs ?? this.longPollTimeoutMs,
                 label: 'getUpdates',
+                signal,
             });
-            return JSON.parse(text);
+            // Lossless: a uint64 `message_id` must not be rounded by JSON.parse.
+            return parseIlinkJson(text);
         }
         catch (err) {
             if (err instanceof Error && err.name === 'AbortError') {
@@ -68,9 +64,6 @@ export class ILinkClient {
             throw err;
         }
     }
-    // -------------------------------------------------------------------------
-    // sendMessage
-    // -------------------------------------------------------------------------
     /** Send a message (text, image, video, file). */
     async sendMessage(req) {
         const text = await this.apiFetch({
@@ -79,12 +72,12 @@ export class ILinkClient {
             timeoutMs: this.timeoutMs,
             label: 'sendMessage',
         });
-        const resp = JSON.parse(text || '{}');
+        const resp = parseIlinkJson(text || '{}');
         if (resp.ret !== undefined && resp.ret !== 0) {
-            throw new Error(`sendMessage ret=${resp.ret}`);
+            throw withIlinkRet(new Error(`sendMessage ret=${resp.ret}`), resp.ret, resp.errmsg);
         }
         if (resp.errcode !== undefined && resp.errcode !== 0) {
-            throw new Error(`sendMessage errcode=${resp.errcode}`);
+            throw withIlinkRet(new Error(`sendMessage errcode=${resp.errcode}`), resp.errcode, resp.errmsg);
         }
     }
     // -------------------------------------------------------------------------
@@ -98,12 +91,8 @@ export class ILinkClient {
             timeoutMs: this.timeoutMs,
             label: 'getUploadUrl',
         });
-        return JSON.parse(text);
+        return parseIlinkJson(text);
     }
-    // -------------------------------------------------------------------------
-    // sendTyping
-    // -------------------------------------------------------------------------
-    /** Send a typing indicator to a user. */
     async sendTyping(req) {
         await this.apiFetch({
             endpoint: 'ilink/bot/sendtyping',
@@ -112,9 +101,6 @@ export class ILinkClient {
             label: 'sendTyping',
         });
     }
-    // -------------------------------------------------------------------------
-    // getConfig
-    // -------------------------------------------------------------------------
     /** Fetch bot config (typing_ticket) for a given user. */
     async getConfig(ilinkUserId, contextToken) {
         const text = await this.apiFetch({
@@ -127,7 +113,7 @@ export class ILinkClient {
             timeoutMs: DEFAULT_CONFIG_TIMEOUT_MS,
             label: 'getConfig',
         });
-        return JSON.parse(text);
+        return parseIlinkJson(text);
     }
     // -------------------------------------------------------------------------
     // Internal fetch wrapper
@@ -137,7 +123,16 @@ export class ILinkClient {
         const bodyStr = JSON.stringify(params.body);
         const headers = buildHeaders({ token: this.token, body: bodyStr });
         const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), params.timeoutMs);
+        let timerFired = false;
+        const timer = setTimeout(() => {
+            timerFired = true;
+            controller.abort();
+        }, params.timeoutMs);
+        const onAbort = () => controller.abort();
+        if (params.signal?.aborted)
+            onAbort();
+        else
+            params.signal?.addEventListener('abort', onAbort, { once: true });
         try {
             const res = await ilinkFetch(url.toString(), {
                 method: 'POST',
@@ -145,7 +140,6 @@ export class ILinkClient {
                 body: bodyStr,
                 signal: controller.signal,
             });
-            clearTimeout(timer);
             const rawText = await res.text();
             if (!res.ok) {
                 throw new Error(`${params.label} ${res.status}: ${rawText}`);
@@ -153,14 +147,36 @@ export class ILinkClient {
             return rawText;
         }
         catch (err) {
-            clearTimeout(timer);
+            // The long poll reads an abort as "no messages yet", so it keeps the bare
+            // AbortError. Every other call must tell a real timeout apart from the
+            // caller stopping the round: only the internal timer counts as a timeout.
+            if (timerFired && !params.signal?.aborted && params.label !== 'getUpdates') {
+                throw timedOutError(`${params.label} timed out after ${params.timeoutMs}ms`, err);
+            }
             throw err;
+        }
+        finally {
+            clearTimeout(timer);
+            params.signal?.removeEventListener('abort', onAbort);
         }
     }
 }
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
+/** An error that says the request timed out rather than that the caller stopped it. */
+export function timedOutError(message, cause) {
+    const error = new Error(message);
+    error.timedOut = true;
+    if (cause !== undefined)
+        error.cause = cause;
+    return error;
+}
+/** Keep the platform code on the error so callers can act on it without parsing text. */
+export function withIlinkRet(error, ret, errmsg) {
+    const typed = error;
+    typed.ilinkRet = ret;
+    if (errmsg)
+        typed.ilinkErrmsg = errmsg;
+    return error;
+}
 function ensureTrailingSlash(url) {
     return url.endsWith('/') ? url : `${url}/`;
 }

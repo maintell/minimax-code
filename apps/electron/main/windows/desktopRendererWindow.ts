@@ -3,19 +3,31 @@ import { DESKTOP_WINDOW_KIND_ARGUMENT_PREFIX, DESKTOP_APPEARANCE_CAPABILITY_ARGU
 import { IPC_CHANNELS } from "../config/constants";
 import logger from "../utils/logger";
 import { onDesktopAppearanceCommitted } from "../modules/desktop-appearance";
+import { onDesktopLanguageCommitted } from "../modules/desktop-language";
 const WINDOW_CAPABILITIES = {
     main: { appearance: true },
     'mini-chat': { appearance: true },
+    session: { appearance: true },
     login: { appearance: true },
     onboarding: { appearance: true },
     'log-viewer': { appearance: true },
 };
 const registeredDesktopRenderers = new Map();
 let appearanceBroadcastingInitialized = false;
+export function isRegisteredMainRenderer(contents) {
+    const registered = registeredDesktopRenderers.get(contents.id);
+    return (registered?.kind === 'main' && registered.webContents === contents && !contents.isDestroyed());
+}
+export function listRegisteredMainRenderers() {
+    return [...registeredDesktopRenderers.values()]
+        .filter(({ kind, webContents }) => kind === 'main' && !webContents.isDestroyed())
+        .map(({ webContents }) => webContents);
+}
 function ensureAppearanceBroadcasting() {
     if (appearanceBroadcastingInitialized)
         return;
     onDesktopAppearanceCommitted(broadcastDesktopAppearance);
+    onDesktopLanguageCommitted(broadcastDesktopLanguage);
     appearanceBroadcastingInitialized = true;
 }
 function registerDesktopRenderer(window, kind, capabilities) {
@@ -61,6 +73,20 @@ function broadcastDesktopAppearance(snapshot) {
         }
         catch (error) {
             logger.warn(`[DesktopAppearance] Failed to update ${registered.kind} window: ${String(error)}`);
+        }
+    }
+}
+function broadcastDesktopLanguage(language) {
+    for (const [webContentsId, registered] of registeredDesktopRenderers) {
+        if (registered.webContents.isDestroyed()) {
+            registeredDesktopRenderers.delete(webContentsId);
+            continue;
+        }
+        try {
+            registered.webContents.send(IPC_CHANNELS.DESKTOP_LANGUAGE_CHANGED, language);
+        }
+        catch (error) {
+            logger.warn(`[DesktopLanguage] Failed to update ${registered.kind} window: ${String(error)}`);
         }
     }
 }

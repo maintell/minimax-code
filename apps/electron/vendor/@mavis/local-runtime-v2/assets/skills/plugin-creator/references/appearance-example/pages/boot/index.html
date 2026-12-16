@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Harbor startup</title>
+    <style>
+      html,
+      body {
+        margin: 0;
+        height: 100%;
+        background: #0f1b2d;
+        color: #e8f1f8;
+        font: 16px sans-serif;
+      }
+      body {
+        display: grid;
+        place-items: center;
+      }
+      .wave {
+        width: 120px;
+        height: 120px;
+        border-radius: 50%;
+        background: #4cc9f0;
+        animation: pulse 1.6s ease-in-out infinite;
+      }
+      @media (prefers-reduced-motion: reduce) {
+        .wave {
+          animation: none;
+        }
+      }
+      @keyframes pulse {
+        50% {
+          transform: scale(0.8);
+          opacity: 0.6;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <div>
+      <div class="wave"></div>
+      <p id="greeting"></p>
+    </div>
+    <script>
+      const host = window.mcodeAppearance;
+      host.getSettings().then((settings) => {
+        document.getElementById('greeting').textContent = settings.greeting;
+      });
+      // Leave one second after MiniMax Code is ready; Esc and the 30-second limit are the Host's.
+      host.onReady(() => setTimeout(() => host.dismiss(), 1000));
+    </script>
+  </body>
+</html>

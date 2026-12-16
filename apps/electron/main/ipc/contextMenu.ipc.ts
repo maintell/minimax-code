@@ -1,10 +1,7 @@
-/**
- * 右键菜单 IPC 处理器
- * 为渲染进程提供文字选中后的右键复制功能，以及图片右键菜单
- */
 import { shell, nativeImage, net, Menu, clipboard, ipcMain, BrowserWindow, MenuItem, app } from "electron";
 import { fileURLToPath } from "node:url";
 import { getIsEn } from "../utils/tool";
+import { bunnyIslandHideActions } from "../windows/menu-target";
 import { IPC_CHANNELS } from "../config/constants";
 function getLocalImagePath(params) {
     const filePath = params.filePath?.trim();
@@ -87,6 +84,15 @@ function showCopyImageMenu(imageSrc) {
     ]);
     menu.popup();
 }
+function clipboardHasPlainText() {
+    try {
+        return clipboard.availableFormats().includes('text/plain');
+    }
+    catch (error) {
+        console.error('[ContextMenu] Read clipboard formats failed:', error);
+        return false;
+    }
+}
 function setupImageContextMenuIPC() {
     ipcMain.handle(IPC_CHANNELS.SYSTEM_SHOW_IMAGE_CONTEXT_MENU, async (event, params) => {
         const isEn = getIsEn();
@@ -96,34 +102,83 @@ function setupImageContextMenuIPC() {
         if (!filePath && !imageSrc) {
             return { success: false, error: 'No image context target' };
         }
-        const template = [
-            {
-                label: isEn ? 'Copy' : '复制',
-                click: () => {
-                    void readImageForClipboard({ filePath, imageSrc })
-                        .then((image) => {
-                        clipboard.writeImage(image);
-                    })
-                        .catch((error) => {
-                        console.error('[ContextMenu] Copy image failed:', error);
-                    });
+        const window = BrowserWindow.fromWebContents(event.sender) ?? undefined;
+        // Resolve with the item the user chose so the renderer can report the media action it
+        // could not otherwise observe. `success` is that item's own outcome; a dismissed menu
+        // reports no action.
+        return new Promise((resolve) => {
+            let settled = false;
+            // `popup`'s callback runs when the menu closes, which for an async item is long before
+            // its own outcome is known — a remote image is still downloading by then. Only a menu
+            // dismissed without a choice resolves there; a chosen item keeps the promise open and
+            // resolves with its own result, so the click and the outcome both survive.
+            let chosen;
+            const finish = (value) => {
+                if (settled)
+                    return;
+                settled = true;
+                resolve(value);
+            };
+            const template = [
+                {
+                    label: isEn ? 'Copy' : '复制',
+                    click: () => {
+                        chosen = 'copy';
+                        void readImageForClipboard({ filePath, imageSrc })
+                            .then((image) => {
+                            clipboard.writeImage(image);
+                            finish({ success: true, action: 'copy' });
+                        })
+                            .catch((error) => {
+                            console.error('[ContextMenu] Copy image failed:', error);
+                            finish({ success: false, action: 'copy' });
+                        });
+                    },
                 },
-            },
-        ];
-        if (revealableFilePath) {
-            template.push({ type: 'separator' }, createShowImageInFolderMenuItem(revealableFilePath, isEn));
-        }
-        const menu = Menu.buildFromTemplate(template);
-        menu.popup({ window: BrowserWindow.fromWebContents(event.sender) ?? undefined });
-        return { success: true };
+            ];
+            if (revealableFilePath && params.showInFolder !== false) {
+                template.push({ type: 'separator' }, {
+                    label: isEn ? 'Show in Folder' : '在文件夹中显示',
+                    click: () => {
+                        chosen = 'show_in_folder';
+                        try {
+                            shell.showItemInFolder(revealableFilePath);
+                            finish({ success: true, action: 'show_in_folder' });
+                        }
+                        catch (error) {
+                            console.error('[ContextMenu] Show image in folder failed:', error);
+                            finish({ success: false, action: 'show_in_folder' });
+                        }
+                    },
+                });
+            }
+            if (params.allowShare === true) {
+                template.push({
+                    label: isEn ? 'Share…' : '分享…',
+                    click: () => {
+                        chosen = 'share';
+                        finish({ success: true, action: 'share' });
+                    },
+                });
+            }
+            Menu.buildFromTemplate(template).popup({
+                window,
+                callback: () => {
+                    if (!chosen)
+                        finish({ success: true });
+                },
+            });
+        });
     });
 }
-/**
- * 为 WebContents 设置右键菜单
- */
 function setupContextMenuForWebContents(webContents) {
     webContents.on('context-menu', (event, params) => {
         const isEn = getIsEn();
+        const hideBunnyIsland = params.isEditable ? undefined : bunnyIslandHideActions.get(webContents);
+        const hideIslandItem = hideBunnyIsland && {
+            label: isEn ? 'Hide Bunny Island' : '隐藏 Bunny 灵动岛',
+            click: hideBunnyIsland,
+        };
         // Image right-click: use Electron's built-in copyImageAt for reliable copying.
         if (params.mediaType === 'image') {
             const imagePath = getRevealableImagePath({ imageSrc: params.srcURL });
@@ -138,36 +193,47 @@ function setupContextMenuForWebContents(webContents) {
             if (imagePath) {
                 template.push({ type: 'separator' }, createShowImageInFolderMenuItem(imagePath, isEn));
             }
+            if (hideIslandItem)
+                template.push({ type: 'separator' }, hideIslandItem);
             const menu = Menu.buildFromTemplate(template);
             menu.popup();
             return;
         }
         const menu = new Menu();
-        // 如果有选中的文字，显示复制选项
         if (params.selectionText) {
             menu.append(new MenuItem({
                 label: isEn ? 'Copy' : '复制',
                 role: 'copy',
             }));
         }
-        // 如果是可编辑区域，显示粘贴选项
         if (params.isEditable) {
             menu.append(new MenuItem({
                 label: isEn ? 'Paste' : '粘贴',
                 role: 'paste',
             }));
-            // 如果有选中文字，显示剪切选项
+            // Excel 等来源会同时放入文字和图片，普通粘贴会变成图片附件；
+            // pasteAndMatchStyle 只向页面提供 text/plain。
+            if (clipboardHasPlainText()) {
+                menu.append(new MenuItem({
+                    label: isEn ? 'Paste as Plain Text' : '粘贴为文字',
+                    role: 'pasteAndMatchStyle',
+                }));
+            }
             if (params.selectionText) {
                 menu.insert(0, new MenuItem({
                     label: isEn ? 'Cut' : '剪切',
                     role: 'cut',
                 }));
             }
-            // 全选
             menu.append(new MenuItem({
                 label: isEn ? 'Select All' : '全选',
                 role: 'selectAll',
             }));
+        }
+        if (hideIslandItem) {
+            if (menu.items.length > 0)
+                menu.append(new MenuItem({ type: 'separator' }));
+            menu.append(new MenuItem(hideIslandItem));
         }
         // 只有当菜单有项目时才显示
         if (menu.items.length > 0) {
@@ -181,11 +247,9 @@ function setupContextMenuForWebContents(webContents) {
  */
 export function setupContextMenuIPC() {
     setupImageContextMenuIPC();
-    // 监听所有新创建的 WebContents
     app.on('web-contents-created', (_, webContents) => {
         setupContextMenuForWebContents(webContents);
     });
-    // 为已存在的窗口设置右键菜单
     BrowserWindow.getAllWindows().forEach((window) => {
         setupContextMenuForWebContents(window.webContents);
     });

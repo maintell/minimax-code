@@ -70,9 +70,12 @@
  * Streaming cmds (send/resume) ack first, then hand the SSE Response to the
  * injected RcStreamPump (T3) — the router never reads stream bodies.
  *
- * cmd dedupe: 5-min LRU on cmd.id — a duplicate re-sends the cached ack/err
+ * cmd dedupe: 5-min LRU on command owner + cmd.id — a duplicate re-sends the cached ack/err
  * and never re-invokes downstream (protocol §5; prevents double send/create).
- * While the original is still in flight the duplicate is dropped (logged).
+ * While the original is still in flight the duplicate is dropped (logged). A
+ * reply too large to cache leaves only a "completed" marker: read-only
+ * commands re-run, everything else is answered with PAYLOAD_TOO_LARGE so the
+ * phone fails fast instead of waiting for the gateway's ack timeout.
  *
  * Failures map to err.<domain>.<action> {code, message, retryable} with
  * in_reply_to = cmd.id; codes are UPPER_SNAKE domain codes aligned to the
@@ -80,10 +83,41 @@
  * DAEMON_UNAVAILABLE, …).
  */
 import { ackTypeForCmd, errTypeForCmd, makeFrame } from './frame-codec.js';
+import { boundHistoryPage, isPayload, truncationNotice } from './session-history-bounds.js';
 /** V1 agent scoping (plan §4 defaultAgent): list/create fall to 'mavis'. */
 export const DEFAULT_AGENT_NAME = 'mavis';
 export const CMD_DEDUP_TTL_MS = 5 * 60 * 1000;
 export const CMD_DEDUP_MAX_ENTRIES = 512;
+/**
+ * Largest ack/err frame (encoded UTF-8 bytes) the dedupe cache keeps verbatim.
+ *
+ * Anything bigger only leaves a "completed" marker: caching a whole
+ * `cmd.session.history` page kept the Electron main process holding ~76MB per
+ * reply (audit 2026-11-07), and 512 unbounded entries reached ~1.5GB before
+ * V8 OOM. The marker still answers "did this command already run?" so a
+ * reconnect duplicate never replays a side effect.
+ */
+export const REPLY_CACHE_MAX_FRAME_BYTES = 64 * 1024;
+export { RC_HISTORY_PAGE_MAX_BYTES, RC_HISTORY_TOOL_FIELD_MAX_BYTES, } from './session-history-bounds.js';
+/**
+ * Commands whose ack is a pure read of local-runtime state. Only these may be
+ * re-executed when a duplicate arrives for a reply too large to cache — the
+ * re-run has no side effect, so protocol §5 dedupe still holds. Everything
+ * else (send / new / stop / permission.respond / pin / reorder / update /
+ * delete) is answered with PAYLOAD_TOO_LARGE instead: the side effect must not
+ * be replayed, but the phone must not be left waiting for the gateway's ack
+ * timeout either.
+ */
+const READ_ONLY_COMMAND_TYPES = new Set([
+    'cmd.session.list',
+    'cmd.session.history',
+    'cmd.session.get',
+    'cmd.workspace.list',
+    'cmd.model.list',
+    'cmd.projects.list',
+    'cmd.pinned.list',
+    'cmd.skill.list',
+]);
 /** Synthetic origin for in-process Requests — routing is pathname-only. */
 const LOCAL_ORIGIN = 'http://rc-bridge.local';
 const DESKTOP_API = '/minimax-desktop/api/v1';
@@ -94,32 +128,78 @@ const RC_FILE_CONTENT_MAX_BYTES_HEADER = 'X-MCode-Remote-Control-File-Content-Ma
 const ROUTE_HEADER_ALLOWLIST = new Set([RC_FILE_CONTENT_MAX_BYTES_HEADER.toLowerCase()]);
 export function createCommandRouter(deps) {
     const nowMs = deps.nowMs ?? Date.now;
-    // cmd.id → cached reply frame (ack or err), 5min TTL LRU (Map keeps
-    // insertion order; refreshed entries are re-inserted at the tail).
+    // owner + cmd.id → cached reply, 5min TTL LRU (Map keeps insertion order;
+    // refreshed entries are re-inserted at the tail). Small replies keep the
+    // whole frame; oversized ones keep only the "already completed" fact.
     const replyCache = new Map();
     const inFlight = new Set();
-    function cacheReply(cmdId, frame) {
-        replyCache.delete(cmdId);
-        replyCache.set(cmdId, { frame, expiresAtMs: nowMs() + CMD_DEDUP_TTL_MS });
+    /** Sum of `bytes` over every cached frame — reported on evict/purge. */
+    let cachedFrameBytes = 0;
+    function forgetEntry(key) {
+        const entry = replyCache.get(key);
+        if (!entry)
+            return undefined;
+        replyCache.delete(key);
+        if (entry.kind === 'frame')
+            cachedFrameBytes -= entry.bytes;
+        return entry;
+    }
+    /**
+     * Drop TTL-expired entries oldest-first. Every entry shares one TTL, so
+     * insertion order is also expiry order and the scan can stop at the first
+     * live entry. Called on each write because expiry was previously only
+     * observed when the same cmd.id came back — i.e. effectively never.
+     */
+    function purgeExpiredEntries() {
+        const now = nowMs();
+        let purged = 0;
+        for (const [key, entry] of replyCache) {
+            if (entry.expiresAtMs > now)
+                break;
+            forgetEntry(key);
+            purged += 1;
+        }
+        return purged;
+    }
+    function cacheReply(commandKey, frame) {
+        const purged = purgeExpiredEntries();
+        // Encoded size is the cache criterion, so measure the frame exactly as
+        // frame-codec would. One transient serialization per reply; the bounded
+        // page size from RC_HISTORY_PAGE_MAX_BYTES keeps that copy small.
+        const bytes = Buffer.byteLength(JSON.stringify(frame), 'utf8');
+        forgetEntry(commandKey);
+        replyCache.set(commandKey, bytes <= REPLY_CACHE_MAX_FRAME_BYTES
+            ? { kind: 'frame', frame, bytes, expiresAtMs: nowMs() + CMD_DEDUP_TTL_MS }
+            : { kind: 'completed', expiresAtMs: nowMs() + CMD_DEDUP_TTL_MS });
+        if (bytes <= REPLY_CACHE_MAX_FRAME_BYTES)
+            cachedFrameBytes += bytes;
+        let evicted = 0;
         while (replyCache.size > CMD_DEDUP_MAX_ENTRIES) {
             const oldest = replyCache.keys().next().value;
             if (oldest === undefined)
                 break;
-            replyCache.delete(oldest);
+            forgetEntry(oldest);
+            evicted += 1;
+        }
+        if (purged > 0 || evicted > 0) {
+            deps.logger.info(`[rc.router] event=reply_cache_evict purged=${purged} evicted=${evicted} entries=${replyCache.size} cached_bytes=${cachedFrameBytes}`);
         }
     }
-    function cachedReply(cmdId) {
-        const entry = replyCache.get(cmdId);
+    function cachedReply(commandKey) {
+        const entry = replyCache.get(commandKey);
         if (!entry)
             return undefined;
         if (entry.expiresAtMs <= nowMs()) {
-            replyCache.delete(cmdId);
+            forgetEntry(commandKey);
             return undefined;
         }
-        return entry.frame;
+        return entry.kind === 'frame' ? { kind: 'frame', frame: entry.frame } : { kind: 'completed' };
     }
     return {
         async handleCommand(cmd, reply, context) {
+            if (context?.signal?.aborted)
+                return;
+            const commandKey = JSON.stringify([context?.commandScope ?? '', cmd.id]);
             const startedAtMs = nowMs();
             const traceId = cmd.trace_id;
             const correlation = correlationForCmd(cmd);
@@ -138,19 +218,47 @@ export function createCommandRouter(deps) {
                 stage: 'command_received',
                 outcome: 'started',
             });
-            const cached = cachedReply(cmd.id);
-            if (cached) {
+            const cached = cachedReply(commandKey);
+            if (cached?.kind === 'frame') {
                 logRcCase(deps.logger, 'info', {
                     ...caseBase,
                     stage: 'command_deduplicated',
                     outcome: 'cached_reply',
                     elapsed_ms: Math.max(0, nowMs() - startedAtMs),
                 });
-                deps.logger.info(`[rc.router] duplicate cmd id=${cmd.id} → re-sending cached ${cached.type}`);
-                reply(cached);
+                deps.logger.info(`[rc.router] duplicate cmd id=${cmd.id} → re-sending cached ${cached.frame.type}`);
+                reply(cached.frame);
                 return;
             }
-            if (inFlight.has(cmd.id)) {
+            if (cached?.kind === 'completed') {
+                // The original reply was too large to keep. A read-only command can
+                // simply run again; anything else must not replay its side effects,
+                // but it still owes the phone an answer — staying silent leaves it
+                // waiting for RGW's ack timeout and then re-issuing the same command.
+                if (!isReadOnlyCommand(cmd)) {
+                    logRcCase(deps.logger, 'warn', {
+                        ...caseBase,
+                        stage: 'command_deduplicated',
+                        outcome: 'completed_drop',
+                        elapsed_ms: Math.max(0, nowMs() - startedAtMs),
+                    });
+                    deps.logger.warn(`[rc.router] duplicate cmd id=${cmd.id} type=${cmd.type} completed earlier with an oversized reply → answered PAYLOAD_TOO_LARGE (no cached frame, side effects never replayed)`);
+                    reply(makeFrame(errTypeForCmd(cmd.type), {
+                        code: 'PAYLOAD_TOO_LARGE',
+                        message: 'the command already ran; its reply was too large to keep, refresh to read the result',
+                        retryable: false,
+                    }, { inReplyTo: cmd.id, traceId }));
+                    return;
+                }
+                logRcCase(deps.logger, 'info', {
+                    ...caseBase,
+                    stage: 'command_deduplicated',
+                    outcome: 'completed_reexecute',
+                    elapsed_ms: Math.max(0, nowMs() - startedAtMs),
+                });
+                deps.logger.info(`[rc.router] duplicate cmd id=${cmd.id} type=${cmd.type} completed earlier with an oversized reply → re-running read-only command`);
+            }
+            if (inFlight.has(commandKey)) {
                 logRcCase(deps.logger, 'warn', {
                     ...caseBase,
                     stage: 'command_deduplicated',
@@ -160,16 +268,39 @@ export function createCommandRouter(deps) {
                 deps.logger.warn(`[rc.router] duplicate cmd id=${cmd.id} still in flight → dropped`);
                 return;
             }
-            inFlight.add(cmd.id);
+            inFlight.add(commandKey);
             if (!traceId) {
                 deps.logger.warn(`[rc.router] event=missing_trace_id trace_id= rc_cmd_id=${cmd.id} rc_operation_id=${correlation.rcOperationId ?? ''} session_id=${correlation.sessionId ?? ''} cmd_type=${cmd.type}`);
             }
             const replyOnce = (frame) => {
-                cacheReply(cmd.id, frame);
-                reply(frame);
+                // Keep a completed command's dedup fact across reconnects, even when
+                // its original socket has gone. Never replay its side effects.
+                cacheReply(commandKey, frame);
+                if (!context?.signal?.aborted)
+                    reply(frame);
             };
             try {
-                const outcome = await dispatch(deps, cmd, context);
+                const signal = context?.signal;
+                const scopedDeps = signal
+                    ? {
+                        ...deps,
+                        invoke: (request) => {
+                            signal.throwIfAborted();
+                            return deps.invoke(new Request(request, {
+                                signal: AbortSignal.any([signal, request.signal]),
+                            }));
+                        },
+                        ...(deps.onSessionComposerModeChange
+                            ? {
+                                onSessionComposerModeChange: (change) => {
+                                    signal.throwIfAborted();
+                                    return deps.onSessionComposerModeChange(change);
+                                },
+                            }
+                            : {}),
+                    }
+                    : deps;
+                const outcome = await dispatch(scopedDeps, cmd, context);
                 const elapsedMs = Math.max(0, nowMs() - startedAtMs);
                 if (outcome.kind === 'ack') {
                     const disposition = readString(outcome.payload.disposition);
@@ -201,6 +332,10 @@ export function createCommandRouter(deps) {
                     // Ack precedes the final stream (§6 rule 1). Each outcome carries
                     // one final response, so the pump starts once after the disposition.
                     if (outcome.stream) {
+                        if (signal?.aborted) {
+                            void outcome.stream.response.body?.cancel().catch(() => undefined);
+                            return;
+                        }
                         deps.pump.start({
                             sessionId: outcome.stream.sessionId,
                             cmdId: cmd.id,
@@ -208,6 +343,7 @@ export function createCommandRouter(deps) {
                             response: outcome.stream.response,
                             traceId,
                             streamScope: context?.streamScope,
+                            signal,
                         });
                     }
                 }
@@ -216,6 +352,16 @@ export function createCommandRouter(deps) {
                 }
             }
             catch (err) {
+                if (context?.signal?.aborted) {
+                    // The runtime may already have committed a send before observing
+                    // cancellation. Do not turn reconnect replay into a second send.
+                    cacheReply(commandKey, makeFrame(errTypeForCmd(cmd.type), {
+                        code: 'COMMAND_CANCELLED',
+                        message: 'connection ended before command completion; refresh session state',
+                        retryable: false,
+                    }, { inReplyTo: cmd.id, traceId }));
+                    return;
+                }
                 const message = redactLogValue(err instanceof Error ? err.message : String(err));
                 logRcCase(deps.logger, 'error', {
                     ...caseBase,
@@ -228,10 +374,22 @@ export function createCommandRouter(deps) {
                 replyOnce(makeFrame(errTypeForCmd(cmd.type), { code: 'INTERNAL_ERROR', message, retryable: true }, { inReplyTo: cmd.id, traceId }));
             }
             finally {
-                inFlight.delete(cmd.id);
+                inFlight.delete(commandKey);
             }
         },
     };
+}
+/**
+ * True when re-running `cmd` is observationally free: the switch-driven read
+ * commands, plus any generic-channel route whose HTTP method cannot mutate.
+ * Drives the oversized-reply duplicate policy (see REPLY_CACHE_MAX_FRAME_BYTES).
+ */
+function isReadOnlyCommand(cmd) {
+    if (cmd.route) {
+        const method = cmd.route.method.toUpperCase();
+        return method === 'GET' || method === 'HEAD';
+    }
+    return READ_ONLY_COMMAND_TYPES.has(cmd.type);
 }
 async function dispatch(deps, cmd, context) {
     const payload = cmd.payload ?? {};
@@ -444,14 +602,22 @@ async function sessionHistory(deps, cmd, payload) {
     const response = await invokeLocal(deps, cmd, new Request(url));
     if (!response.ok)
         return { kind: 'err', err: await toErrShape(response, 'session') };
-    const body = await readJson(response);
-    const messages = Array.isArray(body.messages) ? body.messages : [];
-    deps.logger.info(`[rc.router] ${cmd.type} id=${cmd.id} route=${routeForLog(url)} status=${response.status} count=${messages.length}`);
+    // Read the body as text: the untruncated page size is then free
+    // (Buffer.byteLength allocates nothing), instead of costing a second full
+    // serialization of the message array just for the original_bytes log field.
+    const rawBody = await response.text();
+    const body = parseJsonPayload(rawBody);
+    const rawMessages = Array.isArray(body.messages) ? body.messages : [];
+    const originalBytes = Buffer.byteLength(rawBody, 'utf8');
+    const bounded = boundHistoryPage(rawMessages, truncationNotice(deps.getAppLocale?.()));
+    deps.logger.info(`[rc.router] ${cmd.type} id=${cmd.id} route=${routeForLog(url)} status=${response.status} count=${bounded.messages.length} bytes=${bounded.bytes} truncated_fields=${bounded.truncatedFields} dropped_messages=${bounded.droppedMessages} original_bytes=${originalBytes}`);
     // GetMessages pages come back ascending/chronological — the sqlite reader
     // (listDisplayMessageRows) selects newest-first then reverses, and sets
     // its own nextCursor to messages[0].msg_id. So the page's oldest row is
     // messages[0]; its msg_id is the IDL oldest_msg_id (next before_msg_id).
-    const first = messages[0];
+    // Bounding only ever drops from that oldest end, so the cursor keeps
+    // pointing at a real row and the phone's next `before` page loses nothing.
+    const first = bounded.messages[0];
     const oldestMsgId = first && typeof first === 'object' && !Array.isArray(first)
         ? (readString(first.msg_id) ?? readString(first.msgId))
         : undefined;
@@ -460,18 +626,32 @@ async function sessionHistory(deps, cmd, payload) {
         payload: {
             // AgentMessageProtocol[] passed through verbatim — rgw re-embeds
             // messages_json byte-for-byte into `messages`; individual message
-            // objects are never reshaped here.
-            messages_json: JSON.stringify(messages),
-            has_more: readBoolean(body.has_more) ?? readBoolean(body.hasMore) ?? false,
+            // objects are never reshaped here, only bounded in size.
+            messages_json: bounded.messagesJson,
+            has_more: bounded.droppedMessages > 0
+                ? true
+                : (readBoolean(body.has_more) ?? readBoolean(body.hasMore) ?? false),
             oldest_msg_id: oldestMsgId ?? '',
         },
     };
+}
+function parseJsonPayload(text) {
+    try {
+        const parsed = JSON.parse(text);
+        return isPayload(parsed) ? parsed : {};
+    }
+    catch {
+        return {};
+    }
 }
 // ─── 3. cmd.session.send (SSE; disposition sent|queued) ────────────────
 async function sessionSend(deps, cmd, payload) {
     const sessionId = readString(payload.session_id);
     if (!sessionId)
         return missingField('session_id');
+    const action = readSideMessageAction(payload);
+    if (action)
+        return sessionSideMessageAction(deps, cmd, sessionId, action, payload);
     const content = readString(payload.content);
     if (content === undefined)
         return missingField('content');
@@ -480,6 +660,11 @@ async function sessionSend(deps, cmd, payload) {
     const desktopBody = { content, ...modelBody(payload.model) };
     const legacyBody = { content, ...modelBody(payload.model) };
     const clientIntent = readString(payload.client_intent);
+    if (clientIntent === 'plan-entry') {
+        const modelError = await ensureRcContinuationModel(deps, cmd, sessionId, payload.model);
+        if (modelError)
+            return { kind: 'err', err: modelError };
+    }
     if (clientIntent === 'plan-entry' ||
         clientIntent === 'plan-exit' ||
         clientIntent === 'retry-continuation') {
@@ -523,7 +708,8 @@ async function sessionSend(deps, cmd, payload) {
         };
     }
     const sendErr = await readErrorBody(sendResponse);
-    if (sendResponse.status === 409 && isBusyCode(sendErr.rawCode)) {
+    if (sendResponse.status === 409 &&
+        isQueueFallbackCode(sendErr.rawCode, desktopBody.client_intent !== undefined)) {
         // D-8: busy path — enqueue instead (Desktop queue keeps turn ordering).
         const desktopQueuePath = `${DESKTOP_API}/session/${encodeURIComponent(sessionId)}/queue`;
         const legacyQueuePath = `${LEGACY_MAVIS_API}/session/${encodeURIComponent(sessionId)}/queue`;
@@ -542,8 +728,60 @@ async function sessionSend(deps, cmd, payload) {
     }
     return { kind: 'err', err: errShapeFrom(sendResponse.status, sendErr, 'session') };
 }
+function readSideMessageAction(payload) {
+    const retry = readString(payload.retry_message_id) ?? readString(payload.retryMessageId);
+    const discard = readString(payload.discard_message_id) ?? readString(payload.discardMessageId);
+    if (retry && discard)
+        return { kind: 'conflict' };
+    if (retry)
+        return { kind: 'retry', messageId: retry };
+    if (discard)
+        return { kind: 'discard', messageId: discard };
+    return undefined;
+}
+/**
+ * Retry / discard of an undelivered side message: the same Desktop send route
+ * with `retry_message_id` / `discard_message_id`; the runtime ignores content.
+ * Forwarded as-is: never a legacy fallback (a 404 means the row is gone) and
+ * never a Queue fallback (the runtime already applied the side-message rules).
+ * Both conflicting ids still reach the runtime, which owns that rejection.
+ */
+async function sessionSideMessageAction(deps, cmd, sessionId, action, payload) {
+    const body = {
+        content: typeof payload.content === 'string' ? payload.content : '',
+        ...modelBody(payload.model),
+    };
+    if (action.kind === 'conflict') {
+        body.retry_message_id = readString(payload.retry_message_id) ?? payload.retryMessageId;
+        body.discard_message_id = readString(payload.discard_message_id) ?? payload.discardMessageId;
+    }
+    else if (action.kind === 'retry') {
+        body.retry_message_id = action.messageId;
+    }
+    else {
+        body.discard_message_id = action.messageId;
+    }
+    const response = await invokeLocal(deps, cmd, postJson(`${DESKTOP_API}/session/${encodeURIComponent(sessionId)}/message`, body));
+    if (response.ok) {
+        deps.logger.info(`[rc.router] ${cmd.type} id=${cmd.id} side_message_action=${action.kind} status=${response.status} disposition=sent`);
+        return {
+            kind: 'ack',
+            payload: { disposition: 'sent' },
+            stream: { sessionId, response },
+        };
+    }
+    return { kind: 'err', err: await toErrShape(response, 'session') };
+}
 // ─── 4. cmd.session.new (create-only, AD-5 — no content leg) ────────────
 async function sessionNew(deps, cmd, payload) {
+    // An RC Home session has no producer session model yet. Resolve it before
+    // creation so a stale config default cannot reject the session itself.
+    const resolved = isPayload(payload.model)
+        ? { model: payload.model }
+        : await rcCatalogModel(deps, cmd);
+    if ('error' in resolved)
+        return { kind: 'err', err: resolved.error };
+    const { model } = resolved;
     const agent = readString(payload.agent) ?? DEFAULT_AGENT_NAME;
     const workspace = readString(payload.workspace) ?? readString(payload.workspace_dir);
     const title = readString(payload.title);
@@ -570,9 +808,39 @@ async function sessionNew(deps, cmd, payload) {
         ...(runLocation && typeof runLocation === 'object' && !Array.isArray(runLocation)
             ? { run_location: runLocation }
             : {}),
-        ...modelBody(payload.model),
+        model,
     };
     return oneShot(deps, cmd, postJson(`${DESKTOP_API}/agent/${encodeURIComponent(agent)}/session`, body), 'session');
+}
+async function rcCatalogModel(deps, cmd) {
+    const response = await invokeLocal(deps, cmd, new Request(`${LOCAL_ORIGIN}${DESKTOP_API}/models/list`));
+    if (!response.ok)
+        return { error: await toErrShape(response, 'model') };
+    const models = (await readJson(response)).models;
+    const available = Array.isArray(models)
+        ? models.filter((item) => isPayload(item) && item.enabled !== false)
+        : [];
+    const selected = available.find((item) => item.selected === true) ?? available[0];
+    const providerId = readString(selected?.provider_id ?? selected?.providerId);
+    const modelId = readString(selected?.model_id ?? selected?.modelId);
+    if (!providerId || !modelId) {
+        return {
+            error: {
+                code: 'MODEL_SELECTION_UNAVAILABLE',
+                message: 'No available model for this Remote Control session',
+                retryable: false,
+            },
+        };
+    }
+    return {
+        model: {
+            provider_id: providerId,
+            model_id: modelId,
+            ...(selected?.variant !== undefined ? { variant: selected.variant } : {}),
+            ...(selected?.thinking !== undefined ? { thinking: selected.thinking } : {}),
+            ...(selected?.context_limit !== undefined ? { context_limit: selected.context_limit } : {}),
+        },
+    };
 }
 // ─── 5. cmd.session.resume (SSE, true resume) ───────────────────────────
 async function sessionResume(deps, cmd, payload) {
@@ -601,7 +869,6 @@ async function sessionResume(deps, cmd, payload) {
     deps.logger.info(`[rc.router] ${cmd.type} id=${cmd.id} route=${resume.route} status=${response.status}`);
     return { kind: 'ack', payload: {}, stream: { sessionId, response } };
 }
-// ─── 6. cmd.session.stop ────────────────────────────────────────────────
 async function sessionStop(deps, cmd, payload, context) {
     const sessionId = readString(payload.session_id);
     if (!sessionId)
@@ -623,7 +890,6 @@ async function sessionStop(deps, cmd, payload, context) {
         reason: 'user_stop',
     }), 'session');
 }
-// ─── 7. cmd.session.pin ─────────────────────────────────────────────────
 async function sessionPin(deps, cmd, payload) {
     const sessionId = readString(payload.session_id);
     if (!sessionId)
@@ -632,7 +898,6 @@ async function sessionPin(deps, cmd, payload) {
         return missingField('pinned');
     return oneShot(deps, cmd, postJson(`${DESKTOP_API}/pin/session`, { session_id: sessionId, pinned: payload.pinned }), 'session');
 }
-// ─── 8. cmd.permission.respond ──────────────────────────────────────────
 async function permissionRespond(deps, cmd, payload) {
     const groups = normalizePermissionResponses(payload);
     if (groups === undefined) {
@@ -1100,6 +1365,14 @@ async function genericExecute(deps, cmd) {
         if (!materializedPayload.ok)
             return { kind: 'err', err: materializedPayload.err };
     }
+    const goalSessionId = route.method.toUpperCase() === 'POST'
+        ? /\/session\/([^/?]+)\/goal$/.exec(route.path)?.[1]
+        : undefined;
+    if (goalSessionId) {
+        const modelError = await ensureRcContinuationModel(deps, cmd, decodeURIComponent(goalSessionId));
+        if (modelError)
+            return { kind: 'err', err: modelError };
+    }
     const url = `${LOCAL_ORIGIN}${route.path}`;
     const request = buildRequest(route.method, url, materializedPayload.payload, route.headers, deps.getRemoteControlFileContentMaxBytes?.());
     const response = await invokeLocal(deps, cmd, request);
@@ -1186,7 +1459,6 @@ async function materializeGenericAttachments(deps, method, payload, field = 'att
     }
     return { ok: true, payload: { ...payload, [field]: result } };
 }
-// ─── shared plumbing ────────────────────────────────────────────────────
 /** Invoke + verbatim-body ack (the §4 one-shot rule). */
 async function oneShot(deps, cmd, request, domain) {
     const response = await invokeLocal(deps, cmd, request);
@@ -1450,6 +1722,71 @@ function modelBody(model) {
         return {};
     return { model: model };
 }
+/** RC continuations run without a message model; retain the producer's session choice. */
+async function ensureRcContinuationModel(deps, cmd, sessionId, requested) {
+    const sessionResponse = await invokeLocal(deps, cmd, new Request(`${LOCAL_ORIGIN}${DESKTOP_API}/session/${encodeURIComponent(sessionId)}`));
+    if (!sessionResponse.ok)
+        return toErrShape(sessionResponse, 'session');
+    const sessionBody = await readJson(sessionResponse);
+    const session = isPayload(sessionBody.session) ? sessionBody.session : sessionBody;
+    const saved = isPayload(session.model) ? session.model : undefined;
+    const wanted = isPayload(requested) ? requested : undefined;
+    const providerId = readString(wanted?.provider_id ?? wanted?.providerId);
+    const modelId = readString(wanted?.model_id ?? wanted?.modelId);
+    if (saved && (!providerId || !modelId))
+        return undefined;
+    let selection = providerId && modelId ? wanted : undefined;
+    if (!selection) {
+        const listResponse = await invokeLocal(deps, cmd, new Request(withQuery(`${DESKTOP_API}/models/list`, { session_id: sessionId })));
+        if (!listResponse.ok)
+            return toErrShape(listResponse, 'model');
+        const models = (await readJson(listResponse)).models;
+        if (Array.isArray(models)) {
+            selection = models.find((item) => isPayload(item) && item.selected === true);
+            selection ??= models.find((item) => isPayload(item) && item.enabled !== false);
+        }
+    }
+    const selectedProvider = isPayload(selection)
+        ? readString(selection.provider_id ?? selection.providerId)
+        : undefined;
+    const selectedModel = isPayload(selection)
+        ? readString(selection.model_id ?? selection.modelId)
+        : undefined;
+    if (!selectedProvider || !selectedModel) {
+        return {
+            code: 'MODEL_SELECTION_UNAVAILABLE',
+            message: 'No available model for this Remote Control session',
+            retryable: false,
+        };
+    }
+    const selectResponse = await invokeLocal(deps, cmd, postJson(`${DESKTOP_API}/models/select`, {
+        session_id: sessionId,
+        provider_id: selectedProvider,
+        model_id: selectedModel,
+        ...(isPayload(selection) && selection.variant !== undefined
+            ? { variant: selection.variant }
+            : {}),
+        ...(isPayload(selection) && selection.reasoning !== undefined
+            ? { reasoning: selection.reasoning }
+            : {}),
+        ...(isPayload(selection) && selection.thinking !== undefined
+            ? { thinking: selection.thinking }
+            : {}),
+        ...(isPayload(selection) && (selection.context_limit ?? selection.contextLimit) !== undefined
+            ? { context_limit: selection.context_limit ?? selection.contextLimit }
+            : {}),
+    }));
+    if (!selectResponse.ok)
+        return toErrShape(selectResponse, 'model');
+    if ((await readJson(selectResponse)).success === false) {
+        return {
+            code: 'MODEL_SELECTION_REJECTED',
+            message: 'The producer rejected the session model',
+            retryable: false,
+        };
+    }
+    return undefined;
+}
 /**
  * Downloaded attachment → generated Desktop AttachmentInput wire.
  */
@@ -1469,9 +1806,6 @@ function toDesktopAttachment(file, sourceMeta) {
             file_path: file.filePath,
         },
     };
-}
-function isPayload(value) {
-    return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 /** Downloaded attachment → legacy /mavis/api flat, dual-alias wire. */
 function toLegacyAttachment(file) {
@@ -1507,6 +1841,21 @@ async function readJson(response) {
 function isBusyCode(rawCode) {
     return rawCode === 'local_session_busy' || rawCode === 'local_session_has_queued_messages';
 }
+/**
+ * Turn-switch races a plain send can lose: the target Turn ingress conflicted
+ * or its continuation became unavailable. Like a busy session they belong in
+ * the Queue. Intent sends (plan entry/exit, continuation retry) keep only the
+ * busy codes: their own rejection must not turn into a queued plain message.
+ */
+const TURN_SWITCH_RACE_CODES = new Set([
+    'local_turn_ingress_conflict',
+    'local_turn_continuation_unavailable',
+]);
+function isQueueFallbackCode(rawCode, hasClientIntent) {
+    if (isBusyCode(rawCode))
+        return true;
+    return !hasClientIntent && rawCode !== undefined && TURN_SWITCH_RACE_CODES.has(rawCode);
+}
 function toDesktopBatchPermissionDecision(decision) {
     switch (decision) {
         case 'allowOnce':
@@ -1522,11 +1871,13 @@ function toDesktopBatchPermissionDecision(decision) {
 async function readErrorBody(response) {
     const body = await readJson(response);
     const rawCode = readString(body.key) ?? readString(body.code);
+    const detail = readString(body.detail);
     return {
         ...(rawCode ? { rawCode } : {}),
         ...((readString(body.error) ?? readString(body.message))
             ? { message: readString(body.error) ?? readString(body.message) }
             : {}),
+        ...(detail ? { detail } : {}),
         body,
     };
 }
@@ -1544,7 +1895,12 @@ export function errShapeFrom(status, body, domain) {
     if (status === 503)
         return { code: 'DAEMON_UNAVAILABLE', message, retryable: true };
     if (body.rawCode) {
-        return { code: body.rawCode.replace(/^local_/, '').toUpperCase(), message, retryable };
+        return {
+            code: body.rawCode.replace(/^local_/, '').toUpperCase(),
+            message,
+            retryable,
+            ...(body.detail ? { detail: body.detail } : {}),
+        };
     }
     switch (status) {
         case 400:

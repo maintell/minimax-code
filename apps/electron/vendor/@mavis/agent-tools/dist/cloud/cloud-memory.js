@@ -150,7 +150,6 @@ const ReasonSchema = Type.Optional(Type.String({
         '(edit AGENTS.md) instead. Max 500 chars — keep it terse, long rationale ' +
         'belongs in the memory body, not the audit prefix.',
 }));
-// ─── tool defs ──────────────────────────────────────────────────────────
 export const MemoryReadToolDef = {
     name: 'memory_read',
     description: 'Read a main memory file containing durable markdown knowledge. Returns full content plus the brief summary and last-modified time. Recent daily memory is already injected into your system prompt automatically.',
@@ -468,7 +467,6 @@ export function rejectUserScopeEdit(toolName) {
         details: { ok: false, reason: 'user_scope_edit_disallowed' },
     };
 }
-// ─── tool impls ─────────────────────────────────────────────────────────
 let CloudMemoryReadTool = (() => {
     let _classDecorators = [bindTool(MemoryReadToolDef)];
     let _classDescriptor;
@@ -619,7 +617,6 @@ let CloudMemoryAppendTool = (() => {
     return CloudMemoryAppendTool = _classThis;
 })();
 export { CloudMemoryAppendTool };
-// ─── response formatters ────────────────────────────────────────────────
 function formatReadResp(resp) {
     const parts = [];
     if (resp.content !== undefined)

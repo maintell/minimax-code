@@ -1,12 +1,15 @@
 import { describeAgentPromptSnapshot } from '../../service/agent/index.js';
-import { isLegacyMemoryRecallEnabled, isLocalSourceProvenanceEnabled } from '@mavis/config';
+import { bunnyPromptSwitchesInConfig, isLegacyMemoryRecallEnabled, isLocalSourceProvenanceEnabled, normalizePluginName, } from '@mavis/config';
 import { omitManagedSourceCitationInstructions, restoreLegacyFileReferenceInstructions, } from '@mavis/shared/source-provenance';
 import { resolveAgentPromptSurface } from '../../service/turn-system/index.js';
-import { isTaskSession, isCurrentSessionAgentDefinition, } from '../../service/session-system/index.js';
+import { isPeekSession, isTaskSession, isCurrentSessionAgentDefinition, } from '../../service/session-system/index.js';
 export function createV2AgentProfileSource(agentService, configGetter, runtimeOwnerKind, capabilityProfile) {
+    // Frozen plugin tasks retain their definition, but startup policy still gates new turns.
+    const forbiddenPluginNames = new Set((configGetter().plugins?.forbidden ?? []).map(normalizePluginName));
+    const onlyOfficialPlugins = configGetter().plugins?.onlyOfficial === true;
     return {
-        render: async ({ session, agent, agentBinding, promptRead }) => {
-            const definition = requireCurrentDefinition(session, agentBinding);
+        render: async ({ session, agent, agentBinding, promptRead, ptcRequested, ptcStoreRequested, }) => {
+            const definition = requireCurrentDefinition(session, agentBinding, forbiddenPluginNames, onlyOfficialPlugins);
             const metadata = agent.metadata ?? {};
             // Freeze one config snapshot for the complete profile render so a live
             // preference update cannot mix capability, memory, and dataDir versions.
@@ -28,12 +31,37 @@ export function createV2AgentProfileSource(agentService, configGetter, runtimeOw
                 memoryEnabled: !isCommandLineRuntimeOwner(runtimeOwnerKind) &&
                     isLegacyMemoryRecallEnabled(config.memory, agent.agentName),
                 cronEnabled: !isCommandLineRuntimeOwner(runtimeOwnerKind),
+                ...bunnyPromptSwitches(config),
+                ...(supportsInlineActions(session, runtimeOwnerKind) ? { inlineActions: true } : {}),
                 dataDirToken: config.dataDir,
-                ...(promptRead ? { promptReadContext: promptRead } : {}),
+                ...turnScopedRequest(promptRead, ptcRequested, ptcStoreRequested),
             };
             const profile = await renderProfile(agentService, request, definition);
             return toLocalAgentExecutionProfile(applySourcePromptPolicy(profile, runtimeOwnerKind));
         },
+    };
+}
+/**
+ * Bunny's local config.yaml switches; only Bunny's own profile reads them: the read-only helper
+ * paragraphs (`bunny.helperAgents`), the memory paragraphs (`bunny.memory`) and the
+ * review-dispatch paragraphs (`bunny.verdictGate`).
+ *
+ * The rule lives in {@link bunnyPromptSwitchesInConfig}, shared with the fork page's prompt swap.
+ */
+function bunnyPromptSwitches(config) {
+    const switches = bunnyPromptSwitchesInConfig(config);
+    return {
+        ...(switches.bunnyHelperAgents ? { bunnyHelperAgents: true } : {}),
+        ...(switches.bunnyMemory ? { bunnyMemory: true } : {}),
+        ...(switches.bunnyVerdictGate ? { bunnyVerdictGate: true } : {}),
+    };
+}
+/** Facts that belong to this one Turn, never to the Agent definition. */
+function turnScopedRequest(promptRead, ptcRequested, ptcStoreRequested) {
+    return {
+        ...(promptRead ? { promptReadContext: promptRead } : {}),
+        ...(ptcRequested ? { ptcRequested: true } : {}),
+        ...(ptcStoreRequested ? { ptcStoreRequested: true } : {}),
     };
 }
 function renderProfile(agentService, request, definition) {
@@ -50,7 +78,7 @@ function resolveConfiguredCapabilities(config, capabilityProfile) {
         features: { ...configured?.features, mavis: false },
     };
 }
-function requireCurrentDefinition(session, binding) {
+function requireCurrentDefinition(session, binding, forbiddenPluginNames, onlyOfficialPlugins = false) {
     if (!isTaskSession(session))
         return undefined;
     const { sessionId } = session;
@@ -61,10 +89,33 @@ function requireCurrentDefinition(session, binding) {
     if (!isCurrentSessionAgentDefinition(binding.definition)) {
         throw new Error(`Session Agent definition requires migration: ${sessionId}`);
     }
+    const pluginName = binding.definition.pluginSource?.pluginName;
+    if (pluginName && forbiddenPluginNames.has(normalizePluginName(pluginName))) {
+        throw new Error(`Plugin forbidden by local config: ${pluginName}`);
+    }
+    // Definitions frozen without an origin predate official Plugin subagents: local.
+    if (pluginName && onlyOfficialPlugins && binding.definition.pluginSource?.origin !== 'official') {
+        throw new Error(`Plugin blocked until the plugins section of config.yaml is fixed: ${pluginName}`);
+    }
     return binding.definition;
 }
 function readMetadataRequestRef(value) {
     return typeof value === 'string' ? value : undefined;
+}
+const NO_INLINE_ACTION_SESSION_KINDS = new Set([
+    'channel',
+    'cron',
+]);
+/**
+ * Inline terminal and model actions run on the Electron host that renders the conversation.
+ * SSH remotes (app-server), CLI/TUI and IM channel sessions have no such host. Cron runs and
+ * hidden side questions (peek) have no user in the turn who could click Run. The UI's
+ * `supportsLocalInlineActions` (packages/ui services/inlineActions.ts) excludes the same kinds.
+ */
+function supportsInlineActions(session, runtimeOwnerKind) {
+    return (runtimeOwnerKind === 'electron' &&
+        !NO_INLINE_ACTION_SESSION_KINDS.has(session.sessionKind) &&
+        !isPeekSession(session));
 }
 export function isCommandLineRuntimeOwner(runtimeOwnerKind) {
     return runtimeOwnerKind === 'cli' || runtimeOwnerKind === 'tui';
@@ -108,6 +159,7 @@ function toLocalAgentExecutionProfile(profile) {
         surfacePrompt: profile.surfacePrompt,
         ...(profile.configSelection ? { configSelection: profile.configSelection } : {}),
         capabilityCeiling: profile.capabilityCeiling,
+        ...(profile.coordination ? { coordination: profile.coordination } : {}),
         provenance: profile.provenance,
     };
 }

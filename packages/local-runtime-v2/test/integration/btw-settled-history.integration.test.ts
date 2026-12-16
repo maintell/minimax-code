@@ -15,6 +15,7 @@ import { resolveSessionHistoryPaths } from '../../src/service/session-system/mes
 import { createSessionOperationIntentRepository } from '../../src/service/session-system/mutation/operation-intent-repository.js';
 import type { SessionRecord } from '../../src/service/session-system/sessions/repo/contract.js';
 import { createHistoryMutationCapability } from '../../src/service/turn-system/lifecycle/history-mutation-capability.js';
+import { createHarnessHistory } from '@mavis/harness/testing';
 
 const user: CanonicalHistoryEnvelope = {
   message_id: 'msg-user-v1-question',
@@ -56,8 +57,14 @@ function result(id: string): CanonicalHistoryEnvelope {
     },
   };
 }
+// A user-facing Fork of the latest tool-call Assistant drops its calls without a result, so it is
+// always available. BTW forks the settled prefix.
 const cases = [
-  { name: 'pending tool', rows: [user, answer, call(['one'])], retained: [user, answer] },
+  {
+    name: 'pending tool',
+    rows: [user, answer, call(['one'])],
+    retained: [user, answer],
+  },
   {
     name: 'persisted result without a later assistant',
     rows: [user, answer, call(['one']), result('one')],
@@ -73,7 +80,11 @@ const cases = [
     rows: [user, answer, call(['one', 'two']), result('two'), result('one')],
     retained: [user, answer, call(['one', 'two']), result('two'), result('one')],
   },
-  { name: 'first assistant is a pending tool', rows: [user, call(['one'])], retained: [user] },
+  {
+    name: 'first assistant is a pending tool',
+    rows: [user, call(['one'])],
+    retained: [user],
+  },
 ];
 
 async function writeHistory(path: string, rows: readonly CanonicalHistoryEnvelope[]) {
@@ -140,6 +151,7 @@ async function fixture(rows: readonly CanonicalHistoryEnvelope[], archived: bool
   );
   const turn = createHistoryMutationCapability({
     sessions: history,
+    harnessHistory: createHarnessHistory(),
     forkProjections: { forkPrefix: async () => undefined },
     rewindProjections: {
       preflight: async () => undefined,
@@ -193,9 +205,9 @@ describe('BTW production fork with persisted tool history', () => {
       const f = await fixture(rows, archived);
       try {
         const before = await f.history.read('source');
-        expect(await f.workflow.getSessionForkOptions({} as never, { id: 'source' })).toMatchObject(
-          { canFork: true },
-        );
+        expect(
+          await f.workflow.getSessionForkOptions({} as never, { id: 'source' }),
+        ).toMatchObject({ canFork: true });
         const child = await f.workflow.createSideSession({
           operationId: 'btw:tools',
           parentSessionId: 'source',

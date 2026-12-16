@@ -4,6 +4,7 @@ import { watchGlobalEvents, watchProcessEvents } from '../events.js';
 /** Composes peripheral product capabilities for process-local delivery. */
 export function createProcessLocalApplication(options) {
     const sessionReports = options.sessionReports;
+    const bunnyFeedback = options.bunnyFeedback;
     return {
         events: {
             watch: (signal) => watchGlobalEvents((subscriber) => options.eventBus.subscribe({ next: subscriber }), signal),
@@ -18,8 +19,10 @@ export function createProcessLocalApplication(options) {
         skills: {
             listSkills: (input) => options.skills.listSkills(input),
             listRuntimeSkills: (input) => options.skills.listRuntimeSkills(input),
+            setSkillEnabled: (input, enabled) => options.skills.setSkillEnabled(input, enabled),
         },
         plugins: options.plugins,
+        ...(options.modelAccess ? { modelAccess: options.modelAccess } : {}),
         ...(options.miniApps ? { miniApps: options.miniApps } : {}),
         mcp: options.peripherals.mcp,
         goals: options.peripherals.goals,
@@ -63,6 +66,11 @@ export function createProcessLocalApplication(options) {
                     collectSessionReport: (sessionId) => sessionReports.collect(sessionId),
                 }
                 : {}),
+            ...(bunnyFeedback
+                ? {
+                    collectBunnyFeedbackReport: (mainSessionId) => bunnyFeedback.collect({ mainSessionId }),
+                }
+                : {}),
         },
         ...(options.instructions ? { instructions: options.instructions } : {}),
         configuration: options.peripherals.configuration,
@@ -72,7 +80,7 @@ export function createProcessLocalApplication(options) {
             getCodexOAuthStatus: async () => options.modelProvider.oauth.getStatus(),
             startCodexOAuthLogin: (input) => options.modelProvider.oauth.startLogin(input),
             cancelCodexOAuthLogin: async (loginId) => options.modelProvider.oauth.cancelLogin(loginId),
-            listUser: async () => options.modelProvider.providers.listUserProviders().map(toProviderRecord),
+            listUser: async () => options.modelProvider.providers.listVisibleUserProviders().map(toProviderRecord),
             getMiniMaxApiKeyStatus: async () => options.modelProvider.providers.getMinimaxApiKeyStatus(),
             getMiniMaxModelSource: async () => options.modelProvider.providers.getMinimaxModelSource(),
             setMiniMaxModelSource: async ({ source }) => {
@@ -148,10 +156,15 @@ function toUserModelInputs(models) {
 function createModelsApplication(modelProvider) {
     const favorites = modelProvider.favorites;
     const list = (request = {}) => modelProvider.application.list(request);
+    const advisor = {
+        getAdvisor: (request = {}) => modelProvider.application.readAdvisor(request),
+        selectAdvisor: (request) => modelProvider.application.selectAdvisor(request),
+    };
     if (!favorites) {
-        return { list, select: (request) => modelProvider.application.select(request) };
+        return { list, select: (request) => modelProvider.application.select(request), ...advisor };
     }
     return {
+        ...advisor,
         list: async (request = {}) => {
             const models = await list(request);
             // A broken preference row must never hide the catalog.

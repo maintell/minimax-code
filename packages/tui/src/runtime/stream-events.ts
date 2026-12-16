@@ -6,6 +6,8 @@ export type TuiMessageRole = 'user' | 'assistant' | 'system' | 'unknown';
 
 export interface TuiToolCall {
   id?: string;
+  /** Outer `run_code` Tool Call id when this call was made from a PTC program. */
+  parentToolCallId?: string;
   name: string;
   status?: string | number;
   input?: unknown;
@@ -13,6 +15,31 @@ export interface TuiToolCall {
   error?: unknown;
   durationMs?: number;
   structuredPreview?: TuiStructuredPreview;
+  /** Facts of an `advisor` call or proactive review, present once Runtime returned its result. */
+  advisor?: TuiAdvisorCallFacts;
+}
+
+export const TUI_ADVISOR_TOOL_NAME = 'advisor';
+/** The display-only call of a review the runtime ran in proactive mode; no model calls it. */
+export const TUI_ADVISOR_REVIEW_TOOL_NAME = 'advisor_review';
+
+/**
+ * The scalar facts the Runtime advisor tool reports in its result `details`. The advice text
+ * stays in `output` only, so automation summaries never carry it.
+ */
+export interface TuiAdvisorCallFacts {
+  /**
+   * advice, truncated, context_overflow, provider_error, model_unavailable, cancelled, steered,
+   * timed_out or withheld.
+   */
+  outcome?: string;
+  providerId?: string;
+  modelId?: string;
+  inputTokens?: number;
+  outputTokens?: number;
+  durationMs?: number;
+  /** Older messages the advisor's transcript left out to fit its input limit; absent when none. */
+  omittedMessages?: number;
 }
 
 export interface TuiToolResult {
@@ -58,7 +85,9 @@ export interface TuiMessage {
     | 'review_result'
     | 'review_failed'
     | 'review_aborted'
-    | 'review_interrupted';
+    | 'review_interrupted'
+    | 'advisor_review'
+    | 'context_reset';
   source?: string;
   origin?: unknown;
   error?: string;
@@ -204,6 +233,7 @@ function projectWireMessage(
   raw: Record<string, unknown>,
   turnId: string | undefined,
 ): TuiStreamEvent | undefined {
+  if (isUndeliveredSideMessage(raw)) return undefined;
   const systemEvent = projectWireSystemEvent(raw, turnId);
   if (systemEvent) return systemEvent;
   const message = normalizeTuiMessage(raw, turnId);
@@ -333,11 +363,21 @@ function withFrameCursor<T extends TuiStreamEvent>(event: T, frame: SessionStrea
   return frame.cursor ? ({ ...event, cursor: frame.cursor } as T) : event;
 }
 
+/**
+ * A side message the runtime kept as undelivered while a Goal ran. The TUI has
+ * no retry or delete for it (spec 4.8), so it is not shown as a sent message;
+ * the existing failure notice and the paused Goal banner tell the user.
+ */
+export function isUndeliveredSideMessage(raw: unknown): boolean {
+  return readRecord(raw)?.kind === 'undelivered_user';
+}
+
 export function normalizeTuiMessage(raw: unknown, fallbackTurnId?: string): TuiMessage {
   return normalizeMessage(readRecord(raw) ?? {}, fallbackTurnId);
 }
 
 function normalizeMessage(message: Record<string, unknown>, fallbackTurnId?: string): TuiMessage {
+  const rawMetadata = readRecord(parseJsonValue(message.rawJson ?? message.raw_json)) ?? {};
   return compact({
     id: readString(message, ['msg_id', 'msgId', 'id']),
     turnId: readString(message, ['turn_id', 'turnId']) ?? fallbackTurnId,
@@ -349,10 +389,13 @@ function normalizeMessage(message: Record<string, unknown>, fallbackTurnId?: str
     tokensBefore: readNumber(message, ['tokensBefore', 'tokens_before']),
     tokensAfter: readNumber(message, ['tokensAfter', 'tokens_after']),
     content: readString(message, ['msg_content', 'msgContent', 'content']),
-    editContent: readString(message, ['editContent']),
+    editContent: readString(message, ['editContent']) ?? readString(rawMetadata, ['editContent']),
     thinking: readString(message, ['thinking_content', 'thinkingContent', 'thinking']),
     thinkingDurationMs: readNumber(message, ['thinking_duration_ms', 'thinkingDurationMs']),
-    toolCalls: normalizeToolCalls(readArray(message, ['tool_calls', 'toolCalls'])),
+    toolCalls: withRawParentToolCallIds(
+      normalizeToolCalls(readArray(message, ['tool_calls', 'toolCalls'])),
+      rawMetadata,
+    ),
     toolResult: normalizeToolResult(readRecord(message.toolResult ?? message.tool_result)),
     parts: normalizeMessageParts(readArray(message, ['parts'])),
     attachments: normalizeAttachments(readArray(message, ['attachments'])),
@@ -415,22 +458,25 @@ function normalizeToolResult(
   });
 }
 
+const TUI_MESSAGE_KINDS: ReadonlySet<string> = new Set<NonNullable<TuiMessage['kind']>>([
+  'preamble',
+  'final',
+  'compaction_start',
+  'compaction',
+  'compaction_failed',
+  'review_start',
+  'review_result',
+  'review_failed',
+  'review_aborted',
+  'review_interrupted',
+  'advisor_review',
+  'context_reset',
+]);
+
 function normalizeMessageKind(kind: string | undefined): TuiMessage['kind'] {
-  if (
-    kind === 'preamble' ||
-    kind === 'final' ||
-    kind === 'compaction_start' ||
-    kind === 'compaction' ||
-    kind === 'compaction_failed' ||
-    kind === 'review_start' ||
-    kind === 'review_result' ||
-    kind === 'review_failed' ||
-    kind === 'review_aborted' ||
-    kind === 'review_interrupted'
-  ) {
-    return kind;
-  }
-  return undefined;
+  return kind !== undefined && TUI_MESSAGE_KINDS.has(kind)
+    ? (kind as NonNullable<TuiMessage['kind']>)
+    : undefined;
 }
 
 export function buildTuiMessageParts(message: TuiMessage): TuiMessagePart[] {
@@ -536,6 +582,8 @@ function normalizeToolCalls(raw: unknown[] | undefined): TuiToolCall[] | undefin
     if (!name) return [];
     const toolCall = compact({
       id: readString(record, ['tool_call_id', 'toolCallId', 'id']),
+      parentToolCallId:
+        readString(record, ['parent_tool_call_id', 'parentToolCallId'])?.trim() || undefined,
       name,
       status:
         readString(record, ['tool_call_status', 'toolCallStatus', 'status']) ??
@@ -568,10 +616,65 @@ function normalizeToolCalls(raw: unknown[] | undefined): TuiToolCall[] | undefin
       output: toolCall.output,
       error: toolCall.error,
     });
-    return [{ ...toolCall, ...(structuredPreview ? { structuredPreview } : {}) }];
+    const advisor = readAdvisorCallFacts(toolCall.name, toolCall.output);
+    return [
+      {
+        ...toolCall,
+        ...(structuredPreview ? { structuredPreview } : {}),
+        ...(advisor ? { advisor } : {}),
+      },
+    ];
   });
 
   return toolCalls.length > 0 ? toolCalls : undefined;
+}
+
+function readAdvisorCallFacts(name: string, output: unknown): TuiAdvisorCallFacts | undefined {
+  if (name !== TUI_ADVISOR_TOOL_NAME && name !== TUI_ADVISOR_REVIEW_TOOL_NAME) return undefined;
+  const details = readRecord(readRecord(output)?.details);
+  if (!details) return undefined;
+  const facts: TuiAdvisorCallFacts = compact({
+    outcome: readString(details, ['outcome']),
+    providerId: readString(details, ['providerId']),
+    modelId: readString(details, ['modelId']),
+    inputTokens: readCount(details, 'inputTokens'),
+    outputTokens: readCount(details, 'outputTokens'),
+    durationMs: readCount(details, 'durationMs'),
+    omittedMessages: readCount(details, 'omittedMessages'),
+  });
+  return Object.keys(facts).length > 0 ? facts : undefined;
+}
+
+function readCount(record: Record<string, unknown>, key: string): number | undefined {
+  const value = readNumber(record, [key]);
+  return value !== undefined && value >= 0 ? value : undefined;
+}
+
+/**
+ * The generated Session Tool Call view has no parent slot, so durable history
+ * carries a PTC child call's parent run_code id only in the message rawJson.
+ */
+function withRawParentToolCallIds(
+  toolCalls: TuiToolCall[] | undefined,
+  rawMetadata: Record<string, unknown>,
+): TuiToolCall[] | undefined {
+  if (!toolCalls?.some((toolCall) => toolCall.id && !toolCall.parentToolCallId)) return toolCalls;
+  const parents = new Map<string, string>();
+  for (const item of readArray(rawMetadata, ['tool_calls', 'toolCalls']) ?? []) {
+    const record = readRecord(item);
+    if (!record) continue;
+    const id = readString(record, ['tool_call_id', 'toolCallId', 'id']);
+    const parentToolCallId = readString(record, ['parent_tool_call_id', 'parentToolCallId']);
+    if (id && parentToolCallId) parents.set(id, parentToolCallId);
+  }
+  if (parents.size === 0) return toolCalls;
+  return toolCalls.map((toolCall) => {
+    const parentToolCallId =
+      toolCall.parentToolCallId ?? (toolCall.id ? parents.get(toolCall.id) : undefined);
+    return parentToolCallId && parentToolCallId !== toolCall.parentToolCallId
+      ? { ...toolCall, parentToolCallId }
+      : toolCall;
+  });
 }
 
 function normalizeRole(role: string | undefined): TuiMessageRole | undefined {

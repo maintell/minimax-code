@@ -1,0 +1,19 @@
+{
+  "schemaVersion": 1,
+  "name": "mac-reminders",
+  "displayName": "提醒事项",
+  "version": "1.0.0",
+  "description": "查看未完成的提醒事项，或向默认清单添加带到期时间的提醒。",
+  "author": "MiniMax",
+  "icon": "icon.png",
+  "category": "Other",
+  "exampleQueries": [
+    "列出我还没完成的提醒事项",
+    "提醒我明天下午三点取快递"
+  ],
+  "apps": [],
+  "mcpServers": [],
+  "skills": [
+    "skills/mac-reminders/SKILL.md"
+  ]
+}

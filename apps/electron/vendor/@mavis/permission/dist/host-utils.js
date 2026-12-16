@@ -137,7 +137,9 @@ export function isManagedRuntime() {
 }
 // ─── Permission-specific port slots ──────────────────────────────────────
 let _managedAuthTokenGetter = () => undefined;
+let _managedBackendRoutingHeadersGetter = () => ({});
 let _promptProvider;
+let _accountHoldReporter;
 /**
  * Managed-login token used as the cloud classifier Bearer credential.
  * Returns undefined when unavailable → cloud classifier fail-closes to confirm.
@@ -145,9 +147,23 @@ let _promptProvider;
 export function getPermissionManagedAuthToken() {
     return _managedAuthTokenGetter();
 }
+/**
+ * Managed-backend routing headers (bedrock swimlane) for the cloud gateway request.
+ * Empty when the host registered no getter or the build carries no lane.
+ */
+export function getPermissionManagedBackendRoutingHeaders() {
+    return _managedBackendRoutingHeadersGetter();
+}
 /** Host-resolved permission prompt content. */
 export function getPermissionPrompt(name) {
     return _promptProvider?.resolvePrompt(name);
+}
+/**
+ * Host-owned passive account-hold reporter for platform response bodies.
+ * Undefined when the host registered none — the caller then reports nothing.
+ */
+export function getPermissionAccountHoldReporter() {
+    return _accountHoldReporter;
 }
 /**
  * Configure the permission-specific port slots. Hosts call this once at
@@ -159,8 +175,13 @@ export function configurePermissionHost(opts) {
         _runtimeConfigProvider = opts.runtimeConfigProvider;
     if (opts.managedAuthTokenGetter)
         _managedAuthTokenGetter = opts.managedAuthTokenGetter;
+    if (opts.managedBackendRoutingHeadersGetter) {
+        _managedBackendRoutingHeadersGetter = opts.managedBackendRoutingHeadersGetter;
+    }
     if (opts.promptProvider)
         _promptProvider = opts.promptProvider;
+    if (opts.accountHoldReporter)
+        _accountHoldReporter = opts.accountHoldReporter;
     if (opts.logger)
         _logger = opts.logger;
     if (opts.metricsReporter)
@@ -172,11 +193,12 @@ export function configurePermissionHost(opts) {
     if (opts.datetimeHelpers)
         _datetimeHelpers = { ..._datetimeHelpers, ...opts.datetimeHelpers };
 }
-/** Reset permission host registry to fallbacks. Intended for tests. */
 export function resetPermissionHostForTesting() {
     _runtimeConfigProvider = fallbackRuntimeConfigProvider;
     _managedAuthTokenGetter = () => undefined;
+    _managedBackendRoutingHeadersGetter = () => ({});
     _promptProvider = undefined;
+    _accountHoldReporter = undefined;
     _logger = noopLogger;
     _metricsReporter = noopMetricsReporter;
     _backgroundCtxFactory = () => ({ traceId: randomUUID().replaceAll('-', '') });

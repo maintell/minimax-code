@@ -1,7 +1,7 @@
 import { DEFAULT_COLLECTION_POLICY, parseCollectionPolicy } from "@mavis/shared/collection-policy";
 import { createCollectionPolicyMatcher } from "@mavis/shared/collection-policy/matcher";
 import { resolveSessionClioCaptureEnabled } from "@mavis/shared/session-clio";
-import { parseRunawayGuardOverride } from "@mavis/config";
+import { parseRunawayGuardOverride, parseAccountHoldOverride, parsePromptSuggestionRemotePolicy, parseAdvisorRemotePolicy, parseBunnyRemotePolicy } from "@mavis/config";
 import { randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 import { existsSync } from "node:fs";
@@ -12,11 +12,14 @@ import { pipeline } from "node:stream/promises";
 import { app, BrowserWindow } from "electron";
 import { resetConfig, getConfig, writeLocalRuntimeAuthContext, readLocalRuntimeAuthContext } from "@mavis/config";
 import * as ws_1 from "ws";
-import logger from "../../utils/logger";
+import * as logger_1 from "../../utils/logger";
+import { prepareDesktopMcodeToolsHostBinDir } from "../mcode-tools/host-bin-dir";
 import { DOMAIN_URL, IPC_CHANNELS } from "../../config/constants";
+import { isInternalBuild } from "../../config/env";
 import { resolveDesktopPromptConfigKey } from "../../config/prompt-config-key";
 import { buildEmbeddedBrowserToolAdapter } from "../browser/browser-tool-adapter";
-import { openManagedMiniAppSurface, closeManagedMiniAppSurface } from "../browser/miniapp-surface";
+import { openManagedMiniAppSurface, closeManagedMiniAppSurface, sleepManagedMiniAppSurface } from "../browser/miniapp-surface";
+import { requestMiniAppToolPermission } from "../browser/miniapp-tool-permission";
 import { resolveLocalRuntimeDataDir, LOCAL_RUNTIME_DATA_DIR_SOURCE_ENV } from "./data-dir";
 import { bootstrapLoginShellEnv } from "./login-shell-env";
 import { resolveElectronNetFetch } from "./electron-net-fetch";
@@ -24,18 +27,21 @@ import { prepareLocalRuntimeTestDataIsolation } from "./test-data-clone";
 import { resolveLocalRuntimeLaunchPlan } from "./test-data-isolation";
 import { pcm16LeToWav, consumeAmadeusAsrSse } from "./amadeus-asr";
 import { resolveAmadeusProxyBaseURL, issueAmadeusProxySessionToken, postAmadeusProxyWav } from "./asr-proxy-http";
-import { setUtilityRuntimeRoutingContext, ensureUtilityRuntimeStarted, getUtilityRuntimeStartupToken, stopUtilityRuntime, isUtilityRuntimeReady, getUtilityRuntimeTerminalFailure, getUtilityRuntimeFailReason, fetchViaUtilityRuntime, setUtilityRuntimeAuthContext, setUtilityRuntimeContextWindowUsageEnabled, setUtilityRuntimeRunawayGuardConfig, setUtilityRuntimeToolResultCompactionConfig, setUtilityRuntimeCollectionPolicy, registerUtilityRuntimeMainHooks } from "./utility";
+import { routeProjectRuntimeMediaRequest } from "../protocol/project-runtime-media";
+import { setUtilityRuntimeLocale, setUtilityRuntimeRoutingContext, ensureUtilityRuntimeStarted, getUtilityRuntimeStartupToken, stopUtilityRuntime, isUtilityRuntimeReady, getUtilityRuntimeTerminalFailure, getUtilityRuntimeFailReason, fetchViaUtilityRuntime, setUtilityRuntimeAuthContext, setUtilityRuntimeContextWindowUsageEnabled, setUtilityRuntimeRunawayGuardConfig, setUtilityRuntimeAccountHoldPolicy, setUtilityRuntimePromptSuggestionPolicy, setUtilityRuntimeAdvisorPolicy, setUtilityRuntimeBunnyPolicy, setUtilityRuntimeToolResultCompactionConfig, setUtilityRuntimeBunnyContextConfig, setUtilityRuntimeCollectionPolicy, registerUtilityRuntimeMainHooks } from "./utility";
 export { ensureComputerUseUtilityStarted } from "./utility";
 
 export { releaseComputerUseLease } from "./utility";
 
 let localRuntimeModulePromise = null;
+const runtimeHttpLogger = (0, logger_1.getCategoryLogger)('main', 'runtime-http');
 let httpServer = null;
 let httpPort = null;
 let localRuntimeStartupToken = null;
 let localRuntimeSidecarFailReason = null;
 let localAsrWebSocketServer = null;
 let authContext = { authState: 'logged_out' };
+const authContextListeners = new Set();
 let authContextRevision = 0;
 let activeLocalRuntimeDataDir = null;
 let sourceLocalRuntimeDataDir = null;
@@ -47,9 +53,23 @@ let deferredAuthContextPersistencePending = false;
 let authContextPersistence = 'persistent';
 let startupExecutionPolicy = 'enabled';
 let swimLaneListenerRegistered = false;
+let languageListenerRegistered = false;
 let contextWindowUsageEnabled = true;
+let runtimeLocale;
 let runawayGuardConfig = {};
+let accountHoldPolicy = {};
+let promptSuggestionPolicy = {};
+/** Apollo advisor join-mode default; empty until the renderer pushes one, which keeps the built-in. */
+let advisorPolicy = {};
+/**
+ * Apollo Bunny rollout (default, UID allowlist, buckets); undefined until the renderer pushes
+ * one. Runtime is handed exactly that: while it is undefined, Runtime's config boundary holds the
+ * missing policy of the package it resolves as (inside, public prod and `productionParity` fail
+ * closed), so main never guesses the build facts here.
+ */
+let bunnyPolicy;
 let toolResultCompactionConfig = {};
+let bunnyContextConfig = {};
 /**
  * Effective collection policy. Seeded from the built-in policy, restored from
  * the persisted last-valid document on cold start, and only replaced by an
@@ -104,7 +124,16 @@ async function bootstrapManagedRuntimeEnv() {
     contextWindowUsageEnabled = desktopConfig.contextWindowUsageEnabled !== false;
     restorePersistedCollectionPolicy(desktopConfig.collectionPolicy);
     if (language === 'en' || language === 'zh') {
+        runtimeLocale = language;
         process.env.MAVIS_ELECTRON_LOCALE = language;
+    }
+    if (!languageListenerRegistered) {
+        const { onDesktopLanguageCommitted } = await import('../desktop-language');
+        onDesktopLanguageCommitted((nextLanguage) => {
+            process.env.MAVIS_ELECTRON_LOCALE = nextLanguage;
+            setUtilityRuntimeLocale(nextLanguage);
+        });
+        languageListenerRegistered = true;
     }
     const pluginCloudLane = swimLaneName?.trim();
     if (pluginCloudLane)
@@ -159,7 +188,7 @@ async function bootstrapManagedRuntimeEnv() {
         }
     }
     catch {
-        logger.warn('[LocalRuntime] managed routing lane bootstrap unavailable');
+        logger_1.default.warn('[LocalRuntime] managed routing lane bootstrap unavailable');
     }
 }
 function readNonEmptyEnv(key) {
@@ -169,7 +198,8 @@ function readNonEmptyEnv(key) {
 function resolveMainFetch() {
     return resolveElectronNetFetch() ?? fetch;
 }
-function currentManagedRoutingHeaders() {
+/** Lane headers for managed-backend requests made by Electron main, e.g. manual Space uploads. */
+export function currentManagedRoutingHeaders() {
     const lane = managedRoutingContext?.bedrockLane?.trim();
     if (!lane)
         return undefined;
@@ -342,7 +372,9 @@ async function handleHttpRequest(req, res) {
         // The diagnostic listener is main-owned, but the business runtime is
         // always hosted by the utility process. Keep this sidecar as a transport
         // adapter only; it must never instantiate a second local-runtime host.
-        const response = await handleLocalRuntimeRequest(new Request(mapLocalRuntimeUrl(req.url), init));
+        const request = new Request(mapLocalRuntimeUrl(req.url), init);
+        const response = (await routeProjectRuntimeMediaRequest(request)) ??
+            (await handleLocalRuntimeRequest(request));
         await writeWebResponse(response, res);
     }
     finally {
@@ -571,15 +603,17 @@ function createLocalAsrClientSession(clientTransport) {
             if (stopStarted)
                 return;
             stopStarted = true;
+            const userToken = authContext.accessToken?.trim();
+            if (!userToken) {
+                // Nothing was uploaded; keep the code so a client can tell sign-in from a provider failure.
+                failBrowser(localAsrError('AUTH_REQUIRED', 'Please sign in before using voice input.'));
+                return;
+            }
             const pcm = amadeusPcmChunks.length > 0 ? Buffer.concat(amadeusPcmChunks) : Buffer.alloc(0);
             const wav = pcm16LeToWav(pcm);
             const requestController = new AbortController();
             amadeusAbortController = requestController;
             try {
-                const userToken = authContext.accessToken?.trim();
-                if (!userToken) {
-                    throw localAsrError('AUTH_REQUIRED', 'Please sign in before using voice input.');
-                }
                 const managedBaseURL = DOMAIN_URL.replace(/\/+$/, '');
                 const proxyBaseURL = resolveAmadeusProxyBaseURL(readNonEmptyEnv('ASR_PROXY_BASE_URL'), managedBaseURL);
                 const routingHeaders = currentManagedRoutingHeaders();
@@ -600,11 +634,11 @@ function createLocalAsrClientSession(clientTransport) {
                     signal: requestController.signal,
                 });
                 const traceId = response.headers.get('Trace-Id') ?? 'unknown';
-                logger.info(`[ASR:amadeus] proxy SSE response traceId=${traceId} status=${response.status} content-type=${response.headers.get('content-type') ?? 'unknown'}`);
+                logger_1.default.info(`[ASR:amadeus] proxy SSE response traceId=${traceId} status=${response.status} content-type=${response.headers.get('content-type') ?? 'unknown'}`);
                 await consumeAmadeusAsrSse(response, (text, final, index) => {
                     if (finalized)
                         return;
-                    logger.info(`[ASR:amadeus] parsed event index=${index ?? 'implicit'} finish=${final} textLength=${text.length}`);
+                    logger_1.default.info(`[ASR:amadeus] parsed event index=${index ?? 'implicit'} finish=${final} textLength=${text.length}`);
                     clientTransport.sendFrame({
                         type: 'result',
                         text,
@@ -695,6 +729,27 @@ export function createLocalAsrNativeSession(input) {
 export function parseLocalAsrNativeControlFrame(frame) {
     return parseLocalAsrBrowserFramePayload(frame);
 }
+/** Keep diagnostic stack locations without persisting request data or private directories. */
+function diagnosticHttpErrorFacts(error) {
+    const code = error instanceof Error ? error.code : undefined;
+    const stack = error instanceof Error && typeof error.stack === 'string' ? error.stack : '';
+    return {
+        errorType: error instanceof Error ? 'Error' : typeof error,
+        ...(typeof code === 'string' && /^(?:ERR_[A-Z0-9_]{1,64}|E[A-Z]{2,24})$/u.test(code)
+            ? { errorCode: code }
+            : {}),
+        // Basenames and line/column numbers suffice to locate code. Do not retain
+        // the error message, function arguments, URLs, or absolute workspace paths.
+        stackLocations: stack
+            .slice(0, 12000)
+            .split('\n')
+            .slice(1, 9)
+            .flatMap((line) => {
+            const match = /(?:[/\\]|node:)([A-Za-z0-9_.-]{1,100}:\d+:\d+)\)?$/u.exec(line);
+            return match ? [match[1]] : [];
+        }),
+    };
+}
 async function startLocalRuntimeServer() {
     if (!isDiagnosticSidecarEnabled())
         return;
@@ -706,6 +761,15 @@ async function startLocalRuntimeServer() {
     }
     httpServer = createServer((req, res) => {
         void handleHttpRequest(req, res).catch((err) => {
+            try {
+                runtimeHttpLogger.error({
+                    msg: '[LocalRuntime] diagnostic HTTP request failed',
+                    ...diagnosticHttpErrorFacts(err),
+                });
+            }
+            catch {
+                // Diagnostics must not prevent the HTTP error response from completing.
+            }
             if (res.destroyed || res.writableEnded)
                 return;
             if (!res.headersSent) {
@@ -748,6 +812,9 @@ async function startLocalRuntimeServer() {
     });
     const address = httpServer.address();
     httpPort = typeof address === 'object' && address ? address.port : null;
+    await publishDiagnosticManifest(manifestFile);
+}
+async function publishDiagnosticManifest(manifestFile) {
     if (httpPort) {
         await mkdir(path.dirname(manifestFile), { recursive: true });
         await writeFile(manifestFile, JSON.stringify({
@@ -829,7 +896,7 @@ export function prepareLocalRuntime() {
             await stopLocalRuntimeServer();
             await stopUtilityRuntime();
             localRuntimeSidecarFailReason = error instanceof Error ? error.message : String(error);
-            logger.error(`[LocalRuntime] diagnostic sidecar failed to start: ${localRuntimeSidecarFailReason}`);
+            logger_1.default.error(`[LocalRuntime] diagnostic sidecar failed to start: ${localRuntimeSidecarFailReason}`);
             return false;
         }
     })();
@@ -859,14 +926,14 @@ export async function handleLocalRuntimeRequest(request, options = {}) {
     // not delay Remote Control commands on the same utility process.
     return fetchViaUtilityRuntime(request, options.transportConsumer);
 }
-export async function stopLocalRuntime() {
+export async function stopLocalRuntime(options) {
     let stopResult = { status: 'exited' };
     try {
         await stopLocalRuntimeServer();
     }
     finally {
         try {
-            stopResult = await stopUtilityRuntime();
+            stopResult = await (options ? stopUtilityRuntime(options) : stopUtilityRuntime());
         }
         finally {
             localRuntimeSidecarFailReason = null;
@@ -878,22 +945,31 @@ export async function stopLocalRuntime() {
 }
 export async function setLocalRuntimeAuthContext(data, options = {}) {
     const nextAuthContext = normalizeAuthContext(data);
+    const sameAuthenticatedLogin = authContext.authState === 'authenticated' &&
+        nextAuthContext.authState === 'authenticated' &&
+        Boolean(authContext.realUserID) &&
+        authContext.realUserID === nextAuthContext.realUserID &&
+        Boolean(authContext.loginEpoch) &&
+        authContext.loginEpoch === nextAuthContext.loginEpoch;
     authContextPersistence = options.persistence ?? 'persistent';
     const authContextChanged = JSON.stringify(authContext) !== JSON.stringify(nextAuthContext);
     authContext = nextAuthContext;
+    if (authContextChanged)
+        publishDesktopRuntimeAuthContext(nextAuthContext);
     const nextAuthContextRevision = authContextChanged
         ? (authContextRevision += 1)
         : authContextRevision;
     if (authContextChanged) {
         clearLocalAsrRuntimeSecrets();
-        const transitionContext = nextAuthContext.authState === 'logged_out'
-            ? nextAuthContext
-            : { authState: 'pending' };
-        // Invalidate the old Utility identity before policy refresh or runtime
-        // warmup can take noticeable time. This post is ordered ahead of the full
-        // snapshot below; Utility handles the credential-free pending state
-        // without repeating greeting retries.
-        void setUtilityRuntimeAuthContext(transitionContext).catch((error) => logger.warn(`[LocalRuntime] Failed to publish pending auth context: ${String(error)}`));
+        if (!sameAuthenticatedLogin) {
+            const transitionContext = nextAuthContext.authState === 'logged_out'
+                ? nextAuthContext
+                : { authState: 'pending' };
+            // Invalidate the old Utility identity before policy refresh or runtime
+            // warmup can take noticeable time. A refresh within the same authenticated
+            // login keeps its identity so account-owned MiniApps are not retired.
+            void setUtilityRuntimeAuthContext(transitionContext).catch((error) => logger_1.default.warn(`[LocalRuntime] Failed to publish pending auth context: ${String(error)}`));
+        }
     }
     if (options.prepare !== false) {
         await prepareLocalRuntime();
@@ -935,15 +1011,45 @@ export function setLocalRuntimeContextWindowUsageEnabled(enabled) {
     contextWindowUsageEnabled = enabled;
     setUtilityRuntimeContextWindowUsageEnabled(enabled);
 }
+export function setLocalRuntimeLocale(locale) {
+    runtimeLocale = locale;
+    process.env.MAVIS_ELECTRON_LOCALE = locale;
+    setUtilityRuntimeLocale(locale);
+}
 /** Stores a validated optional Apollo override for live updates and Utility restarts. */
 export function setLocalRuntimeRunawayGuardConfig(value) {
     runawayGuardConfig = parseRunawayGuardOverride(value);
     setUtilityRuntimeRunawayGuardConfig(runawayGuardConfig);
 }
+/** Stores the validated Apollo account-hold policy for live updates and Utility restarts. */
+export function setLocalRuntimeAccountHoldPolicy(value) {
+    accountHoldPolicy = parseAccountHoldOverride(value);
+    setUtilityRuntimeAccountHoldPolicy(accountHoldPolicy);
+}
+/** Stores the validated Apollo prompt-suggestion rollout policy for live updates and Utility restarts. */
+export function setLocalRuntimePromptSuggestionPolicy(value) {
+    promptSuggestionPolicy = parsePromptSuggestionRemotePolicy(value);
+    setUtilityRuntimePromptSuggestionPolicy(promptSuggestionPolicy);
+}
+/** Stores the validated Apollo advisor join-mode default for live updates and Utility restarts. */
+export function setLocalRuntimeAdvisorPolicy(value) {
+    advisorPolicy = parseAdvisorRemotePolicy(value, (message) => logger_1.default.warn(`[LocalRuntime] Advisor policy: ${message}`));
+    setUtilityRuntimeAdvisorPolicy(advisorPolicy);
+}
+/** Stores the validated Apollo Bunny rollout for live updates and Utility restarts. */
+export function setLocalRuntimeBunnyPolicy(value) {
+    bunnyPolicy = parseBunnyRemotePolicy(value, (message) => logger_1.default.warn(`[LocalRuntime] Bunny policy: ${message}`));
+    return setUtilityRuntimeBunnyPolicy(bunnyPolicy);
+}
 /** Applies a validated, non-persistent Apollo threshold snapshot to the live Desktop runtime. */
 export function setLocalRuntimeToolResultCompactionConfig(value) {
     toolResultCompactionConfig = normalizeToolResultCompactionConfig(value);
     setUtilityRuntimeToolResultCompactionConfig(toolResultCompactionConfig);
+}
+/** Applies the non-persistent Apollo Bunny context switches to the live Desktop runtime. */
+export function setLocalRuntimeBunnyContextConfig(value) {
+    bunnyContextConfig = normalizeBunnyContextConfig(value);
+    setUtilityRuntimeBunnyContextConfig(bunnyContextConfig);
 }
 /**
  * Applies an Apollo collection-policy payload to the live Desktop runtime and
@@ -958,7 +1064,7 @@ export function setLocalRuntimeToolResultCompactionConfig(value) {
 export function setLocalRuntimeCollectionPolicyConfig(value) {
     const parsed = parseCollectionPolicy(value);
     if (!parsed) {
-        logger.warn('[LocalRuntime] Rejected collection policy payload; keeping the last valid policy');
+        logger_1.default.warn('[LocalRuntime] Rejected collection policy payload; keeping the last valid policy');
         return false;
     }
     // Apollo now owns the policy for the rest of this process, so a later fork's
@@ -983,7 +1089,7 @@ function restorePersistedCollectionPolicy(persisted) {
     collectionPolicyRestored = true;
     const restored = parseCollectionPolicy(persisted);
     if (!restored) {
-        logger.warn('[LocalRuntime] Persisted collection policy is invalid; using the built-in policy');
+        logger_1.default.warn('[LocalRuntime] Persisted collection policy is invalid; using the built-in policy');
         return;
     }
     adoptCollectionPolicy(restored);
@@ -1010,32 +1116,39 @@ function persistCollectionPolicy(policy) {
         storage.setDesktopConfig({ collectionPolicy: policy });
     })
         .catch((error) => {
-        logger.warn(`[LocalRuntime] Failed to persist collection policy: ${String(error)}`);
+        logger_1.default.warn(`[LocalRuntime] Failed to persist collection policy: ${String(error)}`);
     });
 }
 function normalizeToolResultCompactionConfig(value) {
     if (typeof value !== 'object' || value === null || Array.isArray(value))
         return {};
     const record = value;
-    const enabled = typeof record.enabled === 'boolean' ? record.enabled : undefined;
     const maxInlineBytes = kibToPositiveSafeBytes(record.max_inline_kib);
     const mcpDetailsMaxInlineBytes = kibToPositiveSafeBytes(record.mcp_details_max_inline_kib);
-    const watermarkBytes = kibToPositiveSafeBytes(record.watermark_kib);
-    const minSavingsBytes = kibToPositiveSafeBytes(record.min_savings_kib);
-    const minCandidateBytes = kibToPositiveSafeBytes(record.min_candidate_kib);
-    const keepRecentRounds = typeof record.keep_recent_rounds === 'number' &&
-        Number.isSafeInteger(record.keep_recent_rounds) &&
-        record.keep_recent_rounds > 0
-        ? record.keep_recent_rounds
+    const checkpointSharedPrefix = typeof record.checkpoint_shared_prefix === 'boolean'
+        ? record.checkpoint_shared_prefix
         : undefined;
     return {
-        ...(enabled !== undefined ? { enabled } : {}),
         ...(maxInlineBytes !== undefined ? { maxInlineBytes } : {}),
         ...(mcpDetailsMaxInlineBytes !== undefined ? { mcpDetailsMaxInlineBytes } : {}),
-        ...(watermarkBytes !== undefined ? { watermarkBytes } : {}),
-        ...(minSavingsBytes !== undefined ? { minSavingsBytes } : {}),
-        ...(minCandidateBytes !== undefined ? { minCandidateBytes } : {}),
-        ...(keepRecentRounds !== undefined ? { keepRecentRounds } : {}),
+        ...(checkpointSharedPrefix !== undefined ? { checkpointSharedPrefix } : {}),
+    };
+}
+/**
+ * Each switch is read on its own: only a real boolean survives, anything else leaves that
+ * switch at the runtime default (on), and keys this build does not know are dropped.
+ */
+function normalizeBunnyContextConfig(value) {
+    if (typeof value !== 'object' || value === null || Array.isArray(value))
+        return {};
+    const record = value;
+    return {
+        ...(typeof record.background_compaction === 'boolean'
+            ? { backgroundCompaction: record.background_compaction }
+            : {}),
+        ...(typeof record.emergency_rebuild === 'boolean'
+            ? { emergencyRebuild: record.emergency_rebuild }
+            : {}),
     };
 }
 function kibToPositiveSafeBytes(value) {
@@ -1043,6 +1156,21 @@ function kibToPositiveSafeBytes(value) {
         return undefined;
     const bytes = value * 1024;
     return Number.isSafeInteger(bytes) ? bytes : undefined;
+}
+export function subscribeDesktopRuntimeAuthContext(listener) {
+    authContextListeners.add(listener);
+    listener({ ...authContext });
+    return () => authContextListeners.delete(listener);
+}
+function publishDesktopRuntimeAuthContext(context) {
+    for (const listener of [...authContextListeners]) {
+        try {
+            listener({ ...context });
+        }
+        catch {
+            // Auth propagation observers are isolated from the canonical local update.
+        }
+    }
 }
 function normalizeAuthContext(data) {
     const identity = {
@@ -1065,6 +1193,13 @@ function normalizeAuthContext(data) {
     };
     return {
         ...identity,
+        ...(identity.accessToken &&
+            identity.realUserID &&
+            typeof data.expiresAtMs === 'number' &&
+            Number.isSafeInteger(data.expiresAtMs) &&
+            data.expiresAtMs > 0
+            ? { expiresAtMs: data.expiresAtMs }
+            : {}),
         authState: identity.accessToken && identity.realUserID
             ? 'authenticated'
             : identity.accessToken || identity.realUserID
@@ -1078,7 +1213,7 @@ function persistLocalRuntimeAuthContext(context) {
         return true;
     }
     catch (error) {
-        logger.warn(`[LocalRuntime] Failed to persist auth context: ${String(error)}`);
+        logger_1.default.warn(`[LocalRuntime] Failed to persist auth context: ${String(error)}`);
         return false;
     }
 }
@@ -1124,7 +1259,7 @@ function hydratePersistedLocalRuntimeAuthContext(dataDir) {
         authContext = normalizeAuthContext({ ...nextAuthContext, ...authContext });
     }
     catch (error) {
-        logger.warn(`[LocalRuntime] Failed to load persisted auth context: ${String(error)}`);
+        logger_1.default.warn(`[LocalRuntime] Failed to load persisted auth context: ${String(error)}`);
     }
 }
 function readOptionalString(value) {
@@ -1160,7 +1295,40 @@ function broadcastEmbeddedBrowserAgentAction(event) {
         window.webContents.send(IPC_CHANNELS.EMBEDDED_BROWSER_AGENT_ACTION, event);
     }
 }
+function broadcastMiniAppSlept(event) {
+    for (const window of BrowserWindow.getAllWindows()) {
+        try {
+            if (window.isDestroyed?.() || window.webContents.isDestroyed?.())
+                continue;
+            window.webContents.send(IPC_CHANNELS.MINIAPP_SLEPT, event);
+        }
+        catch (error) {
+            // One closing window must not keep the notice from the others.
+            logger_1.default.warn(`[LocalRuntime] Mini App slept notice failed for window ${window.id}: ${String(error)}`);
+        }
+    }
+}
+function broadcastRuntimeWindowState(channel, ...args) {
+    for (const window of BrowserWindow.getAllWindows()) {
+        try {
+            window.webContents.send(channel, ...args);
+        }
+        catch {
+            logger_1.default.warn(`[LocalRuntime] ${channel} push to window failed`);
+        }
+    }
+}
 registerUtilityRuntimeMainHooks({
+    onDevRuntimeReloaded: async () => {
+        const file = diagnosticSidecarManifestFile();
+        if (!httpPort || !file)
+            return;
+        localRuntimeStartupToken = getUtilityRuntimeStartupToken();
+        await publishDiagnosticManifest(file);
+    },
+    getDevReloadFile: () => !app.isPackaged && process.env.NODE_ENV === 'development'
+        ? process.env.MAVIS_DEV_RUNTIME_REVISION_FILE
+        : undefined,
     getAuthContext: () => authContext,
     recoverAuthContext: (rejectedAccessToken, loginEpoch) => {
         const recover = localRuntimeAuthRecovery;
@@ -1170,10 +1338,20 @@ registerUtilityRuntimeMainHooks({
     },
     getPromptConfigKey: () => resolveDesktopPromptConfigKey({ packaged: app.isPackaged, appPath: app.getAppPath() }),
     getContextWindowUsageEnabled: () => contextWindowUsageEnabled,
+    getLocale: () => runtimeLocale,
     getRunawayGuardConfig: () => runawayGuardConfig,
+    getAccountHoldPolicy: () => accountHoldPolicy,
+    getPromptSuggestionPolicy: () => promptSuggestionPolicy,
+    getAdvisorPolicy: () => advisorPolicy,
+    getBunnyPolicy: () => bunnyPolicy,
     getToolResultCompactionConfig: () => toolResultCompactionConfig,
+    getBunnyContextConfig: () => bunnyContextConfig,
     getCollectionPolicy: () => collectionPolicy,
     getStartupExecutionPolicy: () => startupExecutionPolicy,
+    // Same dataDir resolution as the mcode-tools integration, so the Runtime finds the launcher
+    // directory this App installs instead of the shared copy another package may have rewritten.
+    // The directory is handed over with fail-closed placeholders until the integration is ready.
+    getMcodeToolsHostBinDir: () => prepareDesktopMcodeToolsHostBinDir(resolveLocalRuntimeDataDir()),
     getAppVersion: () => app.getVersion(),
     // Resolved lazily (and only on the rare failure that renders prose to the
     // user): `utils/tool` reaches the desktop config through ipc/storage.ipc,
@@ -1186,41 +1364,42 @@ registerUtilityRuntimeMainHooks({
         catch {
             // Config store unreadable this early: the manager's own fallback picks
             // English rather than losing the failure report.
-            logger.warn('[LocalRuntime] desktop language lookup failed; using English failure text');
+            logger_1.default.warn('[LocalRuntime] desktop language lookup failed; using English failure text');
             return true;
         }
     },
     getEvalCaptureConfig: resolveDesktopEvalCaptureConfig,
-    broadcastRuntimeFailed: (failReason) => {
-        // Mid-session terminal verdict: windows created before the latch already
-        // resolved their one-shot startup RUNTIME_FAILED, so they only learn the
-        // runtime is gone for good from this push.
-        for (const window of BrowserWindow.getAllWindows()) {
-            try {
-                window.webContents.send(IPC_CHANNELS.RUNTIME_FAILED, failReason);
-            }
-            catch {
-                logger.warn('[LocalRuntime] runtime-failed push to window failed');
-            }
-        }
-    },
+    workspaceEvalTurnCaptures: isInternalBuild,
+    // The initial window bootstrap only pushes once. Relay later Runtime
+    // generations and terminal verdicts through the same respective channels.
+    broadcastRuntimeReady: () => broadcastRuntimeWindowState(IPC_CHANNELS.RUNTIME_READY),
+    broadcastRuntimeFailed: (failReason) => broadcastRuntimeWindowState(IPC_CHANNELS.RUNTIME_FAILED, failReason),
     getBrowserAdapter: () => buildEmbeddedBrowserToolAdapter({
         isEnabled: () => getConfig().beta.filePanelBrowser === true,
         onAgentAction: (event) => broadcastEmbeddedBrowserAgentAction(event),
     }),
-    openMiniAppSurface: async ({ sessionId, pluginId, path, signal, isGenerationCurrent }) => {
-        await openManagedMiniAppSurface({
+    openMiniAppSurface: async ({ sessionId, pluginId, path, turnId, signal, isGenerationCurrent, }) => {
+        // An Agent open never counts as user attention or evicts another App at capacity.
+        const opened = await openManagedMiniAppSurface({
+            initiator: 'agent',
             sessionId,
             pluginId,
             ...(path !== undefined ? { path } : {}),
             signal,
             isGenerationCurrent,
         });
+        // The Agent's `miniapp.open` works in the page it opened, the same as open_tab { miniAppId }.
+        if (turnId && typeof opened?.tabId === 'number') {
+            const { getEmbeddedBrowserManager } = await import('../browser/embedded-browser-manager');
+            getEmbeddedBrowserManager().grantAgentMiniAppControl(sessionId, turnId, opened.tabId);
+        }
         // openManagedMiniAppSurface has crossed the native-tab commit point.
         // Keep the renderer event aligned with that committed visible state.
-        broadcastEmbeddedBrowserAgentAction({ sessionId, action: 'open_miniapp' });
+        broadcastEmbeddedBrowserAgentAction({ sessionId, action: 'open_miniapp', pluginId });
     },
     closeMiniAppSurface: ({ pluginId, isGenerationCurrent }) => closeManagedMiniAppSurface({ pluginId, isGenerationCurrent }),
+    sleepMiniAppSurface: (input) => sleepManagedMiniAppSurface(input, { notifySlept: broadcastMiniAppSlept }),
+    requestMiniAppToolApproval: (input) => requestMiniAppToolPermission(input),
     getHostDiagnosticsProvider: () => maybeCreateElectronDiagnosticsProvider(),
     prepareForkEnv: async () => {
         // Keep ASR credentials in Electron main. The manager snapshots
@@ -1260,7 +1439,7 @@ registerUtilityRuntimeMainHooks({
         }
         minimaxDataDirOverridden = true;
         resetConfig();
-        logger.info(`[LocalRuntime] Launch plan: buildEnv=${process.env.NEXT_PUBLIC_BUILD_ENV ?? 'unset'}, ` +
+        logger_1.default.info(`[LocalRuntime] Launch plan: buildEnv=${process.env.NEXT_PUBLIC_BUILD_ENV ?? 'unset'}, ` +
             `dataDirMode=${launchPlan.dataDirMode}, policy=${launchPlan.startupExecutionPolicy}, ` +
             `clone=${isolation ? (isolation.created ? 'created' : 'reused') : 'disabled'}`);
         const memoryOnlyAuth = authContextPersistence === 'memory-only';

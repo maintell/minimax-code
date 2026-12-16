@@ -84,15 +84,22 @@ export function createMiniAppControlExtension(lifecycle) {
         id: 'miniapp-control',
         description: 'Host-owned Mini App bootstrap and runtime lifecycle control.',
         init(api) {
-            api.registerTool((context) => (isMiniAppTurn(context) ? tool : null));
+            api.registerTool((context) => (exposesMiniAppControl(context) ? tool : null));
         },
     };
 }
+/**
+ * The model-facing `miniapp` definition. Hosts without a Mini App runtime reuse
+ * it for a refusal tool, so every surface lists the same name and schema.
+ */
+export const MINIAPP_TOOL_DEFINITION = {
+    name: 'miniapp',
+    description: "Initialize, list, open, inspect, publish, restart, or stop a Mini App. Init scaffolds or binds the package root in the current Session workspace for authoring without publishing it. Open accepts an optional origin-relative path with a query string to select a page in the current Session's Mini App tab. Inspect returns the installed Mini App's source (official or local) and runtime state. Inspect reads the current or latest run and bounded Host diagnostics without starting the runtime; diagnostics are kept in Host memory and exclude business logs and raw stdout/stderr. Before editing an installed Mini App, inspect its source; official Plugin implementations do not support local editing or republishing. Use miniapp-creator for authoring and recovery guidance. Publish starts or replaces the runtime. Init is not required for a complete package directory. Restart restarts an installed runtime. Stop releases an installed runtime without deleting its Mini App package; use the Mini App Plugin's own Skills, MCP servers, and Connectors for business operations.",
+    schema: MiniAppProviderInputSchema,
+};
 function createMiniAppTool(lifecycle) {
     return defineRuntimeTool({
-        name: 'miniapp',
-        description: "Initialize, list, open, inspect, publish, restart, or stop a Mini App. Init scaffolds or binds the package root in the current Session workspace for authoring without publishing it. Open accepts an optional origin-relative path with a query string to select a page in the current Session's Mini App tab. Inspect returns the installed Mini App's source (official or local) and runtime state. Inspect reads the current or latest run and bounded Host diagnostics without starting the runtime; diagnostics are kept in Host memory and exclude business logs and raw stdout/stderr. Before editing an installed Mini App, inspect its source; official Plugin implementations do not support local editing or republishing. Use miniapp-creator for authoring and recovery guidance. Publish starts or replaces the runtime. Init is not required for a complete package directory. Restart restarts an installed runtime. Stop releases an installed runtime without deleting its Mini App package; use the Mini App Plugin's own Skills, MCP servers, and Connectors for business operations.",
-        schema: MiniAppProviderInputSchema,
+        ...MINIAPP_TOOL_DEFINITION,
         source: 'builtin',
         operationClassifier: {
             allowedValues: MINIAPP_ACTIONS,
@@ -107,17 +114,41 @@ function createMiniAppTool(lifecycle) {
             }
             const input = rawInput;
             try {
-                const result = await dispatch(lifecycle, input, {
+                const result = await untilAborted(dispatch(lifecycle, input, {
                     sessionId: context.sessionId,
                     turnId: context.turnId,
                     ...(signal ? { signal } : {}),
-                });
+                }), signal);
                 return successResult(input.action, result);
             }
             catch (error) {
                 return errorResult(input.action, normalizeError(error, signal));
             }
         },
+    });
+}
+/**
+ * Ends the call as soon as the Turn is stopped. A Host step that has not reached its own
+ * cancellation check (a Mini App runtime that never answers) would otherwise hold the Turn
+ * open after the user pressed stop. The step keeps the same signal and settles on its own;
+ * its late outcome is dropped.
+ */
+function untilAborted(operation, signal) {
+    if (!signal)
+        return operation;
+    return new Promise((resolve, reject) => {
+        const abort = () => reject(signal.reason);
+        if (signal.aborted)
+            abort();
+        else
+            signal.addEventListener('abort', abort, { once: true });
+        operation.then((value) => {
+            signal.removeEventListener('abort', abort);
+            resolve(value);
+        }, (error) => {
+            signal.removeEventListener('abort', abort);
+            reject(error);
+        });
     });
 }
 async function dispatch(lifecycle, input, context) {
@@ -262,7 +293,11 @@ function readMiniAppAction(input) {
         ? action
         : 'unknown';
 }
-function isMiniAppTurn(context) {
+/** Interactive turns get the `miniapp` control tool, except inside a session a Mini App started. */
+function exposesMiniAppControl(context) {
+    // Such a session must not init / publish / open Mini Apps (including itself).
+    if (context.sessionOrigin?.miniApp)
+        return false;
     const config = readRecord(context.agentConfig);
     const profile = readRecord(config.agent_profile);
     return profile.surface === 'interactive';

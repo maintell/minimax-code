@@ -2,7 +2,7 @@ import Anthropic from "@anthropic-ai/sdk";
 import { calculateCost } from "../models.js";
 import { AssistantMessageEventStream } from "../utils/event-stream.js";
 import { headersToRecord } from "../utils/headers.js";
-import { parseJsonWithRepair, parseStreamingJson } from "../utils/json-parse.js";
+import { parseJsonWithRepair, parseStreamingJson, parseStreamingJsonChunk } from "../utils/json-parse.js";
 import { notifyProviderError, withProviderEventObserver } from "../utils/provider-error.js";
 import { sanitizeSurrogates } from "../utils/sanitize-unicode.js";
 import { resolveCloudflareBaseUrl } from "./cloudflare.js";
@@ -282,11 +282,15 @@ async function* iterateAnthropicEvents(response, signal) {
     }
     let sawMessageStart = false;
     let sawMessageEnd = false;
+    // Set once any message_delta carries a non-empty string stop_reason. Earlier deltas may
+    // legitimately carry null, so only the whole stream decides.
+    let sawStopReason = false;
     // Structural-integrity counters only: event counts and elapsed timings.
     // Never record SSE payload bodies, prompts, reasoning or credentials here.
     const startedAtMs = Date.now();
     let rawEventCount = 0;
     let messageEventCount = 0;
+    let messageDeltaCount = 0;
     let firstEventAtMs = null;
     let lastEventAtMs = null;
     for await (const sse of iterateSseMessages(response.body, signal)) {
@@ -308,6 +312,14 @@ async function* iterateAnthropicEvents(response, signal) {
             }
             else if (event.type === "message_stop") {
                 sawMessageEnd = true;
+            }
+            else if (event.type === "message_delta") {
+                messageDeltaCount += 1;
+                // Optional chaining: a malformed delta must not turn into a parse error that embeds data.
+                const stopReason = event.delta?.stop_reason;
+                if (typeof stopReason === "string" && stopReason.length > 0) {
+                    sawStopReason = true;
+                }
             }
             yield event;
         }
@@ -333,6 +345,15 @@ async function* iterateAnthropicEvents(response, signal) {
     }
     if (sawMessageStart && !sawMessageEnd) {
         throw new Error("Anthropic stream ended before message_stop");
+    }
+    if (sawMessageStart && sawMessageEnd && !sawStopReason) {
+        // A complete message always reports why it stopped. An empty or missing stop_reason means
+        // the upstream cut the message short (for example mid-thinking); without this guard the
+        // initial stopReason "stop" would turn the truncated answer into a silent success.
+        const diagnostics = `messageDeltaCount=${messageDeltaCount}; rawEventCount=${rawEventCount}; ` +
+            `messageEventCount=${messageEventCount}; lastEventAtMs=${lastEventAtMs ?? "none"}; ` +
+            `eofAtMs=${Date.now() - startedAtMs}`;
+        throw new Error(`Anthropic stream ended without stop_reason (${diagnostics})`);
     }
 }
 export const streamAnthropic = (model, context, options) => {
@@ -490,7 +511,7 @@ export const streamAnthropic = (model, context, options) => {
                         const block = blocks[index];
                         if (block && block.type === "toolCall") {
                             block.partialJson += event.delta.partial_json;
-                            block.arguments = parseStreamingJson(block.partialJson);
+                            block.arguments = parseStreamingJsonChunk(block.partialJson, block.arguments);
                             stream.push({
                                 type: "toolcall_delta",
                                 contentIndex: index,
@@ -1021,6 +1042,17 @@ function convertTools(tools, isOAuthToken, supportsEagerToolInputStreaming, cach
                 type: "object",
                 properties: schema.properties ?? {},
                 required: schema.required ?? [],
+                // Local `$ref`s in properties point here; dropping them leaves the refs dangling.
+                // Endpoints validating against the 2020-12 metaschema reject the whole request on a
+                // non-object map, and no `$ref` can resolve into one, so omitting it loses nothing.
+                ...(typeof schema.$defs === "object" && schema.$defs !== null && !Array.isArray(schema.$defs)
+                    ? { $defs: schema.$defs }
+                    : {}),
+                ...(typeof schema.definitions === "object" &&
+                    schema.definitions !== null &&
+                    !Array.isArray(schema.definitions)
+                    ? { definitions: schema.definitions }
+                    : {}),
             },
             ...(cacheControl && index === tools.length - 1 ? { cache_control: cacheControl } : {}),
         };

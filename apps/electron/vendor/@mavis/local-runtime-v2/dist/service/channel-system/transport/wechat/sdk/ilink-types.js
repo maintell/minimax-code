@@ -7,18 +7,12 @@
  * Mirrors the Weixin iLink Bot API protobuf types (JSON transport).
  * All byte fields are base64-encoded strings in JSON.
  */
-// ---------------------------------------------------------------------------
-// Upload media types
-// ---------------------------------------------------------------------------
 export const UploadMediaType = {
     IMAGE: 1,
     VIDEO: 2,
     FILE: 3,
     VOICE: 4,
 };
-// ---------------------------------------------------------------------------
-// Message enums
-// ---------------------------------------------------------------------------
 export const MessageType = {
     NONE: 0,
     USER: 1,

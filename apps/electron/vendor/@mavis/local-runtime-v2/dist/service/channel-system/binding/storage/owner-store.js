@@ -4,6 +4,13 @@
 import { chmod, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import yaml from 'js-yaml';
+const OWNER_SOURCES = new Set([
+    'feishu_registration',
+    'telegram_claim',
+    'wechat_qr',
+    'migration',
+    'legacy_tofu',
+]);
 /**
  * Build the `clientName` the **imGateway inbound path** uses to key the channel
  * owner record. Feishu and WeChat inbound events arrive through the Electron
@@ -48,7 +55,14 @@ export async function clearOwnerAllConventions(ownerStore, agentName, platform, 
 export class LocalChannelOwnerStore {
     dataDir;
     nowMs;
-    loaded = false;
+    /**
+     * Shared in-flight read. Concurrent first-touch callers (the restore pass
+     * reads the owner store from every platform at once) all await the same
+     * disk read + parse; a boolean flag flipped before the I/O resolved let a
+     * second caller observe a still-empty `owners` map and conclude that a
+     * binding had no owner.
+     */
+    loadPromise;
     owners = new Map();
     /**
      * Per-client serialisation tail. Each call to `checkAndBootstrap(clientName, ...)`
@@ -65,6 +79,37 @@ export class LocalChannelOwnerStore {
         this.nowMs = nowMs;
     }
     /**
+     * Record `ownerSenderId` as the owner of `clientName`, replacing whatever
+     * was there. This is the only way an owner is established: the bind flows
+     * call it once they know who the human behind the binding is.
+     *
+     * Serialised per `clientName` like every other write, so a concurrent claim
+     * and an unbind cannot interleave their load-write.
+     */
+    async setOwner(clientName, ownerSenderId, options) {
+        if (!clientName || !ownerSenderId) {
+            throw new Error('setOwner requires a clientName and an ownerSenderId');
+        }
+        return this.serialise(clientName, async () => {
+            await this.load();
+            const owner = {
+                clientName,
+                ownerSenderId,
+                ...(options?.ownerName?.trim() ? { ownerName: options.ownerName.trim() } : {}),
+                bootstrappedAt: this.nowMs(),
+                ...(options?.source ? { source: options.source } : {}),
+            };
+            this.owners.set(clientName, owner);
+            await this.save();
+            return { ...owner };
+        });
+    }
+    /**
+     * @deprecated Bare first-DM TOFU. No ingress path calls this any more — the
+     * owner is established at bind time (see {@link setOwner}). Delete once the
+     * remaining callers, which only seed an owner in tests and migrations, are
+     * converted.
+     *
      * Atomically:
      * 1. Load the YAML store on first use (idempotent).
      * 2. If no owner is recorded for `clientName`, claim it for `senderId` and return `'allow'`.
@@ -93,6 +138,7 @@ export class LocalChannelOwnerStore {
                     ownerSenderId: senderId,
                     ...(senderName?.trim() ? { ownerName: senderName.trim() } : {}),
                     bootstrappedAt: this.nowMs(),
+                    source: 'legacy_tofu',
                 };
                 this.owners.set(clientName, owner);
                 await this.save();
@@ -218,10 +264,16 @@ export class LocalChannelOwnerStore {
         this.pending.set(clientName, tracked);
         return next;
     }
-    async load() {
-        if (this.loaded)
-            return;
-        this.loaded = true;
+    load() {
+        this.loadPromise ??= this.loadFromDisk();
+        return this.loadPromise;
+    }
+    /**
+     * One disk read + parse. `readOwnerFileIfPresent` never throws and a
+     * corrupt YAML is treated as an empty store, so the promise is never
+     * cleared for a retry: every later caller awaits the same settled read.
+     */
+    async loadFromDisk() {
         const raw = await readOwnerFileIfPresent(this.filePath);
         if (!raw)
             return;
@@ -240,7 +292,36 @@ export class LocalChannelOwnerStore {
             // Corrupt YAML — start empty. The next `save()` will rewrite the file.
         }
     }
+    /**
+     * Single-file write queue. `serialise` only orders operations per
+     * `clientName`, but every key lands in the SAME `channel-owner.yaml`: two
+     * concurrent writers for different keys used to snapshot `this.owners` at
+     * different moments and then race their `writeFile`, so the write that
+     * finished last could flush a stale snapshot over the newer one. Queueing
+     * the writes here — and taking the snapshot inside the queued callback —
+     * means each write flushes whatever `this.owners` holds when it actually
+     * runs, so no concurrent write is lost and the YAML is never interleaved.
+     */
+    writeTail = Promise.resolve();
     async save() {
+        // Claim this write's turn synchronously, then wait for the previous one.
+        // `release` is always called, so the tail never rejects: one failed write
+        // cannot poison the queue, and the caller still sees its own rejection.
+        const previous = this.writeTail;
+        let release = () => undefined;
+        this.writeTail = new Promise((resolve) => {
+            release = resolve;
+        });
+        try {
+            await previous;
+            await this.writeOwnerFile();
+        }
+        finally {
+            release();
+        }
+    }
+    /** Snapshot + persist, executed only when this write's turn comes. */
+    async writeOwnerFile() {
         const payload = {
             schemaVersion: 1,
             owners: Object.fromEntries([...this.owners.entries()].sort(([left], [right]) => left.localeCompare(right))),
@@ -261,17 +342,23 @@ function normalizeOwner(fallbackClientName, value) {
         return undefined;
     const raw = value;
     const ownerSenderId = readString(raw.ownerSenderId ?? raw.senderId);
-    if (!ownerSenderId)
-        return undefined;
     const clientName = readString(raw.clientName) ?? fallbackClientName;
-    if (!clientName)
+    if (!ownerSenderId || !clientName)
         return undefined;
-    const ownerName = readString(raw.ownerName ?? raw.senderName);
     return {
         clientName,
         ownerSenderId,
-        ...(ownerName ? { ownerName } : {}),
+        ...optionalOwnerFields(raw),
         bootstrappedAt: readNumber(raw.bootstrappedAt) ?? Date.now(),
+    };
+}
+/** `ownerName` and `source` are both optional and both read strictly. */
+function optionalOwnerFields(raw) {
+    const ownerName = readString(raw.ownerName ?? raw.senderName);
+    const source = readOwnerSource(raw.source);
+    return {
+        ...(ownerName ? { ownerName } : {}),
+        ...(source ? { source } : {}),
     };
 }
 /** Await the previous lane tail (failures isolated), then start `task`. */
@@ -305,6 +392,12 @@ async function readOwnerFileIfPresent(filePath) {
     catch {
         return undefined;
     }
+}
+/** An unrecognised `source` is dropped so a hand-edited file cannot invent a proof. */
+function readOwnerSource(value) {
+    return typeof value === 'string' && OWNER_SOURCES.has(value)
+        ? value
+        : undefined;
 }
 function readString(value) {
     return typeof value === 'string' && value.trim() ? value.trim() : undefined;

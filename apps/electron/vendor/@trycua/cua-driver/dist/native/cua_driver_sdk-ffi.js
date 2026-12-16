@@ -272,6 +272,16 @@ const DEFINITIONS = {
             ret: FfiType.Void,
             hasRustCallStatus: true,
         },
+        "uniffi_cua_driver_sdk_fn_clone_cursortrajectory": {
+            args: [FfiType.Handle],
+            ret: FfiType.Handle,
+            hasRustCallStatus: true,
+        },
+        "uniffi_cua_driver_sdk_fn_free_cursortrajectory": {
+            args: [FfiType.Handle],
+            ret: FfiType.Void,
+            hasRustCallStatus: true,
+        },
         "uniffi_cua_driver_sdk_fn_clone_driveractivityobserver": {
             args: [FfiType.Handle],
             ret: FfiType.Handle,
@@ -292,12 +302,42 @@ const DEFINITIONS = {
             ret: FfiType.Void,
             hasRustCallStatus: true,
         },
+        "uniffi_cua_driver_sdk_fn_clone_driverservicetransport": {
+            args: [FfiType.Handle],
+            ret: FfiType.Handle,
+            hasRustCallStatus: true,
+        },
+        "uniffi_cua_driver_sdk_fn_free_driverservicetransport": {
+            args: [FfiType.Handle],
+            ret: FfiType.Void,
+            hasRustCallStatus: true,
+        },
         "uniffi_cua_driver_sdk_fn_clone_embeddedcuadriverhost": {
             args: [FfiType.Handle],
             ret: FfiType.Handle,
             hasRustCallStatus: true,
         },
         "uniffi_cua_driver_sdk_fn_free_embeddedcuadriverhost": {
+            args: [FfiType.Handle],
+            ret: FfiType.Void,
+            hasRustCallStatus: true,
+        },
+        "uniffi_cua_driver_sdk_fn_clone_foreigndriverenvelopechannel": {
+            args: [FfiType.Handle],
+            ret: FfiType.Handle,
+            hasRustCallStatus: true,
+        },
+        "uniffi_cua_driver_sdk_fn_free_foreigndriverenvelopechannel": {
+            args: [FfiType.Handle],
+            ret: FfiType.Void,
+            hasRustCallStatus: true,
+        },
+        "uniffi_cua_driver_sdk_fn_clone_mcpdriverchannel": {
+            args: [FfiType.Handle],
+            ret: FfiType.Handle,
+            hasRustCallStatus: true,
+        },
+        "uniffi_cua_driver_sdk_fn_free_mcpdriverchannel": {
             args: [FfiType.Handle],
             ret: FfiType.Void,
             hasRustCallStatus: true,
@@ -312,6 +352,26 @@ const DEFINITIONS = {
             ret: FfiType.Void,
             hasRustCallStatus: false,
         },
+        "uniffi_cua_driver_sdk_fn_init_callback_vtable_driverservicetransport": {
+            args: [FfiType.Reference(FfiType.Struct("VTableCallbackInterfaceCuaDriverSdkDriverServiceTransport"))],
+            ret: FfiType.Void,
+            hasRustCallStatus: false,
+        },
+        "uniffi_cua_driver_sdk_fn_init_callback_vtable_foreigndriverenvelopechannel": {
+            args: [FfiType.Reference(FfiType.Struct("VTableCallbackInterfaceCuaDriverSdkForeignDriverEnvelopeChannel"))],
+            ret: FfiType.Void,
+            hasRustCallStatus: false,
+        },
+        "uniffi_cua_driver_sdk_fn_func_connect_remote_channel": {
+            args: [FfiType.Handle],
+            ret: FfiType.Handle,
+            hasRustCallStatus: true,
+        },
+        "uniffi_cua_driver_sdk_fn_func_create_remote_trusted_session": {
+            args: [FfiType.Handle, FfiType.RustBuffer],
+            ret: FfiType.Handle,
+            hasRustCallStatus: false,
+        },
         "uniffi_cua_driver_sdk_fn_func_create_trusted_session": {
             args: [FfiType.Handle, FfiType.RustBuffer],
             ret: FfiType.Handle,
@@ -322,9 +382,39 @@ const DEFINITIONS = {
             ret: FfiType.RustBuffer,
             hasRustCallStatus: true,
         },
+        "uniffi_cua_driver_sdk_fn_func_cursor_click_effects": {
+            args: [FfiType.RustBuffer, FfiType.Float64, FfiType.Float64, FfiType.Float64],
+            ret: FfiType.RustBuffer,
+            hasRustCallStatus: true,
+        },
+        "uniffi_cua_driver_sdk_fn_func_cursor_motion_spec_for_style": {
+            args: [FfiType.RustBuffer, FfiType.RustBuffer],
+            ret: FfiType.RustBuffer,
+            hasRustCallStatus: true,
+        },
+        "uniffi_cua_driver_sdk_fn_func_default_cursor_motion_params": {
+            args: [],
+            ret: FfiType.RustBuffer,
+            hasRustCallStatus: true,
+        },
         "uniffi_cua_driver_sdk_fn_func_open_mac_os_screen_recording_settings": {
             args: [],
             ret: FfiType.Void,
+            hasRustCallStatus: true,
+        },
+        "uniffi_cua_driver_sdk_fn_func_open_mcp_driver_channel": {
+            args: [FfiType.Handle, FfiType.RustBuffer],
+            ret: FfiType.Handle,
+            hasRustCallStatus: true,
+        },
+        "uniffi_cua_driver_sdk_fn_func_plan_cursor_move": {
+            args: [FfiType.RustBuffer, FfiType.RustBuffer],
+            ret: FfiType.Handle,
+            hasRustCallStatus: true,
+        },
+        "uniffi_cua_driver_sdk_fn_func_plan_cursor_spec": {
+            args: [FfiType.RustBuffer, FfiType.RustBuffer],
+            ret: FfiType.Handle,
             hasRustCallStatus: true,
         },
         "uniffi_cua_driver_sdk_fn_func_request_mac_os_permissions": {
@@ -472,6 +562,11 @@ const DEFINITIONS = {
             ret: FfiType.Handle,
             hasRustCallStatus: false,
         },
+        "uniffi_cua_driver_sdk_fn_method_cuadriver_get_window_state": {
+            args: [FfiType.Handle, FfiType.RustBuffer],
+            ret: FfiType.Handle,
+            hasRustCallStatus: false,
+        },
         "uniffi_cua_driver_sdk_fn_method_cuadriver_hotkey": {
             args: [FfiType.Handle, FfiType.RustBuffer],
             ret: FfiType.Handle,
@@ -486,6 +581,11 @@ const DEFINITIONS = {
             args: [FfiType.Handle],
             ret: FfiType.Int8,
             hasRustCallStatus: true,
+        },
+        "uniffi_cua_driver_sdk_fn_method_cuadriver_list_apps": {
+            args: [FfiType.Handle, FfiType.RustBuffer],
+            ret: FfiType.Handle,
+            hasRustCallStatus: false,
         },
         "uniffi_cua_driver_sdk_fn_method_cuadriver_list_host_sessions_json": {
             args: [FfiType.Handle],
@@ -502,12 +602,22 @@ const DEFINITIONS = {
             ret: FfiType.Handle,
             hasRustCallStatus: false,
         },
+        "uniffi_cua_driver_sdk_fn_method_cuadriver_list_windows": {
+            args: [FfiType.Handle, FfiType.RustBuffer],
+            ret: FfiType.Handle,
+            hasRustCallStatus: false,
+        },
         "uniffi_cua_driver_sdk_fn_method_cuadriver_metadata": {
             args: [FfiType.Handle],
             ret: FfiType.Handle,
             hasRustCallStatus: false,
         },
         "uniffi_cua_driver_sdk_fn_method_cuadriver_move_cursor": {
+            args: [FfiType.Handle, FfiType.RustBuffer],
+            ret: FfiType.Handle,
+            hasRustCallStatus: false,
+        },
+        "uniffi_cua_driver_sdk_fn_method_cuadriver_parse_visual_regions": {
             args: [FfiType.Handle, FfiType.RustBuffer],
             ret: FfiType.Handle,
             hasRustCallStatus: false,
@@ -642,6 +752,11 @@ const DEFINITIONS = {
             ret: FfiType.Handle,
             hasRustCallStatus: false,
         },
+        "uniffi_cua_driver_sdk_fn_method_cuadriversession_get_window_state": {
+            args: [FfiType.Handle, FfiType.RustBuffer],
+            ret: FfiType.Handle,
+            hasRustCallStatus: false,
+        },
         "uniffi_cua_driver_sdk_fn_method_cuadriversession_hotkey": {
             args: [FfiType.Handle, FfiType.RustBuffer],
             ret: FfiType.Handle,
@@ -652,12 +767,27 @@ const DEFINITIONS = {
             ret: FfiType.Handle,
             hasRustCallStatus: false,
         },
+        "uniffi_cua_driver_sdk_fn_method_cuadriversession_list_apps": {
+            args: [FfiType.Handle, FfiType.RustBuffer],
+            ret: FfiType.Handle,
+            hasRustCallStatus: false,
+        },
         "uniffi_cua_driver_sdk_fn_method_cuadriversession_list_sessions": {
             args: [FfiType.Handle, FfiType.RustBuffer],
             ret: FfiType.Handle,
             hasRustCallStatus: false,
         },
+        "uniffi_cua_driver_sdk_fn_method_cuadriversession_list_windows": {
+            args: [FfiType.Handle, FfiType.RustBuffer],
+            ret: FfiType.Handle,
+            hasRustCallStatus: false,
+        },
         "uniffi_cua_driver_sdk_fn_method_cuadriversession_move_cursor": {
+            args: [FfiType.Handle, FfiType.RustBuffer],
+            ret: FfiType.Handle,
+            hasRustCallStatus: false,
+        },
+        "uniffi_cua_driver_sdk_fn_method_cuadriversession_parse_visual_regions": {
             args: [FfiType.Handle, FfiType.RustBuffer],
             ret: FfiType.Handle,
             hasRustCallStatus: false,
@@ -707,12 +837,67 @@ const DEFINITIONS = {
             ret: FfiType.Handle,
             hasRustCallStatus: false,
         },
+        "uniffi_cua_driver_sdk_fn_method_cursortrajectory_arrival_t": {
+            args: [FfiType.Handle],
+            ret: FfiType.Float64,
+            hasRustCallStatus: true,
+        },
+        "uniffi_cua_driver_sdk_fn_method_cursortrajectory_duration": {
+            args: [FfiType.Handle],
+            ret: FfiType.Float64,
+            hasRustCallStatus: true,
+        },
+        "uniffi_cua_driver_sdk_fn_method_cursortrajectory_effect_frame": {
+            args: [FfiType.Handle, FfiType.Float64, FfiType.Int8],
+            ret: FfiType.RustBuffer,
+            hasRustCallStatus: true,
+        },
+        "uniffi_cua_driver_sdk_fn_method_cursortrajectory_effects": {
+            args: [FfiType.Handle],
+            ret: FfiType.RustBuffer,
+            hasRustCallStatus: true,
+        },
+        "uniffi_cua_driver_sdk_fn_method_cursortrajectory_linger": {
+            args: [FfiType.Handle],
+            ret: FfiType.Float64,
+            hasRustCallStatus: true,
+        },
+        "uniffi_cua_driver_sdk_fn_method_cursortrajectory_sample_at": {
+            args: [FfiType.Handle, FfiType.Float64],
+            ret: FfiType.RustBuffer,
+            hasRustCallStatus: true,
+        },
+        "uniffi_cua_driver_sdk_fn_method_cursortrajectory_samples": {
+            args: [FfiType.Handle],
+            ret: FfiType.RustBuffer,
+            hasRustCallStatus: true,
+        },
+        "uniffi_cua_driver_sdk_fn_method_cursortrajectory_snap_t": {
+            args: [FfiType.Handle],
+            ret: FfiType.RustBuffer,
+            hasRustCallStatus: true,
+        },
+        "uniffi_cua_driver_sdk_fn_method_cursortrajectory_target": {
+            args: [FfiType.Handle],
+            ret: FfiType.RustBuffer,
+            hasRustCallStatus: true,
+        },
+        "uniffi_cua_driver_sdk_fn_method_cursortrajectory_target_known": {
+            args: [FfiType.Handle],
+            ret: FfiType.Int8,
+            hasRustCallStatus: true,
+        },
         "uniffi_cua_driver_sdk_fn_method_driveractivityobserver_on_activity": {
             args: [FfiType.Handle, FfiType.RustBuffer],
             ret: FfiType.Void,
             hasRustCallStatus: true,
         },
         "uniffi_cua_driver_sdk_fn_method_driverauthorizationhost_authorize": {
+            args: [FfiType.Handle, FfiType.RustBuffer],
+            ret: FfiType.Handle,
+            hasRustCallStatus: false,
+        },
+        "uniffi_cua_driver_sdk_fn_method_driverservicetransport_send": {
             args: [FfiType.Handle, FfiType.RustBuffer],
             ret: FfiType.Handle,
             hasRustCallStatus: false,
@@ -728,6 +913,11 @@ const DEFINITIONS = {
             hasRustCallStatus: true,
         },
         "uniffi_cua_driver_sdk_fn_method_embeddedcuadriverhost_connection": {
+            args: [FfiType.Handle],
+            ret: FfiType.RustBuffer,
+            hasRustCallStatus: true,
+        },
+        "uniffi_cua_driver_sdk_fn_method_embeddedcuadriverhost_last_diagnostics": {
             args: [FfiType.Handle],
             ret: FfiType.RustBuffer,
             hasRustCallStatus: true,
@@ -757,9 +947,69 @@ const DEFINITIONS = {
             ret: FfiType.Handle,
             hasRustCallStatus: false,
         },
+        "uniffi_cua_driver_sdk_fn_method_foreigndriverenvelopechannel_identity": {
+            args: [FfiType.Handle],
+            ret: FfiType.RustBuffer,
+            hasRustCallStatus: true,
+        },
+        "uniffi_cua_driver_sdk_fn_method_foreigndriverenvelopechannel_negotiate": {
+            args: [FfiType.Handle],
+            ret: FfiType.Handle,
+            hasRustCallStatus: false,
+        },
+        "uniffi_cua_driver_sdk_fn_method_foreigndriverenvelopechannel_exchange": {
+            args: [FfiType.Handle, FfiType.RustBuffer],
+            ret: FfiType.Handle,
+            hasRustCallStatus: false,
+        },
+        "uniffi_cua_driver_sdk_fn_method_foreigndriverenvelopechannel_bind_session": {
+            args: [FfiType.Handle, FfiType.RustBuffer],
+            ret: FfiType.Handle,
+            hasRustCallStatus: false,
+        },
+        "uniffi_cua_driver_sdk_fn_method_foreigndriverenvelopechannel_cancel": {
+            args: [FfiType.Handle, FfiType.RustBuffer],
+            ret: FfiType.Handle,
+            hasRustCallStatus: false,
+        },
+        "uniffi_cua_driver_sdk_fn_method_foreigndriverenvelopechannel_close": {
+            args: [FfiType.Handle],
+            ret: FfiType.Handle,
+            hasRustCallStatus: false,
+        },
+        "uniffi_cua_driver_sdk_fn_method_mcpdriverchannel_close": {
+            args: [FfiType.Handle],
+            ret: FfiType.Handle,
+            hasRustCallStatus: false,
+        },
+        "uniffi_cua_driver_sdk_fn_method_mcpdriverchannel_driver": {
+            args: [FfiType.Handle],
+            ret: FfiType.Handle,
+            hasRustCallStatus: true,
+        },
+        "uniffi_cua_driver_sdk_fn_method_mcpdriverchannel_open": {
+            args: [FfiType.Handle],
+            ret: FfiType.Handle,
+            hasRustCallStatus: false,
+        },
+        "uniffi_cua_driver_sdk_fn_method_mcpdriverchannel_public_session": {
+            args: [FfiType.Handle],
+            ret: FfiType.RustBuffer,
+            hasRustCallStatus: true,
+        },
         "ffi_cua_driver_sdk_uniffi_contract_version": {
             args: [],
             ret: FfiType.UInt32,
+            hasRustCallStatus: false,
+        },
+        "uniffi_cua_driver_sdk_checksum_func_connect_remote_channel": {
+            args: [],
+            ret: FfiType.UInt16,
+            hasRustCallStatus: false,
+        },
+        "uniffi_cua_driver_sdk_checksum_func_create_remote_trusted_session": {
+            args: [],
+            ret: FfiType.UInt16,
             hasRustCallStatus: false,
         },
         "uniffi_cua_driver_sdk_checksum_func_create_trusted_session": {
@@ -772,7 +1022,37 @@ const DEFINITIONS = {
             ret: FfiType.UInt16,
             hasRustCallStatus: false,
         },
+        "uniffi_cua_driver_sdk_checksum_func_cursor_click_effects": {
+            args: [],
+            ret: FfiType.UInt16,
+            hasRustCallStatus: false,
+        },
+        "uniffi_cua_driver_sdk_checksum_func_cursor_motion_spec_for_style": {
+            args: [],
+            ret: FfiType.UInt16,
+            hasRustCallStatus: false,
+        },
+        "uniffi_cua_driver_sdk_checksum_func_default_cursor_motion_params": {
+            args: [],
+            ret: FfiType.UInt16,
+            hasRustCallStatus: false,
+        },
         "uniffi_cua_driver_sdk_checksum_func_open_mac_os_screen_recording_settings": {
+            args: [],
+            ret: FfiType.UInt16,
+            hasRustCallStatus: false,
+        },
+        "uniffi_cua_driver_sdk_checksum_func_open_mcp_driver_channel": {
+            args: [],
+            ret: FfiType.UInt16,
+            hasRustCallStatus: false,
+        },
+        "uniffi_cua_driver_sdk_checksum_func_plan_cursor_move": {
+            args: [],
+            ret: FfiType.UInt16,
+            hasRustCallStatus: false,
+        },
+        "uniffi_cua_driver_sdk_checksum_func_plan_cursor_spec": {
             args: [],
             ret: FfiType.UInt16,
             hasRustCallStatus: false,
@@ -922,6 +1202,11 @@ const DEFINITIONS = {
             ret: FfiType.UInt16,
             hasRustCallStatus: false,
         },
+        "uniffi_cua_driver_sdk_checksum_method_cuadriver_get_window_state": {
+            args: [],
+            ret: FfiType.UInt16,
+            hasRustCallStatus: false,
+        },
         "uniffi_cua_driver_sdk_checksum_method_cuadriver_hotkey": {
             args: [],
             ret: FfiType.UInt16,
@@ -933,6 +1218,11 @@ const DEFINITIONS = {
             hasRustCallStatus: false,
         },
         "uniffi_cua_driver_sdk_checksum_method_cuadriver_is_available": {
+            args: [],
+            ret: FfiType.UInt16,
+            hasRustCallStatus: false,
+        },
+        "uniffi_cua_driver_sdk_checksum_method_cuadriver_list_apps": {
             args: [],
             ret: FfiType.UInt16,
             hasRustCallStatus: false,
@@ -952,12 +1242,22 @@ const DEFINITIONS = {
             ret: FfiType.UInt16,
             hasRustCallStatus: false,
         },
+        "uniffi_cua_driver_sdk_checksum_method_cuadriver_list_windows": {
+            args: [],
+            ret: FfiType.UInt16,
+            hasRustCallStatus: false,
+        },
         "uniffi_cua_driver_sdk_checksum_method_cuadriver_metadata": {
             args: [],
             ret: FfiType.UInt16,
             hasRustCallStatus: false,
         },
         "uniffi_cua_driver_sdk_checksum_method_cuadriver_move_cursor": {
+            args: [],
+            ret: FfiType.UInt16,
+            hasRustCallStatus: false,
+        },
+        "uniffi_cua_driver_sdk_checksum_method_cuadriver_parse_visual_regions": {
             args: [],
             ret: FfiType.UInt16,
             hasRustCallStatus: false,
@@ -1092,6 +1392,11 @@ const DEFINITIONS = {
             ret: FfiType.UInt16,
             hasRustCallStatus: false,
         },
+        "uniffi_cua_driver_sdk_checksum_method_cuadriversession_get_window_state": {
+            args: [],
+            ret: FfiType.UInt16,
+            hasRustCallStatus: false,
+        },
         "uniffi_cua_driver_sdk_checksum_method_cuadriversession_hotkey": {
             args: [],
             ret: FfiType.UInt16,
@@ -1102,12 +1407,27 @@ const DEFINITIONS = {
             ret: FfiType.UInt16,
             hasRustCallStatus: false,
         },
+        "uniffi_cua_driver_sdk_checksum_method_cuadriversession_list_apps": {
+            args: [],
+            ret: FfiType.UInt16,
+            hasRustCallStatus: false,
+        },
         "uniffi_cua_driver_sdk_checksum_method_cuadriversession_list_sessions": {
             args: [],
             ret: FfiType.UInt16,
             hasRustCallStatus: false,
         },
+        "uniffi_cua_driver_sdk_checksum_method_cuadriversession_list_windows": {
+            args: [],
+            ret: FfiType.UInt16,
+            hasRustCallStatus: false,
+        },
         "uniffi_cua_driver_sdk_checksum_method_cuadriversession_move_cursor": {
+            args: [],
+            ret: FfiType.UInt16,
+            hasRustCallStatus: false,
+        },
+        "uniffi_cua_driver_sdk_checksum_method_cuadriversession_parse_visual_regions": {
             args: [],
             ret: FfiType.UInt16,
             hasRustCallStatus: false,
@@ -1157,12 +1477,67 @@ const DEFINITIONS = {
             ret: FfiType.UInt16,
             hasRustCallStatus: false,
         },
+        "uniffi_cua_driver_sdk_checksum_method_cursortrajectory_arrival_t": {
+            args: [],
+            ret: FfiType.UInt16,
+            hasRustCallStatus: false,
+        },
+        "uniffi_cua_driver_sdk_checksum_method_cursortrajectory_duration": {
+            args: [],
+            ret: FfiType.UInt16,
+            hasRustCallStatus: false,
+        },
+        "uniffi_cua_driver_sdk_checksum_method_cursortrajectory_effect_frame": {
+            args: [],
+            ret: FfiType.UInt16,
+            hasRustCallStatus: false,
+        },
+        "uniffi_cua_driver_sdk_checksum_method_cursortrajectory_effects": {
+            args: [],
+            ret: FfiType.UInt16,
+            hasRustCallStatus: false,
+        },
+        "uniffi_cua_driver_sdk_checksum_method_cursortrajectory_linger": {
+            args: [],
+            ret: FfiType.UInt16,
+            hasRustCallStatus: false,
+        },
+        "uniffi_cua_driver_sdk_checksum_method_cursortrajectory_sample_at": {
+            args: [],
+            ret: FfiType.UInt16,
+            hasRustCallStatus: false,
+        },
+        "uniffi_cua_driver_sdk_checksum_method_cursortrajectory_samples": {
+            args: [],
+            ret: FfiType.UInt16,
+            hasRustCallStatus: false,
+        },
+        "uniffi_cua_driver_sdk_checksum_method_cursortrajectory_snap_t": {
+            args: [],
+            ret: FfiType.UInt16,
+            hasRustCallStatus: false,
+        },
+        "uniffi_cua_driver_sdk_checksum_method_cursortrajectory_target": {
+            args: [],
+            ret: FfiType.UInt16,
+            hasRustCallStatus: false,
+        },
+        "uniffi_cua_driver_sdk_checksum_method_cursortrajectory_target_known": {
+            args: [],
+            ret: FfiType.UInt16,
+            hasRustCallStatus: false,
+        },
         "uniffi_cua_driver_sdk_checksum_method_driveractivityobserver_on_activity": {
             args: [],
             ret: FfiType.UInt16,
             hasRustCallStatus: false,
         },
         "uniffi_cua_driver_sdk_checksum_method_driverauthorizationhost_authorize": {
+            args: [],
+            ret: FfiType.UInt16,
+            hasRustCallStatus: false,
+        },
+        "uniffi_cua_driver_sdk_checksum_method_driverservicetransport_send": {
             args: [],
             ret: FfiType.UInt16,
             hasRustCallStatus: false,
@@ -1178,6 +1553,11 @@ const DEFINITIONS = {
             hasRustCallStatus: false,
         },
         "uniffi_cua_driver_sdk_checksum_method_embeddedcuadriverhost_connection": {
+            args: [],
+            ret: FfiType.UInt16,
+            hasRustCallStatus: false,
+        },
+        "uniffi_cua_driver_sdk_checksum_method_embeddedcuadriverhost_last_diagnostics": {
             args: [],
             ret: FfiType.UInt16,
             hasRustCallStatus: false,
@@ -1203,6 +1583,56 @@ const DEFINITIONS = {
             hasRustCallStatus: false,
         },
         "uniffi_cua_driver_sdk_checksum_method_embeddedcuadriverhost_wait_for_exit": {
+            args: [],
+            ret: FfiType.UInt16,
+            hasRustCallStatus: false,
+        },
+        "uniffi_cua_driver_sdk_checksum_method_foreigndriverenvelopechannel_identity": {
+            args: [],
+            ret: FfiType.UInt16,
+            hasRustCallStatus: false,
+        },
+        "uniffi_cua_driver_sdk_checksum_method_foreigndriverenvelopechannel_negotiate": {
+            args: [],
+            ret: FfiType.UInt16,
+            hasRustCallStatus: false,
+        },
+        "uniffi_cua_driver_sdk_checksum_method_foreigndriverenvelopechannel_exchange": {
+            args: [],
+            ret: FfiType.UInt16,
+            hasRustCallStatus: false,
+        },
+        "uniffi_cua_driver_sdk_checksum_method_foreigndriverenvelopechannel_bind_session": {
+            args: [],
+            ret: FfiType.UInt16,
+            hasRustCallStatus: false,
+        },
+        "uniffi_cua_driver_sdk_checksum_method_foreigndriverenvelopechannel_cancel": {
+            args: [],
+            ret: FfiType.UInt16,
+            hasRustCallStatus: false,
+        },
+        "uniffi_cua_driver_sdk_checksum_method_foreigndriverenvelopechannel_close": {
+            args: [],
+            ret: FfiType.UInt16,
+            hasRustCallStatus: false,
+        },
+        "uniffi_cua_driver_sdk_checksum_method_mcpdriverchannel_close": {
+            args: [],
+            ret: FfiType.UInt16,
+            hasRustCallStatus: false,
+        },
+        "uniffi_cua_driver_sdk_checksum_method_mcpdriverchannel_driver": {
+            args: [],
+            ret: FfiType.UInt16,
+            hasRustCallStatus: false,
+        },
+        "uniffi_cua_driver_sdk_checksum_method_mcpdriverchannel_open": {
+            args: [],
+            ret: FfiType.UInt16,
+            hasRustCallStatus: false,
+        },
+        "uniffi_cua_driver_sdk_checksum_method_mcpdriverchannel_public_session": {
             args: [],
             ret: FfiType.UInt16,
             hasRustCallStatus: false,
@@ -1256,6 +1686,73 @@ const DEFINITIONS = {
             ret: FfiType.Void,
             hasRustCallStatus: false,
         },
+        "CallbackInterfaceCuaDriverSdkDriverServiceTransportMethod0": {
+            args: [FfiType.Handle, FfiType.RustBuffer, FfiType.Callback("ForeignFutureCompleterust_buffer"), FfiType.Handle],
+            ret: FfiType.Struct("ForeignFutureDroppedCallbackStruct"),
+            hasRustCallStatus: false,
+            outReturn: true,
+        },
+        "CallbackInterfaceCloneCuaDriverSdk_DriverServiceTransport": {
+            args: [FfiType.Handle],
+            ret: FfiType.Handle,
+            hasRustCallStatus: false,
+        },
+        "CallbackInterfaceFreeCuaDriverSdk_DriverServiceTransport": {
+            args: [FfiType.Handle],
+            ret: FfiType.Void,
+            hasRustCallStatus: false,
+        },
+        "CallbackInterfaceCuaDriverSdkForeignDriverEnvelopeChannelMethod0": {
+            args: [FfiType.Handle],
+            ret: FfiType.RustBuffer,
+            hasRustCallStatus: true,
+            outReturn: true,
+        },
+        "CallbackInterfaceCuaDriverSdkForeignDriverEnvelopeChannelMethod1": {
+            args: [FfiType.Handle, FfiType.Callback("ForeignFutureCompleterust_buffer"), FfiType.Handle],
+            ret: FfiType.Struct("ForeignFutureDroppedCallbackStruct"),
+            hasRustCallStatus: false,
+            outReturn: true,
+        },
+        "CallbackInterfaceCuaDriverSdkForeignDriverEnvelopeChannelMethod2": {
+            args: [FfiType.Handle, FfiType.RustBuffer, FfiType.Callback("ForeignFutureCompleterust_buffer"), FfiType.Handle],
+            ret: FfiType.Struct("ForeignFutureDroppedCallbackStruct"),
+            hasRustCallStatus: false,
+            outReturn: true,
+        },
+        "CallbackInterfaceCuaDriverSdkForeignDriverEnvelopeChannelMethod3": {
+            args: [FfiType.Handle, FfiType.RustBuffer, FfiType.Callback("ForeignFutureCompleterust_buffer"), FfiType.Handle],
+            ret: FfiType.Struct("ForeignFutureDroppedCallbackStruct"),
+            hasRustCallStatus: false,
+            outReturn: true,
+        },
+        "ForeignFutureCompletevoid": {
+            args: [FfiType.Handle, FfiType.Struct("ForeignFutureResultVoid")],
+            ret: FfiType.Void,
+            hasRustCallStatus: false,
+        },
+        "CallbackInterfaceCuaDriverSdkForeignDriverEnvelopeChannelMethod4": {
+            args: [FfiType.Handle, FfiType.RustBuffer, FfiType.Callback("ForeignFutureCompletevoid"), FfiType.Handle],
+            ret: FfiType.Struct("ForeignFutureDroppedCallbackStruct"),
+            hasRustCallStatus: false,
+            outReturn: true,
+        },
+        "CallbackInterfaceCuaDriverSdkForeignDriverEnvelopeChannelMethod5": {
+            args: [FfiType.Handle, FfiType.Callback("ForeignFutureCompletevoid"), FfiType.Handle],
+            ret: FfiType.Struct("ForeignFutureDroppedCallbackStruct"),
+            hasRustCallStatus: false,
+            outReturn: true,
+        },
+        "CallbackInterfaceCloneCuaDriverSdk_ForeignDriverEnvelopeChannel": {
+            args: [FfiType.Handle],
+            ret: FfiType.Handle,
+            hasRustCallStatus: false,
+        },
+        "CallbackInterfaceFreeCuaDriverSdk_ForeignDriverEnvelopeChannel": {
+            args: [FfiType.Handle],
+            ret: FfiType.Void,
+            hasRustCallStatus: false,
+        },
     },
     structs: {
         "ForeignFutureDroppedCallbackStruct": [
@@ -1275,6 +1772,24 @@ const DEFINITIONS = {
             { name: "uniffi_free", type: FfiType.Callback("CallbackInterfaceFreeCuaDriverSdk_DriverAuthorizationHost") },
             { name: "uniffi_clone", type: FfiType.Callback("CallbackInterfaceCloneCuaDriverSdk_DriverAuthorizationHost") },
             { name: "authorize", type: FfiType.Callback("CallbackInterfaceCuaDriverSdkDriverAuthorizationHostMethod0") },
+        ],
+        "VTableCallbackInterfaceCuaDriverSdkDriverServiceTransport": [
+            { name: "uniffi_free", type: FfiType.Callback("CallbackInterfaceFreeCuaDriverSdk_DriverServiceTransport") },
+            { name: "uniffi_clone", type: FfiType.Callback("CallbackInterfaceCloneCuaDriverSdk_DriverServiceTransport") },
+            { name: "send", type: FfiType.Callback("CallbackInterfaceCuaDriverSdkDriverServiceTransportMethod0") },
+        ],
+        "ForeignFutureResultVoid": [
+            { name: "call_status", type: FfiType.RustCallStatus },
+        ],
+        "VTableCallbackInterfaceCuaDriverSdkForeignDriverEnvelopeChannel": [
+            { name: "uniffi_free", type: FfiType.Callback("CallbackInterfaceFreeCuaDriverSdk_ForeignDriverEnvelopeChannel") },
+            { name: "uniffi_clone", type: FfiType.Callback("CallbackInterfaceCloneCuaDriverSdk_ForeignDriverEnvelopeChannel") },
+            { name: "identity", type: FfiType.Callback("CallbackInterfaceCuaDriverSdkForeignDriverEnvelopeChannelMethod0") },
+            { name: "negotiate", type: FfiType.Callback("CallbackInterfaceCuaDriverSdkForeignDriverEnvelopeChannelMethod1") },
+            { name: "exchange", type: FfiType.Callback("CallbackInterfaceCuaDriverSdkForeignDriverEnvelopeChannelMethod2") },
+            { name: "bind_session", type: FfiType.Callback("CallbackInterfaceCuaDriverSdkForeignDriverEnvelopeChannelMethod3") },
+            { name: "cancel", type: FfiType.Callback("CallbackInterfaceCuaDriverSdkForeignDriverEnvelopeChannelMethod4") },
+            { name: "close", type: FfiType.Callback("CallbackInterfaceCuaDriverSdkForeignDriverEnvelopeChannelMethod5") },
         ],
     },
 };

@@ -27,6 +27,8 @@ export const MANAGED_RUNTIME_KEYS = [
     'MAVIS_BUILD_ENV',
     '__MAVIS_DISABLE_SAFETY',
     'MAVIS_SQLITE3_MODULE_PATH',
+    // Desktop App-owned mcode-tools launcher directory: valid only for the Runtime that App forked.
+    'MAVIS_MCODE_TOOLS_HOST_BIN_DIR',
     'ELECTRON_RUN_AS_NODE',
 ];
 /** Legacy runtime identity vars. Daemon identity now travels via args/files. */
@@ -143,6 +145,40 @@ export function stripRuntimeBoundaryKeysFrom(env, mode) {
     const present = Object.keys(env).filter((key) => env[key] !== undefined);
     stripRuntimeBoundaryKeys(env, mode);
     return present.filter((key) => !(key in env));
+}
+/**
+ * Shared host-only credentials (provider, OTLP exporter bearer headers, cloud
+ * provider credentials, CI OIDC/runtime tokens, and host integration tokens)
+ * that subprocess boundaries (Bash scrub mode, MCP stdio transport) strip from
+ * inherited parent environments.
+ */
+export const SHARED_HOST_CREDENTIAL_SCRUB_KEYS = [
+    'OPENAI_API_KEY',
+    // OTLP exporter headers — documented to carry Authorization bearer tokens
+    'OTEL_EXPORTER_OTLP_HEADERS',
+    'OTEL_EXPORTER_OTLP_LOGS_HEADERS',
+    'OTEL_EXPORTER_OTLP_METRICS_HEADERS',
+    'OTEL_EXPORTER_OTLP_TRACES_HEADERS',
+    // Cloud provider creds — lazy SDK reads in the parent only
+    'AWS_SECRET_ACCESS_KEY',
+    'AWS_SESSION_TOKEN',
+    'AWS_BEARER_TOKEN_BEDROCK',
+    'GOOGLE_APPLICATION_CREDENTIALS',
+    'AZURE_CLIENT_SECRET',
+    'AZURE_CLIENT_CERTIFICATE_PATH',
+    // GitHub Actions OIDC + artifact/cache API — repo-takeover / supply-chain pivots
+    'ACTIONS_ID_TOKEN_REQUEST_TOKEN',
+    'ACTIONS_ID_TOKEN_REQUEST_URL',
+    'ACTIONS_RUNTIME_TOKEN',
+    'ACTIONS_RUNTIME_URL',
+    // Runtime-only integration tokens, no subprocess use
+    'FIGMA_API_TOKEN',
+    'FIGMA_TOKEN',
+    'E2E_AUTH_TOKEN',
+];
+/** Expand each credential name with its GitHub Actions `INPUT_<NAME>` alias. */
+export function expandWithGitHubActionInputAliases(keys) {
+    return keys.flatMap((key) => [key, `INPUT_${key}`]);
 }
 export function findLegacyRuntimeEnvKeys(env = process.env) {
     return Object.keys(env).filter((key) => key.startsWith('__MAVIS_RUNTIME_') ||

@@ -1,17 +1,15 @@
 import { browserPrintableKeyDescriptor } from './browser-keyboard.js';
 import { CDPPageScanner } from './cdp-page-scanner.js';
-import { isRecord } from './browser-state.js';
-import { browserInputDiagnosticLogger, formatConsoleStack, MAX_CONSOLE_DIAGNOSTIC_ENTRIES, MAX_CONSOLE_DIAGNOSTIC_PAGE_BYTES, MAX_NETWORK_DIAGNOSTIC_ENTRIES, MAX_NETWORK_DIAGNOSTIC_PAGE_BYTES, networkStatusMatches, normalizeNetworkResourceType, sanitizeNetworkDiagnosticUrl, sanitizeNetworkText, summarizeRemoteObject, } from './cdp-diagnostic-helpers.js';
+import { EDITABLE_FIELD_SOURCE } from './browser-editable-field.js';
+import { describeCdpException, isRecord } from './browser-state.js';
+import { browserInputDiagnosticLogger, formatConsoleStack, MAX_CONSOLE_DIAGNOSTIC_ENTRIES, MAX_CONSOLE_DIAGNOSTIC_PAGE_BYTES, summarizeRemoteObject, } from './cdp-diagnostic-helpers.js';
+import { CDPNetworkDiagnostics } from './cdp-network-diagnostics.js';
 import { uploadFilesByBackendNodeId as runFileUpload } from './cdp-file-upload.js';
 import { abortReason, abortableDelay, BROWSER_TIMEOUTS, isBrowserOperationInterruption, throwIfAborted, withTimeout, } from './operation-timeout.js';
 import { CDPDragError, CDPTextInputError, DEFAULT_CDP_TIMEOUT_MS, DRAG_CANCEL_DATA, DRAG_PATH_STEPS, } from './cdp-helper-contracts.js';
-import { buildBoundedConsoleDiagnosticMessage, MAX_CONSOLE_ARGUMENTS, sanitizeConsoleDiagnosticUrl, truncateConsoleValue, } from './console-diagnostic-sanitizer.js';
+import { buildBoundedConsoleDiagnosticMessage, MAX_CONSOLE_ARGUMENTS, sanitizeConsoleDiagnosticUrl, } from './console-diagnostic-sanitizer.js';
 export { DEFAULT_VIEWPORT } from './cdp-page-scanner.js';
 export { sanitizeConsoleDiagnosticUrl } from './console-diagnostic-sanitizer.js';
-/**
- * CDP Helper 类
- * 管理 CDP debugger 连接和相关操作
- */
 export class CDPHelper {
     getInputCoordinateScale;
     transport;
@@ -19,9 +17,9 @@ export class CDPHelper {
     debuggerResetPromise;
     interruptionRecoveryGeneration = 0;
     lastInterruptionRecoverySucceeded = true;
+    interruptionRecoveryGuard;
     dragProbeSequence = 0;
     pageScanner;
-    // DOM 变化监听相关
     domListenerAttached = false;
     domListenerDesired = false;
     domListenerGeneration = 0;
@@ -39,11 +37,10 @@ export class CDPHelper {
     consoleDiagnosticsEnabled = false;
     consoleMainFrameId = null;
     consoleExecutionContextFrames = new Map();
-    networkDiagnosticSequence = 0;
-    networkDiagnostics = [];
     networkDiagnosticsEnabled = false;
-    networkMainFrameId = null;
-    networkRequests = new Map();
+    network = new CDPNetworkDiagnostics();
+    /** Set by interruption recovery: the re-attached listener keeps the network records. */
+    preserveNetworkOnAttach = false;
     constructor(transport, getInputCoordinateScale = () => 1) {
         this.getInputCoordinateScale = getInputCoordinateScale;
         this.transport = transport;
@@ -54,7 +51,6 @@ export class CDPHelper {
     }
     /** Update the concrete provider transport without changing Browser semantics. */
     setTransport(transport) {
-        // 先清理旧的监听器
         this.stopDOMListener();
         void this.transport.close();
         this.transport = transport;
@@ -63,7 +59,8 @@ export class CDPHelper {
         this.isDirty = true;
         this.pageScanner.reset();
         this.resetConsoleDiagnostics();
-        this.resetNetworkDiagnostics(true);
+        this.preserveNetworkOnAttach = false;
+        this.network.reset(true);
     }
     /** Return the provider transport so adapters can share one debugger owner. */
     getTransport() {
@@ -73,9 +70,6 @@ export class CDPHelper {
     getLastSemanticPageTree() {
         return this.pageScanner.getLastSemanticPageTree();
     }
-    /**
-     * 确保 CDP debugger 已连接
-     */
     async ensureAttached(signal, timeoutMs = BROWSER_TIMEOUTS.cdpCommand) {
         throwIfAborted(signal);
         if (this.debuggerResetPromise) {
@@ -85,14 +79,12 @@ export class CDPHelper {
         this.cdpDebuggerAttached = true;
         return true;
     }
-    /**
-     * 断开 CDP debugger
-     */
     detach() {
         this.domListenerDesired = false;
         this.removeDOMListener();
         this.resetConsoleDiagnostics();
-        this.resetNetworkDiagnostics();
+        this.preserveNetworkOnAttach = false;
+        this.network.reset();
         void this.detachDebugger().catch(() => undefined);
     }
     detachDebugger(force = false) {
@@ -125,6 +117,26 @@ export class CDPHelper {
     async recoverDebuggerAfterInterruption(timeoutMs = BROWSER_TIMEOUTS.cdpCommand) {
         await this.recoverTransportAfterInterruption(timeoutMs);
     }
+    /**
+     * Defer interruption resets while the guard reports true. A held JavaScript
+     * dialog is lost when the debugger reconnects (CDP cannot handle it again
+     * and Page.enable stalls), so the connection is kept until it is handled.
+     */
+    setInterruptionRecoveryGuard(guard) {
+        this.interruptionRecoveryGuard = guard;
+        return () => {
+            if (this.interruptionRecoveryGuard === guard)
+                this.interruptionRecoveryGuard = undefined;
+        };
+    }
+    isInterruptionRecoveryDeferred() {
+        try {
+            return this.interruptionRecoveryGuard?.() === true;
+        }
+        catch {
+            return false;
+        }
+    }
     /** Return the helper-owned recovery epoch so Core avoids a duplicate reset. */
     getInterruptionRecoveryState() {
         return {
@@ -139,12 +151,22 @@ export class CDPHelper {
         if (!force && !this.cdpDebuggerAttached && !this.debuggerResetPromise) {
             return this.lastInterruptionRecoverySucceeded;
         }
+        if (this.isInterruptionRecoveryDeferred()) {
+            // The command is blocked by a held JavaScript dialog, not by a broken
+            // connection. Keep the connection so the dialog can still be handled.
+            this.interruptionRecoveryGeneration += 1;
+            this.lastInterruptionRecoverySucceeded = true;
+            return true;
+        }
+        // Recovery keeps the same logical page session: its network records and
+        // sequence survive, marked with the reset (in evaluation the query after a
+        // timed-out submit came back empty and the model submitted again). Mark
+        // first: removing the listener forgets the requests still in flight.
+        this.network.markReset();
+        this.preserveNetworkOnAttach = true;
         this.removeDOMListener();
         this.pageScanner.reset();
         this.resetConsoleDiagnostics();
-        // Recovery keeps the same logical page session, so preserve the monotonic
-        // sequence used by Network query checkpoints while discarding stale data.
-        this.resetNetworkDiagnostics();
         this.isDirty = true;
         let succeeded = false;
         try {
@@ -162,9 +184,6 @@ export class CDPHelper {
             this.lastInterruptionRecoverySucceeded = succeeded;
         }
     }
-    // ============================================
-    // DOM 变化监听机制
-    // ============================================
     /**
      * 启动 DOM 变化监听
      * 监听 DOM.childNodeInserted, DOM.childNodeRemoved, DOM.attributeModified 等事件
@@ -329,12 +348,12 @@ export class CDPHelper {
                     : {});
                 const frame = (frameTree.frame && typeof frameTree.frame === 'object' ? frameTree.frame : {});
                 this.consoleMainFrameId = typeof frame.id === 'string' ? frame.id : null;
-                this.networkMainFrameId = this.consoleMainFrameId;
+                this.network.mainFrameId = this.consoleMainFrameId;
             }
             if (this.consoleMainFrameId === null)
                 return;
-            if (this.networkMainFrameId === null)
-                this.networkMainFrameId = this.consoleMainFrameId;
+            if (this.network.mainFrameId === null)
+                this.network.mainFrameId = this.consoleMainFrameId;
             this.isDirty = true; // 初始标记为脏，需要获取一次
         }
         catch (error) {
@@ -377,8 +396,12 @@ export class CDPHelper {
     attachDOMMessageListener() {
         this.resetConsoleDiagnostics();
         this.resetConsoleDiagnosticScope();
-        this.resetNetworkDiagnostics();
-        this.resetNetworkDiagnosticScope();
+        // A listener after interruption recovery continues the same page's records.
+        if (this.preserveNetworkOnAttach)
+            this.preserveNetworkOnAttach = false;
+        else
+            this.network.reset();
+        this.network.resetScope();
         this.domEventDisposer?.();
         this.domEventDisposer = this.transport.onEvent(({ method, params, sessionId }) => {
             if (method === 'DOM.childNodeInserted' ||
@@ -407,11 +430,8 @@ export class CDPHelper {
         return (this.domListenerAttached &&
             this.pageDomainEnabled &&
             this.consoleMainFrameId !== null &&
-            this.networkMainFrameId !== null);
+            this.network.mainFrameId !== null);
     }
-    /**
-     * 停止 DOM 变化监听
-     */
     stopDOMListener() {
         this.domListenerDesired = false;
         this.removeDOMListener();
@@ -429,7 +449,7 @@ export class CDPHelper {
         this.consoleDiagnosticsEnabled = false;
         this.networkDiagnosticsEnabled = false;
         this.resetConsoleDiagnosticScope();
-        this.resetNetworkDiagnosticScope();
+        this.network.resetScope();
     }
     getConsoleDiagnostics(options = {}) {
         const requestedLimit = Number.isFinite(options.limit) ? Number(options.limit) : 100;
@@ -475,46 +495,7 @@ export class CDPHelper {
         };
     }
     getNetworkDiagnostics(options = {}) {
-        const requestedLimit = Number.isFinite(options.limit) ? Number(options.limit) : 100;
-        const limit = Math.max(1, Math.min(MAX_NETWORK_DIAGNOSTIC_ENTRIES, Math.floor(requestedLimit)));
-        const requestedStatus = new Set(options.status ?? []);
-        const requestedResourceTypes = new Set(options.resourceTypes ?? []);
-        const filter = options.filter ?? '';
-        const requestedAfterSequence = Number.isFinite(options.afterSequence)
-            ? Number(options.afterSequence)
-            : 0;
-        const afterSequence = Math.max(0, Math.floor(requestedAfterSequence));
-        const filteredEntries = this.networkDiagnostics.filter((entry) => entry.sequence > afterSequence &&
-            networkStatusMatches(entry, requestedStatus) &&
-            (requestedResourceTypes.size === 0 || requestedResourceTypes.has(entry.resourceType)) &&
-            (filter.length === 0 || entry.url.includes(filter)));
-        const totalEntries = filteredEntries.length;
-        const limitedEntries = filteredEntries.slice(Math.max(0, totalEntries - limit));
-        const entries = [];
-        for (let index = limitedEntries.length - 1; index >= 0; index -= 1) {
-            const entry = limitedEntries[index];
-            if (!entry)
-                continue;
-            const candidateEntries = [entry, ...entries].map((candidate) => this.publicNetworkDiagnosticEntry(candidate));
-            const candidatePage = {
-                entries: candidateEntries,
-                lastSequence: this.networkDiagnosticSequence,
-                totalEntries,
-                returnedEntries: candidateEntries.length,
-                truncated: candidateEntries.length < totalEntries,
-            };
-            if (Buffer.byteLength(JSON.stringify(candidatePage), 'utf8') > MAX_NETWORK_DIAGNOSTIC_PAGE_BYTES) {
-                break;
-            }
-            entries.unshift(entry);
-        }
-        return {
-            entries: entries.map((entry) => this.publicNetworkDiagnosticEntry(entry)),
-            lastSequence: this.networkDiagnosticSequence,
-            totalEntries,
-            returnedEntries: entries.length,
-            truncated: entries.length < totalEntries,
-        };
+        return this.network.page(options);
     }
     isConsoleDiagnosticsAvailable() {
         return (this.domListenerAttached &&
@@ -526,7 +507,7 @@ export class CDPHelper {
         return (this.domListenerAttached &&
             this.pageDomainEnabled &&
             this.networkDiagnosticsEnabled &&
-            this.networkMainFrameId !== null);
+            this.network.mainFrameId !== null);
     }
     getMainFrameId() {
         return this.consoleMainFrameId;
@@ -534,7 +515,7 @@ export class CDPHelper {
     handleDiagnosticMessage(method, params) {
         const payload = (params && typeof params === 'object' ? params : {});
         if (method.startsWith('Network.')) {
-            this.handleNetworkDiagnosticMessage(method, payload);
+            this.network.handleMessage(method, payload);
             return;
         }
         if (method === 'Runtime.executionContextCreated') {
@@ -570,10 +551,10 @@ export class CDPHelper {
             const frame = (payload.frame && typeof payload.frame === 'object' ? payload.frame : {});
             if (!frame.parentId) {
                 this.resetConsoleDiagnostics();
-                this.resetNetworkDiagnosticsForNavigation(typeof frame.loaderId === 'string' ? frame.loaderId : undefined);
+                this.network.resetForNavigation(typeof frame.loaderId === 'string' ? frame.loaderId : undefined);
                 this.consoleExecutionContextFrames.clear();
                 this.consoleMainFrameId = typeof frame.id === 'string' ? frame.id : null;
-                this.networkMainFrameId = this.consoleMainFrameId;
+                this.network.mainFrameId = this.consoleMainFrameId;
             }
             return;
         }
@@ -581,9 +562,9 @@ export class CDPHelper {
             if (typeof payload.frameId === 'string') {
                 if (payload.frameId === this.consoleMainFrameId) {
                     this.resetConsoleDiagnostics();
-                    this.resetNetworkDiagnostics();
+                    this.network.reset();
                     this.resetConsoleDiagnosticScope();
-                    this.resetNetworkDiagnosticScope();
+                    this.network.resetScope();
                     return;
                 }
                 for (const [contextId, frameId] of this.consoleExecutionContextFrames) {
@@ -662,103 +643,6 @@ export class CDPHelper {
             this.consoleDiagnostics.splice(0, this.consoleDiagnostics.length - MAX_CONSOLE_DIAGNOSTIC_ENTRIES);
         }
     }
-    handleNetworkDiagnosticMessage(method, payload) {
-        const requestId = typeof payload.requestId === 'string' ? payload.requestId : '';
-        if (!requestId)
-            return;
-        if (method === 'Network.requestWillBeSent') {
-            if (payload.frameId !== this.networkMainFrameId)
-                return;
-            const timestamp = typeof payload.timestamp === 'number' ? payload.timestamp : 0;
-            const previous = this.networkRequests.get(requestId);
-            const redirectResponse = (payload.redirectResponse && typeof payload.redirectResponse === 'object'
-                ? payload.redirectResponse
-                : null);
-            if (previous && redirectResponse) {
-                this.applyNetworkResponse(previous, redirectResponse);
-                previous.outcome = 'redirect';
-                this.finishNetworkDiagnostic(previous, timestamp);
-                this.networkRequests.delete(requestId);
-            }
-            const request = (payload.request && typeof payload.request === 'object' ? payload.request : {});
-            this.networkDiagnosticSequence += 1;
-            const entry = {
-                requestId,
-                startedAtMonotonic: timestamp,
-                ...(typeof payload.loaderId === 'string' ? { loaderId: payload.loaderId } : {}),
-                sequence: this.networkDiagnosticSequence,
-                method: truncateConsoleValue(typeof request.method === 'string' ? request.method.toUpperCase() : 'GET', 32),
-                url: sanitizeNetworkDiagnosticUrl(typeof request.url === 'string' ? request.url : '<unknown>'),
-                resourceType: normalizeNetworkResourceType(payload.type),
-                outcome: 'pending',
-                timestamp: typeof payload.wallTime === 'number' ? Math.round(payload.wallTime * 1_000) : Date.now(),
-            };
-            this.networkRequests.set(requestId, entry);
-            this.appendNetworkDiagnostic(entry);
-            return;
-        }
-        const entry = this.networkRequests.get(requestId);
-        if (!entry)
-            return;
-        if (method === 'Network.responseReceived') {
-            const response = (payload.response && typeof payload.response === 'object' ? payload.response : {});
-            this.applyNetworkResponse(entry, response);
-            if (entry.status !== undefined && entry.status >= 400)
-                entry.outcome = 'http-error';
-            if (entry.resourceType === 'other') {
-                entry.resourceType = normalizeNetworkResourceType(payload.type);
-            }
-            return;
-        }
-        if (method === 'Network.loadingFinished') {
-            if (entry.outcome === 'pending')
-                entry.outcome = 'success';
-            this.finishNetworkDiagnostic(entry, typeof payload.timestamp === 'number' ? payload.timestamp : entry.startedAtMonotonic);
-            this.networkRequests.delete(requestId);
-            return;
-        }
-        if (method === 'Network.loadingFailed') {
-            entry.outcome = 'failed';
-            entry.failureReason = sanitizeNetworkText(typeof payload.errorText === 'string'
-                ? payload.errorText
-                : payload.canceled === true
-                    ? 'canceled'
-                    : 'request failed');
-            this.finishNetworkDiagnostic(entry, typeof payload.timestamp === 'number' ? payload.timestamp : entry.startedAtMonotonic);
-            this.networkRequests.delete(requestId);
-        }
-    }
-    applyNetworkResponse(entry, response) {
-        if (typeof response.status === 'number')
-            entry.status = response.status;
-        if (typeof response.statusText === 'string' && response.statusText.length > 0) {
-            entry.statusText = sanitizeNetworkText(response.statusText);
-        }
-        if (typeof response.mimeType === 'string' && response.mimeType.length > 0) {
-            entry.mimeType = truncateConsoleValue(sanitizeNetworkText(response.mimeType), 256);
-        }
-    }
-    finishNetworkDiagnostic(entry, endedAtMonotonic) {
-        entry.durationMs = Math.max(0, Math.round((endedAtMonotonic - entry.startedAtMonotonic) * 1_000));
-    }
-    appendNetworkDiagnostic(entry) {
-        this.networkDiagnostics.push(entry);
-        if (this.networkDiagnostics.length <= MAX_NETWORK_DIAGNOSTIC_ENTRIES)
-            return;
-        const removed = this.networkDiagnostics.splice(0, this.networkDiagnostics.length - MAX_NETWORK_DIAGNOSTIC_ENTRIES);
-        for (const candidate of removed) {
-            if (this.networkRequests.get(candidate.requestId) === candidate) {
-                this.networkRequests.delete(candidate.requestId);
-            }
-        }
-    }
-    publicNetworkDiagnosticEntry(entry) {
-        const publicEntry = { ...entry };
-        delete publicEntry.requestId;
-        delete publicEntry.startedAtMonotonic;
-        delete publicEntry.loaderId;
-        return publicEntry;
-    }
     releaseConsoleRemoteObjects(value) {
         if (!Array.isArray(value))
             return;
@@ -777,44 +661,19 @@ export class CDPHelper {
         this.consoleMainFrameId = null;
         this.consoleExecutionContextFrames.clear();
     }
-    resetNetworkDiagnostics(resetSequence = false) {
-        if (resetSequence)
-            this.networkDiagnosticSequence = 0;
-        this.networkDiagnostics = [];
-        this.networkRequests.clear();
-    }
-    resetNetworkDiagnosticsForNavigation(loaderId) {
-        if (!loaderId) {
-            this.resetNetworkDiagnostics();
-            return;
-        }
-        this.networkDiagnostics = this.networkDiagnostics.filter((entry) => entry.loaderId === loaderId);
-        this.networkRequests = new Map([...this.networkRequests].filter(([, entry]) => entry.loaderId === loaderId));
-    }
-    resetNetworkDiagnosticScope() {
-        this.networkMainFrameId = null;
-        this.networkRequests.clear();
-    }
     isMainFrameConsoleContext(executionContextId) {
         return (typeof executionContextId === 'number' &&
             this.consoleMainFrameId !== null &&
             this.consoleExecutionContextFrames.get(executionContextId) === this.consoleMainFrameId);
     }
-    /**
-     * 标记 DOM 为脏（需要重新获取）
-     */
     markDirty() {
         this.isDirty = true;
         this.lastDOMChangeTime = Date.now();
         this.domChangeCount++;
-        // 触发回调
         if (this.onDOMChangeCallback) {
             this.onDOMChangeCallback();
         }
     }
-    /**
-     * 检查 DOM 是否需要更新
-     */
     needsUpdate() {
         return this.isDirty;
     }
@@ -825,9 +684,6 @@ export class CDPHelper {
         this.isDirty = false;
         this.domChangeCount = 0;
     }
-    /**
-     * 设置 DOM 变化回调
-     */
     onDOMChange(callback) {
         this.onDOMChangeCallback = callback;
     }
@@ -844,20 +700,15 @@ export class CDPHelper {
         const { timeout = 3000, stableTime = 200, minWait = 100, signal } = options || {};
         const startTime = Date.now();
         const startChangeCount = this.domChangeCount;
-        // 最小等待
         await this.sleep(minWait, signal);
-        // 等待 DOM 稳定
         while (Date.now() - startTime < timeout) {
             const timeSinceLastChange = Date.now() - this.lastDOMChangeTime;
-            // 如果距离上次变化已经超过 stableTime，认为 DOM 已稳定
             if (timeSinceLastChange >= stableTime) {
                 break;
             }
-            // 如果变化次数没有增加且已经等待了一段时间，也认为稳定
             if (this.domChangeCount === startChangeCount && Date.now() - startTime >= stableTime) {
                 break;
             }
-            // 继续等待
             await this.sleep(50, signal);
         }
         // 标记为脏，因为我们要获取新状态
@@ -1201,9 +1052,6 @@ export class CDPHelper {
     // ============================================
     // 基于 backendNodeId 的元素操作
     // ============================================
-    /**
-     * 通过 backendNodeId 获取元素的盒模型（边界框）
-     */
     async getBoxModelByBackendNodeId(backendNodeId, signal) {
         const result = (await this.sendCommand('DOM.getBoxModel', { backendNodeId }, BROWSER_TIMEOUTS.cdpCommand, signal));
         // content 是 [x1,y1, x2,y2, x3,y3, x4,y4] 四个角的坐标（顺时针）
@@ -1218,15 +1066,9 @@ export class CDPHelper {
         const centerY = y + height / 2;
         return { x, y, width, height, centerX, centerY };
     }
-    /**
-     * 通过 backendNodeId 滚动元素到视口
-     */
     async scrollIntoViewByBackendNodeId(backendNodeId, signal) {
         await this.sendCommand('DOM.scrollIntoViewIfNeeded', { backendNodeId }, BROWSER_TIMEOUTS.cdpCommand, signal);
     }
-    /**
-     * 通过 backendNodeId 聚焦元素
-     */
     async focusByBackendNodeId(backendNodeId) {
         await this.sendCommand('DOM.focus', {
             backendNodeId,
@@ -1247,9 +1089,6 @@ export class CDPHelper {
             throw new Error(`Failed to resolve nodeId: ${backendNodeId}`);
         return nodeId;
     }
-    /**
-     * 通过 backendNodeId 获取元素的属性
-     */
     async getAttributesByBackendNodeId(backendNodeId) {
         const nodeId = await this.resolveNodeId(backendNodeId);
         const result = (await this.sendCommand('DOM.getAttributes', {
@@ -1266,9 +1105,6 @@ export class CDPHelper {
         }
         return attrs;
     }
-    /**
-     * 通过 backendNodeId 设置元素的属性
-     */
     async setAttributeByBackendNodeId(backendNodeId, name, value) {
         const nodeId = await this.resolveNodeId(backendNodeId);
         await this.sendCommand('DOM.setAttributeValue', {
@@ -1277,9 +1113,6 @@ export class CDPHelper {
             value,
         });
     }
-    /**
-     * 通过 backendNodeId 获取元素的 outerHTML
-     */
     async getOuterHTMLByBackendNodeId(backendNodeId) {
         const result = (await this.sendCommand('DOM.getOuterHTML', {
             backendNodeId,
@@ -1299,7 +1132,6 @@ export class CDPHelper {
             : 1;
         const delay = options?.delay ?? 50;
         const signal = options?.signal;
-        // 移动鼠标
         await this.sendCommand('Input.dispatchMouseEvent', {
             type: 'mouseMoved',
             x: point.x,
@@ -1334,12 +1166,9 @@ export class CDPHelper {
      * 自动滚动到视口并点击元素中心
      */
     async clickByBackendNodeId(backendNodeId, options) {
-        // 1. 先滚动元素到视口
         await this.scrollIntoViewByBackendNodeId(backendNodeId, options?.signal);
         await this.sleep(100, options?.signal);
-        // 2. 获取元素位置
         const box = await this.getBoxModelByBackendNodeId(backendNodeId, options?.signal);
-        // 3. 点击元素中心
         await this.dispatchClickEvent(box.centerX, box.centerY, options);
         return { x: box.centerX, y: box.centerY };
     }
@@ -1368,26 +1197,21 @@ export class CDPHelper {
     async typeByBackendNodeId(backendNodeId, text, options) {
         const signal = options?.signal;
         throwIfAborted(signal);
-        // 1. 滚动到视口并聚焦
         await this.scrollIntoViewByBackendNodeId(backendNodeId);
         await this.sleep(50, signal);
         await this.focusByBackendNodeId(backendNodeId);
         await this.sleep(50, signal);
-        // 2. 如果需要清空，先全选再删除
         if (options?.clear) {
             await this.selectAllAtCurrentFocus({ signal });
             await this.sleep(50, signal);
         }
-        // 3. 输入文本
         if (options?.delay && options.delay > 0) {
-            // 逐字符输入
             for (const char of text) {
                 await this.sendCommand('Input.insertText', { text: char }, BROWSER_TIMEOUTS.cdpCommand, signal);
                 await this.sleep(options.delay, signal);
             }
         }
         else {
-            // 一次性输入
             await this.sendCommand('Input.insertText', { text }, BROWSER_TIMEOUTS.cdpCommand, signal);
         }
     }
@@ -1472,12 +1296,7 @@ export class CDPHelper {
         return this.callFunctionOnBackendNode(backendNodeId, `function(expectedText) {
         const tag = String(this.tagName || '').toLowerCase();
         const role = String(this.getAttribute?.('role') || '').toLowerCase();
-        const inputType = this instanceof HTMLInputElement ? String(this.type || '').toLowerCase() : '';
-        const editableInput = this instanceof HTMLInputElement && ![
-          'button', 'checkbox', 'file', 'hidden', 'image', 'radio', 'reset', 'submit'
-        ].includes(inputType);
-        const editable = editableInput || this instanceof HTMLTextAreaElement ||
-          this.isContentEditable === true || role === 'textbox' || role === 'searchbox';
+        const editable = (${EDITABLE_FIELD_SOURCE})(this);
         const text = this instanceof HTMLInputElement || this instanceof HTMLTextAreaElement
           ? String(this.value || '')
           : String(this.innerText || this.textContent || '');
@@ -1509,14 +1328,7 @@ export class CDPHelper {
         while (active?.shadowRoot?.activeElement) active = active.shadowRoot.activeElement;
         const tag = String(active?.tagName || '').toLowerCase();
         const role = String(active?.getAttribute?.('role') || '').toLowerCase();
-        const inputType = active instanceof HTMLInputElement
-          ? String(active.type || '').toLowerCase()
-          : '';
-        const editableInput = active instanceof HTMLInputElement && ![
-          'button', 'checkbox', 'file', 'hidden', 'image', 'radio', 'reset', 'submit'
-        ].includes(inputType);
-        const editable = editableInput || active instanceof HTMLTextAreaElement ||
-          active?.isContentEditable === true || role === 'textbox' || role === 'searchbox';
+        const editable = (${EDITABLE_FIELD_SOURCE})(active);
         const text = active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement
           ? String(active.value || '')
           : String(active?.innerText || active?.textContent || '');
@@ -1711,7 +1523,7 @@ export class CDPHelper {
                 userGesture: true,
             }, timeoutMs, signal, commandSessionId));
             if (response.exceptionDetails) {
-                throw new Error(response.exceptionDetails.text ?? response.result?.description ?? 'Element action failed');
+                throw new Error(describeCdpException(response.exceptionDetails, response.result?.description ?? 'Element action failed'));
             }
             return response.result?.value;
         }
@@ -1738,7 +1550,11 @@ export class CDPHelper {
         for (const option of this.options) option.selected = requested.has(option.value);
         this.dispatchEvent(new Event('input', { bubbles: true }));
         this.dispatchEvent(new Event('change', { bubbles: true }));
-        return Array.from(this.selectedOptions, (option) => option.value);
+        // Not Array.from: Prototype.js/MooTools replace it and drop the map
+        // function, returning DOM nodes that returnByValue cannot serialize.
+        return Array.prototype.filter
+          .call(this.options, (option) => option.selected)
+          .map((option) => option.value);
       }`, [values]);
     }
     /**
@@ -1771,10 +1587,10 @@ export class CDPHelper {
     getViewportBoundsByBackendNodeId(...args) {
         return this.pageScanner.getViewportBoundsByBackendNodeId(...args);
     }
-    async getInteractiveElements(signal) {
+    async getInteractiveElements(signal, options = {}) {
         this.pageScanner.reset();
         try {
-            const elements = await withTimeout((scanSignal) => this.pageScanner.scan(scanSignal), BROWSER_TIMEOUTS.cdpScan, 'CDP interactive element scan', { signal });
+            const elements = await withTimeout((scanSignal) => this.pageScanner.scan(scanSignal, options), BROWSER_TIMEOUTS.cdpScan, 'CDP interactive element scan', { signal });
             if (this.domListenerDesired && !this.domListenerAttached) {
                 this.startDOMListenerInBackground();
             }

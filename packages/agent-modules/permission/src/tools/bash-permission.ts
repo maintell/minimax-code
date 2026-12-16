@@ -23,7 +23,7 @@ import {
 } from '../classifier/dangerous-patterns.js';
 import { SAFE_BASH_FIRST_WORDS, isDestructiveKillCommand } from './bash-safe-first-words.js';
 import { shellTokenize, shellTokenizeWithMetadata } from './shell-tokenize.js';
-import { isTempDirectory, pathInAllowedWorkingPath, pathInWorkingPath } from './fs-permission.js';
+import { isTempDirectory, pathInAnyWorkingRoot } from './fs-permission.js';
 import { hasWritten } from '../written-files-registry.js';
 import type { BashCheckContext } from './bash-context.js';
 import {
@@ -40,10 +40,15 @@ import {
   getShellPermissionCheckSurface,
 } from './bash-safety-scan.js';
 import { commandHasIoRedirect, evaluateWriteTarget } from './bash-write-target.js';
-import { pureReadFirstWord, formatHardBlockedBashReason } from './bash-fast-allow.js';
+import {
+  pureReadFirstWord,
+  formatHardBlockedBashReason,
+  normalizedNameCommand,
+} from './bash-fast-allow.js';
 import { detectSlowCommand } from './slow-command-scan.js';
 import { parseWindowsNativeDelete } from './windows-native-delete.js';
-import { resolvePermissionPath } from '../path-resolver.js';
+import { resolvePermissionPath, type PermissionPathResolutionContext } from '../path-resolver.js';
+import type { PathValue, ShellFamily } from '../permission-core.js';
 
 // ---------------------------------------------------------------------------
 // Rule parsing
@@ -57,7 +62,7 @@ import { resolvePermissionPath } from '../path-resolver.js';
 // `bash-split.ts` directly to make the dependency explicit.
 // ---------------------------------------------------------------------------
 
-import { splitCommand } from './bash-split.js';
+import { splitCommand, findHeredocBodies } from './bash-split.js';
 import {
   consumeShellWrapperPrefix,
   stripTransparentWrappersForRuleMatch,
@@ -130,6 +135,8 @@ const HELP_FLAG_TOKENS: ReadonlySet<string> = new Set([
   '--help',
   '-h',
   '--version',
+  // Single-dash long form used by java / ffmpeg / go-style CLIs.
+  '-version',
   '-V',
   '-v',
   '-?',
@@ -189,10 +196,6 @@ export { parseShellRule, matchShellRule, matchWildcardPattern };
 // Re-export safety scan helpers — moved to ./bash-safety-scan.ts.
 export { bashCommandIsSafe, checkDangerousPatterns, getShellPermissionCheckSurface };
 
-// ---------------------------------------------------------------------------
-// Shell quoting / tokenization helpers
-// ---------------------------------------------------------------------------
-
 // Re-export so existing consumers (which import shellTokenize from this
 // module — e.g. unit tests) keep working without churn. New consumers
 // should import from './shell-tokenize.js' directly.
@@ -208,9 +211,6 @@ export function shellQuote(s: string): string {
   return `'${s.replace(/'/g, "'\\''")}'`;
 }
 
-// ---------------------------------------------------------------------------
-// rm command detection helpers
-// ---------------------------------------------------------------------------
 
 /**
  * Check if a command is an `rm` command (first word is `rm`, optionally
@@ -287,8 +287,9 @@ function tokenStopsRmTargetScan(token: string): boolean {
 export function parseRmTargets(
   command: string,
   platform: NodeJS.Platform = process.platform,
+  shellFamily: ShellFamily = 'unknown',
 ): string[] {
-  return parseRmTargetsWithMetadata(command, platform).map((t) => t.value);
+  return parseRmTargetsWithMetadata(command, platform, shellFamily).map((t) => t.value);
 }
 
 /**
@@ -314,25 +315,55 @@ export function parseRmTargets(
 export function parseRmTargetsWithMetadata(
   command: string,
   platform: NodeJS.Platform = process.platform,
-): Array<{ value: string; quoted: boolean }> {
-  const shellTokens = shellTokenizeWithMetadata(command);
+  shellFamily: ShellFamily = 'unknown',
+): Array<{ value: string; quoted: boolean; expandHome?: boolean }> {
+  return parseRmCommand(command, platform, shellFamily).targets;
+}
+
+/** Preserve force and literal FD redirects without evaluating shell expressions. */
+export function parseRmCommand(
+  command: string,
+  platform: NodeJS.Platform = process.platform,
+  shellFamily: ShellFamily = 'unknown',
+): {
+  targets: Array<{ value: string; quoted: boolean; expandHome?: boolean }>;
+  force: boolean;
+  redirects: string[];
+} {
+  const shellTokens = shellTokenizeWithMetadata(command, shellFamily === 'posix');
   const tokens = shellTokens.map((token) => token.value);
   const rmIdx = findRmTokenIndex(tokens);
-  if (rmIdx === -1) return [];
-  const targets: Array<{ value: string; quoted: boolean }> = [];
+  if (rmIdx === -1) return { targets: [], force: false, redirects: [] };
+  const targets: Array<{ value: string; quoted: boolean; expandHome?: boolean }> = [];
   let pastDoubleDash = false;
+  let force = false;
+  const redirects: string[] = [];
 
   // Start AFTER the rm token (wrappers + rm itself are already stripped).
   for (let i = rmIdx + 1; i < tokens.length; i++) {
     const token = tokens[i] ?? '';
     const tokenMeta = shellTokens[i];
     const quoted = tokenMeta?.quoted ?? false;
+    // -- ends option parsing, not shell redirection parsing. Only copy literal
+    // descriptor redirects; this does not re-enable variable/command expansion.
+    if (!quoted && /^(?:\d+)?[<>]&(?:\d+|-)$/.test(token)) {
+      redirects.push(token);
+      continue;
+    }
     if (!pastDoubleDash && !quoted && tokenStopsRmTargetScan(token)) break;
     if (token === '--') {
       pastDoubleDash = true;
       continue;
     }
     if (!pastDoubleDash && token.startsWith('-')) {
+      if (token === '--force') force = true;
+      else if (token === '--interactive' || token.startsWith('--interactive=')) force = false;
+      else if (!token.startsWith('--')) {
+        for (const flag of token.slice(1)) {
+          if (flag === 'f') force = true;
+          else if (flag === 'i' || flag === 'I') force = false;
+        }
+      }
       continue; // skip flags
     }
     let value = token;
@@ -349,23 +380,38 @@ export function parseRmTargetsWithMetadata(
       // `C:\Users\me` into `C:Usersme`. Windows PowerShell/CMD treat those
       // backslashes as path separators, so preserve the raw token for a
       // drive/UNC-shaped target before building the mavis-trash rewrite.
+      // A known POSIX shell (including Git Bash on Windows) must instead
+      // keep the decoded token, even for a drive-shaped path with escapes.
       if (
-        /^(?:[A-Za-z]:[\\/]|\\\\(?:\?\\)?)/.test(rawToken) ||
-        (platform === 'win32' && rawToken.includes('\\'))
+        shellFamily !== 'posix' &&
+        (/^(?:[A-Za-z]:[\\/]|\\\\(?:\?\\)?)/.test(rawToken) ||
+          (platform === 'win32' && rawToken.includes('\\')))
       ) {
         value = rawToken;
       }
     }
-    targets.push({ value, quoted });
+    targets.push({
+      value,
+      quoted,
+      ...(tokenMeta?.pathSyntax && (value === '~' || value.startsWith('~/'))
+        ? { expandHome: tokenMeta.pathSyntax.expandHome }
+        : {}),
+    });
   }
 
-  return targets;
+  // Dynamic operands still use the existing literal-quoting rewrite. Passing
+  // -f for them would hide failed expansion as a successful deletion.
+  const staticTargets =
+    targets.length > 0 &&
+    targets.every(
+      ({ value }) => !/[$`*?[\]{}]/.test(value) && !value.includes('<(') && !value.includes('>('),
+    );
+  return { targets, force: force && staticTargets, redirects };
 }
-
 
 /**
  * Resolve a shell-level HOME reference in an rm target to the runtime's
- * `os.homedir()` absolute path. Handles the three common forms an agent
+ * supplied home directory (defaults to `os.homedir()`). Handles the three common forms an agent
  * may emit — `~/foo`, bare `~`, and `$HOME/foo` / `${HOME}/foo` — before
  * the target gets single-quoted by `buildTrashCommand`.
  *
@@ -390,10 +436,11 @@ export function parseRmTargetsWithMetadata(
  *   POSIX-style `$HOME` is already covered which is what LLMs typically
  *   generate.
  */
-export function resolveHomeInTarget(target: string): string {
-  if (target === '~') return os.homedir();
+export function resolveHomeInTarget(target: string, homeDir = os.homedir()): string {
+  const pathApi = /^(?:[A-Za-z]:[\\/]|\\\\)/.test(homeDir) ? path.win32 : path;
+  if (target === '~') return homeDir;
   if (target.startsWith('~/')) {
-    return path.join(os.homedir(), target.slice(2));
+    return pathApi.join(homeDir, target.slice(2));
   }
   // NB: these string literals contain a literal `${...}` — the eslint
   // `no-template-curly-in-string` rule assumes any `${...}` inside a
@@ -401,16 +448,56 @@ export function resolveHomeInTarget(target: string): string {
   // matching the shell's own `${HOME}` syntax, which really is a plain
   // string on the JS side.
   // eslint-disable-next-line no-template-curly-in-string
-  if (target === '$HOME' || target === '${HOME}') return os.homedir();
+  if (target === '$HOME' || target === '${HOME}') return homeDir;
   if (target.startsWith('$HOME/')) {
-    return path.join(os.homedir(), target.slice('$HOME/'.length));
+    return pathApi.join(homeDir, target.slice('$HOME/'.length));
   }
   // eslint-disable-next-line no-template-curly-in-string
   if (target.startsWith('${HOME}/')) {
     // eslint-disable-next-line no-template-curly-in-string
-    return path.join(os.homedir(), target.slice('${HOME}/'.length));
+    return pathApi.join(homeDir, target.slice('${HOME}/'.length));
   }
   return target;
+}
+
+/** Resolve each rm operand using quote metadata from the parser that accepted it. */
+export function resolveRmCommandPaths(
+  command: string,
+  context: PermissionPathResolutionContext = {},
+  shell: ShellFamily = 'unknown',
+): PathValue[] {
+  const native = shell === 'powershell' ? parseWindowsNativeDelete(command, shell) : undefined;
+  const targets =
+    native?.targetTokens ??
+    parseRmTargetsWithMetadata(
+      command,
+      shell === 'cmd' || shell === 'powershell' ? 'win32' : undefined,
+      shell,
+    );
+  return targets.map((target) => resolveRmTargetPath(target, context, shell));
+}
+
+/** Resolve an rm operand without losing the parser's quote/escape contract. */
+export function resolveRmTargetPath(
+  target: { value: string; quoted: boolean; expandHome?: boolean },
+  context: PermissionPathResolutionContext = {},
+  shell: ShellFamily = 'unknown',
+): PathValue {
+  const expandHome = target.expandHome ?? !target.quoted;
+  const expanded =
+    expandHome && context.homeDir
+      ? resolveHomeInTarget(target.value, context.homeDir)
+      : target.value;
+  // Prefix a shell-protected tilde with ./ so the generic path resolver sees
+  // a literal cwd-relative name. Quoted $HOME retains its conservative dynamic
+  // classification; do not evaluate it or reinterpret the parser's metadata.
+  const literal =
+    !expandHome && (expanded === '~' || expanded.startsWith('~/')) ? `./${expanded}` : expanded;
+  return {
+    ...resolvePermissionPath(literal, context, shell),
+    raw: target.value,
+    ...(expanded !== target.value ? { resolution: 'home' as const } : {}),
+  };
 }
 
 /**
@@ -421,7 +508,8 @@ export function resolveHomeInTarget(target: string): string {
  * preserves the pre-quote-aware behavior for existing callers) OR the
  * richer `Array<{ value, quoted }>` from
  * {@link parseRmTargetsWithMetadata}, where the `quoted` flag prevents
- * HOME expansion for shell-protected literals.
+ * HOME expansion for shell-protected literals. Known POSIX shells also retain
+ * whether the leading tilde itself is unquoted, so `~/'file'` still expands.
  *
  * The quote-aware overload is the one production code should reach for
  * — it fixes the codex-flagged bug where `rm '~/foo'` would wrongly
@@ -430,20 +518,21 @@ export function resolveHomeInTarget(target: string): string {
  */
 export function buildTrashCommand(
   trashBinPath: string,
-  targets: string[] | Array<{ value: string; quoted: boolean }>,
+  targets: string[] | Array<{ value: string; quoted: boolean; expandHome?: boolean }>,
+  force = false,
 ): string {
   if (targets.length === 0) return trashBinPath;
   // Normalise: string[] input is treated as all-unquoted (preserves the
   // pre-metadata call behaviour of always attempting HOME expansion).
-  const normalised: Array<{ value: string; quoted: boolean }> = targets.map((t) =>
-    typeof t === 'string' ? { value: t, quoted: false } : t,
+  const normalised: Array<{ value: string; quoted: boolean; expandHome?: boolean }> = targets.map(
+    (t) => (typeof t === 'string' ? { value: t, quoted: false } : t),
   );
-  const resolved = normalised.map(({ value, quoted }) =>
-    quoted ? value : resolveHomeInTarget(value),
+  const resolved = normalised.map(({ value, quoted, expandHome }) =>
+    (expandHome ?? !quoted) ? resolveHomeInTarget(value) : value,
   );
   const shellQuoted = resolved.map((t) => shellQuote(t));
   // Always insert `--` so filenames starting with `-` are not mistaken for flags.
-  return `${trashBinPath} -- ${shellQuoted.join(' ')}`;
+  return `${trashBinPath}${force ? ' -f' : ''} -- ${shellQuoted.join(' ')}`;
 }
 
 // ---------------------------------------------------------------------------
@@ -579,14 +668,7 @@ function isAllowableLocalScript(
   if (!bashCtx.isFile?.(resolved)) return false;
 
   if (isTempDirectory(resolved)) return true;
-  if (bashCtx.workingDirectory && pathInWorkingPath(resolved, bashCtx.workingDirectory)) {
-    return true;
-  }
-  if (
-    bashCtx.allowedWorkingPaths &&
-    bashCtx.allowedWorkingPaths.length > 0 &&
-    pathInAllowedWorkingPath(resolved, bashCtx.allowedWorkingPaths)
-  ) {
+  if (pathInAnyWorkingRoot(resolved, bashCtx.workingDirectory, bashCtx.allowedWorkingPaths)) {
     return true;
   }
   if (hasWritten(bashCtx.sessionId, resolved)) return true;
@@ -820,14 +902,17 @@ export function evaluateBashStatic(
   // compound commands attribute the verdict to the right subcommand.
   // ===================================================================
   const recoverableWindowsDelete =
+    !bashCtx?.nativeDelete &&
     bashCtx?.platform === 'win32' &&
     (bashCtx.shellFamily === 'cmd' || bashCtx.shellFamily === 'powershell')
       ? parseWindowsNativeDelete(command, bashCtx.shellFamily)
       : undefined;
   for (const candidate of getUnwrappedCommandCandidates()) {
-    const hardHit = matchHardBlockedBash(getShellPermissionCheckSurface(candidate));
+    const hardHit = matchHardBlockedBash(getShellPermissionCheckSurface(candidate), {
+      nativeDelete: bashCtx?.nativeDelete,
+      recoverableWindowsDelete: Boolean(recoverableWindowsDelete),
+    });
     if (!hardHit) continue;
-    if (hardHit.category === 'windows-delete' && recoverableWindowsDelete) continue;
     if (!hardBlockedCategoryIsFinalDeny(hardHit.category)) continue;
     logWholeLayer('hard-final-deny-prescan', 'deny', hardHit.category);
     const wholeCommandKey = command.trim();
@@ -911,8 +996,9 @@ export function evaluateBashStatic(
       // match is `... | <interp> -c '<literal>'` (or `"..."` containing no
       // `$`/backtick), stdin is data and the program is a fixed argv
       // string. This is the safe shape for `glab api ... | python3 -c ...`
-      // and `... | jq` style pipelines. Raw `... | bash` / `... | python`
-      // still ASK (stdin IS the program).
+      // and `... | jq` style pipelines; `| python3 -m json.tool` is treated
+      // the same. Raw `... | bash` /
+      // `... | python` still ASK (stdin IS the program).
       if (pipeMatch && allPipeToShellAreInlineLiteralC(permissionSurface)) {
         logger.info(
           {
@@ -1111,6 +1197,7 @@ function evaluateSingleSubcommand(
             : undefined,
         permReasonType: result.reason.type,
         cmdPreview,
+        sessionId: bashCtx?.sessionId,
         ...extras,
       },
       `[permission] subcommand layer=${layer} mode=${mode} verdict=${result.verdict}`,
@@ -1141,7 +1228,6 @@ function evaluateSingleSubcommand(
     (matchShellRule(command, parsedRule) ||
       (!!wrapperStrippedCommand && matchShellRule(wrapperStrippedCommand, parsedRule)));
 
-  // Step 1: user deny rule
   for (const { rule, parsedRule } of bashRules) {
     if (rule.ruleBehavior !== 'deny') continue;
     if (!rule.ruleValue.ruleContent) {
@@ -1152,7 +1238,6 @@ function evaluateSingleSubcommand(
     }
   }
 
-  // Step 2: user ask rule
   for (const { rule, parsedRule } of bashRules) {
     if (rule.ruleBehavior !== 'ask') continue;
     if (!rule.ruleValue.ruleContent) {
@@ -1164,6 +1249,7 @@ function evaluateSingleSubcommand(
   }
 
   const recoverableWindowsDelete =
+    !bashCtx?.nativeDelete &&
     bashCtx?.platform === 'win32' &&
     (bashCtx.shellFamily === 'cmd' || bashCtx.shellFamily === 'powershell')
       ? parseWindowsNativeDelete(command, bashCtx.shellFamily)
@@ -1175,8 +1261,10 @@ function evaluateSingleSubcommand(
   // get matched as a real read against the sensitive path. Aligned with the
   // STEP 0b whole-command HARD prescan above (line ~877).
   for (const surface of getPermissionSurfaces()) {
-    const hardHit = matchHardBlockedBash(surface);
-    if (hardHit?.category === 'windows-delete' && recoverableWindowsDelete) continue;
+    const hardHit = matchHardBlockedBash(surface, {
+      nativeDelete: bashCtx?.nativeDelete,
+      recoverableWindowsDelete: Boolean(recoverableWindowsDelete),
+    });
     if (hardHit && hardBlockedCategoryIsFinalDeny(hardHit.category)) {
       return logLayer('hard-final-deny', {
         verdict: 'deny',
@@ -1234,7 +1322,7 @@ function evaluateSingleSubcommand(
         reason: { type: 'recoverableDeleteRewrite', targets: recoverableWindowsDelete.targets },
       });
     }
-    if (isRmCommand(command)) {
+    if (!bashCtx?.nativeDelete && isRmCommand(command)) {
       return logLayer('rm-rewrite', {
         verdict: 'allow',
         reason: { type: 'rmRewrite', rewrittenCommand: command },
@@ -1264,8 +1352,17 @@ function evaluateSingleSubcommand(
     // text happens to mention a delete verb can unbypass for that call.
     const bypassSniffTargets = [command, ...unwrapCommandWrappers(command)];
     if (
+      !bashCtx?.nativeDelete &&
       !recoverableWindowsDelete &&
-      bypassSniffTargets.some((s) => BYPASS_DELETE_VERB_SNIFF.test(s))
+      bypassSniffTargets.some((s) => {
+        // Keep interpreter-fed bodies and expanding heredocs under the guard.
+        // Only a quoted body consumed as data is provably non-executed text.
+        const surface = findHeredocBodies(s)
+          .filter((body) => body.quoted && !commandHasExecutedHeredocBody(body.header))
+          .reverse()
+          .reduce((text, range) => `${text.slice(0, range.start)}\n${text.slice(range.end)}`, s);
+        return BYPASS_DELETE_VERB_SNIFF.test(surface);
+      })
     ) {
       return logLayer('bypass-delete-sniff-deny', {
         verdict: 'deny',
@@ -1295,9 +1392,11 @@ function evaluateSingleSubcommand(
   // documentation example like `cat /etc/shadow` inside an MR description
   // heredoc trips sensitive-read even though the body is data, not shell.
   for (const surface of getPermissionSurfaces()) {
-    const hardHit = matchHardBlockedBash(surface);
+    const hardHit = matchHardBlockedBash(surface, {
+      nativeDelete: bashCtx?.nativeDelete,
+      recoverableWindowsDelete: Boolean(recoverableWindowsDelete),
+    });
     if (!hardHit) continue;
-    if (hardHit.category === 'windows-delete' && recoverableWindowsDelete) continue;
     // final-deny already handled in step 3; non-final-deny falls here.
     return logLayer('hard-sensitive-read', {
       verdict: mode === 'auto' ? 'undecided' : 'ask',
@@ -1401,7 +1500,7 @@ function evaluateSingleSubcommand(
 
   // Step 7: SOFT pre-scan (per-subcommand) — bashCommandIsSafe + dangerousPatterns
   // Skipped for rm commands (they get rewritten at step 8).
-  if (!isRmCommand(command) && !recoverableWindowsDelete) {
+  if (bashCtx?.nativeDelete || (!isRmCommand(command) && !recoverableWindowsDelete)) {
     const safetyIssue = bashCommandIsSafe(command);
     if (safetyIssue) {
       return logLayer('soft-prescan', {
@@ -1411,7 +1510,7 @@ function evaluateSingleSubcommand(
     }
 
     for (const candidate of getUnwrappedCandidates()) {
-      const dangerousMatch = checkDangerousPatterns(candidate);
+      const dangerousMatch = checkDangerousPatterns(candidate, bashCtx);
       if (!dangerousMatch) continue;
       return logLayer('soft-prescan', {
         verdict: mode === 'auto' ? 'undecided' : 'ask',
@@ -1441,7 +1540,7 @@ function evaluateSingleSubcommand(
   // to the runtime-managed shim, so the sandbox sees an ordinary in-cage
   // delete and enforces `unlinkAllowOnly` in the kernel. Permission therefore
   // stays a pure judgement here — no sandbox-shaped scope gate.
-  if (isRmCommand(command)) {
+  if (!bashCtx?.nativeDelete && isRmCommand(command)) {
     return logLayer('rm-rewrite', {
       verdict: 'allow',
       reason: { type: 'rmRewrite', rewrittenCommand: command },
@@ -1449,8 +1548,11 @@ function evaluateSingleSubcommand(
   }
 
   // Step 9: fast-allow first-word
-  const firstWord = pureReadFirstWord(command);
-  const safe = firstWord && SAFE_BASH_FIRST_WORDS.has(firstWord);
+  const firstWord = pureReadFirstWord(command, bashCtx);
+  const safe =
+    firstWord &&
+    SAFE_BASH_FIRST_WORDS.has(firstWord) &&
+    !normalizedCommandNameHidesDanger(command, bashCtx);
   const sigkill = isDestructiveKillCommand(command, firstWord);
   if (safe && !commandHasIoRedirect(command, bashCtx) && !sigkill) {
     return logLayer(
@@ -1467,7 +1569,6 @@ function evaluateSingleSubcommand(
     );
   }
 
-  // -------- TAIL --------
   return logLayer('tail', {
     verdict: mode === 'auto' ? 'undecided' : 'ask',
     reason: {
@@ -1476,6 +1577,24 @@ function evaluateSingleSubcommand(
       category: 'noMatchingPermissionRule',
     },
   });
+}
+
+/**
+ * Earlier layers match danger patterns against the literal text, which
+ * spells the command as `git.exe` or `/usr/bin/git`. When Step 9 recognises
+ * that word as `git`, re-run those name-anchored checks on the normalised
+ * text so `git.exe push` / `/usr/bin/git push --force` cannot ride the
+ * `git` first-word allowance.
+ */
+function normalizedCommandNameHidesDanger(command: string, bashCtx?: BashCheckContext): boolean {
+  const normalized = normalizedNameCommand(command, bashCtx);
+  if (normalized === undefined) return false;
+  return (
+    SUBCOMMAND_DANGEROUS_PATTERNS.some(({ pattern }) => pattern.test(normalized)) ||
+    Boolean(matchHardBlockedBash(normalized, { nativeDelete: bashCtx?.nativeDelete })) ||
+    Boolean(bashCommandIsSafe(normalized)) ||
+    Boolean(checkDangerousPatterns(normalized, bashCtx))
+  );
 }
 
 /**

@@ -6,7 +6,7 @@
  * the same wrapper extraction, path filtering, normalization, and dedupe
  * semantics. Keep behavior in sync with the UI collector tests.
  */
-import { isBlobUrl, isHttpUrl, maskMarkdownProtectedRanges, parseDeliverAssetsContent, } from './deliver-assets.js';
+import { isBlobUrl, isDeclaredLinkAsset, isHttpUrl, maskMarkdownProtectedRanges, parseDeliverAssetsContent, } from './deliver-assets.js';
 import { isDataUrl } from './data-url.js';
 const DELIVER_ASSETS_WRAPPER_RE = /<(deliver-assets|deliver_assets)>([\s\S]*?)<\/\1>/g;
 /** Strip line number suffix (:42) from a file path. */
@@ -53,22 +53,29 @@ export function hasRicherAssetMetadata(a, b) {
     return aScore > bScore;
 }
 /** Add item to map keyed by normalized path, preferring richer metadata. */
-export function addAssetItemToMap(map, item) {
-    if (shouldSkipAssetPath(item.path))
+export function addAssetItemToMap(map, item, options = {}) {
+    const link = options.includeDeclaredLinks === true && isDeclaredLinkAsset(item);
+    if (!link && shouldSkipAssetPath(item.path))
         return;
-    const key = normalizeAssetPathKey(item.path);
+    const key = link ? item.path.trim() : normalizeAssetPathKey(item.path);
     const existing = map.get(key);
     const normalizedItem = item.path === key ? item : { ...item, path: key };
     if (!existing || hasRicherAssetMetadata(item, existing)) {
-        map.set(key, normalizedItem);
+        // A role declared on either duplicate survives: the first declaration in the message wins.
+        const role = existing?.role ?? item.role;
+        map.set(key, role && normalizedItem.role !== role ? { ...normalizedItem, role } : normalizedItem);
+    }
+    else if (!existing.role && item.role) {
+        map.set(key, { ...existing, role: item.role });
     }
 }
 function collectFromAssetMarkup(map, content, options) {
-    const segments = parseDeliverAssetsContent(content, options);
+    const { includeDeclaredLinks, ...parseOptions } = options;
+    const segments = parseDeliverAssetsContent(content, parseOptions);
     for (const seg of segments) {
         if (seg.type === 'deliver-assets' || seg.type === 'image-gallery') {
             for (const item of seg.items)
-                addAssetItemToMap(map, item);
+                addAssetItemToMap(map, item, { includeDeclaredLinks });
         }
     }
 }

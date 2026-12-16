@@ -1,4 +1,4 @@
-import type { TuiModel } from '../../../runtime/port.js';
+import type { TuiAdvisor, TuiModel } from '../../../runtime/port.js';
 import type { TuiLlmRetryEvent } from '../../../types/runtime-events.js';
 import type { TuiChatSnapshot } from '../chat-controller.js';
 import type { TuiPermissionModeSnapshot } from '../interaction/permission-mode-flow.js';
@@ -29,6 +29,7 @@ import {
 import { resolveTuiComposerInputIntent } from '../../commands/input-intent.js';
 import { formatTuiTerminalTitle } from '../../platform/terminal-title.js';
 import type { TuiProgramStatus } from '../../platform/terminal-program-status.js';
+import type { TuiPromptSuggestionStore } from '../../features/composer/prompt-suggestion.js';
 
 type PresentationSink<K extends keyof TuiVisiblePresentation> = {
   setState(state: TuiVisiblePresentation[K]): void;
@@ -41,7 +42,7 @@ export class TuiChromeFlow {
   private startupHint?: string;
   private compacting = false;
   private llmRetry?: TuiLlmRetryEvent;
-  private readonly automationStatus = new TuiAutomationStatusStore();
+  private readonly automationStatus: TuiAutomationStatusStore;
 
   constructor(
     private readonly options: {
@@ -64,13 +65,18 @@ export class TuiChromeFlow {
       readonly activePermission: () => boolean;
       readonly activeQuestionnaire: () => boolean;
       readonly agentInteraction: () => TuiAgentInteractionReadback | undefined;
-      readonly agentCounts?: () => { readonly active: number; readonly total: number };
+      readonly agentCounts?: () => {
+        readonly active: number;
+        readonly total: number;
+        readonly waiting: number;
+      };
       readonly backgroundTaskCount?: () => number;
       readonly attachmentCount: () => number;
       readonly expandedDraft: () => string;
       readonly inputCommands?: () => readonly TuiCommand[];
       readonly selectedModel: () => TuiModel | undefined;
       readonly selectedEffort?: () => string | undefined;
+      readonly selectedAdvisor?: () => TuiAdvisor | undefined;
       readonly permissionMode: () => TuiPermissionModeSnapshot | undefined;
       readonly planMode?: () => TuiPlanModeSnapshot;
       /** Paired BTW side conversation, when one exists. */
@@ -79,12 +85,20 @@ export class TuiChromeFlow {
       readonly sessionState?: () => Pick<TuiState, 'sessions'>;
       /** Earliest observed start of a Turn, kept across Session projection switches. */
       readonly turnStartedAtMs?: (turnId: string) => number | undefined;
+      /** Next-message suggestion source; the projection decides whether it is visible. */
+      readonly promptSuggestion?: Pick<TuiPromptSuggestionStore, 'candidate' | 'markShown'>;
       readonly welcome: PresentationSink<'shell'>;
       readonly status: PresentationSink<'shell'>;
       readonly activity: PresentationSink<'activity'>;
       readonly composer: PresentationSink<'composer'>;
+      /** Holds `[V]` terminal states while delegated work remains active. */
+      readonly automationDelegatedHold?: boolean;
     },
-  ) {}
+  ) {
+    this.automationStatus = new TuiAutomationStatusStore({
+      delegatedHold: options.automationDelegatedHold === true,
+    });
+  }
 
   setHint(message: string | undefined, tone?: TuiComposerState['hintTone']): void {
     this.transientHint = message;
@@ -170,6 +184,7 @@ export class TuiChromeFlow {
       this.options.shouldResumeDraftAfterLogin()
         ? 'conversation'
         : 'welcome';
+    const promptSuggestion = this.options.promptSuggestion?.candidate(snapshot.session?.sessionId);
     const presentation = resolveTuiVisiblePresentation({
       snapshot,
       connection,
@@ -195,6 +210,7 @@ export class TuiChromeFlow {
       homeDir: this.options.homeDir,
       selectedModel: this.options.selectedModel(),
       selectedEffort: this.options.selectedEffort?.(),
+      selectedAdvisor: this.options.selectedAdvisor?.(),
       permissionMode: this.options.permissionMode(),
       planMode: this.options.planMode?.() ?? {
         displayMode: snapshot.session?.interactionMode === 'plan' ? 'plan' : 'default',
@@ -204,6 +220,7 @@ export class TuiChromeFlow {
         return sideConversation ? { sideConversation } : {};
       })(),
       ...(this.options.turnStartedAtMs ? { turnStartedAtMs: this.options.turnStartedAtMs } : {}),
+      ...(promptSuggestion ? { promptSuggestion: promptSuggestion.text } : {}),
     });
     const agentCounts = this.options.agentCounts?.();
     const backgroundTasks = this.options.backgroundTaskCount?.();
@@ -248,6 +265,7 @@ export class TuiChromeFlow {
       ...(automationStatus.requestId ? { agentRequestId: automationStatus.requestId } : {}),
       agentActiveCount: automationStatus.activeAgents,
       agentTotalCount: automationStatus.totalAgents,
+      agentWaitingCount: automationStatus.waitingAgents,
       agentBackgroundCount: automationStatus.backgroundTasks,
     };
     // The welcome header remains visible above the conversation transcript.
@@ -265,8 +283,24 @@ export class TuiChromeFlow {
       surface === 'welcome' && this.welcomeTip
         ? { ...baseComposer, contextualTip: this.welcomeTip }
         : baseComposer;
-    this.options.composer.setState(
-      this.startupHint ? { ...composer, hint: this.startupHint, headerHidden: false } : composer,
-    );
+    if (this.startupHint) {
+      this.options.composer.setState({
+        ...withoutPromptSuggestion(composer),
+        hint: this.startupHint,
+        headerHidden: false,
+      });
+      return;
+    }
+    this.options.composer.setState(composer);
+    if (promptSuggestion && composer.promptSuggestion) {
+      this.options.promptSuggestion?.markShown(promptSuggestion);
+    }
   }
+}
+
+/** Drops a visible suggestion and the placeholder it occupied. */
+function withoutPromptSuggestion(composer: TuiComposerState): TuiComposerState {
+  if (!composer.promptSuggestion) return composer;
+  const { promptSuggestion: _suggestion, placeholder: _placeholder, ...rest } = composer;
+  return rest;
 }

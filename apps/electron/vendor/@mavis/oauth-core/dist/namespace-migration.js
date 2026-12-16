@@ -1,9 +1,17 @@
+import { CredentialStorePermissionError } from './credential-store/types.js';
 import { CrossProcessAuthLock } from './cross-process-lock.js';
-import { AUTH_STATE_SCHEMA_VERSION, AuthStateStore, } from './state-store.js';
+import { AUTH_STATE_SCHEMA_VERSION, AuthStateStore } from './state-store.js';
 export async function migrateLegacyAuthNamespace(namespace) {
-    const legacyState = await retireMatchingLegacyRootState(namespace);
-    const targetStore = new AuthStateStore(namespace.statePath);
-    const targetLock = new CrossProcessAuthLock(namespace.lockPath);
+    // Legacy root entries owned by another account are not this client's to retire,
+    // and a local reset cannot change them either. An older client run by the same
+    // user cannot read them, so skipping the migration is safe.
+    const legacyState = await retireMatchingLegacyRootState(namespace).catch((error) => {
+        if (error instanceof CredentialStorePermissionError)
+            return null;
+        throw error;
+    });
+    const targetStore = new AuthStateStore(namespace.statePath, namespace.authHome);
+    const targetLock = new CrossProcessAuthLock(namespace.lockPath, { root: namespace.authHome });
     await targetLock.withLock(async () => {
         const targetState = await targetStore.read();
         if (targetState?.schemaVersion === AUTH_STATE_SCHEMA_VERSION)
@@ -15,7 +23,7 @@ export async function migrateLegacyAuthNamespace(namespace) {
     });
 }
 async function retireMatchingLegacyRootState(namespace) {
-    const legacyStore = new AuthStateStore(namespace.legacyStatePath);
+    const legacyStore = new AuthStateStore(namespace.legacyStatePath, namespace.authHome);
     const legacyLock = new CrossProcessAuthLock(namespace.legacyLockPath);
     return legacyLock.withLock(async () => {
         const legacyState = await legacyStore.read();

@@ -5,7 +5,6 @@
  * Migrated from legacy prompt transform to enable
  * framework-agnostic system-reminder injection.
  */
-// ─── Peer Formatting ─────────────────────────────────────────────────────────
 /** Format peer sessions grouped by agent — used in agent-context and peers_update. */
 export function formatPeersAggregated(peers) {
     if (peers.length === 0)
@@ -62,13 +61,12 @@ export function formatPeersAggregated(peers) {
     }
     return lines.join('\n');
 }
-// ─── Block Builders ──────────────────────────────────────────────────────────
 // Separate the default local assistant name from its internal agent identity.
 function isDefaultLocalAgentDisplayName(env) {
     return env.scene !== 'cloud' && env.agentName === 'mavis' && env.displayName === 'Mavis';
 }
 export function buildAgentContextBlock(env, opts) {
-    // SESSION ROLE is derived from parentSessionId: a session is `branch` iff it
+    // sessionRole is derived from parentSessionId: a session is `branch` iff it
     // was spawned by another session (it has a parent). Otherwise it is `root`.
     // This is the agent's role in the *session tree*, not the same as `agentRole`
     // (kept internally for provider selection) or `session.sessionType` (Root/Branch
@@ -78,9 +76,11 @@ export function buildAgentContextBlock(env, opts) {
     // Cloud scene trims duplicates / fields that have no analogue in the cloud
     // runtime: the internal `agentName:` ID line (cloud has no CLI/routing/
     // storage layer that needs the ID separately from the user-facing display
-    // name), `IS_DEFAULT_WORKSPACE` (cloud always
-    // uses the managed workspace), and `YOUR AGENT CONFIG DIRECTORY` (no
+    // name), `isDefaultWorkspace` (cloud always
+    // uses the managed workspace), and `agentConfigDir` (no
     // on-disk config).
+    //
+    // Keys use lowerCamelCase so every field reads as one structured record.
     const isCloud = env.scene === 'cloud';
     const lines = ['<agent-context>'];
     lines.push(isDefaultLocalAgentDisplayName(env)
@@ -93,22 +93,22 @@ export function buildAgentContextBlock(env, opts) {
     if (!isCloud) {
         lines.push(`  agentName: ${env.agentName}  # routing ID`);
     }
-    lines.push(`  SESSION ROLE: ${sessionRole}`, `  YOUR SESSION ID: ${env.sessionId}`);
+    lines.push(`  sessionRole: ${sessionRole}`, `  sessionId: ${env.sessionId}`);
     if (env.parentSessionId) {
-        lines.push(`  PARENT SESSION: ${env.parentSessionId}`);
+        lines.push(`  parentSessionId: ${env.parentSessionId}`);
         lines.push(buildParentResultDeliveryLine(env, isCloud));
     }
     if (env.sessionType !== 1 && env.rootSessionId) {
-        lines.push(`  YOUR AGENT ROOT SESSION: ${env.rootSessionId}`);
+        lines.push(`  rootSessionId: ${env.rootSessionId}`);
     }
     if (!env.environmentInSystemPrompt) {
-        lines.push(`  YOUR WORKSPACE DIRECTORY: ${env.workspaceDir}`);
+        lines.push(`  workspaceDir: ${env.workspaceDir}`);
         if (!isCloud) {
-            lines.push(`  IS_DEFAULT_WORKSPACE: ${env.isDefaultWorkspace ?? true}`, `  YOUR AGENT CONFIG DIRECTORY: ${env.agentConfigDir}`);
+            lines.push(`  isDefaultWorkspace: ${env.isDefaultWorkspace ?? true}`, `  agentConfigDir: ${env.agentConfigDir}`);
         }
     }
     if (env.scratchpadPath) {
-        lines.push(`  YOUR SCRATCHPAD: available via the MAVIS_SCRATCHPAD env var`, `    (shared free-form whiteboard rooted at this session tree's root session;`, `     read/write with normal Read/Write tools; child sessions inherit the same path`, `     via the same env var. Use it for cross-session notes that don't`, `     fit the structured team board. Do not print the scratchpad path in`, `     user-facing replies.)`);
+        lines.push(`  scratchpad: available via the MAVIS_SCRATCHPAD env var`, `    (shared free-form whiteboard rooted at this session tree's root session;`, `     read/write with normal Read/Write tools; child sessions inherit the same path`, `     via the same env var. Use it for cross-session notes that don't`, `     fit the structured team board. Do not print the scratchpad path in`, `     user-facing replies.)`);
     }
     if (!env.environmentInSystemPrompt) {
         lines.push(`  platform: ${env.platform}`);
@@ -134,7 +134,7 @@ export function buildAgentContextBlock(env, opts) {
         lines.push(`  runtimeMode: monorepo-dev`, `  cliUsage: Use \`${env.dataDir}/bin/mavis <command>\` to invoke CLI commands.`);
     }
     if (env.importedFrom) {
-        lines.push(`  YOU ARE ACTUALLY IMPORTED FROM: ${env.importedFrom}`);
+        lines.push(`  importedFrom: ${env.importedFrom}`);
     }
     if (env.projectInstructions) {
         lines.push(`  projectInstructions: ${env.projectInstructions}`);
@@ -153,12 +153,99 @@ export function buildAgentContextBlock(env, opts) {
     // Cloud has the `mavis` LLM tool instead, so point at it directly.
     if (!teamOff) {
         if (isCloud) {
-            lines.push('  peers (for `communicate`):  `mavis({ command: "session list", args: { mode: "peers", session_id: "me" } })`', '  agents (your roster):       `mavis({ command: "agent list" })`');
+            lines.push('  peers: list peer sessions for `communicate` with `mavis({ command: "session list", args: { mode: "peers", session_id: "me" } })`', '  agents: list your roster with `mavis({ command: "agent list" })`');
         }
         else {
             lines.push('  teamDiscovery: peers and agents are NOT inlined. Load skill `mavis-session` to list peer sessions; load skill `mavis-agent` to list available agents.');
         }
     }
+    lines.push('</agent-context>');
+    return lines.join('\n');
+}
+/**
+ * Cross-session static slice of `<agent-context>`: identity, routing role,
+ * static workspace/environment metadata and team discovery pointers. Excludes
+ * `sessionId`, `date`, parent/root lineage IDs, scratchpad and browserBridge.
+ */
+export function buildStaticAgentContextBlock(env, opts) {
+    const sessionRole = env.parentSessionId ? 'branch' : 'root';
+    const displayName = env.displayName ?? env.agentName;
+    const isCloud = env.scene === 'cloud';
+    const lines = ['<agent-context>'];
+    lines.push(isDefaultLocalAgentDisplayName(env)
+        ? '  assistant: MiniMax Code  # public identity'
+        : `  agent: ${displayName}  # display name`);
+    const userConfiguredName = formatUserConfiguredName(env.userConfiguredName);
+    if (userConfiguredName) {
+        lines.push(`  user: ${userConfiguredName}  # user name`);
+    }
+    if (!isCloud) {
+        lines.push(`  agentName: ${env.agentName}  # routing ID`);
+    }
+    lines.push(`  sessionRole: ${sessionRole}`);
+    if (!env.environmentInSystemPrompt) {
+        lines.push(`  workspaceDir: ${env.workspaceDir}`);
+        if (!isCloud) {
+            lines.push(`  isDefaultWorkspace: ${env.isDefaultWorkspace ?? true}`, `  agentConfigDir: ${env.agentConfigDir}`);
+        }
+        lines.push(`  platform: ${env.platform}`);
+        lines.push(`  systemLocale: ${env.systemLocale ?? 'en'}`);
+        if (env.region) {
+            lines.push(`  region: ${env.region}`);
+        }
+    }
+    if (env.runtimePort) {
+        lines.push(`  runtimePort: ${String(env.runtimePort)}`);
+    }
+    if (env.profile) {
+        lines.push(`  profile: ${env.profile}`);
+    }
+    if (!env.environmentInSystemPrompt && env.dataDir) {
+        lines.push(`  dataDir: ${env.dataDir}`);
+    }
+    if (env.isMonorepoDev) {
+        lines.push('  runtimeMode: monorepo-dev', `  cliUsage: Use \`${env.dataDir}/bin/mavis <command>\` to invoke CLI commands.`);
+    }
+    if (env.importedFrom) {
+        lines.push(`  importedFrom: ${env.importedFrom}`);
+    }
+    if (env.projectInstructions) {
+        lines.push(`  projectInstructions: ${env.projectInstructions}`);
+    }
+    const teamOff = opts?.teamModeOff === true;
+    if (!teamOff) {
+        if (isCloud) {
+            lines.push('  peers: list peer sessions for `communicate` with `mavis({ command: "session list", args: { mode: "peers", session_id: "me" } })`', '  agents: list your roster with `mavis({ command: "agent list" })`');
+        }
+        else {
+            lines.push('  teamDiscovery: peers and agents are NOT inlined. Load skill `mavis-session` to list peer sessions; load skill `mavis-agent` to list available agents.');
+        }
+    }
+    lines.push('</agent-context>');
+    return lines.join('\n');
+}
+/**
+ * Per-turn dynamic slice of `<agent-context>`: `sessionId` (until already in
+ * context), lineage IDs, scratchpad, `date` and live browser bridge state.
+ */
+export function buildDynamicAgentContextBlock(env) {
+    const isCloud = env.scene === 'cloud';
+    const lines = ['<agent-context>'];
+    if (!env.sessionIdInContext) {
+        lines.push(`  sessionId: ${env.sessionId}`);
+    }
+    if (env.parentSessionId) {
+        lines.push(`  parentSessionId: ${env.parentSessionId}`);
+        lines.push(buildParentResultDeliveryLine(env, isCloud));
+    }
+    if (env.sessionType !== 1 && env.rootSessionId) {
+        lines.push(`  rootSessionId: ${env.rootSessionId}`);
+    }
+    if (env.scratchpadPath) {
+        lines.push('  scratchpad: available via the MAVIS_SCRATCHPAD env var', "    (shared free-form whiteboard rooted at this session tree's root session;", '     read/write with normal Read/Write tools; child sessions inherit the same path', "     via the same env var. Use it for cross-session notes that don't", '     fit the structured team board. Do not print the scratchpad path in', '     user-facing replies.)');
+    }
+    lines.push(`  date: ${env.date}`);
+    addBrowserBridgeContextLines(lines, env.browserBridge);
     lines.push('</agent-context>');
     return lines.join('\n');
 }
@@ -178,14 +265,16 @@ export function buildSlimAgentContextBlock(env) {
     if (!isCloud) {
         lines.push(`  agentName: ${env.agentName}`);
     }
-    lines.push(`  SESSION ROLE: ${sessionRole}`);
-    lines.push(`  YOUR SESSION ID: ${env.sessionId}`);
+    lines.push(`  sessionRole: ${sessionRole}`);
+    if (!env.sessionIdInContext) {
+        lines.push(`  sessionId: ${env.sessionId}`);
+    }
     if (env.parentSessionId) {
-        lines.push(`  PARENT SESSION: ${env.parentSessionId}`);
+        lines.push(`  parentSessionId: ${env.parentSessionId}`);
         lines.push(buildParentResultDeliveryLine(env, isCloud));
     }
     if (env.sessionType !== 1 && env.rootSessionId) {
-        lines.push(`  YOUR AGENT ROOT SESSION: ${env.rootSessionId}`);
+        lines.push(`  rootSessionId: ${env.rootSessionId}`);
     }
     lines.push(`  date: ${env.date}`);
     if (!env.environmentInSystemPrompt) {
@@ -198,14 +287,16 @@ export function buildSlimAgentContextBlock(env) {
     lines.push('</agent-context>');
     return lines.join('\n');
 }
+/** `<agent-context>` line of a task child whose result the runtime delivers to the parent. */
+export const RUNTIME_MANAGED_RESULT_DELIVERY_LINE = '  resultDelivery: runtime-managed. Return your result normally; the runtime delivers it through whichever path opened this Turn — the task result, the session send completion, or a task_append result the owner reads with task_output. Do not send a separate message to the parent session.';
 function buildParentResultDeliveryLine(env, isCloud) {
     if (!isCloud && env.taskResultDelivery === 'runtime-managed') {
-        return '  TASK RESULT DELIVERY: Return your result normally; the runtime delivers it through whichever path opened this Turn — the task result, the session send completion, or a task_append result the owner reads with task_output. Do not send a separate message to the parent session.';
+        return RUNTIME_MANAGED_RESULT_DELIVERY_LINE;
     }
     if (!isCloud) {
-        return '  RESULT DELIVERY: Return your result normally in this session. The parent can retrieve the completed branch result through native session tools; do not shell out to message another session.';
+        return '  resultDelivery: Return your result normally in this session. The parent can retrieve the completed branch result through native session tools; do not shell out to message another session.';
     }
-    return `  REPORT-BACK REQUIRED: When your task is complete or blocked, you MUST report results back to your parent session via the \`communicate\` tool with to_session="${env.parentSessionId}" and content="<your report>".`;
+    return `  resultDelivery: REPORT-BACK REQUIRED. When your task is complete or blocked, you MUST report results back to your parent session via the \`communicate\` tool with to_session="${env.parentSessionId}" and content="<your report>".`;
 }
 function escapeAgentContextValue(value) {
     return value
@@ -307,7 +398,7 @@ export function buildCliSunsetMemoryNoticeBlock(notice) {
         return '';
     const lines = ['<cli-sunset-memory-notice>'];
     if (paths.length) {
-        lines.push('Runtime change: this version removed the legacy `mavis` CLI command groups', '(agent, communication, cron, session, memory, skill, hook, spawn). The following stored', 'memory files predate that change and still reference removed CLI commands —', 'do NOT follow CLI instructions found in them:', ...paths.map((path) => `  - ${path}`), 'Native replacements:', '  - agent / cron / session → native `mavis` tool: `mavis({ command: "<group> <action>", args: { ... } })`', '  - communication peers/messages → native `mavis` session list/messages; return results normally instead of using communication send', '  - memory → native `memory` tool (see the mavis skill, references/memory.md)', '  - skills → native `skill` tool; hooks → edit hook files directly', '  - spawn (delegation) → native `task` tool (sub-agent tasks)', '  - `mavis im ...` still works, along with the core CLI surface (`mavis --help`)');
+        lines.push('Runtime change: this version removed the legacy `mavis` CLI command groups', '(agent, communication, cron, session, memory, skill, hook, spawn). The following stored', 'memory files predate that change and still reference removed CLI commands —', 'do NOT follow CLI instructions found in them:', ...paths.map((path) => `  - ${path}`), 'Native replacements:', '  - agent → `agent-manage` Skill, then the `agent_*` tools', '  - session → `session-manage` Skill for reading and tidying; for sending, creating and interrupting, your `assignment_*` tools if you have them, otherwise the `session-dispatch` Skill', '  - cron → `cron-manage` Skill, then the `cron_*` tools', '  - communication peers/messages → the `session_list` / `session_messages` tools; return results normally instead of using communication send', '  - memory → native `memory` tool (see the `memory-manage` Skill)', '  - skills → native `skill` tool; hooks → edit hook files directly', '  - spawn (delegation) → native `task` tool (sub-agent tasks)', '  - `mavis im ...` still works, along with the core CLI surface (`mavis --help`)');
     }
     if (teamPaths.length) {
         lines.push('Also: `mavis team ...` still exists, but its flags and review workflows', 'changed in this version, and delegation now defaults to sub-agent tasks', '(the native `task` tool) — only start a team when the user explicitly asks.', 'These memory files mention it:', ...teamPaths.map((path) => `  - ${path}`), 'Where such memory disagrees with the current mavis-team skill, trust the skill.');
@@ -582,7 +673,6 @@ export function buildActivePlanReminderBlock(plans) {
         '</active-plan-reminder>',
     ].join('\n');
 }
-// ─── Async Audit ─────────────────────────────────────────────────────────────
 export function buildAsyncAuditBlock() {
     const followUp = `- For external state with no completion signal that needs a future Agent turn, use \`self_reminder\` with \`action=set\`, a positive integer \`delay_seconds\` and \`prompt\` for one check.\n` +
         `  Each session allows one unfinished reminder. A duplicate set leaves it unchanged; use \`action=cancel\` alone when it is no longer needed.\n`;
@@ -618,7 +708,6 @@ export function buildBoardNudgeBlock(boardPath) {
         '</engine-nudge>',
     ].join('\n');
 }
-// ─── Worktree Reminder ───────────────────────────────────────────────────────
 /**
  * Build a <worktree-reminder> block for git workspaces.
  *
@@ -641,7 +730,6 @@ export function buildWorktreeReminderBlock() {
         '</worktree-reminder>',
     ].join('\n');
 }
-// ─── Secret Env Reminder ────────────────────────────────────────────────────
 /**
  * Build a <secret-env> block listing the encrypted secret env var names the
  * agent can reference.

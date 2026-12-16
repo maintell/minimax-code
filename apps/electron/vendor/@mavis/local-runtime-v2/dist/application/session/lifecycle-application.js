@@ -1,14 +1,14 @@
 import { randomUUID } from 'node:crypto';
 import { SessionKind as DesktopSessionKind, } from '@mavis/thrift-gen/generated/desktop-service/types';
-import { LocalRunLocationError, SESSION_KINDS, SessionServiceError, readLocalRunLocationInput, } from '../../service/session-system/index.js';
+import { LocalRunLocationError, SESSION_KINDS, SessionServiceError, createRuntimeSessionId, isRuntimeSessionId, readLocalRunLocationInput, } from '../../service/session-system/index.js';
 import { LocalModelProviderError, AgentModelSelectionError, } from '../../service/model-system/index.js';
 import { AgentServiceError } from '../../service/agent/index.js';
 import { AppError } from '../errors.js';
 import { publishBestEffort } from '../events.js';
 import { countApplicationMetric } from './metrics.js';
-import { toSessionInfoView } from './wire.js';
+import { readSessionAssignments, toSessionInfoView } from './wire.js';
 const ARCHIVE_PLUGIN_HOOK_FOREGROUND_BUDGET_MS = 5_000;
-function publishModelUpdated(publish, session) {
+export function publishModelUpdated(publish, session, replacedFrom) {
     const model = toSessionInfoView(session).model;
     if (!model?.providerId || !model.modelId)
         return;
@@ -23,6 +23,7 @@ function publishModelUpdated(publish, session) {
             ...(model.thinking?.effort !== undefined
                 ? { thinking: { effort: model.thinking.effort } }
                 : {}),
+            ...(replacedFrom ? { replacedFrom } : {}),
         },
     });
 }
@@ -72,7 +73,7 @@ export class SessionLifecycleEventProjector {
                 });
                 break;
             case 'model-updated':
-                publishModelUpdated(this.options.publish, fact.session);
+                publishModelUpdated(this.options.publish, fact.session, fact.replacedFrom);
                 break;
             case 'interaction-mode-updated':
                 publishBestEffort(this.options.publish, {
@@ -86,7 +87,7 @@ export class SessionLifecycleEventProjector {
             case 'deleted':
                 publishBestEffort(this.options.publish, {
                     type: 'session.deleted',
-                    payload: { sessionId: fact.sessionId },
+                    payload: { sessionId: fact.sessionId, previousMainSessionId: fact.previousMainSessionId },
                 });
                 break;
             case 'archive-changed':
@@ -101,14 +102,27 @@ export class SessionLifecycleApplication {
     constructor(options) {
         this.options = options;
     }
-    async createSession(context, req) {
-        return this.createSessionWithWorkspaceIdentity(context, req);
+    /** A fresh Session identity for a later {@link SessionCreateOptions.sessionId}; writes nothing. */
+    newSessionId() {
+        return createRuntimeSessionId();
     }
-    async createExplicitWorkspaceSession(context, req) {
-        return this.createSessionWithWorkspaceIdentity(context, req, false);
+    async createSession(context, req, options = {}) {
+        return this.createSessionWithWorkspaceIdentity(context, req, undefined, options);
     }
-    async createSessionWithWorkspaceIdentity(_context, req, isDefaultWorkspace) {
+    async createExplicitWorkspaceSession(context, req, options = {}) {
+        return this.createSessionWithWorkspaceIdentity(context, req, false, options);
+    }
+    async createSessionWithWorkspaceIdentity(_context, req, isDefaultWorkspace, options = {}) {
         rejectUnsupportedProjectId(req);
+        const reservedSessionId = options.sessionId;
+        if (reservedSessionId !== undefined) {
+            if (!isRuntimeSessionId(reservedSessionId)) {
+                throw new AppError(400, 'VALIDATION_ERROR', 'Reserved Session ID has an invalid format');
+            }
+            if (isBtwSideSessionRequest(req)) {
+                throw new AppError(400, 'VALIDATION_ERROR', 'BTW side sessions cannot use a reserved Session ID');
+            }
+        }
         return this.countBuiltinCommand('new', () => this.withSessionLifecycle('create', async () => {
             const created = await this.invoke(async () => {
                 if (isBtwSideSessionRequest(req)) {
@@ -126,6 +140,7 @@ export class SessionLifecycleApplication {
                 const input = toCreateInput(req);
                 return this.options.lifecycle.createSession({
                     ...input,
+                    ...whenDefined('sessionId', reservedSessionId),
                     ...whenDefined('isDefaultWorkspace', isDefaultWorkspace),
                     agentName: await this.options.resolveAgentWriteTarget(input.agentName),
                 });
@@ -138,11 +153,32 @@ export class SessionLifecycleApplication {
         }));
     }
     async updateSession(_context, req) {
-        const updated = await this.invoke(() => this.options.lifecycle.mutateSession(req.id, {
+        const updated = await this.invoke(() => this.applySessionUpdate(req));
+        const assignments = await readSessionAssignments(this.options.assignments, [updated]);
+        return {
+            session: toSessionInfoView(updated, undefined, assignments.get(updated.sessionId)),
+        };
+    }
+    /**
+     * The move commits first and keeps the activity time; a title or memory policy in the same
+     * request is written afterwards with its own semantics.
+     */
+    async applySessionUpdate(req) {
+        const moved = req.projectId === undefined
+            ? undefined
+            : await this.moveSessionToProject(req.id, req.projectId);
+        if (moved && req.title === undefined && req.memoryPolicy === undefined)
+            return moved;
+        return this.options.lifecycle.mutateSession(req.id, {
             ...whenDefined('title', req.title),
             ...whenDefined('memoryPolicy', req.memoryPolicy),
-        }));
-        return { session: toSessionInfoView(updated) };
+        });
+    }
+    async moveSessionToProject(sessionId, projectId) {
+        if (!this.options.projectMove) {
+            throw new AppError(400, 'SESSION_PROJECT_MOVE_UNSUPPORTED', 'Moving a Session to another project is unavailable in this Runtime');
+        }
+        return this.options.projectMove.move(sessionId, projectId);
     }
     async deleteSession(_context, req) {
         return this.withSessionLifecycle('delete', async () => {
@@ -163,6 +199,13 @@ export class SessionLifecycleApplication {
     async archiveSessionWithinMaintenance(sessionId, lane) {
         await this.setArchived(sessionId, true, lane);
     }
+    /** Owner workflows may remove internal Sessions from ordinary task discovery. */
+    async hideSessionById(sessionId) {
+        await this.invoke(() => this.options.lifecycle.mutateSession(sessionId, { visibility: 'hidden' }));
+    }
+    async showSessionById(sessionId) {
+        await this.invoke(() => this.options.lifecycle.mutateSession(sessionId, { visibility: 'visible' }));
+    }
     async deleteSessionById(sessionId) {
         await this.options.assertSessionDeletionAllowed?.(sessionId);
         await this.invoke(() => this.options.deletion.deleteSession(sessionId));
@@ -172,6 +215,8 @@ export class SessionLifecycleApplication {
         await this.invoke(() => this.options.deletion.deleteSession(sessionId));
     }
     async setArchived(sessionId, archived, maintenanceLane) {
+        if (archived)
+            await this.pauseActiveGoalForArchive(sessionId);
         const operation = async () => {
             const pluginHookDeadlineAtMs = Date.now() + ARCHIVE_PLUGIN_HOOK_FOREGROUND_BUDGET_MS;
             if (archived && this.options.preparePluginHookSessionEnd) {
@@ -183,6 +228,9 @@ export class SessionLifecycleApplication {
             else {
                 await this.options.lifecycle.archiveSession(sessionId, archived);
             }
+            if (archived) {
+                this.stopBackgroundTasksForArchive(sessionId);
+            }
             if (archived && this.options.endPluginHookSession) {
                 await waitWithinForegroundBudget(this.options.endPluginHookSession(sessionId, 'archive'), pluginHookDeadlineAtMs);
             }
@@ -192,6 +240,22 @@ export class SessionLifecycleApplication {
             return await this.invoke(operation);
         }
         return await this.invoke(() => this.options.runPluginHookSessionEndFence?.(sessionId, operation) ?? operation());
+    }
+    async pauseActiveGoalForArchive(sessionId) {
+        try {
+            await this.options.pauseActiveGoalForArchive?.(sessionId);
+        }
+        catch {
+            // Archiving is authoritative; pausing its Goal is a best-effort side effect.
+        }
+    }
+    stopBackgroundTasksForArchive(sessionId) {
+        try {
+            this.options.stopArchivedSessionBackgroundTasks?.(sessionId);
+        }
+        catch {
+            // Archiving already committed; background task teardown stays best effort.
+        }
     }
     async invoke(operation) {
         try {

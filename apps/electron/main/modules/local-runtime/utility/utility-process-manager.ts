@@ -1,5 +1,7 @@
-import { handleExcelEditorBrokerMessage } from "../../../ipc/excel-editor.ipc";
-import { handleWordEditorBrokerMessage } from "../../../ipc/word-editor.ipc";
+import { MainOwnedStorageCleanupBroker } from "./storage-cleanup-broker";
+import { MainPptPreviewQueryClient } from "./ppt-preview-query-broker";
+import { MainPluginAppearanceClient } from "./plugin-appearance-broker";
+import { handlePptPreviewBrokerMessage } from "../../document-preview/generation-preview/render-host";
 /**
  * Local-runtime utility process lifecycle manager (Electron main side).
  *
@@ -37,8 +39,11 @@ import { utilityBootstrapStageRank, UTILITY_MODULE_SUBSTAGES, RUNTIME_TRANSPORT_
 import { MainOwnedBrowserBroker } from "./browser-broker";
 import { MainOwnedDiagnosticsBroker } from "./diagnostics-broker";
 import { MainOwnedAuthRecoveryBroker } from "./auth-recovery-broker";
+import { MainOwnedNetworkProbeBroker } from "./network-probe-broker";
+import { MainOwnedRemoteSessionBroker } from "./remote-session-broker";
 import { MainMiniAppBrokerClient } from "./miniapp-broker";
 import { MainOwnedMiniAppSurfaceBroker } from "./miniapp-surface-broker";
+import { MainMiniAppToolBroker } from "./miniapp-tool-broker";
 import { describeRuntimeOwnerConflict } from "./runtime-owner-conflict";
 import { DEFAULT_RUNTIME_MEMORY_MONITOR_INTERVAL_MS, DEFAULT_HEAP_SAMPLING_INTERVAL_BYTES, DEFAULT_HEAP_SAMPLING_STACK_DEPTH, isRuntimeMemorySampleMessage, isRuntimeMemoryMonitorResponse } from "./runtime-memory-monitor-contract";
 import { isRuntimeComputerUseRequiredMessage } from "./computer-use-broker";
@@ -60,6 +65,7 @@ const BOOTSTRAP_STALL_TIMEOUT_MS = 600000;
 const DEFAULT_MAX_BACKOFF_MS = 10000;
 const DEFAULT_STABLE_UPTIME_MS = 30000;
 const DEFAULT_AUTH_ROTATION_TIMEOUT_MS = 30000;
+const BUNNY_POLICY_TIMEOUT_MS = 10000;
 const DEFAULT_FLUSH_LOGS_TIMEOUT_MS = 3000;
 const DEFAULT_RUNTIME_HEALTH_TIMEOUT_MS = 45000;
 const DEFAULT_MEMORY_PRESSURE_THRESHOLD = 0.8;
@@ -69,6 +75,15 @@ const DEFAULT_PROACTIVE_RECOVERY_COOLDOWN_MS = 60000;
 const MAX_PROACTIVE_RECOVERY_COOLDOWN_MS = 10 * 60000;
 const RUNTIME_MEMORY_MONITOR_REQUEST_TIMEOUT_MS = 10000;
 const SESSION_REPORT_REQUEST_TIMEOUT_MS = 30000;
+/** Bunny feedback waits at most 120 s; the runtime stops collecting earlier and returns what it has. */
+const BUNNY_FEEDBACK_REPORT_REQUEST_TIMEOUT_MS = 120000;
+/**
+ * A feedback Workspace snapshot scans, hashes and zips up to 100k files / 1GB:
+ * 93.6k files / 710MB took 72s on an M-series Mac, and slower disks or
+ * on-access antivirus scanning multiply that. Expiry only drops the snapshot,
+ * so leave several times that headroom rather than lose minutes of work.
+ */
+const WORKSPACE_SNAPSHOT_REQUEST_TIMEOUT_MS = 10 * 60000;
 const BACKOFF_BASE_MS = 250;
 /** Consecutive runtime-init failures before the manager stops retrying. */
 const MAX_INIT_FAILURES = 3;
@@ -267,21 +282,39 @@ export class LocalRuntimeUtilityProcessManager {
         this.lastRuntimeHealthSequence = -1;
         this.consecutiveMemoryPressureSamples = 0;
         this.proactiveRecoveryAttempts = 0;
+        /** Child whose Node fetch fallback is being checked against Main's `net`. */
+        this.networkProbeChild = null;
         this.pendingAuthRotations = new Map();
         this.pendingLogFlushes = new Map();
-        this.pendingSessionReports = new Map();
+        this.pendingRuntimeReports = new Map();
         this.pendingRuntimeMemoryMonitorRequests = new Map();
         this.rendererConnectionIds = new Map();
         this.rendererGenerations = new Map();
         this.activeAppVersion = 'unknown';
+        this.pptQueries = new MainPptPreviewQueryClient();
+        this.pluginAppearance = new MainPluginAppearanceClient();
+        /** The child whose local work keeps the computer awake; its exit releases the demand. */
+        this.powerDemandChild = null;
+        /** The child whose Windows shell discovery is in flight; explains an unresponsive recycle. */
+        this.agentShellDiscoveryChild = null;
         this.miniAppBroker = new MainMiniAppBrokerClient();
+        this.miniAppToolBroker = new MainMiniAppToolBroker({
+            requestApproval: async (input) => (await this.options.requestMiniAppToolApproval?.(input)) ?? 'unavailable',
+        });
         this.revokedMiniAppGenerations = new WeakSet();
         this.routingContext = options.getRoutingContext?.();
+        this.storageCleanupBroker = new MainOwnedStorageCleanupBroker(options.storageCleanup);
         this.browserBroker = new MainOwnedBrowserBroker({
             getAdapter: () => this.activeBrowserAdapter,
             onDeliveryFailure: ({ requestId, messageType, error }) => {
                 (this.options.logger ?? noopLogger).error(`[UtilityRuntime] Browser broker ${messageType} delivery failed requestId=${requestId}: ${error}`);
             },
+            onActionFailure: ({ requestId, sessionId, action, code, detail }) => {
+                (this.options.logger ?? noopLogger).warn(`[UtilityRuntime] Browser action failed sessionId=${sessionId} action=${action} code=${code} requestId=${requestId}${detail ? `: ${detail}` : ''}`);
+            },
+        });
+        this.remoteSessionBroker = new MainOwnedRemoteSessionBroker({
+            logger: { warn: (message) => (this.options.logger ?? noopLogger).warn(message) },
         });
         this.diagnosticsBroker = new MainOwnedDiagnosticsBroker({
             getProvider: () => this.activeHostDiagnosticsProvider,
@@ -294,7 +327,13 @@ export class LocalRuntimeUtilityProcessManager {
                 return recover(rejectedAccessToken, loginEpoch);
             },
         });
+        this.networkProbeBroker = new MainOwnedNetworkProbeBroker({
+            ...(this.options.probeNetworkReachable
+                ? { probeNetworkReachable: this.options.probeNetworkReachable }
+                : {}),
+        });
         this.miniAppSurfaceBroker = new MainOwnedMiniAppSurfaceBroker({
+            ...(this.options.logger ? { logger: this.options.logger } : {}),
             open: (input) => {
                 const open = this.options.openMiniAppSurface;
                 if (!open) {
@@ -312,6 +351,15 @@ export class LocalRuntimeUtilityProcessManager {
                     });
                 }
                 return close(input);
+            },
+            sleep: (input) => {
+                const sleep = this.options.sleepMiniAppSurface;
+                if (!sleep) {
+                    throw Object.assign(new Error('Mini App surface sleep is unavailable'), {
+                        code: 'runtime_unavailable',
+                    });
+                }
+                return sleep(input);
             },
         });
         options.executionContinuity.onGap((observation) => {
@@ -362,7 +410,12 @@ export class LocalRuntimeUtilityProcessManager {
         const pid = state.child.pid;
         return typeof pid === 'number' && Number.isInteger(pid) && pid > 0 ? pid : null;
     }
-    /** True when `child` is the one the CURRENT state refers to. */
+    releasePowerDemandOf(child) {
+        if (this.powerDemandChild !== child)
+            return;
+        this.powerDemandChild = null;
+        this.notifyHost('onRuntimePowerDemand', () => this.options.onRuntimePowerDemand?.(false));
+    }
     ownsChild(child) {
         const state = this.state;
         return ((state.phase === 'starting' ||
@@ -420,6 +473,8 @@ export class LocalRuntimeUtilityProcessManager {
      * post-ready crash loop is equally immune to reconnect-driven forking.
      */
     async ensureStarted(options = {}) {
+        if (options.canStart && !options.canStart())
+            return false;
         const stopGate = this.stopPromise;
         if (stopGate) {
             await stopGate;
@@ -428,6 +483,8 @@ export class LocalRuntimeUtilityProcessManager {
         const state = this.state;
         if (state.phase === 'ready')
             return true;
+        if (options.canStart && !options.canStart())
+            return false;
         if (state.phase === 'failed')
             return false;
         if (state.phase === 'cooldown') {
@@ -471,9 +528,12 @@ export class LocalRuntimeUtilityProcessManager {
      * the other to the renderer. Main holds no reference afterwards — the
      * data plane is renderer <-> utility only.
      */
-    async connectRenderer(target) {
+    async connectRenderer(target, options) {
         const generation = this.rendererGenerations.get(target.id) ?? 0;
-        const ready = await this.ensureStarted();
+        const canStart = options?.canStart;
+        if (canStart && !canStart())
+            return false;
+        const ready = await this.ensureStarted(canStart ? { canStart } : undefined);
         const state = this.state;
         if (!ready ||
             state.phase !== 'ready' ||
@@ -531,16 +591,100 @@ export class LocalRuntimeUtilityProcessManager {
             return false;
         }
     }
+    async proposePptEdits(input, signal) {
+        return this.pptQueries.proposeEdits(await this.readyApplicationTarget(), input, signal);
+    }
+    async listPptArtifacts(sessionId) {
+        return this.pptQueries.listArtifacts(await this.readyApplicationTarget(), sessionId);
+    }
+    /** Plugin appearance of the ready runtime; see `requestUtilityAppearanceList`. */
+    async requestAppearanceList(signal) {
+        return this.pluginAppearance.list(await this.readyApplicationTarget(), signal);
+    }
     /** Main-owned UI request over the utility control plane. */
     async requestMiniApp(method, pluginId, signal) {
+        return this.miniAppBroker.request(await this.readyApplicationTarget(), method, pluginId, signal);
+    }
+    /** Plugin-detail permission switch; resolves with the stored list. */
+    async setMiniAppPermission(input) {
+        return this.miniAppBroker.setPermission(await this.readyApplicationTarget(), input);
+    }
+    /** One Mini App checklist, stored in one write; resolves with the stored list. */
+    async submitMiniAppPermissions(input) {
+        return this.miniAppBroker.submitPermissions(await this.readyApplicationTarget(), input);
+    }
+    /** Plugin-detail start-with-app switch; resolves with the stored state. */
+    async setMiniAppAutostart(input) {
+        return this.miniAppBroker.setAutostart(await this.readyApplicationTarget(), input);
+    }
+    /**
+     * Main's Mini App tab report. Describes in-memory runtime state only, so it never waits for
+     * or starts a runtime: skipped unless ready; the full snapshot is resent on every ready.
+     */
+    async reportMiniAppAttention(snapshot) {
+        if (this.state.phase !== 'ready')
+            return;
+        await this.miniAppBroker.reportAttention(await this.readyApplicationTarget(), snapshot);
+    }
+    /** Page-path Agent run; `input.caller` was resolved by Main from the sending tab. */
+    async runMiniAppAgent(input, options) {
+        return this.miniAppBroker.runAgent(await this.readyApplicationTarget(), input, options);
+    }
+    /** Page-path permission decision; `input.caller` was resolved by Main from the sending tab. */
+    async replyMiniAppAgent(input) {
+        return this.miniAppBroker.replyAgent(await this.readyApplicationTarget(), input);
+    }
+    /** Page-path side-panel check; `input.caller` was resolved by Main from the sending tab. */
+    async openMiniAppAgent(input, options) {
+        return this.miniAppBroker.openAgent(await this.readyApplicationTarget(), input, options);
+    }
+    /** Page-path model catalog; `input.caller` was resolved by Main from the sending tab. */
+    async modelsMiniAppAgent(input) {
+        return this.miniAppBroker.modelsAgent(await this.readyApplicationTarget(), input);
+    }
+    async agentsMiniAppAgent(input) {
+        return this.miniAppBroker.agentsAgent(await this.readyApplicationTarget(), input);
+    }
+    /** Page-path session creation without a turn. */
+    async createMiniAppAgent(input, options) {
+        return this.miniAppBroker.createAgent(await this.readyApplicationTarget(), input, options);
+    }
+    /** Host-reported side panel change for a Mini App session; no tab caller. */
+    async reportMiniAppAgentPanel(method, input) {
+        // A panel report describes in-memory runtime state. `panelOpened` follows a successful
+        // `open`, so the runtime is up; `panelClosed` must not start a runtime that is not
+        // running, since a stopped runtime has nothing left to forget.
+        if (method === 'agent.panelClosed' && this.state.phase !== 'ready')
+            return;
+        return this.miniAppBroker.reportAgentPanel(await this.readyApplicationTarget(), method, input);
+    }
+    /** Page-path observer; no deadline, ends on cancel or when the runtime ends it. */
+    async observeMiniAppAgent(input, options) {
+        return this.miniAppBroker.observeAgent(await this.readyApplicationTarget(), input, options);
+    }
+    async listMiniAppAgentSessions(input, options) {
+        return this.miniAppBroker.listAgentSessions(await this.readyApplicationTarget(), input, options);
+    }
+    async getMiniAppAgentSession(input, options) {
+        return this.miniAppBroker.getAgentSession(await this.readyApplicationTarget(), input, options);
+    }
+    /** Page-path questionnaire answer; the continuation turn is followed like `runMiniAppAgent`. */
+    async answerMiniAppAgent(input, options) {
+        return this.miniAppBroker.answerAgent(await this.readyApplicationTarget(), input, options);
+    }
+    /** Page-path `tool.request`; `pluginId` was resolved by Main from the sending tab. */
+    async requestMiniAppTools(input) {
+        return this.miniAppToolBroker.requestFromPage(await this.readyApplicationTarget(), input);
+    }
+    async readyApplicationTarget() {
         const ready = await this.ensureStarted();
         const state = this.state;
         if (!ready || state.phase !== 'ready') {
-            throw Object.assign(new Error('Mini App runtime is unavailable'), {
+            throw Object.assign(new Error('Local runtime is unavailable'), {
                 code: 'runtime_unavailable',
             });
         }
-        return this.miniAppBroker.request(state.child, method, pluginId, signal);
+        return state.child;
     }
     disconnectRenderer(rendererId) {
         this.rendererGenerations.set(rendererId, (this.rendererGenerations.get(rendererId) ?? 0) + 1);
@@ -637,6 +781,17 @@ export class LocalRuntimeUtilityProcessManager {
             (this.options.logger ?? noopLogger).warn('[UtilityRuntime] Context Usage preference post failed');
         }
     }
+    setLocale(locale) {
+        const state = this.state;
+        if (state.phase !== 'starting' && state.phase !== 'ready')
+            return;
+        try {
+            state.child.postMessage({ type: 'runtime-locale', locale });
+        }
+        catch {
+            (this.options.logger ?? noopLogger).warn('[UtilityRuntime] locale update post failed');
+        }
+    }
     setRunawayGuardConfig(config) {
         const state = this.state;
         if (state.phase !== 'starting' && state.phase !== 'ready')
@@ -646,6 +801,91 @@ export class LocalRuntimeUtilityProcessManager {
         }
         catch {
             (this.options.logger ?? noopLogger).warn('[UtilityRuntime] Runaway Guard config post failed');
+        }
+    }
+    setAccountHoldPolicy(policy) {
+        const state = this.state;
+        if (state.phase !== 'starting' && state.phase !== 'ready')
+            return;
+        try {
+            state.child.postMessage({ type: 'runtime-account-hold-policy', policy });
+        }
+        catch {
+            (this.options.logger ?? noopLogger).warn('[UtilityRuntime] Account hold policy post failed');
+        }
+    }
+    setBunnyPolicy(policy) {
+        const state = this.state;
+        if (state.phase !== 'starting' && state.phase !== 'ready')
+            return Promise.resolve(false);
+        this.settleBunnyPolicy(false);
+        const requestId = randomUUID();
+        const message = { type: 'runtime-bunny-policy', requestId, policy };
+        if (state.phase === 'starting') {
+            // The child can queue this update while it starts. The window retries when it is ready.
+            try {
+                state.child.postMessage(message);
+            }
+            catch {
+                (this.options.logger ?? noopLogger).warn('[UtilityRuntime] Bunny policy post failed');
+            }
+            return Promise.resolve(false);
+        }
+        return new Promise((resolve) => {
+            this.pendingBunnyPolicy = {
+                requestId,
+                child: state.child,
+                resolve,
+                timeout: setTimeout(() => this.settleBunnyPolicy(false), BUNNY_POLICY_TIMEOUT_MS),
+            };
+            try {
+                state.child.postMessage(message);
+            }
+            catch {
+                this.settleBunnyPolicy(false);
+            }
+        });
+    }
+    settleBunnyPolicy(applied) {
+        const pending = this.pendingBunnyPolicy;
+        if (!pending)
+            return;
+        clearTimeout(pending.timeout);
+        this.pendingBunnyPolicy = undefined;
+        pending.resolve(applied);
+    }
+    setPromptSuggestionPolicy(policy) {
+        const state = this.state;
+        if (state.phase !== 'starting' && state.phase !== 'ready')
+            return;
+        try {
+            state.child.postMessage({ type: 'runtime-prompt-suggestion-policy', policy });
+        }
+        catch {
+            (this.options.logger ?? noopLogger).warn('[UtilityRuntime] Prompt suggestion policy post failed');
+        }
+    }
+    setAdvisorPolicy(policy) {
+        const state = this.state;
+        if (state.phase !== 'starting' && state.phase !== 'ready')
+            return;
+        try {
+            state.child.postMessage({ type: 'runtime-advisor-policy', policy });
+        }
+        catch {
+            (this.options.logger ?? noopLogger).warn('[UtilityRuntime] Advisor policy post failed');
+        }
+    }
+    /** Tells the live utility that Chromium's Network Service process exited. */
+    notifyNetworkServiceGone() {
+        const state = this.state;
+        if (state.phase !== 'starting' && state.phase !== 'ready')
+            return;
+        try {
+            state.child.postMessage({ type: 'runtime-network-service-gone' });
+        }
+        catch {
+            (this.options.logger ?? noopLogger).warn('[UtilityRuntime] Network service gone post failed');
         }
     }
     setToolResultCompactionConfig(config) {
@@ -660,6 +900,17 @@ export class LocalRuntimeUtilityProcessManager {
         }
         catch {
             (this.options.logger ?? noopLogger).warn('[UtilityRuntime] ToolResult compaction config post failed');
+        }
+    }
+    setBunnyContextConfig(config) {
+        const state = this.state;
+        if (state.phase !== 'starting' && state.phase !== 'ready')
+            return;
+        try {
+            state.child.postMessage({ type: 'runtime-bunny-context-config', config });
+        }
+        catch {
+            (this.options.logger ?? noopLogger).warn('[UtilityRuntime] Bunny context config post failed');
         }
     }
     setCollectionPolicy(policy) {
@@ -723,54 +974,75 @@ export class LocalRuntimeUtilityProcessManager {
             }
         });
     }
-    collectSessionReport(sessionId) {
-        const state = this.state;
-        if (state.phase !== 'ready') {
-            return Promise.reject(new Error('session_report_runtime_unavailable'));
-        }
-        const requestId = randomUUID();
-        const message = {
+    collectSessionReport(sessionId, scope) {
+        return this.requestRuntimeReport((requestId) => ({
             type: 'runtime-session-report-request',
             requestId,
             sessionId,
-        };
+            ...(scope ? { scope } : {}),
+        }), 'session_report', scope === 'bunny'
+            ? BUNNY_FEEDBACK_REPORT_REQUEST_TIMEOUT_MS
+            : SESSION_REPORT_REQUEST_TIMEOUT_MS);
+    }
+    captureWorkspaceSnapshot(sessionId, outputDir) {
+        return this.requestRuntimeReport((requestId) => ({
+            type: 'runtime-workspace-snapshot-request',
+            requestId,
+            sessionId,
+            outputDir,
+        }), 'workspace_snapshot', WORKSPACE_SNAPSHOT_REQUEST_TIMEOUT_MS);
+    }
+    /** Errors are `<errorPrefix>_runtime_unavailable|_request_timeout|_request_failed|_runtime_stopped`. */
+    requestRuntimeReport(buildMessage, errorPrefix, timeoutMs) {
+        const state = this.state;
+        if (state.phase !== 'ready') {
+            return Promise.reject(new Error(`${errorPrefix}_runtime_unavailable`));
+        }
+        const requestId = randomUUID();
         return new Promise((resolve, reject) => {
             const timeout = setTimeout(() => {
-                this.rejectSessionReport(requestId, new Error('session_report_request_timeout'));
-            }, SESSION_REPORT_REQUEST_TIMEOUT_MS);
-            this.pendingSessionReports.set(requestId, { child: state.child, resolve, reject, timeout });
+                this.rejectRuntimeReport(requestId, new Error(`${errorPrefix}_request_timeout`));
+            }, timeoutMs);
+            this.pendingRuntimeReports.set(requestId, {
+                child: state.child,
+                resolve,
+                reject,
+                timeout,
+                stoppedMessage: `${errorPrefix}_runtime_stopped`,
+            });
             try {
-                state.child.postMessage(message);
+                state.child.postMessage(buildMessage(requestId));
             }
             catch {
-                this.rejectSessionReport(requestId, new Error('session_report_request_failed'));
+                this.rejectRuntimeReport(requestId, new Error(`${errorPrefix}_request_failed`));
             }
         });
     }
-    settleSessionReport(response, child) {
-        const pending = this.pendingSessionReports.get(response.requestId);
+    settleRuntimeReport(response, child) {
+        const pending = this.pendingRuntimeReports.get(response.requestId);
         if (!pending || pending.child !== child)
             return;
         clearTimeout(pending.timeout);
-        this.pendingSessionReports.delete(response.requestId);
-        if (response.type === 'runtime-session-report-error') {
+        this.pendingRuntimeReports.delete(response.requestId);
+        if ('message' in response) {
             pending.reject(new Error(response.message));
             return;
         }
-        pending.resolve(response.report);
+        pending.resolve('report' in response ? response.report : response.snapshot);
     }
-    rejectSessionReport(requestId, error) {
-        const pending = this.pendingSessionReports.get(requestId);
+    rejectRuntimeReport(requestId, error) {
+        const pending = this.pendingRuntimeReports.get(requestId);
         if (!pending)
             return;
         clearTimeout(pending.timeout);
-        this.pendingSessionReports.delete(requestId);
+        this.pendingRuntimeReports.delete(requestId);
         pending.reject(error);
     }
-    rejectSessionReportsForChild(child, message) {
-        for (const [requestId, pending] of this.pendingSessionReports) {
-            if (pending.child === child)
-                this.rejectSessionReport(requestId, new Error(message));
+    rejectRuntimeReportsForChild(child) {
+        for (const [requestId, pending] of this.pendingRuntimeReports) {
+            if (pending.child === child) {
+                this.rejectRuntimeReport(requestId, new Error(pending.stoppedMessage));
+            }
         }
     }
     async configureRuntimeMemoryMonitoring(enabled, intervalMs = DEFAULT_RUNTIME_MEMORY_MONITOR_INTERVAL_MS) {
@@ -911,8 +1183,23 @@ export class LocalRuntimeUtilityProcessManager {
         return this.stopPromise;
     }
     async doStop() {
+        const startedAtMs = Date.now();
+        const runtimePid = this.getProcessId();
         try {
-            return await this.performStop();
+            const result = await this.performStop();
+            try {
+                (this.options.logger ?? noopLogger).info(`[UtilityRuntime] stop completed ${JSON.stringify({
+                    ts_ms: Date.now(),
+                    runtime_pid: runtimePid,
+                    remaining_runtime_pid: this.getProcessId(),
+                    duration_ms: Date.now() - startedAtMs,
+                    ...result,
+                })}`);
+            }
+            catch {
+                // Diagnostics must not change the stop result or lifecycle cleanup.
+            }
+            return result;
         }
         finally {
             // A deliberate stop ends the supervision session: exits separated by
@@ -953,14 +1240,17 @@ export class LocalRuntimeUtilityProcessManager {
             }
             if (state.phase === 'stopped' || state.phase === 'failed')
                 return { status: 'exited' };
-            break; // ready
+            break;
         }
         const state = this.state;
         if (state.phase !== 'ready')
             return { status: 'exited' };
         const child = state.child;
         this.state = { phase: 'stopping', child, startupToken: state.startupToken };
+        if (this.pendingBunnyPolicy?.child === child)
+            this.settleBunnyPolicy(false);
         this.releaseChildCapabilities(child);
+        this.notifyHost('onRuntimeStopped', () => this.options.onRuntimeStopped?.());
         const graceMs = this.options.drainGraceMs ?? DEFAULT_DRAIN_GRACE_MS;
         const logger = this.options.logger ?? noopLogger;
         const exited = new Promise((resolve) => {
@@ -1037,8 +1327,13 @@ export class LocalRuntimeUtilityProcessManager {
     quarantineChild(child, startupToken, options) {
         const logger = this.options.logger ?? noopLogger;
         this.rejectAuthRotationsForChild(child, 'utility stopped before auth rotation completed');
+        if (this.pendingBunnyPolicy?.child === child)
+            this.settleBunnyPolicy(false);
         this.settleLogFlushesForChild(child);
         this.releaseChildCapabilities(child);
+        // A killed child whose exit is never confirmed must not keep the computer
+        // awake; quarantined children can no longer raise demand.
+        this.releasePowerDemandOf(child);
         const actualExit = new Promise((resolve) => {
             child.once('exit', () => resolve());
         });
@@ -1113,6 +1408,10 @@ export class LocalRuntimeUtilityProcessManager {
         this.state = { phase: 'stopped' };
         if (quarantine.afterExit !== 'restart' || !quarantine.recoveryReasonCode)
             return;
+        if (quarantine.recoveryReasonCode === 'network_service_lost') {
+            this.scheduleRestart(false);
+            return;
+        }
         this.scheduleProactiveRestart(quarantine.startupToken, quarantine.recoveryReasonCode);
     }
     /**
@@ -1156,13 +1455,25 @@ export class LocalRuntimeUtilityProcessManager {
         this.incidentOpen = true;
         this.initFailureCount = 0;
     }
-    /** Closes the incident window (recovered / interrupted). */
     closeIncident() {
         this.incidentOpen = false;
     }
     async launch(ready, settle) {
         const logger = this.options.logger ?? noopLogger;
         const startupToken = randomUUID();
+        if (this.options.beforeLaunch) {
+            let gate;
+            try {
+                gate = await this.options.beforeLaunch();
+            }
+            catch {
+                gate = { ok: true };
+            }
+            if (!gate.ok) {
+                this.failLaunch(ready, settle, startupToken, gate.message, 'env_prepare_failed');
+                return;
+            }
+        }
         const launchStartedAt = Date.now();
         this.cancelScheduledRestart();
         const preparationTimeoutMs = this.options.bootstrapTimeoutMs ?? DEFAULT_BOOTSTRAP_TIMEOUT_MS;
@@ -1341,14 +1652,21 @@ export class LocalRuntimeUtilityProcessManager {
                 const startupExecutionPolicy = this.options.getStartupExecutionPolicy?.();
                 const miniAppSurfaceEnabled = this.isMiniAppSurfaceEnabled();
                 const runawayGuardConfig = this.options.getRunawayGuardConfig?.();
+                const accountHoldPolicy = this.options.getAccountHoldPolicy?.();
+                const promptSuggestionPolicy = this.options.getPromptSuggestionPolicy?.();
+                const advisorPolicy = this.options.getAdvisorPolicy?.();
+                const bunnyPolicy = this.options.getBunnyPolicy?.();
                 const toolResultCompactionConfig = this.options.getToolResultCompactionConfig?.();
+                const bunnyContextConfig = this.options.getBunnyContextConfig?.();
                 const collectionPolicy = this.options.getCollectionPolicy?.();
                 const promptConfigKey = this.options.getPromptConfigKey?.();
+                const locale = this.options.getLocale?.();
                 const init = {
                     type: 'runtime-init',
                     dataDir,
                     runtimeStartupToken: startupToken,
                     appVersion: this.activeAppVersion,
+                    ...(locale ? { locale } : {}),
                     ...(startupExecutionPolicy ? { startupExecutionPolicy } : {}),
                     hostCapabilities: {
                         browser: Boolean(this.activeBrowserAdapter),
@@ -1359,19 +1677,26 @@ export class LocalRuntimeUtilityProcessManager {
                     ...(promptConfigKey ? { promptConfigKey: [...promptConfigKey] } : {}),
                     contextWindowUsageEnabled: this.options.getContextWindowUsageEnabled?.() === true,
                     ...(runawayGuardConfig ? { runawayGuardConfig } : {}),
+                    ...(accountHoldPolicy ? { accountHoldPolicy } : {}),
+                    ...(promptSuggestionPolicy ? { promptSuggestionPolicy } : {}),
+                    ...(advisorPolicy ? { advisorPolicy } : {}),
+                    ...(bunnyPolicy ? { bunnyPolicy } : {}),
                     ...(toolResultCompactionConfig &&
-                        (toolResultCompactionConfig.enabled !== undefined ||
-                            toolResultCompactionConfig.maxInlineBytes !== undefined ||
+                        (toolResultCompactionConfig.maxInlineBytes !== undefined ||
                             toolResultCompactionConfig.mcpDetailsMaxInlineBytes !== undefined ||
-                            toolResultCompactionConfig.watermarkBytes !== undefined ||
-                            toolResultCompactionConfig.minSavingsBytes !== undefined ||
-                            toolResultCompactionConfig.minCandidateBytes !== undefined ||
-                            toolResultCompactionConfig.keepRecentRounds !== undefined)
+                            toolResultCompactionConfig.checkpointSharedPrefix !== undefined)
                         ? { toolResultCompactionConfig }
+                        : {}),
+                    ...(bunnyContextConfig &&
+                        Object.values(bunnyContextConfig).some((value) => value !== undefined)
+                        ? { bunnyContextConfig }
                         : {}),
                     ...(collectionPolicy ? { collectionPolicy } : {}),
                     ...(this.routingContext ? { routingContext: this.routingContext } : {}),
                     ...(evalCapture ? { evalCapture } : {}),
+                    ...(this.options.getWorkspaceEvalTurnCaptures?.()
+                        ? { workspaceEvalTurnCaptures: true }
+                        : {}),
                 };
                 const computerChannel = this.options.getComputerUseChannel?.();
                 if (computerChannel) {
@@ -1408,7 +1733,9 @@ export class LocalRuntimeUtilityProcessManager {
             if ((state.phase !== 'starting' && state.phase !== 'ready') || state.child !== child) {
                 return;
             }
-            if (handleWordEditorBrokerMessage(child, raw) || handleExcelEditorBrokerMessage(child, raw))
+            if (handlePptPreviewBrokerMessage(child, raw, this.options.resolveDataDir()))
+                return;
+            if (this.storageCleanupBroker.handleMessage(child, raw))
                 return;
             if (this.browserBroker.handleMessage(child, raw))
                 return;
@@ -1420,9 +1747,19 @@ export class LocalRuntimeUtilityProcessManager {
             }
             if (this.authRecoveryBroker.handleMessage(child, raw))
                 return;
+            if (this.networkProbeBroker.handleMessage(child, raw))
+                return;
+            if (this.remoteSessionBroker.handleMessage(child, raw))
+                return;
             if (this.miniAppSurfaceBroker.handleMessage(child, raw))
                 return;
+            if (this.miniAppToolBroker.handleMessage(child, raw))
+                return;
             if (this.miniAppBroker.handleMessage(child, raw))
+                return;
+            if (this.pptQueries.handleMessage(child, raw))
+                return;
+            if (this.pluginAppearance.handleMessage(child, raw))
                 return;
             if (isRuntimeMemorySampleMessage(raw)) {
                 this.notifyHost('onRuntimeMemorySample', () => this.options.onRuntimeMemorySample?.({
@@ -1441,12 +1778,20 @@ export class LocalRuntimeUtilityProcessManager {
             if (!isUtilityStatusMessage(raw))
                 return;
             if (raw.type === 'runtime-session-report-result' ||
-                raw.type === 'runtime-session-report-error') {
-                this.settleSessionReport(raw, child);
+                raw.type === 'runtime-session-report-error' ||
+                raw.type === 'runtime-workspace-snapshot-result' ||
+                raw.type === 'runtime-workspace-snapshot-error') {
+                this.settleRuntimeReport(raw, child);
                 return;
             }
             if (raw.type === 'runtime-auth-context-applied') {
                 this.completeAuthRotation(raw.requestId, child);
+                return;
+            }
+            if (raw.type === 'runtime-bunny-policy-applied') {
+                const pending = this.pendingBunnyPolicy;
+                if (pending?.child === child && pending.requestId === raw.requestId)
+                    this.settleBunnyPolicy(true);
                 return;
             }
             if (raw.type === 'runtime-logs-flushed') {
@@ -1467,6 +1812,33 @@ export class LocalRuntimeUtilityProcessManager {
             }
             if (raw.type === 'runtime-workspace-indexing-observation') {
                 this.notifyHost('onWorkspaceIndexingObservation', () => this.options.onWorkspaceIndexingObservation?.(raw));
+                return;
+            }
+            if (raw.type === 'runtime-miniapp-creation-observation') {
+                this.notifyHost('onMiniAppCreationObservation', () => this.options.onMiniAppCreationObservation?.(raw));
+                return;
+            }
+            if (raw.type === 'runtime-miniapp-permissions-changed') {
+                this.notifyHost('onMiniAppPermissionsChanged', () => this.options.onMiniAppPermissionsChanged?.(raw));
+                return;
+            }
+            if (raw.type === 'runtime-network-fallback-unhealthy') {
+                this.handleNetworkFallbackUnhealthy(child, startupToken, raw.origin);
+                return;
+            }
+            if (raw.type === 'runtime-dev-reload-ready') {
+                if (state.phase === 'ready') {
+                    this.notifyHost('onDevReloadReady', () => this.options.onDevReloadReady?.());
+                }
+                return;
+            }
+            if (raw.type === 'runtime-agent-shell-discovery') {
+                this.agentShellDiscoveryChild = raw.active ? child : null;
+                return;
+            }
+            if (raw.type === 'runtime-power-demand') {
+                this.powerDemandChild = raw.active ? child : null;
+                this.notifyHost('onRuntimePowerDemand', () => this.options.onRuntimePowerDemand?.(raw.active));
                 return;
             }
             if (raw.type === 'runtime-database-migration') {
@@ -1553,6 +1925,11 @@ export class LocalRuntimeUtilityProcessManager {
             }
         });
         child.on('exit', (code) => {
+            // Ahead of the ownership check: a crashed or discarded child cannot report
+            // its own demand ending, and only the child that raised it may release it.
+            this.releasePowerDemandOf(child);
+            if (this.agentShellDiscoveryChild === child)
+                this.agentShellDiscoveryChild = null;
             // A discarded child (init failure, replaced handle) must not touch
             // the state machine of whatever is running now.
             if (!this.ownsChild(child))
@@ -1561,6 +1938,8 @@ export class LocalRuntimeUtilityProcessManager {
             this.clearRuntimeHealthWatchdog(child);
             this.releaseChildCapabilities(child);
             this.rejectAuthRotationsForChild(child, 'utility exited before auth rotation completed');
+            if (this.pendingBunnyPolicy?.child === child)
+                this.settleBunnyPolicy(false);
             this.settleLogFlushesForChild(child);
             // Snapshot BEFORE any mutation: the prior phase decides the branch and
             // (for 'ready') carries the per-child readyAt the stability check needs.
@@ -1867,15 +2246,53 @@ export class LocalRuntimeUtilityProcessManager {
             return;
         this.requestRuntimeRecovery(child, startupToken, 'memory_pressure', `heap usage ${Math.round(ratio * 100)}% exceeded ${Math.round(threshold * 100)}% threshold`);
     }
+    /**
+     * The utility's Node fetch fallback keeps failing after a Network Service
+     * restart. Refork onto Electron `net` once Main's own `net` can reach the
+     * origin; while Main cannot either the machine is offline and a refork
+     * would only interrupt work, so wait for the utility's next report.
+     */
+    handleNetworkFallbackUnhealthy(child, startupToken, origin) {
+        const state = this.state;
+        if (state.phase !== 'ready' || state.child !== child)
+            return;
+        if (this.networkProbeChild === child)
+            return;
+        const logger = this.options.logger ?? noopLogger;
+        const probe = this.options.probeNetworkReachable;
+        if (!probe) {
+            this.requestRuntimeRecovery(child, startupToken, 'network_service_lost', 'runtime fetch fallback keeps failing after network service restart');
+            return;
+        }
+        this.networkProbeChild = child;
+        void Promise.resolve()
+            .then(() => probe(origin))
+            .catch(() => false)
+            .then((reachable) => {
+            if (this.networkProbeChild === child)
+                this.networkProbeChild = null;
+            if (!reachable) {
+                logger.warn('[UtilityRuntime] runtime fetch fallback failing but Main net cannot reach the origin either; keeping utility');
+                return;
+            }
+            this.requestRuntimeRecovery(child, startupToken, 'network_service_lost', 'runtime fetch fallback keeps failing while Main net reaches the origin');
+        });
+    }
     requestRuntimeRecovery(child, startupToken, reasonCode, detail) {
         const state = this.state;
         if (state.phase !== 'ready' || state.child !== child)
             return;
         const logger = this.options.logger ?? noopLogger;
+        // Only a stall of this exact generation counts: a later child has not run discovery yet.
+        const cause = reasonCode === 'runtime_unresponsive' && this.agentShellDiscoveryChild === child
+            ? 'agent_shell_discovery_stalled'
+            : undefined;
+        if (this.agentShellDiscoveryChild === child)
+            this.agentShellDiscoveryChild = null;
         // Native surfaces are grants from this exact Utility generation. Revoke
         // them before publishing recovery or starting any replacement work.
         this.revokeMiniAppGeneration(child);
-        logger.error(`[UtilityRuntime] ${detail}; recycling utility process`);
+        logger.error(`[UtilityRuntime] ${detail}${cause ? ' during agent shell discovery' : ''}; recycling utility process`);
         this.clearRuntimeHealthWatchdog(child);
         this.openIncident();
         this.notifyLifecycle({
@@ -1883,13 +2300,17 @@ export class LocalRuntimeUtilityProcessManager {
             attemptId: startupToken,
             reasonCode,
         });
-        this.notifyHost('onRuntimeLost', () => this.options.onRuntimeLost?.({ code: 1, reasonCode }));
+        this.notifyHost('onRuntimeLost', () => this.options.onRuntimeLost?.({ code: 1, reasonCode, ...(cause ? { cause } : {}) }));
         const stableUptimeMs = this.options.stableUptimeMs ?? DEFAULT_STABLE_UPTIME_MS;
         if (Date.now() - state.readyAt >= stableUptimeMs) {
             this.restartAttempts = 0;
             this.crashLoopReforks = 0;
         }
-        this.proactiveRecoveryAttempts += 1;
+        // A Network Service restart is external and one refork fixes it, so it
+        // neither spends nor waits for the budget that guards self-inflicted
+        // recycles (memory pressure, unresponsive, OOM).
+        if (reasonCode !== 'network_service_lost')
+            this.proactiveRecoveryAttempts += 1;
         this.quarantineChild(child, startupToken, {
             afterExit: 'restart',
             terminalFailure: null,
@@ -1947,12 +2368,17 @@ export class LocalRuntimeUtilityProcessManager {
     releaseChildCapabilities(child) {
         this.revokeMiniAppGeneration(child);
         this.clearRuntimeHealthWatchdog(child);
-        this.rejectSessionReportsForChild(child, 'session_report_runtime_stopped');
+        this.rejectRuntimeReportsForChild(child);
         this.rejectRuntimeMemoryMonitorRequestsForChild(child, 'utility stopped before memory monitor request completed');
+        this.storageCleanupBroker.releaseTarget(child);
         this.browserBroker.releaseTarget(child);
         this.diagnosticsBroker.releaseTarget(child);
+        this.remoteSessionBroker.releaseTarget(child);
         this.miniAppSurfaceBroker.releaseTarget(child);
+        this.miniAppToolBroker.releaseTarget(child);
         this.miniAppBroker.releaseTarget(child);
+        this.pptQueries.releaseTarget(child);
+        this.pluginAppearance.releaseTarget(child);
         this.activeBrowserAdapter = undefined;
         this.activeHostDiagnosticsProvider = undefined;
         this.activeAppVersion = 'unknown';

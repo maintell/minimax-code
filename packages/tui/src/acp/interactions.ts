@@ -42,8 +42,17 @@ interface TuiAcpRuntimeInteraction {
 class RuntimeInteractionTerminated extends Error {}
 
 export interface RunTuiAcpInteractionsOptions {
+  /**
+   * The one Runtime whose event stream this loop consumes. Replies go back to this Runtime, the
+   * one that asked, even after another Runtime has replaced it.
+   */
   readonly runtime: TuiAcpRuntime;
   readonly connection: acp.AgentConnection;
+  /**
+   * Ends this loop without closing the connection, for example when a region switch replaced
+   * the Runtime. The loop then cancels its own pending interactions and projections.
+   */
+  readonly signal?: AbortSignal;
   readonly resolveSession: (runtimeSessionId: string) => ResolvedInteractionSession | undefined;
   readonly clientCapabilities: () => acp.ClientCapabilities;
   readonly onRuntimeEvent?: (event: TuiRuntimeEvent) => void;
@@ -71,9 +80,12 @@ export async function runTuiAcpInteractions(options: RunTuiAcpInteractionsOption
     options.projectionTimeoutMs ?? 5_000,
   );
   const interactions = createInteractionScheduler(options.connection);
+  const signal = options.signal
+    ? AbortSignal.any([options.connection.signal, options.signal])
+    : options.connection.signal;
   try {
-    for await (const event of options.runtime.watchEvents(options.connection.signal)) {
-      if (options.connection.signal.aborted) return;
+    for await (const event of options.runtime.watchEvents(signal)) {
+      if (signal.aborted) return;
       try {
         options.onRuntimeEvent?.(event);
       } catch {
@@ -667,55 +679,81 @@ async function answerSimpleQuestionnaireWithPermission(
   requestSignal: AbortSignal,
   isCurrent: () => boolean,
 ): Promise<boolean> {
-  const [step, ...remainingSteps] = request.steps;
-  if (!step || isMultiple(step) || step.allowOther || !step.options?.length) {
+  if (
+    request.steps.length === 0 ||
+    request.steps.some((step) => isMultiple(step) || !step.options?.length)
+  ) {
     return false;
   }
-  const prefix = `questionnaire:${request.id}:`;
+  const singleStep = request.steps.length === 1;
+  const answers: TuiQuestionnaireReplyAnswer[] = [];
   try {
-    const response = await options.connection.client.request<
-      acp.RequestPermissionResponse,
-      acp.RequestPermissionRequest
-    >(
-      acp.methods.client.session.requestPermission,
-      {
+    for (const step of request.steps) {
+      const selectedId = await promptQuestionnaireStepWithPermission(
+        options,
         sessionId,
-        toolCall: {
-          toolCallId: request.id,
-          title: step.question,
-          kind: 'other',
-          status: 'pending',
-        },
-        options: [
-          ...step.options.map((option) => ({
-            optionId: `${prefix}${option.id}`,
-            name: option.label,
-            kind: 'allow_once' as const,
-          })),
-          {
-            optionId: `${prefix}cancel`,
-            name: 'Cancel',
-            kind: 'reject_once' as const,
-          },
-        ],
-      },
-      { cancellationSignal: requestSignal },
-    );
-    if (response.outcome.outcome !== 'selected') return false;
-    const selectedId = response.outcome.optionId.startsWith(prefix)
-      ? response.outcome.optionId.slice(prefix.length)
-      : undefined;
-    if (!selectedId || selectedId === 'cancel') return false;
-    const selected = step.options.some((option) => option.id === selectedId);
-    if (!selected) return false;
-    if (!isCurrent()) return false;
-    return await options.runtime.replyQuestionnaire(agentName, request.id, [
-      { stepId: step.id, selectedOptionIds: [selectedId] },
-      ...remainingSteps.map((remaining) => ({ stepId: remaining.id, skipped: true as const })),
-    ]);
+        request.id,
+        step,
+        singleStep,
+        requestSignal,
+      );
+      if (!selectedId || !isCurrent()) return false;
+      answers.push({ stepId: step.id, selectedOptionIds: [selectedId] });
+    }
+    return await options.runtime.replyQuestionnaire(agentName, request.id, answers);
   } catch {
     return false;
   }
+}
+
+async function promptQuestionnaireStepWithPermission(
+  options: RunTuiAcpInteractionsOptions,
+  sessionId: string,
+  requestId: string,
+  step: TuiQuestionnaireStep,
+  singleStep: boolean,
+  requestSignal: AbortSignal,
+): Promise<string | undefined> {
+  const stepOptions = step.options ?? [];
+  const prefix = singleStep
+    ? `questionnaire:${requestId}:`
+    : `questionnaire:${requestId}:${step.id}:`;
+  const toolCallId = singleStep ? requestId : `${requestId}:${step.id}`;
+  const cancelLabel = step.allowOther ? 'Reply in chat instead' : 'Cancel';
+  const response = await options.connection.client.request<
+    acp.RequestPermissionResponse,
+    acp.RequestPermissionRequest
+  >(
+    acp.methods.client.session.requestPermission,
+    {
+      sessionId,
+      toolCall: {
+        toolCallId,
+        title: step.question,
+        kind: 'other',
+        status: 'pending',
+      },
+      options: [
+        ...stepOptions.map((option) => ({
+          optionId: `${prefix}${option.id}`,
+          name: option.label,
+          kind: 'allow_once' as const,
+        })),
+        {
+          optionId: `${prefix}cancel`,
+          name: cancelLabel,
+          kind: 'reject_once' as const,
+        },
+      ],
+    },
+    { cancellationSignal: requestSignal },
+  );
+  if (response.outcome.outcome !== 'selected') return undefined;
+  const selectedId = response.outcome.optionId.startsWith(prefix)
+    ? response.outcome.optionId.slice(prefix.length)
+    : undefined;
+  if (!selectedId || selectedId === 'cancel') return undefined;
+  return stepOptions.some((option) => option.id === selectedId) ? selectedId : undefined;
 }
 
 function questionnaireElicitation(

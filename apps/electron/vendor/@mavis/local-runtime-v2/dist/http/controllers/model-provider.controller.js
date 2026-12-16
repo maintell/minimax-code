@@ -1,7 +1,8 @@
 import { LocalModelProviderError, readPersistedLocalModelThinkingSelection, } from '../../service/model-system/index.js';
+import { advisorViewToInput } from '../../application/session/model-provider-advisor.js';
 import { AppError } from '../errors.js';
 import { ModelProviderControllerBase } from '../generated/model-provider-controller-base.gen.js';
-import { toByokPresetModelInput, toCandidateView, toModelInfo, toModelInputView, toModelStatus, toProviderInfo, } from './model-provider-mappers.js';
+import { toApiKeyInfo, toApiKeyProbe, toByokPresetModelInput, toCandidateView, toDiscoveredModel, toModelInfo, toModelInputView, toModelStatus, toProviderInfo, } from './model-provider-mappers.js';
 export class ModelProviderController extends ModelProviderControllerBase {
     facade;
     constructor(facade) {
@@ -9,11 +10,24 @@ export class ModelProviderController extends ModelProviderControllerBase {
         this.facade = facade;
     }
     listModels(_ctx, req) {
-        return this.mapErrors(async () => ({
-            models: (await this.require().application.list({
+        return this.mapErrors(async () => {
+            const listed = await this.require().application.listWithAdvisor({
                 ...(req.sessionId ? { sessionId: req.sessionId } : {}),
-            })).map(toModelInfo),
-        }));
+            });
+            return { models: listed.models.map(toModelInfo), advisor: listed.advisor };
+        });
+    }
+    selectAdvisorModel(_ctx, req) {
+        return this.mapErrors(async () => {
+            if (typeof req.enabled !== 'boolean') {
+                throw new AppError(400, 'VALIDATION_ERROR', 'enabled must be a boolean');
+            }
+            const advisor = await this.require().application.selectAdvisor({
+                ...advisorViewToInput(req),
+                ...(req.sessionId ? { sessionId: req.sessionId } : {}),
+            });
+            return { advisor };
+        });
     }
     selectModel(_ctx, req) {
         return this.mapErrors(async () => ({
@@ -47,7 +61,7 @@ export class ModelProviderController extends ModelProviderControllerBase {
     }
     listUserModelProviders(_ctx, _req) {
         return this.mapErrors(async () => ({
-            providers: this.require().providers.listUserProviders().map(toProviderInfo),
+            providers: this.require().providers.listVisibleUserProviders().map(toProviderInfo),
         }));
     }
     listByokProviderPresets(_ctx, _req) {
@@ -129,21 +143,27 @@ export class ModelProviderController extends ModelProviderControllerBase {
     }
     revealModelProviderApiKey(_ctx, req) {
         return this.mapErrors(async () => ({
-            apiKey: this.require().providers.revealModelProviderApiKey({ providerId: req.providerId }),
+            apiKey: this.require().providers.revealModelProviderApiKey({
+                providerId: req.providerId,
+                ...(req.keyId ? { keyId: req.keyId } : {}),
+            }),
         }));
     }
-    testUserModelProvider(_ctx, req) {
+    testUserModelProvider(ctx, req) {
         return this.mapErrors(async () => {
             const outcome = await this.require().providers.testProvider(req.providerId, {
                 apiKeyOverride: req.apiKey,
+                modelAccess: { signal: ctx.signal },
             });
-            return { success: outcome.ok, status: toModelStatus(outcome.status) };
+            return toTestResp(outcome);
         });
     }
-    testUserModel(_ctx, req) {
+    testUserModel(ctx, req) {
         return this.mapErrors(async () => {
-            const outcome = await this.require().providers.testModel(req.providerId, req.modelId);
-            return { success: outcome.ok, status: toModelStatus(outcome.status) };
+            const outcome = await this.require().providers.testModel(req.providerId, req.modelId, {
+                modelAccess: { signal: ctx.signal },
+            });
+            return toTestResp(outcome);
         });
     }
     updateUserModelParameters(_ctx, req) {
@@ -162,8 +182,25 @@ export class ModelProviderController extends ModelProviderControllerBase {
     testUserModelCandidate(_ctx, req) {
         return this.mapErrors(async () => {
             const outcome = await this.require().providers.testUserModelCandidate(toCandidateView(req.candidate), req.modelId);
-            return { success: outcome.ok, status: toModelStatus(outcome.status) };
+            return toTestResp(outcome);
         });
+    }
+    testUserModelApiKey(_ctx, req) {
+        return this.mapErrors(async () => ({
+            probe: toApiKeyProbe(await this.require().providers.testUserModelApiKey({
+                candidate: toCandidateView(req.candidate),
+                keyIndex: req.keyIndex,
+                ...(req.modelId !== undefined ? { modelId: req.modelId } : {}),
+            })),
+        }));
+    }
+    unrestUserModelApiKey(_ctx, req) {
+        return this.mapErrors(async () => ({
+            key: toApiKeyInfo(this.require().providers.unrestUserModelApiKey({
+                providerId: req.providerId,
+                keyId: req.keyId,
+            })),
+        }));
     }
     discoverUserModelsCandidate(_ctx, req) {
         return this.mapErrors(async () => ({
@@ -188,9 +225,11 @@ export class ModelProviderController extends ModelProviderControllerBase {
             };
         });
     }
-    discoverUserModels(_ctx, req) {
+    discoverUserModels(ctx, req) {
         return this.mapErrors(async () => ({
-            models: (await this.require().providers.discoverModels(req.providerId)).map(toDiscoveredModel),
+            models: (await this.require().providers.discoverModels(req.providerId, {
+                modelAccess: { signal: ctx.signal },
+            })).map(toDiscoveredModel),
         }));
     }
     updateMinimaxModelContext(_ctx, req) {
@@ -241,10 +280,11 @@ export function createModelProviderController(facade) {
     return new ModelProviderController(facade);
 }
 export const modelProviderController = createModelProviderController();
-function toDiscoveredModel(model) {
+function toTestResp(outcome) {
     return {
-        modelId: model.modelId,
-        ...(model.displayName ? { displayName: model.displayName } : {}),
+        success: outcome.ok,
+        status: toModelStatus(outcome.status),
+        ...(outcome.keyLabel ? { keyLabel: outcome.keyLabel } : {}),
     };
 }
 //# sourceMappingURL=model-provider.controller.js.map

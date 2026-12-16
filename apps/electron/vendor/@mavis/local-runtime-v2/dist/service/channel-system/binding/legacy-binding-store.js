@@ -20,9 +20,16 @@ export class LocalChannelBindingStore {
     nowMs;
     bindings = new Map();
     messageFilters = new Map();
-    constructor(dataDir, nowMs) {
+    /** clientIds whose `taskExtraReminder` was explicitly written to disk. */
+    explicitTaskExtraReminder = new Map();
+    /** Last document read, so a client without a filter still gets its default. */
+    lastDocument;
+    /** Injected coordinator capability; absent = every client takes the ordinary default. */
+    isCoordinatorAgent;
+    constructor(dataDir, nowMs, options = {}) {
         this.dataDir = dataDir;
         this.nowMs = nowMs;
+        this.isCoordinatorAgent = options.isCoordinatorAgent ?? (() => false);
     }
     async list(filter = {}) {
         await this.refresh();
@@ -266,9 +273,16 @@ export class LocalChannelBindingStore {
             this.bindings.delete(key);
         if (plan.filterAction === 'move' && plan.legacyFilter) {
             this.messageFilters.set(input.to.clientName, plan.legacyFilter);
+            // The explicit extra-reminder choice travels with the filter it belongs
+            // to; leaving it behind would silently downgrade it to the default.
+            const explicit = this.explicitTaskExtraReminder.get(input.from.clientName);
+            if (explicit !== undefined)
+                this.explicitTaskExtraReminder.set(input.to.clientName, explicit);
         }
-        if (plan.filterAction !== 'none')
+        if (plan.filterAction !== 'none') {
             this.messageFilters.delete(input.from.clientName);
+            this.explicitTaskExtraReminder.delete(input.from.clientName);
+        }
     }
     /** Per-entry rekey rule: move to a free key, dedupe an identical copy, else conflict. */
     decideBindingRekey(binding, to) {
@@ -302,17 +316,21 @@ export class LocalChannelBindingStore {
     /** Message filters follow the same move/dedupe/conflict rule, keyed on clientId. */
     decideFilterRekey(input, conflicts) {
         const legacyFilter = this.messageFilters.get(input.from.clientName);
+        if (!legacyFilter)
+            return { filterAction: 'none' };
         const canonicalFilter = this.messageFilters.get(input.to.clientName);
-        if (legacyFilter && !canonicalFilter)
+        if (!canonicalFilter)
             return { filterAction: 'move', legacyFilter };
-        if (legacyFilter && canonicalFilter) {
-            const identical = legacyFilter.mode === canonicalFilter.mode &&
-                legacyFilter.includeToolSummary === canonicalFilter.includeToolSummary;
-            if (identical)
-                return { filterAction: 'drop', legacyFilter };
-            conflicts.push(`message_filter:${input.from.clientName}`);
-        }
-        return { filterAction: 'none', ...(legacyFilter ? { legacyFilter } : {}) };
+        // Defaults can differ across names without either row carrying a reminder preference.
+        const bothFollowDefault = !this.explicitTaskExtraReminder.has(input.from.clientName) &&
+            !this.explicitTaskExtraReminder.has(input.to.clientName);
+        const identical = legacyFilter.mode === canonicalFilter.mode &&
+            legacyFilter.includeToolSummary === canonicalFilter.includeToolSummary &&
+            (bothFollowDefault || legacyFilter.taskExtraReminder === canonicalFilter.taskExtraReminder);
+        if (identical)
+            return { filterAction: 'drop', legacyFilter };
+        conflicts.push(`message_filter:${input.from.clientName}`);
+        return { filterAction: 'none', legacyFilter };
     }
     async deleteByKey(key) {
         return this.mutate(() => {
@@ -339,14 +357,48 @@ export class LocalChannelBindingStore {
     }
     async getMessageFilter(clientId) {
         await this.refresh();
-        return this.messageFilters.get(clientId) ?? defaultChannelMessageFilter();
+        return this.messageFilters.get(clientId) ?? this.defaultMessageFilter(clientId);
     }
+    defaultMessageFilter(clientId) {
+        return defaultChannelMessageFilter(clientId, this.lastDocument, this.isCoordinatorAgent);
+    }
+    /**
+     * The boolean `taskExtraReminder` actually persisted for `clientId`, or
+     * `undefined` when the user never chose one. The Feishu delivery needs the
+     * difference: `undefined` means "fall back to the per-agent default".
+     *
+     * `feishu:<name>` and the bare `<name>` are the same client (the daemon
+     * clientId equals the agent name for Feishu), so both spellings resolve.
+     */
+    async getExplicitTaskExtraReminder(clientId) {
+        await this.refresh();
+        const direct = this.explicitTaskExtraReminder.get(clientId);
+        if (direct !== undefined)
+            return direct;
+        const alternate = clientId.startsWith('feishu:')
+            ? clientId.slice('feishu:'.length)
+            : `feishu:${clientId}`;
+        return alternate === clientId ? undefined : this.explicitTaskExtraReminder.get(alternate);
+    }
+    /**
+     * Save a message filter. `taskExtraReminder` is optional on purpose: an
+     * omitted field keeps whatever explicitness the disk already had, so a
+     * legacy caller that only knows `mode` / `includeToolSummary` never
+     * freezes the resolved default into a persisted preference.
+     */
     async setMessageFilter(clientId, filter) {
-        const next = {
-            mode: filter.mode === 'full' ? 'full' : 'result',
-            includeToolSummary: filter.includeToolSummary === true,
-        };
         return this.mutate(() => {
+            const explicit = typeof filter.taskExtraReminder === 'boolean' ? filter.taskExtraReminder : undefined;
+            if (explicit !== undefined)
+                this.explicitTaskExtraReminder.set(clientId, explicit);
+            const next = {
+                mode: filter.mode === 'full' ? 'full' : 'result',
+                includeToolSummary: filter.includeToolSummary === true,
+                taskExtraReminder: explicit ??
+                    this.explicitTaskExtraReminder.get(clientId) ??
+                    defaultChannelMessageFilter(clientId, this.lastDocument, this.isCoordinatorAgent)
+                        .taskExtraReminder,
+            };
             this.messageFilters.set(clientId, next);
             return { changed: true, value: next };
         });
@@ -357,6 +409,8 @@ export class LocalChannelBindingStore {
     hydrate(document) {
         this.bindings = new Map();
         this.messageFilters = new Map();
+        this.explicitTaskExtraReminder = new Map();
+        this.lastDocument = document;
         const bindings = document.bindings;
         if (bindings && typeof bindings === 'object') {
             for (const [key, value] of Object.entries(bindings)) {
@@ -365,13 +419,21 @@ export class LocalChannelBindingStore {
                     this.bindings.set(binding.key, binding);
             }
         }
+        this.hydrateMessageFilters(document);
+    }
+    /** Decode `messageFilters` and remember which clientIds carry a user choice. */
+    hydrateMessageFilters(document) {
         const filters = document.messageFilters;
-        if (filters && typeof filters === 'object') {
-            for (const [clientId, value] of Object.entries(filters)) {
-                const filter = normalizeChannelMessageFilter(value);
-                if (filter)
-                    this.messageFilters.set(clientId, filter);
-            }
+        if (!filters || typeof filters !== 'object')
+            return;
+        for (const [clientId, value] of Object.entries(filters)) {
+            const filter = normalizeChannelMessageFilter(value, clientId, document, this.isCoordinatorAgent);
+            if (!filter)
+                continue;
+            this.messageFilters.set(clientId, filter);
+            const explicit = value?.taskExtraReminder;
+            if (typeof explicit === 'boolean')
+                this.explicitTaskExtraReminder.set(clientId, explicit);
         }
     }
     async mutate(operation) {
@@ -380,7 +442,10 @@ export class LocalChannelBindingStore {
             this.hydrate(document);
             const result = await operation();
             if (result.changed) {
-                mergeChannelBindingsIntoDocument(document, this.bindings, this.messageFilters, priorKeys);
+                mergeChannelBindingsIntoDocument(document, this.bindings, this.messageFilters, {
+                    ...priorKeys,
+                    explicitTaskExtraReminder: this.explicitTaskExtraReminder,
+                });
             }
             return result;
         });

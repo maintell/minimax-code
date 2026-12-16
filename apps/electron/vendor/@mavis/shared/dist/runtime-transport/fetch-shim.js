@@ -1,3 +1,4 @@
+import { WORKSPACE_GIT_OBSERVATION_HEADER, WORKSPACE_GIT_OBSERVATION_MAX_BYTES, } from './workspace-git-observation.js';
 /**
  * Fetch shim over the runtime transport frame protocol.
  *
@@ -144,7 +145,11 @@ function synthesizeErrorResponse(frame) {
     if (frame.code === ABORTED_ERROR_CODE) {
         return new Response(null, { status: 499 });
     }
-    return new Response(JSON.stringify({ error: frame.code ?? DEFAULT_ERROR_CODE, message: frame.message }), { status: 502, headers: { 'Content-Type': 'application/json' } });
+    return new Response(JSON.stringify({
+        error: frame.code ?? DEFAULT_ERROR_CODE,
+        message: frame.message,
+        transportError: true,
+    }), { status: 502, headers: { 'Content-Type': 'application/json' } });
 }
 function synthesizeResponse(frame, body, onMalformed) {
     try {
@@ -305,6 +310,7 @@ export function createRuntimeTransportFetch(options) {
             let bodyController = null;
             let lastSeq = -1;
             let responseStatus = 0;
+            let workspaceGitObservation;
             const streamWindow = RUNTIME_TRANSPORT_DEFAULT_STREAM_WINDOW;
             let outstandingStreamCredits = streamWindow;
             let flowControlledResponse = false;
@@ -329,11 +335,12 @@ export function createRuntimeTransportFetch(options) {
                     status: responseStatus,
                     durationMs: Math.max(0, Date.now() - requestStartedAtMs),
                     requestKind,
+                    ...(workspaceGitObservation ? { workspaceGitObservation } : {}),
                 };
                 try {
                     globalThis.setTimeout(() => {
                         try {
-                            observer(completedRequest);
+                            void Promise.resolve(observer(completedRequest)).catch(() => { });
                         }
                         catch {
                             // Observability must never enter the transport control path.
@@ -434,6 +441,14 @@ export function createRuntimeTransportFetch(options) {
                     case 'response-start': {
                         if (responseSettled)
                             return;
+                        try {
+                            const value = frame.headers[WORKSPACE_GIT_OBSERVATION_HEADER];
+                            if (typeof value === 'string' && value.length <= WORKSPACE_GIT_OBSERVATION_MAX_BYTES)
+                                workspaceGitObservation = value;
+                        }
+                        catch {
+                            /* Optional metadata never affects transport admission. */
+                        }
                         responseSettled = true;
                         lastSeq = frame.seq;
                         flowControlledResponse = hasEventStreamContentType(frame.headers);
@@ -636,7 +651,12 @@ export function createRuntimeTransportFetch(options) {
                             });
                         }
                         const portLost = portLostRequestIds?.has(id) === true;
-                        failBody(new Error(frame.message || 'runtime_transport_stream_error'), {
+                        // Keep the transport code on a body that fails after response-start, so the request
+                        // layer can tell a dropped SSH connection from a server failure, as it does for the
+                        // synthesized 502 before response-start.
+                        failBody(Object.assign(new Error(frame.message || 'runtime_transport_stream_error'), {
+                            code: frame.code ?? DEFAULT_ERROR_CODE,
+                        }), {
                             type: frame.code === ABORTED_ERROR_CODE ? 'abort' : 'error',
                             reasonCode: diagnosticReasonFromStreamError(frame, portLost),
                         });

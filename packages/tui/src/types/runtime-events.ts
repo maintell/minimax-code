@@ -1,5 +1,12 @@
 import type { TuiPendingPermission, TuiQuestionnaireRequest } from './runtime-models.js';
-import type { CompactionTokenUsage, GlobalThreadGoal } from '@mavis/shared/global-events';
+import type {
+  CompactionTokenUsage,
+  GlobalEventPayloadMap,
+  GlobalMcpAuthAttemptOutcome,
+  GlobalMcpAuthState,
+  GlobalMcpAuthTarget,
+  GlobalThreadGoal,
+} from '@mavis/shared/global-events';
 import type {
   SessionLLMRetryReason,
   SessionLLMRetryScope,
@@ -28,6 +35,11 @@ export type TuiSessionLifecycleEvent = TuiRuntimeEventBase & {
   errorSource?: string;
   errorDetail?: string;
   errorProviderId?: string;
+  /**
+   * `session.finish` only: the Runtime judged the Turn silent. It was woken only by system
+   * events, consumed no user input and showed the user no text.
+   */
+  silent?: true;
 };
 
 export type TuiQueueUpdatedEvent = TuiRuntimeEventBase & {
@@ -100,7 +112,9 @@ export type TuiCompactionEvent = TuiRuntimeEventBase & {
 export type TuiContentLifecycleEvent =
   | (TuiRuntimeEventBase & {
       type: 'content.retry.exceeded';
-      variant: 'content' | 'network' | 'auth';
+      turnId?: string;
+      /** `reply`：只删了被拦的最后一条回复，用户输入和之前的步骤都保留。 */
+      variant: 'content' | 'network' | 'auth' | 'reply';
       lastUserMsgId?: string;
     })
   | (TuiRuntimeEventBase & {
@@ -128,6 +142,7 @@ export type TuiLlmRetryEvent = TuiRuntimeEventBase & {
   requestAttempt: number;
   delayMs?: number;
   nextRetryAtMs?: number;
+  waitingFor?: 'network';
   error?: {
     reason: SessionLLMRetryReason;
     code?: number;
@@ -146,6 +161,34 @@ export type TuiThreadGoalEvent =
       goalId: string;
     });
 
+/** A validated next-message suggestion for one settled Turn of `sessionId`. */
+export type TuiPromptSuggestionEvent = TuiRuntimeEventBase & {
+  type: 'turn.prompt_suggestion.generated';
+  sessionId: string;
+  turnId: string;
+  suggestion: string;
+  promptVersion?: string;
+  elapsedMs?: number;
+};
+
+/** MCP authorization state committed or required for one source-scoped server. */
+export type TuiMcpAuthEvent =
+  | (TuiRuntimeEventBase & {
+      type: 'mcp.auth_updated';
+      target: GlobalMcpAuthTarget;
+      authState: GlobalMcpAuthState;
+      reason?: string;
+      attemptId?: string;
+      attemptOutcome?: GlobalMcpAuthAttemptOutcome;
+      errorCode?: string;
+    })
+  | (TuiRuntimeEventBase & {
+      type: 'mcp.auth_required';
+      target: GlobalMcpAuthTarget;
+      reason: GlobalEventPayloadMap['mcp.auth_required']['reason'];
+      turnId?: string;
+    });
+
 export type TuiUnknownRuntimeEvent = TuiRuntimeEventBase & {
   type: 'unknown';
   originalType: string;
@@ -162,4 +205,6 @@ export type TuiRuntimeEvent =
   | TuiRotationEvent
   | TuiLlmRetryEvent
   | TuiThreadGoalEvent
+  | TuiPromptSuggestionEvent
+  | TuiMcpAuthEvent
   | TuiUnknownRuntimeEvent;

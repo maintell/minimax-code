@@ -1,3 +1,4 @@
+import { miniAppPermissionVerdict, } from '@mavis/shared/miniapp-surface';
 import { ConnectorGatewayError } from '../../../host-connector-system/index.js';
 export class HostConnectorProtocolError extends Error {
     name = 'HostConnectorProtocolError';
@@ -66,6 +67,24 @@ export function staleToolWireError() {
         disposition: 'not_dispatched',
         retryable: false,
     };
+}
+const PERMISSION_WIRE_MESSAGES = {
+    NOT_PERMITTED: 'Mini App Connector access is not permitted',
+    PERMISSION_DENIED: 'The user switched this Connector off for the Mini App',
+    APPROVAL_REQUIRED: 'The user has not chosen yet whether the Mini App may use this Connector',
+};
+/** The Mini App may not call this Connector tool now; nothing was sent. */
+export function permissionWireError(verdict) {
+    return {
+        code: verdict,
+        message: PERMISSION_WIRE_MESSAGES[verdict],
+        disposition: 'not_dispatched',
+        retryable: false,
+    };
+}
+/** The Mini App manifest did not grant Connector access; nothing was sent. */
+export function connectorNotGrantedClientError() {
+    return new HostConnectorError(miniAppPermissionVerdict({ declared: false, enabled: false }), 'Mini App Connector access is not permitted', 'not_dispatched', { retryable: false });
 }
 export function providerWireError(invocationId) {
     return {

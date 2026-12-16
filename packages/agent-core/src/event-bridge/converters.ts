@@ -43,8 +43,6 @@ import {
   type TokenUsage,
 } from '../protocol/agent-message.js';
 
-// ─── Stream event scaffolding ───────────────────────────────────────────
-
 interface StreamEventInput {
   sessionId: string;
   turnId: string;
@@ -53,7 +51,6 @@ interface StreamEventInput {
   respData: RespData;
 }
 
-/** Wrap a `RespData` envelope in a `stream.resp` runtime event. */
 export function buildStreamRespEvent(input: StreamEventInput): StreamRespEvent {
   return {
     schema: RUNTIME_EVENT_SCHEMA,
@@ -65,8 +62,6 @@ export function buildStreamRespEvent(input: StreamEventInput): StreamRespEvent {
     payload: { stream_resp: JSON.stringify(input.respData) },
   };
 }
-
-// ─── AgentMessageChunk builders ─────────────────────────────────────────
 
 interface ChunkInput {
   msgId: string;
@@ -140,8 +135,6 @@ function buildCompletedRespData(input: CompletedInput): RespData {
   return { type: RespDataType.AgentMessage, agent_message: msg };
 }
 
-// ─── Tool-call status mapping ───────────────────────────────────────────
-
 /**
  * Map pi tool-execution lifecycle to the legacy `ToolCallStatus`
  * tri-state. `started` → 1, `completed` → 2, `failed` → 3.
@@ -177,6 +170,9 @@ export function toolCallFromRuntime(tc: RuntimeToolCall): ToolCall {
   return {
     tool_name: displayTc.tool_name,
     tool_call_id: displayTc.tool_call_id,
+    ...(displayTc.parent_tool_call_id
+      ? { parent_tool_call_id: displayTc.parent_tool_call_id }
+      : {}),
     tool_call_status: toLegacyToolCallStatus(displayTc.status),
     ...(displayTc.args !== undefined ? { tool_call_args: JSON.stringify(displayTc.args) } : {}),
     ...(displayTc.args_text_delta !== undefined
@@ -189,8 +185,6 @@ export function toolCallFromRuntime(tc: RuntimeToolCall): ToolCall {
       : {}),
   };
 }
-
-// ─── pi assistantMessageEvent extraction ────────────────────────────────
 
 /**
  * The `assistantMessageEvent` on a pi `message_update` carries a
@@ -320,8 +314,6 @@ export function extractDeltaUpdate(
   return undefined;
 }
 
-// ─── pi AgentMessage extraction ─────────────────────────────────────────
-
 /**
  * Pull the visible text concatenation out of a pi assistant `AgentMessage`.
  * pi stores content as an array of `{ type: 'text' | 'thinking' | 'toolCall' }`
@@ -357,7 +349,6 @@ export function extractAssistantThinking(message: unknown): string {
     .join('');
 }
 
-/** Extract `RuntimeToolCall[]` from a pi assistant message's content blocks. */
 export function extractAssistantToolCalls(message: unknown): RuntimeToolCall[] {
   if (!message || typeof message !== 'object') return [];
   const content = (message as Record<string, unknown>).content;
@@ -383,14 +374,12 @@ export function extractAssistantToolCalls(message: unknown): RuntimeToolCall[] {
   });
 }
 
-/** True when a pi assistant message reports `stopReason === 'error'`. */
 export function isAssistantError(message: unknown): boolean {
   if (!message || typeof message !== 'object') return false;
   const m = message as Record<string, unknown>;
   return m.role === 'assistant' && m.stopReason === 'error';
 }
 
-/** Extract `errorMessage` from a pi assistant message, if any. */
 export function extractAssistantErrorMessage(message: unknown): string | undefined {
   if (!message || typeof message !== 'object') return undefined;
   const errorMessage = (message as Record<string, unknown>).errorMessage;
@@ -444,17 +433,19 @@ export function extractAssistantUsage(
   const output = finite(u.output);
   const cacheRead = finite(u.cacheRead) ?? 0;
   const cacheWrite = finite(u.cacheWrite) ?? 0;
+  const contextTokens = finite(u.contextTokens);
   const total =
     (finite(u.totalTokens) ?? 0) || (input ?? 0) + (output ?? 0) + cacheRead + cacheWrite;
   return {
     total_tokens: total,
     context_window: contextWindow,
-    // input_tokens / output_tokens populate the main IRuntimeUsage columns. When the
-    // RecordTokenUsage RPC reports to token_usage, InputTokens/OutputTokens are required IDL fields;
-    // omitting them makes the archon-server billing pipeline write zeros for the whole batch, corrupting reports.
-    // Forward any finite provider value unchanged, including explicit 0: a full cache hit
-    // has 0 input tokens. Omitting it makes downstream consumers treat "known zero" as "unknown"
-    // and mark usageIncomplete. Still omit missing or non-finite values to preserve "unknown" semantics.
+    ...(contextTokens !== undefined && contextTokens > 0 ? { context_tokens: contextTokens } : {}),
+    // input_tokens / output_tokens 落 IRuntimeUsage 主列,RecordTokenUsage RPC
+    // 上报 token_usage 表时 InputTokens/OutputTokens 是 required IDL 字段,不
+    // 输的话整批被 archon-server billing pipeline 当 0 写入,污染 reports。
+    // 只要 provider 给出了有限数就原样透传,包括显式的 0:全量 cache 命中时
+    // input 就是 0,省略会让下游把"已知为 0"误判成"未知",进而标记
+    // usageIncomplete。缺失或非有限值仍然省略,保留"未知"语义。
     ...(input === undefined ? {} : { input_tokens: input }),
     ...(output === undefined ? {} : { output_tokens: output }),
     ...(cacheRead > 0 ? { cache_read: cacheRead } : {}),
@@ -475,7 +466,6 @@ interface DeltaChunkInput {
   nowMs: number;
 }
 
-/** Build the `text_delta` chunk frame. */
 export function buildTextDeltaChunk(ctx: DeltaChunkInput): StreamRespEvent {
   return buildStreamRespEvent({
     sessionId: ctx.sessionId,
@@ -492,7 +482,6 @@ export function buildTextDeltaChunk(ctx: DeltaChunkInput): StreamRespEvent {
   });
 }
 
-/** Build the `thinking_delta` chunk frame. */
 export function buildThinkingDeltaChunk(ctx: DeltaChunkInput): StreamRespEvent {
   return buildStreamRespEvent({
     sessionId: ctx.sessionId,
@@ -581,6 +570,7 @@ interface CompletedAssistantInput {
   runtimeSeq: number;
   msgId: string;
   text: string;
+  systemErrorContent?: boolean;
   thinking?: string;
   toolCalls?: RuntimeToolCall[];
   thinkingDurationMs?: number;
@@ -617,6 +607,10 @@ export async function buildCompletedAssistantMessage(
     { sessionId: input.sessionId, turnId: input.turnId },
     input.logger,
   );
+  // 只标记未被 transform 改写的系统错误，不能让替换后的正文跳过审核。
+  if (input.systemErrorContent && respData.agent_message?.msg_content === input.text) {
+    respData.agent_message.msg_content_source = 'system_error';
+  }
   return buildStreamRespEvent({
     sessionId: input.sessionId,
     turnId: input.turnId,
@@ -625,8 +619,6 @@ export async function buildCompletedAssistantMessage(
     respData,
   });
 }
-
-// ─── Terminal pair builders ─────────────────────────────────────────────
 
 interface TerminalStatusInput {
   sessionId: string;
@@ -641,7 +633,6 @@ interface SessionStatusInput {
   eventId: string;
 }
 
-/** Build the initial `session.status running` frame for a turn. */
 export function buildRunningSessionStatusEvent(input: SessionStatusInput): SessionStatusEvent {
   return {
     schema: RUNTIME_EVENT_SCHEMA,
@@ -653,7 +644,6 @@ export function buildRunningSessionStatusEvent(input: SessionStatusInput): Sessi
   };
 }
 
-/** Build the terminal `session.status completed` frame. */
 export function buildCompletedTerminalStatusEvent(input: TerminalStatusInput): SessionStatusEvent {
   return {
     schema: RUNTIME_EVENT_SCHEMA,
@@ -669,7 +659,6 @@ export function buildCompletedTerminalStatusEvent(input: TerminalStatusInput): S
   };
 }
 
-/** Build the terminal `session.status aborted` frame. */
 export function buildAbortedTerminalStatusEvent(input: TerminalStatusInput): SessionStatusEvent {
   return {
     schema: RUNTIME_EVENT_SCHEMA,
@@ -690,7 +679,6 @@ interface FailedTerminalInput extends TerminalStatusInput {
   error?: RuntimeProtocolError;
 }
 
-/** Build the terminal `session.status failed` frame. */
 export function buildFailedTerminalStatusEvent(input: FailedTerminalInput): SessionStatusEvent {
   const stopReason: RuntimeStopReason = {
     type: RuntimeStopReasonType.ERROR,
@@ -826,16 +814,24 @@ export function extractFinalAssistantUsageFromBuffer(
     if (!usage || typeof usage !== 'object') return undefined;
     const u = usage as {
       total_tokens?: unknown;
+      context_tokens?: unknown;
       context_window?: unknown;
       cache_read?: unknown;
       cache_write?: unknown;
     };
     const total = typeof u.total_tokens === 'number' ? u.total_tokens : 0;
+    const contextTokens =
+      typeof u.context_tokens === 'number' &&
+      Number.isFinite(u.context_tokens) &&
+      u.context_tokens > 0
+        ? u.context_tokens
+        : 0;
     const cw = typeof u.context_window === 'number' ? u.context_window : 0;
     const cacheRead = typeof u.cache_read === 'number' ? u.cache_read : 0;
     const cacheWrite = typeof u.cache_write === 'number' ? u.cache_write : 0;
     return {
       total_tokens: total,
+      ...(contextTokens > 0 ? { context_tokens: contextTokens } : {}),
       context_window: cw,
       ...(cacheRead > 0 ? { cache_read: cacheRead } : {}),
       ...(cacheWrite > 0 ? { cache_write: cacheWrite } : {}),

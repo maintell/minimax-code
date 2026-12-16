@@ -260,7 +260,6 @@ export class TelegramAttachmentDownloader {
     async downloadAll(items) {
         return Promise.all(items.map((item) => this.downloadAttachment(item.kind, item.ref)));
     }
-    /** Resolve the directory used to persist downloaded attachments. */
     attachmentDir() {
         return join(this.dataDir(), 'tmp', 'im-attachments', this.scopeDirName);
     }

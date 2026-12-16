@@ -1,19 +1,17 @@
-/**
- * 存储模块 IPC 处理
- * 使用 electron-store 存储配置
- */
 import path from "path";
 import fs from "fs";
 import { app, BrowserWindow, session, ipcMain } from "electron";
 import electronStore from "electron-store";
 import { isProd, isStaging, isTest, isDev, isZh, LOCALE, isEn } from "../config/env";
-import { SHORTCUT_KEYS, DEFAULT_SHORTCUT, IPC_CHANNELS } from "../config/constants";
-import { setLocalRuntimeAuthContext, setLocalRuntimeContextWindowUsageEnabled, syncLocalRuntimeAuthContext } from "../modules/local-runtime";
+import { IPC_CHANNELS, SHORTCUT_KEYS } from "../config/constants";
+import { setLocalRuntimeAuthContext, setLocalRuntimeContextWindowUsageEnabled, setLocalRuntimeLocale, syncLocalRuntimeAuthContext } from "../modules/local-runtime";
 import { logger } from "../utils";
 import { scheduleMcodeToolsAuthorization, clearMcodeToolsAuthorization } from "../modules/mcode-tools";
 import { resolveAccountOnboardingInstallCohort, resolveDesktopOnboardingMode } from "../windows/accountOnboardingEligibility";
 import { DEFAULT_DESKTOP_TYPOGRAPHY, getDesktopTypographySnapshot, desktopTypographyEquals } from "../modules/desktop-typography";
-import { DEFAULT_DESKTOP_APPEARANCE_STATE, getDesktopAppearanceState, desktopAppearanceStatesEqual, mergeDesktopAppearancePatch, emitDesktopAppearanceCommitted } from "../modules/desktop-appearance";
+import { DEFAULT_DESKTOP_APPEARANCE_STATE, getDesktopAppearanceState, emitDesktopAppearanceCommitted, desktopAppearanceStatesEqual, mergeDesktopAppearancePatch } from "../modules/desktop-appearance";
+import { emitDesktopLanguageCommitted } from "../modules/desktop-language";
+import { OFFLINE_USER_ID, buildOfflineUser, configureOfflineIdentity, isOffline } from "../modules/connectivity/offline-mode";
 /**
  * 根据国内/海外版本和环境区分存储配置名称
  * 这样不同版本和环境可以共存而不互相影响
@@ -39,7 +37,7 @@ function getEnvSuffix() {
         return '-test';
     if (isDev)
         return '-dev';
-    return ''; // 默认为线上
+    return '';
 }
 const ENV_SUFFIX = getEnvSuffix();
 const STORE_NAME = isZh
@@ -54,21 +52,17 @@ const HAD_EXISTING_DESKTOP_STORE = fs.existsSync(path.join(app.getPath('userData
 function getDefaultLanguage() {
     // 获取系统语言（如 'en-US', 'zh-CN', 'zh-TW' 等）
     const systemLocale = app.getLocale();
-    // 如果系统语言以 'zh' 开头，使用中文
     if (systemLocale?.toLowerCase().startsWith('zh')) {
         return 'zh';
     }
-    // 如果系统语言以 'en' 开头，使用英文
     if (systemLocale?.toLowerCase().startsWith('en')) {
         return 'en';
     }
-    // 其他情况使用构建时的语言环境
     return LOCALE;
 }
+const LEGACY_MINI_CHAT_SHORTCUT = 'Alt+A';
 export function getDefaultShortcut() {
-    return {
-        [SHORTCUT_KEYS.MINI_CHAT_CREATE]: DEFAULT_SHORTCUT.MINI_CHAT_CREATE,
-    };
+    return {};
 }
 const defaultConfig = {
     language: getDefaultLanguage(),
@@ -77,17 +71,23 @@ const defaultConfig = {
     runOnStartup: true,
     appModePreference: null,
     earlyAccessUpdateEnabled: false,
+    disableAutoUpdateCheck: false,
     webLinkOpenDestination: 'embedded',
     localLinkOpenDestination: 'embedded',
+    mergeRequestLinkOpenDestination: 'panel',
     fileLineWrapEnabled: true,
     fileOpenInNewTabEnabled: true,
+    fileOpenWithEnhancedEnabled: false,
     contextWindowUsageEnabled: true,
+    shareLinkClipboardDetectionEnabled: true,
     uiBaseFontSize: DEFAULT_DESKTOP_TYPOGRAPHY.uiBaseFontSize,
     codeFontSize: DEFAULT_DESKTOP_TYPOGRAPHY.codeFontSize,
     appearance: DEFAULT_DESKTOP_APPEARANCE_STATE,
     plainTextEditorEnabled: true,
+    activityGroupsExpandedByDefault: false,
     globalAccessShortcut: getDefaultShortcut(),
     shortcutOverrides: {},
+    shortcutsEnabled: true,
     developerOptions: {
         enabled: true,
         autoOpenNativeDevTools: false,
@@ -97,7 +97,6 @@ const defaultConfig = {
     swimLaneName: '',
     chatPermissions: {},
     maxChatPermissions: 50,
-    /** 是否开启定时任务通知, 默认开启 */
     scheduleNotification: true,
 };
 const defaultLocalStorageConfig = {
@@ -108,7 +107,6 @@ const defaultLocalStorageConfig = {
         hadExistingDesktopStore: HAD_EXISTING_DESKTOP_STORE,
     }),
 };
-// 创建 store 实例
 const store = new electronStore({
     name: STORE_NAME,
     defaults: {
@@ -118,17 +116,28 @@ const store = new electronStore({
         localStorageConfig: defaultLocalStorageConfig,
         tokens: {},
         mainWindowState: null,
+        miniAppWindowBounds: {},
+        pluginAppearance: null,
     },
 });
 let appearanceSyncRevision = 0;
-// electron-store exposes defaults without necessarily writing them to disk. Persist the
-// first-launch cohort before later user/config writes make the store look pre-existing.
+// Stores created before the cohort existed keep a localStorageConfig without it. Persist the
+// cohort once, before later user/config writes make the store look pre-existing.
+// This runs while the main entry is still being required (before the single-instance lock), so
+// it must not write on every launch and must not abort startup: on Windows the atomic rename
+// fails with EPERM while another process holds the config file.
 const initialLocalStorageConfig = store.get('localStorageConfig') || {};
-store.set('localStorageConfig', {
-    ...initialLocalStorageConfig,
-    accountOnboardingInstallCohort: initialLocalStorageConfig.accountOnboardingInstallCohort ??
-        defaultLocalStorageConfig.accountOnboardingInstallCohort,
-});
+if (initialLocalStorageConfig.accountOnboardingInstallCohort === undefined) {
+    try {
+        store.set('localStorageConfig', {
+            ...initialLocalStorageConfig,
+            accountOnboardingInstallCohort: defaultLocalStorageConfig.accountOnboardingInstallCohort,
+        });
+    }
+    catch (error) {
+        logger.warn(`[Storage] install cohort write failed: ${String(error)}`);
+    }
+}
 /**
  * 读取上次退出时的主窗口几何状态（未记录时为 null）。
  * 返回原始值，由调用方负责校验与越界兜底。
@@ -136,21 +145,61 @@ store.set('localStorageConfig', {
 export function getStoredMainWindowState() {
     return store.get('mainWindowState') ?? null;
 }
-/**
- * 记录主窗口几何状态。
- */
 export function setStoredMainWindowState(state) {
     store.set('mainWindowState', state);
 }
 /**
- * 获取 tokens
+ * 读取某个 pluginId 上次弹出窗口的屏幕 bounds（未记录时为 null）。
+ * 返回原始值，由调用方负责校验与"是否落在可见屏幕内"的兜底。
  */
+export function getStoredMiniAppWindowBounds(pluginId) {
+    const all = store.get('miniAppWindowBounds') || {};
+    return all[pluginId] ?? null;
+}
+/**
+ * 记录某个 pluginId 上次弹出窗口的屏幕 bounds。按 pluginId 覆盖写入，
+ * 不影响其它 pluginId 的记忆。
+ */
+export function setStoredMiniAppWindowBounds(pluginId, bounds) {
+    const all = store.get('miniAppWindowBounds') || {};
+    store.set('miniAppWindowBounds', { ...all, [pluginId]: bounds });
+}
+/** 插件外观配置的原始值（由 plugin-appearance 模块规范化）。 */
+export function getStoredPluginAppearance() {
+    return store.get('pluginAppearance') ?? null;
+}
+export function setStoredPluginAppearance(value) {
+    store.set('pluginAppearance', value);
+}
+let desktopAppearancePluginBridge = null;
+export function setDesktopAppearancePluginBridge(bridge) {
+    desktopAppearancePluginBridge = bridge;
+}
+function buildDesktopAppearanceSnapshot(config, syncRevision) {
+    const appearance = getDesktopAppearanceState(config);
+    let plugin;
+    try {
+        plugin = desktopAppearancePluginBridge?.snapshot(appearance);
+    }
+    catch (error) {
+        logger.warn(`[Storage] plugin appearance snapshot failed: ${String(error)}`);
+    }
+    return {
+        ...appearance,
+        typography: getDesktopTypographySnapshot(config),
+        syncRevision,
+        ...(plugin ? { plugin } : {}),
+    };
+}
+/** 插件外观的生效内容变化时（启用、停用、更新），向所有窗口重新广播外观快照。 */
+export function broadcastDesktopAppearanceSnapshot() {
+    const snapshot = buildDesktopAppearanceSnapshot(getDesktopConfig(), ++appearanceSyncRevision);
+    emitDesktopAppearanceCommitted(snapshot);
+    return snapshot;
+}
 export function getTokens() {
     return store.get('tokens') || {};
 }
-/**
- * 保存 tokens
- */
 export function setTokens(tokens) {
     store.set('tokens', tokens);
 }
@@ -171,18 +220,16 @@ export function bootstrapTokensFromManagedRuntimeEnv() {
     logger.info('[Storage] Bootstrapped access token from managed runtime env');
     return nextTokens;
 }
-/**
- * 清除 tokens
- */
 export function clearTokens() {
     store.set('tokens', {});
 }
-/**
- * 获取用户信息
- */
 export function getUserInfo() {
     return store.get(sharedAuthStorageEnabled ? 'sharedUser' : 'user') || {};
 }
+// The offline answers for getCurrentUser / STORAGE_GET_USER are built in
+// `connectivity/offline-mode`; they must reuse the identity already persisted
+// here, or the renderer's startup identity check rejects them.
+configureOfflineIdentity(() => getUserInfo());
 let sharedAuthStorageEnabled = false;
 function isCredentialFieldName(key) {
     const normalized = key.toLowerCase().replace(/[^a-z0-9]/gu, '');
@@ -238,9 +285,6 @@ function emitSwimLaneNameChanged(nextLane, previousLane) {
         }
     }
 }
-/**
- * 保存用户信息
- */
 export function setUserInfo(user) {
     store.set(sharedAuthStorageEnabled ? 'sharedUser' : 'user', {
         ...(getUserInfo() || {}),
@@ -276,9 +320,6 @@ export function replaceSharedUserInfo(user) {
         }
     }
 }
-/**
- * 清除用户信息
- */
 export function clearUserInfo() {
     store.set(sharedAuthStorageEnabled ? 'sharedUser' : 'user', {});
     emitUserInfoChanged();
@@ -352,7 +393,7 @@ export function getDesktopConfig() {
                 [SHORTCUT_KEYS.MINI_CHAT_TOGGLE]: null,
             };
         }
-        else if (legacyMiniChat === DEFAULT_SHORTCUT.MINI_CHAT_CREATE) {
+        else if (legacyMiniChat === LEGACY_MINI_CHAT_SHORTCUT) {
             config.shortcutOverrides = {};
         }
         else {
@@ -362,13 +403,20 @@ export function getDesktopConfig() {
         }
         changed = true;
     }
+    // Retire the old default while retaining explicitly customized bindings.
+    if (!Object.prototype.hasOwnProperty.call(config.shortcutOverrides, SHORTCUT_KEYS.MINI_CHAT_TOGGLE) &&
+        config.globalAccessShortcut[SHORTCUT_KEYS.MINI_CHAT_CREATE] === LEGACY_MINI_CHAT_SHORTCUT) {
+        delete config.globalAccessShortcut[SHORTCUT_KEYS.MINI_CHAT_CREATE];
+        changed = true;
+    }
     /** 确保 scheduleNotification 有默认值，或者目录不存在时重新创建 */
     if (config.scheduleNotification === undefined) {
         config.scheduleNotification = true;
         changed = true;
     }
+    // 保持唤醒默认关闭；已写入磁盘的值保持不变。
     if (config.keepAwake === undefined) {
-        config.keepAwake = true;
+        config.keepAwake = false;
         changed = true;
     }
     if (config.webLinkOpenDestination !== 'embedded' && config.webLinkOpenDestination !== 'system') {
@@ -380,12 +428,21 @@ export function getDesktopConfig() {
         config.localLinkOpenDestination = defaultConfig.localLinkOpenDestination;
         changed = true;
     }
+    if (config.mergeRequestLinkOpenDestination !== 'panel' &&
+        config.mergeRequestLinkOpenDestination !== 'browser') {
+        config.mergeRequestLinkOpenDestination = defaultConfig.mergeRequestLinkOpenDestination;
+        changed = true;
+    }
     if (typeof config.fileOpenInNewTabEnabled !== 'boolean') {
         config.fileOpenInNewTabEnabled = defaultConfig.fileOpenInNewTabEnabled;
         changed = true;
     }
     if (typeof config.plainTextEditorEnabled !== 'boolean') {
         config.plainTextEditorEnabled = true;
+    }
+    if (typeof config.activityGroupsExpandedByDefault !== 'boolean') {
+        config.activityGroupsExpandedByDefault = defaultConfig.activityGroupsExpandedByDefault;
+        changed = true;
     }
     if (typeof config.fileLineWrapEnabled !== 'boolean') {
         config.fileLineWrapEnabled = defaultConfig.fileLineWrapEnabled;
@@ -395,6 +452,10 @@ export function getDesktopConfig() {
     // opt-out, while migrating missing or invalid legacy values to true.
     if (config.contextWindowUsageEnabled !== true && config.contextWindowUsageEnabled !== false) {
         config.contextWindowUsageEnabled = defaultConfig.contextWindowUsageEnabled;
+        changed = true;
+    }
+    if (typeof config.shareLinkClipboardDetectionEnabled !== 'boolean') {
+        config.shareLinkClipboardDetectionEnabled = defaultConfig.shareLinkClipboardDetectionEnabled;
         changed = true;
     }
     const typography = getDesktopTypographySnapshot(config);
@@ -415,11 +476,14 @@ export function getDesktopConfig() {
     }
     return config;
 }
-/**
- * 更新应用配置
- */
+function effectiveDesktopLanguage(value) {
+    if (value === 'en' || value === 'zh')
+        return value;
+    return defaultConfig.language === 'en' ? 'en' : 'zh';
+}
 export function setDesktopConfig(config) {
     const current = getDesktopConfig();
+    const previousLanguage = effectiveDesktopLanguage(current.language);
     const previousLane = effectiveSwimLaneName(current.swimLaneName);
     const previousTypography = getDesktopTypographySnapshot(current);
     const previousAppearance = getDesktopAppearanceState(current);
@@ -430,15 +494,23 @@ export function setDesktopConfig(config) {
         : mergeDesktopAppearancePatch(previousAppearance, config.appearance);
     const nextConfig = { ...mergedConfig, ...nextTypography, appearance: nextAppearance };
     store.set('config', nextConfig);
-    const appearanceChanged = !desktopTypographyEquals(previousTypography, nextTypography) ||
-        !desktopAppearanceStatesEqual(previousAppearance, nextAppearance);
-    const appearanceSnapshot = {
-        ...nextAppearance,
-        typography: nextTypography,
-        syncRevision: appearanceChanged ? ++appearanceSyncRevision : appearanceSyncRevision,
-    };
+    const appearanceStateChanged = !desktopAppearanceStatesEqual(previousAppearance, nextAppearance);
+    const appearanceChanged = !desktopTypographyEquals(previousTypography, nextTypography) || appearanceStateChanged;
+    if (appearanceStateChanged && desktopAppearancePluginBridge) {
+        try {
+            desktopAppearancePluginBridge.reconcile(previousAppearance, nextAppearance);
+        }
+        catch (error) {
+            logger.warn(`[Storage] plugin appearance reconcile failed: ${String(error)}`);
+        }
+    }
+    const appearanceSnapshot = buildDesktopAppearanceSnapshot(nextConfig, appearanceChanged ? ++appearanceSyncRevision : appearanceSyncRevision);
     if (appearanceChanged) {
         emitDesktopAppearanceCommitted(appearanceSnapshot);
+    }
+    const nextLanguage = effectiveDesktopLanguage(nextConfig.language);
+    if (nextLanguage !== previousLanguage) {
+        emitDesktopLanguageCommitted(nextLanguage, previousLanguage);
     }
     const nextLane = effectiveSwimLaneName(nextConfig.swimLaneName);
     if (nextLane !== previousLane) {
@@ -447,6 +519,11 @@ export function setDesktopConfig(config) {
     if (config.contextWindowUsageEnabled !== undefined &&
         nextConfig.contextWindowUsageEnabled !== current.contextWindowUsageEnabled) {
         setLocalRuntimeContextWindowUsageEnabled(nextConfig.contextWindowUsageEnabled !== false);
+    }
+    if (config.language !== undefined &&
+        nextConfig.language !== current.language &&
+        (nextConfig.language === 'en' || nextConfig.language === 'zh')) {
+        setLocalRuntimeLocale(nextConfig.language);
     }
     return appearanceSnapshot;
 }
@@ -458,43 +535,50 @@ export function clearDesktopConfig() {
     const current = getDesktopConfig();
     store.set('config', {
         ...defaultConfig,
-        // 保留应用级设置（不随登出清除）
         runOnStartup: current.runOnStartup ?? defaultConfig.runOnStartup,
         menuBarVisible: current.menuBarVisible ?? defaultConfig.menuBarVisible,
         language: current.language ?? defaultConfig.language,
         appModePreference: current.appModePreference ?? defaultConfig.appModePreference,
         earlyAccessUpdateEnabled: current.earlyAccessUpdateEnabled ?? defaultConfig.earlyAccessUpdateEnabled,
+        disableAutoUpdateCheck: current.disableAutoUpdateCheck ?? defaultConfig.disableAutoUpdateCheck,
         webLinkOpenDestination: current.webLinkOpenDestination ?? defaultConfig.webLinkOpenDestination,
         localLinkOpenDestination: current.localLinkOpenDestination ?? defaultConfig.localLinkOpenDestination,
+        mergeRequestLinkOpenDestination: current.mergeRequestLinkOpenDestination ?? defaultConfig.mergeRequestLinkOpenDestination,
         fileLineWrapEnabled: current.fileLineWrapEnabled ?? defaultConfig.fileLineWrapEnabled,
+        shareLinkClipboardDetectionEnabled: current.shareLinkClipboardDetectionEnabled ??
+            defaultConfig.shareLinkClipboardDetectionEnabled,
         uiBaseFontSize: current.uiBaseFontSize ?? defaultConfig.uiBaseFontSize,
         codeFontSize: current.codeFontSize ?? defaultConfig.codeFontSize,
         appearance: current.appearance ?? defaultConfig.appearance,
         plainTextEditorEnabled: current.plainTextEditorEnabled ?? true,
+        activityGroupsExpandedByDefault: current.activityGroupsExpandedByDefault ?? defaultConfig.activityGroupsExpandedByDefault,
         fileOpenInNewTabEnabled: current.fileOpenInNewTabEnabled ?? defaultConfig.fileOpenInNewTabEnabled,
+        sidePanelEntryLayout: current.sidePanelEntryLayout,
+        // Mirrors registry state that outlives the signed-in account.
+        fileOpenWithEnhancedEnabled: current.fileOpenWithEnhancedEnabled ?? defaultConfig.fileOpenWithEnhancedEnabled,
         globalAccessShortcut: current.globalAccessShortcut ?? defaultConfig.globalAccessShortcut,
         shortcutOverrides: current.shortcutOverrides ?? defaultConfig.shortcutOverrides,
+        shortcutsEnabled: current.shortcutsEnabled ?? defaultConfig.shortcutsEnabled,
         loginItemInitialized: current.loginItemInitialized,
         workingDirectory: current.workingDirectory ?? defaultConfig.workingDirectory,
         swimLaneName: current.swimLaneName ?? defaultConfig.swimLaneName,
         scheduleNotification: current.scheduleNotification ?? defaultConfig.scheduleNotification,
         localRuntimeDataParentDir: current.localRuntimeDataParentDir,
         localRuntimePreviousDataParentDirs: current.localRuntimePreviousDataParentDirs,
+        // Sign-out must not end the post-relocation health check or drop its pending notice.
+        localRuntimeDataDirPendingVerification: current.localRuntimeDataDirPendingVerification,
+        localRuntimeDataDirRollbackNotice: current.localRuntimeDataDirRollbackNotice,
         developerOptions: current.developerOptions ?? defaultConfig.developerOptions,
         // Remote collection policy, not user data. Dropping it on sign-out would
         // silently re-open collection until Apollo is reachable again.
         collectionPolicy: current.collectionPolicy,
+        // Per-device window budget, not account data.
+        sessionWindowLimit: current.sessionWindowLimit,
     });
 }
-/**
- * 获取 localStorage 配置
- */
 export function getLocalStorageConfig() {
     return store.get('localStorageConfig') || {};
 }
-/**
- * 更新 localStorage 配置
- */
 export function setLocalStorageConfig(config) {
     const current = getLocalStorageConfig();
     store.set('localStorageConfig', { ...current, ...config });
@@ -619,30 +703,19 @@ export async function clearAll(options = {}) {
         await mcodeToolsCleanup;
     }
 }
-/**
- * 设置存储 IPC 处理器
- */
 export function setupStorageIPC(options = {}) {
     sharedAuthStorageEnabled = options.sharedAuthEnabled === true;
     const sharedCredentialError = {
         success: false,
         error: 'Legacy credential IPC is disabled while Shared MCode OAuth is enabled.',
     };
-    // 使用 ipcMain.on + event.returnValue 实现同步通信
     ipcMain.on(IPC_CHANNELS.STORAGE_GET_LANGUAGE_SYNC, (event) => {
         const config = getDesktopConfig();
         event.returnValue = config.language || (isEn ? 'en' : 'zh');
     });
     ipcMain.on(IPC_CHANNELS.STORAGE_GET_DESKTOP_APPEARANCE_SYNC, (event) => {
-        const config = getDesktopConfig();
-        const snapshot = {
-            ...getDesktopAppearanceState(config),
-            typography: getDesktopTypographySnapshot(config),
-            syncRevision: appearanceSyncRevision,
-        };
-        event.returnValue = snapshot;
+        event.returnValue = buildDesktopAppearanceSnapshot(getDesktopConfig(), appearanceSyncRevision);
     });
-    // Token 相关
     ipcMain.handle(IPC_CHANNELS.STORAGE_GET_TOKENS, () => {
         return options.sharedAuthEnabled ? {} : getTokens();
     });
@@ -666,23 +739,51 @@ export function setupStorageIPC(options = {}) {
         }
         return { success: true };
     });
-    // 用户信息相关
-    ipcMain.handle(IPC_CHANNELS.STORAGE_GET_USER, () => {
+    ipcMain.handle(IPC_CHANNELS.STORAGE_GET_USER, async () => {
         const user = getUserInfo();
+        // Offline: the account backend cannot be reached, so a real user is
+        // never populated. Return a COMPLETE synthetic user at read time (never
+        // written to the store) so useInitFetch can finish and the main UI
+        // renders instead of dereferencing missing identity fields (white
+        // screen). Online, or when a real user already exists, behave as before.
+        if (await isOffline()) {
+            const hasIdentity = Boolean(user && (user.userID || user.realUserID));
+            if (!hasIdentity) {
+                return options.sharedAuthEnabled ? withoutCredentialFields(buildOfflineUser()) : buildOfflineUser();
+            }
+        }
         return options.sharedAuthEnabled ? withoutCredentialFields(user) : user;
     });
     ipcMain.handle(IPC_CHANNELS.STORAGE_SET_USER, async (_, user) => {
         if (options.sharedAuthEnabled && hasCredentialFields(user))
             return sharedCredentialError;
-        const currentAccount = getUserInfo().realUserID;
-        if (options.sharedAuthEnabled &&
-            currentAccount &&
-            user.realUserID &&
-            user.realUserID !== currentAccount) {
-            return { success: false, error: 'Desktop account changed. Refresh account information.' };
+        const offline = await isOffline();
+        if (!offline) {
+            const currentAccount = getUserInfo().realUserID;
+            // An offline session leaves the OFFLINE_USER_ID sentinel in the store.
+            // It is not a real account, so it must never block a later real login
+            // ("Desktop account changed" would otherwise reject it).
+            const currentIsOfflineSentinel = currentAccount === OFFLINE_USER_ID;
+            if (options.sharedAuthEnabled &&
+                currentAccount &&
+                !currentIsOfflineSentinel &&
+                user.realUserID &&
+                user.realUserID !== currentAccount) {
+                return { success: false, error: 'Desktop account changed. Refresh account information.' };
+            }
         }
+        logger.info(`[Storage] setUser offline=${offline} realUserID=${user.realUserID ?? ""}`);
         setUserInfo(user);
-        if (options.sharedAuthEnabled) {
+        if (offline) {
+            // The shared identity projection calls refreshSharedRuntimeProjection
+            // WITHOUT allowAnonymous; offline its getAccessToken throws
+            // AuthRequiredError, which would reject this IPC and make
+            // useInitFetch.d() set authInitFailed (the account-unavailable card).
+            // Skip all cloud projection while offline; the local runtime was
+            // already warmed up anonymously at startup.
+            logger.info('[Storage] setUser: offline, skipping shared identity projection');
+        }
+        else if (options.sharedAuthEnabled) {
             await options.onSharedIdentityChanged?.(getUserInfo());
         }
         else {
@@ -700,7 +801,6 @@ export function setupStorageIPC(options = {}) {
         }
         return { success: true };
     });
-    // 配置相关
     ipcMain.handle(IPC_CHANNELS.STORAGE_GET_DESKTOP_CONFIG, () => {
         return getDesktopConfig();
     });
@@ -710,18 +810,24 @@ export function setupStorageIPC(options = {}) {
             ? { success: true }
             : { success: true, appearanceSnapshot };
     });
-    // 清除所有数据
     ipcMain.handle(IPC_CHANNELS.STORAGE_CLEAR_ALL, async () => {
         if (options.sharedAuthEnabled)
             return sharedCredentialError;
         await clearAll();
         return { success: true };
     });
-    // localStorage 配置相关
     ipcMain.handle(IPC_CHANNELS.STORAGE_GET_LOCAL_STORAGE_CONFIG, () => {
         return getLocalStorageConfig();
     });
-    ipcMain.handle(IPC_CHANNELS.STORAGE_GET_DESKTOP_ONBOARDING_MODE, () => {
+    ipcMain.handle(IPC_CHANNELS.STORAGE_GET_DESKTOP_ONBOARDING_MODE, async () => {
+        // Offline the account-onboarding flow cannot complete: it fetches
+        // agent_desktop_onboarding_config from the cloud and throws
+        // "Invalid desktop onboarding config" when the offline stub has no such
+        // key (observed on a fresh no-network install). Skip the flow entirely.
+        if (await isOffline()) {
+            logger.info('[Storage] onboarding mode: offline, using main');
+            return 'main';
+        }
         return resolveDesktopOnboardingMode({
             installCohort: getAccountOnboardingInstallCohort(),
         });

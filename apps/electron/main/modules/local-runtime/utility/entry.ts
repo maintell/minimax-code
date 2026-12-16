@@ -1,5 +1,7 @@
-import { UtilityWordEditorClient } from "./word-editor-broker";
-import { UtilityOfficeEditorClient } from "./office-editor-broker";
+import { UtilityStorageCleanupClient } from "./storage-cleanup-broker";
+import { UtilityPptPreviewQueryServer } from "./ppt-preview-query-broker";
+import { UtilityPluginAppearanceServer } from "./plugin-appearance-broker";
+import { UtilityPptPreviewRenderClient } from "./ppt-preview-render-broker";
 /**
  * Local-runtime utility process entry.
  *
@@ -24,18 +26,27 @@ import { UtilityOfficeEditorClient } from "./office-editor-broker";
  */
 import dns from "dns";
 import { getHeapStatistics } from "node:v8";
+import { setConfigIssueReporter } from "@mavis/config";
 import { DEFAULT_COLLECTION_POLICY } from "@mavis/shared/collection-policy";
+import { resolveProductBuildIdentity } from "@mavis/shared/product-build-identity";
 import { resolveLocalRuntimeV2DirectoryContract } from "../v2-paths";
 import { loadWeChatRuntimeSdk } from "../wechat-sdk-wire";
 import { startLocalRuntimeUtilityServer } from "./utility-server";
 import { UtilityBrowserBrokerClient } from "./browser-broker";
 import { UtilityDiagnosticsBrokerClient } from "./diagnostics-broker";
 import { UtilityAuthRecoveryBrokerClient } from "./auth-recovery-broker";
+import { UtilityNetworkProbeBrokerClient } from "./network-probe-broker";
+import { UtilityRemoteSessionBrokerClient } from "./remote-session-broker";
 import { UtilityMiniAppBrokerServer } from "./miniapp-broker";
 import { UtilityMiniAppSurfaceClient } from "./miniapp-surface-broker";
+import { UtilityMiniAppToolBroker } from "./miniapp-tool-broker";
+import { watchDevRuntimeRevision } from "./dev-runtime-reload.js";
 import { createUtilityProxyFetch } from "./proxy-fetch";
 import { resolveElectronNetFetch } from "../electron-net-fetch";
+import { resolveElectronDeviceOnline } from "./device-online";
+import { createNetworkServiceAwareFetch, isRuntimeNetworkServiceGoneMessage } from "./network-service-fetch";
 import { UtilityRuntimeMemoryMonitor } from "./runtime-memory-monitor";
+import { importBundledEsm } from "./bundled-esm-imports";
 import { createReconnectingComputerUseClient, UtilityComputerUseBrokerClient } from "./computer-use-broker";
 /**
  * Reports a bootstrap milestone to main's stall watchdog.
@@ -60,6 +71,13 @@ function reportBootstrapProgress(stage) {
 // First executable statement of the child: proves the fork produced a running
 // Node context before any heavy module work begins.
 reportBootstrapProgress('node-entry');
+// This process has no UI: leave a trace in main's log (via stderr) when
+// config.yaml fell back to defaults. Kinds and sections only, never values.
+setConfigIssueReporter((issues) => {
+    console.warn(`[config] config.yaml fell back to defaults: ${issues
+        .map((issue) => (issue.section ? `${issue.kind}:${issue.section}` : issue.kind))
+        .join(', ')}`);
+});
 const useVitestImport = process.env.VITEST === 'true';
 const EVAL_REPORTER_REQUEST_TIMEOUT_MS = 3500;
 const EVAL_REPORTER_FLUSH_TIMEOUT_MS = 4000;
@@ -81,7 +99,28 @@ function readUtilityDataContributionEnabled(runtime) {
         return DATA_CONTRIBUTION_DEFAULT_ENABLED;
     }
 }
+/** Chromium's online state for the offline wait; logs once when it is unavailable. */
+function electronDeviceOnlineOption() {
+    let isDeviceOnline;
+    try {
+        // eslint-disable-next-line @typescript-eslint/no-require-imports
+        isDeviceOnline = process.versions.electron
+            ? resolveElectronDeviceOnline(require('electron'))
+            : undefined;
+    }
+    catch {
+        isDeviceOnline = undefined;
+    }
+    if (!isDeviceOnline) {
+        warn('Chromium online state unavailable; offline detection uses network interfaces only');
+        return {};
+    }
+    return { isDeviceOnline };
+}
 function importEsm(specifier) {
+    const bundled = importBundledEsm(specifier);
+    if (bundled)
+        return bundled;
     if (useVitestImport) {
         return import(specifier);
     }
@@ -113,17 +152,53 @@ async function prepareRuntime(init, brokers, transferredPorts) {
         throw error;
     }
 }
+let networkServiceGone = false;
+let networkServiceAwareFetch = null;
 function createUtilityFetchAdapter() {
     const electronFetch = resolveElectronNetFetch(reportElectronNetFetchDiagnostic);
     if (electronFetch) {
-        return {
-            fetch: electronFetch,
-            close: async () => { },
-        };
+        networkServiceAwareFetch = createNetworkServiceAwareFetch(electronFetch, () => createUtilityProxyFetch(process.env, warn), { onFallbackUnhealthy: reportNetworkFallbackUnhealthy });
+        if (networkServiceGone && networkServiceAwareFetch.fallbackToNodeFetch()) {
+            warn('network service gone before prepare; runtime fetch switched to Node fetch');
+        }
+        return networkServiceAwareFetch;
     }
     return createUtilityProxyFetch(process.env, warn);
 }
+/** Asks Main to refork onto Electron `net` once Node fetch keeps failing. */
+function reportNetworkFallbackUnhealthy(origin) {
+    warn('runtime fetch keeps failing on Node fetch after network service restart');
+    try {
+        const message = {
+            type: 'runtime-network-fallback-unhealthy',
+            origin,
+        };
+        process.parentPort?.postMessage(message);
+    }
+    catch {
+        // Recovery is best-effort; the request outcome is already decided.
+    }
+}
+/**
+ * The Network Service restarted under this utility; Electron `net` here may be
+ * bound to the dead NetworkContext, so later runtime requests use Node fetch.
+ */
+function handleNetworkServiceGone(message) {
+    if (!isRuntimeNetworkServiceGoneMessage(message))
+        return false;
+    networkServiceGone = true;
+    if (!networkServiceAwareFetch) {
+        warn('network service gone before prepare; runtime fetch will use Node fetch');
+    }
+    else if (networkServiceAwareFetch.fallbackToNodeFetch()) {
+        warn('network service gone; runtime fetch switched to Node fetch');
+    }
+    return true;
+}
 async function prepareRuntimeWithProxyFetch(init, brokers, proxyFetch, transferredPorts) {
+    if (init.locale === 'en' || init.locale === 'zh') {
+        process.env.MAVIS_ELECTRON_LOCALE = init.locale;
+    }
     // The dominant cold-start cost: two dynamic ESM graphs plus the native
     // better-sqlite3 binding they pull in (slow disks and Windows AV scanning
     // land here). A single 'modules-loaded' ping made this whole segment a black
@@ -140,7 +215,7 @@ async function prepareRuntimeWithProxyFetch(init, brokers, proxyFetch, transferr
             reportBootstrapProgress('modules-runtime-v2-done');
             return module;
         }),
-        importEsm('@mavis/local-runtime/common').then((module) => {
+        importEsm('@mavis/local-runtime-v2/logging').then((module) => {
             reportBootstrapProgress('modules-common-done');
             return module;
         }),
@@ -152,14 +227,22 @@ async function prepareRuntimeWithProxyFetch(init, brokers, proxyFetch, transferr
     runtime.resetDefaultLocalRuntimeConfig?.();
     const runtimeMode = runtime.resolveLocalRuntimeMode();
     const runtimeLogsDir = resolveLocalRuntimeV2DirectoryContract(init.dataDir).logs;
+    // 打包版的 runtime 日志只写日志文件，每行当场写进去，崩溃也不丢；写文件失败的那一行才打到终端，
+    // 由 main 记下来。开发时照旧全部打到终端：和 main 一样按 NEXT_PUBLIC_BUILD_ENV 判断，
+    // 开发时 main 本来就不写日志文件，只往终端打。
+    const loggerOptions = {
+        diskOnly: !resolveProductBuildIdentity({ buildEnv: process.env.NEXT_PUBLIC_BUILD_ENV }).isDev,
+    };
     try {
         common.configureLocalRuntimeLogging({
             dir: runtimeLogsDir,
-            onError: () => warn('runtime disk logger write failed'),
+            onError: (err) => warn('runtime disk logger write failed', diskLogErrorFields(err)),
+            loggerOptions,
         });
         common.configureImLogger({
             dir: runtimeLogsDir,
-            onError: () => warn('IM disk logger write failed'),
+            onError: (err) => warn('IM disk logger write failed', diskLogErrorFields(err)),
+            loggerOptions,
         });
     }
     catch {
@@ -169,7 +252,14 @@ async function prepareRuntimeWithProxyFetch(init, brokers, proxyFetch, transferr
     let routingContext = init.routingContext;
     let contextWindowUsageEnabled = init.contextWindowUsageEnabled !== false;
     let runawayGuardConfig = init.runawayGuardConfig ?? {};
+    let accountHoldPolicy = init.accountHoldPolicy ?? {};
+    let promptSuggestionPolicy = init.promptSuggestionPolicy ?? {};
+    let advisorPolicy = init.advisorPolicy ?? {};
+    // No policy from main yet: Runtime's config boundary holds the missing policy of the package it
+    // resolves as, so inside, public prod and `productionParity` fail closed.
+    let bunnyPolicy = init.bunnyPolicy;
     let toolResultCompactionConfig = init.toolResultCompactionConfig ?? {};
+    let bunnyContextConfig = init.bunnyContextConfig ?? {};
     // Main only ever sends a complete, validated policy. An older main that sends
     // none leaves the built-in policy in force — never an empty one.
     let collectionPolicy = init.collectionPolicy ?? DEFAULT_COLLECTION_POLICY;
@@ -214,6 +304,7 @@ async function prepareRuntimeWithProxyFetch(init, brokers, proxyFetch, transferr
         capabilities: { electronHost: true, asr: true },
         runtimeOwnerKind: 'electron',
         appVersion: init.appVersion,
+        workspaceEvalTurnCaptures: init.workspaceEvalTurnCaptures === true,
         runtimeStartupToken: init.runtimeStartupToken,
         startupExecutionPolicy: init.startupExecutionPolicy ?? 'enabled',
         computerUseClient,
@@ -240,7 +331,21 @@ async function prepareRuntimeWithProxyFetch(init, brokers, proxyFetch, transferr
         skillRegistryDiagnostics: brokers.reportSkillRegistryDiagnostic,
         isContextWindowUsageEnabled: () => contextWindowUsageEnabled,
         getRunawayGuardConfig: () => runawayGuardConfig,
+        getAccountHoldPolicy: () => accountHoldPolicy,
+        getPromptSuggestionPolicy: () => promptSuggestionPolicy,
+        getAdvisorPolicy: () => advisorPolicy,
+        ...electronDeviceOnlineOption(),
+        ...(brokers.networkProbe
+            ? (() => {
+                const probeClient = brokers.networkProbe;
+                return {
+                    probeHostReachable: (origin, signal) => probeClient.probe(origin, signal),
+                };
+            })()
+            : {}),
+        getBunnyPolicy: () => bunnyPolicy,
         getToolResultCompactionConfig: () => toolResultCompactionConfig,
+        getBunnyContextConfig: () => bunnyContextConfig,
         getCollectionPolicy: () => collectionPolicy,
         createWorkspaceIndexingObservationSink: () => {
             const ownerUserId = authContext?.realUserID;
@@ -252,6 +357,15 @@ async function prepareRuntimeWithProxyFetch(init, brokers, proxyFetch, transferr
                 event,
             });
         },
+        // The record's account is the owner; Main drops the event unless it is still signed in.
+        createMiniAppCreationObservationSink: (ownerUserId) => (event) => brokers.reportMiniAppCreationObservation({
+            type: 'runtime-miniapp-creation-observation',
+            ownerUserId,
+            event,
+        }),
+        onPowerDemandChanged: brokers.reportPowerDemand,
+        onAgentShellDiscoveryChanged: brokers.reportAgentShellDiscovery,
+        ...(brokers.storageCleanup ? { storageCleanupHost: brokers.storageCleanup } : {}),
         ...(proxyFetch ? { fetchImpl: proxyFetch.fetch } : {}),
         ...(init.evalCapture
             ? {
@@ -311,15 +425,26 @@ async function prepareRuntimeWithProxyFetch(init, brokers, proxyFetch, transferr
             warn: (message, fields) => common.logger.warn({ ...(fields ?? {}) }, `utility MCP: ${message}`),
             error: (message, fields) => common.logger.error({ ...(fields ?? {}) }, `utility MCP: ${message}`),
         },
-        ...(brokers.excelEditor ? { excelEditor: brokers.excelEditor.port } : {}),
-        ...(brokers.wordEditor ? { wordEditor: brokers.wordEditor.port } : {}),
+        ...(brokers.pptPreview
+            ? {
+                pptPreviewRenderHost: {
+                    prepare: (input, signal) => brokers.pptPreview.port.execute(input.sessionId, { ...input }, signal),
+                },
+            }
+            : {}),
         ...(init.hostCapabilities.browser ? { browserAdapter: brokers.browser.adapter } : {}),
         ...(init.hostCapabilities.diagnostics
             ? { hostDiagnosticsProvider: brokers.diagnostics.provider }
             : {}),
         ...(init.hostCapabilities.miniAppSurface
-            ? { miniAppSurface: brokers.miniAppSurface.port }
+            ? {
+                miniAppSurface: {
+                    ...brokers.miniAppSurface.port,
+                    requestToolApproval: brokers.miniAppTool.requestApproval,
+                },
+            }
             : {}),
+        remoteSessionHost: brokers.remoteSession.host,
         enableLiveMcp: true,
         ...(wechatRuntimeSdk ? { wechatRuntimeSdk } : {}),
     });
@@ -327,18 +452,39 @@ async function prepareRuntimeWithProxyFetch(init, brokers, proxyFetch, transferr
     // background infra all completed by the time this resolves.
     reportBootstrapProgress('sqlite-ready');
     await host.apiHost.ensureBuiltinAgents();
-    brokers.miniApp.bind(host.application?.miniApps);
+    brokers.pptQueries.bind(host.application?.pptPreview);
+    brokers.pluginAppearance.bind(host.application?.pluginAppearance);
+    brokers.miniApp.bind(host.application?.miniApps, host.application?.miniAppAgent);
+    brokers.miniAppTool.bind(host.application?.miniAppTools);
+    // Released with this host at shutdown, so a closing runtime posts no stale change.
+    const unsubscribeMiniAppPermissions = host.application?.miniApps?.subscribePermissions((change) => brokers.reportMiniAppPermissionsChanged({
+        type: 'runtime-miniapp-permissions-changed',
+        ...(change.pluginId !== undefined ? { pluginId: change.pluginId } : {}),
+    }));
+    let stopReloadWatch;
     return {
+        startDevReloadWatch: () => {
+            stopReloadWatch = watchDevRuntimeRevision(() => host.cliService?.tryBeginProcessDrainIfIdle().accepted === true, brokers.requestDevReload, (code) => warn('[dev-runtime] Cannot read the build revision. Retrying.', { code }));
+        },
         handleRequest: (request) => host.apiHost.handleRequest(request),
         createTransportHost: runtime.createRuntimeTransportHost,
         createStreamCoordinator: runtime.createRuntimeTransportStreamCoordinator,
-        collectSessionReport: async (sessionId) => {
+        collectSessionReport: async (sessionId, scope) => {
             const diagnostics = host.application?.diagnostics;
+            if (scope === 'bunny') {
+                if (!diagnostics?.collectBunnyFeedbackReport) {
+                    throw new Error('bunny_feedback_capability_unavailable');
+                }
+                return (await diagnostics.collectBunnyFeedbackReport(sessionId));
+            }
             if (!diagnostics?.collectSessionReport) {
                 throw new Error('session_report_capability_unavailable');
             }
             return diagnostics.collectSessionReport(sessionId);
         },
+        captureWorkspaceSnapshot: async (sessionId, outputDir) => ({
+            ...(await host.apiHost.captureWorkspaceFeedbackSnapshot(sessionId, outputDir)),
+        }),
         setAuthContext: async (next) => {
             const changed = JSON.stringify(authContext) !== JSON.stringify(next ?? null);
             authContext = (next ?? null);
@@ -356,9 +502,13 @@ async function prepareRuntimeWithProxyFetch(init, brokers, proxyFetch, transferr
         },
         setRoutingContext: (next) => {
             routingContext = next;
+            host.notifyRoutingContextChanged?.();
         },
         setContextWindowUsageEnabled: (enabled) => {
             contextWindowUsageEnabled = enabled;
+        },
+        setLocale: (locale) => {
+            process.env.MAVIS_ELECTRON_LOCALE = locale;
         },
         setComputerUsePort: (port, generation) => {
             common.logger.info({ generation, source: 'runtime-computer-use-connect' }, 'Computer Use channel attached to ready runtime');
@@ -373,21 +523,43 @@ async function prepareRuntimeWithProxyFetch(init, brokers, proxyFetch, transferr
         setRunawayGuardConfig: (config) => {
             runawayGuardConfig = config;
         },
+        setAccountHoldPolicy: (policy) => {
+            accountHoldPolicy = policy;
+        },
+        setPromptSuggestionPolicy: (policy) => {
+            promptSuggestionPolicy = policy;
+        },
+        setAdvisorPolicy: (policy) => {
+            advisorPolicy = policy;
+        },
+        setBunnyPolicy: (policy) => {
+            bunnyPolicy = policy;
+        },
         setToolResultCompactionConfig: (config) => {
             toolResultCompactionConfig = config;
+        },
+        setBunnyContextConfig: (config) => {
+            bunnyContextConfig = config;
         },
         setCollectionPolicy: (policy) => {
             collectionPolicy = policy;
             host.apiHost.workspaceIndexingRemoteWorker.notifyCollectionPolicyChanged();
         },
         shutdown: async () => {
+            stopReloadWatch?.();
             brokers.auth.close();
+            brokers.networkProbe?.close();
             brokers.browser.close();
-            brokers.wordEditor?.close();
-            brokers.excelEditor?.close();
+            brokers.pptPreview?.close();
+            brokers.pptQueries.close();
+            brokers.pluginAppearance.close();
             brokers.diagnostics.close();
+            brokers.remoteSession.close();
             brokers.miniApp.close();
             brokers.miniAppSurface.close();
+            brokers.miniAppTool.close();
+            unsubscribeMiniAppPermissions?.();
+            let shutdownFailure;
             try {
                 try {
                     await host.apiHost.shutdownChannelSubsystem?.();
@@ -400,7 +572,8 @@ async function prepareRuntimeWithProxyFetch(init, brokers, proxyFetch, transferr
                     // unified apiHost.close() drains services before closing the v1 host.
                     await host.apiHost.close?.();
                 }
-                catch {
+                catch (error) {
+                    shutdownFailure = error;
                     warn('runtime API host close failed');
                 }
                 try {
@@ -420,6 +593,8 @@ async function prepareRuntimeWithProxyFetch(init, brokers, proxyFetch, transferr
                 await Promise.allSettled([common.flushLocalRuntimeLogging(), common.flushImLogger()]);
                 await Promise.allSettled([common.shutdownLocalRuntimeLogging(), common.shutdownImLogger()]);
             }
+            if (shutdownFailure)
+                throw shutdownFailure;
         },
     };
 }
@@ -432,13 +607,27 @@ function warn(message, fields) {
     else
         console.warn(`[LocalRuntimeUtility] ${message}`);
 }
+/** 写日志文件失败时带上的字段：错误码和系统调用，取不到的就不带；不带文件路径。 */
+function diskLogErrorFields(err) {
+    const { code, syscall } = err;
+    const fields = {
+        ...(typeof code === 'string' ? { code } : {}),
+        ...(typeof syscall === 'string' ? { syscall } : {}),
+    };
+    return Object.keys(fields).length > 0 ? fields : undefined;
+}
 const parentPort = process.parentPort;
 if (parentPort) {
+    const storageCleanup = new UtilityStorageCleanupClient((message) => parentPort.postMessage(message));
     const auth = new UtilityAuthRecoveryBrokerClient({
         postMessage: (message) => parentPort.postMessage(message),
     });
-    const excelEditor = new UtilityOfficeEditorClient((message) => parentPort.postMessage(message), 'excel-editor');
-    const wordEditor = new UtilityWordEditorClient((message) => parentPort.postMessage(message));
+    const networkProbe = new UtilityNetworkProbeBrokerClient({
+        postMessage: (message) => parentPort.postMessage(message),
+    });
+    const pptPreview = new UtilityPptPreviewRenderClient((message) => parentPort.postMessage(message));
+    const pptQueries = new UtilityPptPreviewQueryServer((message) => parentPort.postMessage(message));
+    const pluginAppearance = new UtilityPluginAppearanceServer((message) => parentPort.postMessage(message));
     const browser = new UtilityBrowserBrokerClient({
         postMessage: (message) => parentPort.postMessage(message),
     });
@@ -451,10 +640,16 @@ if (parentPort) {
     const miniAppSurface = new UtilityMiniAppSurfaceClient({
         postMessage: (message) => parentPort.postMessage(message),
     });
+    const miniAppTool = new UtilityMiniAppToolBroker({
+        postMessage: (message) => parentPort.postMessage(message),
+    });
     const memoryMonitor = new UtilityRuntimeMemoryMonitor({
         postMessage: (message) => parentPort.postMessage(message),
     });
     const computerUse = new UtilityComputerUseBrokerClient({
+        postMessage: (message) => parentPort.postMessage(message),
+    });
+    const remoteSession = new UtilityRemoteSessionBrokerClient({
         postMessage: (message) => parentPort.postMessage(message),
     });
     startLocalRuntimeUtilityServer({
@@ -463,11 +658,15 @@ if (parentPort) {
             memoryMonitor.setOutputDirectory(resolveLocalRuntimeV2DirectoryContract(init.dataDir).diagnostics);
             const surface = await prepareRuntime(init, {
                 auth,
+                networkProbe,
                 browser,
-                wordEditor,
-                excelEditor,
+                storageCleanup,
+                pptPreview,
+                pptQueries,
+                pluginAppearance,
                 diagnostics,
                 computerUse,
+                remoteSession,
                 reportSkillRegistryDiagnostic: (event) => {
                     try {
                         const message = {
@@ -482,6 +681,7 @@ if (parentPort) {
                 },
                 miniApp,
                 miniAppSurface,
+                miniAppTool,
                 reportWorkspaceIndexingObservation: (message) => {
                     try {
                         parentPort.postMessage(message);
@@ -490,24 +690,70 @@ if (parentPort) {
                         // Product observation must not affect capture or search.
                     }
                 },
+                reportMiniAppCreationObservation: (message) => {
+                    try {
+                        parentPort.postMessage(message);
+                    }
+                    catch {
+                        // Product observation must not affect creation records.
+                    }
+                },
+                reportMiniAppPermissionsChanged: (message) => {
+                    try {
+                        parentPort.postMessage(message);
+                    }
+                    catch {
+                        // A lost notice only delays the Host's next read of the list.
+                    }
+                },
+                requestDevReload: () => parentPort.postMessage({ type: 'runtime-dev-reload-ready' }),
+                reportPowerDemand: (active) => {
+                    try {
+                        const message = { type: 'runtime-power-demand', active };
+                        parentPort.postMessage(message);
+                    }
+                    catch {
+                        // Power policy must not affect Turn or Scheduler behavior.
+                    }
+                },
+                reportAgentShellDiscovery: (active) => {
+                    try {
+                        const message = {
+                            type: 'runtime-agent-shell-discovery',
+                            active,
+                        };
+                        parentPort.postMessage(message);
+                    }
+                    catch {
+                        // Diagnostics for a later recovery must not affect shell discovery.
+                    }
+                },
             }, ports);
             return {
                 ...surface,
                 shutdown: async () => {
+                    // Main stops accepting cleanup requests before asking this Runtime to drain.
+                    storageCleanup.close();
                     memoryMonitor.dispose();
                     await surface.shutdown();
                 },
             };
         },
-        handleMainMessage: (message) => auth.handleMessage(message) ||
-            wordEditor.handleMessage(message) ||
-            excelEditor.handleMessage(message) ||
+        handleMainMessage: (message) => storageCleanup.handleMessage(message) ||
+            auth.handleMessage(message) ||
+            networkProbe.handleMessage(message) ||
+            pptPreview.handleMessage(message) ||
+            pptQueries.handleMessage(message) ||
+            pluginAppearance.handleMessage(message) ||
             browser.handleMessage(message) ||
             diagnostics.handleMessage(message) ||
             computerUse.handleMessage(message) ||
+            remoteSession.handleMessage(message) ||
             miniApp.handleMessage(message) ||
             miniAppSurface.handleMessage(message) ||
-            memoryMonitor.handleMessage(message),
+            miniAppTool.handleMessage(message) ||
+            memoryMonitor.handleMessage(message) ||
+            handleNetworkServiceGone(message),
         exit: (code) => process.exit(code),
         sampleHealth: () => {
             const memory = process.memoryUsage();
@@ -534,7 +780,7 @@ if (parentPort) {
             // The dynamic import is cached after the first call; before the
             // runtime ever loaded the module, both flush functions are safe
             // no-ops (disk transports not configured yet).
-            const common = await importEsm('@mavis/local-runtime/common');
+            const common = await importEsm('@mavis/local-runtime-v2/logging');
             await Promise.allSettled([common.flushLocalRuntimeLogging(), common.flushImLogger()]);
         },
         log: (message, fields) => {

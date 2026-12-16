@@ -1,7 +1,16 @@
-import { BaseWindow } from "electron";
 import { getCategoryLogger } from "../../utils/logger";
 import { OFFSCREEN_BOUNDS } from "./embedded-browser-manager-helpers";
 const browserInputDiagnosticLogger = getCategoryLogger('archon', 'browser-input');
+/**
+ * Abort reason used when a foreground reveal takes over a target from a hidden
+ * background action. The reveal only needs the shared render slot back: the
+ * render request ends, while the page action it carried keeps running in the
+ * foreground (EmbeddedBrowserManager.withTabOperation hands it over).
+ */
+export let BACKGROUND_RENDER_FOREGROUND_CLAIM_REASON = 'background-render-target-claimed-by-foreground';
+export function isBackgroundRenderForegroundClaim(signal) {
+    return signal?.reason === BACKGROUND_RENDER_FOREGROUND_CLAIM_REASON;
+}
 export let BACKGROUND_BROWSER_RENDER_BOUNDS = {
     x: 0,
     y: 0,
@@ -21,38 +30,10 @@ const DEFAULT_MAX_QUEUED_PER_TARGET = 1;
 const DEFAULT_OPERATION_TIMEOUT_MS = 60000;
 const DEFAULT_SLOT_COUNT = 2;
 const MAX_SLOT_COUNT = 4;
-function createBackgroundWindow(slotIndex) {
-    const window = new BaseWindow({
-        title: `Mavis Browser Background Render Host ${slotIndex + 1}`,
-        x: -10000,
-        y: -10000,
-        width: BACKGROUND_BROWSER_RENDER_BOUNDS.width,
-        height: BACKGROUND_BROWSER_RENDER_BOUNDS.height,
-        show: false,
-        opacity: 0,
-        frame: false,
-        transparent: true,
-        backgroundColor: '#00000000',
-        hasShadow: false,
-        focusable: false,
-        skipTaskbar: true,
-        hiddenInMissionControl: true,
-        movable: false,
-        minimizable: false,
-        maximizable: false,
-        fullscreenable: false,
-    });
-    // A fully hidden BaseWindow has no display surface on macOS. Keep one
-    // transparent, input-ignoring host shown without activation so the attached
-    // WebContentsView remains compositor-backed without leaking desktop UI.
-    window.setIgnoreMouseEvents(true);
-    window.showInactive();
-    return window;
-}
 /**
- * Owns a small pool of non-focusable, off-desktop compositor surfaces shared by
+ * Schedules hidden Browser actions over a small pool of render slots shared by
  * session-scoped Browser tabs. Each tab keeps its own WebContents state; a slot
- * only provides temporary compositor ownership while an action is running.
+ * only grants a temporary background-rendering lease while an action is running.
  * Operations for the same tab remain serialized even when another slot is idle.
  */
 export class BackgroundBrowserRenderHost {
@@ -65,7 +46,6 @@ export class BackgroundBrowserRenderHost {
         this.disposed = false;
         this.slots = Array.from({ length: this.slotCount() }, (_, index) => ({
             index,
-            window: null,
             activeRequest: null,
         }));
     }
@@ -184,28 +164,9 @@ export class BackgroundBrowserRenderHost {
             request.controller.abort('background-render-host-destroyed');
             this.settleRequest(request, 'reject', this.unavailableError());
         }
-        const windows = new Set();
         for (const slot of this.slots) {
             slot.activeRequest?.controller.abort('background-render-host-destroyed');
-            if (slot.window)
-                windows.add(slot.window);
-            slot.window = null;
         }
-        for (const hostWindow of windows) {
-            if (!hostWindow.isDestroyed())
-                hostWindow.destroy();
-        }
-    }
-    ensureWindow(slot) {
-        if (slot.window && !slot.window.isDestroyed())
-            return slot.window;
-        const hostWindow = (this.options.createWindow ?? createBackgroundWindow)(slot.index);
-        slot.window = hostWindow;
-        hostWindow.on('closed', () => {
-            if (slot.window === hostWindow)
-                slot.window = null;
-        });
-        return hostWindow;
     }
     startRequest(request, slot) {
         if (request.settled) {
@@ -216,7 +177,7 @@ export class BackgroundBrowserRenderHost {
         // ownership at dequeue time so a foreground reveal that happened while it
         // waited cannot be undone by a stale background attachment.
         if (this.isForegroundOwned(request.target)) {
-            request.controller.abort('background-render-target-claimed-by-foreground');
+            request.controller.abort(BACKGROUND_RENDER_FOREGROUND_CLAIM_REASON);
             this.settleRequest(request, 'reject', this.foregroundClaimError());
             this.startAvailableRequests();
             return;
@@ -239,48 +200,61 @@ export class BackgroundBrowserRenderHost {
         });
         void (async () => {
             let attached = false;
+            let releaseRendering;
+            let outcome = 'reject';
+            let value;
             try {
                 if (this.disposed)
                     throw this.unavailableError();
                 if (request.controller.signal.aborted)
                     throw this.abortedError();
-                const hostWindow = this.ensureWindow(slot);
-                hostWindow.setBounds({
-                    x: -10000,
-                    y: -10000,
-                    width: request.renderBounds.width,
-                    height: request.renderBounds.height,
-                });
-                request.target.attachToParent(hostWindow, request.renderBounds);
+                releaseRendering = await request.target.beginBackgroundRendering(request.renderBounds);
                 attached = true;
+                if (request.controller.signal.aborted)
+                    throw this.abortedError();
                 const webContents = request.target.getWebContents();
                 if (webContents && !webContents.isDestroyed()) {
                     try {
                         webContents.invalidate();
                     }
                     catch {
-                        // The renderer may navigate or exit while it is being attached.
+                        // The renderer may navigate or exit while it starts rendering.
                     }
                 }
                 const result = await this.runActiveOperation(request);
                 if (request.controller.signal.aborted)
                     throw this.abortedError();
-                this.settleRequest(request, 'resolve', result);
+                outcome = 'resolve';
+                value = result;
             }
             catch (error) {
-                this.settleRequest(request, 'reject', error);
+                value = error;
             }
             finally {
-                // Negative bounds detach the view while preserving the WebContents and
+                // Negative bounds hide the guest while preserving the WebContents and
                 // its authenticated DOM/form state for the next action or foreground reveal.
                 if (attached && this.isBackgroundOwner(request)) {
-                    request.target.setBounds(OFFSCREEN_BOUNDS);
+                    try {
+                        await request.target.setBounds(OFFSCREEN_BOUNDS);
+                    }
+                    catch {
+                        /* Host teardown already removed the guest. */
+                    }
+                }
+                try {
+                    releaseRendering?.();
+                }
+                catch {
+                    // A destroyed guest must not prevent releasing the slot and caller.
                 }
                 if (this.isBackgroundOwner(request)) {
                     this.setTargetOwnership(request.target, 'none');
                 }
                 if (slot.activeRequest === request)
                     slot.activeRequest = null;
+                // Foreground claims must wait for the DOM layout and render lease to
+                // finish, not just the action, or late cleanup can hide the revealed page.
+                this.settleRequest(request, outcome, value);
                 this.cleanupRequest(request);
                 browserInputDiagnosticLogger.info({
                     msg: '[EmbeddedBrowserOperation] render-host-active',
@@ -317,7 +291,7 @@ export class BackgroundBrowserRenderHost {
             if (this.isForegroundOwned(request.target)) {
                 this.queue.splice(index, 1);
                 index -= 1;
-                request.controller.abort('background-render-target-claimed-by-foreground');
+                request.controller.abort(BACKGROUND_RENDER_FOREGROUND_CLAIM_REASON);
                 this.settleRequest(request, 'reject', this.foregroundClaimError());
                 continue;
             }
@@ -391,13 +365,13 @@ export class BackgroundBrowserRenderHost {
         for (const slot of this.slots) {
             const active = slot.activeRequest;
             if (active?.target === target) {
-                active.controller.abort('background-render-target-claimed-by-foreground');
+                active.controller.abort(BACKGROUND_RENDER_FOREGROUND_CLAIM_REASON);
             }
         }
         for (const request of [...this.queue]) {
             if (request.target !== target || !this.removeQueuedRequest(request))
                 continue;
-            request.controller.abort('background-render-target-claimed-by-foreground');
+            request.controller.abort(BACKGROUND_RENDER_FOREGROUND_CLAIM_REASON);
             this.settleRequest(request, 'reject', this.foregroundClaimError());
         }
     }

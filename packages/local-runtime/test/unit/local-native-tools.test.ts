@@ -1,6 +1,6 @@
 import { access, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { delimiter, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { describe, expect, it, vi } from 'vitest';
@@ -20,6 +20,48 @@ import { initSkillService } from '../../src/skills/skill-service.js';
 const packageRoot = join(dirname(fileURLToPath(import.meta.url)), '../..');
 
 describe('local native turn tools', () => {
+  it.skipIf(process.platform === 'win32')('reads nativeDelete from the live config for an existing Bash tool', async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), 'native-bash-policy-'));
+    let nativeDelete = false;
+    const environments: NodeJS.ProcessEnv[] = [];
+    const configGetter = vi.fn(() => ({ dataDir, provider: {}, permission: { nativeDelete } }));
+    const tools = buildLocalNativeRuntimeTools({
+      dataDir,
+      workspaceRoot: dataDir,
+      agentName: 'mavis',
+      configGetter,
+      sandboxOperationsFactory: {
+        create: () => ({
+          exec: async (_command, _cwd, options) => {
+            environments.push(options.env!);
+            return { exitCode: 0 };
+          },
+        }),
+      },
+    });
+    const bash = tools.find((tool) => tool.def.name === 'bash')!;
+    const shim = join(dataDir, 'shims');
+    vi.stubEnv('PATH', [shim, process.env.PATH].join(delimiter));
+    try {
+      expect(configGetter).not.toHaveBeenCalled();
+      for (const enabled of [false, true, false]) {
+        nativeDelete = enabled;
+        const result = await bash.impl.execute(
+          { sessionId: 'bash-session', turnId: 'bash-turn' },
+          { command: 'true' },
+        );
+        expect(result.isError).toBeFalsy();
+      }
+      expect(environments[0]!.PATH?.split(delimiter)).toContain(shim);
+      expect(environments[1]!.PATH?.split(delimiter)).not.toContain(shim);
+      expect(environments[2]!.PATH).toBe(environments[0]!.PATH);
+      expect(configGetter).toHaveBeenCalledTimes(3);
+    } finally {
+      vi.unstubAllEnvs();
+      await rm(dataDir, { recursive: true, force: true });
+    }
+  });
+
   it('exposes native web_search only when the local product owner gate is enabled', () => {
     const base = {
       workspaceRoot: '/workspace',
@@ -175,7 +217,7 @@ describe('local native turn tools', () => {
     expect(withoutCron?.def.description).not.toContain('command: "cron');
     expect(withoutCron?.def.description).not.toMatch(/scheduled tasks/i);
     expect(JSON.stringify(withoutCron?.def.schema)).not.toMatch(/cron/i);
-    expect(withCron?.def.description).toContain('cron — local desktop scheduled tasks');
+    expect(withCron?.def).toEqual(withoutCron?.def);
   });
 
   it('strips Cron-only args from the model-visible Mavis schema when Cron is absent', () => {
@@ -210,13 +252,16 @@ describe('local native turn tools', () => {
       'active_hours',
       'quiet_on_skip',
       'timezone',
-      'model',
       'prompt',
       'session',
     ]) {
       expect(withoutCron).not.toHaveProperty(field);
-      expect(withCron).toHaveProperty(field);
+      expect(withCron).not.toHaveProperty(field);
     }
+    expect(withoutCron.model).toMatchObject({
+      description: expect.stringContaining('session update'),
+    });
+    expect(Object.keys(withoutCron).sort()).toEqual(Object.keys(withCron).sort());
 
     // Session and MCP command arguments remain available.
     for (const field of ['session_id', 'mode', 'agent_name', 'limit', 'cursor', 'enabled']) {
@@ -259,14 +304,7 @@ describe('local native turn tools', () => {
       mavisCronAdapter: {} as never,
     }).find((tool) => tool.def.name === 'mavis');
 
-    expect(stillHasCron?.def.description).toContain('cron — local desktop scheduled tasks');
-    const schema = stillHasCron?.def.schema as {
-      properties: { command: { description: string }; args: { description: string; properties: Record<string, unknown> } };
-    };
-    expect(schema.properties.command.description).toContain('cron resolve-model');
-    expect(schema.properties.args.description).toContain('cron once requires exactly one');
-    expect(schema.properties.args.properties).toHaveProperty('cron_id');
-    expect(schema.properties.args.properties).toHaveProperty('model');
+    expect(stillHasCron?.def).toEqual(withoutCron.def);
   });
 
   it('keeps the Memory tool read-only when a session disables memory writes', async () => {
@@ -343,9 +381,9 @@ describe('local native turn tools', () => {
 
       const names = tools.map((tool) => tool.def.name);
       expect(names).toContain('read');
-      expect(names).toContain('skill');
       expect(names).toEqual(expect.arrayContaining(['task_query', 'task_output', 'task_stop']));
       for (const hidden of [
+        'skill',
         'write',
         'edit',
         'bash',
@@ -770,35 +808,39 @@ describe('local native turn tools', () => {
           deleteSession: async () => ({ success: true }),
           listMessages: async (req) => {
             sessionCalls.push(req);
-            return { messages: [{ content: 'ok' }] };
+            return { messages: [{ msg_id: 'msg-1', msg_content: 'ok' }] };
           },
         },
       });
 
-      const mavis = tools.find((tool) => tool.def.name === 'mavis');
-      expect(mavis).toBeDefined();
+      const cronRead = tools.find((tool) => tool.def.name === 'cron_read');
+      const sessionMessages = tools.find((tool) => tool.def.name === 'session_messages');
+      const mcpCreate = tools.find((tool) => tool.def.name === 'mcp_server_create');
+      expect(cronRead).toBeDefined();
+      expect(sessionMessages).toBeDefined();
+      expect(mcpCreate).toBeDefined();
 
-      const cronResult = await mavis!.impl.execute(
+      const cronResult = await cronRead!.impl.execute(
         { sessionId: 'session-current', turnId: 'turn-1', agentName: 'mavis' },
-        { command: 'cron list', args: { agent_name: 'me', limit: 1 } },
+        { view: 'list', agent_name: 'me', limit: 1 },
       );
       expect(JSON.parse(cronResult.text)).toMatchObject({
         ok: true,
-        command: 'cron list',
         response: { tasks: [{ cronId: 'cron-1', agentName: 'mavis' }] },
       });
       expect(cronCalls).toEqual([{ agentName: 'mavis', limit: 1 }]);
 
-      const cronSessionsResult = await mavis!.impl.execute(
+      const cronSessionsResult = await cronRead!.impl.execute(
         { sessionId: 'session-current', turnId: 'turn-1', agentName: 'mavis' },
         {
-          command: 'cron sessions',
-          args: { cron_id: 'cron-1', cursor: 'sess-0', limit: 1 },
+          view: 'runs',
+          cron_id: 'cron-1',
+          cursor: 'sess-0',
+          limit: 1,
         },
       );
       expect(JSON.parse(cronSessionsResult.text)).toMatchObject({
         ok: true,
-        command: 'cron sessions',
         response: {
           sessions: [{ sessionId: 'sess-1', createdAt: 1700000000000 }],
           hasMore: true,
@@ -807,27 +849,22 @@ describe('local native turn tools', () => {
       });
       expect(cronSessionCalls).toEqual([{ cronId: 'cron-1', cursor: 'sess-0', limit: 1 }]);
 
-      const sessionResult = await mavis!.impl.execute(
+      const sessionResult = await sessionMessages!.impl.execute(
         { sessionId: 'session-current', turnId: 'turn-1', agentName: 'mavis' },
-        { command: 'session messages', args: { session_id: 'me' } },
+        { session_id: 'me' },
       );
       expect(JSON.parse(sessionResult.text)).toMatchObject({
         ok: true,
-        command: 'session messages',
-        response: { messages: [{ content: 'ok' }] },
+        response: { messages: [{ msg_id: 'msg-1', msg_content: 'ok' }] },
       });
-      expect(sessionCalls).toEqual([{ sessionId: 'session-current' }]);
+      expect(sessionCalls).toEqual([expect.objectContaining({ sessionId: 'session-current' })]);
 
-      const mcpResult = await mavis!.impl.execute(
+      const mcpResult = await mcpCreate!.impl.execute(
         { sessionId: 'session-current', turnId: 'turn-1', agentName: 'mavis' },
-        {
-          command: 'mcp create',
-          args: { name: 'docs', transport: 'stdio', command: 'npx', enabled: false },
-        },
+        { name: 'docs', transport: 'stdio', command: 'npx', enabled: false },
       );
       expect(JSON.parse(mcpResult.text)).toMatchObject({
         ok: true,
-        command: 'mcp create',
         response: { server: { name: 'docs', enabled: false } },
       });
       expect(busEvents).toContainEqual({
@@ -1102,7 +1139,7 @@ describe('local native turn tools', () => {
   it('blocks direct skill reads when the owning capability is disabled', async () => {
     const dataDir = await mkdtemp(join(tmpdir(), 'local-native-owned-skills-'));
     try {
-      initSkillService({
+      const { runtime: skillRuntime } = initSkillService({
         configGetter: () => ({
           dataDir,
           defaultModel: 'test/model',
@@ -1122,6 +1159,7 @@ describe('local native turn tools', () => {
         ],
       });
       const { nativeTools: tools } = await buildLocalTurnToolSources({
+        skillRuntime,
         toolsDisabled: false,
         workspaceRoot: process.cwd(),
         agentName: 'mavis',
@@ -1132,7 +1170,7 @@ describe('local native turn tools', () => {
         threadGoal: { runtimeToolsFor: () => [] } as never,
         emitBusEvent: () => {},
         builtinCapabilities: resolveAgentCapabilities({
-          tools: ['read', 'write'],
+          tools: ['read', 'write', 'skill'],
           skills: ['visual-page'],
           features: { mavis: false, delegation: false },
         }),
@@ -1159,7 +1197,7 @@ describe('local native turn tools', () => {
   it('keeps Mavis-owned skill reads when the Mavis feature owner is selected', async () => {
     const dataDir = await mkdtemp(join(tmpdir(), 'local-native-mavis-skills-'));
     try {
-      initSkillService({
+      const { runtime: skillRuntime } = initSkillService({
         configGetter: () => ({
           dataDir,
           defaultModel: 'test/model',
@@ -1173,6 +1211,7 @@ describe('local native turn tools', () => {
         ],
       });
       const { nativeTools: tools } = await buildLocalTurnToolSources({
+        skillRuntime,
         toolsDisabled: false,
         workspaceRoot: process.cwd(),
         agentName: 'mavis',
@@ -1183,7 +1222,7 @@ describe('local native turn tools', () => {
         threadGoal: { runtimeToolsFor: () => [] } as never,
         emitBusEvent: () => {},
         builtinCapabilities: resolveAgentCapabilities({
-          tools: [],
+          tools: ['skill'],
           skills: [],
           features: { mavis: true, delegation: false },
         }),
@@ -1211,7 +1250,7 @@ describe('local native turn tools', () => {
   it('reads miniapp-creator through the generic Skill allowlist only when Host lifecycle is available', async () => {
     const dataDir = await mkdtemp(join(tmpdir(), 'local-native-miniapp-skill-'));
     try {
-      initSkillService({
+      const { runtime: skillRuntime } = initSkillService({
         configGetter: () => ({ dataDir, defaultModel: 'test/model' }),
         skillRegistryRoots: [
           {
@@ -1224,6 +1263,7 @@ describe('local native turn tools', () => {
       const buildSkill = async (miniappAvailable: boolean) => {
         const sessionId = `miniapp-skill-${miniappAvailable ? 'available' : 'unavailable'}`;
         const { nativeTools } = await buildLocalTurnToolSources({
+          skillRuntime,
           toolsDisabled: false,
           workspaceRoot: process.cwd(),
           agentName: 'mavis',
@@ -1234,7 +1274,7 @@ describe('local native turn tools', () => {
           threadGoal: { runtimeToolsFor: () => [] } as never,
           emitBusEvent: () => {},
           builtinCapabilities: resolveAgentCapabilities({
-            tools: ['read', 'write', 'edit', 'bash'],
+            tools: ['read', 'write', 'edit', 'bash', 'skill'],
             skills: [],
             features: { mavis: false, delegation: false, webSearch: false },
           }),

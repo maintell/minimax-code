@@ -41,7 +41,7 @@ overrides:
   '@modelcontextprotocol/sdk': 1.30.0
   '@nodable/entities': 2.1.1
   '@opentelemetry/api': 1.9.0
-  '@opentelemetry/semantic-conventions': 1.43.0
+  '@opentelemetry/semantic-conventions': 1.45.0
   '@protobufjs/inquire': 1.1.0
   '@sinclair/typebox': 0.34.49
   '@slack/types': 2.20.1
@@ -161,6 +161,9 @@ importers:
       '@mavis/browser-core':
         specifier: file:./vendor/@mavis/browser-core
         version: file:vendor/@mavis/browser-core
+      '@mavis/computer-use':
+        specifier: file:./vendor/@mavis/computer-use
+        version: file:vendor/@mavis/computer-use
       '@mavis/config':
         specifier: file:./vendor/@mavis/config
         version: file:vendor/@mavis/config
@@ -176,12 +179,9 @@ importers:
       '@mavis/goal':
         specifier: file:./vendor/@mavis/goal
         version: file:vendor/@mavis/goal(@modelcontextprotocol/sdk@1.30.0(zod@4.6.7))(ws@8.20.0)
-      '@mavis/local-runtime':
-        specifier: file:./vendor/@mavis/local-runtime
-        version: file:vendor/@mavis/local-runtime(ws@8.20.0)
       '@mavis/local-runtime-v2':
         specifier: file:./vendor/@mavis/local-runtime-v2
-        version: file:vendor/@mavis/local-runtime-v2(@modelcontextprotocol/sdk@1.30.0(zod@4.6.7))(@opentelemetry/api@1.9.0)(ws@8.20.0)(zod@4.6.7)
+        version: file:vendor/@mavis/local-runtime-v2(@opentelemetry/api@1.9.0)(ws@8.20.0)
       '@mavis/mcode-tools-host':
         specifier: file:./vendor/@mavis/mcode-tools-host
         version: file:vendor/@mavis/mcode-tools-host
@@ -230,15 +230,15 @@ importers:
       '@mavis/thrift-gen-client':
         specifier: file:./vendor/@mavis/thrift-gen-client
         version: file:vendor/@mavis/thrift-gen-client
+      '@minimax/mcode-app-server-protocol':
+        specifier: file:./vendor/@minimax/mcode-app-server-protocol
+        version: file:vendor/@minimax/mcode-app-server-protocol
       '@minimax/mcode-sandbox-runtime':
         specifier: file:./vendor/@minimax/mcode-sandbox-runtime
         version: file:vendor/@minimax/mcode-sandbox-runtime
-      '@opentelemetry/api':
-        specifier: 1.9.0
-        version: 1.9.0
-      '@opentelemetry/semantic-conventions':
-        specifier: 1.43.0
-        version: 1.43.0
+      '@minimax/model-access-sdk':
+        specifier: file:./vendor/@minimax/model-access-sdk
+        version: file:vendor/@minimax/model-access-sdk
       '@slack/socket-mode':
         specifier: 2.0.6
         version: 2.0.6
@@ -296,6 +296,9 @@ importers:
       electron-updater:
         specifier: 6.8.3
         version: 6.8.3
+      esbuild:
+        specifier: 0.25.12
+        version: 0.25.12
       extract-zip:
         specifier: 2.0.1
         version: 2.0.1
@@ -311,6 +314,9 @@ importers:
       mime-types:
         specifier: 2.1.35
         version: 2.1.35
+      node-id3:
+        specifier: 0.2.9
+        version: 0.2.9
       node-pty:
         specifier: file:./vendor/node-pty
         version: file:vendor/node-pty
@@ -320,6 +326,21 @@ importers:
       ogg-opus-decoder:
         specifier: 1.7.3
         version: 1.7.3
+      pdf-lib:
+        specifier: 1.17.1
+        version: 1.17.1
+      piexifjs:
+        specifier: 1.0.6
+        version: 1.0.6
+      png-chunk-text:
+        specifier: 1.0.0
+        version: 1.0.0
+      png-chunks-encode:
+        specifier: 1.0.0
+        version: 1.0.0
+      png-chunks-extract:
+        specifier: 1.0.0
+        version: 1.0.0
       proper-lockfile:
         specifier: 4.1.2
         version: 4.1.2
@@ -332,6 +353,9 @@ importers:
       saxes:
         specifier: 6.0.0
         version: 6.0.0
+      sm-crypto:
+        specifier: 0.4.0
+        version: 0.4.0
       turndown:
         specifier: 7.2.4
         version: 7.2.4
@@ -567,11 +591,167 @@ packages:
     engines: {node: '>=14.14'}
     hasBin: true
 
+  '@esbuild/aix-ppc64@0.25.12':
+    resolution: {integrity: sha512-Hhmwd6CInZ3dwpuGTF8fJG6yoWmsToE+vYgD4nytZVxcu1ulHpUQRAB1UJ8+N1Am3Mz4+xOByoQoSZf4D+CpkA==}
+    engines: {node: '>=18'}
+    cpu: [ppc64]
+    os: [aix]
+
+  '@esbuild/android-arm64@0.25.12':
+    resolution: {integrity: sha512-6AAmLG7zwD1Z159jCKPvAxZd4y/VTO0VkprYy+3N2FtJ8+BQWFXU+OxARIwA46c5tdD9SsKGZ/1ocqBS/gAKHg==}
+    engines: {node: '>=18'}
+    cpu: [arm64]
+    os: [android]
+
+  '@esbuild/android-arm@0.25.12':
+    resolution: {integrity: sha512-VJ+sKvNA/GE7Ccacc9Cha7bpS8nyzVv0jdVgwNDaR4gDMC/2TTRc33Ip8qrNYUcpkOHUT5OZ0bUcNNVZQ9RLlg==}
+    engines: {node: '>=18'}
+    cpu: [arm]
+    os: [android]
+
+  '@esbuild/android-x64@0.25.12':
+    resolution: {integrity: sha512-5jbb+2hhDHx5phYR2By8GTWEzn6I9UqR11Kwf22iKbNpYrsmRB18aX/9ivc5cabcUiAT/wM+YIZ6SG9QO6a8kg==}
+    engines: {node: '>=18'}
+    cpu: [x64]
+    os: [android]
+
+  '@esbuild/darwin-arm64@0.25.12':
+    resolution: {integrity: sha512-N3zl+lxHCifgIlcMUP5016ESkeQjLj/959RxxNYIthIg+CQHInujFuXeWbWMgnTo4cp5XVHqFPmpyu9J65C1Yg==}
+    engines: {node: '>=18'}
+    cpu: [arm64]
+    os: [darwin]
+
+  '@esbuild/darwin-x64@0.25.12':
+    resolution: {integrity: sha512-HQ9ka4Kx21qHXwtlTUVbKJOAnmG1ipXhdWTmNXiPzPfWKpXqASVcWdnf2bnL73wgjNrFXAa3yYvBSd9pzfEIpA==}
+    engines: {node: '>=18'}
+    cpu: [x64]
+    os: [darwin]
+
+  '@esbuild/freebsd-arm64@0.25.12':
+    resolution: {integrity: sha512-gA0Bx759+7Jve03K1S0vkOu5Lg/85dou3EseOGUes8flVOGxbhDDh/iZaoek11Y8mtyKPGF3vP8XhnkDEAmzeg==}
+    engines: {node: '>=18'}
+    cpu: [arm64]
+    os: [freebsd]
+
+  '@esbuild/freebsd-x64@0.25.12':
+    resolution: {integrity: sha512-TGbO26Yw2xsHzxtbVFGEXBFH0FRAP7gtcPE7P5yP7wGy7cXK2oO7RyOhL5NLiqTlBh47XhmIUXuGciXEqYFfBQ==}
+    engines: {node: '>=18'}
+    cpu: [x64]
+    os: [freebsd]
+
+  '@esbuild/linux-arm64@0.25.12':
+    resolution: {integrity: sha512-8bwX7a8FghIgrupcxb4aUmYDLp8pX06rGh5HqDT7bB+8Rdells6mHvrFHHW2JAOPZUbnjUpKTLg6ECyzvas2AQ==}
+    engines: {node: '>=18'}
+    cpu: [arm64]
+    os: [linux]
+
+  '@esbuild/linux-arm@0.25.12':
+    resolution: {integrity: sha512-lPDGyC1JPDou8kGcywY0YILzWlhhnRjdof3UlcoqYmS9El818LLfJJc3PXXgZHrHCAKs/Z2SeZtDJr5MrkxtOw==}
+    engines: {node: '>=18'}
+    cpu: [arm]
+    os: [linux]
+
+  '@esbuild/linux-ia32@0.25.12':
+    resolution: {integrity: sha512-0y9KrdVnbMM2/vG8KfU0byhUN+EFCny9+8g202gYqSSVMonbsCfLjUO+rCci7pM0WBEtz+oK/PIwHkzxkyharA==}
+    engines: {node: '>=18'}
+    cpu: [ia32]
+    os: [linux]
+
+  '@esbuild/linux-loong64@0.25.12':
+    resolution: {integrity: sha512-h///Lr5a9rib/v1GGqXVGzjL4TMvVTv+s1DPoxQdz7l/AYv6LDSxdIwzxkrPW438oUXiDtwM10o9PmwS/6Z0Ng==}
+    engines: {node: '>=18'}
+    cpu: [loong64]
+    os: [linux]
+
+  '@esbuild/linux-mips64el@0.25.12':
+    resolution: {integrity: sha512-iyRrM1Pzy9GFMDLsXn1iHUm18nhKnNMWscjmp4+hpafcZjrr2WbT//d20xaGljXDBYHqRcl8HnxbX6uaA/eGVw==}
+    engines: {node: '>=18'}
+    cpu: [mips64el]
+    os: [linux]
+
+  '@esbuild/linux-ppc64@0.25.12':
+    resolution: {integrity: sha512-9meM/lRXxMi5PSUqEXRCtVjEZBGwB7P/D4yT8UG/mwIdze2aV4Vo6U5gD3+RsoHXKkHCfSxZKzmDssVlRj1QQA==}
+    engines: {node: '>=18'}
+    cpu: [ppc64]
+    os: [linux]
+
+  '@esbuild/linux-riscv64@0.25.12':
+    resolution: {integrity: sha512-Zr7KR4hgKUpWAwb1f3o5ygT04MzqVrGEGXGLnj15YQDJErYu/BGg+wmFlIDOdJp0PmB0lLvxFIOXZgFRrdjR0w==}
+    engines: {node: '>=18'}
+    cpu: [riscv64]
+    os: [linux]
+
+  '@esbuild/linux-s390x@0.25.12':
+    resolution: {integrity: sha512-MsKncOcgTNvdtiISc/jZs/Zf8d0cl/t3gYWX8J9ubBnVOwlk65UIEEvgBORTiljloIWnBzLs4qhzPkJcitIzIg==}
+    engines: {node: '>=18'}
+    cpu: [s390x]
+    os: [linux]
+
+  '@esbuild/linux-x64@0.25.12':
+    resolution: {integrity: sha512-uqZMTLr/zR/ed4jIGnwSLkaHmPjOjJvnm6TVVitAa08SLS9Z0VM8wIRx7gWbJB5/J54YuIMInDquWyYvQLZkgw==}
+    engines: {node: '>=18'}
+    cpu: [x64]
+    os: [linux]
+
+  '@esbuild/netbsd-arm64@0.25.12':
+    resolution: {integrity: sha512-xXwcTq4GhRM7J9A8Gv5boanHhRa/Q9KLVmcyXHCTaM4wKfIpWkdXiMog/KsnxzJ0A1+nD+zoecuzqPmCRyBGjg==}
+    engines: {node: '>=18'}
+    cpu: [arm64]
+    os: [netbsd]
+
+  '@esbuild/netbsd-x64@0.25.12':
+    resolution: {integrity: sha512-Ld5pTlzPy3YwGec4OuHh1aCVCRvOXdH8DgRjfDy/oumVovmuSzWfnSJg+VtakB9Cm0gxNO9BzWkj6mtO1FMXkQ==}
+    engines: {node: '>=18'}
+    cpu: [x64]
+    os: [netbsd]
+
+  '@esbuild/openbsd-arm64@0.25.12':
+    resolution: {integrity: sha512-fF96T6KsBo/pkQI950FARU9apGNTSlZGsv1jZBAlcLL1MLjLNIWPBkj5NlSz8aAzYKg+eNqknrUJ24QBybeR5A==}
+    engines: {node: '>=18'}
+    cpu: [arm64]
+    os: [openbsd]
+
+  '@esbuild/openbsd-x64@0.25.12':
+    resolution: {integrity: sha512-MZyXUkZHjQxUvzK7rN8DJ3SRmrVrke8ZyRusHlP+kuwqTcfWLyqMOE3sScPPyeIXN/mDJIfGXvcMqCgYKekoQw==}
+    engines: {node: '>=18'}
+    cpu: [x64]
+    os: [openbsd]
+
+  '@esbuild/openharmony-arm64@0.25.12':
+    resolution: {integrity: sha512-rm0YWsqUSRrjncSXGA7Zv78Nbnw4XL6/dzr20cyrQf7ZmRcsovpcRBdhD43Nuk3y7XIoW2OxMVvwuRvk9XdASg==}
+    engines: {node: '>=18'}
+    cpu: [arm64]
+    os: [openharmony]
+
+  '@esbuild/sunos-x64@0.25.12':
+    resolution: {integrity: sha512-3wGSCDyuTHQUzt0nV7bocDy72r2lI33QL3gkDNGkod22EsYl04sMf0qLb8luNKTOmgF/eDEDP5BFNwoBKH441w==}
+    engines: {node: '>=18'}
+    cpu: [x64]
+    os: [sunos]
+
+  '@esbuild/win32-arm64@0.25.12':
+    resolution: {integrity: sha512-rMmLrur64A7+DKlnSuwqUdRKyd3UE7oPJZmnljqEptesKM8wx9J8gx5u0+9Pq0fQQW8vqeKebwNXdfOyP+8Bsg==}
+    engines: {node: '>=18'}
+    cpu: [arm64]
+    os: [win32]
+
+  '@esbuild/win32-ia32@0.25.12':
+    resolution: {integrity: sha512-HkqnmmBoCbCwxUKKNPBixiWDGCpQGVsrQfJoVGYLPT41XWF8lHuE5N6WhVia2n4o5QK5M4tYr21827fNhi4byQ==}
+    engines: {node: '>=18'}
+    cpu: [ia32]
+    os: [win32]
+
+  '@esbuild/win32-x64@0.25.12':
+    resolution: {integrity: sha512-alJC0uCZpTFrSL0CCDjcgleBXPnCrEAhTBILpeAp7M/OFgoqtAetfBzX0xM00MUsVVPpVjlPuMbREqnZCXaTnA==}
+    engines: {node: '>=18'}
+    cpu: [x64]
+    os: [win32]
+
   '@eshaz/web-worker@1.2.2':
     resolution: {integrity: sha512-WxXiHFmD9u/owrzempiDlBB1ZYqiLnm9s6aPc8AlFQalq2tKmqdmMr9GXOupDgzXtqnBipj8Un0gkIm7Sjf8mw==}
 
-  '@google/genai@1.52.0':
-    resolution: {integrity: sha512-gwSvbpiN/17O9TbsqSsE/OzZcpv5Fo4RQjdngGgogtuB9RsyJ8ZHhX5KjHj1bp5N9snN2eK8LDGXSaWW2hof8Q==}
+  '@google/genai@2.32.0':
+    resolution: {integrity: sha512-60c79uXpR0a47bmGqDxbXEBuQUalNmwo5mx5kqb91jIW4FoqpsLSt86DeVhRhtH5+s/16Wqxt3sXzFQn2U1OHQ==}
     engines: {node: '>=20.0.0'}
     peerDependencies:
       '@modelcontextprotocol/sdk': 1.30.0
@@ -595,6 +775,21 @@ packages:
   '@isaacs/fs-minipass@4.0.1':
     resolution: {integrity: sha512-wgm9Ehl2jpeqP3zw/7mo3kRHFp5MEDhqAdwy1fTGkHAwnkGOVsgpvQhL8B5n1qlb01jV3n/bI0ZfZp5lWA1k4w==}
     engines: {node: '>=18.0.0'}
+
+  '@jitl/quickjs-ffi-types@0.31.0':
+    resolution: {integrity: sha512-1yrgvXlmXH2oNj3eFTrkwacGJbmM0crwipA3ohCrjv52gBeDaD7PsTvFYinlAnqU8iPME3LGP437yk05a2oejw==}
+
+  '@jitl/quickjs-wasmfile-debug-asyncify@0.31.0':
+    resolution: {integrity: sha512-YkdzQdr1uaftFhgEnTRjTTZHk2SFZdpWO7XhOmRVbi6CEVsH9g5oNF8Ta1q3OuSJHRwwT8YsuR1YzEiEIJEk6w==}
+
+  '@jitl/quickjs-wasmfile-debug-sync@0.31.0':
+    resolution: {integrity: sha512-8XvloaaWBONqcHXYs5tWOjdhQVxzULilIfB2hvZfS6S+fI4m2+lFiwQy7xeP8ExHmiZ7D8gZGChNkdLgjGfknw==}
+
+  '@jitl/quickjs-wasmfile-release-asyncify@0.31.0':
+    resolution: {integrity: sha512-uz0BbQYTxNsFkvkurd7vk2dOg57ElTBLCuvNtRl4rgrtbC++NIndD5qv2+AXb6yXDD3Uy1O2PCwmoaH0eXgEOg==}
+
+  '@jitl/quickjs-wasmfile-release-sync@0.31.0':
+    resolution: {integrity: sha512-hYduecOByj9AsAfsJhZh5nA6exokmuFC8cls39+lYmTCGY51bgjJJJwReEu7Ff7vBWaQCL6TeDdVlnp2WYz0jw==}
 
   '@larksuiteoapi/node-sdk@1.60.0':
     resolution: {integrity: sha512-MS1eXx7K6HHIyIcCBkJLb21okoa8ZatUGQWZaCCUePm6a37RWFmT6ZKlKvHxAanSX26wNuNlwP0RhgscsE+T6g==}
@@ -683,6 +878,9 @@ packages:
   '@mavis/browser-core@file:vendor/@mavis/browser-core':
     resolution: {directory: vendor/@mavis/browser-core, type: directory}
 
+  '@mavis/computer-use@file:vendor/@mavis/computer-use':
+    resolution: {directory: vendor/@mavis/computer-use, type: directory}
+
   '@mavis/config@file:vendor/@mavis/config':
     resolution: {directory: vendor/@mavis/config, type: directory}
 
@@ -698,11 +896,11 @@ packages:
   '@mavis/goal@file:vendor/@mavis/goal':
     resolution: {directory: vendor/@mavis/goal, type: directory}
 
+  '@mavis/harness@file:vendor/@mavis/harness':
+    resolution: {directory: vendor/@mavis/harness, type: directory}
+
   '@mavis/local-runtime-v2@file:vendor/@mavis/local-runtime-v2':
     resolution: {directory: vendor/@mavis/local-runtime-v2, type: directory}
-
-  '@mavis/local-runtime@file:vendor/@mavis/local-runtime':
-    resolution: {directory: vendor/@mavis/local-runtime, type: directory}
 
   '@mavis/mcode-tools-host@file:vendor/@mavis/mcode-tools-host':
     resolution: {directory: vendor/@mavis/mcode-tools-host, type: directory}
@@ -755,10 +953,17 @@ packages:
   '@mavis/thrift-gen@file:vendor/@mavis/thrift-gen':
     resolution: {directory: vendor/@mavis/thrift-gen, type: directory}
 
+  '@minimax/mcode-app-server-protocol@file:vendor/@minimax/mcode-app-server-protocol':
+    resolution: {directory: vendor/@minimax/mcode-app-server-protocol, type: directory}
+    engines: {node: '>=20'}
+
   '@minimax/mcode-sandbox-runtime@file:vendor/@minimax/mcode-sandbox-runtime':
     resolution: {directory: vendor/@minimax/mcode-sandbox-runtime, type: directory}
     engines: {node: '>=20.11.0'}
     hasBin: true
+
+  '@minimax/model-access-sdk@file:vendor/@minimax/model-access-sdk':
+    resolution: {directory: vendor/@minimax/model-access-sdk, type: directory}
 
   '@mistralai/mistralai@2.2.1':
     resolution: {integrity: sha512-uKU8CZmL2RzYKmplsU01hii4p3pe4HqJefpWNRWXm1Tcm0Sm4xXfwSLIy4k7ZCPlbETCGcp69E7hZs+WOJ5itQ==}
@@ -776,6 +981,87 @@ packages:
       '@cfworker/json-schema':
         optional: true
 
+  '@napi-rs/keyring-darwin-arm64@2.1.1':
+    resolution: {integrity: sha512-H6uxAztj6GSDwnh/1JDHCtAqWvBTr+0+FGwOOw+rY568z7vFOqrJTTboePFuAnJSO7kNvq+yuyXJ9B5Ueco4yA==}
+    engines: {node: '>= 10'}
+    cpu: [arm64]
+    os: [darwin]
+
+  '@napi-rs/keyring-darwin-x64@2.1.1':
+    resolution: {integrity: sha512-RcHBNnOIzqliNU8Z0jc71bPs/PRn4IIO02XE6DV3HxVFAHo4CooNXDySCL+jbHhObLlSy9yynRn+wq5k+IAmRw==}
+    engines: {node: '>= 10'}
+    cpu: [x64]
+    os: [darwin]
+
+  '@napi-rs/keyring-freebsd-x64@2.1.1':
+    resolution: {integrity: sha512-IrM8IKBZKQzETI1BlvSpT6lRzC9eTIQ5TgUwcbQSiQTuXTEXAAHHvBYkoHicN2b2uqgAfO3dwN382CGRw0Ownw==}
+    engines: {node: '>= 10'}
+    cpu: [x64]
+    os: [freebsd]
+
+  '@napi-rs/keyring-linux-arm-gnueabihf@2.1.1':
+    resolution: {integrity: sha512-KMld1c9TRucQYV/qasA5jS/VZWCpxMOeHflrciOAsfhiVQ8VfA77grlhGD0kiWtz5e+2M6kYLH9iFmQhPROkGw==}
+    engines: {node: '>= 10'}
+    cpu: [arm]
+    os: [linux]
+
+  '@napi-rs/keyring-linux-arm64-gnu@2.1.1':
+    resolution: {integrity: sha512-AcMk+ZDP8H20Ml5vaTuSh/Ibh5vU4lrAavS2tjoJ7EJJBLDYssONINWrvVgy43SfzntgQVDBcU5GlMI+z5IMFA==}
+    engines: {node: '>= 10'}
+    cpu: [arm64]
+    os: [linux]
+    libc: [glibc]
+
+  '@napi-rs/keyring-linux-arm64-musl@2.1.1':
+    resolution: {integrity: sha512-wUHecqT9SMUaQCsJO6vtFEsMcfskspXf6+J0AtKsnK8/GnAAb4hf2FHtwp2ZUOecOk1kTW3LPhU5LwTMJ1LLeA==}
+    engines: {node: '>= 10'}
+    cpu: [arm64]
+    os: [linux]
+    libc: [musl]
+
+  '@napi-rs/keyring-linux-riscv64-gnu@2.1.1':
+    resolution: {integrity: sha512-hrfvuY0zxrpJOa4k/LzWkrB/R/nXnniz/I2V39X5pWgxKJ1iZBQI03/wT8OI7BwSv9czSh5LLeX/o5D5ywRHBg==}
+    engines: {node: '>= 10'}
+    cpu: [riscv64]
+    os: [linux]
+    libc: [glibc]
+
+  '@napi-rs/keyring-linux-x64-gnu@2.1.1':
+    resolution: {integrity: sha512-NHfMyYyu6laqRBzgfsB0zN12l+z5gz6xQqmLDT8ijevMMOc9ICcVo2GUJCPSX5WvRBgzui91D4R4QG0tahMurw==}
+    engines: {node: '>= 10'}
+    cpu: [x64]
+    os: [linux]
+    libc: [glibc]
+
+  '@napi-rs/keyring-linux-x64-musl@2.1.1':
+    resolution: {integrity: sha512-5E2pO2zqOv+HJr2YorAUYmqItv8ts2oa+BccxZ07/I7x3XvxqwZGtRbkp4wM8psv7phhIfgy+0kZ/ItBsGiDhg==}
+    engines: {node: '>= 10'}
+    cpu: [x64]
+    os: [linux]
+    libc: [musl]
+
+  '@napi-rs/keyring-win32-arm64-msvc@2.1.1':
+    resolution: {integrity: sha512-gn+Xg3oZmyC/pMIU0HTCyrIsncn2/u47H3JRQ8WKfPgS0KDCytcf2kuCCSShtNETSE5V8Zc18ymgIW5UrOQ5OA==}
+    engines: {node: '>= 10'}
+    cpu: [arm64]
+    os: [win32]
+
+  '@napi-rs/keyring-win32-ia32-msvc@2.1.1':
+    resolution: {integrity: sha512-DeMQnalb+ueYjskBBUjwv0b9xuN9vhs/vi2H4q/crERfDWgmqu77rGZOW4Bi9kDc7Za3t29yeZctEBZzjAtXuA==}
+    engines: {node: '>= 10'}
+    cpu: [ia32]
+    os: [win32]
+
+  '@napi-rs/keyring-win32-x64-msvc@2.1.1':
+    resolution: {integrity: sha512-DjRshMlsMdEyZTNpqfQYj60kDrCZLkl4y80U3w5WJQIj7ypToj02+A/hfJw/g68wzbSZ6uXhklyITQ1DABZAUg==}
+    engines: {node: '>= 10'}
+    cpu: [x64]
+    os: [win32]
+
+  '@napi-rs/keyring@2.1.1':
+    resolution: {integrity: sha512-7HUq8FHgW/O4s8ESvkxngTC9tOR/IyktdR0ral2VD0C8HDZk86FwPAH4qZyerKwS1DhJ6AhoebIsxcyw+Lbt1Q==}
+    engines: {node: '>= 10'}
+
   '@noble/hashes@1.8.0':
     resolution: {integrity: sha512-jCs9ldd7NwzpgXDIf6P3+NrHh9/sD6CQdxHyjQI+h/6rDNo88ypBxxz45UDuZHz9r3tNz7N/VInSVoVdtXEI4A==}
     engines: {node: ^14.21.3 || >=16}
@@ -791,9 +1077,11 @@ packages:
     resolution: {integrity: sha512-3giAOQvZiH5F9bMlMiv8+GSPMeqg0dbaeo58/0SlA9sxSqZhnUtxzX9/2FzyhS9sWQf5S0GJE0AKBrFqjpeYcg==}
     engines: {node: '>=8.0.0'}
 
-  '@opentelemetry/semantic-conventions@1.43.0':
-    resolution: {integrity: sha512-eSYWTm620tTk45EKSedaUL8MFYI8hW164hIXsgIHyxu3VobUB3fFCu5t0hQby6OoWRPsG1KkKUG2M5UadiLiVg==}
-    engines: {node: '>=14'}
+  '@pdf-lib/standard-fonts@1.0.0':
+    resolution: {integrity: sha512-hU30BK9IUN/su0Mn9VdlVKsWBS6GyhVfqjwl1FjZN4TxP6cCw0jP2w7V3Hf5uX7M0AZJ16vey9yE0ny7Sa59ZA==}
+
+  '@pdf-lib/upng@1.0.1':
+    resolution: {integrity: sha512-dQK2FUMQtowVP00mtIksrlZhdFXQZPC+taih1q4CvPZ5vqdxR/LKBaFg0oAfzd1GlHZXXSPdQfzQnt+ViGvEIQ==}
 
   '@peculiar/asn1-schema@2.11.0':
     resolution: {integrity: sha512-8xh4avo53/vXO6UEv9yaoJ83hY581geaLTygf61NPIXP5AeIZCPjJhpTaYU23IZkG+NpLN/C9FYzWp7hphIT9A==}
@@ -948,25 +1236,37 @@ packages:
     resolution: {integrity: sha512-4BAffykYOgO+5nzBWYwE3W90sBgLJoUPRWWcL8wlyiM8IB8ipJz3UMJ9KXQd1RKQXpKp8Tutn80HZtWsu2u76w==}
     engines: {node: '>=10'}
 
-  '@trycua/cua-driver-darwin-x64@0.22.1':
-    resolution: {integrity: sha512-sxYp6qnA5TCmr//vEQqUi9uhA1m6wWI4TOo5uYggIkUL3ebJIrcP4RPnqy2dYF3Y/GHwK7Si3MIk5DkTAnYezA==}
+  '@tencent-connect/qqbot-nodejs@1.1.0':
+    resolution: {integrity: sha512-XihJLLvW/AR90lhaejX4jRwz8HHXbR5ZDPeNKg1NO0p7+3TP2TuDkrgc+KxoGY6VUmSGN+2oyaFYCR9j/FYTPA==}
+    engines: {node: '>=20'}
+    peerDependencies:
+      mpg123-decoder: ^1.0.3
+      silk-wasm: ^3.7.1
+    peerDependenciesMeta:
+      mpg123-decoder:
+        optional: true
+      silk-wasm:
+        optional: true
+
+  '@trycua/cua-driver-darwin-x64@0.47.9':
+    resolution: {integrity: sha512-8ciKxWOlnBmZSRXa18iMmFcqCRi/wygi0Kubp17LxRhdt5Vb2mXI/2a9TeQ+rksyG+LxerhzjIasnh5Z9+cQ7A==}
     cpu: [x64]
     os: [darwin]
 
-  '@trycua/cua-driver-linux-arm64-gnu@0.22.1':
-    resolution: {integrity: sha512-jel+5Y4I7A0cOfNIzqTwOKb79LHfjRkDQzI+naKdt6pghY04Iez0yK+8LPAzD3XAr73yTCdShgz++h6aZuFrZQ==}
+  '@trycua/cua-driver-linux-arm64-gnu@0.47.9':
+    resolution: {integrity: sha512-Uq/1p2ZYGFYdlStBL6A/13aMJvYPXsmROiOD10+YvnXILzskgDSoEsyZ6Sb73gpJ3gzUUkuwFeyWsbMQ94cH9A==}
     cpu: [arm64]
     os: [linux]
     libc: [glibc]
 
-  '@trycua/cua-driver-linux-x64-gnu@0.22.1':
-    resolution: {integrity: sha512-H8/lKF8zSS9ZgUuEiQZSNEukRLsHUUFCWEyPdpJy6+yiBbN5eyU9jrb9CZPO1dIU0Diex6WU1kofzxaQcGJbgQ==}
+  '@trycua/cua-driver-linux-x64-gnu@0.47.9':
+    resolution: {integrity: sha512-FDZD5zjvIGUxFqUT05kx1IP+SoQA/YyMuN70uAj4mc5/1LQ79z3UGQSLn3SbCohKPi7IMw84iHiuDXgedWLpow==}
     cpu: [x64]
     os: [linux]
     libc: [glibc]
 
-  '@trycua/cua-driver-win32-arm64-msvc@0.22.1':
-    resolution: {integrity: sha512-bD9jcQ3/FjcMCICfCYN+9fqHTqsBo/c8wHp6kbprIlmoFrxV47mbtV9SP9Edib2xNfUzJp2p59C8Rgf25lbvQw==}
+  '@trycua/cua-driver-win32-arm64-msvc@0.47.9':
+    resolution: {integrity: sha512-EFhTsOBtivf7FPqJ7TfIBJ6QeUDVbLpCB7VZ3Z1Imxd7L3x8V83sZ7jM1MTres0UpFFmtrVja3se6x9IbOxnFg==}
     cpu: [arm64]
     os: [win32]
 
@@ -983,6 +1283,12 @@ packages:
 
   '@types/debug@4.1.13':
     resolution: {integrity: sha512-KSVgmQmzMwPlmtljOomayoR89W4FynCAi3E8PPs7vmDVPe84hT+vGPKkJfThkmXs0x0jAaa9U8uW8bbfyS2fWw==}
+
+  '@types/dom-mediacapture-transform@0.1.12':
+    resolution: {integrity: sha512-d7/QsLRwF864A5mgIM/YrfiglHoYn7zgCcAoJgW404r+2DwnNr7EBbLnCWpmOMgH8y0te73L1AV6H1bmauaWFw==}
+
+  '@types/dom-webcodecs@0.1.13':
+    resolution: {integrity: sha512-O5hkiFIcjjszPIYyUSyvScyvrBoV3NOEEZx/pMlsu44TKzWNkLVBBxnxJz42in5n3QIolYOcBYFCPZZ0h8SkwQ==}
 
   '@types/fs-extra@9.0.13':
     resolution: {integrity: sha512-nEnwB++1u5lVDM2UI4c1+5R+FYaKfaAzS4OococimjVm3nQw3TuzH5UNsocrcTBbhnerblyHj4A49qXbIiZdpA==}
@@ -1535,6 +1841,10 @@ packages:
     resolution: {integrity: sha512-tJtZBBHA6vjIAaF6EnIaq6laBBP9aq/Y3ouVJjEfoHbRBcHBAHYcMh/w8LDrk2PvIMMq8gmopa5D4V8RmbrxGw==}
     engines: {node: '>= 0.10'}
 
+  crc-32@0.3.0:
+    resolution: {integrity: sha512-kucVIjOmMc1f0tv53BJ/5WIX+MGLcKuoBhnGqQrgKJNqLByb/sVMWfW/Aw6hw0jgcqjJ2pi9E5y32zOIpaUlsA==}
+    engines: {node: '>=0.8'}
+
   crc-32@1.2.2:
     resolution: {integrity: sha512-ROmzCKrTnOwybPcJApAA6WBWij23HVfGVNKqqrZpuyZOHqK2CwHSvpGuyt/UNNvaIjEd8X5IFGp4Mh+Ie1IHJQ==}
     engines: {node: '>=0.8'}
@@ -1856,6 +2166,9 @@ packages:
     resolution: {integrity: sha512-Zf5H2Kxt2xjTvbJvP2ZWLEICxA6j+hAmMzIlypy4xcBg1vKVnx89Wy0GbS+kf5cwCVFFzdCFh2XSCFNULS6csw==}
     engines: {node: '>= 0.4'}
 
+  es-module-lexer@1.7.0:
+    resolution: {integrity: sha512-jEQoCwk8hyb2AZziIOLhDqpm5+2ww5uIE6lkO/6jcOCusfk6LhMHpXXfBLXTZ7Ydyt0j4VoUQv6uGNYbdW+kBA==}
+
   es-object-atoms@1.1.1:
     resolution: {integrity: sha512-FGgH2h8zKNim9ljj7dankFPcICIK9Cp5bm+c2gQSYePhpaG5+esrLODihIorn+Pe6FGJzWhXQotPv73jTaldXA==}
     engines: {node: '>= 0.4'}
@@ -1866,6 +2179,11 @@ packages:
 
   es6-error@4.1.1:
     resolution: {integrity: sha512-Um/+FxMr9CISWh0bi5Zv0iOD+4cFh5qLeks1qhAopKVAJw3drgKbKySikp7wGhDL0HPeaja0P5ULZrxLkniUVg==}
+
+  esbuild@0.25.12:
+    resolution: {integrity: sha512-bbPBYYrtZbkt6Os6FiTLCTFxvq4tt3JKall1vRwshA3fdVztsLAatFaZobhkBC8/BrPetoa0oksYoKXoG4ryJg==}
+    engines: {node: '>=18'}
+    hasBin: true
 
   escalade@3.2.0:
     resolution: {integrity: sha512-WUj2qlxaQtO4g6Pq5c29GTcWGDyd8itL8zTlipgECz3JesAiiOKotd8JU6otB3PACgG6xkJUyVhboMS+bje/jA==}
@@ -2206,6 +2524,10 @@ packages:
   humanize-ms@1.2.1:
     resolution: {integrity: sha512-Fl70vYtsAFb/C06PTS9dZBo7ihau+Tu/DNCk/OyHhea07S+aeMWpFFkUaXRa8fI+ScZbEI8dfSxwY7gxZ9SAVQ==}
 
+  iconv-lite@0.6.2:
+    resolution: {integrity: sha512-2y91h5OpQlolefMPmUlivelittSWy0rP+oYVpn6A7GwVHNE8AWzoYOBNmlwks3LobaJxgHCYZAnyNo2GgpNRNQ==}
+    engines: {node: '>=0.10.0'}
+
   iconv-lite@0.6.3:
     resolution: {integrity: sha512-4fCk79wshMdzMp2rH06qWrJE4iolqLhCUH+OiuIgU++RB0+94NlDL81atO7GX55uUKueo0txHNtvEyI6D7WdMw==}
     engines: {node: '>=0.10.0'}
@@ -2323,6 +2645,9 @@ packages:
   js-yaml@4.1.1:
     resolution: {integrity: sha512-qQKT4zQxXl8lLwBtHMWwaTcGfFOZviOJet3Oy/xmGk2gZH677CJM9EvtfdSkgWcATZhj/55JZ0rmy3myCT5lsA==}
     hasBin: true
+
+  jsbn@1.1.0:
+    resolution: {integrity: sha512-4bYVV3aAMtDTTu4+xsDYa6sy9GyJ69/amsu9sYF2zqjiEoZA5xJi3BrfX3uY+/IekIu7MwdObdbDWpoZdBv3/A==}
 
   json-bigint@1.0.0:
     resolution: {integrity: sha512-SiPv/8VpZuWbvLSMtTDU8hEfrZWg/mH/nV/b4o0CYbSxu1UIQPLdwKOCIyLQX+VIPO5vrLX3i8qtqFyhdPSUSQ==}
@@ -2455,6 +2780,9 @@ packages:
   media-typer@1.1.0:
     resolution: {integrity: sha512-aisnrDP4GNe06UcKFnV5bfMNPBUw4jsLGaWwWfnH3v02GnBuXX2MCVn5RbrWo0j3pczUilYblq7fQ7Nw2t5XKw==}
     engines: {node: '>= 0.8'}
+
+  mediabunny@1.64.0:
+    resolution: {integrity: sha512-ILat5qSwfmZjnYhk7Dc8uEvEQNtzXNxUVyfxR9Fp6JRa8Axsg5xE1EXwCTOzXJHhH/a2eyk6sZ1ffivCk4rIXg==}
 
   merge-descriptors@1.0.3:
     resolution: {integrity: sha512-gaNvAS7TZ897/rVaZ0nMtAyxNyi/pdbjbAwUpFQpN70GqnVfOiXpeUUMKRBmzXaSQ8DdTX4/0ms62r2K+hE6mQ==}
@@ -2652,6 +2980,9 @@ packages:
   node-hex@1.0.1:
     resolution: {integrity: sha512-iwpZdvW6Umz12ICmu9IYPRxg0tOLGmU3Tq2tKetejCj3oZd7b2nUXwP3a7QA5M9glWy8wlPS1G3RwM/CdsUbdQ==}
     engines: {node: '>=8.0.0'}
+
+  node-id3@0.2.9:
+    resolution: {integrity: sha512-dSxhuxrkkGVRgUhDHFxdY0pilzOREcodO01HcZWfaRkCaPWGmo0dOgD8ygyL6ln4Iv4cmfRxAWn1WD9bIB9Bhw==}
 
   node-int64@0.4.0:
     resolution: {integrity: sha512-O5lz91xSOeoXP6DulyHfllpq+Eg00MWitZIbtPfoSEvqIHdl5gfcY6hYzDWnj0qD5tz52PI08u9qUvSVeUBeHw==}
@@ -2882,6 +3213,9 @@ packages:
   pause-stream@0.0.11:
     resolution: {integrity: sha512-e3FBlXLmN/D1S+zHzanP4E/4Z60oFAa3O051qt1pxa7DEJWKAyil6upYVXCWadEnuoqa4Pkc9oUx9zsxYeRv8A==}
 
+  pdf-lib@1.17.1:
+    resolution: {integrity: sha512-V/mpyJAoTsN4cnP31vc0wfNA1+p20evqqnap0KLoRUN0Yk/p3wN52DOEsL4oBFcLdb76hlpKPtzJIgo67j/XLw==}
+
   pe-library@0.4.1:
     resolution: {integrity: sha512-eRWB5LBz7PpDu4PUlwT0PhnQfTQJlDDdPa35urV4Osrm0t0AqQFGn+UIkU3klZvwJ8KPO3VbBFsXquA6p6kqZw==}
     engines: {node: '>=12', npm: '>=6'}
@@ -2895,6 +3229,9 @@ packages:
   picomatch@4.0.7:
     resolution: {integrity: sha512-qcJu88Q2IWqJsDD529JKMdwGm/dvInW4HvQnRwiH9JtihJvzGOscDtHE3x1pBKeUOTysQ8kVmLnJ2kJu7yhcGA==}
     engines: {node: '>=12'}
+
+  piexifjs@1.0.6:
+    resolution: {integrity: sha512-0wVyH0cKohzBQ5Gi2V1BuxYpxWfxF3cSqfFXfPIpl5tl9XLS5z4ogqhUCD20AbHi0h9aJkqXNJnkVev6gwh2ag==}
 
   pino-abstract-transport@2.0.0:
     resolution: {integrity: sha512-F63x5tizV6WCh4R6RHyi2Ml+M70DNRXt/+HANowMflpgGFMAym/VKm6G7ZOQRjqN7XbGxK1Lg9t6ZrtzOaivMw==}
@@ -2928,6 +3265,15 @@ packages:
   plist@3.1.0:
     resolution: {integrity: sha512-uysumyrvkUX0rX/dEVqt8gC3sTBzd4zoWfLeS29nb53imdaXVvLINYXTI2GNqzaMuvacNx4uJQ8+b3zXR0pkgQ==}
     engines: {node: '>=10.4.0'}
+
+  png-chunk-text@1.0.0:
+    resolution: {integrity: sha512-DEROKU3SkkLGWNMzru3xPVgxyd48UGuMSZvioErCure6yhOc/pRH2ZV+SEn7nmaf7WNf3NdIpH+UTrRdKyq9Lw==}
+
+  png-chunks-encode@1.0.0:
+    resolution: {integrity: sha512-J1jcHgbQRsIIgx5wxW9UmCymV3wwn4qCCJl6KYgEU/yHCh/L2Mwq/nMOkRPtmV79TLxRZj5w3tH69pvygFkDqA==}
+
+  png-chunks-extract@1.0.0:
+    resolution: {integrity: sha512-ZiVwF5EJ0DNZyzAqld8BP1qyJBaGOFaq9zl579qfbkcmOwWLLO4I9L8i2O4j3HkI6/35i0nKG2n+dZplxiT89Q==}
 
   pngjs@5.0.0:
     resolution: {integrity: sha512-40QW5YalBNfQo5yRYmiw7Yz6TKKVr3h6970B2YE+3fQpsWcrbj1PzJgxeJ19DRQjhMbKPIuMY8rFaXc8moolVw==}
@@ -3022,6 +3368,13 @@ packages:
   quick-lru@5.1.1:
     resolution: {integrity: sha512-WuyALRjWPDGtt/wzJiadO5AXY+8hZ80hVpe6MyivgraREW751X3SbhRvG3eLKOYN+8VEvqLcf3wdnt44Z4S4SA==}
     engines: {node: '>=10'}
+
+  quickjs-emscripten-core@0.31.0:
+    resolution: {integrity: sha512-oQz8p0SiKDBc1TC7ZBK2fr0GoSHZKA0jZIeXxsnCyCs4y32FStzCW4d1h6E1sE0uHDMbGITbk2zhNaytaoJwXQ==}
+
+  quickjs-emscripten@0.31.0:
+    resolution: {integrity: sha512-K7Yt78aRPLjPcqv3fIuLW1jW3pvwO21B9pmFOolsjM/57ZhdVXBr51GqJpalgBlkPu9foAvhEAuuQPnvIGvLvQ==}
+    engines: {node: '>=16.0.0'}
 
   range-parser@1.2.1:
     resolution: {integrity: sha512-Hrgsx+orqoygnmhFbKaHE6c296J+HTAQXoxEF6gNupROmmGJRoyzfG3ccAveqCBrwr/2yxQ5BVd/GTl5agOwSg==}
@@ -3237,6 +3590,13 @@ packages:
   simple-yenc@1.0.4:
     resolution: {integrity: sha512-5gvxpSd79e9a3V4QDYUqnqxeD4HGlhCakVpb6gMnDD7lexJggSBJRBO5h52y/iJrdXRilX9UCuDaIJhSWm5OWw==}
 
+  sliced@1.0.1:
+    resolution: {integrity: sha512-VZBmZP8WU3sMOZm1bdgTadsQbcscK0UM8oKxKVBs4XAhUo2Xxzm/OFMGBkPusxw9xL3Uy8LrzEqGqJhclsr0yA==}
+    deprecated: Unsupported
+
+  sm-crypto@0.4.0:
+    resolution: {integrity: sha512-OexH2V1EqmhXuOIPGoCl55OjMF0wwPUM/zhUjT0Q6vHBeopSRvTNRy76/1eRoFs3VBKt39hdFnxwpFmooHYa2A==}
+
   smol-toml@1.7.0:
     resolution: {integrity: sha512-aqVvWoyO21L23mb+drl4RmMXbf6N7FdHjAhTRA9ZBL7apWBgfWC16KjrASI+1p9GAroljyMHj6fK67i0UiTNvQ==}
     engines: {node: '>= 18'}
@@ -3396,6 +3756,9 @@ packages:
 
   ts-mixer@6.0.4:
     resolution: {integrity: sha512-ufKpbmrugz5Aou4wcr5Wc1UUFWOLhq+Fm6qa6P0w0K5Qw2yhaUoiWszhCVuNQyNwrlGiscHOmqYoAox1PtvgjA==}
+
+  tslib@1.14.1:
+    resolution: {integrity: sha512-Xni35NKzjgMrwevysHTCArtLDpPvye8zV/0E4EyYn43P7/7qvQwPh9BGkHewbMulVntbigmcT7rdX3BNo9wRJg==}
 
   tslib@2.8.1:
     resolution: {integrity: sha512-oJFu94HQb+KVduSUQL7wnpmqnfmLsOA/nAh6b6EH0wCEoK0/mPeXU6c3wKDV83MkOuHPRHtSXKKU99IBazS/2w==}
@@ -3571,6 +3934,18 @@ packages:
 
   ws@8.20.0:
     resolution: {integrity: sha512-sAt8BhgNbzCtgGbt2OxmpuryO63ZoDk/sqaB/znQm94T4fCEsy/yV+7CdC1kJhOU9lboAEU7R3kquuycDoibVA==}
+    engines: {node: '>=10.0.0'}
+    peerDependencies:
+      bufferutil: ^4.0.1
+      utf-8-validate: '>=5.0.2'
+    peerDependenciesMeta:
+      bufferutil:
+        optional: true
+      utf-8-validate:
+        optional: true
+
+  ws@8.23.2:
+    resolution: {integrity: sha512-k8Zc7HsqpROHbKpQHKLrwhmxCjtQjinQaM0+9KTmMvwl+kKvLKS3DZWvJYcBVcc1bRX0lo9T0zgVwmmclQ9V7g==}
     engines: {node: '>=10.0.0'}
     peerDependencies:
       bufferutil: ^4.0.1
@@ -3986,7 +4361,7 @@ snapshots:
     dependencies:
       '@anthropic-ai/sdk': 0.91.1(zod@3.25.76)
       '@aws-sdk/client-bedrock-runtime': 3.1048.0
-      '@google/genai': 1.52.0(@modelcontextprotocol/sdk@1.30.0(zod@4.6.7))
+      '@google/genai': 2.32.0(@modelcontextprotocol/sdk@1.30.0(zod@4.6.7))
       '@mistralai/mistralai': 2.2.1
       '@smithy/node-http-handler': 4.7.3
       http-proxy-agent: 7.0.2
@@ -4006,7 +4381,7 @@ snapshots:
     dependencies:
       '@anthropic-ai/sdk': 0.91.1(zod@4.6.7)
       '@aws-sdk/client-bedrock-runtime': 3.1048.0
-      '@google/genai': 1.52.0(@modelcontextprotocol/sdk@1.30.0(zod@4.6.7))
+      '@google/genai': 2.32.0(@modelcontextprotocol/sdk@1.30.0(zod@4.6.7))
       '@mistralai/mistralai': 2.2.1
       '@smithy/node-http-handler': 4.7.3
       http-proxy-agent: 7.0.2
@@ -4179,9 +4554,87 @@ snapshots:
       - supports-color
     optional: true
 
+  '@esbuild/aix-ppc64@0.25.12':
+    optional: true
+
+  '@esbuild/android-arm64@0.25.12':
+    optional: true
+
+  '@esbuild/android-arm@0.25.12':
+    optional: true
+
+  '@esbuild/android-x64@0.25.12':
+    optional: true
+
+  '@esbuild/darwin-arm64@0.25.12':
+    optional: true
+
+  '@esbuild/darwin-x64@0.25.12':
+    optional: true
+
+  '@esbuild/freebsd-arm64@0.25.12':
+    optional: true
+
+  '@esbuild/freebsd-x64@0.25.12':
+    optional: true
+
+  '@esbuild/linux-arm64@0.25.12':
+    optional: true
+
+  '@esbuild/linux-arm@0.25.12':
+    optional: true
+
+  '@esbuild/linux-ia32@0.25.12':
+    optional: true
+
+  '@esbuild/linux-loong64@0.25.12':
+    optional: true
+
+  '@esbuild/linux-mips64el@0.25.12':
+    optional: true
+
+  '@esbuild/linux-ppc64@0.25.12':
+    optional: true
+
+  '@esbuild/linux-riscv64@0.25.12':
+    optional: true
+
+  '@esbuild/linux-s390x@0.25.12':
+    optional: true
+
+  '@esbuild/linux-x64@0.25.12':
+    optional: true
+
+  '@esbuild/netbsd-arm64@0.25.12':
+    optional: true
+
+  '@esbuild/netbsd-x64@0.25.12':
+    optional: true
+
+  '@esbuild/openbsd-arm64@0.25.12':
+    optional: true
+
+  '@esbuild/openbsd-x64@0.25.12':
+    optional: true
+
+  '@esbuild/openharmony-arm64@0.25.12':
+    optional: true
+
+  '@esbuild/sunos-x64@0.25.12':
+    optional: true
+
+  '@esbuild/win32-arm64@0.25.12':
+    optional: true
+
+  '@esbuild/win32-ia32@0.25.12':
+    optional: true
+
+  '@esbuild/win32-x64@0.25.12':
+    optional: true
+
   '@eshaz/web-worker@1.2.2': {}
 
-  '@google/genai@1.52.0(@modelcontextprotocol/sdk@1.30.0(zod@4.6.7))':
+  '@google/genai@2.32.0(@modelcontextprotocol/sdk@1.30.0(zod@4.6.7))':
     dependencies:
       google-auth-library: 10.6.2
       p-retry: 4.6.2
@@ -4212,6 +4665,24 @@ snapshots:
   '@isaacs/fs-minipass@4.0.1':
     dependencies:
       minipass: 7.1.3
+
+  '@jitl/quickjs-ffi-types@0.31.0': {}
+
+  '@jitl/quickjs-wasmfile-debug-asyncify@0.31.0':
+    dependencies:
+      '@jitl/quickjs-ffi-types': 0.31.0
+
+  '@jitl/quickjs-wasmfile-debug-sync@0.31.0':
+    dependencies:
+      '@jitl/quickjs-ffi-types': 0.31.0
+
+  '@jitl/quickjs-wasmfile-release-asyncify@0.31.0':
+    dependencies:
+      '@jitl/quickjs-ffi-types': 0.31.0
+
+  '@jitl/quickjs-wasmfile-release-sync@0.31.0':
+    dependencies:
+      '@jitl/quickjs-ffi-types': 0.31.0
 
   '@larksuiteoapi/node-sdk@1.60.0':
     dependencies:
@@ -4283,6 +4754,8 @@ snapshots:
       '@mavis/protocol': file:vendor/@mavis/protocol
       '@mavis/shared': file:vendor/@mavis/shared
       '@sinclair/typebox': 0.34.49
+      mediabunny: 1.64.0
+      typebox: 1.1.38
       zod: 3.25.76
     transitivePeerDependencies:
       - '@modelcontextprotocol/sdk'
@@ -4290,6 +4763,24 @@ snapshots:
       - supports-color
       - utf-8-validate
       - ws
+
+  '@mavis/agent-extension@file:vendor/@mavis/agent-extension(@modelcontextprotocol/sdk@1.30.0(zod@4.6.7))(ws@8.20.0)(zod@3.25.76)':
+    dependencies:
+      '@mavis/agent-runtime': file:vendor/@mavis/agent-runtime(@modelcontextprotocol/sdk@1.30.0(zod@4.6.7))(ws@8.20.0)(zod@3.25.76)
+      '@mavis/context-manager': file:vendor/@mavis/context-manager(@modelcontextprotocol/sdk@1.30.0(zod@4.6.7))(ws@8.20.0)(zod@3.25.76)
+      '@mavis/permission': file:vendor/@mavis/permission(@modelcontextprotocol/sdk@1.30.0(zod@4.6.7))(ws@8.20.0)
+      '@mavis/runaway-guard': file:vendor/@mavis/runaway-guard(@modelcontextprotocol/sdk@1.30.0(zod@4.6.7))(ws@8.20.0)
+      '@mavis/session-report': file:vendor/@mavis/session-report
+      '@mavis/skills': file:vendor/@mavis/skills
+      '@mavis/system-reminder': file:vendor/@mavis/system-reminder
+      '@sinclair/typebox': 0.34.49
+    transitivePeerDependencies:
+      - '@modelcontextprotocol/sdk'
+      - bufferutil
+      - supports-color
+      - utf-8-validate
+      - ws
+      - zod
 
   '@mavis/agent-extension@file:vendor/@mavis/agent-extension(@modelcontextprotocol/sdk@1.30.0(zod@4.6.7))(ws@8.20.0)(zod@4.6.7)':
     dependencies:
@@ -4300,6 +4791,19 @@ snapshots:
       '@mavis/session-report': file:vendor/@mavis/session-report
       '@mavis/skills': file:vendor/@mavis/skills
       '@mavis/system-reminder': file:vendor/@mavis/system-reminder
+      '@sinclair/typebox': 0.34.49
+    transitivePeerDependencies:
+      - '@modelcontextprotocol/sdk'
+      - bufferutil
+      - supports-color
+      - utf-8-validate
+      - ws
+      - zod
+
+  '@mavis/agent-runtime@file:vendor/@mavis/agent-runtime(@modelcontextprotocol/sdk@1.30.0(zod@4.6.7))(ws@8.20.0)(zod@3.25.76)':
+    dependencies:
+      '@earendil-works/pi-agent-core': file:vendor/@earendil-works/pi-agent-core(@modelcontextprotocol/sdk@1.30.0(zod@4.6.7))(ws@8.20.0)(zod@3.25.76)
+      '@mavis/agent-core': file:vendor/@mavis/agent-core(@modelcontextprotocol/sdk@1.30.0(zod@4.6.7))(ws@8.20.0)
       '@sinclair/typebox': 0.34.49
     transitivePeerDependencies:
       - '@modelcontextprotocol/sdk'
@@ -4325,10 +4829,12 @@ snapshots:
   '@mavis/agent-tools@file:vendor/@mavis/agent-tools(ws@8.20.0)':
     dependencies:
       '@earendil-works/pi-agent-core': file:vendor/@earendil-works/pi-agent-core(@modelcontextprotocol/sdk@1.30.0(zod@4.6.7))(ws@8.20.0)(zod@3.25.76)
+      '@earendil-works/pi-ai': file:vendor/@earendil-works/pi-ai(@modelcontextprotocol/sdk@1.30.0(zod@4.6.7))(ws@8.20.0)(zod@3.25.76)
       '@earendil-works/pi-coding-agent': file:vendor/@earendil-works/pi-coding-agent(@modelcontextprotocol/sdk@1.30.0(zod@4.6.7))(ws@8.20.0)(zod@3.25.76)
       '@mavis/agent-core': file:vendor/@mavis/agent-core(@modelcontextprotocol/sdk@1.30.0(zod@4.6.7))(ws@8.20.0)
       '@mavis/background-task': file:vendor/@mavis/background-task
       '@mavis/context-manager': file:vendor/@mavis/context-manager(@modelcontextprotocol/sdk@1.30.0(zod@4.6.7))(ws@8.20.0)(zod@3.25.76)
+      '@mavis/conversation-contract': file:vendor/@mavis/conversation-contract
       '@mavis/plugin-hooks': file:vendor/@mavis/plugin-hooks
       '@mavis/protocol': file:vendor/@mavis/protocol
       '@mavis/shared': file:vendor/@mavis/shared
@@ -4341,7 +4847,14 @@ snapshots:
       js-yaml: 4.1.1
       jszip: file:vendor/jszip
       minimatch: 10.2.6
+      node-id3: 0.2.9
+      pdf-lib: 1.17.1
+      piexifjs: 1.0.6
+      png-chunk-text: 1.0.0
+      png-chunks-encode: 1.0.0
+      png-chunks-extract: 1.0.0
       shell-quote: 1.8.3
+      sm-crypto: 0.4.0
       tar: 7.5.22
       undici: 6.28.0
       unpdf: 1.6.2
@@ -4358,6 +4871,10 @@ snapshots:
 
   '@mavis/browser-core@file:vendor/@mavis/browser-core': {}
 
+  '@mavis/computer-use@file:vendor/@mavis/computer-use':
+    optionalDependencies:
+      '@trycua/cua-driver': file:vendor/@trycua/cua-driver
+
   '@mavis/config@file:vendor/@mavis/config':
     dependencies:
       '@mavis/shared': file:vendor/@mavis/shared
@@ -4373,6 +4890,7 @@ snapshots:
       '@earendil-works/pi-ai': file:vendor/@earendil-works/pi-ai(@modelcontextprotocol/sdk@1.30.0(zod@4.6.7))(ws@8.20.0)(zod@3.25.76)
       '@earendil-works/pi-coding-agent': file:vendor/@earendil-works/pi-coding-agent(@modelcontextprotocol/sdk@1.30.0(zod@4.6.7))(ws@8.20.0)(zod@3.25.76)
       '@mavis/agent-core': file:vendor/@mavis/agent-core(@modelcontextprotocol/sdk@1.30.0(zod@4.6.7))(ws@8.20.0)
+      '@mavis/shared': file:vendor/@mavis/shared
       gpt-tokenizer: 3.4.0
     transitivePeerDependencies:
       - '@modelcontextprotocol/sdk'
@@ -4388,6 +4906,7 @@ snapshots:
       '@earendil-works/pi-ai': file:vendor/@earendil-works/pi-ai(@modelcontextprotocol/sdk@1.30.0(zod@4.6.7))(ws@8.20.0)(zod@4.6.7)
       '@earendil-works/pi-coding-agent': file:vendor/@earendil-works/pi-coding-agent(@modelcontextprotocol/sdk@1.30.0(zod@4.6.7))(ws@8.20.0)(zod@4.6.7)
       '@mavis/agent-core': file:vendor/@mavis/agent-core(@modelcontextprotocol/sdk@1.30.0(zod@4.6.7))(ws@8.20.0)
+      '@mavis/shared': file:vendor/@mavis/shared
       gpt-tokenizer: 3.4.0
     transitivePeerDependencies:
       - '@modelcontextprotocol/sdk'
@@ -4423,21 +4942,51 @@ snapshots:
       - utf-8-validate
       - ws
 
-  '@mavis/local-runtime-v2@file:vendor/@mavis/local-runtime-v2(@modelcontextprotocol/sdk@1.30.0(zod@4.6.7))(@opentelemetry/api@1.9.0)(ws@8.20.0)(zod@4.6.7)':
+  '@mavis/harness@file:vendor/@mavis/harness(@modelcontextprotocol/sdk@1.30.0(zod@4.6.7))(ws@8.20.0)(zod@3.25.76)':
     dependencies:
-      '@earendil-works/pi-agent-core': file:vendor/@earendil-works/pi-agent-core(@modelcontextprotocol/sdk@1.30.0(zod@4.6.7))(ws@8.20.0)(zod@4.6.7)
-      '@earendil-works/pi-ai': file:vendor/@earendil-works/pi-ai(@modelcontextprotocol/sdk@1.30.0(zod@4.6.7))(ws@8.20.0)(zod@4.6.7)
-      '@earendil-works/pi-coding-agent': file:vendor/@earendil-works/pi-coding-agent(@modelcontextprotocol/sdk@1.30.0(zod@4.6.7))(ws@8.20.0)(zod@4.6.7)
+      '@earendil-works/pi-agent-core': file:vendor/@earendil-works/pi-agent-core(@modelcontextprotocol/sdk@1.30.0(zod@4.6.7))(ws@8.20.0)(zod@3.25.76)
+      '@earendil-works/pi-ai': file:vendor/@earendil-works/pi-ai(@modelcontextprotocol/sdk@1.30.0(zod@4.6.7))(ws@8.20.0)(zod@3.25.76)
+      '@earendil-works/pi-coding-agent': file:vendor/@earendil-works/pi-coding-agent(@modelcontextprotocol/sdk@1.30.0(zod@4.6.7))(ws@8.20.0)(zod@3.25.76)
       '@mavis/agent-core': file:vendor/@mavis/agent-core(@modelcontextprotocol/sdk@1.30.0(zod@4.6.7))(ws@8.20.0)
-      '@mavis/agent-extension': file:vendor/@mavis/agent-extension(@modelcontextprotocol/sdk@1.30.0(zod@4.6.7))(ws@8.20.0)(zod@4.6.7)
-      '@mavis/agent-runtime': file:vendor/@mavis/agent-runtime(@modelcontextprotocol/sdk@1.30.0(zod@4.6.7))(ws@8.20.0)(zod@4.6.7)
+      '@mavis/agent-extension': file:vendor/@mavis/agent-extension(@modelcontextprotocol/sdk@1.30.0(zod@4.6.7))(ws@8.20.0)(zod@3.25.76)
+      '@mavis/agent-runtime': file:vendor/@mavis/agent-runtime(@modelcontextprotocol/sdk@1.30.0(zod@4.6.7))(ws@8.20.0)(zod@3.25.76)
       '@mavis/agent-tools': file:vendor/@mavis/agent-tools(ws@8.20.0)
       '@mavis/config': file:vendor/@mavis/config
-      '@mavis/context-manager': file:vendor/@mavis/context-manager(@modelcontextprotocol/sdk@1.30.0(zod@4.6.7))(ws@8.20.0)(zod@4.6.7)
+      '@mavis/context-manager': file:vendor/@mavis/context-manager(@modelcontextprotocol/sdk@1.30.0(zod@4.6.7))(ws@8.20.0)(zod@3.25.76)
       '@mavis/conversation-contract': file:vendor/@mavis/conversation-contract
+      '@mavis/plugin-hooks': file:vendor/@mavis/plugin-hooks
+      '@mavis/protocol': file:vendor/@mavis/protocol
+      '@mavis/shared': file:vendor/@mavis/shared
+      '@mavis/system-reminder': file:vendor/@mavis/system-reminder
+      '@sinclair/typebox': 0.34.49
+      quickjs-emscripten: 0.31.0
+    transitivePeerDependencies:
+      - '@cfworker/json-schema'
+      - '@modelcontextprotocol/sdk'
+      - '@napi-rs/canvas'
+      - bufferutil
+      - supports-color
+      - utf-8-validate
+      - ws
+      - zod
+
+  '@mavis/local-runtime-v2@file:vendor/@mavis/local-runtime-v2(@opentelemetry/api@1.9.0)(ws@8.20.0)':
+    dependencies:
+      '@earendil-works/pi-agent-core': file:vendor/@earendil-works/pi-agent-core(@modelcontextprotocol/sdk@1.30.0(zod@4.6.7))(ws@8.20.0)(zod@3.25.76)
+      '@earendil-works/pi-ai': file:vendor/@earendil-works/pi-ai(@modelcontextprotocol/sdk@1.30.0(zod@4.6.7))(ws@8.20.0)(zod@3.25.76)
+      '@earendil-works/pi-coding-agent': file:vendor/@earendil-works/pi-coding-agent(@modelcontextprotocol/sdk@1.30.0(zod@4.6.7))(ws@8.20.0)(zod@3.25.76)
+      '@mavis/agent-core': file:vendor/@mavis/agent-core(@modelcontextprotocol/sdk@1.30.0(zod@4.6.7))(ws@8.20.0)
+      '@mavis/agent-extension': file:vendor/@mavis/agent-extension(@modelcontextprotocol/sdk@1.30.0(zod@4.6.7))(ws@8.20.0)(zod@3.25.76)
+      '@mavis/agent-runtime': file:vendor/@mavis/agent-runtime(@modelcontextprotocol/sdk@1.30.0(zod@4.6.7))(ws@8.20.0)(zod@3.25.76)
+      '@mavis/agent-tools': file:vendor/@mavis/agent-tools(ws@8.20.0)
+      '@mavis/background-task': file:vendor/@mavis/background-task
+      '@mavis/config': file:vendor/@mavis/config
+      '@mavis/context-manager': file:vendor/@mavis/context-manager(@modelcontextprotocol/sdk@1.30.0(zod@4.6.7))(ws@8.20.0)(zod@3.25.76)
+      '@mavis/conversation-contract': file:vendor/@mavis/conversation-contract
+      '@mavis/cron': file:vendor/@mavis/cron(@modelcontextprotocol/sdk@1.30.0(zod@4.6.7))(ws@8.20.0)
       '@mavis/goal': file:vendor/@mavis/goal(@modelcontextprotocol/sdk@1.30.0(zod@4.6.7))(ws@8.20.0)
-      '@mavis/local-runtime': file:vendor/@mavis/local-runtime(ws@8.20.0)
-      '@mavis/mcp': file:vendor/@mavis/mcp(zod@4.6.7)
+      '@mavis/harness': file:vendor/@mavis/harness(@modelcontextprotocol/sdk@1.30.0(zod@4.6.7))(ws@8.20.0)(zod@3.25.76)
+      '@mavis/mcp': file:vendor/@mavis/mcp(zod@3.25.76)
       '@mavis/permission': file:vendor/@mavis/permission(@modelcontextprotocol/sdk@1.30.0(zod@4.6.7))(ws@8.20.0)
       '@mavis/plugin-hooks': file:vendor/@mavis/plugin-hooks
       '@mavis/protocol': file:vendor/@mavis/protocol
@@ -4446,22 +4995,37 @@ snapshots:
       '@mavis/skills': file:vendor/@mavis/skills
       '@mavis/system-reminder': file:vendor/@mavis/system-reminder
       '@mavis/thrift-gen': file:vendor/@mavis/thrift-gen
+      '@mavis/thrift-gen-client': file:vendor/@mavis/thrift-gen-client
       '@minimax/mcode-sandbox-runtime': file:vendor/@minimax/mcode-sandbox-runtime
+      '@minimax/model-access-sdk': file:vendor/@minimax/model-access-sdk
+      '@modelcontextprotocol/sdk': 1.30.0(zod@3.25.76)
+      '@napi-rs/keyring': 2.1.1
       '@sinclair/typebox': 0.34.49
+      '@tencent-connect/qqbot-nodejs': 1.1.0
       better-sqlite3: file:vendor/better-sqlite3
       bmp-js: 0.1.0
       croner: 9.1.0
+      diff: 8.0.4
       drizzle-orm: 0.45.2(@opentelemetry/api@1.9.0)(better-sqlite3@file:vendor/better-sqlite3)
+      es-module-lexer: 1.7.0
+      esbuild: 0.25.12
       gpt-tokenizer: 3.4.0
       handlebars: 4.7.9
       hono: 4.13.0
+      jpeg-js: 0.4.4
       js-yaml: 4.1.1
       jszip: file:vendor/jszip
       pngjs: 6.0.0
       proper-lockfile: 4.1.2
+      quickjs-emscripten: 0.31.0
+      saxes: 6.0.0
       smol-toml: 1.7.0
       typebox: 1.1.38
+      typescript: 5.9.3
       yaml: 2.9.1
+      zod: 3.25.76
+    optionalDependencies:
+      '@larksuiteoapi/node-sdk': 1.60.0
     transitivePeerDependencies:
       - '@aws-sdk/client-rds-data'
       - '@cfworker/json-schema'
@@ -4469,7 +5033,6 @@ snapshots:
       - '@electric-sql/pglite'
       - '@libsql/client'
       - '@libsql/client-wasm'
-      - '@modelcontextprotocol/sdk'
       - '@napi-rs/canvas'
       - '@neondatabase/serverless'
       - '@op-engineering/op-sqlite'
@@ -4490,58 +5053,14 @@ snapshots:
       - gel
       - knex
       - kysely
+      - mpg123-decoder
       - mysql2
       - pg
       - postgres
       - prisma
+      - silk-wasm
       - sql.js
       - sqlite3
-      - supports-color
-      - utf-8-validate
-      - ws
-      - zod
-
-  '@mavis/local-runtime@file:vendor/@mavis/local-runtime(ws@8.20.0)':
-    dependencies:
-      '@earendil-works/pi-agent-core': file:vendor/@earendil-works/pi-agent-core(@modelcontextprotocol/sdk@1.30.0(zod@4.6.7))(ws@8.20.0)(zod@3.25.76)
-      '@earendil-works/pi-ai': file:vendor/@earendil-works/pi-ai(@modelcontextprotocol/sdk@1.30.0(zod@4.6.7))(ws@8.20.0)(zod@3.25.76)
-      '@earendil-works/pi-coding-agent': file:vendor/@earendil-works/pi-coding-agent(@modelcontextprotocol/sdk@1.30.0(zod@4.6.7))(ws@8.20.0)(zod@3.25.76)
-      '@mavis/agent-core': file:vendor/@mavis/agent-core(@modelcontextprotocol/sdk@1.30.0(zod@4.6.7))(ws@8.20.0)
-      '@mavis/agent-tools': file:vendor/@mavis/agent-tools(ws@8.20.0)
-      '@mavis/config': file:vendor/@mavis/config
-      '@mavis/context-manager': file:vendor/@mavis/context-manager(@modelcontextprotocol/sdk@1.30.0(zod@4.6.7))(ws@8.20.0)(zod@3.25.76)
-      '@mavis/conversation-contract': file:vendor/@mavis/conversation-contract
-      '@mavis/cron': file:vendor/@mavis/cron(@modelcontextprotocol/sdk@1.30.0(zod@4.6.7))(ws@8.20.0)
-      '@mavis/goal': file:vendor/@mavis/goal(@modelcontextprotocol/sdk@1.30.0(zod@4.6.7))(ws@8.20.0)
-      '@mavis/mcp': file:vendor/@mavis/mcp(zod@3.25.76)
-      '@mavis/permission': file:vendor/@mavis/permission(@modelcontextprotocol/sdk@1.30.0(zod@4.6.7))(ws@8.20.0)
-      '@mavis/protocol': file:vendor/@mavis/protocol
-      '@mavis/shared': file:vendor/@mavis/shared
-      '@mavis/skills': file:vendor/@mavis/skills
-      '@mavis/system-reminder': file:vendor/@mavis/system-reminder
-      '@mavis/thrift-gen': file:vendor/@mavis/thrift-gen
-      '@mavis/thrift-gen-client': file:vendor/@mavis/thrift-gen-client
-      '@modelcontextprotocol/sdk': 1.30.0(zod@3.25.76)
-      better-sqlite3: file:vendor/better-sqlite3
-      croner: 9.1.0
-      diff: 8.0.4
-      handlebars: 4.7.9
-      hono: 4.13.0
-      jpeg-js: 0.4.4
-      js-yaml: 4.1.1
-      jszip: file:vendor/jszip
-      lazystream: 1.0.1
-      pngjs: 6.0.0
-      proper-lockfile: 4.1.2
-      saxes: 6.0.0
-      zod: 3.25.76
-    optionalDependencies:
-      '@larksuiteoapi/node-sdk': 1.60.0
-    transitivePeerDependencies:
-      - '@cfworker/json-schema'
-      - '@napi-rs/canvas'
-      - bufferutil
-      - debug
       - supports-color
       - utf-8-validate
       - ws
@@ -4552,6 +5071,7 @@ snapshots:
 
   '@mavis/mcp@file:vendor/@mavis/mcp(zod@3.25.76)':
     dependencies:
+      '@mavis/shared': file:vendor/@mavis/shared
       '@modelcontextprotocol/sdk': 1.30.0(zod@3.25.76)
       proper-lockfile: 4.1.2
     transitivePeerDependencies:
@@ -4561,6 +5081,7 @@ snapshots:
 
   '@mavis/mcp@file:vendor/@mavis/mcp(zod@4.6.7)':
     dependencies:
+      '@mavis/shared': file:vendor/@mavis/shared
       '@modelcontextprotocol/sdk': 1.30.0(zod@4.6.7)
       proper-lockfile: 4.1.2
     transitivePeerDependencies:
@@ -4645,12 +5166,20 @@ snapshots:
       hono: 4.13.0
       lodash-es: 4.18.1
 
+  '@minimax/mcode-app-server-protocol@file:vendor/@minimax/mcode-app-server-protocol':
+    dependencies:
+      '@mavis/shared': file:vendor/@mavis/shared
+    transitivePeerDependencies:
+      - supports-color
+
   '@minimax/mcode-sandbox-runtime@file:vendor/@minimax/mcode-sandbox-runtime':
     dependencies:
       '@pondwader/socks5-server': 1.0.10
       commander: 12.1.0
       node-forge: 1.4.0
       zod: 3.25.76
+
+  '@minimax/model-access-sdk@file:vendor/@minimax/model-access-sdk': {}
 
   '@mistralai/mistralai@2.2.1':
     dependencies:
@@ -4707,15 +5236,73 @@ snapshots:
     transitivePeerDependencies:
       - supports-color
 
+  '@napi-rs/keyring-darwin-arm64@2.1.1':
+    optional: true
+
+  '@napi-rs/keyring-darwin-x64@2.1.1':
+    optional: true
+
+  '@napi-rs/keyring-freebsd-x64@2.1.1':
+    optional: true
+
+  '@napi-rs/keyring-linux-arm-gnueabihf@2.1.1':
+    optional: true
+
+  '@napi-rs/keyring-linux-arm64-gnu@2.1.1':
+    optional: true
+
+  '@napi-rs/keyring-linux-arm64-musl@2.1.1':
+    optional: true
+
+  '@napi-rs/keyring-linux-riscv64-gnu@2.1.1':
+    optional: true
+
+  '@napi-rs/keyring-linux-x64-gnu@2.1.1':
+    optional: true
+
+  '@napi-rs/keyring-linux-x64-musl@2.1.1':
+    optional: true
+
+  '@napi-rs/keyring-win32-arm64-msvc@2.1.1':
+    optional: true
+
+  '@napi-rs/keyring-win32-ia32-msvc@2.1.1':
+    optional: true
+
+  '@napi-rs/keyring-win32-x64-msvc@2.1.1':
+    optional: true
+
+  '@napi-rs/keyring@2.1.1':
+    optionalDependencies:
+      '@napi-rs/keyring-darwin-arm64': 2.1.1
+      '@napi-rs/keyring-darwin-x64': 2.1.1
+      '@napi-rs/keyring-freebsd-x64': 2.1.1
+      '@napi-rs/keyring-linux-arm-gnueabihf': 2.1.1
+      '@napi-rs/keyring-linux-arm64-gnu': 2.1.1
+      '@napi-rs/keyring-linux-arm64-musl': 2.1.1
+      '@napi-rs/keyring-linux-riscv64-gnu': 2.1.1
+      '@napi-rs/keyring-linux-x64-gnu': 2.1.1
+      '@napi-rs/keyring-linux-x64-musl': 2.1.1
+      '@napi-rs/keyring-win32-arm64-msvc': 2.1.1
+      '@napi-rs/keyring-win32-ia32-msvc': 2.1.1
+      '@napi-rs/keyring-win32-x64-msvc': 2.1.1
+
   '@noble/hashes@1.8.0': {}
 
   '@noble/hashes@2.4.0': {}
 
   '@nodable/entities@2.1.1': {}
 
-  '@opentelemetry/api@1.9.0': {}
+  '@opentelemetry/api@1.9.0':
+    optional: true
 
-  '@opentelemetry/semantic-conventions@1.43.0': {}
+  '@pdf-lib/standard-fonts@1.0.0':
+    dependencies:
+      pako: 1.0.11
+
+  '@pdf-lib/upng@1.0.1':
+    dependencies:
+      pako: 1.0.11
 
   '@peculiar/asn1-schema@2.11.0':
     dependencies:
@@ -4890,16 +5477,23 @@ snapshots:
     dependencies:
       defer-to-connect: 2.0.1
 
-  '@trycua/cua-driver-darwin-x64@0.22.1':
+  '@tencent-connect/qqbot-nodejs@1.1.0':
+    dependencies:
+      ws: 8.23.2
+    transitivePeerDependencies:
+      - bufferutil
+      - utf-8-validate
+
+  '@trycua/cua-driver-darwin-x64@0.47.9':
     optional: true
 
-  '@trycua/cua-driver-linux-arm64-gnu@0.22.1':
+  '@trycua/cua-driver-linux-arm64-gnu@0.47.9':
     optional: true
 
-  '@trycua/cua-driver-linux-x64-gnu@0.22.1':
+  '@trycua/cua-driver-linux-x64-gnu@0.47.9':
     optional: true
 
-  '@trycua/cua-driver-win32-arm64-msvc@0.22.1':
+  '@trycua/cua-driver-win32-arm64-msvc@0.47.9':
     optional: true
 
   '@trycua/cua-driver-win32-x64-msvc@file:vendor/@trycua/cua-driver-win32-x64-msvc': {}
@@ -4909,10 +5503,10 @@ snapshots:
       '@ubjs/core': file:vendor/@ubjs/core
       '@ubjs/node': file:vendor/@ubjs/node
     optionalDependencies:
-      '@trycua/cua-driver-darwin-x64': 0.22.1
-      '@trycua/cua-driver-linux-arm64-gnu': 0.22.1
-      '@trycua/cua-driver-linux-x64-gnu': 0.22.1
-      '@trycua/cua-driver-win32-arm64-msvc': 0.22.1
+      '@trycua/cua-driver-darwin-x64': 0.47.9
+      '@trycua/cua-driver-linux-arm64-gnu': 0.47.9
+      '@trycua/cua-driver-linux-x64-gnu': 0.47.9
+      '@trycua/cua-driver-win32-arm64-msvc': 0.47.9
       '@trycua/cua-driver-win32-x64-msvc': file:vendor/@trycua/cua-driver-win32-x64-msvc
 
   '@types/cacheable-request@6.0.3':
@@ -4925,6 +5519,12 @@ snapshots:
   '@types/debug@4.1.13':
     dependencies:
       '@types/ms': 2.1.0
+
+  '@types/dom-mediacapture-transform@0.1.12':
+    dependencies:
+      '@types/dom-webcodecs': 0.1.13
+
+  '@types/dom-webcodecs@0.1.13': {}
 
   '@types/fs-extra@9.0.13':
     dependencies:
@@ -5529,6 +6129,8 @@ snapshots:
       object-assign: 4.1.1
       vary: 1.1.2
 
+  crc-32@0.3.0: {}
+
   crc-32@1.2.2: {}
 
   crc32-stream@6.0.0:
@@ -5802,6 +6404,8 @@ snapshots:
 
   es-errors@1.3.0: {}
 
+  es-module-lexer@1.7.0: {}
+
   es-object-atoms@1.1.1:
     dependencies:
       es-errors: 1.3.0
@@ -5815,6 +6419,35 @@ snapshots:
 
   es6-error@4.1.1:
     optional: true
+
+  esbuild@0.25.12:
+    optionalDependencies:
+      '@esbuild/aix-ppc64': 0.25.12
+      '@esbuild/android-arm': 0.25.12
+      '@esbuild/android-arm64': 0.25.12
+      '@esbuild/android-x64': 0.25.12
+      '@esbuild/darwin-arm64': 0.25.12
+      '@esbuild/darwin-x64': 0.25.12
+      '@esbuild/freebsd-arm64': 0.25.12
+      '@esbuild/freebsd-x64': 0.25.12
+      '@esbuild/linux-arm': 0.25.12
+      '@esbuild/linux-arm64': 0.25.12
+      '@esbuild/linux-ia32': 0.25.12
+      '@esbuild/linux-loong64': 0.25.12
+      '@esbuild/linux-mips64el': 0.25.12
+      '@esbuild/linux-ppc64': 0.25.12
+      '@esbuild/linux-riscv64': 0.25.12
+      '@esbuild/linux-s390x': 0.25.12
+      '@esbuild/linux-x64': 0.25.12
+      '@esbuild/netbsd-arm64': 0.25.12
+      '@esbuild/netbsd-x64': 0.25.12
+      '@esbuild/openbsd-arm64': 0.25.12
+      '@esbuild/openbsd-x64': 0.25.12
+      '@esbuild/openharmony-arm64': 0.25.12
+      '@esbuild/sunos-x64': 0.25.12
+      '@esbuild/win32-arm64': 0.25.12
+      '@esbuild/win32-ia32': 0.25.12
+      '@esbuild/win32-x64': 0.25.12
 
   escalade@3.2.0: {}
 
@@ -6244,6 +6877,10 @@ snapshots:
     dependencies:
       ms: 2.1.3
 
+  iconv-lite@0.6.2:
+    dependencies:
+      safer-buffer: 2.1.2
+
   iconv-lite@0.6.3:
     dependencies:
       safer-buffer: 2.1.2
@@ -6330,6 +6967,8 @@ snapshots:
   js-yaml@4.1.1:
     dependencies:
       argparse: 2.0.1
+
+  jsbn@1.1.0: {}
 
   json-bigint@1.0.0:
     dependencies:
@@ -6463,6 +7102,11 @@ snapshots:
       '@types/mdast': 4.0.4
 
   media-typer@1.1.0: {}
+
+  mediabunny@1.64.0:
+    dependencies:
+      '@types/dom-mediacapture-transform': 0.1.12
+      '@types/dom-webcodecs': 0.1.13
 
   merge-descriptors@1.0.3: {}
 
@@ -6706,6 +7350,10 @@ snapshots:
 
   node-hex@1.0.1: {}
 
+  node-id3@0.2.9:
+    dependencies:
+      iconv-lite: 0.6.2
+
   node-int64@0.4.0: {}
 
   node-pty@file:vendor/node-pty:
@@ -6882,6 +7530,13 @@ snapshots:
     dependencies:
       through: 2.3.8
 
+  pdf-lib@1.17.1:
+    dependencies:
+      '@pdf-lib/standard-fonts': 1.0.0
+      '@pdf-lib/upng': 1.0.1
+      pako: 1.0.11
+      tslib: 1.14.1
+
   pe-library@0.4.1: {}
 
   pend@1.2.0: {}
@@ -6889,6 +7544,8 @@ snapshots:
   picocolors@1.1.1: {}
 
   picomatch@4.0.7: {}
+
+  piexifjs@1.0.6: {}
 
   pino-abstract-transport@2.0.0:
     dependencies:
@@ -6949,6 +7606,17 @@ snapshots:
       '@xmldom/xmldom': 0.8.15
       base64-js: 1.5.1
       xmlbuilder: 15.1.1
+
+  png-chunk-text@1.0.0: {}
+
+  png-chunks-encode@1.0.0:
+    dependencies:
+      crc-32: 0.3.0
+      sliced: 1.0.1
+
+  png-chunks-extract@1.0.0:
+    dependencies:
+      crc-32: 0.3.0
 
   pngjs@5.0.0: {}
 
@@ -7061,6 +7729,18 @@ snapshots:
   quick-format-unescaped@4.0.4: {}
 
   quick-lru@5.1.1: {}
+
+  quickjs-emscripten-core@0.31.0:
+    dependencies:
+      '@jitl/quickjs-ffi-types': 0.31.0
+
+  quickjs-emscripten@0.31.0:
+    dependencies:
+      '@jitl/quickjs-wasmfile-debug-asyncify': 0.31.0
+      '@jitl/quickjs-wasmfile-debug-sync': 0.31.0
+      '@jitl/quickjs-wasmfile-release-asyncify': 0.31.0
+      '@jitl/quickjs-wasmfile-release-sync': 0.31.0
+      quickjs-emscripten-core: 0.31.0
 
   range-parser@1.2.1: {}
 
@@ -7297,6 +7977,12 @@ snapshots:
 
   simple-yenc@1.0.4: {}
 
+  sliced@1.0.1: {}
+
+  sm-crypto@0.4.0:
+    dependencies:
+      jsbn: 1.1.0
+
   smol-toml@1.7.0: {}
 
   sonic-boom@4.2.1:
@@ -7486,6 +8172,8 @@ snapshots:
 
   ts-mixer@6.0.4: {}
 
+  tslib@1.14.1: {}
+
   tslib@2.8.1: {}
 
   tunnel-agent@0.6.0:
@@ -7642,6 +8330,8 @@ snapshots:
   wrappy@1.0.2: {}
 
   ws@8.20.0: {}
+
+  ws@8.23.2: {}
 
   xml-naming@0.1.0: {}
 

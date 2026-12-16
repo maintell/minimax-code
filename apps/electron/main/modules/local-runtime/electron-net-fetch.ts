@@ -8,6 +8,10 @@ const SAFE_DIAGNOSTIC_HEADER_NAME = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]{1,64}$/u;
 const SAFE_HOST = /^[a-z0-9.-]{1,253}$/u;
 const SAFE_METHOD = /^[A-Z]{1,20}$/u;
 const NULL_BODY_STATUS = new Set([101, 204, 205, 304]);
+const CERT_RELOAD_NET_ERROR_RE = /\bnet::(?:ERR_CERT_DATABASE_CHANGED|ERR_CERT_VERIFIER_CHANGED)\b/u;
+const IDEMPOTENT_CERT_RELOAD_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
+export let CERT_RELOAD_MAX_RETRIES = 2;
+export let CERT_RELOAD_RETRY_BASE_MS = 150;
 let requestSequence = 0;
 class InvalidResponseHeaderError extends Error {
     constructor(details) {
@@ -44,7 +48,13 @@ export function createElectronNetFetch(electronApi, options = {}) {
         if (!isHttpFetchInput(input)) {
             return electronFetch.call(electronNet, input, init) ?? globalThis.fetch(input, init);
         }
-        return fetchHttpResource(electronNet, electronRequest, input, init, options.onResponseHeaderRejected);
+        return fetchHttpResourceWithCertReloadRetry({
+            electronNet,
+            electronRequest,
+            input,
+            init,
+            options,
+        });
     };
 }
 export function isElectronNetFetchByteStringError(error) {
@@ -52,14 +62,84 @@ export function isElectronNetFetchByteStringError(error) {
         typeof error === 'object' &&
         error.code === ELECTRON_NET_FETCH_BYTESTRING_CODE);
 }
-function fetchHttpResource(electronNet, electronRequest, input, init, onResponseHeaderRejected) {
+async function fetchHttpResourceWithCertReloadRetry(params) {
+    const { electronNet, electronRequest, input, init, options } = params;
+    // Observed calls (e.g. OAuth token refresh) keep a strict 1-to-1 transport lifecycle.
+    if (options.captureTransportObserver || !isReplayableFetchCall(input, init)) {
+        return fetchHttpResource(electronNet, electronRequest, input, init, options.onResponseHeaderRejected, options.captureTransportObserver);
+    }
+    const baseMs = options.certReloadRetryBaseMs ?? CERT_RELOAD_RETRY_BASE_MS;
+    for (let attempt = 0;; attempt += 1) {
+        try {
+            return await fetchHttpResource(electronNet, electronRequest, input, init, options.onResponseHeaderRejected);
+        }
+        catch (error) {
+            if (attempt >= CERT_RELOAD_MAX_RETRIES ||
+                init?.signal?.aborted ||
+                !isChromiumCertReloadError(error)) {
+                throw error;
+            }
+            if (!(await delayBeforeCertReloadRetry(baseMs * 2 ** attempt, init?.signal))) {
+                throw createAbortError();
+            }
+        }
+    }
+}
+function isReplayableFetchCall(input, init) {
+    if (typeof input !== 'string' && !(input instanceof URL))
+        return false;
+    const method = (init?.method ?? 'GET').toUpperCase();
+    return (IDEMPOTENT_CERT_RELOAD_METHODS.has(method) && (init?.body === undefined || init?.body === null));
+}
+export function isChromiumCertReloadError(error) {
+    for (let current = error, depth = 0; current && depth < 4; depth += 1) {
+        const { message, cause } = current;
+        if (typeof message === 'string' && CERT_RELOAD_NET_ERROR_RE.test(message))
+            return true;
+        current = cause;
+    }
+    return false;
+}
+export function delayBeforeCertReloadRetry(delayMs, signal) {
+    if (signal?.aborted)
+        return Promise.resolve(false);
+    if (delayMs <= 0)
+        return Promise.resolve(true);
+    return new Promise((resolve) => {
+        const onAbort = () => {
+            clearTimeout(timer);
+            resolve(false);
+        };
+        const timer = setTimeout(() => {
+            signal?.removeEventListener('abort', onAbort);
+            resolve(true);
+        }, delayMs);
+        timer.unref?.();
+        signal?.addEventListener('abort', onAbort, { once: true });
+    });
+}
+function fetchHttpResource(electronNet, electronRequest, input, init, onResponseHeaderRejected, captureTransportObserver) {
     return new Promise((resolve, reject) => {
+        // Captured synchronously so native callbacks report into the caller's
+        // context. Every notification is isolated from the request lifecycle.
+        const observer = captureObserver(captureTransportObserver);
+        const notify = (event) => {
+            if (!observer)
+                return;
+            try {
+                event(observer);
+            }
+            catch {
+                // Diagnostics must never affect the fetch result.
+            }
+        };
         let request;
         let fetchRequest;
         let signal;
         let response;
         let settled = false;
         let locallyAborted = false;
+        let redirected = false;
         const requestBodyAbortController = new AbortController();
         const settleResolve = (value) => {
             if (settled)
@@ -97,6 +177,7 @@ function fetchHttpResource(electronNet, electronRequest, input, init, onResponse
         function onAbort() {
             locallyAborted = true;
             const reason = getAbortReason(signal);
+            notify((target) => target.failed('signal_abort', reason));
             // Reject before aborting because Electron can synchronously emit a late
             // request error from abort(). The fetch contract should still report the signal reason.
             settleReject(reason);
@@ -106,24 +187,34 @@ function fetchHttpResource(electronNet, electronRequest, input, init, onResponse
             cleanupSignal();
         }
         function onRequestError(error) {
+            // Electron cancels a manual redirect it was not told to follow; the 3xx
+            // has already been returned, so this error is expected.
+            if (redirected) {
+                cancelRequestBody(error);
+                return;
+            }
+            notify((target) => target.failed('request', error));
             cleanupSignal();
             cancelRequestBody(error);
             destroyResponse(response, toResponseError(error));
             settleReject(normalizeRequestError(error));
         }
         function onResponseError(error) {
+            notify((target) => target.failed('response', error));
             cleanupSignal();
             cancelRequestBody(error);
             settleReject(normalizeRequestError(error));
         }
         function onResponseAborted() {
             const error = new Error('Electron net.request response aborted');
+            notify((target) => target.failed('response_aborted', error));
             cleanupSignal();
             cancelRequestBody(error);
             destroyResponse(response, error);
             settleReject(error);
         }
         function onResponseEnd() {
+            notify((target) => target.bodyRead());
             cleanupSignal();
         }
         function onResponse(nextResponse) {
@@ -137,6 +228,11 @@ function fetchHttpResource(electronNet, electronRequest, input, init, onResponse
                 destroyResponse(response, createAbortError());
                 return;
             }
+            notify((target) => target.headersReceived({
+                status: nextResponse.statusCode,
+                contentType: nextResponse.headers?.['content-type'],
+                contentLength: nextResponse.headers?.['content-length'],
+            }));
             try {
                 if (!fetchRequest)
                     throw new Error('Electron net.request missing Request');
@@ -161,28 +257,54 @@ function fetchHttpResource(electronNet, electronRequest, input, init, onResponse
                 else {
                     settleReject(error);
                 }
+                notify((target) => target.failed('adapter', error));
                 cancelRequestBody(error);
                 destroyResponse(response, toResponseError(error));
                 abortRequest();
             }
+        }
+        function onRedirect(statusCode, _method, _redirectUrl, redirectHeaders) {
+            // Return the 3xx as Node fetch does for redirect: 'manual'. Electron
+            // exposes no body for it.
+            redirected = true;
+            if (settled || locallyAborted)
+                return;
+            notify((target) => target.headersReceived({ status: statusCode }));
+            try {
+                const headers = createResponseHeaders(redirectHeaders);
+                settleResolve(new Response(null, { headers, status: statusCode }));
+            }
+            catch (error) {
+                const isHeaderError = error instanceof InvalidResponseHeaderError;
+                if (isHeaderError && fetchRequest) {
+                    reportInvalidResponseHeader(fetchRequest, statusCode, error.details, onResponseHeaderRejected);
+                }
+                settleReject(isHeaderError ? createByteStringFetchError() : error);
+                notify((target) => target.failed('adapter', error));
+            }
+            cleanupSignal();
         }
         function endRequestBody() {
             if (!request || !fetchRequest)
                 return;
             if (!fetchRequest.body) {
                 request.end();
+                notify((target) => target.requestBodyFinished());
                 return;
             }
             const writable = Writable.toWeb(request);
             void fetchRequest.body
                 .pipeTo(writable, { preventClose: true, signal: requestBodyAbortController.signal })
                 .then(() => {
-                if (!locallyAborted)
+                if (!locallyAborted) {
                     request?.end();
+                    notify((target) => target.requestBodyFinished());
+                }
             })
                 .catch((error) => {
                 if (locallyAborted)
                     return;
+                notify((target) => target.failed('adapter', error));
                 cleanupSignal();
                 cancelRequestBody(error);
                 settleReject(error);
@@ -198,7 +320,10 @@ function fetchHttpResource(electronNet, electronRequest, input, init, onResponse
                 return;
             }
             request = electronRequest.call(electronNet, buildHttpRequestOptions(fetchRequest));
+            notify((target) => target.requestCreated());
             request.on('response', onResponse);
+            if (fetchRequest.redirect === 'manual')
+                request.on('redirect', onRedirect);
             request.on('error', onRequestError);
             signal.addEventListener('abort', onAbort, { once: true });
             if (signal.aborted) {
@@ -210,6 +335,7 @@ function fetchHttpResource(electronNet, electronRequest, input, init, onResponse
             endRequestBody();
         }
         catch (error) {
+            notify((target) => target.failed('adapter', error));
             cleanupSignal();
             cancelRequestBody(error);
             destroyResponse(response, toResponseError(error));
@@ -217,6 +343,16 @@ function fetchHttpResource(electronNet, electronRequest, input, init, onResponse
             abortRequest();
         }
     });
+}
+function captureObserver(capture) {
+    if (!capture)
+        return undefined;
+    try {
+        return capture() ?? undefined;
+    }
+    catch {
+        return undefined;
+    }
 }
 function buildHttpRequestOptions(request) {
     const origin = request.headers.get('origin') ?? undefined;
@@ -252,6 +388,10 @@ function setRequestHeaders(request, fetchRequest) {
     }
     const setHeader = request.setHeader.bind(request);
     fetchRequest.headers.forEach((value, name) => {
+        // Chromium calculates the upload length; setting it explicitly makes
+        // net.request reject the upload with net::ERR_INVALID_ARGUMENT.
+        if (name === 'content-length')
+            return;
         setHeader(name, value);
     });
 }
@@ -259,8 +399,8 @@ function createResponseHeaders(responseHeaders) {
     try {
         const headers = new Headers();
         for (const [name, rawValue] of Object.entries(responseHeaders ?? {})) {
-            const value = Array.isArray(rawValue) ? rawValue.join(', ') : (rawValue ?? '');
-            const character = findNonByteStringCharacter(name) ?? findNonByteStringCharacter(value);
+            const value = toByteStringValue(Array.isArray(rawValue) ? rawValue.join(', ') : (rawValue ?? ''));
+            const character = findNonByteStringCharacter(name);
             if (character) {
                 throw new InvalidResponseHeaderError({
                     headerName: sanitizeHeaderName(name),
@@ -281,6 +421,15 @@ function createResponseHeaders(responseHeaders) {
             throw error;
         throw new InvalidResponseHeaderError({ headerName: '<unknown>' });
     }
+}
+/**
+ * Electron decodes response header bytes as UTF-8, while fetch Headers hold one
+ * byte per character. A value with a character above U+00FF is re-encoded to its
+ * UTF-8 bytes, the same value Node fetch exposes for those bytes; every other
+ * value is kept as Electron returned it.
+ */
+function toByteStringValue(value) {
+    return findNonByteStringCharacter(value) ? Buffer.from(value, 'utf8').toString('latin1') : value;
 }
 function findNonByteStringCharacter(value) {
     for (let index = 0; index < value.length;) {
@@ -562,12 +711,15 @@ function createAbortError() {
  * should omit the override and let local-runtime fall back to `globalThis.fetch`
  * when this returns undefined.
  */
-export function resolveElectronNetFetch(onResponseHeaderRejected) {
+export function resolveElectronNetFetch(onResponseHeaderRejected, transportOptions = {}) {
     if (!process.versions.electron)
         return undefined;
     try {
         // eslint-disable-next-line @typescript-eslint/no-require-imports
-        return createElectronNetFetch(require('electron'), { onResponseHeaderRejected });
+        return createElectronNetFetch(require('electron'), {
+            onResponseHeaderRejected,
+            ...transportOptions,
+        });
     }
     catch {
         return undefined;

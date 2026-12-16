@@ -14,9 +14,19 @@ function createCore(options) {
     const namespace = createAuthNamespace(options);
     return new MCodeOAuthCore({
         namespace,
-        credentialStore: createCredentialStore({ authHome: namespace.namespaceHome }),
-        oauthClient: new HttpOAuthClient({ ...options.endpoints, fetchImpl: options.fetchImpl }),
+        credentialStore: createCredentialStore({
+            authHome: namespace.namespaceHome,
+            root: namespace.authHome,
+        }),
+        oauthClient: new HttpOAuthClient({
+            ...options.endpoints,
+            fetchImpl: options.fetchImpl,
+            loginRequestTimeoutMs: options.loginRequestTimeoutMs,
+        }),
         initialize: () => migrateLegacyAuthNamespace(namespace),
+        onDiagnostic: options.onDiagnostic,
+        onRefreshDiagnostic: options.onRefreshDiagnostic,
+        refreshGuard: options.refreshGuard,
     });
 }
 //# sourceMappingURL=factory.js.map

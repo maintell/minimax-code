@@ -8,4 +8,5 @@ export * from './data-url.js';
 export * from './markdown-protected.js';
 export * from './deliver-assets.js';
 export * from './message-assets.js';
+export * from './artifact-role.js';
 //# sourceMappingURL=index.js.map

@@ -7,6 +7,14 @@ const MAX_TITLE_LENGTH = 512;
 export let MAX_PERSISTED_BROWSER_HISTORY_ENTRIES = 50;
 export let MAX_PERSISTED_BROWSER_SESSIONS = 50;
 export let MAX_PERSISTED_BROWSER_TABS_PER_SESSION = 10;
+/**
+ * A tab's back/forward list reduced to the page it shows now, or null when that page is
+ * unknown. Clearing all browsing history uses it on saved and live snapshots alike.
+ */
+export function trimNavigationSnapshotToActiveEntry(history) {
+    const current = history.entries[history.activeIndex];
+    return current ? { entries: [{ ...current }], activeIndex: 0 } : null;
+}
 const memoryStorage = () => {
     let value;
     return {
@@ -136,6 +144,7 @@ function normalizeTab(value, now) {
         createdAt,
         lastActiveAt: normalizeTimestamp(raw.lastActiveAt, createdAt),
         ...(navigationHistory ? { navigationHistory } : {}),
+        ...(raw.owner === 'agent' ? { owner: 'agent' } : {}),
     };
 }
 function normalizeSession(value, now) {
@@ -277,6 +286,48 @@ export class PersistentBrowserRegistry {
         this.schedulePersist();
         return cloneSession({ ...session, tabs: [tab] }).tabs[0] ?? null;
     }
+    /**
+     * Keeps only the page each tab shows now, so clearing all browsing history
+     * leaves no way back. Tab activity times stay as they were.
+     */
+    trimNavigationHistoryToActiveEntry() {
+        let changed = false;
+        for (const session of this.state.sessions) {
+            for (const tab of session.tabs) {
+                const history = tab.navigationHistory;
+                if (!history || history.entries.length <= 1)
+                    continue;
+                const trimmed = trimNavigationSnapshotToActiveEntry(history);
+                if (trimmed)
+                    tab.navigationHistory = trimmed;
+                else
+                    delete tab.navigationHistory;
+                changed = true;
+            }
+        }
+        if (changed)
+            this.schedulePersist();
+        return changed;
+    }
+    /** Records who owns a page; `user` clears the Agent marker. */
+    setTabOwner(sessionId, persistentTabId, owner) {
+        const session = this.findMutableSession(sessionId);
+        const tab = session?.tabs.find((item) => item.persistentTabId === persistentTabId);
+        if (!tab)
+            return false;
+        if (owner === 'agent') {
+            if (tab.owner === 'agent')
+                return true;
+            tab.owner = 'agent';
+        }
+        else {
+            if (tab.owner === undefined)
+                return true;
+            delete tab.owner;
+        }
+        this.schedulePersist();
+        return true;
+    }
     selectTab(sessionId, persistentTabId) {
         const session = this.findMutableSession(sessionId);
         if (!session || !session.tabs.some((tab) => tab.persistentTabId === persistentTabId)) {
@@ -318,6 +369,28 @@ export class PersistentBrowserRegistry {
         if (nextSessions.length === this.state.sessions.length)
             return false;
         this.state.sessions = nextSessions;
+        this.schedulePersist();
+        return true;
+    }
+    /** Moves a session's persisted tabs to another session, keeping tab ids and history. */
+    renameSession(fromSessionId, toSessionId) {
+        const source = this.findMutableSession(fromSessionId);
+        const normalizedTargetId = normalizeSessionId(toSessionId);
+        if (!source || !normalizedTargetId || normalizedTargetId === source.sessionId)
+            return false;
+        const target = this.findMutableSession(normalizedTargetId);
+        if (target) {
+            target.tabs.push(...source.tabs);
+            target.selectedPersistentTabId =
+                source.selectedPersistentTabId ?? target.selectedPersistentTabId;
+            target.updatedAt = this.now();
+            this.state.sessions = this.state.sessions.filter((session) => session !== source);
+            this.prune();
+        }
+        else {
+            source.sessionId = normalizedTargetId;
+            source.updatedAt = this.now();
+        }
         this.schedulePersist();
         return true;
     }

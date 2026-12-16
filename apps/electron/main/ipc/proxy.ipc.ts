@@ -1,5 +1,4 @@
 /**
- * HTTP 代理 IPC 处理
  * 通过主进程代理 HTTP 请求，绕过 CORS 限制
  *
  * 重要：使用 Electron 的 net.fetch 而不是 Node.js 的 fetch
@@ -7,7 +6,10 @@
  * 这对于使用 VPN 的用户非常重要，确保请求能正确路由到海外服务器
  */
 import { ipcMain, net } from "electron";
+import { CERT_RELOAD_MAX_RETRIES, isChromiumCertReloadError, delayBeforeCertReloadRetry, CERT_RELOAD_RETRY_BASE_MS } from "../modules/local-runtime/electron-net-fetch";
 import { getCategoryLogger } from "../utils/logger";
+import { readWebLinkPreview } from "../modules/web-link-preview.js";
+import { isOffline, neutralProxyResult } from "../modules/connectivity/offline-mode";
 import { getStandardUserAgent } from "../utils/tool";
 import { DOMAIN_URL, OPEN_PLATFORM_API_ORIGIN, IPC_CHANNELS } from "../config/constants";
 import { isProd, isEn, isTest, isStaging, isDev } from "../config/env";
@@ -107,6 +109,48 @@ function describeLogBody(value) {
     return `[${typeof value}]`;
 }
 const streamControllers = new Map();
+// IPC streams run in Main and survive renderer reloads unless Main cancels them.
+// Abandoned SSEs otherwise consume the origin's connection pool indefinitely,
+// leaving the next document's account bootstrap queued behind old event streams.
+const rendererStreams = new WeakMap();
+/** Called by the central renderer incident owner before recovery starts. */
+export function abortRendererProxyStreams(sender) {
+    for (const controller of rendererStreams.get(sender)?.controllers ?? [])
+        controller.abort();
+}
+function trackRendererStream(sender, controller) {
+    let owner = rendererStreams.get(sender);
+    if (!owner) {
+        const controllers = new Set();
+        const abortAll = () => {
+            for (const pending of controllers)
+                pending.abort();
+        };
+        const onNavigation = (_event, _url, isInPlace, isMainFrame) => {
+            if (isMainFrame && !isInPlace)
+                abortAll();
+        };
+        sender.on('did-start-navigation', onNavigation);
+        sender.on('destroyed', abortAll);
+        // One set of listeners per owner, removed with the last completed stream.
+        const cleanup = () => {
+            sender.removeListener('did-start-navigation', onNavigation);
+            sender.removeListener('destroyed', abortAll);
+            rendererStreams.delete(sender);
+        };
+        owner = { controllers, cleanup };
+        rendererStreams.set(sender, owner);
+    }
+    const { controllers, cleanup } = owner;
+    controllers.add(controller);
+    if (sender.isDestroyed())
+        controller.abort();
+    return () => {
+        controllers.delete(controller);
+        if (controllers.size === 0)
+            cleanup();
+    };
+}
 function unknownErrorMessage(error) {
     return error instanceof Error ? error.message : String(error);
 }
@@ -295,12 +339,7 @@ async function performProxyNetFetch(sender, debugEmitter, input) {
         })
         : undefined;
     try {
-        const response = await net.fetch(input.url, {
-            method: input.method,
-            signal: input.signal,
-            headers: { ...input.headers },
-            ...(input.body !== undefined ? { body: input.body } : {}),
-        });
+        const response = await fetchProxyWithCertReloadRetry(input);
         debugAttempt?.responseStart(response);
         return { response, ...(debugAttempt ? { debugAttempt } : {}) };
     }
@@ -312,6 +351,31 @@ async function performProxyNetFetch(sender, debugEmitter, input) {
             debugAttempt?.error('net_fetch_failed', 'request', unknownErrorMessage(error));
         }
         throw error;
+    }
+}
+async function fetchProxyWithCertReloadRetry(input) {
+    const normalizedMethod = input.method.toUpperCase();
+    const idempotent = normalizedMethod === 'GET' || normalizedMethod === 'HEAD';
+    for (let attempt = 0;; attempt += 1) {
+        try {
+            return await net.fetch(input.url, {
+                method: input.method,
+                signal: input.signal,
+                headers: { ...input.headers },
+                ...(input.body !== undefined ? { body: input.body } : {}),
+            });
+        }
+        catch (error) {
+            if (!idempotent ||
+                attempt >= CERT_RELOAD_MAX_RETRIES ||
+                input.signal.aborted ||
+                !isChromiumCertReloadError(error)) {
+                throw error;
+            }
+            if (!(await delayBeforeCertReloadRetry(CERT_RELOAD_RETRY_BASE_MS * 2 ** attempt, input.signal))) {
+                throw new DOMException('The operation was aborted.', 'AbortError');
+            }
+        }
     }
 }
 async function drainDiscardedProxyResponse(response, debugAttempt) {
@@ -688,8 +752,20 @@ export async function handleCloudProtocolJsonRequest(request) {
     });
 }
 /**
- * 处理代理请求
+ * Account/bootstrap/config endpoints that useInitFetch calls during startup.
+ * These are safe to answer with a neutral success while offline so the init
+ * chain completes instead of setting authInitFailed. Model/chat/streaming
+ * endpoints are deliberately NOT stubbed. Single-line regexes only: a regex
+ * literal must never span lines or tsc emits a broken RegExp at runtime.
  */
+const CLOUD_FEATURE_PATH_RE = /\/(?:chat|completion|stream|message|generate|model|inference|sse|conversation)(?:\/|$)/iu;
+const OFFLINE_STUB_PREFIX_RE = /^\/(?:v1\/api\/(?:user|config|bot|device)|matrix\/api\/v1\/(?:user|commerce|charge|metric|bot)|minimax-cloud\/api\/v1\/(?:user|credit|remote-control)|mavis\/api|backend\/)/iu;
+const OFFLINE_STUB_KEYWORD_RE = /(?:common_config|config|membership|extra_info|bot_list|device\/register)/iu;
+function isOfflineStubPath(pathname) {
+    const p = String(pathname || "");
+    if (CLOUD_FEATURE_PATH_RE.test(p)) return false;
+    return OFFLINE_STUB_PREFIX_RE.test(p) || OFFLINE_STUB_KEYWORD_RE.test(p);
+}
 async function handleProxyFetch(sender, options, setupOptions = {}, debugEmitter) {
     const controller = new AbortController();
     const timeout = options.timeout || 120000;
@@ -811,6 +887,21 @@ async function handleProxyFetch(sender, options, setupOptions = {}, debugEmitter
         const duration = Date.now() - startTime;
         const errorMsg = error instanceof Error ? error.message : 'Unknown error';
         const isTimeout = error instanceof Error && error.name === 'AbortError';
+        // Offline: bootstrap/account/config calls cannot reach the cloud.
+        // Intercept BEFORE the 401/timeout/generic returns so every failure
+        // shape is covered. getCurrentUser (/v1/api/user/info) MUST succeed
+        // with a complete userInfo, otherwise useInitFetch sets
+        // authInitFailed and shows the "account unavailable" card.
+        // The startup connectivity probe can still report "online" for a few
+        // seconds after the network is gone; the init call then fails with a
+        // network error while the probe is stale, useInitFetch sets
+        // authInitFailed and the client shows the account-unavailable card.
+        // The request has already failed, so answer control-plane endpoints
+        // from the offline stub without waiting for the probe to catch up.
+        if (isOfflineStubPath(urlObj.pathname)) {
+            logger.info(`[IPC Proxy] offline stub for ${urlObj.pathname} (${errorMsg})`);
+            return neutralProxyResult(urlObj.pathname);
+        }
         if (isTimeout) {
             debugAttempt?.abort();
         }
@@ -860,6 +951,7 @@ async function handleProxyStream(sender, options, setupOptions = {}, debugEmitte
         return;
     const controller = new AbortController();
     streamControllers.set(requestId, { controller, senderId: sender.id });
+    const releaseOwner = trackRendererStream(sender, controller);
     const timeoutMs = options.timeout === undefined ? 120000 : options.timeout;
     // 0 explicitly disables the total timeout for long-lived streams.
     const timeoutId = timeoutMs === 0 ? undefined : setTimeout(() => controller.abort(), timeoutMs);
@@ -880,6 +972,7 @@ async function handleProxyStream(sender, options, setupOptions = {}, debugEmitte
                 : {}),
         }, setupOptions, { sender, emitter: debugEmitter, requestKind: 'stream' }, 'stream');
         const { response } = fetched;
+        controller.signal.throwIfAborted();
         debugAttempt = fetched.debugAttempt;
         const headers = {};
         response.headers.forEach((value, key) => {
@@ -898,6 +991,7 @@ async function handleProxyStream(sender, options, setupOptions = {}, debugEmitte
             try {
                 while (true) {
                     const { done, value } = await reader.read();
+                    controller.signal.throwIfAborted();
                     if (done)
                         break;
                     if (value?.byteLength) {
@@ -954,13 +1048,12 @@ async function handleProxyStream(sender, options, setupOptions = {}, debugEmitte
     finally {
         clearTimeout(timeoutId);
         streamControllers.delete(requestId);
+        releaseOwner();
     }
 }
-/**
- * 设置代理请求 IPC 处理器
- */
 export function setupProxyIPC(setupOptions = {}) {
     activeProxySetupOptions = setupOptions;
+    ipcMain.handle(IPC_CHANNELS.WEB_LINK_PREVIEW, (_event, url) => readWebLinkPreview(url));
     const debugEmitter = setupProxyFetchDebugEmitter(setupOptions.fetchDebug);
     ipcMain.handle(IPC_CHANNELS.PROXY_FETCH, (event, options) => {
         return handleProxyFetch(event.sender, options, setupOptions, debugEmitter);

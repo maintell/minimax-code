@@ -1,17 +1,106 @@
+import { isAssignmentOrigin } from '../../service/assignment/index.js';
+import { projectBunnyGreetingOrigin } from '../../service/bunny/index.js';
+import { isOrdinaryQuestionnaireResponseOrigin } from '@mavis/shared/questionnaire';
+import { isSideChatSendOrigin } from '@mavis/shared/sidechat-send-origin';
 import { sanitizeDisplayAttachment, } from '../../service/session-system/index.js';
+import { isUndeliveredRetryCopy } from './undelivered-side-messages.js';
 import { turnAdmissionError } from './errors.js';
 import { queryCollapseSteeringProjection } from './query-collapse-identity.js';
-export function mapV2TurnStreamResult(result) {
+import { projectPeerMessageOrigin } from './peer-message-origin.js';
+import { slimMessageToolResultsForWire, slimStreamResponseForWire, toolResultInlineBytes, } from './tool-result-wire-projection.js';
+import { SUBAGENT_CONCURRENCY_LIMIT_STREAM_KEY, subagentConcurrencyLimitMessage, } from './task-child-resume-port.js';
+export function mapV2TurnStreamResult(result, wire = {}) {
     if (!result.accepted) {
+        if (result.reason === 'side-message-undelivered') {
+            return streamError(undeliveredSideMessageError(result));
+        }
+        if (isTaskChildResumeRejection(result)) {
+            return streamError({
+                status: 409,
+                key: SUBAGENT_CONCURRENCY_LIMIT_STREAM_KEY,
+                message: subagentConcurrencyLimitMessage(result.limit),
+                // The localized surface needs the cap itself; the message stays readable
+                // for transports that only relay text. An unreadable occupancy omits it
+                // and the client falls back to its own no-count sentence.
+                ...(result.limit === undefined ? {} : { detail: JSON.stringify({ limit: result.limit }) }),
+            });
+        }
         const error = directSendAdmissionError(result.reason);
         return streamError(error);
     }
-    return { ok: true, source: mapV2SessionFrames(result.frames) };
+    if ('outcome' in result)
+        return { ok: true, source: sideMessageOutcomeFrames(result) };
+    return { ok: true, source: mapV2SessionFrames(result.frames, wire) };
 }
-export function openV2SessionStream(frames) {
-    return { ok: true, source: mapV2SessionFrames(frames) };
+function isTaskChildResumeRejection(result) {
+    return !result.accepted && result.reason === 'subagent-concurrency-limit';
 }
-function mapV2SessionFrames(frames) {
+/**
+ * A composer side message settled without a stream of its own: a successful
+ * SSE with one outcome frame, then `[DONE]`. A queued fallback carries the
+ * Queue item so the client shows it without enqueueing again; it is the first
+ * frame (no open marker) so a client can tell it apart before any acceptance.
+ */
+function sideMessageOutcomeFrames(result) {
+    const frame = result.outcome === 'queued'
+        ? {
+            type: 'queue_fallback',
+            queue_fallback: {
+                session_id: result.sessionId,
+                item_id: result.queue.itemId,
+                item_ids: [result.queue.itemId],
+                position: result.queue.position,
+                ahead: result.queue.ahead,
+                turn_id: result.turnId,
+                reason: result.race,
+            },
+        }
+        : {
+            type: 'steer_duplicate',
+            steer_duplicate: { session_id: result.sessionId, turn_id: result.turnId },
+        };
+    const frames = [
+        ...(result.outcome === 'duplicate' ? [{ dataJson: '{"type":10}' }] : []),
+        jsonFrame(frame),
+        { dataJson: '[DONE]' },
+    ];
+    return staticFrames(frames);
+}
+/**
+ * A side message the runtime received but could neither steer nor queue. The
+ * Queue fallback already ran, so neither key is one a client should fall back
+ * on again. `detail` is JSON: recorded `{ message_id, goal_id?, reason }`, plain
+ * `{ reason }`.
+ */
+export function undeliveredSideMessageError(result) {
+    const record = result.undelivered;
+    if (!record) {
+        return {
+            status: 409,
+            key: 'local_side_message_delivery_failed',
+            message: 'The message could not be delivered to the running Turn or the Queue.',
+            detail: JSON.stringify({ reason: result.race }),
+        };
+    }
+    return {
+        status: 409,
+        key: 'local_side_message_undelivered',
+        message: 'The message could not be delivered; it was kept in the conversation and the Goal paused.',
+        detail: JSON.stringify({
+            message_id: record.messageId,
+            ...(record.goalId ? { goal_id: record.goalId } : {}),
+            reason: result.race,
+        }),
+    };
+}
+export async function* staticFrames(frames) {
+    yield* frames;
+}
+export function openV2SessionStream(frames, wire = {}) {
+    return { ok: true, source: mapV2SessionFrames(frames, wire) };
+}
+function mapV2SessionFrames(frames, wire) {
+    const inlineBytes = toolResultInlineBytes(wire.toolResultInlineBytes);
     const upstream = frames[Symbol.asyncIterator]();
     const queued = [{ dataJson: '{"type":10}' }];
     let closed = false;
@@ -44,7 +133,7 @@ function mapV2SessionFrames(frames) {
                 closed = true;
                 return { done: false, value: { dataJson: '[DONE]' } };
             }
-            const data = mapV2Frame(result.value);
+            const data = mapV2Frame(result.value, inlineBytes);
             const mapped = data.map((value, index) => withCursor(result.value, value, index === data.length - 1));
             const first = mapped.shift();
             if (!first)
@@ -81,20 +170,24 @@ function mapV2SessionFrames(frames) {
     };
     return mapped;
 }
-function mapV2SessionFrame(frame) {
+function mapV2SessionFrame(frame, inlineBytes) {
     if (frame.kind === 'query-collapse-view') {
         const view = toQueryCollapseSseView(frame.data);
         return view ? [{ type: 'query_collapse_view', query_collapse_view: view }] : [];
     }
-    return mapStandardV2Frame(frame);
+    return mapStandardV2Frame(frame, inlineBytes);
 }
-function mapStandardV2Frame(frame) {
+function mapStandardV2Frame(frame, inlineBytes) {
     if (frame.kind === 'resync-required')
         return [{ type: 'resume_overflow' }];
     if (frame.kind === 'message-committed' || frame.kind === 'durable-message') {
-        return frameMessages(frame.data).map((message) => ({
+        // A retried undelivered message stays visible as its own row; the copy the
+        // retry delivered is never shown a second time.
+        return frameMessages(frame.data)
+            .filter((message) => !isUndeliveredRetryCopy(message))
+            .map((message) => ({
             type: 2,
-            agent_message: toSseMessage(message),
+            agent_message: slimMessageToolResultsForWire(toSseMessage(message), inlineBytes),
         }));
     }
     if (frame.kind === 'session-status') {
@@ -113,7 +206,16 @@ function mapStandardV2Frame(frame) {
             },
         ];
     }
-    if (frame.kind === 'runtime-event' || frame.kind === 'action-required')
+    if (frame.kind === 'runtime-event') {
+        // Stream responses carry full tool results; slim them on the wire only so
+        // in-process subscribers of the Session stream keep the original frame.
+        return [
+            typeof frame.data === 'string'
+                ? slimStreamResponseForWire(frame.data, inlineBytes)
+                : frame.data,
+        ];
+    }
+    if (frame.kind === 'action-required')
         return [frame.data];
     return [{ type: frame.kind, data: frame.data }];
 }
@@ -139,8 +241,8 @@ function toQueryCollapseSseView(value) {
             : {}),
     };
 }
-function mapV2Frame(frame) {
-    const mapped = mapV2SessionFrame(frame).map(jsonFrame);
+function mapV2Frame(frame, inlineBytes) {
+    const mapped = mapV2SessionFrame(frame, inlineBytes).map(jsonFrame);
     return frame.kind === 'turn-terminal' &&
         frame.messageActionDeltas &&
         frame.messageActionDeltas.length > 0
@@ -165,19 +267,39 @@ function frameMessages(data) {
     return messages.filter(isRecord);
 }
 function toSseMessage(message) {
-    const withSteering = toSseSteeringFields(toSseCronOrigin(message));
+    const withSteering = toSseSteeringFields(toSseBunnyOrigin(toSseSideChatOrigin(toSseMessageOrigin(message))));
     if (!Array.isArray(withSteering.attachments))
         return withSteering;
     return { ...withSteering, attachments: withSteering.attachments.map(toSseAttachment) };
+}
+function toSseBunnyOrigin(message) {
+    const origin = projectBunnyGreetingOrigin(message, message.origin);
+    if (origin === message.origin && message.source !== 'greeting')
+        return message;
+    const projected = { ...message, origin };
+    if (message.source === 'greeting') {
+        delete projected.sourceContext;
+        delete projected.source_context;
+    }
+    return projected;
 }
 function toSseSteeringFields(message) {
     const queryKey = typeof message.query_key === 'string' ? message.query_key : undefined;
     return { ...message, ...queryCollapseSteeringProjection(queryKey) };
 }
-function toSseCronOrigin(message) {
-    if (message.source !== 'cron' ||
-        message.origin !== undefined ||
-        !isRecord(message.sourceContext)) {
+function toSseMessageOrigin(message) {
+    if (message.origin !== undefined)
+        return message;
+    const questionnaireOrigin = projectQuestionnaireResponseOrigin(message);
+    if (questionnaireOrigin)
+        return questionnaireOrigin;
+    const backgroundOrigin = projectBackgroundTaskOrigin(message);
+    if (backgroundOrigin)
+        return backgroundOrigin;
+    const peerOrigin = projectPeerMessageOrigin(message);
+    if (peerOrigin)
+        return { ...message, origin: peerOrigin };
+    if (message.source !== 'cron' || !isRecord(message.sourceContext)) {
         return message;
     }
     const cronId = firstString([message.sourceContext.cronId]);
@@ -188,6 +310,27 @@ function toSseCronOrigin(message) {
         ...message,
         origin: { rawMeta: { cronId, ...(runId ? { runId } : {}) } },
     };
+}
+function projectQuestionnaireResponseOrigin(message) {
+    if (message.source !== 'questionnaire' || !isRecord(message.sourceContext))
+        return undefined;
+    const origin = message.sourceContext.origin;
+    return isOrdinaryQuestionnaireResponseOrigin(origin) ? { ...message, origin } : undefined;
+}
+function projectBackgroundTaskOrigin(message) {
+    if (message.source !== 'background-task' || !isRecord(message.sourceContext))
+        return undefined;
+    const origin = message.sourceContext.origin;
+    return isRecord(origin) ? { ...message, origin } : undefined;
+}
+/** Mirrors the history projection so a live SideChat hand-back gets its label too. */
+function toSseSideChatOrigin(message) {
+    if (message.origin !== undefined || !isRecord(message.sourceContext))
+        return message;
+    const origin = message.sourceContext.origin;
+    return isSideChatSendOrigin(origin) || isAssignmentOrigin(origin)
+        ? { ...message, origin }
+        : message;
 }
 function toSseAttachment(value) {
     const sanitized = sanitizeDisplayAttachment(value);
@@ -240,8 +383,9 @@ function toFlatSseAttachment(attachment, meta, local) {
         local?.dataUrl,
         local?.data_url,
     ]);
+    const drive = driveAssetFields(attachment, local);
     return {
-        type: attachmentType === 'image' || mimeType?.startsWith('image/') ? 'image' : 'file',
+        type: flatAttachmentType(attachmentType, mimeType, drive),
         file_path: filePath ?? '',
         file_name: fileName,
         mime_type: mimeType ?? '',
@@ -249,8 +393,37 @@ function toFlatSseAttachment(attachment, meta, local) {
             ['asset_id', assetId],
             ['desktop_path', desktopPath],
             ['data_url', previewUrl],
+            ...drive,
         ]),
     };
+}
+function flatAttachmentType(attachmentType, mimeType, drive) {
+    if (attachmentType === 'folder' && drive.length > 0)
+        return 'folder';
+    return attachmentType === 'image' || mimeType?.startsWith('image/') ? 'image' : 'file';
+}
+/** Drive node facts of an asset library attachment, as UI `drive_node_id` / `drive_path`. */
+function driveAssetFields(attachment, local) {
+    const driveNodeId = firstString([
+        attachment.drive_node_id,
+        attachment.driveNodeId,
+        local?.driveNodeId,
+        local?.drive_node_id,
+    ]);
+    if (!driveNodeId)
+        return [];
+    return [
+        ['drive_node_id', driveNodeId],
+        [
+            'drive_path',
+            firstString([
+                attachment.drive_path,
+                attachment.drivePath,
+                local?.drivePath,
+                local?.drive_path,
+            ]),
+        ],
+    ];
 }
 function firstString(values) {
     return values.find((value) => typeof value === 'string' && value.trim().length > 0);
@@ -341,6 +514,11 @@ const DIRECT_SEND_ADMISSION_ERRORS = {
         key: 'local_session_deleting',
         message: 'Session is being deleted',
     },
+    'computer-use-requires-new-turn': {
+        status: 409,
+        key: 'local_computer_use_requires_new_turn',
+        message: 'Computer Use requires a new Turn. Keep the message queued until the current Turn ends.',
+    },
     'compaction-active': {
         status: 409,
         key: 'local_session_compacting',
@@ -354,7 +532,7 @@ function directSendAdmissionError(reason) {
     if (isTurnContinuationAdmissionReason(reason)) {
         return turnContinuationAdmissionError(reason);
     }
-    const policyError = planAdmissionError(reason);
+    const policyError = runtimeAdmissionError(reason) ?? planAdmissionError(reason);
     if (policyError)
         return policyError;
     return (DIRECT_SEND_ADMISSION_ERRORS[reason] ?? {
@@ -364,10 +542,12 @@ function directSendAdmissionError(reason) {
     });
 }
 function isTurnContinuationAdmissionReason(reason) {
-    return reason === 'unavailable' || reason === 'waiting-for-user';
+    return (reason === 'unavailable' ||
+        reason === 'waiting-for-user' ||
+        reason === 'continuation-unavailable');
 }
 function turnContinuationAdmissionError(reason) {
-    if (reason === 'unavailable') {
+    if (reason === 'unavailable' || reason === 'continuation-unavailable') {
         return {
             status: 409,
             key: 'local_turn_continuation_unavailable',
@@ -379,6 +559,23 @@ function turnContinuationAdmissionError(reason) {
         key: 'local_turn_waiting_for_user',
         message: 'The current Turn is waiting for user input',
     };
+}
+function runtimeAdmissionError(reason) {
+    if (reason === 'policy:runtime:draining') {
+        return {
+            status: 503,
+            key: 'local_runtime_draining',
+            message: 'MCode is preparing to restart. Retry after reconnecting.',
+        };
+    }
+    if (reason === 'policy:runtime:auth-pending') {
+        return {
+            status: 503,
+            key: 'local_runtime_auth_pending',
+            message: 'MCode is waiting for Desktop authentication. Reconnect the development machine from Desktop.',
+        };
+    }
+    return undefined;
 }
 function planAdmissionError(reason) {
     if (reason === 'policy:plan:lifecycle-active') {

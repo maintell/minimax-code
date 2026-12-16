@@ -1,10 +1,19 @@
+import { sanitizeScreenCapturePayload } from "./screen-capture";
 import { readFileSync, existsSync, renameSync, unlinkSync, statSync, writeFileSync, mkdirSync, appendFileSync } from "node:fs";
+import { sanitizeBrowserTelemetryPayload } from "./browser-telemetry-sanitizer";
+import { BROWSER_RECORDED_RENDERER_BACKENDS } from "@mavis/shared/browser-telemetry";
 import path from "node:path";
+import { FORCED_RELOAD_PROCESS_EXIT_GRACE_MS } from "../../lifecycle/renderer-incident-controller";
 import { randomUUID } from "node:crypto";
 import { app, ipcMain } from "electron";
 import { IPC_CHANNELS } from "../../config/constants";
+import { isPackagedLaunchSmokeEnabled } from "../../config/packaged-launch-smoke";
 import { boundFailureDetail } from "./failure-detail";
 import { sanitizeWorkspaceIndexingPayload } from "./workspace-indexing";
+import { BACKGROUND_DESKTOP_RUNTIME_EVENT, sanitizeBackgroundDesktopRuntimePayload } from "./background-desktop";
+import { MINIAPP_CREATION_STATE_EVENT, sanitizeMiniAppCreationPayload } from "./miniapp-creation";
+import { MINIAPP_DEPRECATED_API_EVENT, sanitizeMiniAppDeprecatedApiPayload } from "./miniapp-deprecated-api";
+import { AUTH_REFRESH_SUMMARY_EVENT, sanitizeAuthRefreshSummaryPayload } from "./auth-refresh-summary";
 import logger from "../../utils/logger";
 import { setupElectronStartupPerformanceIPC } from "./startup-performance";
 import { readSystemSessionEndEvidence } from "./system-session-end";
@@ -97,6 +106,7 @@ const UTILITY_RUNTIME_REASON_CODES = new Set([
     'memory_pressure',
     'runtime_unresponsive',
     'oom',
+    'network_service_lost',
     // Supervisor gave up on an already-ready runtime (crash-loop breaker).
     'crash_loop',
     'unknown',
@@ -200,9 +210,53 @@ function sanitizeUtilityRuntimePayload(payload) {
     }
     return sanitized;
 }
+const HOT_UPDATE_CHANNELS = new Set(['prod', 'internal', 'inside', 'staging', 'test', 'none']);
+const HOT_UPDATE_RESULTS = new Set(['success', 'error', 'rejected', 'available', 'up_to_date']);
+const HOT_UPDATE_VERSION_PATTERN = /^(bundled|\d+\.\d+\.\d+-renderer\.\d+)$/;
+/** hot_update.* 只保留通道、版本、结果等有限字段；reason 走路径脱敏与长度上限 */
+function sanitizeHotUpdatePayload(payload) {
+    const sanitized = {
+        ...safeCommonMetadata(payload),
+        domain: 'hot_update',
+        channel: boundedValue(payload.channel, HOT_UPDATE_CHANNELS),
+    };
+    if (typeof payload.version === 'string' && HOT_UPDATE_VERSION_PATTERN.test(payload.version)) {
+        sanitized.version = payload.version;
+    }
+    if (payload.result !== undefined) {
+        sanitized.result = boundedValue(payload.result, HOT_UPDATE_RESULTS);
+    }
+    if (typeof payload.reason === 'string') {
+        sanitized.reason = boundFailureDetail(payload.reason);
+    }
+    if (typeof payload.duration_ms === 'number' && Number.isFinite(payload.duration_ms)) {
+        sanitized.duration_ms = payload.duration_ms;
+    }
+    if (typeof payload.promoted === 'boolean')
+        sanitized.promoted = payload.promoted;
+    return sanitized;
+}
 function sanitizeGenericProbePayload(eventName, payload) {
+    if (eventName === 'screen_capture_start' || eventName === 'screen_capture_result') {
+        return { ...safeCommonMetadata(payload), ...sanitizeScreenCapturePayload(eventName, payload) };
+    }
     if (eventName === 'workspace_indexing.state') {
         return { ...safeCommonMetadata(payload), ...sanitizeWorkspaceIndexingPayload(payload) };
+    }
+    if (eventName === BACKGROUND_DESKTOP_RUNTIME_EVENT) {
+        return {
+            ...safeCommonMetadata(payload),
+            ...sanitizeBackgroundDesktopRuntimePayload(payload),
+        };
+    }
+    if (eventName === MINIAPP_CREATION_STATE_EVENT) {
+        return { ...safeCommonMetadata(payload), ...sanitizeMiniAppCreationPayload(payload) };
+    }
+    if (eventName === MINIAPP_DEPRECATED_API_EVENT) {
+        return { ...safeCommonMetadata(payload), ...sanitizeMiniAppDeprecatedApiPayload(payload) };
+    }
+    if (eventName === AUTH_REFRESH_SUMMARY_EVENT) {
+        return { ...safeCommonMetadata(payload), ...sanitizeAuthRefreshSummaryPayload(payload) };
     }
     if (eventName === 'app.crash') {
         // `source` collides with the RUM SDK's built-in source dimension and is
@@ -240,6 +294,10 @@ function sanitizeGenericProbePayload(eventName, payload) {
                 payload.crashed_app_instance_id.length <= MAX_CRASHED_APP_INSTANCE_ID_LENGTH
                 ? { crashed_app_instance_id: payload.crashed_app_instance_id }
                 : {}),
+            ...(typeof payload.crashed_browser_backend === 'string' &&
+                BROWSER_RECORDED_RENDERER_BACKENDS.has(payload.crashed_browser_backend)
+                ? { crashed_browser_backend: payload.crashed_browser_backend }
+                : {}),
         };
     }
     if (eventName === 'app.system_session_end') {
@@ -255,6 +313,12 @@ function sanitizeGenericProbePayload(eventName, payload) {
     // sibling event with a different shape starts flowing through the outbox.
     if (eventName.startsWith('utility_runtime.')) {
         return sanitizeUtilityRuntimePayload(payload);
+    }
+    if (eventName.startsWith('hot_update.')) {
+        return sanitizeHotUpdatePayload(payload);
+    }
+    if (eventName.startsWith('browser.')) {
+        return sanitizeBrowserTelemetryPayload(eventName, payload, safeCommonMetadata(payload));
     }
     if (eventName === 'desktop.abnormal_page') {
         return {
@@ -453,6 +517,8 @@ export function getElectronObservabilityAppInstanceId() {
     return appInstanceId;
 }
 export function enqueueElectronObservabilityEvent(eventName, payload = {}, eventKind = 'action') {
+    if (isPackagedLaunchSmokeEnabled())
+        return;
     try {
         enqueuePreparedEvent(eventName, payload, eventKind);
     }
@@ -503,8 +569,12 @@ function safeAppVersion() {
     }
 }
 /** Mark a renderer crash caused by our own recovery flow as expected telemetry. */
-export function markElectronObservabilityExpectedRendererExit(windowId, untilMs = Date.now() + 10000) {
+export function markElectronObservabilityExpectedRendererExit(windowId, untilMs = Date.now() + FORCED_RELOAD_PROCESS_EXIT_GRACE_MS) {
     expectedRendererExitUntil.set(windowId, untilMs);
+}
+/** Revoke expected-exit suppression once a replacement renderer finishes loading or recovery aborts. */
+export function clearElectronObservabilityExpectedRendererExit(windowId) {
+    expectedRendererExitUntil.delete(windowId);
 }
 /** Suppress generic renderer crash probes while the app is already shutting down. */
 export function setElectronObservabilityShuttingDown(value) {
@@ -545,6 +615,8 @@ export function setupElectronObservabilityOutbox() {
     });
     ipcMain.handle(IPC_CHANNELS.OBSERVABILITY_GET_APP_INSTANCE_ID, () => appInstanceId);
     ipcMain.handle(IPC_CHANNELS.OBSERVABILITY_DRAIN_OUTBOX, (event) => {
+        if (isPackagedLaunchSmokeEnabled())
+            return [];
         // The drainer just proved its RUM pipeline is ready; make it the live
         // delivery target until a newer drainer appears or it goes away.
         const sender = event?.sender;

@@ -19,7 +19,7 @@ import { mutateDurableYaml, readYamlDocument } from '../binding/storage/durable-
 const ROUTES_FILENAME = 'channel-routes.yaml';
 const RULE_ID_REGEX = /^[a-z0-9-]+$/u;
 const AGENT_ID_REGEX = /^[a-z0-9-]+$/u;
-const VALID_PLATFORMS = ['feishu', 'telegram', 'wechat'];
+const VALID_PLATFORMS = ['feishu', 'telegram', 'wechat', 'qq'];
 const VALID_STRATEGIES = [
     'root',
     'main',
@@ -365,6 +365,7 @@ function defaultConfig(defaultAgentName) {
             feishu: { ...target },
             telegram: { ...target },
             wechat: { ...target },
+            qq: { ...target },
         },
     };
 }

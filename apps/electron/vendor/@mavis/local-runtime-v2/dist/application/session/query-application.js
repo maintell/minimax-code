@@ -2,7 +2,7 @@ import { isCloudSessionRead, readCloudSession } from './session-read-source.js';
 import { logger } from '@mavis/shared/local-runtime-logging';
 import { SessionQueryServiceError, } from '../../service/session-system/index.js';
 import { AppError } from '../errors.js';
-import { toSessionInfoView, toSessionTreeChildView } from './wire.js';
+import { readSessionAssignments, toSessionInfoView, toSessionTreeChildView, } from './wire.js';
 /** Maps generated Session query contracts directly to the neutral Session read service. */
 export class SessionQueryApplication {
     options;
@@ -22,8 +22,9 @@ export class SessionQueryApplication {
             offset: req.offset,
             cursor: req.cursor,
         }));
+        const assignments = await readSessionAssignments(this.options.assignments, page.sessions);
         return {
-            sessions: page.sessions.map(toSessionInfoView),
+            sessions: page.sessions.map((session) => this.view(session, assignments)),
             hasMore: page.hasMore,
             ...(page.nextCursor ? { nextCursor: page.nextCursor } : {}),
         };
@@ -34,11 +35,19 @@ export class SessionQueryApplication {
             agentName: req.agentName,
             limit: req.limit,
             cursor: req.cursor,
+            // projectIds 是云端的项目筛选，本地和 SSH 按项目 key（旧调用方按工作目录）筛选，不读它。
+            workspaceDirs: req.workspaceDirs,
+            projectKeys: req.projectKeys,
+            includeArchived: req.includeArchived,
         }));
+        const assignments = await readSessionAssignments(this.options.assignments, page.sessions);
+        const sessionProjects = Object.entries(page.projectKeys ?? {}).map(([sessionId, projectKey]) => ({ sessionId, projectKey }));
         return {
-            sessions: page.sessions.map(toSessionInfoView),
+            sessions: page.sessions.map((session) => this.view(session, assignments)),
             hasMore: page.hasMore,
             ...(page.nextCursor ? { nextCursor: page.nextCursor } : {}),
+            ...(page.messageMatches?.length ? { messageMatches: [...page.messageMatches] } : {}),
+            ...(sessionProjects.length ? { sessionProjects } : {}),
         };
     }
     async getSessionTree(_context, req) {
@@ -53,9 +62,10 @@ export class SessionQueryApplication {
             limit: req.limit,
             cursor: req.cursor,
         }));
+        const assignments = await readSessionAssignments(this.options.assignments, page.sessions.map(({ session }) => session));
         return {
             sessions: page.sessions.map(({ session, children }) => ({
-                session: toSessionInfoView(session),
+                session: this.view(session, assignments),
                 childSessions: children.map(toSessionTreeChildView),
             })),
             hasMore: page.hasMore,
@@ -68,7 +78,32 @@ export class SessionQueryApplication {
                 ? () => this.options.cloudReader.getSession(req.id, _context.signal)
                 : undefined);
         const session = await this.invoke(() => this.options.service.get(req.id));
-        return { session: toSessionInfoView(session) };
+        const page = req.includeSideChats
+            ? this.options.sideChats.list(req.id, {
+                limit: req.sideChatsLimit,
+                cursor: req.sideChatsCursor,
+            })
+            : undefined;
+        const assignments = await readSessionAssignments(this.options.assignments, [
+            session,
+            ...(page?.sessions ?? []),
+        ]);
+        const view = this.view(session, assignments);
+        const wait = this.options.backgroundTaskWait?.(session.sessionId);
+        if (view.status && wait)
+            view.status.backgroundTaskWait = wait;
+        return {
+            session: view,
+            ...(page
+                ? {
+                    sideChats: {
+                        items: page.sessions.map((side) => this.view(side, assignments)),
+                        hasMore: page.hasMore,
+                        ...(page.nextCursor ? { nextCursor: page.nextCursor } : {}),
+                    },
+                }
+                : {}),
+        };
     }
     /**
      * Serves the sidebar's cross-Agent Recents page for local(daemon).
@@ -101,14 +136,18 @@ export class SessionQueryApplication {
             hasMore: page.hasMore,
             agentNames: [...new Set(page.sessions.map(({ session }) => session.agentName))],
         }, '[local-runtime-v2] sidebar tree page served');
+        const assignments = await readSessionAssignments(this.options.assignments, page.sessions.map(({ session }) => session));
         return {
             sessions: page.sessions.map(({ session, children }) => ({
-                session: toSessionInfoView(session),
+                session: this.view(session, assignments),
                 childSessions: children.map(toSessionTreeChildView),
             })),
             hasMore: page.hasMore,
             ...(page.nextCursor ? { nextCursor: page.nextCursor } : {}),
         };
+    }
+    view(session, assignments) {
+        return toSessionInfoView(session, this.options.sideChats.relation(session.sessionId), assignments.get(session.sessionId));
     }
     async invoke(operation) {
         try {

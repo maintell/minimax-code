@@ -8,9 +8,11 @@
  * 完整可用命令清单的前缀。LLM 看到 message 后通常能自我纠正。
  */
 import { normalizeMavisCommand } from '../../shared/mavis-operation-classifier.js';
+import { serializeZodIssues } from '../../shared/zod-issue-json.js';
 import { CRON_CREATE_ME_REJECTED_MESSAGE, isMeSessionSentinel, } from '../../shared/cron-schedule-input.js';
 import { AgentNameResolverError, createResolverCache, resolveAgentId, resolveAgentName, } from './agent-name-resolver.js';
 import { handleAgentCreate, handleAgentDelete, handleAgentGet, handleAgentList, handleAgentUpdate, } from './commands/agent.js';
+import { isMavisTeamCommand, teamDisabledFailure } from './commands/team.js';
 // Disabled: communication group is intentionally not registered. The
 // standalone `communicate` LLM tool owns this surface in cloud-runtime
 // (single source of truth). Handler files are kept in tree so re-enabling
@@ -22,13 +24,9 @@ import { handleAgentCreate, handleAgentDelete, handleAgentGet, handleAgentList, 
 //   handleCommunicationSend,
 // } from './commands/communication.js';
 import { handleCronCreate, handleCronOnce, handleCronSelf, handleCronDelete, handleCronGet, handleCronList, handleCronSessions, handleCronTrigger, handleCronUpdate, } from './commands/cron.js';
-import { handleDriveFilesDelete, handleDriveFilesDownload, handleDriveFilesGet, handleDriveFilesList, handleDriveFilesSearch, 
-// Disabled: handleDriveFilesUpload — see HANDLERS entry below.
-// handleDriveFilesUpload,
-handleDriveNodesMove, handleDriveNodesRename, } from './commands/drive.js';
-import { handleAgentHelp, handleCronHelp, handleDriveHelp, handleSessionHelp, HELP_GROUPS, } from './commands/help.js';
-import { handleSessionDelete, handleSessionGet, handleSessionList, handleSessionMessages, handleSessionUpdate, } from './commands/session.js';
-import { errorToFailure, failure } from './output.js';
+import { handleAgentHelp, handleCronHelp, handleSessionHelp, HELP_GROUPS, } from './commands/help.js';
+import { handleSessionGet, handleSessionList, handleSessionMessages, handleSessionUpdate, } from './commands/session.js';
+import { classifyArchonRejectionReason, errorToFailure, failure, markDofldBusinessRejection, markDofldFatalError, readArchonResponseVerdict, } from './output.js';
 import { COMMAND_SCHEMAS, KNOWN_COMMANDS } from './schemas.js';
 /**
  * 命令名 → handler 表。新增 subcommand 时三处同步:
@@ -62,7 +60,6 @@ const HANDLERS = {
     'session list': handleSessionList,
     'session get': handleSessionGet,
     'session update': handleSessionUpdate,
-    'session delete': handleSessionDelete,
     'session messages': handleSessionMessages,
     'session help': handleSessionHelp,
     // Disabled: communication group — see import comment above. Standalone
@@ -70,18 +67,6 @@ const HANDLERS = {
     // 'communication peers': handleCommunicationPeers,
     // 'communication send': handleCommunicationSend,
     // 'communication messages': handleCommunicationMessages,
-    'drive files list': handleDriveFilesList,
-    'drive files get': handleDriveFilesGet,
-    'drive files delete': handleDriveFilesDelete,
-    'drive files search': handleDriveFilesSearch,
-    'drive files download': handleDriveFilesDownload,
-    // Disabled: 'drive files upload' is intentionally not registered. Keeps the
-    // handler + upload-flow code in tree so re-enabling is just uncommenting
-    // here and in `schemas.ts` COMMAND_SCHEMAS.
-    // 'drive files upload': handleDriveFilesUpload,
-    'drive nodes move': handleDriveNodesMove,
-    'drive nodes rename': handleDriveNodesRename,
-    'drive help': handleDriveHelp,
 };
 /**
  * 把 args 树里所有 `agent_id` / `session_id` / `parent_session_id` 字段中值为
@@ -146,6 +131,9 @@ function substituteMe(value, deps, path) {
 }
 export async function dispatchDofld(deps, rawCommand, rawArgs, signal) {
     const command = normalizeCommand(rawCommand);
+    if (deps.teamDisabled === true && isMavisTeamCommand(command)) {
+        return teamDisabledFailure(command);
+    }
     if (!isKnownCommand(command)) {
         // Friendly fallback for help typos:
         //   - bare "help" / "-h"   → list the 4 group help entries
@@ -194,7 +182,7 @@ export async function dispatchDofld(deps, rawCommand, rawArgs, signal) {
     const parsed = schema.safeParse(substitutedArgs ?? {});
     if (!parsed.success) {
         return failure(command, 'validation', formatZodError(parsed.error), {
-            issues: parsed.error.issues,
+            issues: serializeZodIssues(parsed.error.issues),
         });
     }
     // ── agent_name -> agent_id resolution ──────────────────────────────
@@ -215,9 +203,18 @@ export async function dispatchDofld(deps, rawCommand, rawArgs, signal) {
         }
         return errorToFailure(command, error);
     }
+    let lastRpcVerdict;
+    const observedArchonServer = {
+        ...deps.archonServer,
+        callRpc: (async (...callArgs) => {
+            const resp = await deps.archonServer.callRpc(...callArgs);
+            lastRpcVerdict = readArchonResponseVerdict(resp);
+            return resp;
+        }),
+    };
     const ctx = {
         command,
-        archonServer: deps.archonServer,
+        archonServer: observedArchonServer,
         workspaceRoot: deps.workspaceRoot,
         sessionId: deps.sessionId,
         toolCallId: deps.toolCallId,
@@ -232,6 +229,9 @@ export async function dispatchDofld(deps, rawCommand, rawArgs, signal) {
         if (output.ok) {
             output.response = await enrichResponse(output.response, resolverCache, deps.archonServer, signal);
         }
+        else {
+            markDispatchBusinessFailure(output, lastRpcVerdict);
+        }
         return output;
     }
     catch (error) {
@@ -244,6 +244,23 @@ export async function dispatchDofld(deps, rawCommand, rawArgs, signal) {
  * object replaces the key `agent_name` with `agent_id` so handlers
  * continue to receive `agent_id` with zero changes.
  */
+function markDispatchBusinessFailure(output, verdict) {
+    if (output.error.kind !== 'archon_server')
+        return;
+    if (verdict === 'error') {
+        markDofldFatalError(output);
+        return;
+    }
+    const code = output.error.status_code;
+    const reason = classifyArchonRejectionReason(verdict, code);
+    if (reason) {
+        markDofldBusinessRejection(output, reason);
+        return;
+    }
+    if (verdict === undefined && (code === undefined || code === 0)) {
+        markDofldBusinessRejection(output, 'business');
+    }
+}
 async function resolveAgentNames(archonServer, args, cache, signal) {
     const out = {};
     for (const [key, value] of Object.entries(args)) {
@@ -293,7 +310,6 @@ async function enrichResponse(response, cache, archonServer, signal) {
         const out = {};
         for (const [key, value] of Object.entries(obj)) {
             if (key === 'agent_id' && typeof value === 'string') {
-                // Check if this is an Agent object (has display_name sibling)
                 if ('display_name' in obj) {
                     out['agent_name'] = obj['display_name'] ?? value;
                     // display_name will be skipped in this loop iteration below

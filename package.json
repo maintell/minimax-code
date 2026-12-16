@@ -1,6 +1,6 @@
 {
   "name": "minimax-code",
-  "version": "0.6.7",
+  "version": "0.8.5",
   "private": true,
   "type": "module",
   "description": "Standalone MiniMax Code TUI with managed accounts, BYOK models, cloud tools, plugins and ACP.",
@@ -17,6 +17,7 @@
     "test:smoke": "node --test test/smoke.test.mjs",
     "test:policy": "node scripts/run-vitest-suite.mjs policy",
     "test:byok": "node --test test/byok.test.mjs",
+    "test:prc": "node scripts/test-prc.mjs",
     "check:standalone": "node scripts/check-standalone-boundary.mjs",
     "check:tsconfig": "node scripts/gen-tsconfig-paths.mjs",
     "gen:tsconfig": "node scripts/gen-tsconfig-paths.mjs --write",
@@ -26,6 +27,8 @@
     "check:source": "node scripts/source-inventory.mjs",
     "check:plugin": "node tools/plugins/validate-plugin.mjs",
     "test:capabilities": "node scripts/run-vitest-suite.mjs capability",
+    "test:code-sdk": "node scripts/run-vitest-suite.mjs code-sdk",
+    "typecheck:code-sdk": "pnpm --filter @minimax-ai/code-sdk run typecheck",
     "test:windows": "node scripts/run-vitest-suite.mjs windows",
     "test:artifact": "node --test test/public-artifact.test.mjs",
     "test:release-tools": "node --test test/source-sync.test.mjs",
@@ -53,6 +56,9 @@
     "eslint-plugin-prettier": "5.5.6"
   },
   "pnpm": {
+    "patchedDependencies": {
+      "@google/genai@2.32.0": "patches/@google__genai@2.32.0.patch"
+    },
     "onlyBuiltDependencies": [
       "better-sqlite3",
       "esbuild",

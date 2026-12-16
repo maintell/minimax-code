@@ -24,15 +24,9 @@
  * preserved at the start of the whole block (the cloud prompt template puts
  * the action block first).
  */
-// ---------------------------------------------------------------------------
-// Constants
-// ---------------------------------------------------------------------------
 const TRUNCATE_LIMIT = 200;
 const USER_MSG_LIMIT = 500;
 const USER_MSG_HALF = 250;
-// ---------------------------------------------------------------------------
-// Public
-// ---------------------------------------------------------------------------
 /**
  * Render the conversation-context text block.
  *

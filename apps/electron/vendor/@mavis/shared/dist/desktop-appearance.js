@@ -14,6 +14,49 @@
  * chain owns pre-paint application and build-time px mapping. Both slices are
  * broadcast together as one appearance snapshot.
  */
+export const PLUGIN_APPEARANCE_VALUE_PREFIX = 'plugin:';
+const PLUGIN_APPEARANCE_VALUE = /^plugin:[a-z0-9]{8,64}$/;
+export function isPluginAppearanceValue(value) {
+    return typeof value === 'string' && PLUGIN_APPEARANCE_VALUE.test(value);
+}
+export const SYSTEM_FONT_VALUE_PREFIX = 'system-font:';
+export const SYSTEM_FONT_NAME_MAX_LENGTH = 100;
+/**
+ * Characters a system font name must not contain: control characters, quotes and backslashes.
+ * Exported as a source string so the dependency-free first-frame script can use the same rule.
+ */
+export const SYSTEM_FONT_NAME_UNSAFE_PATTERN = '[\\u0000-\\u001f\\u007f-\\u009f\\u2028\\u2029"\'\\\\]';
+const SYSTEM_FONT_NAME_UNSAFE = new RegExp(SYSTEM_FONT_NAME_UNSAFE_PATTERN);
+/** A family name that can be stored and quoted into CSS as is (1–100 chars, no unsafe chars). */
+export function isSafeSystemFontName(name) {
+    return (typeof name === 'string' &&
+        name.length >= 1 &&
+        name.length <= SYSTEM_FONT_NAME_MAX_LENGTH &&
+        name.trim() === name &&
+        !SYSTEM_FONT_NAME_UNSAFE.test(name));
+}
+export function isSystemFontAppearanceValue(value) {
+    return (typeof value === 'string' &&
+        value.startsWith(SYSTEM_FONT_VALUE_PREFIX) &&
+        isSafeSystemFontName(value.slice(SYSTEM_FONT_VALUE_PREFIX.length)));
+}
+/** The family name of a system font value, or null for any other value. */
+export function systemFontNameOf(value) {
+    return isSystemFontAppearanceValue(value) ? value.slice(SYSTEM_FONT_VALUE_PREFIX.length) : null;
+}
+/** The stored value for a system font, or null when the name cannot be stored. */
+export function systemFontValue(name) {
+    return isSafeSystemFontName(name) ? `${SYSTEM_FONT_VALUE_PREFIX}${name}` : null;
+}
+/** Most system fonts a font menu lists (spec 2.5c); the rest is cut off by name order. */
+export const SYSTEM_FONT_LIST_LIMIT = 2000;
+/** The host gives up on listing the system fonts after this long (spec 2.5b). */
+export const SYSTEM_FONT_LIST_TIMEOUT_MS = 3000;
+export function getChatContentWidthPercent(value) {
+    if (value === 'full')
+        return 100;
+    return clampNumber(value, 0, 0, 100);
+}
 export const DEFAULT_THEME_PACK_ID = 'mcode-default';
 const EMPTY_COLORS = {
     accent: null,
@@ -40,18 +83,8 @@ export const DEFAULT_DESKTOP_APPEARANCE_STATE = {
     preferences: DEFAULT_APPEARANCE_PREFERENCES,
     wallpaperProfile: null,
 };
-const UI_FONT_FAMILIES = new Set([
-    'theme',
-    'system',
-    'humanist',
-    'editorial',
-]);
-const CODE_FONT_FAMILIES = new Set([
-    'theme',
-    'system-mono',
-    'menlo',
-    'jetbrains-mono',
-]);
+const UI_FONT_FAMILIES = new Set(['theme', 'system', 'humanist', 'editorial']);
+const CODE_FONT_FAMILIES = new Set(['theme', 'system-mono', 'menlo', 'jetbrains-mono']);
 const FONT_WEIGHTS = new Set(['theme', 400, 500, 600, 700]);
 const DENSITIES = new Set(['compact', 'comfortable', 'airy']);
 const CHAT_CONTENT_WIDTHS = new Set(['standard', 'full']);
@@ -59,6 +92,25 @@ const SAFE_COLOR = /^#[0-9a-f]{6}$/i;
 const MAX_THEME_PACK_ID_LENGTH = 80;
 function isRecord(value) {
     return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+/**
+ * Copy one of the exported default constants without hard-depending on
+ * `structuredClone`.
+ *
+ * These normalizers run while the renderer store module is still being
+ * evaluated, and on the Native H5 offline bundle that module is part of a
+ * first-screen chunk. A system WebView older than Chrome 98 has no
+ * `structuredClone`, so a bare call here threw a ReferenceError before React
+ * could mount and the page stayed blank. The defaults are plain JSON constants,
+ * so a JSON round-trip is lossless — and `structuredClone` is still preferred
+ * wherever it exists so modern runtimes keep their current behaviour.
+ */
+function cloneDefault(value) {
+    const structuredCloneFn = globalThis
+        .structuredClone;
+    if (typeof structuredCloneFn === 'function')
+        return structuredCloneFn(value);
+    return JSON.parse(JSON.stringify(value));
 }
 function clampNumber(value, fallback, min, max) {
     return typeof value === 'number' && Number.isFinite(value)
@@ -87,13 +139,17 @@ function parseColorOverrides(value) {
 }
 export function normalizeAppearancePreferences(value) {
     if (!isRecord(value))
-        return structuredClone(DEFAULT_APPEARANCE_PREFERENCES);
+        return cloneDefault(DEFAULT_APPEARANCE_PREFERENCES);
     const colors = isRecord(value.colors) ? value.colors : {};
     return {
-        uiFontFamily: UI_FONT_FAMILIES.has(value.uiFontFamily)
+        uiFontFamily: UI_FONT_FAMILIES.has(value.uiFontFamily) ||
+            isPluginAppearanceValue(value.uiFontFamily) ||
+            isSystemFontAppearanceValue(value.uiFontFamily)
             ? value.uiFontFamily
             : DEFAULT_APPEARANCE_PREFERENCES.uiFontFamily,
-        codeFontFamily: CODE_FONT_FAMILIES.has(value.codeFontFamily)
+        codeFontFamily: CODE_FONT_FAMILIES.has(value.codeFontFamily) ||
+            isPluginAppearanceValue(value.codeFontFamily) ||
+            isSystemFontAppearanceValue(value.codeFontFamily)
             ? value.codeFontFamily
             : DEFAULT_APPEARANCE_PREFERENCES.codeFontFamily,
         uiFontWeight: FONT_WEIGHTS.has(value.uiFontWeight)
@@ -108,7 +164,9 @@ export function normalizeAppearancePreferences(value) {
             : DEFAULT_APPEARANCE_PREFERENCES.density,
         chatContentWidth: CHAT_CONTENT_WIDTHS.has(value.chatContentWidth)
             ? value.chatContentWidth
-            : DEFAULT_APPEARANCE_PREFERENCES.chatContentWidth,
+            : typeof value.chatContentWidth === 'number' && Number.isFinite(value.chatContentWidth)
+                ? getChatContentWidthPercent(value.chatContentWidth)
+                : DEFAULT_APPEARANCE_PREFERENCES.chatContentWidth,
         contrast: clampNumber(value.contrast, DEFAULT_APPEARANCE_PREFERENCES.contrast, 0, 100),
         colors: {
             light: parseColorOverrides(colors.light),
@@ -127,7 +185,7 @@ function normalizeWallpaperProfile(value) {
 }
 export function normalizeDesktopAppearanceState(value) {
     if (!isRecord(value))
-        return structuredClone(DEFAULT_DESKTOP_APPEARANCE_STATE);
+        return cloneDefault(DEFAULT_DESKTOP_APPEARANCE_STATE);
     const themePackId = typeof value.themePackId === 'string' &&
         value.themePackId.length > 0 &&
         value.themePackId.length <= MAX_THEME_PACK_ID_LENGTH

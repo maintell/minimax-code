@@ -1,16 +1,47 @@
 import type { ToolResult, ToolResultContent } from '@mavis/agent-core/tools';
 
+import { isPtcChildCall } from '../shared/ptc-child-call.js';
+
+export { isPtcChildCall } from '../shared/ptc-child-call.js';
+
 export const DESKTOP_GREP_CONTENT_MAX_BYTES = 16 * 1024;
 export const DESKTOP_READ_TEXT_MAX_BYTES = 24 * 1024;
 export const DESKTOP_BASH_MAX_BYTES = 24 * 1024;
 // Leave room for exit/timing receipts and the readable output reference.
 export const DESKTOP_BASH_PREVIEW_BYTES = DESKTOP_BASH_MAX_BYTES - 2048;
+export const DESKTOP_BASH_MAX_OUTPUT_BYTES = 5 * 1024 * 1024 * 1024;
+export const DESKTOP_BASH_MAX_PENDING_OUTPUT_BYTES = 4 * 1024 * 1024;
+
+/**
+ * Largest Bash output or text-file read a run_code child gets in full (see
+ * isPtcChildCall). Above it the child gets what a direct call gets: the
+ * preview plus the way to continue (Bash: the full-output file path; read:
+ * the next line offset). Confirmed in the 2026-10-28 PTC proposal: half of
+ * the 16 MiB per-result PTC bridge limit (local-runtime-v2
+ * execution/ptc/contracts.ts), leaving room for JSON escaping.
+ *
+ * It also bounds the host's own work before the bridge sees the result: Pi
+ * read loads the whole file, and an uncapped child read would then number
+ * every line and serialize the text again, so a file of hundreds of MB could
+ * exhaust memory or hit V8's string length limit (a RangeError, which ends
+ * the whole program instead of failing one call). A read result carries the
+ * text twice (output and data.content), so a read just under the limit can
+ * still exceed the bridge; that fails only the call (PTC_RESULT_TOO_LARGE).
+ */
+export const PTC_CHILD_FULL_OUTPUT_MAX_BYTES = 8 * 1024 * 1024;
 
 export type DesktopOutputLimitStrategy = 'prefix_lines' | 'head_tail_lines';
 export type DesktopOutputOffsetUnit = 'line' | 'match' | 'file';
 
 export interface DesktopOutputContinuationHint {
-  tool: 'read' | 'grep' | 'glob' | 'mavis' | 'bash' | 'task_output';
+  /**
+   * The tool to call again. One of the desktop tools that truncate their own
+   * output, or the namespaced tool a mavis-backed call arrived through
+   * (`session_messages`, `agent_list`, …) — which is why this is not a closed
+   * union: the executor behind those tools is the mavis one, and it has to name
+   * the tool the model actually called.
+   */
+  tool: string;
   preserve_args: readonly string[];
   instruction: string;
 }
@@ -148,7 +179,7 @@ export function applyDesktopTextLimit(
   result: ToolResult,
   limited: DesktopOutputLimitResult,
 ): ToolResult {
-  if (!limited.truncation) return result;
+  if (!limited.truncation && limited.text === result.text) return result;
 
   let replaced = false;
   const content: ToolResultContent[] = [];
@@ -163,7 +194,7 @@ export function applyDesktopTextLimit(
   }
   if (!replaced) content.unshift({ type: 'text', text: limited.text });
 
-  const continuation = limited.truncation.continuation_hint
+  const continuation = limited.truncation?.continuation_hint
     ? createDesktopOutputContinuation({
         ...(limited.truncation.next_offset === undefined
           ? {}
@@ -181,7 +212,7 @@ export function applyDesktopTextLimit(
     content,
     details: {
       ...(result.details ?? {}),
-      desktop_output_truncation: limited.truncation,
+      ...(limited.truncation ? { desktop_output_truncation: limited.truncation } : {}),
       ...(continuation ? { desktop_output_continuation: continuation } : {}),
     },
   };
@@ -229,7 +260,9 @@ function buildLimitedResult(
 }
 
 function splitBodyLines(text: string): string[] {
-  const body = text.replace(/\n+$/, '');
+  let end = text.length;
+  while (end > 0 && text.charCodeAt(end - 1) === 10) end -= 1;
+  const body = text.slice(0, end);
   return body ? body.split('\n') : [];
 }
 

@@ -1,3 +1,33 @@
+import { ContextWindowOptionBadgeStyle } from '@mavis/thrift-gen/generated/desktop-service/types';
+/** 把运行时的上下文窗口标签转成 DesktopService 契约：style 字符串转成 IDL 枚举，标签对象逐个拷贝。 */
+export function toContextWindowOptionBadges(badges) {
+    if (!badges)
+        return undefined;
+    const entries = Object.entries(badges);
+    if (entries.length === 0)
+        return undefined;
+    return Object.fromEntries(entries.map(([key, badge]) => [
+        key,
+        {
+            label: { ...badge.label },
+            style: badge.style === 'outline'
+                ? ContextWindowOptionBadgeStyle.Outline
+                : ContextWindowOptionBadgeStyle.Filled,
+            ...(badge.link ? { link: badge.link } : {}),
+            ...(badge.tooltip ? { tooltip: { ...badge.tooltip } } : {}),
+        },
+    ]));
+}
+export function toDiscoveredModel(model) {
+    return {
+        modelId: model.modelId,
+        ...(model.displayName ? { displayName: model.displayName } : {}),
+        ...(model.contextWindow !== undefined ? { contextLimit: model.contextWindow } : {}),
+        ...(model.maxOutputTokens !== undefined ? { maxOutputTokens: model.maxOutputTokens } : {}),
+        ...(model.reasoningEfforts?.length ? { effortOptions: [...model.reasoningEfforts] } : {}),
+        ...(model.input?.length ? { modalities: { input: [...model.input], output: ['text'] } } : {}),
+    };
+}
 export function toModelInfo(record) {
     return {
         providerId: record.providerId,
@@ -11,6 +41,7 @@ export function toModelInfo(record) {
 function toModelIdentityFields(record) {
     return {
         displayName: record.displayName,
+        ...(typeof record.hint === 'string' && record.hint.trim() ? { hint: record.hint.trim() } : {}),
         ...(record.configurationSource ? { configurationSource: record.configurationSource } : {}),
         enabled: record.enabled,
         selected: record.selected,
@@ -30,6 +61,7 @@ function toModelCapabilityFields(record) {
         ...(record.contextWindowOptionHints
             ? { contextWindowOptionHints: { ...record.contextWindowOptionHints } }
             : {}),
+        ...contextWindowOptionBadgeFields(record.contextWindowOptionBadges),
         ...(record.selected && record.thinking ? { thinking: { ...record.thinking } } : {}),
         modelConfigId: record.modelConfigId,
         ...(record.effortOptions ? { effortOptions: record.effortOptions } : {}),
@@ -37,6 +69,10 @@ function toModelCapabilityFields(record) {
         ...toModelModalityFields(record),
         ...(record.maxOutputTokens !== undefined ? { maxOutputTokens: record.maxOutputTokens } : {}),
     };
+}
+function contextWindowOptionBadgeFields(badges) {
+    const contextWindowOptionBadges = toContextWindowOptionBadges(badges);
+    return contextWindowOptionBadges ? { contextWindowOptionBadges } : {};
 }
 function toModelModalityFields(record) {
     return {
@@ -92,8 +128,22 @@ export function toProviderInfo(view) {
         ...(view.maskedApiKey ? { maskedApiKey: view.maskedApiKey } : {}),
         ...(view.headerNames ? { headerNames: view.headerNames } : {}),
         ...(view.configRevision ? { configRevision: view.configRevision } : {}),
+        ...(view.modelAccess ? { modelAccess: toModelAccessProviderInfo(view.modelAccess) } : {}),
+        ...(view.apiKeys ? { apiKeys: view.apiKeys.map(toApiKeyInfo) } : {}),
         models: view.models.map(toModelInfo),
         ...(view.status ? { status: toModelStatus(view.status) } : {}),
+    };
+}
+function toModelAccessProviderInfo(access) {
+    return {
+        installationId: access.installationId,
+        providerId: access.providerId,
+        bindingKind: access.bindingKind,
+        ...(access.groupProviderId ? { groupProviderId: access.groupProviderId } : {}),
+        ...(access.accountMasked ? { accountMasked: access.accountMasked } : {}),
+        status: access.status,
+        ...(access.hostAgentId ? { hostAgentId: access.hostAgentId } : {}),
+        ...(access.identityRevision !== undefined ? { identityRevision: access.identityRevision } : {}),
     };
 }
 export function toCandidateView(candidate) {
@@ -109,6 +159,44 @@ export function toCandidateView(candidate) {
         ...(candidate.models ? { models: candidate.models.map(toModelInputView) } : {}),
         ...(candidate.headers !== undefined ? { headers: candidate.headers } : {}),
         ...(candidate.removeHeaders !== undefined ? { removeHeaders: candidate.removeHeaders } : {}),
+        ...(candidate.apiKeys !== undefined
+            ? {
+                apiKeys: candidate.apiKeys.map((draft) => ({
+                    ...(draft.id !== undefined ? { id: draft.id } : {}),
+                    ...(draft.name !== undefined ? { name: draft.name } : {}),
+                    ...(draft.key !== undefined ? { key: draft.key } : {}),
+                    enabled: draft.enabled,
+                })),
+            }
+            : {}),
+    };
+}
+export function toApiKeyProbe(probe) {
+    return {
+        ok: probe.ok,
+        ...(probe.status !== undefined ? { status: probe.status } : {}),
+        ...(probe.error ? { error: probe.error } : {}),
+        ...(probe.ms !== undefined ? { ms: probe.ms } : {}),
+        ...(probe.modelId ? { modelId: probe.modelId } : {}),
+        at: probe.at,
+    };
+}
+export function toApiKeyInfo(key) {
+    return {
+        id: key.id,
+        ...(key.name ? { name: key.name } : {}),
+        masked: key.masked,
+        enabled: key.enabled,
+        ...(key.rest
+            ? {
+                rest: {
+                    reason: key.rest.reason,
+                    ...(key.rest.status !== undefined ? { status: key.rest.status } : {}),
+                    until: key.rest.until,
+                },
+            }
+            : {}),
+        ...(key.lastProbe ? { lastProbe: toApiKeyProbe(key.lastProbe) } : {}),
     };
 }
 export function toModelInputView(model) {
@@ -137,6 +225,7 @@ export function toByokPresetModelInput(model) {
 function toUserModelInputIdentityFields(model) {
     return {
         ...(model.displayName !== undefined ? { displayName: model.displayName } : {}),
+        ...(model.api !== undefined ? { api: model.api } : {}),
         ...(model.configurationSource !== undefined
             ? { configurationSource: model.configurationSource }
             : {}),
@@ -189,6 +278,7 @@ function toUserModelInputThinkingFields(model) {
 function toModelInputIdentityFields(model) {
     return {
         ...(model.displayName !== undefined ? { displayName: model.displayName } : {}),
+        ...(model.api !== undefined ? { api: model.api } : {}),
         ...(model.configurationSource !== undefined
             ? { configurationSource: model.configurationSource }
             : {}),

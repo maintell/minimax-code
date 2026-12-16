@@ -120,7 +120,6 @@ function parseMediaAttrs(attrString) {
         caption: attrs['caption']?.trim() || undefined,
     });
 }
-/** Parse the body of one `<item>...</item>` into a ref. */
 function parseItemBody(itemBody) {
     const artifactId = readTagContent(itemBody, 'artifact_id');
     const path = readTagContent(itemBody, 'path');
@@ -134,7 +133,6 @@ function parseItemBody(itemBody) {
         ...(artifactId ? { artifactId } : {}),
     });
 }
-/** Extract refs from one `<deliver-assets>` / `<deliver_assets>` body. */
 function parseDeliverAssetsBody(body) {
     const refs = [];
     const tokenRe = new RegExp(`${ITEM_RE.source}|${MEDIA_TAG_RE.source}`, 'g');

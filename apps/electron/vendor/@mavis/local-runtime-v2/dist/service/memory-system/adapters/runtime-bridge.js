@@ -41,6 +41,7 @@ export function createMemoryAgentExtension(contribution, observer, nowMs = () =>
                         sessionId: event.sessionId,
                         turnId: event.turnId,
                         isOrdinaryInputTurn: event.isOrdinaryInputTurn === true,
+                        isUserAuthoredInput: event.isUserAuthoredInput === true,
                         startedAtMs: nowMs(),
                     });
                 }
@@ -107,12 +108,17 @@ function toRuntimeTool(tool) {
     const schema = TOOL_SCHEMAS[tool.name];
     return defineRuntimeTool({
         name: tool.name,
+        // Grouped under `memory` so loading `memory-manage` names them together.
+        // No `loading`, so they stay in the per-turn list and the Skill gate,
+        // which only guards on-demand tools, never stands in front of them.
+        namespace: 'memory',
         description: tool.description,
         schema,
         source: 'builtin',
         execute: async (context, input) => toToolResult(tool.name, await tool.execute({ ...input, tool: tool.name }, {
             requestSessionId: context.sessionId,
             toolCallId: context.toolCallId ?? '',
+            turnId: context.turnId,
         })),
     });
 }

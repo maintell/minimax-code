@@ -1,3 +1,4 @@
+import { stripBunnyLinks } from '@mavis/shared/bunny-links';
 /**
  * Migration copy (MR1) of v1 `channels/message-format.ts`.
  */
@@ -23,6 +24,7 @@
  */
 import { parseMediaTags, placeholderMediaTags } from '@mavis/shared';
 import { ToolCallStatus } from '@mavis/agent-core/protocol/agent-message';
+import { isChannelEnglishLocale } from './receipt-locale.js';
 const STRUCTURED_TAG_START_RE = /<(media|genui|deliver-assets)\b[^>]*(?:>|$)/giu;
 /**
  * Format tool calls into a readable summary.
@@ -33,8 +35,10 @@ const STRUCTURED_TAG_START_RE = /<(media|genui|deliver-assets)\b[^>]*(?:>|$)/giu
  *   - read → src/index.ts ✓
  */
 export function formatToolSummary(toolCalls) {
-    const lines = ['🔧 工具调用'];
+    const lines = [isChannelEnglishLocale() ? '🔧 Tool calls' : '🔧 工具调用'];
     for (const tc of toolCalls.values()) {
+        if (tc.tool_name === 'wrap_up')
+            continue;
         let icon = '…';
         if (tc.tool_call_status === ToolCallStatus.Finished)
             icon = '✓';
@@ -100,7 +104,7 @@ export function formatToolResultFallback(toolCalls) {
 }
 export function sanitizeChannelReplyText(text) {
     const parsed = parseMediaTags(text);
-    return stripRawStructuredTags(placeholderMediaTags(parsed.text)).trim();
+    return stripBunnyLinks(stripRawStructuredTags(placeholderMediaTags(parsed.text))).trim();
 }
 function stripRawStructuredTags(text) {
     let output = '';
@@ -140,7 +144,8 @@ export function extractToolDetail(toolName, argsJson) {
     try {
         const args = JSON.parse(argsJson);
         const name = toolName.toLowerCase();
-        return (urlToolDetail(name, args) ??
+        return (programToolDetail(name, args) ??
+            urlToolDetail(name, args) ??
             fileToolDetail(name, args) ??
             shellToolDetail(name, args) ??
             searchToolDetail(name, args) ??
@@ -151,6 +156,17 @@ export function extractToolDetail(toolName, argsJson) {
         // malformed JSON
     }
     return '';
+}
+/**
+ * run_code's first argument is the program source, so the generic first-string
+ * fallback would print JavaScript into the IM reply. Show the model's one-line
+ * description instead, or nothing; the children it ran are listed on their own.
+ */
+function programToolDetail(name, args) {
+    if (name !== 'run_code')
+        return undefined;
+    const description = args.description;
+    return typeof description === 'string' ? description.replace(/\n/g, ' ').trim() : '';
 }
 /** URL-based tools: show hostname (falls back to the raw value). */
 function urlToolDetail(name, args) {

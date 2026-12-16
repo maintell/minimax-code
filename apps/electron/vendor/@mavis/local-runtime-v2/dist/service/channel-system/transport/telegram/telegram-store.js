@@ -11,6 +11,7 @@ import { chmod, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import yaml from 'js-yaml';
 import { readFirstString } from '../../record-read.js';
+import { generateTelegramOwnerClaimCode, isTelegramOwnerClaimCode, telegramOwnerClaimCodeMatches, } from './telegram-claim-code.js';
 /** A persisted disabled or disconnected SDK row is not a transport credential. */
 export function isUsableTelegramBinding(record) {
     if (!record?.enabled || !record.connected || record.mode !== 'sdk')
@@ -43,23 +44,119 @@ export class LocalTelegramChannelStore {
         const now = this.nowMs();
         // Staged disabled for the primary family — see `feishu.ts` bind().
         const primaryFamily = input.suppressFamilyMutation !== true && (await this.isPrimaryFamilyAgent(agentName));
-        const record = {
+        const record = buildTelegramBindingRecord({
+            input,
             clientId,
             agentName,
-            botToken: input.botToken.trim(),
-            ...(input.botName?.trim() ? { botName: input.botName.trim() } : {}),
-            connected: true,
-            enabled: !primaryFamily,
-            mode: input.mode ?? 'sdk',
-            createdAt: existing?.createdAt ?? now,
-            updatedAt: now,
-        };
+            existing,
+            now,
+            primaryFamily,
+        });
         this.bindings.set(clientId, record);
         await this.save();
         if (primaryFamily) {
             await this.familyHook?.afterMutation({ agentName, kind: 'bind' });
         }
         return { ...(this.bindings.get(clientId) ?? record) };
+    }
+    /**
+     * Issue a fresh one-time claim code and revoke any previous proof, so a new
+     * credential or a re-bound bot can never be driven by its former owner.
+     */
+    async resetOwnerClaim(agentName, input) {
+        await this.load();
+        const clientId = telegramClientId(agentName.trim());
+        const existing = this.bindings.get(clientId);
+        if (!existing)
+            return undefined;
+        const record = {
+            ...existing,
+            ...(input?.botId?.trim() ? { botId: input.botId.trim() } : {}),
+            pendingOwnerClaimCode: generateTelegramOwnerClaimCode(),
+            updatedAt: this.nowMs(),
+        };
+        delete record.verifiedOwner;
+        this.bindings.set(clientId, record);
+        await this.save();
+        return { ...record };
+    }
+    /**
+     * The binding's unconsumed claim code, generating one when the record has
+     * none. Used to backfill a legacy binding that was bound before ownership
+     * was decided at bind time.
+     */
+    async ensurePendingOwnerClaimCode(agentName) {
+        await this.load();
+        const clientId = telegramClientId(agentName.trim());
+        const existing = this.bindings.get(clientId);
+        if (!existing)
+            return undefined;
+        if (existing.pendingOwnerClaimCode)
+            return existing.pendingOwnerClaimCode;
+        const record = {
+            ...existing,
+            pendingOwnerClaimCode: generateTelegramOwnerClaimCode(),
+            updatedAt: this.nowMs(),
+        };
+        this.bindings.set(clientId, record);
+        await this.save();
+        return record.pendingOwnerClaimCode;
+    }
+    /**
+     * Consume the binding's claim code. `not_pending` means there is nothing to
+     * claim (already claimed, or never issued); `mismatch` means the presented
+     * code is wrong. Only a match clears the code and records the proof.
+     */
+    async claimOwnerWithCode(input) {
+        await this.load();
+        const clientId = telegramClientId(input.agentName.trim());
+        const existing = this.bindings.get(clientId);
+        const pending = existing?.pendingOwnerClaimCode;
+        if (!existing || !pending)
+            return { ok: false, reason: 'not_pending' };
+        const presented = input.code.trim().toUpperCase();
+        if (!telegramOwnerClaimCodeMatches(pending, presented)) {
+            return { ok: false, reason: 'mismatch' };
+        }
+        const now = this.nowMs();
+        const record = {
+            ...existing,
+            updatedAt: now,
+            verifiedOwner: {
+                source: 'telegram-claim',
+                userId: input.userId,
+                ...(input.botId ? { botId: input.botId } : {}),
+                claimedAt: now,
+            },
+        };
+        delete record.pendingOwnerClaimCode;
+        this.bindings.set(clientId, record);
+        await this.save();
+        return { ok: true, record: { ...record } };
+    }
+    /**
+     * Whether `ctx` is the verified owner of a Telegram binding. A BotFather
+     * token says nothing about who owns the bot, so the only accepted proof is
+     * the claim this binding itself issued.
+     *
+     * `_mode` keeps the shared `checkCoordinatorCreator` shape; Telegram stores
+     * no creator chat id, so inbound / delivery / grant all need the same
+     * private-chat + sender proof.
+     */
+    async checkCreator(ctx, _mode) {
+        await this.load();
+        if (ctx.platform !== 'telegram' || ctx.chatType !== 'private' || !ctx.chatId)
+            return false;
+        const record = this.bindings.get(ctx.clientName);
+        if (!isUsableTelegramBinding(record))
+            return false;
+        const verified = record.verifiedOwner;
+        if (verified?.source !== 'telegram-claim')
+            return false;
+        // A bot that changed identity since the claim cannot be driven by it.
+        if (verified.botId && record.botId && verified.botId !== record.botId)
+            return false;
+        return ctx.senderId === verified.userId;
     }
     async unbind(agentName, options) {
         await this.load();
@@ -178,6 +275,31 @@ export class LocalTelegramChannelStore {
         return join(this.dataDir(), 'telegram-channel.yaml');
     }
 }
+/**
+ * Write-side record assembly for bind(). A re-bind of the same credential
+ * keeps its claim state; the caller decides whether the owner has to be
+ * re-proved (see {@link LocalTelegramChannelStore.resetOwnerClaim}).
+ */
+function buildTelegramBindingRecord(build) {
+    const { input, clientId, agentName, existing, now, primaryFamily } = build;
+    const botId = (input.botId ?? existing?.botId)?.trim();
+    return {
+        clientId,
+        agentName,
+        botToken: input.botToken.trim(),
+        ...(input.botName?.trim() ? { botName: input.botName.trim() } : {}),
+        ...(botId ? { botId } : {}),
+        ...(existing?.pendingOwnerClaimCode
+            ? { pendingOwnerClaimCode: existing.pendingOwnerClaimCode }
+            : {}),
+        ...(existing?.verifiedOwner ? { verifiedOwner: existing.verifiedOwner } : {}),
+        connected: true,
+        enabled: !primaryFamily,
+        mode: input.mode ?? 'sdk',
+        createdAt: existing?.createdAt ?? now,
+        updatedAt: now,
+    };
+}
 export function telegramClientId(agentName) {
     return `telegram:${agentName.trim() || 'mavis'}`;
 }
@@ -195,9 +317,37 @@ function normalizeTelegramBinding(fallbackClientId, value) {
         ...(readFirstString(value, ['botName'])
             ? { botName: readFirstString(value, ['botName']) }
             : {}),
+        ...(readFirstString(value, ['botId']) ? { botId: readFirstString(value, ['botId']) } : {}),
+        ...readPersistedOwnerClaim(value),
         ...normalizePersistedTelegramState(value),
         createdAt: readNumber(value.createdAt) ?? Date.now(),
         updatedAt: readNumber(value.updatedAt) ?? Date.now(),
+    };
+}
+/**
+ * Persisted claim state. Both halves are validated strictly: a code outside
+ * the alphabet is dropped rather than compared, and a `verifiedOwner` row is
+ * only read when it carries `source: 'telegram-claim'` plus a sender and a
+ * claim timestamp, so a hand-edited or legacy YAML cannot invent a proof.
+ */
+function readPersistedOwnerClaim(value) {
+    const pendingOwnerClaimCode = value.pendingOwnerClaimCode;
+    const proof = value.verifiedOwner;
+    const userId = isRecord(proof) ? readFirstString(proof, ['userId']) : undefined;
+    const claimedAt = isRecord(proof) ? readNumber(proof.claimedAt) : undefined;
+    const botId = isRecord(proof) ? readFirstString(proof, ['botId']) : undefined;
+    return {
+        ...(isTelegramOwnerClaimCode(pendingOwnerClaimCode) ? { pendingOwnerClaimCode } : {}),
+        ...(isRecord(proof) && proof.source === 'telegram-claim' && userId && claimedAt !== undefined
+            ? {
+                verifiedOwner: {
+                    source: 'telegram-claim',
+                    userId,
+                    ...(botId ? { botId } : {}),
+                    claimedAt,
+                },
+            }
+            : {}),
     };
 }
 function normalizePersistedTelegramState(value) {

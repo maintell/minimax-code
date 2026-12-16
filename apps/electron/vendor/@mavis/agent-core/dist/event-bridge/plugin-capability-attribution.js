@@ -1,3 +1,4 @@
+import { InstalledPluginSource } from '@mavis/protocol';
 import { parseAppCliToolName } from './app-cli-command.js';
 /**
  * Build the host-independent resolver over a turn-local immutable attribution
@@ -12,7 +13,8 @@ export function attachPluginCapabilityAttribution(tools, index) {
     return tools.map((tool) => {
         const name = tool.def.name;
         const relevant = index.directTools.has(name) ||
-            (name === 'mcp_invoke' && index.deferredTools.size > 0) ||
+            (name === 'mcp_invoke' &&
+                (index.deferredTools.size > 0 || (index.hostReferences?.size ?? 0) > 0)) ||
             (name === 'skill' && index.skills.size > 0) ||
             (name === 'bash' && (index.appProviders?.size ?? 0) > 0);
         return relevant ? { ...tool, toolCallProvenanceResolver: resolver } : tool;
@@ -31,16 +33,24 @@ function resolvePluginCapabilityAttribution(index, input) {
             const suffix = toolName.slice(prefix.length);
             return toolName.startsWith(prefix) && /^[A-Za-z0-9_.-]{1,96}$/.test(suffix);
         });
-        if (matches.length !== 1)
+        // A local provider that prefixes or extends an official one must not erase the official
+        // attribution by making the match ambiguous.
+        const resolved = matches.length > 1
+            ? matches.filter(([, owners]) => owners.some((owner) => owner.source === InstalledPluginSource.OFFICIAL))
+            : matches;
+        if (resolved.length !== 1)
             return undefined;
-        return matches[0]?.[1].map((owner) => ({
+        return resolved[0]?.[1].map((owner) => ({
             ...owner,
             capability_name: toolName,
         }));
     }
     if (input.toolName === 'mcp_invoke') {
         const target = optionalString(input.args?.tool_name);
-        return target ? copy(index.deferredTools.get(target)) : undefined;
+        if (target)
+            return copy(index.deferredTools.get(target));
+        const reference = optionalString(input.args?.tool_ref);
+        return reference ? copy(index.hostReferences?.get(reference)) : undefined;
     }
     if (input.toolName === 'skill') {
         if (input.phase !== 'end' || input.isError === true || !isSuccessfulPluginSkill(input.result)) {

@@ -19,6 +19,7 @@ export {
 	type EditToolInput,
 	type EditToolOptions,
 } from "./edit.ts";
+export { normalizeToLF, stripBom } from "./edit-diff.ts";
 export { withFileMutationQueue } from "./file-mutation-queue.ts";
 export {
 	createFindTool,
@@ -52,6 +53,15 @@ export {
 	type ReadToolInput,
 	type ReadToolOptions,
 } from "./read.ts";
+export {
+	applyShellEncodingDefaults,
+	createShellOutputDecoder,
+	decodeShellOutput,
+	getWindowsAnsiCodePageEncoding,
+	prepareWindowsAnsiCodePageEncoding,
+	type ShellOutputDecoder,
+	type ShellOutputDecoderOptions,
+} from "./shell-encoding.ts";
 export {
 	DEFAULT_MAX_BYTES,
 	DEFAULT_MAX_LINES,

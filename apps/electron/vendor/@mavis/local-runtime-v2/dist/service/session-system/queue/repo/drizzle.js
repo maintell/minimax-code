@@ -1,9 +1,11 @@
 import { randomUUID } from 'node:crypto';
-import { and, asc, eq, inArray, isNotNull, lte, sql } from 'drizzle-orm';
+import { and, asc, eq, isNotNull, lte, sql } from 'drizzle-orm';
+import { queueSessionFilter, queueSessionIdFromStorage, queueStatusFilter, } from '../../../../infra/db/queue-storage.js';
 import { legacyQueues, queueItems, queuePauses, queueRowMigrations, } from '../../../../infra/db/schema/queue.js';
 import { QueueClaimNotAcceptedError, QueueClaimNotFoundError, QueueEnqueueAdmissionError, } from './contract.js';
-import { decodeQueueRow, encodeQueueItem, isQueueItem } from './codec.js';
-import { completePermutation, makeQueued, routingFingerprint, validEnqueue, validUpdate, } from './policy.js';
+import { decodeQueueRow, encodeQueueRow, isQueueItem } from './codec.js';
+import { enqueueBatchInTransaction, writeQueuePause } from './enqueue-batch.js';
+import { completePermutation, groupRecoverable, transferExpired, makeQueued, validEnqueue, validUpdate, replaceItemMessage, } from './policy.js';
 import { ensureQueueRowsReadyInTransaction } from './readiness.js';
 import { queueExecutionSource, queueRoutingProvenance } from '../routing.js';
 const DEFAULT_CLAIM_LEASE_MS = 30_000;
@@ -26,13 +28,13 @@ class DrizzleQueueRepository {
         this.isClaimOwnerAlive = options.isClaimOwnerAlive ?? (() => true);
     }
     async listPendingSessionIds() {
-        return this.options.db
+        const rows = this.options.db
             .selectDistinct({ sessionId: queueItems.sessionId })
             .from(queueItems)
-            .where(inArray(queueItems.status, ['queued', 'claimed']))
+            .where(queueStatusFilter('queued', 'claimed'))
             .orderBy(asc(queueItems.sessionId))
-            .all()
-            .map(({ sessionId }) => sessionId);
+            .all();
+        return [...new Set(rows.map(({ sessionId }) => queueSessionIdFromStorage(sessionId)))].sort();
     }
     async snapshot(sessionId) {
         return this.transaction(sessionId, (db) => {
@@ -47,18 +49,7 @@ class DrizzleQueueRepository {
             const nowMs = this.nowMs();
             const expiredItems = this.deleteExpired(db, input.sessionId, nowMs);
             this.reconcilePause(db, input.sessionId);
-            const inserted = this.pendingCount(db, input.sessionId) > 0
-                ? db
-                    .insert(queuePauses)
-                    .values({
-                    sessionId: input.sessionId,
-                    cause: input.cause,
-                    triggerTurnId: input.triggerTurnId,
-                    pausedAtMs: nowMs,
-                })
-                    .onConflictDoNothing({ target: queuePauses.sessionId })
-                    .run().changes > 0
-                : false;
+            const inserted = this.pendingCount(db, input.sessionId) > 0 ? writeQueuePause(db, input, nowMs) : false;
             return committed(this.executionSnapshot(db, input.sessionId), [
                 ...expiredItems.map((item) => removalFact(item, 'expired', nowMs)),
                 ...(inserted ? [executionStateFact(input.sessionId, true)] : []),
@@ -107,6 +98,16 @@ class DrizzleQueueRepository {
         if (!validEnqueue(input))
             return committed(undefined);
         return this.mutationTransaction(input.session.sessionId, (db) => this.enqueueInTransaction(db, input));
+    }
+    async enqueueBatch(input) {
+        const sessionId = input.inputs[0]?.session.sessionId;
+        if (sessionId === undefined)
+            return committed([]);
+        return this.mutationTransaction(sessionId, (db) => enqueueBatchInTransaction(db, input, {
+            nowMs: this.nowMs,
+            enqueueInTransaction: (txDb, one) => this.enqueueInTransaction(txDb, one),
+            pendingCount: (txDb, id) => this.pendingCount(txDb, id),
+        }));
     }
     async updateQueued(input) {
         if (!validUpdate(input))
@@ -221,6 +222,34 @@ class DrizzleQueueRepository {
             });
             return committed(dispatchItem(claimed, claimSelection(input)), facts);
         });
+    }
+    renewClaim(sessionId, claimId) {
+        return this.options.db.transaction((db) => {
+            const nowMs = this.nowMs();
+            const claimed = this.claimRows(db, sessionId, claimId);
+            if (claimed.length === 0 ||
+                claimed.some((item) => item.claimOwnerId !== this.claimOwnerId || (item.claimLeaseExpiresAt ?? 0) <= nowMs))
+                return false;
+            claimed.forEach((item) => this.write(db, { ...item, claimLeaseExpiresAt: nowMs + this.claimLeaseMs }));
+            return true;
+        }, { behavior: 'immediate' });
+    }
+    consumeTransferClaimInTransaction(db, claim) {
+        const item = this.find(db, claim.sessionId, claim.item.itemId);
+        const nowMs = this.nowMs();
+        if (!item ||
+            item.status !== 'claimed' ||
+            item.claimId !== claim.claimId ||
+            item.claimOwnerId !== this.claimOwnerId ||
+            item.claimOwnerId !== claim.claimOwnerId ||
+            (item.claimLeaseExpiresAt ?? 0) <= nowMs ||
+            transferExpired(item, nowMs)) {
+            throw new QueueClaimNotFoundError(claim.sessionId, claim.claimId);
+        }
+        this.deleteItem(db, item.sessionId, item.itemId);
+        const wasPaused = Boolean(this.pause(db, item.sessionId));
+        this.reconcilePause(db, item.sessionId);
+        return withPauseRemovalFact(committed(item, [removalFact(item, 'accepted', nowMs)]), item.sessionId, wasPaused && !this.pause(db, item.sessionId));
     }
     async prepareDelivery(input) {
         if (!input.turnId)
@@ -373,7 +402,7 @@ class DrizzleQueueRepository {
             const selected = db
                 .select()
                 .from(queueItems)
-                .where(and(eq(queueItems.sessionId, sessionId), eq(queueItems.status, 'queued'), eq(queueItems.source, 'api'), sql `trim(json_extract(${queueItems.dataJson}, '$.message.content')) <> ''`, sql `json_array_length(json_extract(${queueItems.dataJson}, '$.message.attachments')) = 0`))
+                .where(and(queueSessionFilter(sessionId), queueStatusFilter('queued'), eq(queueItems.source, 'api'), sql `trim(json_extract(${queueItems.dataJson}, '$.message.content')) <> ''`, sql `json_array_length(json_extract(${queueItems.dataJson}, '$.message.attachments')) = 0`))
                 .orderBy(asc(queueItems.id))
                 .all()
                 .map(decodeQueueRow);
@@ -407,7 +436,7 @@ class DrizzleQueueRepository {
             const nowMs = this.nowMs();
             const expiredItems = this.deleteExpired(db, sessionId, nowMs);
             const remaining = this.allRows(db, sessionId);
-            db.delete(queueItems).where(eq(queueItems.sessionId, sessionId)).run();
+            db.delete(queueItems).where(queueSessionFilter(sessionId)).run();
             db.delete(queueRowMigrations).where(eq(queueRowMigrations.sessionId, sessionId)).run();
             db.delete(legacyQueues).where(eq(legacyQueues.sessionId, sessionId)).run();
             return committed(undefined, [
@@ -444,6 +473,10 @@ class DrizzleQueueRepository {
             throw new QueueEnqueueAdmissionError(sessionId, rejection);
     }
     enqueueInTransaction(db, input) {
+        if (!validEnqueue(input))
+            return committed(undefined);
+        this.assertMutationAdmitted(db, input.session.sessionId);
+        ensureQueueRowsReadyInTransaction(db, input.session.sessionId, this.nowMs());
         const nowMs = this.nowMs();
         const expiredItems = this.deleteExpired(db, input.session.sessionId, nowMs);
         const expiredFacts = expiredItems.map((item) => removalFact(item, 'expired', nowMs));
@@ -533,12 +566,21 @@ class DrizzleQueueRepository {
         const row = db
             .select()
             .from(queueItems)
-            .where(and(eq(queueItems.sessionId, sessionId), eq(queueItems.itemId, itemId)))
+            .where(and(queueSessionFilter(sessionId), eq(queueItems.itemId, itemId)))
             .get();
         return row ? decodeQueueRow(row) : undefined;
     }
     write(db, item) {
-        const row = storage(item);
+        const row = encodeQueueRow(item);
+        // A pre-release QQ row moves into the reserved namespace without changing its FIFO position.
+        if (row.sessionId !== item.sessionId) {
+            const relocated = db.update(queueItems)
+                .set(row)
+                .where(and(eq(queueItems.sessionId, item.sessionId), eq(queueItems.itemId, item.itemId)))
+                .run();
+            if (relocated.changes > 0)
+                return;
+        }
         db.insert(queueItems)
             .values(row)
             .onConflictDoUpdate({
@@ -560,29 +602,29 @@ class DrizzleQueueRepository {
     }
     replaceItem(db, previous, item) {
         db.update(queueItems)
-            .set(storage(item))
-            .where(and(eq(queueItems.sessionId, previous.sessionId), eq(queueItems.itemId, previous.itemId)))
+            .set(encodeQueueRow(item))
+            .where(and(queueSessionFilter(previous.sessionId), eq(queueItems.itemId, previous.itemId)))
             .run();
     }
     replaceRows(db, sessionId, items) {
-        db.delete(queueItems).where(eq(queueItems.sessionId, sessionId)).run();
-        items.forEach((item) => db.insert(queueItems).values(storage(item)).run());
+        db.delete(queueItems).where(queueSessionFilter(sessionId)).run();
+        items.forEach((item) => db.insert(queueItems).values(encodeQueueRow(item)).run());
     }
     moveQueuedToFront(db, item) {
         const queued = this.rowsByStatus(db, item.sessionId, 'queued');
         const reordered = [item, ...queued.filter(({ itemId }) => itemId !== item.itemId)];
         db.delete(queueItems)
-            .where(and(eq(queueItems.sessionId, item.sessionId), eq(queueItems.status, 'queued')))
+            .where(and(queueSessionFilter(item.sessionId), queueStatusFilter('queued')))
             .run();
-        reordered.forEach((queuedItem) => db.insert(queueItems).values(storage(queuedItem)).run());
+        reordered.forEach((queuedItem) => db.insert(queueItems).values(encodeQueueRow(queuedItem)).run());
     }
     deleteItem(db, sessionId, itemId) {
         db.delete(queueItems)
-            .where(and(eq(queueItems.sessionId, sessionId), eq(queueItems.itemId, itemId)))
+            .where(and(queueSessionFilter(sessionId), eq(queueItems.itemId, itemId)))
             .run();
     }
     clearQueuedApi(db, sessionId) {
-        const queuedApiRows = and(eq(queueItems.sessionId, sessionId), eq(queueItems.status, 'queued'), eq(queueItems.source, 'api'));
+        const queuedApiRows = and(queueSessionFilter(sessionId), queueStatusFilter('queued'), eq(queueItems.source, 'api'));
         const selected = db
             .select()
             .from(queueItems)
@@ -623,7 +665,7 @@ class DrizzleQueueRepository {
         return db
             .select()
             .from(queueItems)
-            .where(and(eq(queueItems.sessionId, sessionId), eq(queueItems.status, 'claimed'), eq(queueItems.claimId, claimId)))
+            .where(and(queueSessionFilter(sessionId), queueStatusFilter('claimed'), eq(queueItems.claimId, claimId)))
             .orderBy(asc(queueItems.id))
             .all()
             .map(decodeQueueRow);
@@ -632,7 +674,7 @@ class DrizzleQueueRepository {
         return db
             .select()
             .from(queueItems)
-            .where(and(eq(queueItems.sessionId, sessionId), eq(queueItems.status, status)))
+            .where(and(queueSessionFilter(sessionId), queueStatusFilter(status)))
             .orderBy(asc(queueItems.id))
             .all()
             .map(decodeQueueRow);
@@ -641,7 +683,7 @@ class DrizzleQueueRepository {
         return db
             .select()
             .from(queueItems)
-            .where(eq(queueItems.sessionId, sessionId))
+            .where(queueSessionFilter(sessionId))
             .orderBy(asc(queueItems.id))
             .all()
             .map(decodeQueueRow);
@@ -650,12 +692,12 @@ class DrizzleQueueRepository {
         const expiredItems = db
             .select()
             .from(queueItems)
-            .where(and(eq(queueItems.sessionId, sessionId), eq(queueItems.status, 'queued'), isNotNull(queueItems.expiresAtMs), lte(queueItems.expiresAtMs, nowMs)))
+            .where(and(queueSessionFilter(sessionId), queueStatusFilter('queued'), isNotNull(queueItems.expiresAtMs), lte(queueItems.expiresAtMs, nowMs)))
             .orderBy(asc(queueItems.id))
             .all()
             .map(decodeQueueRow);
         db.delete(queueItems)
-            .where(and(eq(queueItems.sessionId, sessionId), eq(queueItems.status, 'queued'), isNotNull(queueItems.expiresAtMs), lte(queueItems.expiresAtMs, nowMs)))
+            .where(and(queueSessionFilter(sessionId), queueStatusFilter('queued'), isNotNull(queueItems.expiresAtMs), lte(queueItems.expiresAtMs, nowMs)))
             .run();
         return expiredItems;
     }
@@ -663,7 +705,7 @@ class DrizzleQueueRepository {
         return Boolean(db
             .select({ id: queueItems.id })
             .from(queueItems)
-            .where(and(eq(queueItems.sessionId, sessionId), eq(queueItems.status, 'claimed')))
+            .where(and(queueSessionFilter(sessionId), queueStatusFilter('claimed')))
             .limit(1)
             .get());
     }
@@ -671,7 +713,7 @@ class DrizzleQueueRepository {
         return (db
             .select({ total: sql `count(*)`.mapWith(Number) })
             .from(queueItems)
-            .where(and(eq(queueItems.sessionId, sessionId), inArray(queueItems.status, ['queued', 'claimed'])))
+            .where(and(queueSessionFilter(sessionId), queueStatusFilter('queued', 'claimed')))
             .get()?.total ?? 0);
     }
     pause(db, sessionId) {
@@ -702,14 +744,14 @@ class DrizzleQueueRepository {
         const row = db
             .select({ id: queueItems.id })
             .from(queueItems)
-            .where(and(eq(queueItems.sessionId, item.sessionId), eq(queueItems.itemId, item.itemId)))
+            .where(and(queueSessionFilter(item.sessionId), eq(queueItems.itemId, item.itemId)))
             .get();
         if (!row)
             return { item, position: 1 };
         const position = db
             .select({ total: sql `count(*)`.mapWith(Number) })
             .from(queueItems)
-            .where(and(eq(queueItems.sessionId, item.sessionId), eq(queueItems.status, 'queued'), lte(queueItems.id, row.id)))
+            .where(and(queueSessionFilter(item.sessionId), queueStatusFilter('queued'), lte(queueItems.id, row.id)))
             .get()?.total ?? 1;
         return { item, position };
     }
@@ -724,7 +766,7 @@ class DrizzleQueueRepository {
         const row = db
             .select()
             .from(queueItems)
-            .where(and(eq(queueItems.sessionId, sessionId), eq(queueItems.clientRequestId, clientRequestId)))
+            .where(and(queueSessionFilter(sessionId), eq(queueItems.clientRequestId, clientRequestId)))
             .limit(1)
             .get();
         return row ? decodeQueueRow(row) : undefined;
@@ -733,7 +775,7 @@ class DrizzleQueueRepository {
         const row = db
             .select()
             .from(queueItems)
-            .where(and(eq(queueItems.sessionId, sessionId), eq(queueItems.status, 'queued'), eq(queueItems.dedupeKey, dedupeKey)))
+            .where(and(queueSessionFilter(sessionId), queueStatusFilter('queued'), eq(queueItems.dedupeKey, dedupeKey)))
             .orderBy(asc(queueItems.id))
             .limit(1)
             .get();
@@ -742,22 +784,6 @@ class DrizzleQueueRepository {
 }
 function onlyQueuedItem(item) {
     return item?.status === 'queued' ? item : undefined;
-}
-function storage(item) {
-    return {
-        sessionId: item.sessionId,
-        itemId: item.itemId,
-        status: item.status,
-        createdAtMs: item.createdAt,
-        dataJson: encodeQueueItem(item),
-        source: item.source,
-        clientRequestId: item.clientRequestId ?? null,
-        dedupeKey: item.dedupeKey ?? null,
-        expiresAtMs: item.expiresAt ?? null,
-        claimId: item.claimId ?? null,
-        claimLeaseExpiresAtMs: item.claimLeaseExpiresAt ?? null,
-        routingFingerprint: routingFingerprint(item),
-    };
 }
 function committed(value, facts = []) {
     return { value, facts: [...facts] };
@@ -849,43 +875,10 @@ function withoutClaim(item) {
     void claimLeaseExpiresAt;
     return { ...rest, status: 'queued' };
 }
-function groupRecoverable(items, liveness) {
-    const grouped = new Map();
-    items.forEach((item) => {
-        if (item.status !== 'claimed' || !item.claimId)
-            return;
-        grouped.set(item.claimId, [...(grouped.get(item.claimId) ?? []), item]);
-    });
-    return new Map([...grouped].filter(([, claimed]) => !claimed.some((item) => activeClaim(item, liveness))));
-}
 function expired(item, nowMs) {
     return item.expiresAt !== undefined && item.expiresAt <= nowMs;
 }
 function positiveInteger(value, fallback) {
     return value !== undefined && Number.isFinite(value) && value > 0 ? Math.floor(value) : fallback;
-}
-function replaceItemMessage(item, message) {
-    const { channelContext, ...withoutContext } = item;
-    void channelContext;
-    const replacement = {
-        ...message,
-        ...(item.message.clientIntent !== undefined ? { clientIntent: item.message.clientIntent } : {}),
-    };
-    return {
-        ...withoutContext,
-        message: replacement,
-        ...(replacement.channelContext ? { channelContext: replacement.channelContext } : {}),
-    };
-}
-function activeClaim(item, liveness) {
-    if (liveness.scope?.claimedAtOrBeforeMs !== undefined &&
-        item.claimedAt !== undefined &&
-        item.claimedAt <= liveness.scope.claimedAtOrBeforeMs) {
-        return false;
-    }
-    return (Boolean(item.claimOwnerId) &&
-        item.claimedAt !== undefined &&
-        (item.claimLeaseExpiresAt ?? item.claimedAt + liveness.claimLeaseMs) > liveness.nowMs &&
-        liveness.isOwnerAlive(item.claimOwnerId));
 }
 //# sourceMappingURL=drizzle.js.map

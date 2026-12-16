@@ -8,6 +8,9 @@
     ".": {
       "import": "./dist/index.js"
     },
+    "./oauth": {
+      "import": "./dist/oauth.js"
+    },
     "./runtime/connection-pool": {
       "import": "./dist/runtime/connection-pool.js"
     },
@@ -25,6 +28,7 @@
     }
   },
   "dependencies": {
+    "@mavis/shared": "file:../shared",
     "@modelcontextprotocol/sdk": "^1.30.0",
     "proper-lockfile": "^4"
   }

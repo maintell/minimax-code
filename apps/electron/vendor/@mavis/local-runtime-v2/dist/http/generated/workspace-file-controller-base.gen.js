@@ -5,6 +5,11 @@ export class WorkspaceFileControllerBase {
         void req;
         throw new NotImplementedError('listWorkspaceFileTree');
     }
+    async getWorkspaceFileMetadata(ctx, req) {
+        void ctx;
+        void req;
+        throw new NotImplementedError('getWorkspaceFileMetadata');
+    }
     async readWorkspaceFile(ctx, req) {
         void ctx;
         void req;
@@ -15,10 +20,35 @@ export class WorkspaceFileControllerBase {
         void req;
         throw new NotImplementedError('saveWorkspaceFile');
     }
+    async beginWorkspaceFileUpload(ctx, req) {
+        void ctx;
+        void req;
+        throw new NotImplementedError('beginWorkspaceFileUpload');
+    }
+    async appendWorkspaceFileUpload(ctx, req) {
+        void ctx;
+        void req;
+        throw new NotImplementedError('appendWorkspaceFileUpload');
+    }
+    async commitWorkspaceFileUpload(ctx, req) {
+        void ctx;
+        void req;
+        throw new NotImplementedError('commitWorkspaceFileUpload');
+    }
+    async abortWorkspaceFileUpload(ctx, req) {
+        void ctx;
+        void req;
+        throw new NotImplementedError('abortWorkspaceFileUpload');
+    }
     async searchWorkspaceFiles(ctx, req) {
         void ctx;
         void req;
         throw new NotImplementedError('searchWorkspaceFiles');
+    }
+    async stopWorkspaceFileSearch(ctx, req) {
+        void ctx;
+        void req;
+        throw new NotImplementedError('stopWorkspaceFileSearch');
     }
     async previewWorkspaceFile(ctx, req) {
         void ctx;
@@ -190,6 +220,11 @@ export class WorkspaceFileControllerBase {
         void req;
         throw new NotImplementedError('removeManagedWorkspaceGitWorktreesBatch');
     }
+    async restoreSessionWorktree(ctx, req) {
+        void ctx;
+        void req;
+        throw new NotImplementedError('restoreSessionWorktree');
+    }
     async listFsDirs(ctx, req) {
         void ctx;
         void req;
@@ -224,6 +259,16 @@ export class WorkspaceFileControllerBase {
         void ctx;
         void req;
         throw new NotImplementedError('searchWorkspaceReviewDiffs');
+    }
+    async watchWorkspaceFiles(ctx, req) {
+        void ctx;
+        void req;
+        throw new NotImplementedError('watchWorkspaceFiles');
+    }
+    async streamWorkspaceFileSearch(ctx, req) {
+        void ctx;
+        void req;
+        throw new NotImplementedError('streamWorkspaceFileSearch');
     }
 }
 //# sourceMappingURL=workspace-file-controller-base.gen.js.map

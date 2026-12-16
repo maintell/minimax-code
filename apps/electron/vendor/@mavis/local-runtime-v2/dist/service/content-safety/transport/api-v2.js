@@ -19,7 +19,7 @@ export async function callLocalSafetyCheckV2(input) {
                 ...managedBackendRoutingHeaders(input.routingContext, input.buildEnv ? buildEnv : process.env.MAVIS_BUILD_ENV),
             },
             body: requestBody(input.request),
-            fetchImpl: input.fetchImpl,
+            fetchImpl: withSafetyCertReloadRetry(input.fetchImpl ?? fetch, input.certReloadRetryBaseMs ?? 150),
             signal: input.signal,
         });
         return parseLocalSafetyCheckV2Result(result);
@@ -34,6 +34,50 @@ export async function callLocalSafetyCheckV2(input) {
             : { failureKind: 'internal' });
         throw error;
     }
+}
+const SAFETY_CERT_RELOAD_RE = /\bnet::(?:ERR_CERT_DATABASE_CHANGED|ERR_CERT_VERIFIER_CHANGED)\b/u;
+const SAFETY_CERT_RELOAD_RETRIES = 2;
+function withSafetyCertReloadRetry(baseFetch, baseDelayMs) {
+    return async (url, init) => {
+        for (let attempt = 0;; attempt += 1) {
+            try {
+                return await baseFetch(url, init);
+            }
+            catch (error) {
+                if (attempt >= SAFETY_CERT_RELOAD_RETRIES ||
+                    init?.signal?.aborted ||
+                    !isSafetyCertReloadError(error) ||
+                    !(await waitSafetyRetry(baseDelayMs * 2 ** attempt, init?.signal))) {
+                    throw error;
+                }
+            }
+        }
+    };
+}
+function isSafetyCertReloadError(error) {
+    for (let current = error, depth = 0; current && depth < 4; depth += 1) {
+        const { message, cause } = current;
+        if (typeof message === 'string' && SAFETY_CERT_RELOAD_RE.test(message))
+            return true;
+        current = cause;
+    }
+    return false;
+}
+function waitSafetyRetry(delayMs, signal) {
+    if (signal?.aborted)
+        return Promise.resolve(false);
+    return new Promise((resolve) => {
+        const onAbort = () => {
+            clearTimeout(timer);
+            resolve(false);
+        };
+        const timer = setTimeout(() => {
+            signal?.removeEventListener('abort', onAbort);
+            resolve(true);
+        }, delayMs);
+        timer.unref?.();
+        signal?.addEventListener('abort', onAbort, { once: true });
+    });
 }
 function requestBody(request) {
     return {

@@ -1,8 +1,3 @@
-/**
- * Mini Chat Window IPC 处理器
- * 处理小窗的创建、关闭等操作
- * 根据当前窗口模式（archon/main）分发到不同的窗口管理函数
- */
 import { ipcMain, BrowserWindow } from "electron";
 import { IPC_CHANNELS } from "../config/constants";
 import { createArchonMiniChatWindow, closeArchonMiniChatWindow, showArchonMiniChatWindow, hideArchonMiniChatWindow, resizeArchonMiniChatWindow, getArchonMiniChatWindow, setArchonMiniChatIgnoreMouseEvents } from "../windows/archonMiniChatWindow";
@@ -10,9 +5,6 @@ import { windowManager } from "../windows";
 function isArchonMode() {
     return windowManager.getWindowType() === 'archon';
 }
-/**
- * 设置 Mini Chat Window 相关的 IPC 处理器
- */
 export function setupMiniChatIPC() {
     ipcMain.handle(IPC_CHANNELS.MINI_CHAT_CREATE, async (_, chatId) => {
         try {
@@ -89,7 +81,7 @@ export function setupMiniChatIPC() {
      */
     ipcMain.handle(IPC_CHANNELS.MINI_CHAT_MAXIMIZE, async (_, params) => {
         try {
-            return await handleArchonMaximize(params?.sessionId, params?.pendingMessage, params?.source);
+            return await handleArchonMaximize(params?.sessionId, params?.pendingMessage, params?.source, params?.settingsTab);
         }
         catch (error) {
             console.error('[MiniChat IPC] Failed to maximize:', error);
@@ -97,7 +89,7 @@ export function setupMiniChatIPC() {
         }
     });
 }
-async function handleArchonMaximize(sessionId, pendingMessage, source = 'local') {
+async function handleArchonMaximize(sessionId, pendingMessage, source = 'local', settingsTab) {
     const archonWindow = windowManager.getWindowByType('archon');
     if (!archonWindow || archonWindow.isDestroyed()) {
         console.error('[MiniChat IPC] Archon window not found');
@@ -117,7 +109,10 @@ async function handleArchonMaximize(sessionId, pendingMessage, source = 'local')
     }
     hideArchonMiniChatWindow();
     await new Promise((resolve) => setTimeout(resolve, 100));
-    if (sessionId) {
+    if (settingsTab === 'shortcuts') {
+        archonWindow.webContents.send(IPC_CHANNELS.MENU_OPEN_SETTINGS, settingsTab);
+    }
+    else if (sessionId) {
         archonWindow.webContents.send(IPC_CHANNELS.MAIN_WINDOW_SELECT_CHAT, {
             sessionId,
             pendingMessage,

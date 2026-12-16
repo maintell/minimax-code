@@ -1,5 +1,4 @@
 /**
- * DOM Serializer
  * 参考 browser-use 的实现，提供高效的 DOM 树序列化
  *
  * 核心功能：
@@ -8,16 +7,11 @@
  * 3. Bounding Box 过滤 - 过滤被父元素完全包含的子元素
  * 4. 层级文本输出 - 更省 token 的输出格式
  */
-// ============================================
-// 常量
-// ============================================
 /** 会传播边界的元素（点击父元素等同于点击子元素） */
 const PROPAGATING_ELEMENTS = new Set(['a', 'button']);
-/** 会传播边界的 role */
 const PROPAGATING_ROLES = new Set(['button', 'link', 'menuitem', 'option']);
 /** 表单元素（不应被 bbox 过滤排除） */
 const FORM_ELEMENTS = new Set(['input', 'select', 'textarea', 'label']);
-/** 类型缩写映射 */
 const TYPE_ABBREV = {
     button: 'btn',
     link: 'lnk',
@@ -49,10 +43,10 @@ export class DOMSerializer {
             enablePaintOrderFiltering: true,
             enableBboxFiltering: true,
             bboxContainmentThreshold: 0.95,
-            maxTextLength: 30, // 精简：从 50 减少到 30
+            maxTextLength: 30,
             outputFormat: 'tree',
-            maxOutputChars: 20000, // 限制总输出字符数
-            maxElements: 80, // 限制最大元素数量
+            maxOutputChars: 20000,
+            maxElements: 80,
             ...config,
         };
     }
@@ -74,7 +68,6 @@ export class DOMSerializer {
         }
         let filteredElements = elements;
         let filteredCount = 0;
-        // Step 1: Paint Order 过滤
         if (this.config.enablePaintOrderFiltering) {
             const startPaint = Date.now();
             const result = this.filterByPaintOrder(filteredElements);
@@ -82,7 +75,6 @@ export class DOMSerializer {
             filteredCount += result.filteredCount;
             this.timingInfo.paintOrderFilter = Date.now() - startPaint;
         }
-        // Step 2: Bounding Box 过滤
         if (this.config.enableBboxFiltering) {
             const startBbox = Date.now();
             const result = this.filterByBoundingBox(filteredElements);
@@ -90,7 +82,6 @@ export class DOMSerializer {
             filteredCount += result.filteredCount;
             this.timingInfo.bboxFilter = Date.now() - startBbox;
         }
-        // Step 3: 生成输出
         const startOutput = Date.now();
         const text = this.config.outputFormat === 'tree'
             ? this.formatAsTree(filteredElements, pageInfo)
@@ -104,9 +95,6 @@ export class DOMSerializer {
             timingInfo: this.timingInfo,
         };
     }
-    // ============================================
-    // Paint Order 过滤
-    // ============================================
     /**
      * 根据 paint order 过滤被遮挡的元素
      * 原理：paint order 较小的元素会被 paint order 较大的元素遮挡
@@ -160,7 +148,6 @@ export class DOMSerializer {
     filterByBoundingBox(elements) {
         const filtered = [];
         const excluded = new Set();
-        // 找出所有传播边界的元素
         const propagatingElements = [];
         for (const el of elements) {
             if (this.isPropagatingElement(el)) {
@@ -177,7 +164,6 @@ export class DOMSerializer {
                 filtered.push(el);
                 continue;
             }
-            // 检查是否被传播元素包含
             let isContained = false;
             for (const parent of propagatingElements) {
                 if (parent.backendNodeId === el.index)
@@ -199,9 +185,6 @@ export class DOMSerializer {
             filteredCount: excluded.size,
         };
     }
-    /**
-     * 检查元素是否是传播边界的元素
-     */
     isPropagatingElement(el) {
         const tag = el.tag.toLowerCase();
         if (PROPAGATING_ELEMENTS.has(tag))
@@ -221,7 +204,6 @@ export class DOMSerializer {
      * 检查 A 是否被 B 包含（带阈值）
      */
     isContainedWithThreshold(a, b, threshold) {
-        // 计算交集面积
         const intersectX = Math.max(a.x, b.x);
         const intersectY = Math.max(a.y, b.y);
         const intersectRight = Math.min(a.x + a.width, b.x + b.width);
@@ -236,18 +218,13 @@ export class DOMSerializer {
     // ============================================
     // 输出格式化
     // ============================================
-    /**
-     * 计算滚动信息
-     */
     calculateScrollInfo(pageInfo) {
         const viewportHeight = pageInfo.viewport.height;
         const scrollY = pageInfo.scrollPosition.y;
         const pageHeight = pageInfo.pageHeight;
-        // 计算上方和下方还有多少页
         const pagesAbove = viewportHeight > 0 ? Math.round((scrollY / viewportHeight) * 10) / 10 : 0;
         const contentBelow = Math.max(0, pageHeight - viewportHeight - scrollY);
         const pagesBelow = viewportHeight > 0 ? Math.round((contentBelow / viewportHeight) * 10) / 10 : 0;
-        // 计算滚动百分比
         const maxScrollY = Math.max(0, pageHeight - viewportHeight);
         const scrollPercentY = maxScrollY > 0 ? Math.round((scrollY / maxScrollY) * 100) : 0;
         return {
@@ -258,14 +235,9 @@ export class DOMSerializer {
             canScrollDown: contentBelow > 0,
         };
     }
-    /**
-     * 格式化页面头部信息（精简版）
-     */
     formatHeader(pageInfo, elementCount) {
         const scrollInfo = this.calculateScrollInfo(pageInfo);
-        // 精简标题（最多 50 字符）
         const title = pageInfo.title.length > 50 ? pageInfo.title.slice(0, 47) + '...' : pageInfo.title;
-        // 精简 URL（只保留 path）
         let urlPath = pageInfo.url;
         try {
             const url = new URL(pageInfo.url);
@@ -277,7 +249,6 @@ export class DOMSerializer {
         catch {
             // 保持原样
         }
-        // 滚动信息：简化格式
         let scrollStr = '';
         if (scrollInfo.canScrollUp || scrollInfo.canScrollDown) {
             const parts = [];
@@ -287,7 +258,6 @@ export class DOMSerializer {
                 parts.push(`↓${scrollInfo.pagesBelow}`);
             scrollStr = ` ${parts.join(' ')}`;
         }
-        // 单行紧凑格式
         return `[${title}] ${urlPath} | ${elementCount}el${scrollStr}\n---`;
     }
     /**
@@ -295,9 +265,7 @@ export class DOMSerializer {
      * 应用字符限制和元素数量限制
      */
     formatAsTree(elements, pageInfo) {
-        // 只输出视口内的元素
         let viewportElements = elements.filter((el) => el.isInViewport);
-        // 限制元素数量
         const maxElements = this.config.maxElements;
         const truncatedByCount = viewportElements.length > maxElements;
         if (truncatedByCount) {
@@ -305,7 +273,6 @@ export class DOMSerializer {
         }
         const lines = [this.formatHeader(pageInfo, elements.length)];
         let totalChars = lines[0]?.length ?? 0;
-        // 逐个添加元素，检查字符限制
         let truncatedByChars = false;
         let addedCount = 0;
         for (const el of viewportElements) {
@@ -319,7 +286,6 @@ export class DOMSerializer {
             totalChars += line.length + 1;
             addedCount++;
         }
-        // 添加截断提示
         const hiddenInViewport = viewportElements.length - addedCount;
         const hiddenBelowViewport = elements.length - elements.filter((el) => el.isInViewport).length;
         const totalHidden = hiddenInViewport + hiddenBelowViewport;
@@ -360,33 +326,23 @@ export class DOMSerializer {
      */
     formatElement(el) {
         const parts = [];
-        // 索引
         parts.push(`@${el.index}`);
-        // 类型
         const type = this.getTypeAbbrev(el.type);
         parts.push(`[${type}]`);
-        // 文本
         if (el.text) {
             const text = this.truncateText(el.text);
             parts.push(`"${text}"`);
         }
-        // 关键属性
         const attrs = this.formatAttributes(el);
         if (attrs) {
             parts.push(attrs);
         }
         return parts.join(' ');
     }
-    /**
-     * 获取类型缩写
-     */
     getTypeAbbrev(type) {
         const lower = type.toLowerCase();
         return TYPE_ABBREV[lower] || lower.slice(0, 4);
     }
-    /**
-     * 截断文本
-     */
     truncateText(text) {
         const cleaned = text.replace(/\s+/g, ' ').trim();
         if (cleaned.length <= this.config.maxTextLength) {
@@ -411,7 +367,6 @@ export class DOMSerializer {
             try {
                 const url = new URL(el.attributes.href, 'http://placeholder.local');
                 const path = url.pathname;
-                // 只显示短路径
                 if (path.length > 1 && path.length <= 20 && path !== '/') {
                     attrs.push(`→${path}`);
                 }
@@ -420,7 +375,6 @@ export class DOMSerializer {
                 // 忽略
             }
         }
-        // 状态属性（用简短符号）
         if (el.attributes['aria-expanded'] === 'true')
             attrs.push('▼');
         if (el.attributes['aria-expanded'] === 'false')
@@ -432,9 +386,6 @@ export class DOMSerializer {
         return attrs.join(' ');
     }
 }
-// ============================================
-// 导出便捷函数
-// ============================================
 /**
  * 序列化可交互元素（使用默认配置）
  */

@@ -31,12 +31,20 @@ export function createSessionClioTransport(gateway) {
                     clientProducedTs: record.clientProducedTs,
                     payloadJson: record.payloadJson,
                 })),
+                ...(input.sessionMetadata ? { sessionMetadata: input.sessionMetadata } : {}),
             });
             if (outcome.status === 'reported')
                 return { status: 'sent' };
             if (outcome.status === 'skipped')
                 return { status: 'skipped', reason: outcome.reason };
-            return { status: 'failed', retryable: outcome.retryable, reason: outcome.reason };
+            return {
+                status: 'failed',
+                retryable: outcome.retryable,
+                serverRejected: outcome.serverRejected,
+                reason: outcome.reason,
+                ...(outcome.httpStatus !== undefined ? { httpStatus: outcome.httpStatus } : {}),
+                ...(outcome.responseBody !== undefined ? { responseBody: outcome.responseBody } : {}),
+            };
         },
     };
 }

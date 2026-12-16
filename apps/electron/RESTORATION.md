@@ -9,21 +9,39 @@ a locally installed client.
 
 | | |
 | --- | --- |
-| Installed client | `MiniMax Code` 3.1.1 (`%LOCALAPPDATA%\Programs\MiniMax Code`) |
-| Application | `@mmx-agent/electron` 3.1.1, Electron 42.8.0, `buildEnv=prod`, locale `zh` |
+| Installed client | `MiniMax Code` 3.1.24, restored from the installed client (`%LOCALAPPDATA%\Programs\MiniMax Code`) |
+| Application | `@mmx-agent/electron` 3.1.24, Electron 42.8.0 (Chromium 148), `buildEnv=prod`, locale `zh` |
 | Identity | appId `com.minimax.agent.cn`, runtime app name `MiniMax`, user data `%APPDATA%\MiniMax` |
-| Package | `resources/app.asar` (377 MB), `resources/app.asar.unpacked`, `resources/resources/**` |
+| Package | `resources/app.asar` (382 MB), `resources/app.asar.unpacked`, `resources/resources/**` |
+
+Version history of this recovery:
+
+| App | Date | Notes |
+| --- | --- | --- |
+| 3.1.24 | 2026-12-07 | Current. Ten new modules, led by bunny island hosting: `windows/archonChatWindow.ts` gained `supportsBunnyIsland`, `BUNNY_ISLAND_FRAME`, `attachBunnyIsland` and the `did-create-window` / `setWindowOpenHandler` pair that scopes the island frame to the window that created it. Workspace authority, window visibility, the utility protocol/control pair and the document-preview CDN staging path also changed. Main process: 544 files (was 534). Nine patched files were pure overwrites; `windows/archonChatWindow.ts` also changed upstream, so its console-message forwarding patch was merged into the new shape. `modules/browser/embedded-browser-manager.ts` re-imported `setTimeout` from `node:timers/promises` at module scope for the fourth release running and was aliased to `sleep` again. 215 vendor files rebuilt with **no version drift**. |
+| 3.1.22 | 2026-12-04 | One new module (`modules/document-preview/cdn-preview-staging.ts`) plus document-preview IPC, model-menu limits/popup and the IPC index. Main process: 534 files (was 533). All ten patched files were pure overwrites. Renderer chunk rotation, new `pptx-core` wasm hash set, 63 vendor files rebuilt. |
+| 3.1.21 | 2026-12-03 | The plugin-appearance and share-link runtimes land in the main process: `modules/plugin-appearance/**`, `shareLink.ipc.ts`, `modules/share-link/**`, `pending-share-link.ts`, the shadow-desktop pair (`shadow-desktop-*`, `shadow-host-release.ts`), storage cleanup, an SSH data plane with port forwarding, remote host adapters, plugin boot/details, mini-app deprecated API and creation — 44 new modules, main process 533 files (was 473). Six patched files were merged against upstream changes (login diagnostics, `warmupLocalRuntimeWhenSignedOut`, plugin boot overlay, `requiresLocalCredentialReset`, cert-reload retry, share-link/clipboard config); four were pure overwrites. |
+| 3.1.19 | 2026-11-26 | The screenshot pipeline lands in the main process: `modules/screenshot/**` (capture session, window and controls, preload bridges, native snapshot, region mask, permissions, storage, analytics, media validation, shortcut, space/inline output) plus `ipc/mcodeToolsAssets.ipc.ts`, `ipc/miniAppFiles.ipc.ts`, `miniapp-file-open.ts`, `miniapp-files-preload.ts`, `model-menu-{advisor,limits}.ts`, `modules/browser/agent-{input-marker,scroll-guard}.ts`, `modules/browser/embedded-browser-takeover-pill.ts`, `config-issues/**` and `plugin-try.ts` — 36 new modules, main process 473 files (was 439). Upstream also changed four files this distribution patches (`ipc/auth.ipc.ts` login diagnostics, `lifecycle/application-modules.ts` screenshot lifecycle + initial-window chain, `ipc/updater.ipc.ts` metadata-only checks, `modules/updater/pending-check.ts` in-flight probe dedup), so those patches were merged rather than re-applied. One conversion defect was fixed: `modules/browser/embedded-browser-manager.ts` had `setTimeout` imported from `node:timers/promises` at module scope, shadowing the global for six plain-timer call sites (`clearTimeout` on a promise is a no-op); it is now aliased to `sleep` and only the awaited poll uses it. 901 vendor files rebuilt with **no version drift**. |
+| 3.1.16 | 2026-11-17 | Maintenance release with no upstream change to the main process (439 files, byte-identical to 3.1.15). Renderer chunk rotation, a new `pptx-core` wasm hash set, refreshed abe-broker and session-transfer binaries, refreshed `public/` images; all ten patched files were pure overwrites. |
+| 3.1.15 | 2026-11-15 | Largest release since 3.1.10 for the main process: 16 new modules (`ipc/preview-host-guard.ts`, `ipc/uiMetrics.ipc.ts`, `lifecycle/quota-auto-resume-wake.ts`, `modules/browser/browser-js-dialog-{gate,registry}.ts`, `modules/browser/miniapp-{content-preview,preview-cache}.ts`, `modules/diagnostics/bunny-feedback-bundle.ts`, `modules/local-runtime/utility/{device-online,supervisor-metrics}.ts`, `modules/mcode-tools/host-bin-dir.ts`, `modules/observability/{desktop-metrics,main-memory-logger}.ts`, `sigtrap-guard.ts`, `utils/device-{hardware-info,manufacturer}.ts`) plus SSE stream ownership tracking in `ipc/proxy.ipc.ts`, per-request abort checks, and an updater lane refactor (`getUpdateServerUrl` now derives `releasePath` inline; `modules/updater/state.ts` installs on quit for internal builds). The Windows installer is now **split per architecture** (`MiniMax Code Setup <ver>-x64.exe`, payload only `app-64.7z`), so the download is 287 MB instead of 572 MB. New `pptx-core` wasm hash set, `installer-common.nsh` and `install-mcode-test.sh` changes, refreshed session-transfer client. 776 vendor files rebuilt with **no version drift** (48 packages). Main process: 439 files (was 423). |
+| 3.1.14 | 2026-11-11 | Maintenance release with no upstream change to the main process: the shipped `dist/main` is byte-identical to 3.1.13 (423 files). Renderer chunk rotation, a new `pptx-core` wasm hash set, refreshed abe-broker and session-transfer binaries, a changed prod-zh lane, and 11 vendor manifests gaining the `file:` edges the shipped build now declares. Offline mode was fixed here to keep the signed-in identity (see "Offline mode"). |
+| 3.1.13 | 2026-11-10 | A service fetch path for the utility process (`main/modules/local-runtime/utility/network-service-fetch.ts` plus its wiring), a refreshed elevated profile-import broker and session-transfer client, a new `pptx-core` wasm hash set (the previous hashes return alongside), and a changed prod-zh environment lane. No dependency drift. Main process: 423 files (was 422). |
+| 3.1.12 | 2026-11-09 | Mini-app hosting moves into the main process (`main/modules/browser/miniapp-host*.ts`, `main/ipc/miniAppHost.ipc.ts`), PowerPoint editing gains a full local pipeline (`main/modules/document-preview/pptx-edit/**`, `pptPreviewQuery`/`pptxEditing` IPC, `pptx-core` fonts and new wasm hashes) and browser-profile import ships a separate elevated broker (`resources/abe-broker/win32-x64`, `main/modules/browser-profile-import/**`). `resources/model-access-host/host-entry.mjs` and an updater test-branch switch are new. Vendor versions are unchanged (48 packages) but 319 runtime files were rebuilt. Main process: 422 files (was 388). |
+| 3.1.10 | 2026-11-03 | The v1 local runtime is gone: the shipped tree no longer carries `@mavis/local-runtime` (57 packages remain vendored), and `@mavis/local-runtime-v2` grows by ~700 files. Embedded browser rework in the main process — `native-browser-view`, `webview-browser-view`, guest registry/input, backend policy store, telemetry runtime plus a sanitizer, full-page capture and downloads (`main/modules/browser/**`, `main/ipc/browser*.ipc.ts`). New `main/modules/file-open-with/**` (Windows "打开方式" enhancement, with a generated text-type list), `main/modules/deeplink/workspace-open.ts`, `main/utils/default-project-dir.ts`, auth refresh diagnostics/environment, `data-dir-relocation-guard` and `cua-overlay-target`. `resources/file-associations.nsh` stops writing `OpenWithProgids` (it lists `SupportedTypes` instead), `pptx-core` moved to new content hashes, the session-transfer client was rebuilt, and the QuickJS wasm runtime (`quickjs-emscripten`, `quickjs-emscripten-core`, `@jitl/*`) joins the unpacked set. The new PTC worker resolves its own module URL against `app.asar.unpacked` (`.../runner/ptc/worker-path.js`), so `@mavis/local-runtime-v2`'s PTC modules and its `package.json` must be unpacked as well — leaving them in the archive fails at runtime with `Cannot find module ... quickjs-worker.js`. `@opentelemetry/*` is no longer a direct dependency (transitive only). Main process: 388 files (was 357). |
+| 3.1.6 | 2026-10-27 | Renderer assets moved out of `public/`: the shipped `public/` keeps only the six files the main process and the plugin pages load, and `out/assets/**` carries the images. New packaged Computer Use component (`resources/computer-use/0.34.1/win32-x64/**`) and the vendored `@mavis/computer-use` package it is driven by; mini-app speech/tool IPC, browser device-preview and permission-panel modules are new. `pptx-core` moved to a new content hash. Main process: 357 files (was 346). |
+| 3.1.4 | 2026-10-20 | New `@minimax/mcode-app-server-protocol` dependency, an SSH runtime (`main/modules/ssh-runtime/**`), mini-app agent IPC and detached windows; the Word/Excel editor IPC modules are gone. Renderer grew ~14 MB. |
+| 3.1.1 | 2026-10-17 | Initial recovery. |
 
 ## What was recovered
 
 | Part | Method | Fidelity |
 | --- | --- | --- |
-| Main process (`main/**`) | The shipped `dist/main` is per-file `tsc` CommonJS output with comments preserved. `tools/restore/convert-main.mjs` reverses every emitted pattern (imports, re-exports, dynamic imports, declaration-form exports) back to TypeScript using the TypeScript compiler API and text-level replacement, keeping comments and formatting. | Recompiling the recovered sources with tsc 5.9.3 (`target: ES2022`, `module: commonjs`, `esModuleInterop`) reproduces **285 of 290 files byte-identically**; the remaining 4 files differ only in the *order* of adjacent export-assignment statements (5 lines total, semantically inert). See "Verification" below. |
+| Main process (`main/**`) | The shipped `dist/main` is per-file `tsc` CommonJS output with comments preserved. `tools/restore/convert-main.mjs` reverses every emitted pattern (imports, re-exports, dynamic imports, declaration-form exports) back to TypeScript using the TypeScript compiler API and text-level replacement, keeping comments and formatting. | Recompiling the recovered sources with tsc 5.9.3 (`target: ES2022`, `module: commonjs`, `esModuleInterop`) reproduces **457 of 473 files byte-identically**; six of the remaining sixteen differ only in the *order* of adjacent export-assignment statements (one of them additionally inlines an arrow function into its export assignment, 10 lines total, semantically inert), and the other ten carry this distribution's offline-mode and update-channel patches (see "Known deviations"). See "Verification" below. |
 | Renderer (`out/**`) | Committed as the prebuilt static Next.js export. | Byte-identical to the shipped `out/`. The upstream UI sources are not part of this distribution and the build carries no source maps, so a source recovery is not possible. |
-| `public/**` | Committed as-is from the shipped app root. | Byte-identical. The main process reads the prompt-config key carriers from `public/assets/img/*.png` at runtime (`main/config/prompt-config-key.ts`), so this directory is part of the application, not only of the renderer build. |
+| `public/**` | Committed as-is from the shipped app root. | Byte-identical. 3.1.6 moved the renderer images into `out/assets/**`, so only six files remain: the prompt-config key carriers the main process reads (`public/assets/img/breakDown.png`, `computer_use.png`, see `main/config/prompt-config-key.ts`) and four plugin/permission images the renderer loads. The directory stays a runtime dependency, not only renderer input. |
 | Model menu (`model-menu/**`) | Committed as the prebuilt Vite build output. | Byte-identical. |
 | Prebuilt preload bundle (`main/modules/browser/miniapp-preload.bundle.js`) | Copied verbatim (esbuild output; banner references `main/modules/browser/preload.ts`). | Byte-identical. |
-| Runtime resources (`resources/mcode-tools`, `pptx-core`, `session-transfer`) | Copied from `<install>/resources/resources/`. | Byte-identical. |
+| Runtime resources (`resources/mcode-tools`, `pptx-core`, `session-transfer`, `computer-use`) | Copied from `<install>/resources/resources/`. | Byte-identical. `computer-use/` is the packaged Computer Use component (v0.34.1, `win32-x64`), which the main process locates at `process.resourcesPath/resources/computer-use`. |
 | Build resources (`resources/icon.ico`, `installer-*.nsh`, DMG assets, entitlements, tray icons) | Copied from `<install>/resources/resources/`; the electron-builder configuration was reconstructed around them (`directories.buildResources: resources`, `extraResources: resources -> resources`). | Files byte-identical; the packaging configuration is reconstructed (see deviations). |
 | Dependency snapshots (`vendor/**`) | Runtime files of every first-party and native package the client actually loads, extracted from the shipped `node_modules` (+ `app.asar.unpacked` overlays). Manifests are rewritten for local `file:` resolution. | Code byte-identical; manifests rewritten (see "Vendor manifest rewrites"). |
 | Environment file (`env/prod-zh.env`) | The shipped `.env.local` (prod/zh lane), mapped to `.env.local` inside the app package at build time. | Byte-identical content. |
@@ -32,13 +50,26 @@ a locally installed client.
 
 1. **Emit equivalence.** `tools/restore/verify-main.mjs` compiles `main/**` with
    the app `tsconfig.json` and diffs every emitted file against the shipped
-   `dist/main`. Result: 285/290 identical, 4 files with export-order-only
-   differences (`config/env.js`, `ipc/documentPreview.ipc.js`,
-   `modules/desktop-appearance.js`, `modules/document-preview/artifact-protocol.js`),
-   1 prebuilt bundle copied verbatim. The differences are caused by information
-   the CommonJS build erases (the position of bare `export {}` re-export
-   statements, and the hoisting order of exported function assignments); they do
-   not change any runtime behaviour.
+   `dist/main`. Result: 526/544 identical, 18 files differing:
+   - six with export-order-only differences (`config/env.js`,
+     `ipc/documentPreview.ipc.js`, `modules/desktop-appearance.js`,
+     `modules/document-preview/artifact-protocol.js`,
+     `modules/local-runtime/computer-use/component-release.js`,
+     `modules/observability/browser-telemetry-sanitizer.js`), caused by
+     information the CommonJS build erases (the position of bare `export {}`
+     re-export statements, the hoisting order of exported function assignments,
+     and whether an exported arrow function is inlined into its
+     `exports.x = …` assignment); they do not change any runtime behaviour.
+   - ten carrying this distribution's patches: the offline-mode patch
+     (`ipc/auth.ipc.ts`, `ipc/proxy.ipc.ts`, `ipc/storage.ipc.ts`,
+     `lifecycle/application-modules.ts`, `windows/archonChatWindow.ts`,
+     `windows/initial-auth.ts`) and the update-channel patch
+     (`ipc/updater.ipc.ts`, `modules/updater/config.ts`,
+     `modules/updater/index.ts`, `modules/updater/pending-check.ts`), plus the
+     added `modules/connectivity/offline-mode.ts` and
+     `modules/updater/release-feed.ts`.
+
+   1 prebuilt bundle is copied verbatim.
 2. **Packaged-run verification.** `pnpm package` produces
    `dist/installers/win-unpacked/` and the NSIS installer. Launching the packaged
    executable with an isolated profile (`--user-data-dir`, and a desktop-store
@@ -47,7 +78,11 @@ a locally installed client.
    the renderer from `out/`, the local-runtime utility process reaches the
    `modules-loaded` bootstrap stage, and mcode-tools initializes its launchers
    and auth-lease endpoint in the isolated data directory.
-   Two defects were found and fixed during this verification:
+   This run was performed for 3.1.6. For 3.1.10 the same check is deferred to
+   the packaging run of the `Desktop release` workflow: the update was verified
+   by compile equivalence and the contract checks below, not by booting a
+   packaged build locally.
+   Two defects were found and fixed during the 3.1.6 verification:
    - `public/**` must ship at the app root: the main process reads the
      prompt-config key carriers from `public/assets/img/*.png`
      (`main/config/prompt-config-key.ts`), so the directory is a runtime
@@ -62,7 +97,16 @@ a locally installed client.
 
 ## Known deviations
 
-1. **Export-order-only diffs** — the 4 files listed above; 5 lines total.
+1. **Export-order-only diffs** — six of the sixteen files listed above; 10 lines
+   total. The other ten carry this distribution's offline-mode and
+   update-channel patches by design. Since 3.1.15 two of them are a *merge*
+   rather than a replacement: upstream added SSE stream-ownership tracking to
+   `ipc/proxy.ipc.ts` and refactored `getUpdateServerUrl` in
+   `modules/updater/config.ts`, so the patch is re-inserted on top of the
+   shipped shape. `tools/restore/apply-local-patches.mjs` covers neither file —
+   a future upstream refactor of these two needs the same manual merge.
+   `modules/updater/state.ts` carries an upstream-only change (internal builds
+   install on quit) and is deliberately left as shipped.
 2. **Erased type annotations.** The shipped build erased all TypeScript types.
    The recovered sources compile to the same JavaScript but do not satisfy a
    full type check (`pnpm typecheck:strict` reports ≈5.3k diagnostics, dominated
@@ -80,8 +124,15 @@ a locally installed client.
 5. **Packaging configuration is reconstructed.** electron-builder options
    (NSIS script wiring, `asarUnpack` list, `extraResources` mapping, updater
    publish URL) were rebuilt from the installed layout and the shipped NSIS
-   scripts. The `asarUnpack` list mirrors `app.asar.unpacked` exactly; the
-   installer artifact name uses electron-builder's default.
+   scripts. The `asarUnpack` list covers the shipped `app.asar.unpacked` set
+   and is a superset of it: whole packages are unpacked rather than the
+   per-file subset the installation ships, and the one place where the choice
+   is load-bearing is repeated on its own (`@mavis/local-runtime-v2`'s PTC
+   worker, which resolves itself against `app.asar.unpacked` and therefore
+   cannot stay inside the archive). The installer artifact name uses
+   electron-builder's default. Upstream splits installers per architecture as of
+   3.1.15 (`MiniMax Code Setup <ver>-x64.exe`); this distribution builds one x64
+   NSIS package.
 6. **Vendor manifest rewrites** — see below.
 7. **One vendored runtime file carries a deliberate local patch** — the fixed
    three-second retry cadence in `@mavis/agent-core`'s `llm-retry.js`; see
@@ -89,6 +140,16 @@ a locally installed client.
 8. **`resources/resources/**` ships build resources at runtime.** The shipped
    installation contains the NSIS/DMG assets inside `resources/resources/`; the
    reconstruction preserves that layout.
+9. **Update checks follow this repository's releases.** The shipped client reads
+   the upstream CDN feed (`…/minimax-agent-prod/release`). This distribution
+   publishes its installers as GitHub releases (`desktop-v*`), so
+   `main/modules/updater/release-feed.ts` resolves the newest such release from
+   the repository's release feed and points `electron-updater` at that release's
+   `latest.yml` before every check; `main/ipc/updater.ipc.ts` waits for the
+   resolution and reports a failure instead of falling back to the CDN. The
+   repository and tag prefix live in `main/modules/updater/release-channel.json`,
+   and the `Desktop release` workflow refuses to publish from any other
+   repository. Release notes are published from `apps/electron/CHANGELOG.md`.
 
 ## Vendor manifest rewrites
 
@@ -111,17 +172,90 @@ exception documented below.
 
 | File | Change | Reason |
 | --- | --- | --- |
-| `vendor/@mavis/agent-core/dist/pi-turn-runner/llm-retry.js` | Provider errors retry without a practical limit (one million attempts) on the fixed `baseDelayMs` cadence (3 s), with no backoff, no jitter and no wall-clock budget. A server-directed `Retry-After` header still wins. BYOK retry-all additionally treats deterministic request rejections (413 / oversized body, context overflow, image limit, HTTP 400 `invalid_request_error`) as terminal. | Unstable upstreams must recover without user intervention; mirrors the same change in `packages/agent-core/src/pi-turn-runner/llm-retry.ts` so the desktop runtime and the CLI behave identically. The terminal carve-out matters more under the unbounded budget: without it a deterministic rejection would be re-sent roughly forever. |
-| `vendor/@mavis/shared/dist/llm-error-classifier.js` | `ERR_INCOMPLETE_CHUNKED_ENCODING` and `ERR_EMPTY_RESPONSE` join the transient-network marker set, and 5xx responses plus empty provider responses classify as retryable (`server_error` / `empty_response`). Deterministic-rejection signals (`image_limit`, `invalid_request`, `request_too_large`, `context_overflow`) and the exported `isLLMDeterministicRequestRejection` are backported. | A dropped or truncated response body is the classic flaky-upstream shape; mirrors `packages/shared/src/llm-error-classifier.ts`. |
+| `vendor/@mavis/agent-core/dist/pi-turn-runner/llm-retry.js` | Provider errors retry without a practical limit (`2_147_483_647` attempts — the largest serialisable integer, since the retry-event contract requires a non-negative integer) on the fixed `baseDelayMs` cadence (3 s), with no backoff, no jitter and no wall-clock budget. A server-directed `Retry-After` header still wins, but never below the 3 s cadence: a gateway answering `Retry-After: 0` used to turn the loop into a busy spin. The retry decision is the same for every provider, not only BYOK: the strict classification keeps its precise transient reason (timeout, network, 429, overload, 5xx, empty response), and a failure it would fail closed on — an upstream fault no signal matched — is retried too. Task-level outcomes stay terminal: a wrong credential (`auth`), an exhausted usage plan (`usage_limit`), exhausted credits (`credits_exhausted`), deterministic request rejections (413 / oversized body, context overflow, image limit, HTTP 400 `invalid_request_error`) and provider safety refusals. The `done`-event commit shortcut is dropped so a stream that ends without visible output is still validated through `stream.result()`. Reasoning deltas are no longer a commit boundary either: the caller discards them when an attempt is retried, so counting them as committed pushed a failed request out of the retry loop and into the resume path with an empty prefix. A response that dies *after* output was already streamed is resumed instead of failing: the wrapper re-issues the call with the truncated text plus a continue directive and appends the continuation in a single delta (a second `start`/`textStart` would collide with the open content block); a continuation that produces a tool call aborts the resume (re-surfacing the provider's original error, not the wrapper's own reason), and a failure with no visible text yet is simply retried with the unchanged request instead of being "continued". Every retry decision is appended to `~/.minimax/v2/observability/llm-retry-trace.jsonl` (one line per logical call and per attempt) because the shipped runtime records none of it. | Unstable upstreams must recover without user intervention; mirrors the same change in `packages/agent-core/src/pi-turn-runner/llm-retry.ts` so the desktop runtime and the CLI behave identically. The terminal carve-outs matter more under the unbounded budget: retrying a bad key or an empty account can never succeed, it only hides the actionable error. |
+| `vendor/@mavis/shared/dist/llm-error-classifier.js` | `ERR_INCOMPLETE_CHUNKED_ENCODING`, `ERR_EMPTY_RESPONSE` and `ERR_QUIC_PROTOCOL_ERROR` join the transient-network marker set, and 5xx responses plus empty provider responses classify as retryable (`server_error` / `empty_response`). Deterministic-rejection signals (`image_limit`, `invalid_request`, `request_too_large`, `context_overflow`) and the exported `isLLMDeterministicRequestRejection` are backported. | A dropped or truncated response body is the classic flaky-upstream shape, and an HTTP/3 failure below the request layer (a proxy or middlebox mangling QUIC) is the same transient transport shape — the resend renegotiates over TCP; mirrors `packages/shared/src/llm-error-classifier.ts`. |
+| `out/_next/static/chunks/*.js` (renderer string table) | The retry banner copy shows a finite nominal cap: `({{attempt}}/{{total}})` becomes `({{attempt}}/10000000)`, in both the English and the Chinese tables. | The renderer is a prebuilt artifact, so the budget is presented by rewriting its plain strings. This is **copy only**: the retry policy stays unbounded (`2_147_483_647` attempts), and the banner never stops at 10,000,000 — the number is a human-readable display cap chosen over the raw `2147483647`. Re-vendoring ships `{{total}}`, an older patched tree may carry `∞`, and a converged tree carries the number; the patch accepts all three input forms. The TUI uses `formatRetryBudget()` from `@mavis/shared/llm-retry-event` and still reads `∞`. |
 
-Both snapshots are otherwise byte-identical to the shipped build; each patch is
-a few lines and is marked with a `Local patch:` comment in the file.
+The two vendored snapshots are otherwise byte-identical to the shipped build,
+and the renderer differs only in those four retry strings (the `llm_retry`
+banner copy in the English and Chinese string tables). Each code patch is a
+few lines marked with a `Local patch:` comment. None of this is hand-edited:
+`tools/restore/apply-local-patches.mjs` re-applies everything after every
+re-vendoring, works on an already-patched tree, and asserts each anchor — a
+shipped refactor of the retry loop, the classifier or the retry copy fails
+loudly instead of silently restoring the shipped behaviour.
+
+3.1.12 refactored the retry engine, so the patch set was re-anchored against the
+new implementation instead of being dropped: the upstream reply guard now owns
+the empty-reply retry (`guard.emptyRetry` / `emptyFailure`), which supersedes the
+old "drop the `done` shortcut" patch; reasoning never commits because
+`commitsOutput` ignores thinking deltas and blocks; and the resume wrapper is
+applied to the `commit()` stream (the single point every committed attempt
+returns through). That wrapper must expose exactly one consumer and a `result()`
+that only reports the outcome: the engine asks for the result as soon as it
+attaches settlement bookkeeping, so a `result()` that drains the stream hides
+every delta from the caller (the turn shows nothing and its timer never stops).
+The trace file and the classifier patches are unchanged.
+
+**These retry enhancements are currently disabled.** On the offline verification
+host (a Windows box with no default gateway and an internal model gateway) a turn
+that reached the commit boundary never finished with them applied — the assistant
+text rendered, the provider sent `done`, and the turn then stayed open with no
+error. The same build with the shipped retry engine and only the offline-mode
+patches completes normally, so
+`tools/restore/apply-local-patches.mjs` now applies nothing unless
+`MAVIS_RETRY_ENHANCEMENTS=1` is set. Re-enable one piece at a time (policy,
+classifier, reasoning rule, resume, settlement bound) with an offline run in
+between; the anchors are still asserted so a shipped refactor fails loudly.
+
+## Offline mode
+
+`modules/connectivity/offline-mode.ts` (added by this distribution) decides
+"offline" once per process with a short `net.fetch` probe to the OAuth host and
+then lets the main process (a) answer `STORAGE_GET_USER` with a complete user,
+(b) answer failing account/config/bootstrap proxy calls with a neutral `200`, and
+(c) keep the login window, the onboarding flow and the identity projection from
+blocking the main surface.
+
+The offline answers must **not** invent a new identity. The renderer captures the
+account identity at startup and rejects a `getCurrentUser` answer whose
+`realUserID` differs (`Account identity changed during startup`), which sets
+`authInitFailed` and shows the account-unavailable card. `buildOfflineUser`
+therefore reuses the identity the store already holds — wired through
+`configureOfflineIdentity(getUserInfo)` in `ipc/storage.ipc.ts` — and only falls
+back to the `offline-local` sentinel when the profile never held an account.
+Verified against a profile that had been signed in before going offline: the main
+surface renders, while the same profile hit the account card before the fix.
+
+## Renderer incident logging
+
+`lifecycle/renderer-incident-controller.ts` reports a renderer death to telemetry
+only: `report()` calls `observe()` / `observeHandling()` and never writes a log
+line, so `main-*.log` stays silent when a renderer crashes or is killed. This
+distribution adds `logIncident()`, called from the `render-process-gone` and
+`unresponsive` listeners, which writes one `warn` line with the window id,
+`reason` and `exitCode` before recovery runs. Without it the only trace of an
+OOM is a crashpad dump, and a `reason=oom` on a machine with free memory cannot
+be told apart from a crash after the fact.
+
+This is a local addition to recovered source: a re-restore overwrites the file,
+so the line has to be re-applied. It changes no behaviour — the recovery flow is
+untouched and the write is wrapped in `try/catch` so diagnostics can never block
+recovery.
 
 ## Dependency closure
 
 Third-party dependencies are installed from npm at the exact versions the
 shipped client resolved for its direct dependencies, and `package.json`
-(`pnpm.overrides`) pins the rest of the closure:
+(`pnpm.overrides`) pins the rest of the closure. 3.1.10 declares no direct
+`@opentelemetry/*` dependency any more; the two packages stay in the closure
+(and in `pnpm.overrides`, `api` 1.9.0 / `semantic-conventions` 1.44.0) because
+`@mistralai/mistralai`, `drizzle-orm` and the nested `@earendil-works/pi-ai`
+copy require them. The v1 local runtime is gone as well: `@mavis/local-runtime`
+no longer exists in the shipped `node_modules`, so `vendor/**` carries only
+`@mavis/local-runtime-v2`.
+
+The policy for that pinning:
 
 - Single-version packages are pinned to the shipped version.
 - Packages missing from a fresh resolution are added back at the shipped
@@ -148,9 +282,10 @@ Both trees satisfy every dependency range.
   packaging run (from `env/prod-zh.env`) and removed afterwards: the
   repository never stores a `.env*` file, and the packaged app still finds its
   environment file at the app root.
-- `asarUnpack` mirrors the installed `app.asar.unpacked` set exactly;
-  `npmRebuild` is disabled because the native modules are the shipped Electron
-  42 binaries.
+- `asarUnpack` covers the installed `app.asar.unpacked` set (whole packages, a
+  superset of the shipped per-file selection, plus the PTC worker files whose
+  module URL is rewritten to the unpacked path); `npmRebuild` is disabled
+  because the native modules are the shipped Electron 42 binaries.
 - `resources/` is used both as electron-builder's `buildResources` directory
   and as the `extraResources` source, which reproduces the installed
   `resources/resources/**` layout.

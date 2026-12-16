@@ -16,6 +16,11 @@ overrides:
   vite: 7.3.6
   hono: 4.13.5
 
+patchedDependencies:
+  '@google/genai@2.32.0':
+    hash: j6li24xxjhjbczepvaejybnara
+    path: patches/@google__genai@2.32.0.patch
+
 importers:
 
   .:
@@ -95,6 +100,12 @@ importers:
       '@sinclair/typebox':
         specifier: ^0.34.0
         version: 0.34.52
+      mediabunny:
+        specifier: 1.64.0
+        version: 1.64.0
+      typebox:
+        specifier: 1.1.38
+        version: 1.1.38
       zod:
         specifier: ^3
         version: 3.25.76
@@ -187,6 +198,9 @@ importers:
       '@mavis/agent-core':
         specifier: workspace:^
         version: link:../../agent-core
+      '@mavis/shared':
+        specifier: workspace:^
+        version: link:../../shared
       gpt-tokenizer:
         specifier: ^3.4.0
         version: 3.4.0
@@ -402,6 +416,9 @@ importers:
       '@earendil-works/pi-agent-core':
         specifier: workspace:*
         version: link:../../third_party/pi-mono/packages/agent
+      '@earendil-works/pi-ai':
+        specifier: workspace:*
+        version: link:../../third_party/pi-mono/packages/ai
       '@earendil-works/pi-coding-agent':
         specifier: workspace:*
         version: link:../../third_party/pi-mono/packages/coding-agent
@@ -491,6 +508,12 @@ importers:
         specifier: 4.1.11
         version: 4.1.11(@opentelemetry/api@1.9.0)(@types/node@20.19.43)(@vitest/coverage-v8@4.1.11)(vite@7.3.6(@types/node@20.19.43)(jiti@2.7.0)(tsx@4.23.15)(yaml@2.9.1))
 
+  packages/code-sdk:
+    devDependencies:
+      '@minimax-ai/code':
+        specifier: link:test/fixtures/cli-package
+        version: link:test/fixtures/cli-package
+
   packages/config:
     dependencies:
       '@mavis/shared':
@@ -515,6 +538,73 @@ importers:
       typescript:
         specifier: ^5
         version: 5.9.3
+
+  packages/harness:
+    dependencies:
+      '@earendil-works/pi-agent-core':
+        specifier: workspace:*
+        version: link:../../third_party/pi-mono/packages/agent
+      '@earendil-works/pi-ai':
+        specifier: workspace:*
+        version: link:../../third_party/pi-mono/packages/ai
+      '@earendil-works/pi-coding-agent':
+        specifier: workspace:*
+        version: link:../../third_party/pi-mono/packages/coding-agent
+      '@mavis/agent-core':
+        specifier: workspace:*
+        version: link:../agent-core
+      '@mavis/agent-extension':
+        specifier: workspace:*
+        version: link:../agent-extension
+      '@mavis/agent-runtime':
+        specifier: workspace:*
+        version: link:../agent-runtime
+      '@mavis/agent-tools':
+        specifier: workspace:*
+        version: link:../agent-tools
+      '@mavis/config':
+        specifier: workspace:*
+        version: link:../config
+      '@mavis/context-manager':
+        specifier: workspace:^
+        version: link:../agent-modules/context-manager
+      '@mavis/conversation-contract':
+        specifier: workspace:*
+        version: link:../agent-modules/conversation-contract
+      '@mavis/plugin-hooks':
+        specifier: workspace:^
+        version: link:../agent-modules/plugin-hooks
+      '@mavis/protocol':
+        specifier: workspace:^
+        version: link:../protocol
+      '@mavis/shared':
+        specifier: workspace:^
+        version: link:../shared
+      '@mavis/system-reminder':
+        specifier: workspace:^
+        version: link:../agent-modules/system-reminder
+      '@sinclair/typebox':
+        specifier: ^0.34.0
+        version: 0.34.52
+      quickjs-emscripten:
+        specifier: 0.31.0
+        version: 0.31.0
+    devDependencies:
+      '@mavis/goal':
+        specifier: workspace:^
+        version: link:../agent-modules/goal
+      '@mavis/permission':
+        specifier: workspace:^
+        version: link:../agent-modules/permission
+      '@types/node':
+        specifier: ^20.19.0
+        version: 20.19.43
+      typescript:
+        specifier: 5.9.3
+        version: 5.9.3
+      vitest:
+        specifier: 4.1.11
+        version: 4.1.11(@opentelemetry/api@1.9.0)(@types/node@20.19.43)(@vitest/coverage-v8@4.1.11)(vite@7.3.6(@types/node@20.19.43)(jiti@2.7.0)(tsx@4.23.15)(yaml@2.9.1))
 
   packages/local-runtime:
     dependencies:
@@ -673,6 +763,9 @@ importers:
       '@mavis/goal':
         specifier: workspace:^
         version: link:../agent-modules/goal
+      '@mavis/harness':
+        specifier: workspace:*
+        version: link:../harness
       '@mavis/local-runtime':
         specifier: workspace:*
         version: link:../local-runtime
@@ -712,6 +805,9 @@ importers:
       drizzle-orm:
         specifier: ^0.45.2
         version: 0.45.2(@opentelemetry/api@1.9.0)(better-sqlite3@12.11.1)
+      es-module-lexer:
+        specifier: 1.7.0
+        version: 1.7.0
       handlebars:
         specifier: ^4.7.9
         version: 4.7.9
@@ -724,6 +820,9 @@ importers:
       proper-lockfile:
         specifier: ^4
         version: 4.1.2
+      quickjs-emscripten:
+        specifier: 0.31.0
+        version: 0.31.0
       smol-toml:
         specifier: 1.7.1
         version: 1.7.1
@@ -777,6 +876,9 @@ importers:
 
   packages/shared:
     dependencies:
+      minimatch:
+        specifier: 10.2.6
+        version: 10.2.6
       pino:
         specifier: ^10
         version: 10.3.1
@@ -935,8 +1037,8 @@ importers:
         specifier: 3.1048.0
         version: 3.1048.0
       '@google/genai':
-        specifier: 1.52.0
-        version: 1.52.0(@modelcontextprotocol/sdk@1.30.0(zod@3.25.76))
+        specifier: 2.32.0
+        version: 2.32.0(patch_hash=j6li24xxjhjbczepvaejybnara)(@modelcontextprotocol/sdk@1.30.0(zod@3.25.76))
       '@mistralai/mistralai':
         specifier: 2.7.0
         version: 2.7.0(@opentelemetry/api@1.9.0)
@@ -1420,8 +1522,8 @@ packages:
     resolution: {integrity: sha512-d9zaMRSTIKDLhctzH12MtXvJKSSUhaHcjV+2Z+GK+EEY7XKpP5yR4x+N3TAcHTcu963nIr+TMcCb4DBCYX1z6Q==}
     engines: {node: ^12.22.0 || ^14.17.0 || >=16.0.0}
 
-  '@google/genai@1.52.0':
-    resolution: {integrity: sha512-gwSvbpiN/17O9TbsqSsE/OzZcpv5Fo4RQjdngGgogtuB9RsyJ8ZHhX5KjHj1bp5N9snN2eK8LDGXSaWW2hof8Q==}
+  '@google/genai@2.32.0':
+    resolution: {integrity: sha512-60c79uXpR0a47bmGqDxbXEBuQUalNmwo5mx5kqb91jIW4FoqpsLSt86DeVhRhtH5+s/16Wqxt3sXzFQn2U1OHQ==}
     engines: {node: '>=20.0.0'}
     peerDependencies:
       '@modelcontextprotocol/sdk': ^1.25.2
@@ -1451,6 +1553,21 @@ packages:
   '@isaacs/fs-minipass@4.0.1':
     resolution: {integrity: sha512-wgm9Ehl2jpeqP3zw/7mo3kRHFp5MEDhqAdwy1fTGkHAwnkGOVsgpvQhL8B5n1qlb01jV3n/bI0ZfZp5lWA1k4w==}
     engines: {node: '>=18.0.0'}
+
+  '@jitl/quickjs-ffi-types@0.31.0':
+    resolution: {integrity: sha512-1yrgvXlmXH2oNj3eFTrkwacGJbmM0crwipA3ohCrjv52gBeDaD7PsTvFYinlAnqU8iPME3LGP437yk05a2oejw==}
+
+  '@jitl/quickjs-wasmfile-debug-asyncify@0.31.0':
+    resolution: {integrity: sha512-YkdzQdr1uaftFhgEnTRjTTZHk2SFZdpWO7XhOmRVbi6CEVsH9g5oNF8Ta1q3OuSJHRwwT8YsuR1YzEiEIJEk6w==}
+
+  '@jitl/quickjs-wasmfile-debug-sync@0.31.0':
+    resolution: {integrity: sha512-8XvloaaWBONqcHXYs5tWOjdhQVxzULilIfB2hvZfS6S+fI4m2+lFiwQy7xeP8ExHmiZ7D8gZGChNkdLgjGfknw==}
+
+  '@jitl/quickjs-wasmfile-release-asyncify@0.31.0':
+    resolution: {integrity: sha512-uz0BbQYTxNsFkvkurd7vk2dOg57ElTBLCuvNtRl4rgrtbC++NIndD5qv2+AXb6yXDD3Uy1O2PCwmoaH0eXgEOg==}
+
+  '@jitl/quickjs-wasmfile-release-sync@0.31.0':
+    resolution: {integrity: sha512-hYduecOByj9AsAfsJhZh5nA6exokmuFC8cls39+lYmTCGY51bgjJJJwReEu7Ff7vBWaQCL6TeDdVlnp2WYz0jw==}
 
   '@jridgewell/resolve-uri@3.1.2':
     resolution: {integrity: sha512-bRISgCIjP20/tbWSPWMEi54QVPRZExkuD9lJL+UIxUKtwVJA8wW1Trb1jMs1RFXo1CBTNZ/5hpC9QvmKWdopKw==}
@@ -2028,6 +2145,12 @@ packages:
 
   '@types/diff@7.0.2':
     resolution: {integrity: sha512-JSWRMozjFKsGlEjiiKajUjIJVKuKdE3oVy2DNtK+fUo8q82nhFZ2CPQwicAIkXrofahDXrWJ7mjelvZphMS98Q==}
+
+  '@types/dom-mediacapture-transform@0.1.12':
+    resolution: {integrity: sha512-d7/QsLRwF864A5mgIM/YrfiglHoYn7zgCcAoJgW404r+2DwnNr7EBbLnCWpmOMgH8y0te73L1AV6H1bmauaWFw==}
+
+  '@types/dom-webcodecs@0.1.13':
+    resolution: {integrity: sha512-O5hkiFIcjjszPIYyUSyvScyvrBoV3NOEEZx/pMlsu44TKzWNkLVBBxnxJz42in5n3QIolYOcBYFCPZZ0h8SkwQ==}
 
   '@types/estree@1.0.9':
     resolution: {integrity: sha512-GhdPgy1el4/ImP05X05Uw4cw2/M93BCUmnEvWZNStlCzEKME4Fkk+YpoA5OiHNQmoS7Cafb8Xa3Pya8m1Qrzeg==}
@@ -2803,6 +2926,9 @@ packages:
   es-errors@1.3.0:
     resolution: {integrity: sha512-Zf5H2Kxt2xjTvbJvP2ZWLEICxA6j+hAmMzIlypy4xcBg1vKVnx89Wy0GbS+kf5cwCVFFzdCFh2XSCFNULS6csw==}
     engines: {node: '>= 0.4'}
+
+  es-module-lexer@1.7.0:
+    resolution: {integrity: sha512-jEQoCwk8hyb2AZziIOLhDqpm5+2ww5uIE6lkO/6jcOCusfk6LhMHpXXfBLXTZ7Ydyt0j4VoUQv6uGNYbdW+kBA==}
 
   es-module-lexer@2.3.2:
     resolution: {integrity: sha512-poHGpORABojJJucnV9KbOavETW8lBVnphkW77ER5/BQ5Fz7oXSoCNek7IH3vR5nRjdsEz926ibFYX8KtLQmdyw==}
@@ -3654,6 +3780,9 @@ packages:
     resolution: {integrity: sha512-yz3xRaG20c6/BOzvYoDaGtPmGscs7YivItZEEqe6GbwNfHuxu9YNmvnEkMzKldAGY4/80pRcQRZSEnhquk9XuQ==}
     engines: {node: '>= 0.8'}
 
+  mediabunny@1.64.0:
+    resolution: {integrity: sha512-ILat5qSwfmZjnYhk7Dc8uEvEQNtzXNxUVyfxR9Fp6JRa8Axsg5xE1EXwCTOzXJHhH/a2eyk6sZ1ffivCk4rIXg==}
+
   merge-descriptors@2.0.0:
     resolution: {integrity: sha512-Snk314V5ayFLhp3fkUREub6WtjBfPdCPY1Ln8/8munuLuiYhsABgBVWsozAG+MWMbVEvcdcpbi9R7ww22l9Q3g==}
     engines: {node: '>=18'}
@@ -4026,6 +4155,13 @@ packages:
 
   quick-format-unescaped@4.0.4:
     resolution: {integrity: sha512-tYC1Q1hgyRuHgloV/YXs2w15unPVh8qfu/qCTfhTYamaw7fyhumKa2yGpdSo87vY32rIclj+4fWYQXUMs9EHvg==}
+
+  quickjs-emscripten-core@0.31.0:
+    resolution: {integrity: sha512-oQz8p0SiKDBc1TC7ZBK2fr0GoSHZKA0jZIeXxsnCyCs4y32FStzCW4d1h6E1sE0uHDMbGITbk2zhNaytaoJwXQ==}
+
+  quickjs-emscripten@0.31.0:
+    resolution: {integrity: sha512-K7Yt78aRPLjPcqv3fIuLW1jW3pvwO21B9pmFOolsjM/57ZhdVXBr51GqJpalgBlkPu9foAvhEAuuQPnvIGvLvQ==}
+    engines: {node: '>=16.0.0'}
 
   range-parser@1.3.0:
     resolution: {integrity: sha512-hek2mFQpPuI4E1BBKrSto+BU3e3x4xuarsbiwr3+lf7p44juvFMV0XFWQAP3xUyqXA4RrXLIoaSUGbSt056ZMw==}
@@ -5084,7 +5220,7 @@ snapshots:
 
   '@eslint/js@8.57.1': {}
 
-  '@google/genai@1.52.0(@modelcontextprotocol/sdk@1.30.0(zod@3.25.76))':
+  '@google/genai@2.32.0(patch_hash=j6li24xxjhjbczepvaejybnara)(@modelcontextprotocol/sdk@1.30.0(zod@3.25.76))':
     dependencies:
       google-auth-library: 10.9.1
       p-retry: 4.6.2
@@ -5116,6 +5252,24 @@ snapshots:
   '@isaacs/fs-minipass@4.0.1':
     dependencies:
       minipass: 7.1.3
+
+  '@jitl/quickjs-ffi-types@0.31.0': {}
+
+  '@jitl/quickjs-wasmfile-debug-asyncify@0.31.0':
+    dependencies:
+      '@jitl/quickjs-ffi-types': 0.31.0
+
+  '@jitl/quickjs-wasmfile-debug-sync@0.31.0':
+    dependencies:
+      '@jitl/quickjs-ffi-types': 0.31.0
+
+  '@jitl/quickjs-wasmfile-release-asyncify@0.31.0':
+    dependencies:
+      '@jitl/quickjs-ffi-types': 0.31.0
+
+  '@jitl/quickjs-wasmfile-release-sync@0.31.0':
+    dependencies:
+      '@jitl/quickjs-ffi-types': 0.31.0
 
   '@jridgewell/resolve-uri@3.1.2': {}
 
@@ -5567,6 +5721,12 @@ snapshots:
   '@types/deep-eql@4.0.2': {}
 
   '@types/diff@7.0.2': {}
+
+  '@types/dom-mediacapture-transform@0.1.12':
+    dependencies:
+      '@types/dom-webcodecs': 0.1.13
+
+  '@types/dom-webcodecs@0.1.13': {}
 
   '@types/estree@1.0.9': {}
 
@@ -6376,6 +6536,8 @@ snapshots:
   es-define-property@1.0.1: {}
 
   es-errors@1.3.0: {}
+
+  es-module-lexer@1.7.0: {}
 
   es-module-lexer@2.3.2: {}
 
@@ -7325,6 +7487,11 @@ snapshots:
 
   media-typer@1.1.1: {}
 
+  mediabunny@1.64.0:
+    dependencies:
+      '@types/dom-mediacapture-transform': 0.1.12
+      '@types/dom-webcodecs': 0.1.13
+
   merge-descriptors@2.0.0: {}
 
   merge2@1.4.1: {}
@@ -7738,6 +7905,18 @@ snapshots:
   queue-microtask@1.2.3: {}
 
   quick-format-unescaped@4.0.4: {}
+
+  quickjs-emscripten-core@0.31.0:
+    dependencies:
+      '@jitl/quickjs-ffi-types': 0.31.0
+
+  quickjs-emscripten@0.31.0:
+    dependencies:
+      '@jitl/quickjs-wasmfile-debug-asyncify': 0.31.0
+      '@jitl/quickjs-wasmfile-debug-sync': 0.31.0
+      '@jitl/quickjs-wasmfile-release-asyncify': 0.31.0
+      '@jitl/quickjs-wasmfile-release-sync': 0.31.0
+      quickjs-emscripten-core: 0.31.0
 
   range-parser@1.3.0: {}
 

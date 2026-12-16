@@ -1,7 +1,8 @@
-import { readFile, stat } from 'node:fs/promises';
-import { dirname, join, resolve } from 'node:path';
+import { readFile, realpath, stat } from 'node:fs/promises';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isAgentBuiltinToolEnabled, resolveAgentCapabilities, } from '@mavis/config';
+import { resolveRuntimeProcessLocale } from '@mavis/shared/runtime-i18n';
 const LEGACY_AGENT_INSTRUCTIONS_FILE = '\x43\x4c\x41\x55\x44\x45.md';
 const PROJECT_INSTRUCTIONS_MAX_BYTES = 32 * 1024;
 const GLOBAL_INSTRUCTIONS_MAX_BYTES = 32 * 1024;
@@ -37,8 +38,15 @@ export function createLocalStaticPromptReader(options = {}) {
             }
             throw new Error(`Mandatory local-runtime-v2 session prompt is missing: ${name}.`);
         },
-        async readProjectInstructions(workspaceDir) {
-            return (await readProjectInstruction(workspaceDir, options.logger))?.content ?? '';
+        async readProjectInstructions(workspaceDir, projectRoot) {
+            const directories = await instructionDirectories(workspaceDir, projectRoot);
+            const layers = (await Promise.all(directories.map((dir) => readProjectInstruction(dir, options.logger)))).filter((layer) => layer !== undefined);
+            if (layers.length <= 1)
+                return layers[0]?.content ?? '';
+            return [
+                'Project instructions apply from the Project root down to the working directory, root first; where they conflict, the deeper directory wins.',
+                ...layers.map((layer) => `[${layer.path}]\n${layer.content}`),
+            ].join('\n\n');
         },
         async readGlobalInstructions(dataDir) {
             if (options.globalInstructions)
@@ -59,6 +67,50 @@ export async function readLocalInstructionSources(input) {
         ...(project ? [{ scope: 'project', path: project.path }] : []),
     ];
 }
+/**
+ * The directory project instructions are read from, down to the Session's working directory:
+ * the worktree a task runs in (it mirrors the Project root), else the registered Project the
+ * creator recorded. `undefined` keeps reading the working directory alone.
+ */
+export function projectInstructionsRoot(session) {
+    const location = session.runLocation;
+    if (location && location.mode !== 'current')
+        return location.resolvedDir;
+    return session.projectWorkspaceDir;
+}
+/**
+ * `workspaceDir` alone, or every directory from `projectRoot` down to it when the root
+ * contains it. Both sides are compared after symlinks are resolved, so a working directory
+ * that only looks inside the root never pulls in directories outside it.
+ */
+async function instructionDirectories(workspaceDir, projectRoot) {
+    if (!projectRoot)
+        return [workspaceDir];
+    const [dir, root] = await Promise.all([canonicalPath(workspaceDir), canonicalPath(projectRoot)]);
+    const inside = relative(comparablePath(root), comparablePath(dir));
+    if (!inside || inside === '..' || inside.startsWith(`..${sep}`) || isAbsolute(inside)) {
+        return [workspaceDir];
+    }
+    const directories = [dir];
+    for (let depth = inside.split(sep).length; depth > 0; depth -= 1) {
+        directories.unshift(dirname(directories[0] ?? dir));
+    }
+    return directories;
+}
+async function canonicalPath(directory) {
+    try {
+        return await realpath(directory);
+    }
+    catch {
+        return resolve(directory);
+    }
+}
+/** macOS and Windows file systems compare paths without case by default. */
+function comparablePath(directory) {
+    return process.platform === 'darwin' || process.platform === 'win32'
+        ? directory.toLowerCase()
+        : directory;
+}
 async function readProjectInstruction(workspaceDir, logger) {
     for (const name of [LEGACY_AGENT_INSTRUCTIONS_FILE, 'AGENTS.md']) {
         const path = join(workspaceDir, name);
@@ -73,12 +125,7 @@ function shouldReadWindowsBase(configuredPlatform, capabilities) {
         isAgentBuiltinToolEnabled(capabilities, 'bash'));
 }
 export function resolveRuntimeLocale() {
-    const electron = process.env.MAVIS_ELECTRON_LOCALE?.trim();
-    if (electron === 'en' || electron === 'zh')
-        return electron;
-    return (Intl.DateTimeFormat().resolvedOptions().locale ||
-        process.env.LANG?.split('.')[0]?.replace('_', '-') ||
-        'en');
+    return resolveRuntimeProcessLocale();
 }
 async function requireAgentAssetsDir(explicit) {
     const root = await resolveAgentAssetsDir(explicit);

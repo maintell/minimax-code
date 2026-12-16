@@ -1,0 +1,19 @@
+{
+  "schemaVersion": 1,
+  "name": "mac-mail",
+  "displayName": "邮件",
+  "version": "1.0.0",
+  "description": "按主题搜索 Mac 邮件收件箱，打开回复草稿供你检查和发送。",
+  "author": "MiniMax",
+  "icon": "icon.png",
+  "category": "Other",
+  "exampleQueries": [
+    "在收件箱查找主题含「报销」的邮件",
+    "给最近一封主题含「会议确认」的邮件起草回复，告诉对方我会参加"
+  ],
+  "apps": [],
+  "mcpServers": [],
+  "skills": [
+    "skills/mac-mail/SKILL.md"
+  ]
+}

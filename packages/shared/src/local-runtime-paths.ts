@@ -1,5 +1,7 @@
 import path from 'node:path';
 
+import { BUNNY_AGENT_NAME } from './agent-avatar.js';
+
 /**
  * Stable V2 durable-storage layout contract.
  *
@@ -44,6 +46,19 @@ export interface V2DirectoryContract {
   migration: string;
   migrationManifests: string;
   migrationBackups: string;
+}
+
+/** Home directory of the built-in Bunny Agent inside a profile data directory. */
+export function resolveBunnyHomeDir(dataDir: DataDirInput): string {
+  return path.join(resolveDataDir(dataDir), BUNNY_AGENT_NAME);
+}
+
+/** Bunny 独立 SQLite 相对 profile data directory 的路径段。 */
+export const BUNNY_DATABASE_RELATIVE_PATH = path.join(BUNNY_AGENT_NAME, 'data', 'bunny.sqlite');
+
+/** Bunny 独立 SQLite：`<dataDir>/bunny/data/bunny.sqlite`，与桌面端大库分开。 */
+export function resolveBunnyDatabasePath(dataDir: DataDirInput): string {
+  return path.join(resolveDataDir(dataDir), BUNNY_DATABASE_RELATIVE_PATH);
 }
 
 export function resolveV2Root(dataDir: DataDirInput): string {
@@ -134,16 +149,33 @@ export function formatV2TimestampParts(epochMs: number): V2TimestampParts {
   };
 }
 
+const MAX_V2_PATH_SEGMENT_CHARS = 180;
+
 export function sanitizeV2PathSegment(value: string, fallback = 'item'): string {
   const trimmed = value.trim();
-  const sanitized = trimmed
+  const cleaned = trimmed
     .replace(/[<>:"/\\|?*\u0000-\u001F]/g, '-')
     .replace(/\s+/g, ' ')
     .replace(/^\.+/g, '')
     .replace(/^\.+$/g, '')
-    .slice(0, 180)
     .trim();
+  const sanitized = truncatePathSegmentPreservingExtension(cleaned, MAX_V2_PATH_SEGMENT_CHARS);
   return sanitized || fallback;
+}
+
+function truncatePathSegmentPreservingExtension(value: string, maxChars: number): string {
+  if (value.length <= maxChars) return value;
+  const extMatch = /^(.+?)(\.[A-Za-z0-9]{1,16})$/u.exec(value);
+  const rawStem = extMatch?.[1];
+  const ext = extMatch?.[2];
+  if (rawStem && ext) {
+    const stemBudget = maxChars - ext.length;
+    if (stemBudget > 0) {
+      const stem = rawStem.slice(0, stemBudget).trim();
+      if (stem) return `${stem}${ext}`;
+    }
+  }
+  return value.slice(0, maxChars).trim();
 }
 
 export function isPathInside(parent: string, child: string): boolean {

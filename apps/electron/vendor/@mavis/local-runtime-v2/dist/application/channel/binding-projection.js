@@ -44,7 +44,7 @@ export async function resolvePhysicalDefaultBindingKey(input) {
 }
 export function selectAgentDefaultStoredChannelBinding(bindings, input) {
     const { platform, clientName, physicalAgentName, exactOwnerName } = input;
-    if ((platform !== 'feishu' && platform !== 'telegram' && platform !== 'wechat') ||
+    if ((platform !== 'feishu' && platform !== 'telegram' && platform !== 'wechat' && platform !== 'qq') ||
         !clientName ||
         !physicalAgentName ||
         !exactOwnerName) {

@@ -1,9 +1,59 @@
+import { normalizeAbortSource } from '@mavis/agent-core/pi-turn-runner';
+import { describeEvalTurnAbort } from '@mavis/harness';
+/**
+ * `errorSource` of a Session whose Turn the runtime aborted while shutting
+ * down; the Turn controller aborts running Turns with this reason on close.
+ */
+export const SESSION_SHUTDOWN_SOURCE = 'runtime-shutdown';
+/**
+ * `errorSource` of a Session whose Turn a person stopped: the stop button on desktop, the phone
+ * (Remote Control), the TUI, an IM `/stop` or the Bunny panel all abort with `user_stop`.
+ */
+const SESSION_USER_STOP_SOURCE = 'user-stop';
+/**
+ * The one initiator of a `user_stop` abort that still is the user's own: they cancelled the task.
+ * Every other initiator marks a non-abandoning stop (`assignment_stop`, a takeover, a stalled
+ * round, a cancel by the assigner, `model_switch`, or `turn_continuation`), which shares the
+ * `user_stop` reason for Goal/Queue/background handling without marking the task abandoned by the user.
+ */
+const USER_STOP_INITIATORS = new Set(['assignment_cancel_by_user']);
+/** Who asked for the abort of this signal, when the abort recorded it (`noteAbortInitiator`). */
+export function abortInitiatorOf(signal) {
+    return signal ? describeEvalTurnAbort({ signal }).abortInitiator : undefined;
+}
+/**
+ * Why a Turn was stopped, kept on its Session: the runtime shutting down (`stoppedByRestart`),
+ * or a person stopping it (`stoppedByUser`). Any other stop, such as a stop Bunny made or a
+ * newer message replacing the round, records nothing.
+ */
+export function stopSourceOf(abortReason, initiator) {
+    if (abortReason === SESSION_SHUTDOWN_SOURCE)
+        return { errorSource: SESSION_SHUTDOWN_SOURCE };
+    if (normalizeAbortSource(abortReason) === 'user_stop' &&
+        (initiator === undefined || USER_STOP_INITIATORS.has(initiator)))
+        return { errorSource: SESSION_USER_STOP_SOURCE };
+    return {};
+}
+/** Whether the Session's last Turn was stopped by a person, as `stopSourceOf` recorded it. */
+export function stoppedByUser(session) {
+    return session.status === 'aborted' && session.errorSource === SESSION_USER_STOP_SOURCE;
+}
 export function createSessionsService(repository) {
     return repository;
 }
+/** Owned update fields present as undefined clear the stored values (see rewind commit). */
+const CLEARED_ERROR = {
+    errorMessage: undefined,
+    errorCode: undefined,
+    errorSource: undefined,
+    errorDetail: undefined,
+    errorProviderId: undefined,
+};
 export function createSessionStateWriter(repository) {
     return {
-        markStarted: (input) => repository.applyAgentState({ ...input, update: { status: 'started' } }),
+        // A starting Turn supersedes the Session's current error. History keeps the
+        // failed messages; only the Session-level status fields are cleared.
+        markStarted: (input) => repository.applyAgentState({ ...input, update: { status: 'started', ...CLEARED_ERROR } }),
         markIdle: (input) => repository.applyAgentState({ ...input, update: { status: 'idle' } }),
         markTerminal: (input) => repository.applyAgentState({
             ...input,
@@ -29,8 +79,9 @@ export function createSessionExecutionSource(repository, readiness) {
 function terminalStateUpdate(input) {
     if (input.outcome === 'completed')
         return { status: 'idle' };
+    // A stop carries only why it happened, such as the runtime shutting down; it is no error.
     if (input.outcome === 'aborted')
-        return { status: 'aborted' };
+        return { status: 'aborted', ...(input.errorSource ? { errorSource: input.errorSource } : {}) };
     return {
         status: 'error',
         errorMessage: input.errorMessage ?? 'Agent turn failed',

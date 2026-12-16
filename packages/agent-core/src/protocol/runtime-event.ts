@@ -108,7 +108,8 @@ export type RuntimeMessageKind =
   | 'review_result'
   | 'review_failed'
   | 'review_aborted'
-  | 'review_interrupted';
+  | 'review_interrupted'
+  | 'advisor_review';
 export type RuntimeSessionStatus = 'running' | 'waiting_action' | 'idle' | 'failed' | 'aborted';
 export type RuntimeTerminalStatus = 'completed' | 'failed' | 'aborted';
 /**
@@ -144,6 +145,8 @@ export interface RuntimeProtocolError extends Omit<IProtocolError, 'code'> {
 export interface RuntimeToolCall {
   tool_name: string;
   tool_call_id: string;
+  /** Optional parent run_code id for a host-executed PTC child call. */
+  parent_tool_call_id?: string;
   status: RuntimeToolCallStatus;
   args?: Record<string, unknown>;
   /**

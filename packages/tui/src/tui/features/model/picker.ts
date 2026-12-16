@@ -1,4 +1,4 @@
-import { panelLayout, renderPanelFrame } from '../../widgets/panel-frame.js';
+import { panelLayout } from '../../widgets/panel-frame.js';
 import { getKeybindings, Input, Key, matchesKey } from '../../engine/public.js';
 import type { Component, Focusable } from '../../rendering/component.js';
 import { visibleWidth } from '../../rendering/text.js';
@@ -6,7 +6,6 @@ import { SelectList } from '../../widgets/select-list.js';
 import { sanitizeTerminalText } from '../../rendering/terminal-text.js';
 import type { TuiModel } from '../../../runtime/port.js';
 import type { McodeCodexOAuthState } from '../../../provider/contract.js';
-import { formatTuiActionFailure } from '../../../user-facing-failure.js';
 import {
   tuiChalk as chalk,
   tuiColors as colors,
@@ -36,6 +35,7 @@ const MODEL_CONTROL_ROWS = 3;
 type ModelKey = string;
 const CONNECT_CODEX_ITEM_VALUE = '\u0000connect-codex';
 const ADD_PROVIDER_ITEM_VALUE = '\u0000add-provider';
+const LEADING_ITEM_VALUE = '\u0000leading';
 /** Favorite rows repeat a provider row, so they need a distinct list value. */
 const FAVORITE_ROW_PREFIX = '\u0000favorite\u0000';
 const FAVORITE_UPDATE_FAILED = "Couldn't update favorites. Press ctrl+s to retry.";
@@ -59,10 +59,8 @@ export class TuiModelPicker implements Component, Focusable {
   private readonly modelByKey = new Map<ModelKey, TuiModel>();
   /** Starred models in the order they were added; new favorites go last. */
   private favoriteKeys: ModelKey[];
+  private readonly pendingFavorites = new Set<ModelKey>();
   private favoriteStatus: string | undefined;
-  private deletingProviderId: string | undefined;
-  private deleteStatus: { readonly tone: 'info' | 'error'; readonly text: string } | undefined;
-  private busy = false;
   private _focused = false;
 
   constructor(
@@ -78,10 +76,24 @@ export class TuiModelPicker implements Component, Focusable {
         readonly onConnect: () => void;
       };
       onAddProvider?: () => void;
-      onDeleteProvider?: (providerId: string) => Promise<void>;
       /** Persists a favorite toggle; `false` or a rejection rolls the row back. */
-      onToggleFavorite?: (model: TuiModel, favorite: boolean) => Promise<boolean | void> | boolean | void;
+      onToggleFavorite?: (
+        model: TuiModel,
+        favorite: boolean,
+      ) => Promise<boolean | void> | boolean | void;
       requestRender?: () => void;
+      /** Panel title; `Models` by default. */
+      title?: string;
+      /** A row above the models, such as the advisor's `Off`; hidden while searching. */
+      leadingOption?: {
+        readonly label: string;
+        readonly description: string;
+        /** Marks the row as the current choice, as `selected` does for a model. */
+        readonly selected: boolean;
+        readonly onSelect: () => void;
+      };
+      /** Drops the add-provider and Codex rows when the picker only chooses among configured models. */
+      hideProviderActions?: boolean;
     } = {},
     /** Think effort already stored for the current Session, when known. */
     private readonly selectedEffort?: string,
@@ -92,7 +104,11 @@ export class TuiModelPicker implements Component, Focusable {
       .sort((a, b) => (a.favoriteOrder ?? Infinity) - (b.favoriteOrder ?? Infinity))
       .map(modelKey);
     const selectedModel = models.find((model) => model.selected);
-    this.selectedModelKey = selectedModel ? modelKey(selectedModel) : undefined;
+    this.selectedModelKey = availability.leadingOption?.selected
+      ? LEADING_ITEM_VALUE
+      : selectedModel
+        ? modelKey(selectedModel)
+        : undefined;
     this.focusBeforeSearchKey = this.selectedModelKey;
     this.searchInput.setValue(initialQuery.trim());
     this.searchInput.moveCursorToEnd();
@@ -109,13 +125,7 @@ export class TuiModelPicker implements Component, Focusable {
   }
 
   handleInput(data: string): void {
-    if (this.busy) return;
     const keybindings = getKeybindings();
-    if (this.deletingProviderId) {
-      if (keybindings.matches(data, 'tui.select.cancel')) this.cancelProviderDeletion();
-      else if (keybindings.matches(data, 'tui.select.confirm')) void this.deleteProvider();
-      return;
-    }
     if (keybindings.matches(data, 'tui.select.cancel')) {
       this.onCancel();
       return;
@@ -124,17 +134,6 @@ export class TuiModelPicker implements Component, Focusable {
     const model = this.focusedModel();
     if (model && this.availability.onToggleFavorite && matchesKey(data, Key.ctrl('s'))) {
       this.toggleFavorite(model);
-      return;
-    }
-    if (
-      model &&
-      isCustomProviderModel(model) &&
-      this.availability.onDeleteProvider &&
-      matchesKey(data, Key.ctrl('d'))
-    ) {
-      this.deletingProviderId = model.providerId;
-      this.deleteStatus = undefined;
-      this.availability.requestRender?.();
       return;
     }
     if (
@@ -150,12 +149,10 @@ export class TuiModelPicker implements Component, Focusable {
       this.list = this.createList();
       return;
     }
-    const query = this.searchInput.getValue();
-    if (
-      model &&
-      query.trim().length === 0 &&
-      (matchesKey(data, 'left') || matchesKey(data, 'right'))
-    ) {
+    // Left/right always drive the focused model's reasoning control, matching
+    // the footer hint even while a search query is active. Models without one
+    // fall through, so the keys still move the search cursor.
+    if (model && (matchesKey(data, 'left') || matchesKey(data, 'right'))) {
       if (supportsTuiEffort(model)) {
         this.moveEffort(model, matchesKey(data, 'left') ? -1 : 1);
         return;
@@ -175,7 +172,7 @@ export class TuiModelPicker implements Component, Focusable {
       return;
     }
 
-    const previousQuery = query;
+    const previousQuery = this.searchInput.getValue();
     this.searchInput.handleInput(data);
     if (this.searchInput.getValue() !== previousQuery) {
       const nextQuery = this.searchInput.getValue();
@@ -199,7 +196,6 @@ export class TuiModelPicker implements Component, Focusable {
   }
 
   renderViewport(width: number, height: number): string[] {
-    if (this.deletingProviderId) return this.renderDeleteConfirmation(width, height);
     const layout = panelLayout(width, height, this.renderHint());
     const searchPrompt = chalk.hex(colors.muted)('Search: ');
     const search =
@@ -225,12 +221,13 @@ export class TuiModelPicker implements Component, Focusable {
       Math.max(0, layout.bodyHeight - header.length - 1),
     );
     return layout.render({
-      title: 'Models',
+      title: this.availability.title ?? 'Models',
       body: [
         ...header,
         ...(this.visibleModels().length === 0 &&
         !this.availability.onAddProvider &&
-        !this.availability.codexOAuth
+        !this.availability.codexOAuth &&
+        !this.leadingOptionVisible()
           ? [chalk.hex(colors.muted)('No matching models')]
           : this.list.renderViewport(
               layout.contentWidth,
@@ -254,6 +251,8 @@ export class TuiModelPicker implements Component, Focusable {
     const onToggle = this.availability.onToggleFavorite;
     if (!onToggle) return;
     const key = modelKey(model);
+    if (this.pendingFavorites.has(key)) return;
+    this.pendingFavorites.add(key);
     const previousIndex = this.favoriteKeys.indexOf(key);
     const favorite = previousIndex < 0;
     this.favoriteKeys = favorite
@@ -266,6 +265,7 @@ export class TuiModelPicker implements Component, Focusable {
     this.availability.requestRender?.();
 
     const rollback = () => {
+      this.pendingFavorites.delete(key);
       const current = this.favoriteKeys.filter((candidate) => candidate !== key);
       if (!favorite) current.splice(Math.min(previousIndex, current.length), 0, key);
       this.favoriteKeys = current;
@@ -280,16 +280,35 @@ export class TuiModelPicker implements Component, Focusable {
       rollback();
       return;
     }
-    void Promise.resolve(result).then(
-      (saved) => {
-        if (saved === false) rollback();
-      },
-      rollback,
-    );
+    void Promise.resolve(result).then((saved) => {
+      this.pendingFavorites.delete(key);
+      if (saved === false) rollback();
+    }, rollback);
+  }
+
+  private defaultContextChoice(model: TuiModel): number | undefined {
+    const options = contextWindowOptions(model);
+    if (options.length < 2) return model.contextLimit;
+    if (model.contextLimit !== undefined && options.includes(model.contextLimit)) {
+      return model.contextLimit;
+    }
+    if (
+      model.providerKind !== 'minimax-managed' &&
+      model.contextLimit !== undefined &&
+      model.defaultContextLimit !== undefined &&
+      model.contextLimit > 0 &&
+      model.contextLimit <= model.defaultContextLimit
+    ) {
+      return model.contextLimit;
+    }
+    if (model.defaultContextLimit !== undefined && options.includes(model.defaultContextLimit)) {
+      return model.defaultContextLimit;
+    }
+    return options[0];
   }
 
   private contextChoice(model: TuiModel): number | undefined {
-    return this.contextDrafts.get(modelKey(model)) ?? model.contextLimit;
+    return this.contextDrafts.get(modelKey(model)) ?? this.defaultContextChoice(model);
   }
 
   private renderContextControl(): string[] {
@@ -357,14 +376,19 @@ export class TuiModelPicker implements Component, Focusable {
       const model = visibleKeys.has(key) ? this.modelByKey.get(key) : undefined;
       return model ? [model] : [];
     });
+    const leading = this.leadingOptionVisible() ? this.availability.leadingOption : undefined;
     const items = [
+      ...(leading
+        ? [
+            {
+              value: LEADING_ITEM_VALUE,
+              label: `${leading.selected ? '● ' : ''}${leading.label}`,
+              description: leading.description,
+            },
+          ]
+        : []),
       ...favorites.map((model) =>
-        row(
-          model,
-          favoriteRowValue(modelKey(model)),
-          `★ Favorites · ${favorites.length}`,
-          false,
-        ),
+        row(model, favoriteRowValue(modelKey(model)), `★ Favorites · ${favorites.length}`, false),
       ),
       ...groups.flatMap((group) =>
         group.models.map((model) =>
@@ -377,13 +401,15 @@ export class TuiModelPicker implements Component, Focusable {
         ),
       ),
     ];
-    items.push({
-      value: ADD_PROVIDER_ITEM_VALUE,
-      label: '+ Add 3rd-party provider…',
-      description: 'Configure an API Key provider and add its models',
-      groupLabel: 'Providers',
-    });
-    if (this.availability.codexOAuth) {
+    if (!this.availability.hideProviderActions) {
+      items.push({
+        value: ADD_PROVIDER_ITEM_VALUE,
+        label: '+ Add provider…',
+        description: 'Configure an API Key provider and add its models',
+        groupLabel: 'Providers',
+      });
+    }
+    if (this.availability.codexOAuth && !this.availability.hideProviderActions) {
       items.push({
         value: CONNECT_CODEX_ITEM_VALUE,
         ...codexOAuthAction(this.availability.codexOAuth.state),
@@ -399,6 +425,10 @@ export class TuiModelPicker implements Component, Focusable {
       this.focusedModelKey = item.value;
     };
     list.onSelect = (item) => {
+      if (item.value === LEADING_ITEM_VALUE) {
+        this.availability.leadingOption?.onSelect();
+        return;
+      }
       if (item.value === CONNECT_CODEX_ITEM_VALUE) {
         this.availability.codexOAuth?.onConnect();
         return;
@@ -417,8 +447,14 @@ export class TuiModelPicker implements Component, Focusable {
       const choice =
         this.thinkingDrafts.get(modelKey(model)) ??
         (effort ? undefined : this.thinkingChoice(model));
-      const contextLimit = this.contextDrafts.get(modelKey(model));
-      const withContext = contextLimit === undefined ? model : { ...model, contextLimit };
+      const contextLimit = this.contextChoice(model);
+      const withContext =
+        contextLimit === model.contextLimit
+          ? model
+          : {
+              ...model,
+              ...(contextLimit === undefined ? {} : { contextLimit }),
+            };
       const applied = choice ? applyTuiThinkingChoice(withContext, choice) : withContext;
       // Models without effort levels keep the single-argument contract.
       if (effort) this.onSelectModel(applied, effort);
@@ -428,7 +464,10 @@ export class TuiModelPicker implements Component, Focusable {
 
     // Explicit focus is tracked by row value. Otherwise use the model's first
     // row, so the selected favorite opens on its Favorites row at the top.
-    const modelRows = items.filter((item) => this.modelByKey.has(rowModelKey(item.value)));
+    // The leading row, when shown, is the first focusable row.
+    const modelRows = items.filter(
+      (item) => item.value === LEADING_ITEM_VALUE || this.modelByKey.has(rowModelKey(item.value)),
+    );
     const target = this.focusedModelKey ?? this.selectedModelKey;
     let preferredIndex = this.focusedModelKey
       ? modelRows.findIndex((item) => item.value === this.focusedModelKey)
@@ -447,6 +486,10 @@ export class TuiModelPicker implements Component, Focusable {
     return list;
   }
 
+  private leadingOptionVisible(): boolean {
+    return Boolean(this.availability.leadingOption) && !this.searchInput.getValue().trim();
+  }
+
   private visibleModels(): TuiModel[] {
     const query = this.searchInput.getValue().trim().toLocaleLowerCase();
     if (!query) return [...this.models];
@@ -463,83 +506,20 @@ export class TuiModelPicker implements Component, Focusable {
     const model = this.focusedModel();
     const switchable = model?.thinkingConfig?.mode === 'switchable';
     const contextHint = model && contextWindowOptions(model).length > 1 ? ' · tab context' : '';
-    const deleteHint =
-      (model && this.availability.onToggleFavorite
+    const favoriteHint =
+      model && this.availability.onToggleFavorite
         ? this.isFavorite(model)
           ? ' · ctrl+s unfavorite'
           : ' · ctrl+s favorite'
-        : '') +
-      (model && isCustomProviderModel(model) && this.availability.onDeleteProvider
-        ? ' · ctrl+d delete provider'
-        : '');
+        : '';
     if (supportsTuiEffort(model)) {
-      return `↑↓ select · type to search · ←/→ effort · enter apply${contextHint}${deleteHint} · esc cancel`;
+      return `↑↓ select · type to search · ←/→ effort · enter apply${contextHint}${favoriteHint} · esc cancel`;
     }
     return switchable
-      ? `↑↓ select · type to search · ←/→ thinking · enter apply${contextHint}${deleteHint} · esc cancel`
-      : `↑↓ select · type to search · enter apply${contextHint}${deleteHint} · esc cancel`;
+      ? `↑↓ select · type to search · ←/→ thinking · enter apply${contextHint}${favoriteHint} · esc cancel`
+      : `↑↓ select · type to search · enter apply${contextHint}${favoriteHint} · esc cancel`;
   }
 
-  private renderDeleteConfirmation(width: number, height?: number): string[] {
-    const providerId = this.deletingProviderId;
-    const providerModels = this.models.filter((model) => model.providerId === providerId);
-    const providerName =
-      providerModels[0]?.providerName?.trim() || providerId || 'Unknown provider';
-    const modelCount = providerModels.length;
-    return renderPanelFrame(
-      {
-        title: 'Delete provider?',
-        body: [
-          sanitizeTerminalText(providerName),
-          chalk.hex(colors.muted)(
-            `This removes its saved credentials and all ${modelCount} configured model${modelCount === 1 ? '' : 's'}.`,
-          ),
-          ...(this.deleteStatus
-            ? [
-                this.deleteStatus.tone === 'error'
-                  ? chalk.hex(colors.error)(`! ${this.deleteStatus.text}`)
-                  : chalk.hex(colors.accent)(this.deleteStatus.text),
-              ]
-            : []),
-        ],
-        footer: 'Enter delete provider · Esc cancel',
-      },
-      width,
-      height,
-      'warning',
-    );
-  }
-
-  private cancelProviderDeletion(): void {
-    this.deletingProviderId = undefined;
-    this.deleteStatus = undefined;
-    this.availability.requestRender?.();
-  }
-
-  private async deleteProvider(): Promise<void> {
-    const providerId = this.deletingProviderId;
-    if (!providerId || !this.availability.onDeleteProvider) return;
-    this.busy = true;
-    this.deleteStatus = { tone: 'info', text: 'Deleting provider…' };
-    this.availability.requestRender?.();
-    try {
-      await this.availability.onDeleteProvider(providerId);
-      this.deletingProviderId = undefined;
-      this.deleteStatus = undefined;
-    } catch (error) {
-      this.deleteStatus = {
-        tone: 'error',
-        text: formatTuiActionFailure(error, {
-          summary: "Couldn't delete provider.",
-          nextStep: 'Retry, or press Esc to cancel.',
-          preservation: 'The provider and its models are unchanged.',
-        }),
-      };
-    } finally {
-      this.busy = false;
-      this.availability.requestRender?.();
-    }
-  }
 
   private renderEffortControl(): string[] {
     const model = this.focusedModel();
@@ -636,10 +616,6 @@ function favoriteRowValue(key: ModelKey): string {
 
 function rowModelKey(value: string): ModelKey {
   return value.startsWith(FAVORITE_ROW_PREFIX) ? value.slice(FAVORITE_ROW_PREFIX.length) : value;
-}
-
-function isCustomProviderModel(model: TuiModel): boolean {
-  return model.providerSource === 'custom_provider';
 }
 
 function searchableModelText(model: TuiModel): string {

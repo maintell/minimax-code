@@ -25,9 +25,9 @@ import { getEvolutionReminder, boundMap } from './evolution.js';
 import type { EvolutionState } from './evolution.js';
 import { touchTodoStateTurn } from './todo-state.js';
 import { stripProviderSuffix } from './providers.js';
+import { wrapSystemReminderBlocks } from './envelope.js';
 
 export class SystemReminderService implements EvolutionState {
-  // ── Turn tracking ──
   private readonly turnCounts = new Map<string, number>();
 
   // ── Evolution state (used exclusively by getEvolutionReminder) ──
@@ -125,15 +125,12 @@ export class SystemReminderService implements EvolutionState {
     }
 
     try {
-      // 1. Increment turn counter
       const turnCount = this.incrementTurn(session.sessionId);
 
-      // 2. Collect all dynamic data from stores/filesystem
       const collectStart = diagEnabled ? performance.now() : 0;
       const data = await this.collector.collect(session, msg, turnCount);
       const collectDurationMs = diagEnabled ? performance.now() - collectStart : 0;
 
-      // 2b. Per-model skill-evolve gating
       if (data.skillEvolveEnabled && resolvedModelID && disableModelPrefixes.length > 0) {
         if (disableModelPrefixes.some((p) => resolvedModelID!.startsWith(p))) {
           data.skillEvolveEnabled = false;
@@ -147,7 +144,6 @@ export class SystemReminderService implements EvolutionState {
         data.activeTodoState.lastUpdatedTurn = turnCount;
       }
 
-      // 3. Compute evolution reminder
       data.evolutionReminder = getEvolutionReminder(
         data.agentMemorySnapshot,
         session.sessionId,
@@ -156,8 +152,6 @@ export class SystemReminderService implements EvolutionState {
         this,
       );
 
-      // 4. Run providers — with optional diagnostic capture.
-      //
       // Per-turn allowlist gate (cloud-runtime path):
       //   `data.systemReminders` is sourced from `AgentConfig.system_reminders`
       //   (IDL field 19). When undefined (daemon / legacy callers), every
@@ -172,9 +166,14 @@ export class SystemReminderService implements EvolutionState {
         : this.registry.resolve(session.frameworkType);
       const allowlist = data.systemReminders;
       const allowedNames = allowlist ? new Set(allowlist.map((e) => e.name)) : null;
-      const namedProviders = allowedNames
-        ? baseProviders.filter((np) => allowedNames.has(stripProviderSuffix(np.name)))
-        : baseProviders;
+      const sessionAllowlist = session.reminderAllowlist;
+      const sessionDenylist = session.reminderDenylist;
+      const namedProviders = baseProviders.filter((np) => {
+        const name = stripProviderSuffix(np.name);
+        if (allowedNames && !allowedNames.has(name)) return false;
+        if (sessionDenylist?.has(name)) return false;
+        return !sessionAllowlist || sessionAllowlist.has(name);
+      });
 
       const blocks: string[] = [];
       const providerDiagnostics: ProviderDiagnostic[] = [];
@@ -207,10 +206,7 @@ export class SystemReminderService implements EvolutionState {
         );
       }
 
-      const fullText =
-        blocks.length === 0
-          ? null
-          : `<system-reminder>\n${blocks.join('\n\n')}\n</system-reminder>`;
+      const fullText = blocks.length === 0 ? null : wrapSystemReminderBlocks(blocks);
 
       const diagnostic: SystemReminderDiagnostic | undefined = diagEnabled
         ? {
@@ -248,8 +244,6 @@ export class SystemReminderService implements EvolutionState {
     this.skillReminderGap.delete(sessionId);
     this.collector.onSessionRemoved(sessionId);
   }
-
-  // ── Private helpers ──
 
   private incrementTurn(sessionId: string): number {
     const count = (this.turnCounts.get(sessionId) ?? 0) + 1;

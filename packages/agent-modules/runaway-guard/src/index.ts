@@ -11,6 +11,7 @@ export {
   type RunawayGuardReplayInput,
   type RunawayGuardReplayResult,
   type RunawayGuardToolPolicy,
+  type RunawayGuardChildStep,
   type RunawayGuardObservation,
   type RunawayGuardSignalSummary,
   type RunawayGuardTurnSummary,
@@ -23,3 +24,4 @@ export {
 } from './contracts.js';
 export { createRunawayGuard } from './guard.js';
 export { replayRunawayGuardTrajectory } from './replay.js';
+export { createProductionRunawayGuardToolPolicies } from './production-tool-policy.js';

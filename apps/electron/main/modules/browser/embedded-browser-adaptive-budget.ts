@@ -1,28 +1,45 @@
 import { app } from "electron";
 import os from "node:os";
+/**
+ * Memory the OS can hand out without swapping. Plain `free` is misleading on
+ * macOS, which keeps it near zero and parks reclaimable memory in the file
+ * cache, so free + file-backed + purgeable is used there; Linux reports
+ * MemAvailable directly and Windows `free` already counts the standby list.
+ */
+export function availableSystemMemoryBytes(info, platform = process.platform) {
+    const kib = (value) => typeof value === 'number' && Number.isFinite(value) ? Math.max(0, value) : 0;
+    let available = kib(info.free);
+    if (platform === 'darwin')
+        available += kib(info.fileBacked) + kib(info.purgeable);
+    else if (platform === 'linux' && typeof info.available === 'number')
+        available = kib(info.available);
+    return Math.min(available, kib(info.total)) * 1024;
+}
 function readSystemMemory() {
     try {
-        const getter = app.getSystemMemoryInfo;
+        // `process.getSystemMemoryInfo` is the Electron API; `app` has no such method.
+        const getter = process
+            .getSystemMemoryInfo;
         if (typeof getter !== 'function')
             throw new Error('system memory metrics unavailable');
-        const memory = getter.call(app);
+        const memory = getter.call(process);
         const totalBytes = Math.max(0, memory.total) * 1024;
-        const availableBytes = Math.max(0, memory.available ?? memory.free) * 1024;
         if (totalBytes > 0)
-            return { totalBytes, availableBytes };
+            return { totalBytes, availableBytes: availableSystemMemoryBytes(memory) };
     }
     catch {
         // Fall through to Node's cross-platform memory sample.
     }
+    // Outside Electron only Node's view is available; it reports free pages only.
     return { totalBytes: os.totalmem(), availableBytes: os.freemem() };
 }
-export function deviceHiddenTabCap(totalBytes) {
-    const gib = totalBytes / 1024 ** 3;
-    if (gib <= 8)
-        return 1;
-    if (gib <= 16)
-        return 2;
-    return 3;
+/**
+ * Live background pages kept while memory is healthy, on any machine: Codex
+ * keeps the same 32 per window. Only memory pressure lowers it.
+ */
+export let HIDDEN_TAB_LIMIT = 32;
+export function deviceHiddenTabCap(_totalBytes) {
+    return HIDDEN_TAB_LIMIT;
 }
 export function classifyBrowserMemoryPressure(sample) {
     const ratio = sample.totalBytes > 0 ? sample.availableBytes / sample.totalBytes : 0;
@@ -57,7 +74,7 @@ export class EmbeddedBrowserAdaptiveBudget {
         const hiddenTabBudget = this.pressure === 'critical'
             ? 0
             : this.pressure === 'moderate'
-                ? Math.min(1, deviceCap)
+                ? Math.min(deviceCap, Math.max(2, Math.floor(deviceCap / 2)))
                 : deviceCap;
         const estimatedWorkingSetKiBByTabId = this.estimateWorkingSet(tabs);
         return {
@@ -102,7 +119,3 @@ export class EmbeddedBrowserAdaptiveBudget {
     }
 }
 
-export function memoryWeightedLruValue(lastUsedAt, estimatedWorkingSetKiB) {
-    const memoryAgeBonusMs = Math.min(30 * 60 * 1000, Math.max(0, estimatedWorkingSetKiB) * 5);
-    return lastUsedAt - memoryAgeBonusMs;
-}

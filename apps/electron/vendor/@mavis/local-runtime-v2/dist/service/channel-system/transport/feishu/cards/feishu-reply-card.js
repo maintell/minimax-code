@@ -1,6 +1,7 @@
 /**
  * Migration copy (MR1) of v1 `channels/adapters/feishu/feishu-reply-card.ts`.
  */
+import { isChannelEnglishLocale } from '../../../delivery/receipt-locale.js';
 import { DEFAULT_BOT_NAME, makeHeader } from './feishu-card-header.js';
 /**
  * Reply + transient thinking cards for Feishu / Lark, matching the historical
@@ -31,7 +32,7 @@ const FEISHU_IMAGE_KEY_RE = /^img_v\d+_[A-Za-z0-9_-]+$/u;
  * Returns at least one element — an empty body would render as an awkward
  * blank card.
  */
-function parseReplyTextToElements(text) {
+export function parseReplyTextToElements(text) {
     const elements = [];
     const markdownImageRe = /!\[([^\]]*)\]\(([^)]+)\)/gu;
     let cursor = 0;
@@ -70,25 +71,27 @@ function parseReplyTextToElements(text) {
  * card into the final green reply — Feishu silently no-ops PATCH calls on
  * cards that don't declare update_multi.
  *
- * Deliberately omits `header.icon`: `thinking_outlined` is not part of the
- * `standard_icon` set on every tenant / custom-app scope, so when the SDK
- * cannot resolve the token it falls back to a broken-code glyph next to the
- * bot avatar. The other three cards (reply / questionnaire / submitted) use
- * well-known tokens (`chat_outlined`, `succeed_outlined`) and keep theirs.
+ * Deliberately omits `header.icon`: every `standard_icon` token must exist in
+ * Feishu's official icon library
+ * (https://open.feishu.cn/document/feishu-cards/enumerations-for-icons), or the
+ * client renders a broken placeholder glyph next to the bot avatar.
+ * `thinking_outlined` is not in that library, so this card ships no icon; the
+ * other cards use tokens that are (`chat_outlined`, `succeed_filled`).
  */
-export function buildThinkingCard(botName = DEFAULT_BOT_NAME) {
+export function buildThinkingCard(botName = DEFAULT_BOT_NAME, locale) {
+    const en = isChannelEnglishLocale(locale);
     return {
         schema: '2.0',
         config: { wide_screen_mode: true, update_multi: true },
         header: makeHeader({
             title: botName,
             template: 'grey',
-            tagText: '处理中',
+            tagText: en ? 'Thinking' : '处理中',
             tagColor: 'grey',
         }),
         body: {
             direction: 'vertical',
-            elements: [{ tag: 'markdown', content: '🤔 思考中…' }],
+            elements: [{ tag: 'markdown', content: en ? '🤔 Thinking…' : '🤔 思考中…' }],
         },
     };
 }
@@ -102,6 +105,7 @@ export function buildThinkingCard(botName = DEFAULT_BOT_NAME) {
  */
 export function buildReplyCard(text, options = {}) {
     const botName = options.botName ?? DEFAULT_BOT_NAME;
+    const en = isChannelEnglishLocale(options.locale);
     return {
         schema: '2.0',
         config: { wide_screen_mode: true, update_multi: true },
@@ -109,7 +113,7 @@ export function buildReplyCard(text, options = {}) {
             title: options.title ?? botName,
             template: options.template ?? 'green',
             icon: 'chat_outlined',
-            tagText: options.tagText ?? '回复',
+            tagText: options.tagText ?? (en ? 'Reply' : '回复'),
             tagColor: options.tagColor ?? 'green',
         }),
         body: {

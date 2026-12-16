@@ -262,7 +262,6 @@ export class LocalSandboxService {
         };
         this.#activeInvocations.set(key, active);
         this.#activeInvocationsByCommandId.set(srtCommandId, active);
-        this.#observability.activeInvocations(this.#activeInvocations.size);
         let finished = false;
         const finish = async (handle, outcome = {
             termination: 'unknown',
@@ -273,7 +272,7 @@ export class LocalSandboxService {
             finished = true;
             if (handle)
                 active.backendInvocationHandle = handle;
-            let cleanup = 'success';
+            let cleanup = outcome.cleanup;
             try {
                 if (active.backendInvocationHandle) {
                     await backendRecord.backend.onInvocationEnd(active.backendInvocationHandle);
@@ -287,7 +286,6 @@ export class LocalSandboxService {
                 this.#activeInvocationsByCommandId.delete(srtCommandId);
                 backendRecord.references -= 1;
                 active.resolveSettled();
-                this.#observability.activeInvocations(this.#activeInvocations.size);
                 try {
                     await this.#cleanupRetiredBackendIfIdle(backendRecord);
                 }
@@ -301,6 +299,7 @@ export class LocalSandboxService {
             const sessionTempDir = await this.#tempManager.sessionDir(input.identity.sessionId);
             const context = await resolveSandboxInvocationContext({
                 workspaceRoot: input.workspaceRoot,
+                workspaceRoots: input.workspaceRoots,
                 cwd: input.cwd,
                 sessionTempDir,
                 runtimeTempInstanceDir: this.#tempManager.instanceDir,

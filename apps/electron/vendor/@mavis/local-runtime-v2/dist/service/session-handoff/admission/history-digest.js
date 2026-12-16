@@ -1,3 +1,4 @@
+import { resolveRuntimeProcessLocale, translateRuntimeText } from '@mavis/shared/runtime-i18n';
 import { SessionHandoffError } from '../errors.js';
 const CLOUD_HANDOFF_TAG = /<\/?cloud-session-handoff\b[^>]*>/giu;
 const SUMMARY_MESSAGE_LIMIT = 12;
@@ -73,7 +74,7 @@ function assertCanonicalMarker(messages, dispatchId) {
  * 模型不可用、超时或返回空时的兜底摘要。派发不能因为摘要生成失败就卡住,所以这里
  * 只做确定性的裁剪:入参必须是**已脱敏**的消息,否则会把用户没批准的敏感内容带上云端。
  */
-export function fallbackHandoffSummary(redactedMessages) {
+export function fallbackHandoffSummary(redactedMessages, locale = resolveRuntimeProcessLocale()) {
     const lines = [];
     for (const message of redactedMessages.slice(-SUMMARY_MESSAGE_LIMIT)) {
         const role = typeof message.role === 'string' ? message.role : 'message';
@@ -84,8 +85,8 @@ export function fallbackHandoffSummary(redactedMessages) {
         lines.push(`- ${role}: ${truncate(text, SUMMARY_LINE_MAX_LENGTH)}`);
     }
     if (lines.length === 0)
-        return '(本地会话没有可摘要的对话内容。)';
-    return ['本地会话最近的对话记录:', ...lines].join('\n');
+        return translateRuntimeText(locale, 'handoff.fallback.empty');
+    return [translateRuntimeText(locale, 'handoff.fallback.recentHeader'), ...lines].join('\n');
 }
 function truncate(value, limit) {
     return value.length <= limit ? value : `${value.slice(0, limit)}…`;

@@ -1,9 +1,11 @@
 import { randomUUID } from 'node:crypto';
-import { Cron } from 'croner';
+import { Cron, CronPattern } from 'croner';
 import { eq, sql } from 'drizzle-orm';
 import { schedulerJobs, } from '../db/schema/scheduler.js';
-class ScheduleHasNoFutureRunError extends Error {
+class InvalidScheduleError extends Error {
     code = 'SCHEDULER_INVALID';
+}
+class ScheduleHasNoFutureRunError extends InvalidScheduleError {
 }
 export class Scheduler {
     options;
@@ -280,15 +282,32 @@ export class Scheduler {
             ? new Date(record.schedule.runAtMs)
             : record.schedule.expression;
         const timezone = record.schedule.kind === 'cron' ? record.schedule.timezone : undefined;
-        const timer = new Cron(pattern, {
-            timezone,
-            paused: true,
-            unref: true,
-            protect: () => this.reportSkipped('overlap'),
-            catch: () => this.reportSkipped('trigger_error'),
-        }, async (cron) => {
-            await this.trigger(record.schedulerId, cron);
-        });
+        let timer;
+        try {
+            // Cron also accepts ISO strings as one-shot dates. A recurring schedule must
+            // pass its expression parser before entering that overloaded constructor.
+            if (record.schedule.kind === 'cron') {
+                void new CronPattern(record.schedule.expression);
+            }
+            timer = new Cron(pattern, {
+                timezone,
+                paused: true,
+                unref: true,
+                protect: () => this.reportSkipped('overlap'),
+                catch: () => this.reportSkipped('trigger_error'),
+            }, async (cron) => {
+                await this.trigger(record.schedulerId, cron);
+            });
+        }
+        catch (error) {
+            // Only Croner's recognized pattern-validation errors are caller input failures.
+            // Unexpected timer failures and persistence errors must retain their original status.
+            if ((error instanceof TypeError || error instanceof RangeError) &&
+                error.message.startsWith('CronPattern:')) {
+                throw new InvalidScheduleError('cron schedule expression is invalid');
+            }
+            throw error;
+        }
         const nextRun = nextRunAfterMs === undefined ? timer.nextRun() : timer.nextRun(new Date(nextRunAfterMs));
         if (nextRun === null) {
             timer.stop();
@@ -307,6 +326,10 @@ export class Scheduler {
         const active = this.getActiveTrigger(schedulerId, timer);
         if (!active)
             return;
+        // Read the planned moment before advanceJob overwrites it with the following run.
+        // Croner's own currentRun() reports the wall clock the callback actually fired at,
+        // so this record is the only place the planned time survives a late firing.
+        const scheduledForMs = active.record.nextRunAtMs ?? this.nowMs();
         const next = this.advanceJob(active.record, timer);
         this.persistTriggeredJob(next, timer);
         this.jobs.set(schedulerId, next);
@@ -315,7 +338,7 @@ export class Scheduler {
             this.timers.delete(schedulerId);
         }
         this.reportActiveJobs();
-        await this.invokeHandler(next);
+        await this.invokeHandler(next, scheduledForMs);
     }
     getActiveTrigger(schedulerId, timer) {
         if (this.timers.get(schedulerId) !== timer)
@@ -353,7 +376,7 @@ export class Scheduler {
             throw error;
         }
     }
-    async invokeHandler(record) {
+    async invokeHandler(record, scheduledForMs) {
         const handler = this.handlers.get(record.handlerKey);
         if (!handler) {
             this.reportSkipped('missing_handler');
@@ -361,7 +384,7 @@ export class Scheduler {
         }
         const startedAtMs = this.nowMs();
         try {
-            await handler(record.schedulerId);
+            await handler(record.schedulerId, scheduledForMs);
             this.reportTrigger(record.handlerKey, 'success', startedAtMs);
         }
         catch {
@@ -373,26 +396,41 @@ export class Scheduler {
             throw new Error('scheduler has not started');
         return this.options.db;
     }
+    /**
+     * Tells the active-job observer how many timers its handler has armed. The
+     * Desktop reports no gauge: the server keeps only the last client's value.
+     */
     reportActiveJobs() {
-        this.reportMetric(() => this.options.metrics?.gauge('scheduler_active_jobs', this.timers.size));
+        const observer = this.options.activeJobObserver;
+        if (observer) {
+            this.reportBestEffort(() => observer.onCountChanged(this.countArmedTimers(observer.handlerKey)));
+        }
+    }
+    countArmedTimers(handlerKey) {
+        let count = 0;
+        for (const schedulerId of this.timers.keys()) {
+            if (this.jobs.get(schedulerId)?.handlerKey === handlerKey)
+                count += 1;
+        }
+        return count;
     }
     reportSkipped(reason) {
-        this.reportMetric(() => this.options.metrics?.counter('scheduler_skipped_total', 1, { reason }));
+        this.reportBestEffort(() => this.options.metrics?.counter('scheduler_skipped_total', 1, { reason }));
     }
     reportConsistencyMismatch(kind) {
-        this.reportMetric(() => this.options.metrics?.counter('scheduler_consistency_mismatch_total', 1, { kind }));
+        this.reportBestEffort(() => this.options.metrics?.counter('scheduler_consistency_mismatch_total', 1, { kind }));
     }
     reportTrigger(handlerKey, outcome, startedAtMs) {
         const labels = { handlerKey, outcome };
-        this.reportMetric(() => this.options.metrics?.counter('scheduler_trigger_total', 1, labels));
-        this.reportMetric(() => this.options.metrics?.histogram('scheduler_callback_duration_ms', Math.max(0, this.nowMs() - startedAtMs), labels));
+        this.reportBestEffort(() => this.options.metrics?.counter('scheduler_trigger_total', 1, labels));
+        this.reportBestEffort(() => this.options.metrics?.histogram('scheduler_callback_duration_ms', Math.max(0, this.nowMs() - startedAtMs), labels));
     }
-    reportMetric(report) {
+    reportBestEffort(report) {
         try {
             report();
         }
         catch {
-            // Metrics are best-effort and must never change Scheduler behavior.
+            // Metrics and observers are best-effort and must never change Scheduler behavior.
         }
     }
 }
@@ -403,20 +441,23 @@ function hasReachedMaxRuns(record) {
 }
 function normalizeSchedule(schedule, nowMs, allowPastOnce) {
     if (!isRecord(schedule))
-        throw new Error('scheduler schedule must be an object');
+        throw new InvalidScheduleError('scheduler schedule must be an object');
     if (schedule.kind === 'once')
         return normalizeOnce(schedule, nowMs, allowPastOnce);
     if (schedule.kind === 'cron')
         return normalizeCronSchedule(schedule);
-    throw new Error('scheduler schedule kind must be once or cron');
+    throw new InvalidScheduleError('scheduler schedule kind must be once or cron');
 }
 function normalizeOnce(schedule, nowMs, allowPast) {
     if (!Number.isSafeInteger(schedule.runAtMs)) {
-        throw new Error('once schedule runAtMs must be a Unix millisecond integer');
+        throw new InvalidScheduleError('once schedule runAtMs must be a Unix millisecond integer');
     }
     const runAtMs = schedule.runAtMs;
+    if (Number.isNaN(new Date(runAtMs).getTime())) {
+        throw new InvalidScheduleError('once schedule runAtMs must be a valid date');
+    }
     if (!allowPast && runAtMs <= nowMs) {
-        throw new Error('once schedule runAtMs must be in the future');
+        throw new InvalidScheduleError('once schedule runAtMs must be in the future');
     }
     return { kind: 'once', runAtMs };
 }
@@ -433,7 +474,7 @@ function normalizeCronSchedule(schedule) {
 }
 function readCronExpression(value) {
     if (typeof value !== 'string' || value.trim() === '') {
-        throw new Error('cron schedule expression must not be empty');
+        throw new InvalidScheduleError('cron schedule expression must not be empty');
     }
     return value;
 }
@@ -441,7 +482,16 @@ function readCronTimezone(value) {
     if (value === undefined)
         return undefined;
     if (typeof value !== 'string' || value.trim() === '') {
-        throw new Error('cron schedule timezone must not be empty');
+        throw new InvalidScheduleError('cron schedule timezone must not be empty');
+    }
+    try {
+        Intl.DateTimeFormat('en-US', { timeZone: value });
+    }
+    catch (error) {
+        if (error instanceof RangeError) {
+            throw new InvalidScheduleError('cron schedule timezone is invalid');
+        }
+        throw error;
     }
     return value;
 }
@@ -449,7 +499,7 @@ function readCronMaxRuns(value) {
     if (value === undefined)
         return undefined;
     if (typeof value !== 'number' || !Number.isSafeInteger(value) || value <= 0) {
-        throw new Error('cron schedule maxRuns must be a positive integer');
+        throw new InvalidScheduleError('cron schedule maxRuns must be a positive integer');
     }
     return value;
 }

@@ -3,7 +3,8 @@
  * `access-control.yaml`; allow rules and mention policy must be preserved
  * byte-compatibly (proposal §8).
  */
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import { mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import yaml from 'js-yaml';
 import { imLogger } from '@mavis/shared/local-runtime-logging/im-logger';
@@ -49,8 +50,10 @@ export class LocalAccessControlStore {
     nowMs;
     options;
     loaded = false;
-    loadPromise;
+    loadedSignature;
     policies = new Map();
+    /** Serializes every load/save, so a reload never reads a file a save is writing. */
+    tail = Promise.resolve();
     logger;
     constructor(dataDir, nowMs, options = {}) {
         this.dataDir = dataDir;
@@ -78,6 +81,17 @@ export class LocalAccessControlStore {
         return clonePolicy(stored ?? defaultAccessControl());
     }
     /**
+     * True when `${platform}:${clientName}` has an explicit policy entry stored
+     * in memory / on disk (including `{ allowedUsers: [] }`), false only when no
+     * policy entry has ever been written for that key.
+     */
+    async hasExplicitPolicy(platform, clientName) {
+        if (!isValidKey(platform, clientName))
+            return false;
+        await this.load();
+        return this.policies.has(buildAccessControlKey(platform, clientName));
+    }
+    /**
      * Upsert the policy. Empty `clientName` is rejected (no-op) to avoid
      * a silent global key. Unknown platforms are also rejected so a typo
      * (`Telegarm`) does not end up persisted under a misspelled key.
@@ -86,23 +100,27 @@ export class LocalAccessControlStore {
         if (!isValidKey(platform, clientName)) {
             throw new Error(`Invalid access-control key: ${platform}:${clientName}`);
         }
-        await this.load();
-        const key = buildAccessControlKey(platform, clientName);
-        const base = this.policies.get(key) ?? defaultAccessControl();
-        const next = normalizePolicy({ ...base, ...patch });
-        this.policies.set(key, next);
-        await this.save();
-        return clonePolicy(next);
+        return this.serialize(async () => {
+            await this.refresh();
+            const key = buildAccessControlKey(platform, clientName);
+            const base = this.policies.get(key) ?? defaultAccessControl();
+            const next = normalizePolicy({ ...base, ...patch });
+            this.policies.set(key, next);
+            await this.save();
+            return clonePolicy(next);
+        });
     }
     async delete(platform, clientName) {
         if (!isValidKey(platform, clientName))
             return false;
-        await this.load();
-        const key = buildAccessControlKey(platform, clientName);
-        const deleted = this.policies.delete(key);
-        if (deleted)
-            await this.save();
-        return deleted;
+        return this.serialize(async () => {
+            await this.refresh();
+            const key = buildAccessControlKey(platform, clientName);
+            const deleted = this.policies.delete(key);
+            if (deleted)
+                await this.save();
+            return deleted;
+        });
     }
     async list() {
         await this.load();
@@ -124,14 +142,16 @@ export class LocalAccessControlStore {
     async ensureDefaultPolicy(platform, clientName) {
         if (!isValidKey(platform, clientName))
             return false;
-        await this.load();
-        const key = buildAccessControlKey(platform, clientName);
-        if (this.policies.has(key))
-            return false;
-        const policy = defaultAccessControl();
-        this.policies.set(key, policy);
-        await this.save();
-        return true;
+        return this.serialize(async () => {
+            await this.refresh();
+            const key = buildAccessControlKey(platform, clientName);
+            if (this.policies.has(key))
+                return false;
+            const policy = defaultAccessControl();
+            this.policies.set(key, policy);
+            await this.save();
+            return true;
+        });
     }
     /**
      * Run the five gates against `ctx` + the owner resolver. Pure apart
@@ -151,7 +171,7 @@ export class LocalAccessControlStore {
         const ownerSenderId = resolveOwnerSenderId
             ? await Promise.resolve(resolveOwnerSenderId(ctx.clientName))
             : undefined;
-        const result = evaluatePolicy(policy, ctx, ownerSenderId);
+        const result = evaluatePolicy(policy, ctx, ownerSenderId, input.skipMentionPolicy ? { skipMentionPolicy: true } : undefined);
         this.logDecision({ decision: result.decision, policy, ctx, result, ownerSenderId });
         return result;
     }
@@ -207,50 +227,90 @@ export class LocalAccessControlStore {
                 : {}),
         });
     }
+    /**
+     * Re-read the file whenever its on-disk fingerprint changed, so an operator
+     * editing `access-control.yaml` takes effect without a restart. An unchanged
+     * fingerprint costs one `stat` and no parsing.
+     */
     async load() {
-        if (this.loaded)
-            return;
-        if (this.loadPromise)
-            return this.loadPromise;
-        this.loadPromise = this.loadOnce();
+        await this.serialize(() => this.refresh());
+    }
+    /** Run `task` after every earlier load/save settled. */
+    async serialize(task) {
+        const previous = this.tail;
+        let release;
+        this.tail = new Promise((resolve) => {
+            release = resolve;
+        });
+        await previous;
         try {
-            await this.loadPromise;
-            this.loaded = true;
+            return await task();
         }
         finally {
-            this.loadPromise = undefined;
+            release();
         }
     }
-    async loadOnce() {
+    /** Stat, then re-read only when the fingerprint moved. The caller holds the queue. */
+    async refresh() {
+        const signature = await readFileSignature(this.filePath);
+        if (this.loaded && signature === this.loadedSignature)
+            return;
+        await this.reload(signature);
+        this.loaded = true;
+    }
+    /**
+     * Re-read the file into a fresh map. `signature` is the fingerprint taken
+     * BEFORE the read, so a write that lands while we read is not swallowed: the
+     * next `refresh()` sees a different fingerprint and reads again.
+     *
+     * A missing file is the documented empty store. Any other read failure, or a
+     * YAML that does not parse, keeps the last good policies and warns — an
+     * operator's half-typed edit must not silently close every group. The bad
+     * fingerprint is remembered so `get()` / `evaluate()` do not re-parse it on
+     * every call; the next change to the file reloads.
+     */
+    async reload(signature) {
         let raw;
         try {
             raw = await readFile(this.filePath, 'utf8');
         }
-        catch {
-            // v1 semantics: any read failure (ENOENT included) starts an empty store.
+        catch (err) {
+            if (err.code === 'ENOENT') {
+                this.policies.clear();
+            }
+            else {
+                this.logger.logWarn(`${ACCESS_CONTROL_LOG_TAG} reload read failed; keeping last policies`, {
+                    error: err instanceof Error ? err.message : String(err),
+                });
+            }
+            this.loadedSignature = signature;
             return;
         }
+        let next;
         try {
-            const parsed = yaml.load(raw);
-            const accessControl = parsed?.accessControl;
-            if (!accessControl || typeof accessControl !== 'object')
-                return;
-            for (const [key, value] of Object.entries(accessControl)) {
-                if (!value || typeof value !== 'object')
-                    continue;
-                // Persisted rows may be partial/legacy shapes; normalizePolicy accepts
-                // the raw record and fills defaults, so no cast through unknown.
-                const policy = normalizePolicy(value);
-                const split = parseAccessControlKey(key);
-                if (!split)
-                    continue;
-                this.policies.set(buildAccessControlKey(split.platform, split.clientName), policy);
-            }
+            next = parsePolicyFile(raw);
         }
-        catch {
-            // Corrupt YAML — start empty. The next `save()` will rewrite the file.
+        catch (err) {
+            this.logger.logWarn(`${ACCESS_CONTROL_LOG_TAG} reload parse failed; keeping last policies`, {
+                error: err instanceof Error ? err.message : String(err),
+            });
+            this.loadedSignature = signature;
+            return;
         }
+        // A fresh map, so a key deleted on disk really disappears instead of
+        // lingering from the previous read.
+        this.policies.clear();
+        for (const [key, policy] of next)
+            this.policies.set(key, policy);
+        this.loadedSignature = signature;
     }
+    /**
+     * Rewrite the whole file. The caller holds the queue.
+     *
+     * Written to a unique temp file in the same directory and renamed over the
+     * target, so a reader never sees a half-written file and a crash mid-write
+     * cannot truncate the policies on disk.
+     */
     async save() {
         const payload = {
             schemaVersion: 1,
@@ -258,11 +318,66 @@ export class LocalAccessControlStore {
                 .sort(([left], [right]) => left.localeCompare(right))
                 .map(([key, policy]) => [key, policy])),
         };
-        await mkdir(dirname(this.filePath), { recursive: true });
-        await writeFile(this.filePath, yaml.dump(payload, { lineWidth: 120, noRefs: true }), 'utf8');
+        const dir = dirname(this.filePath);
+        await mkdir(dir, { recursive: true });
+        const tempPath = join(dir, `.access-control.${process.pid}.${randomUUID()}.tmp`);
+        let writtenSignature;
+        try {
+            await writeFile(tempPath, yaml.dump(payload, { lineWidth: 120, noRefs: true }), 'utf8');
+            // The fingerprint of what we wrote, taken before the rename: an external
+            // edit that lands around the rename then still shows up as a change.
+            writtenSignature = await readFileSignature(tempPath);
+            await rename(tempPath, this.filePath);
+        }
+        catch (err) {
+            try {
+                await rm(tempPath, { force: true });
+            }
+            catch {
+                // The temp file may never have existed; the original error wins.
+            }
+            throw err;
+        }
+        this.loadedSignature = writtenSignature;
+        this.loaded = true;
     }
     get filePath() {
         return join(this.dataDir(), 'access-control.yaml');
+    }
+}
+/** Every policy entry in the file; a YAML that does not parse throws. */
+function parsePolicyFile(raw) {
+    const next = new Map();
+    const parsed = yaml.load(raw);
+    const accessControl = parsed?.accessControl;
+    if (!accessControl || typeof accessControl !== 'object')
+        return next;
+    for (const [key, value] of Object.entries(accessControl)) {
+        if (!value || typeof value !== 'object')
+            continue;
+        const split = parseAccessControlKey(key);
+        if (!split)
+            continue;
+        // Persisted rows may be partial/legacy shapes; normalizePolicy accepts the
+        // raw record and fills defaults.
+        next.set(buildAccessControlKey(split.platform, split.clientName), normalizePolicy(value));
+    }
+    return next;
+}
+/**
+ * A fingerprint of the file on disk. Nanosecond mtime/ctime plus size, so two
+ * writes inside the same millisecond are still told apart; `'missing'` when the
+ * file is not there.
+ */
+async function readFileSignature(filePath) {
+    try {
+        const info = await stat(filePath, { bigint: true });
+        const mtime = info.mtimeNs ?? info.mtimeMs;
+        const ctime = info.ctimeNs ?? info.ctimeMs;
+        return `${mtime}:${ctime}:${info.size}`;
+    }
+    catch {
+        return 'missing';
     }
 }
 const isValidKey = isValidAccessControlKey;

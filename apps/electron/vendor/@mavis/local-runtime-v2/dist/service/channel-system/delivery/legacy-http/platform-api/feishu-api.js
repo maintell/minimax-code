@@ -14,8 +14,15 @@ import { clearOwnerAllConventions } from '../../../binding/storage/owner-store.j
 import { feishuClientId, readFeishuAgentName, } from '../../../transport/feishu/feishu-store.js';
 import { isFeishuUrlVerification, parseLocalFeishuEvent, readFeishuVerificationToken, } from '../../../transport/feishu/feishu-events.js';
 import { isUsableFeishuBinding } from '../../../transport/feishu/feishu-adapter-utils.js';
+import { createFeishuMediaCaptionPairing, } from '../../../transport/feishu/feishu-inbound-attachments.js';
 import { LocalFeishuChannelClient, } from '../../../transport/feishu/outbound/feishu-outbound-client.js';
 import { json, readFirstString, readJsonBody } from '../http-helpers.js';
+/**
+ * Stable refusal code: one Feishu app is one bot, and a bot cannot serve two
+ * Agents at the same time. Mirrored in the 409 body and passed to non-HTTP
+ * callers (the onboarding flow) through {@link FeishuBindFailure}.
+ */
+const FEISHU_APP_ALREADY_BOUND = 'FEISHU_APP_ALREADY_BOUND';
 export class LocalFeishuChannelApi {
     store;
     runner;
@@ -29,7 +36,11 @@ export class LocalFeishuChannelApi {
     botNameResolver;
     onUnbind;
     wsStatusProvider;
+    wsTransportGate;
     pendingReactionStore;
+    taskExtraReminderFor;
+    /** Webhook file + caption pairing; one per Api, like the WS dispatcher's. */
+    captions;
     constructor(input) {
         this.store = input.store;
         this.runner = input.runner;
@@ -43,7 +54,10 @@ export class LocalFeishuChannelApi {
         this.botNameResolver = input.botNameResolver;
         this.onUnbind = input.onUnbind;
         this.wsStatusProvider = input.wsStatusProvider;
+        this.wsTransportGate = input.wsTransportGate;
         this.pendingReactionStore = input.pendingReactionStore;
+        this.taskExtraReminderFor = input.taskExtraReminderFor;
+        this.captions = createFeishuMediaCaptionPairing(input.mediaCaptionWindowMs);
     }
     registerClient(record, senderOptions = {}) {
         if (!isUsableFeishuBinding(record))
@@ -59,6 +73,7 @@ export class LocalFeishuChannelApi {
             ...(this.onQuestionnaireRendered
                 ? { onQuestionnaireRendered: this.onQuestionnaireRendered }
                 : {}),
+            resolvePatchReminderEnabled: () => this.taskExtraReminderFor?.(feishuClientId(agentName)),
             clientName: feishuClientId(agentName),
         });
         this.runner.clients.registerExact(client);
@@ -70,6 +85,17 @@ export class LocalFeishuChannelApi {
             clients[record.clientId] = serializeFeishuBinding(resolved, this.resolveWsStatus(resolved));
         }
         return clients;
+    }
+    /**
+     * Runtime half of the Connection-list transport gate (the per-record half
+     * is `feishuBindingTransport`): false while this process starts no long
+     * connection, so no binding may report live WS state. Without a gate from
+     * the composition nothing says a long connection runs here → false, like
+     * a WeChat / Telegram Api without its status provider. Reads flags only —
+     * never an adapter.
+     */
+    runsWsTransport() {
+        return this.wsTransportGate?.() ?? false;
     }
     /**
      * Resolve the live WS transport status for a binding. Non-websocket
@@ -128,7 +154,9 @@ export class LocalFeishuChannelApi {
             ...serializeFeishuBinding(bound.record, this.resolveWsStatus(bound.record)),
         });
     }
-    async bindBody(body) {
+    async bindBody(body, 
+    // Internal only: supplied by the completed app-registration flow, never from bind JSON.
+    registrationCreatorOpenId) {
         const agentName = readFeishuAgentName(body, this.defaultAgentName);
         const appId = readFirstString(body, ['appId', 'app_id']);
         const appSecret = readFirstString(body, ['appSecret', 'app_secret']);
@@ -148,6 +176,29 @@ export class LocalFeishuChannelApi {
         if (requestedMode && requestedMode !== 'webhook' && requestedMode !== 'websocket') {
             return invalidBindMode('feishu');
         }
+        const duplicate = await this.findDuplicateAppBinding(agentName, appId);
+        if (duplicate) {
+            const boundAgentName = duplicate.agentName;
+            logger.warn({
+                agentName,
+                boundAgentName,
+                platform: 'feishu',
+                code: FEISHU_APP_ALREADY_BOUND,
+            }, 'Feishu bind rejected: app already bound to another Agent');
+            return {
+                errorCode: FEISHU_APP_ALREADY_BOUND,
+                boundAgentName,
+                error: json({
+                    ok: false,
+                    error: 'This Feishu bot is already bound to another Agent. Unbind it there before binding it here.',
+                    code: FEISHU_APP_ALREADY_BOUND,
+                    boundAgentName,
+                    platform: 'feishu',
+                    clientId: feishuClientId(agentName),
+                    localRuntime: true,
+                }, { status: 409 }),
+            };
+        }
         const record = await this.store.bind({
             agentName,
             appId,
@@ -165,7 +216,13 @@ export class LocalFeishuChannelApi {
             ]),
             botName: readFirstString(body, ['botName', 'bot_name']),
             mode: requestedMode === 'webhook' ? 'webhook' : 'websocket',
+            registrationCreatorOpenId,
         });
+        // The binding is the only place an owner can be established: without one
+        // every inbound from this client is denied.
+        await this.claimOwner(record.clientId, registrationCreatorOpenId?.startsWith('ou_')
+            ? registrationCreatorOpenId
+            : readFirstString(body, ['ownerOpenId', 'owner_open_id']));
         // Plan §5.2: bind no longer starts its own transport unconditionally. A
         // staged / non-winner record (primary-family loser, or a candidate the
         // reconciler left disabled) must reach neither registry nor the WS start.
@@ -176,6 +233,62 @@ export class LocalFeishuChannelApi {
         this.registerClient(record);
         await this.onBindingChanged?.(record);
         return { record };
+    }
+    /**
+     * Record `ownerOpenId` as the channel owner of `clientName`. Returns false
+     * when there is no owner store or the id is not a Feishu `open_id`, in which
+     * case the client stays unclaimed and inbound fails closed.
+     */
+    async claimOwner(clientName, ownerOpenId) {
+        if (!this.ownerStore || !ownerOpenId?.startsWith('ou_')) {
+            logger.info({ scope: 'channel.owner', op: 'feishu_bind_owner', clientName, recorded: false }, 'Feishu bind recorded no channel owner; inbound stays denied until one is bound');
+            return false;
+        }
+        await this.ownerStore.setOwner(clientName, ownerOpenId, { source: 'feishu_registration' });
+        logger.info({ scope: 'channel.owner', op: 'feishu_bind_owner', clientName, recorded: true }, 'Feishu bind recorded the channel owner');
+        return true;
+    }
+    /**
+     * The stored record that already owns `appId` for a different Agent, or
+     * undefined when this bind may proceed.
+     *
+     * One Feishu app is one bot and a bot cannot serve two Agents, so a second
+     * Agent is refused before anything is persisted or started. Allowed:
+     *   - the same Agent re-binding its own appId (e.g. rotating the secret);
+     *   - the primary Agent family, which deliberately shares one credential
+     *     across its members (`cloneBindingForAgent`; only one stays enabled).
+     */
+    async findDuplicateAppBinding(agentName, appId) {
+        const normalizedAppId = appId.trim();
+        if (!normalizedAppId)
+            return undefined;
+        const requester = agentName.trim();
+        const clientId = feishuClientId(agentName);
+        const sameApp = (await this.store.list()).filter((record) => record.appId.trim() === normalizedAppId &&
+            record.clientId !== clientId &&
+            record.agentName.trim() !== requester);
+        if (sameApp.length === 0)
+            return undefined;
+        const requesterIsFamily = await this.isPrimaryFamilyMember(requester);
+        for (const record of sameApp) {
+            if (requesterIsFamily && (await this.isPrimaryFamilyMember(record.agentName)))
+                continue;
+            return record;
+        }
+        return undefined;
+    }
+    /**
+     * Read-only primary-family membership probe. The `unbind` kind never
+     * rejects, so a manual reserved-name conflict cannot turn this pre-bind
+     * check into a failed request; an unresolvable family simply is not one.
+     */
+    async isPrimaryFamilyMember(agentName) {
+        try {
+            return await this.store.isPrimaryFamilyAgent(agentName, 'unbind');
+        }
+        catch {
+            return false;
+        }
     }
     async unbind(request) {
         const body = await readJsonBody(request);
@@ -208,23 +321,25 @@ export class LocalFeishuChannelApi {
     }
     async handleEvent(request, dispatch, requireBinding = false) {
         const body = await readJsonBody(request);
+        const binding = requireBinding ? await this.authenticateBinding(body) : undefined;
+        if (binding instanceof Response)
+            return binding;
         if (isFeishuUrlVerification(body)) {
-            const gate = requireBinding ? await this.assertBinding(body) : undefined;
-            if (gate)
-                return gate;
             return json({ challenge: body.challenge, localRuntime: true });
-        }
-        if (requireBinding) {
-            const gate = await this.assertBinding(body);
-            if (gate)
-                return gate;
         }
         const envelope = parseLocalFeishuEvent(body, this.defaultAgentName);
         if ('error' in envelope)
             return wireValidationResponse(envelope.error);
+        if (binding)
+            envelope.ctx.clientName = binding.clientId;
         if (!dispatch)
             return json({ ok: true, envelope, localRuntime: true });
-        return this.dispatchEvent(envelope);
+        // A file shared with a comment arrives as two events; the caption joins the
+        // file's dispatch instead of starting a Turn of its own (same as WS).
+        if (this.captions.absorbCaption(envelope)) {
+            return json({ ok: true, captionMerged: true, localRuntime: true });
+        }
+        return this.dispatchEvent(await this.captions.awaitCaption(envelope));
     }
     /**
      * Dispatch tail: resolve attachment refs to local files (best-effort — a
@@ -275,7 +390,7 @@ export class LocalFeishuChannelApi {
             return undefined;
         }
     }
-    async assertBinding(body) {
+    async authenticateBinding(body) {
         const agentName = readFeishuAgentName(body, this.defaultAgentName);
         const record = await this.store.get(agentName);
         if (!record?.enabled || !record.appId || !record.appSecret) {
@@ -299,7 +414,13 @@ export class LocalFeishuChannelApi {
                 localRuntime: true,
             }, { status: 401 });
         }
-        return undefined;
+        if (['clientName', 'clientId', 'client_id'].some((key) => {
+            const requested = readFirstString(body, [key]);
+            return requested !== undefined && requested !== record.clientId;
+        })) {
+            return json({ ok: false, code: 'FEISHU_CLIENT_MISMATCH' }, { status: 403 });
+        }
+        return record;
     }
 }
 /** Shared shape for every attachment outcome (marker, success, failure). */
@@ -351,7 +472,10 @@ async function resolveOneFeishuAttachment(ref, envelope, sessionId, downloader) 
     }
 }
 function serializeFeishuBinding(record, 
-/** Optional live WS transport status (additive `wsStatus` / `wsLastError`). */
+/**
+ * Optional live WS transport status (additive `wsStatus` / `wsLastError`
+ * plus the safe `wsLastError*` summary fields).
+ */
 wsStatus) {
     return {
         ok: true,
@@ -373,10 +497,31 @@ wsStatus) {
             ? {
                 wsStatus: wsStatus.status,
                 ...(wsStatus.lastError ? { wsLastError: wsStatus.lastError } : {}),
+                ...serializeWsLastErrorSummary(wsStatus),
             }
             : {}),
         createdAt: record.createdAt,
         updatedAt: record.updatedAt,
+    };
+}
+/**
+ * Additive safe summary of the live WS error. Unlike `wsLastError` (raw SDK
+ * text, kept as-is), these hold only a fixed category enum, integers and
+ * whitelisted errno tokens, so a client can render them without echoing
+ * SDK text. Each field is omitted when unknown.
+ */
+function serializeWsLastErrorSummary(wsStatus) {
+    return {
+        ...(wsStatus.lastErrorCategory ? { wsLastErrorCategory: wsStatus.lastErrorCategory } : {}),
+        ...(wsStatus.lastErrorCode !== undefined ? { wsLastErrorCode: wsStatus.lastErrorCode } : {}),
+        ...(wsStatus.lastErrorCodeName ? { wsLastErrorCodeName: wsStatus.lastErrorCodeName } : {}),
+        ...(wsStatus.lastErrorHttpStatus !== undefined
+            ? { wsLastErrorHttpStatus: wsStatus.lastErrorHttpStatus }
+            : {}),
+        ...(wsStatus.lastErrorErrno ? { wsLastErrorErrno: wsStatus.lastErrorErrno } : {}),
+        ...(wsStatus.lastErrorRetryCount !== undefined
+            ? { wsLastErrorRetryCount: wsStatus.lastErrorRetryCount }
+            : {}),
     };
 }
 /** Maps the v2 structured wire error back to the exact v1 400 JSON shape. */

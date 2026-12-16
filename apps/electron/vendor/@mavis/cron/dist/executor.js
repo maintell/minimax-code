@@ -134,7 +134,6 @@ export class CronExecutor {
                 sessionId = sid;
             }
             else {
-                // mode === 'new'
                 const newResult = await agentService.newSession(backgroundCtx(), state.agentName, undefined, // workspaceDir
                 undefined, // parentSessionId
                 undefined, // title
@@ -223,7 +222,6 @@ export class CronExecutor {
                 state.lastResult = 'skipped';
                 return { executed: false, reason: 'enqueued', sessionId, queuedSend };
             }
-            // Send message
             logger.info(ctx, `[cron] Executing task: agent=${state.agentName} cron=${state.cronName} sessionId=${sessionId}`);
             this.eventBus?.emit('cron.triggered', 'cron-executor', {
                 agentName: state.agentName,

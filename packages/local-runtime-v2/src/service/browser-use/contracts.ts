@@ -3,14 +3,50 @@ import type { RuntimeTool } from '@mavis/agent-core/tools';
 import type { AgentExtension } from '@mavis/agent-runtime';
 import type { LocalBrowserAdapter, LocalBrowserToolExposure } from '@mavis/agent-tools/desktop';
 
-interface BrowserUseConfigSnapshot {
+import type { BrowserUseMetricsClient } from './browser-use-metrics.js';
+
+export const OFFICIAL_BROWSER_USE_PLUGIN_NAME = 'browser-use';
+
+export function isOfficialBrowserUseHostBinding(
+  pluginName: string,
+  capability: { readonly id: string; readonly version: number },
+): boolean {
+  return (
+    pluginName.trim().normalize('NFKC').toLocaleLowerCase('en-US') ===
+      OFFICIAL_BROWSER_USE_PLUGIN_NAME &&
+    capability.id === 'browser.use' &&
+    capability.version === 1
+  );
+}
+
+export interface BrowserUseConfigSnapshot {
   readonly filePanelBrowserEnabled?: boolean;
   readonly browserUseToolingEnabled?: boolean;
+  /** False: a Browser call inside run_code gets no automatic post-action screenshot. */
+  readonly ptcPostActionScreenshot?: boolean;
+  /** `browser.compactInspect` (on by default): compact page reads, short Browser description and Skill. */
+  readonly compactInspect?: boolean;
+}
+
+/** One tab of this chat's Browser as the turn starts (ambient state for the model). */
+export interface InAppBrowserTabState {
+  readonly tabId: number;
+  readonly title?: string;
+  readonly url?: string;
+  readonly owner?: 'user' | 'agent';
+  readonly retention?: 'temporary' | 'carryover' | 'deliverable';
+  readonly surfaceKind?: 'web' | 'miniapp';
+  readonly visible?: boolean;
+  readonly asleep?: boolean;
 }
 
 export interface InAppBrowserSurfaceState {
   readonly visible: boolean;
   readonly selectedTab: boolean;
+  /** This chat's Browser tabs, when the desktop shell reported them. */
+  readonly tabs?: readonly InAppBrowserTabState[];
+  /** Tabs left out of `tabs` because the session has more than the turn context lists. */
+  readonly tabsOmitted?: number;
 }
 
 export interface InAppBrowserReminderState extends InAppBrowserSurfaceState {
@@ -29,22 +65,12 @@ export interface BrowserTurnContextCapability {
   clearSession(sessionId: string): void;
 }
 
-interface BrowserScreenshotVisualBudget {
-  readonly maxBytes: number;
-  readonly maxEdgePx: number;
+/** `requestMedia.image`, the limits every image entering the conversation is encoded to. */
+export interface BrowserScreenshotImageEncoding {
+  readonly maxWidth: number;
+  readonly maxHeight: number;
+  readonly maxBase64Bytes: number;
 }
-
-interface BrowserCompressedScreenshot {
-  readonly dataUrl: string;
-  readonly width: number;
-  readonly height: number;
-}
-
-type BrowserScreenshotCompressionPort = (input: {
-  readonly bytes: Uint8Array;
-  readonly fileName: string;
-  readonly budget: BrowserScreenshotVisualBudget;
-}) => BrowserCompressedScreenshot | undefined;
 
 interface BrowserGeneratedScreenshotAsset {
   readonly assetId: string;
@@ -69,10 +95,12 @@ export interface BrowserUseServiceOptions {
   readonly adapter?: LocalBrowserAdapter;
   readonly toolExposure?: LocalBrowserToolExposure;
   readonly readConfig: () => BrowserUseConfigSnapshot;
-  readonly compressScreenshot: BrowserScreenshotCompressionPort;
+  readonly getImageEncoding: () => BrowserScreenshotImageEncoding;
   readonly registerGeneratedAsset: BrowserGeneratedAssetRegistrar;
   /** Desktop is Plugin-managed; CLI/TUI retain explicit config enablement. */
   readonly activationMode: 'desktop-plugin' | 'explicit-config';
+  /** Host MetricsClient for the online Browser metrics (browser-use-metrics.ts). */
+  readonly metrics?: BrowserUseMetricsClient;
 }
 
 export interface BrowserUseBoundSkill {
@@ -80,6 +108,8 @@ export interface BrowserUseBoundSkill {
   readonly content?: string;
   readonly location?: string;
   readonly sourceKind?: string;
+  /** True when the bound Skill belongs to an OFFICIAL Browser Use Plugin. */
+  readonly official?: boolean;
 }
 
 /** Package-owned standalone Skill used only by explicit CLI/TUI Browser mode. */
@@ -97,7 +127,17 @@ export interface BrowserUseTurnCapabilityInput {
   readonly workspaceRoot: string;
   readonly baseTools: readonly RuntimeTool[];
   readonly allowedExtensionSkillNames?: readonly string[];
+  /**
+   * PTC is on for this Turn (`isPtcTurnEnabled`, the same decision as the
+   * system prompt and the tool catalog). With a provider that runs page
+   * operations, run_script becomes a Browser program.
+   */
+  readonly ptc?: boolean;
   readonly desktopCapabilities?: {
+    readonly plugins?: readonly {
+      readonly name: string;
+      readonly source: string;
+    }[];
     readonly hostBindings?: readonly {
       readonly pluginName: string;
       readonly hostCapability: { readonly id: string; readonly version: number };

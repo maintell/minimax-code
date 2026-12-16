@@ -2,19 +2,14 @@
  * Migration copy (MR1) of v1 `channels/im-connection-store-data.ts`.
  */
 import { randomUUID } from 'node:crypto';
-import { asRecord, invalidImStorage, isChannel, normalizeConversation, numberValue, optionalString, readConversationEntityMap, } from './im-connection-store-data-codec.js';
+import { asRecord, invalidImStorage, isChannel, normalizeConversation, numberValue, optionalString, readConversationEntityMap, readImEntityMap, writeImEntityMap, } from './im-connection-store-data-codec.js';
 import { LocalImConnectionError, } from '../im-connection-types.js';
 export { invalidImStorage, readBindingData, writeBindingData, } from './im-connection-store-data-codec.js';
 export function legacyImMigrationProfile(agentName, channel) {
     return `${agentName}\u0000${channel}`;
 }
 export function readLegacyImMigrationTombstones(document, nowMs) {
-    const raw = document.legacyImMigrationTombstones;
-    if (raw === undefined)
-        return new Map();
-    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-        throw invalidImStorage('legacyImMigrationTombstones');
-    }
+    const raw = readImEntityMap(document, 'legacyImMigrationTombstones');
     const tombstones = new Map();
     for (const [key, value] of Object.entries(raw)) {
         const record = asRecord(value);
@@ -32,11 +27,7 @@ export function readLegacyImMigrationTombstones(document, nowMs) {
     return tombstones;
 }
 export function writeLegacyImMigrationTombstones(document, tombstones) {
-    if (tombstones.size === 0) {
-        delete document.legacyImMigrationTombstones;
-        return;
-    }
-    document.legacyImMigrationTombstones = Object.fromEntries([...tombstones.values()]
+    writeImEntityMap(document, 'legacyImMigrationTombstones', Object.fromEntries([...tombstones.values()]
         .sort((left, right) => legacyImMigrationProfile(left.agentName, left.channel).localeCompare(legacyImMigrationProfile(right.agentName, right.channel)))
         .map((tombstone) => [
         legacyImMigrationProfile(tombstone.agentName, tombstone.channel),
@@ -45,7 +36,7 @@ export function writeLegacyImMigrationTombstones(document, tombstones) {
             channel: tombstone.channel,
             createdAt: tombstone.createdAt,
         },
-    ]));
+    ])));
 }
 /**
  * Reads exactly one retained legacy Conversation for the one-time Binding

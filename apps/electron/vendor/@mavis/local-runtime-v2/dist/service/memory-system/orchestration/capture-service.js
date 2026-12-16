@@ -1,5 +1,7 @@
 import { createHash } from 'node:crypto';
 import { countTokens } from 'gpt-tokenizer/encoding/o200k_base';
+import { estimateCaptureTokens } from '../contracts/token-estimate.js';
+import { isCompatibleLegacyArtifactContract } from '../policies/artifact-contract.js';
 import { computeOutputDigest, renderSessionMirror, validateDocumentEnvelope, } from './session-doc.js';
 export class MemoryCaptureService {
     deps;
@@ -52,17 +54,14 @@ export class MemoryCaptureService {
      * 模型抽取 + 信封校验(§5.5)：字节上限与小节骨架；内部结构由 prompt 承担。
      * 遗忘规则注入 prompt，防止已删内容再生(§2.4/§5.8)。合法空结果返回 content undefined。
      */
-    async generateDocument(contractId, snapshot, forgetRules, maxDocBytes) {
+    async generateDocument(input) {
         const modelResult = await this.deps.model.capture({
-            contractId,
-            snapshot,
-            forgetRules,
-            maxDocBytes,
+            ...input,
             signal: new AbortController().signal,
         });
         if (modelResult.status !== 'ok')
             return mapModelFailure(modelResult);
-        const envelope = validateDocumentEnvelope(modelResult.output.document, maxDocBytes);
+        const envelope = validateDocumentEnvelope(modelResult.output.document, input.maxDocBytes);
         if (envelope.status === 'invalid') {
             return { status: 'deferred', reason: 'model-invalid-output' };
         }
@@ -80,14 +79,18 @@ export class MemoryCaptureService {
         if (existingState?.exclusionReason)
             return { status: 'ineligible' };
         const contract = await this.deps.model.resolveContract('capture');
-        const sourceDigest = computeSourceDigest(candidate.sessionId, candidate.sourceRevision, contract.contractId);
-        // 未变化短路只看状态水位；镜像缺失由 Reconciler 补物化，不构成重抽理由(§2.3)。
-        if (existingState && existingState.sourceDigest === sourceDigest) {
+        // 镜像缺失由 Reconciler 补物化，不构成重抽理由（§2.3）。
+        if (isCurrentCapture(existingState, candidate, contract.artifactContractId, config.maxSessionDocBytes)) {
             return { status: 'unchanged' };
         }
+        const sourceDigest = computeSourceDigest(candidate.sessionId, candidate.sourceRevision, contract.artifactContractId);
+        // 旧文档与遗忘规则随请求一并发送，先从合同的输入上限里扣除，剩余额度才分给历史。
+        const historyBudget = Math.max(0, contract.maxInputTokens -
+            estimateCaptureTokens(existingState?.content ?? '') -
+            estimateCaptureTokens(existingState?.forgetRules ?? ''));
         const historyResult = await this.deps.source.readHistory({
             sessionId: candidate.sessionId,
-            maxInputTokens: config.maxCaptureInputTokens,
+            maxInputTokens: historyBudget,
         });
         if (historyResult.status !== 'found')
             return mapHistoryFailure(historyResult.status);
@@ -124,7 +127,13 @@ export class MemoryCaptureService {
         if (prepared.status !== 'ready')
             return prepared;
         const { config, ctx, scopeKey, scope, existingState, contract, sourceDigest, snapshot } = prepared;
-        const generated = await this.generateDocument(contract.contractId, snapshot, existingState?.forgetRules, config.maxSessionDocBytes);
+        const generated = await this.generateDocument({
+            contractId: contract.contractId,
+            snapshot,
+            forgetRules: existingState?.forgetRules,
+            previousDocument: existingState?.content,
+            maxDocBytes: config.maxSessionDocBytes,
+        });
         if ('status' in generated)
             return generated;
         const content = generated.content;
@@ -158,7 +167,7 @@ export class MemoryCaptureService {
                 sessionCreatedAtMs: snapshot.sessionCreatedAtMs,
                 sourceRevision: candidate.sourceRevision,
                 sourceDigest,
-                captureContractId: contract.contractId,
+                captureContractId: contract.artifactContractId,
                 outputDigest,
                 content,
                 agentName: ctx.canonicalAgentName,
@@ -189,9 +198,6 @@ export class MemoryCaptureService {
         });
     }
 }
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
 function mapHistoryFailure(status) {
     return status === 'invalid'
         ? { status: 'deferred', reason: 'redaction-failed' }
@@ -205,6 +211,20 @@ function mapModelFailure(result) {
         case 'stale-contract':
             return { status: 'deferred', reason: 'model-unavailable' };
     }
+}
+/** 当前产物合同或兼容的旧合同都可复用；旧合同另查信封，避免接续无效文档。 */
+function isCurrentCapture(state, candidate, artifactContractId, maxDocBytes) {
+    if (!state)
+        return false;
+    if (state.sourceDigest ===
+        computeSourceDigest(candidate.sessionId, candidate.sourceRevision, artifactContractId))
+        return true;
+    if (!state.captureContractId)
+        return false;
+    return (isCompatibleLegacyArtifactContract(state.captureContractId, artifactContractId) &&
+        state.sourceDigest ===
+            computeSourceDigest(candidate.sessionId, candidate.sourceRevision, state.captureContractId) &&
+        validateDocumentEnvelope(state.content ?? '', maxDocBytes).status !== 'invalid');
 }
 function computeSourceDigest(sessionId, sourceRevision, contractId) {
     return createHash('sha256')

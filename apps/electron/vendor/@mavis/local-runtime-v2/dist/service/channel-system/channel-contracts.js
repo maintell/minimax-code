@@ -27,4 +27,23 @@
  * (returns undefined → normal enqueue → LLM), same as retired `/pin`.
  */
 export const LOCAL_CHANNEL_SLASH_COMMANDS = ['new', 'clear', 'stop', 'compact'];
+/** Convert a persisted origin to the transport context for a delayed reply. */
+export function channelContextFromMessageContext(ctx) {
+    return {
+        platform: parseChannelPlatform(ctx.platform),
+        chatType: ctx.chatType,
+        chatId: ctx.chatId,
+        senderId: ctx.senderId,
+        clientName: ctx.clientName,
+        ...(ctx.threadId ? { threadId: ctx.threadId } : {}),
+        ...(ctx.sourceMessageId ? { sourceMessageId: ctx.sourceMessageId } : {}),
+        ...(ctx.contextToken ? { contextToken: ctx.contextToken } : {}),
+        ...(ctx.targetAgentId ? { targetAgentId: ctx.targetAgentId } : {}),
+    };
+}
+function parseChannelPlatform(platform) {
+    if (platform === 'feishu' || platform === 'telegram' || platform === 'wechat' || platform === 'qq')
+        return platform;
+    throw new Error(`Unsupported questionnaire channel platform: ${platform}`);
+}
 //# sourceMappingURL=channel-contracts.js.map

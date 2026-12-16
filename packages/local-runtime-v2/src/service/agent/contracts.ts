@@ -5,6 +5,7 @@ import type {
   AgentCapabilityConfig,
   ResolvedAgentCapabilities,
 } from '@mavis/config';
+import type { AgentCoordinationConfig } from '@mavis/shared/agent-coordination';
 import type { PromptReadScope } from '@mavis/agent-runtime';
 
 import type {
@@ -277,6 +278,32 @@ export type LegacyCustomAgentMaterializationEvent =
       readonly receiptCompleted: boolean;
     };
 
+/**
+ * Result of a repair of a corrupted Builtin source. `skipped` means the file
+ * was valid or missing again when the repair took its lock, so nothing was
+ * archived or written.
+ */
+export type BuiltinCorruptedConfigRepair =
+  | { readonly archiveFile: string }
+  | { readonly skipped: 'now_valid' | 'missing' };
+
+/**
+ * What replaces a corrupted Builtin source. Startup passes the bundled config.
+ * Bunny's use-time repair passes a builder: it receives the model-group values
+ * the corrupted bytes still hold, read under the same lock as the archive, and
+ * returns the bundled config around them.
+ */
+export type BuiltinCorruptedConfigReplacement =
+  | BuiltinCanonicalAgentConfigForWrite
+  | ((
+      kept:
+        | Pick<
+            AgentConfigurationSelection,
+            'model' | 'effort' | 'contextWindow' | 'maxOutputTokens'
+          >
+        | undefined,
+    ) => Promise<BuiltinCanonicalAgentConfigForWrite>);
+
 /** Public Agent persistence port implemented by the V2 storage adapter. */
 export interface AgentStorePort {
   /**
@@ -285,6 +312,8 @@ export interface AgentStorePort {
    * Agent directories can still race for the same display name.
    */
   withDisplayNameLock<T>(operation: () => Promise<T>): Promise<T>;
+  /** Cross-instance/process Custom creation boundary, keyed by the physical Agent directory. */
+  withCreationLock<T>(name: string, operation: () => Promise<T>): Promise<T>;
   /** Startup-only repair for historical rows that use a built-in primary name. */
   normalizePrimaryFamilyRows(): Promise<number>;
   insert(input: AgentStoreInsert): Promise<void>;
@@ -292,7 +321,7 @@ export interface AgentStorePort {
   list(options?: { limit?: number; offset?: number; search?: string }): Promise<AgentStoreMeta[]>;
   update(name: string, fields: AgentStoreUpdate): Promise<boolean>;
   delete(name: string): Promise<boolean>;
-  /** Historical entry point for frozen legacy Roots; return empty when no match exists. */
+  /** 已冻结旧 Root 的历史入口；无匹配时返回空。 */
   getLegacyHistoryNotice?(name: string): Promise<string | undefined>;
   /** Import rollback fence: delete only the Custom incarnation originally created. */
   deleteIfOwnerInstanceId?(name: string, expectedOwnerInstanceId: string): Promise<boolean>;
@@ -345,10 +374,28 @@ export interface AgentStorePort {
     config: Omit<CanonicalAgentConfig, 'diagnostics'>,
   ): Promise<void>;
   getBuiltinCanonicalConfig?(name: string): Promise<CanonicalAgentConfig>;
+  /** Writes only when the file is absent; `already-exists` means nothing was written. */
   writeBuiltinCanonicalConfig?(
     name: string,
     config: BuiltinCanonicalAgentConfigForWrite,
-  ): Promise<void>;
+  ): Promise<'published' | 'already-exists' | void>;
+  /**
+   * Startup-only: replaces a valid Builtin source with `config` when it still
+   * has `expectedRevision`; identical bytes are not rewritten.
+   */
+  rewriteBuiltinCanonicalConfig?(
+    name: string,
+    config: BuiltinCanonicalAgentConfigForWrite,
+    expectedRevision: string,
+  ): Promise<'rewritten' | 'unchanged' | 'conflict'>;
+  /**
+   * Archives a Builtin source that is still corrupted, then rewrites it from
+   * `replacement`: at startup for every Builtin, at use time for Bunny only.
+   */
+  replaceCorruptedBuiltinCanonicalConfig?(
+    name: string,
+    replacement: BuiltinCorruptedConfigReplacement,
+  ): Promise<BuiltinCorruptedConfigRepair>;
   removeBuiltinCanonicalConfig?(name: string): Promise<boolean>;
   materializeLegacyCustomAgent?(
     name: string,
@@ -369,6 +416,25 @@ export interface AgentStorePort {
   close?(): void;
 }
 
+/**
+ * Resolved Agent surface / dispatch switches. Every switch defaults to `true`,
+ * matching the `AgentDetail` wire contract for a field the server omits.
+ */
+export interface AgentSurfaceFlags {
+  /** Listed as an IM binding candidate in the global IM panel. */
+  readonly showInImBinding: boolean;
+  /** Listed on the Agent management page. */
+  readonly showInAgentList: boolean;
+  /** Dispatchable through the task tool (foreground and background). */
+  readonly dispatchable: boolean;
+}
+
+export const DEFAULT_AGENT_SURFACE_FLAGS: AgentSurfaceFlags = Object.freeze({
+  showInImBinding: true,
+  showInAgentList: true,
+  dispatchable: true,
+});
+
 export interface AgentView {
   readonly name: string;
   readonly requestRef: string;
@@ -387,6 +453,12 @@ export interface AgentView {
   readonly createdAtMs: number;
   readonly updatedAtMs: number;
   readonly legacySourceName?: string;
+  /**
+   * Resolved from the Agent's current canonical `agent.md`, so a user edit
+   * applies to the next list without a restart. Absent means true.
+   */
+  readonly showInImBinding?: boolean;
+  readonly showInAgentList?: boolean;
 }
 
 export interface AgentListOptions {
@@ -452,9 +524,27 @@ export interface AgentProfileRequest {
   readonly capabilities?: AgentCapabilityConfig | ResolvedAgentCapabilities;
   readonly memoryEnabled?: boolean;
   readonly cronEnabled?: boolean;
+  /** Local config.yaml `bunny.helperAgents`: Bunny's main conversation may use read-only helpers. */
+  readonly bunnyHelperAgents?: boolean;
+  /** Local config.yaml `bunny.memory.enabled`: Bunny's prompt keeps its memory paragraphs. */
+  readonly bunnyMemory?: boolean;
+  /** Local config.yaml `bunny.verdictGate`: Bunny's prompt keeps its review-dispatch paragraphs. */
+  readonly bunnyVerdictGate?: boolean;
+  /** A local Desktop conversation that renders inline terminal and model actions. */
+  readonly inlineActions?: boolean;
   readonly dataDirToken?: string;
   /** Immutable prompt version captured before this model call starts. */
   readonly promptReadContext?: PromptReadContext | PromptReadScope;
+  /**
+   * The Session runs in PTC mode (`toolCallMode: 'ptc'`). The prompt gets the PTC section when
+   * isPtcTurnEnabled accepts it, exactly as the tool catalog decides from the same Session mode.
+   */
+  readonly ptcRequested?: boolean;
+  /**
+   * `beta.ptcStore`: the PTC section names the `store` / `load` globals only when the
+   * runtime that owns this Host really created a store for them.
+   */
+  readonly ptcStoreRequested?: boolean;
 }
 
 export interface AgentCapabilityCeiling {
@@ -478,9 +568,35 @@ export interface AgentConfigurationSelection {
   readonly tools?: readonly string[];
   readonly disallowedTools?: readonly string[];
   readonly mcpServers?: readonly string[];
+  /**
+   * Agent `skills`: Skills whose full content is preloaded on the Session's
+   * first Turn. Not an allowlist: every ready Skill stays usable.
+   */
   readonly skills?: readonly string[];
-  readonly extensionSkills?: readonly string[];
+  /**
+   * Set only on profiles rendered from a Task snapshot, for diagnostics: its
+   * `selectorVersion`, or `legacy` when it has none. Never persisted.
+   */
+  readonly frozenSelectorVersion?: typeof FROZEN_SELECTOR_VERSION | 'legacy';
 }
+
+/** `capabilities.selectorVersion` of Task snapshots captured with the current selector rules. */
+export const FROZEN_SELECTOR_VERSION = 2 as const;
+
+/**
+ * Frozen `mcpServers` of a version 2 snapshot whose Agent wrote `mcpServers: []`
+ * (no MCP); there an empty list means unrestricted. See README "Desktop Local Agent 定义".
+ */
+export const FROZEN_MCP_SERVERS_NONE = ':none';
+
+/**
+ * Placeholder kept in frozen `tools` when a compatible Plugin Agent named
+ * `mcp__*` tools but alias rebinding left none (its server published no
+ * tools, or a name collides): those tools are unavailable. It names no tool
+ * (runtime MCP names never contain `:`); it only keeps the list read as a
+ * complete list. See README "Desktop Local Agent 定义".
+ */
+export const FROZEN_TOOLS_ALL_SCOPE_MARKER = 'mcp__:none';
 
 /**
  * Durable Task snapshot supplied by Session binding storage. It intentionally
@@ -493,8 +609,22 @@ export interface FrozenAgentExecutionDefinition {
   readonly systemPrompt: string;
   readonly capabilities: Pick<
     AgentConfigurationSelection,
-    'tools' | 'disallowedTools' | 'mcpServers' | 'skills' | 'extensionSkills'
-  >;
+    'tools' | 'disallowedTools' | 'mcpServers'
+  > & {
+    /**
+     * Skills ready at capture, kept only for releases that read them as an
+     * upper bound. Never read back: Agent `skills` no longer limits Skills.
+     */
+    readonly skills?: readonly string[];
+    /** Same as `skills`: an upper bound kept only for older releases. */
+    readonly extensionSkills?: readonly string[];
+    /**
+     * The Agent's `skills` preload list. Absent on snapshots written before
+     * preloading existed: those preload nothing.
+     */
+    readonly preloadSkills?: readonly string[];
+    readonly selectorVersion?: typeof FROZEN_SELECTOR_VERSION;
+  };
 }
 
 export interface AgentExecutionProfile {
@@ -527,6 +657,11 @@ export interface AgentExecutionProfile {
   readonly corePrompt: string;
   readonly surfacePrompt: string;
   readonly capabilityCeiling: AgentCapabilityCeiling;
+  /**
+   * Coordinator capabilities from the bundled built-in definition. Set only
+   * when the executing owner is a trusted built-in; absent means ordinary.
+   */
+  readonly coordination?: AgentCoordinationConfig;
   /** Present for Custom and managed non-primary Builtin canonical files. */
   readonly configSelection?: AgentConfigurationSelection;
   readonly provenance: Readonly<{
@@ -544,4 +679,18 @@ export interface BuiltinAgentDefinition {
   readonly legacyNames: readonly string[];
   readonly identity: AgentStoreIdentity;
   readonly capabilityOverride?: AgentCapabilityConfig;
+  /** Bundled `x-mavis.coordination`; only the built-in catalog can supply it. */
+  readonly coordination?: AgentCoordinationConfig;
+  /**
+   * Bundled `x-mavis` surface / dispatch switches, already resolved against the
+   * built-in code defaults by the catalog. Startup writes them into the
+   * canonical file; the runtime reads that file, never this definition.
+   * Absent means every switch keeps its contract default (true).
+   */
+  readonly surfaceFlags?: AgentSurfaceFlags;
+  /**
+   * The bundled `agent.md` `skills`: Skills preloaded on the first Turn, the
+   * same as for a Custom Agent. Not a Builtin Skill override.
+   */
+  readonly preloadSkills?: readonly string[];
 }

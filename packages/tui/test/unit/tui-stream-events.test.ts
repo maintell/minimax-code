@@ -1,8 +1,16 @@
-import { describe, expect, it } from "vitest";
+import { stripVTControlCharacters } from 'node:util';
+
+import { describe, expect, it } from 'vitest';
 import {
   normalizeTuiMessage,
   projectTuiSessionStreamFrame,
-} from "../../src/runtime/stream-events.js";
+} from '../../src/runtime/stream-events.js';
+import { hydrateTuiHistory } from '../../src/tui/controller/projection/turn-history-projection.js';
+import { TuiTodoProjection } from '../../src/tui/controller/projection/turn-todo-projection.js';
+import { TuiToolProjection } from '../../src/tui/controller/projection/turn-tool-projection.js';
+import { TuiUserProjection } from '../../src/tui/controller/projection/turn-user-projection.js';
+import { TranscriptStore } from '../../src/tui/transcript/store.js';
+import { TranscriptView } from '../../src/tui/transcript/view.js';
 
 describe("Minimax Code stream event projection", () => {
   it("projects generated Session SSE frames without a Runtime-private event contract", () => {
@@ -125,7 +133,168 @@ describe("Minimax Code stream event projection", () => {
     });
   });
 
-  it("decodes generated Session Tool Call payloads while normalizing durable history", () => {
+  // Automation summaries read advisor facts only from this field; before it, the facts sat
+  // unread in the opaque Tool Call output next to the advice text.
+  it('keeps the advisor result facts, without the advice, on an advisor Tool Call', () => {
+    const details = {
+      providerId: 'custom_provider:acme',
+      modelId: 'critic',
+      durationMs: 4200,
+      inputTokens: 18000,
+      outputTokens: 240,
+      outcome: 'advice',
+      omittedMessages: 12,
+    };
+    const toolCall = (name: string, result?: unknown) => ({
+      tool_name: name,
+      tool_call_id: `call-${name}`,
+      tool_call_status: result === undefined ? 1 : 2,
+      ...(result === undefined ? {} : { tool_call_result_data: JSON.stringify(result) }),
+    });
+    const message = normalizeTuiMessage({
+      msg_id: 'message-advisor',
+      role: 'assistant',
+      tool_calls: [
+        toolCall('advisor', { content: [{ type: 'text', text: 'Check the null case.' }], details }),
+        toolCall('read', { details }),
+      ],
+    });
+
+    expect(message.toolCalls?.[0]?.advisor).toEqual(details);
+    expect(message.toolCalls?.[1]).not.toHaveProperty('advisor');
+    expect(
+      normalizeTuiMessage({ role: 'assistant', tool_calls: [toolCall('advisor')] }).toolCalls?.[0],
+    ).not.toHaveProperty('advisor');
+  });
+
+  it('restores the PTC parent of a history Tool Call view from the message rawJson', () => {
+    const historyView = (rawJson: string | undefined) =>
+      normalizeTuiMessage({
+        msgId: 'message-ptc',
+        role: 'assistant',
+        toolCalls: [
+          { toolName: 'run_code', toolCallId: 'run-1', toolCallStatus: 3 },
+          { toolName: 'read', toolCallId: 'read-1', toolCallStatus: 2 },
+          {
+            toolName: 'grep',
+            toolCallId: 'grep-1',
+            toolCallStatus: 2,
+            parentToolCallId: 'run-own',
+          },
+        ],
+        ...(rawJson !== undefined ? { rawJson } : {}),
+      });
+    const rawJson = JSON.stringify({
+      tool_calls: [
+        { tool_name: 'run_code', tool_call_id: 'run-1' },
+        { tool_name: 'read', tool_call_id: 'read-1', parent_tool_call_id: 'run-1' },
+        { tool_name: 'grep', tool_call_id: 'grep-1', parent_tool_call_id: 'run-1' },
+      ],
+    });
+    const parents = (message: ReturnType<typeof normalizeTuiMessage>) =>
+      message.toolCalls?.map((call) => call.parentToolCallId);
+
+    expect(parents(historyView(rawJson))).toEqual([undefined, 'run-1', 'run-own']);
+    for (const missingOrBroken of [undefined, '{"tool_calls": [', '"text"', '{}']) {
+      expect(parents(historyView(missingOrBroken))).toEqual([undefined, undefined, 'run-own']);
+    }
+  });
+
+  it('groups reopened PTC child calls under run_code when only the rawJson has their parent', () => {
+    // CliService history: the Tool Call view has no parent slot, the rawJson does.
+    const message = normalizeTuiMessage({
+      msgId: 'message-1',
+      turnId: 'turn-1',
+      role: 'assistant',
+      toolCalls: [
+        {
+          toolName: 'run_code',
+          toolCallId: 'run-1',
+          toolCallStatus: 3,
+          toolCallArgs: JSON.stringify({ code: 'x', description: 'Scan the repo' }),
+          toolCallError: 'Run interrupted before completion',
+        },
+        {
+          toolName: 'read',
+          toolCallId: 'child-1',
+          toolCallStatus: 2,
+          toolCallArgs: JSON.stringify({ path: 'src/a.ts' }),
+        },
+        {
+          toolName: 'read',
+          toolCallId: 'child-2',
+          toolCallStatus: 1,
+          toolCallArgs: JSON.stringify({ path: 'src/b.ts' }),
+        },
+      ],
+      rawJson: JSON.stringify({
+        tool_calls: [
+          { tool_name: 'run_code', tool_call_id: 'run-1' },
+          { tool_name: 'read', tool_call_id: 'child-1', parent_tool_call_id: 'run-1' },
+          { tool_name: 'read', tool_call_id: 'child-2', parent_tool_call_id: 'run-1' },
+        ],
+      }),
+    });
+    const transcript = new TranscriptStore();
+    hydrateTuiHistory({
+      messages: [message],
+      transcript,
+      toolProjection: new TuiToolProjection(transcript),
+      todoProjection: new TuiTodoProjection(() => undefined),
+      userProjection: new TuiUserProjection(transcript),
+      now: () => 100,
+    });
+
+    expect(transcript.snapshot().map((cell) => cell.parentToolCallId)).toEqual([
+      undefined,
+      'run-1',
+      'run-1',
+    ]);
+    const rendered = stripVTControlCharacters(
+      new TranscriptView(transcript).render(100).join('\n'),
+    );
+    expect(rendered).toContain('Code failed · Scan the repo · 2 calls · 1 interrupted');
+    expect(rendered).toContain('⊘ Reading src/b.ts · interrupted');
+    expect(rendered).not.toContain('Read 2 files');
+  });
+
+  it('keeps subagent execution facts out of reopened history', () => {
+    const fact = (eventType: string, status: string) =>
+      normalizeTuiMessage({
+        msgId: `${eventType}-${status}`,
+        msgType: 3,
+        msgContent: JSON.stringify({
+          eventType,
+          parent_session_id: 'parent',
+          child_session_id: 'child',
+          turn_id: 'child-turn',
+          agent_name: 'worker',
+          status,
+        }),
+      });
+    const transcript = new TranscriptStore();
+    hydrateTuiHistory({
+      messages: [
+        normalizeTuiMessage({ msgId: 'user-1', turnId: 'turn-1', role: 'user', msgContent: 'delegate' }),
+        fact('subagent.execution', 'started'),
+        fact('subagent.execution', 'completed'),
+        fact('subagent.execution.recovery', 'started'),
+        normalizeTuiMessage({ msgId: 'reply-1', turnId: 'turn-1', role: 'assistant', msgContent: 'done' }),
+      ],
+      transcript,
+      toolProjection: new TuiToolProjection(transcript),
+      todoProjection: new TuiTodoProjection(() => undefined),
+      userProjection: new TuiUserProjection(transcript),
+      now: () => 100,
+    });
+
+    const rendered = stripVTControlCharacters(new TranscriptView(transcript).render(100).join('\n'));
+    expect(rendered).toContain('done');
+    expect(rendered).not.toContain('subagent.execution');
+    expect(rendered).not.toContain('child_session_id');
+  });
+
+  it('decodes generated Session Tool Call payloads while normalizing durable history', () => {
     expect(
       normalizeTuiMessage({
         msgId: "message-task",
@@ -155,7 +324,35 @@ describe("Minimax Code stream event projection", () => {
     ]);
   });
 
-  it("preserves ordered message parts instead of rebuilding chronology from flat fields", () => {
+  it('keeps the outer run_code id of PTC child Tool Calls in history and parts', () => {
+    const message = normalizeTuiMessage({
+      msg_id: 'message-ptc',
+      role: 'assistant',
+      tool_calls: [
+        { tool_name: 'run_code', tool_call_id: 'run-1', tool_call_status: 2 },
+        {
+          tool_name: 'read',
+          tool_call_id: 'child-1',
+          parent_tool_call_id: 'run-1',
+          tool_call_status: 1,
+        },
+        { toolName: 'grep', toolCallId: 'child-2', parentToolCallId: 'run-1', toolCallStatus: 2 },
+      ],
+      parts: [{ type: 'toolCall', name: 'read', id: 'child-3', parent_tool_call_id: ' ' }],
+    });
+
+    expect(message.toolCalls?.map((toolCall) => toolCall.parentToolCallId)).toEqual([
+      undefined,
+      'run-1',
+      'run-1',
+    ]);
+    expect(message.parts?.[0]).toMatchObject({ type: 'tool', toolCall: { id: 'child-3' } });
+    expect(message.parts?.[0]?.type === 'tool' && message.parts[0].toolCall).not.toHaveProperty(
+      'parentToolCallId',
+    );
+  });
+
+  it('preserves ordered message parts instead of rebuilding chronology from flat fields', () => {
     expect(
       normalizeTuiMessage({
         msg_id: "message-1",

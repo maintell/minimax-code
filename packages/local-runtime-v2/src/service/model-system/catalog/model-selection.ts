@@ -1,18 +1,37 @@
-import { ThinkingLevel } from '@mavis/protocol';
-import { modelRefForModel, type ManagedModelParameterSnapshot } from '../resolution/model-ref.js';
+import { logger } from '@mavis/shared/local-runtime-logging';
+import { readOptionalString } from '../../../infra/conversation/model-selection.js';
+import { ThinkingLevel, type IModelRef } from '@mavis/protocol';
+import {
+  isThinkingEffortDisabled,
+  modelRefForModel,
+  normalizeModelThinkingEffort,
+  normalizeModelThinkingEffortOptions,
+  withMinimumModelThinking,
+  type ManagedModelParameterSnapshot,
+} from '../resolution/model-ref.js';
 import type {
-  ConversationModelThinkingBudgets,
   ConversationModelThinkingSelection,
   ConversationModelSelection,
 } from '@mavis/conversation-contract';
 import {
   DEFAULT_MODEL_PRESETS,
+  deliveredDefaultModelId,
   getRuntimePresetKey,
   isLegacyManagedMinimaxProvider,
-  resolveModelAvailability,
+  listRouteModelIds,
+  readProviderDefaultFlashModel,
+  resolveModelCallRoute,
+  resolveModelReplacement,
 } from '@mavis/config';
-import { LocalModelProviderError, type LocalRuntimeConfig } from '../contracts.js';
+import {
+  LocalModelProviderError,
+  type LocalConversationRuntimeConfig,
+  type LocalRuntimeConfig,
+} from '../contracts.js';
 import { parseProviderId, parseSourceQualifiedModelKey } from '../resolution/model-key.js';
+import { modelConfigForRef } from './list-models.js';
+
+export { isThinkingEffortDisabled };
 
 export const LEGACY_MINIMAX_PROVIDER_ID = 'custom_provider:minimax-legacy';
 
@@ -22,7 +41,13 @@ export function isLegacyMinimaxProvider(config: LocalRuntimeConfig, providerId: 
   return isLegacyManagedMinimaxProvider(providerId, provider?.options?.baseURL);
 }
 
-/** Resolves a retired managed alias without changing unrelated custom providers. */
+/**
+ * Resolves a retired managed alias without changing unrelated custom providers.
+ * The first candidate `minimax` lists wins: the same model, the configured
+ * default, then the delivered default and the first-run default. Never throws:
+ * with nothing listed the alias maps to the same model on `minimax` for the
+ * upstream to decide.
+ */
 export function resolveLegacyMinimaxModel(
   config: LocalRuntimeConfig,
   selection: { readonly providerId: string; readonly modelId: string },
@@ -30,132 +55,40 @@ export function resolveLegacyMinimaxModel(
   if (!isLegacyMinimaxProvider(config, selection.providerId)) return undefined;
   const preset = getRuntimePresetKey();
   const configured = parseSourceQualifiedModelKey(config.defaultModel);
-  const officialDefault = parseSourceQualifiedModelKey(DEFAULT_MODEL_PRESETS[preset].defaultModel);
-  const candidates = [
-    { providerId: 'minimax', modelId: selection.modelId },
-    ...(configured &&
+  const firstRun = parseSourceQualifiedModelKey(DEFAULT_MODEL_PRESETS[preset].defaultModel);
+  const listed = listRouteModelIds(config, 'minimax', preset);
+  const modelId = [
+    selection.modelId,
+    configured &&
     (configured.providerId === 'minimax' || isLegacyMinimaxProvider(config, configured.providerId))
-      ? [{ providerId: 'minimax', modelId: configured.modelId }]
-      : []),
-    ...(officialDefault
-      ? [{ providerId: officialDefault.providerId, modelId: officialDefault.modelId }]
-      : []),
-  ];
-  const replacement = candidates.find(
-    (candidate) =>
-      resolveModelAvailability({
-        config,
-        ...candidate,
-        preset,
-        source: 'explicit_request',
-      }).available,
-  );
-  if (replacement) return replacement;
-  throw new LocalModelProviderError(
-    400,
-    'The legacy MiniMax model has no available official replacement. Select an available official model.',
-    'MODEL_NOT_AVAILABLE_FOR_ROUTE',
-  );
-}
-
-export type LocalModelThinkingBudgets = ConversationModelThinkingBudgets;
-export type LocalModelThinkingSelection = ConversationModelThinkingSelection;
-
-export interface LocalModelOverride {
-  provider_id?: string;
-  model_id?: string;
-  variant?: string;
-  reasoning?: boolean;
-  thinking?: LocalModelThinkingSelection;
-}
-
-export const SELECTED_THINKING_EFFORT_CAPABILITY = 'selected_thinking_effort';
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return !!value && typeof value === 'object' && !Array.isArray(value);
-}
-
-function readOptionalString(value: unknown): string | undefined {
-  if (typeof value !== 'string') return undefined;
-  const normalized = value.trim();
-  return normalized || undefined;
-}
-
-function readThinkingBudgets(value: unknown): LocalModelThinkingBudgets | undefined {
-  if (!isRecord(value)) return undefined;
-  const budgets: {
-    minimal?: number | string;
-    low?: number | string;
-    medium?: number | string;
-    high?: number | string;
-  } = {};
-  for (const key of ['minimal', 'low', 'medium', 'high'] as const) {
-    const raw = value[key];
-    if (typeof raw === 'number' || typeof raw === 'string') budgets[key] = raw;
-  }
-  return Object.keys(budgets).length > 0 ? budgets : undefined;
+      ? configured.modelId
+      : undefined,
+    deliveredDefaultModelId(config.provider?.minimax),
+    firstRun?.modelId,
+  ].find((candidate): candidate is string => candidate !== undefined && listed.includes(candidate));
+  return { providerId: 'minimax', modelId: modelId ?? selection.modelId };
 }
 
 /**
- * Preserve an explicitly supplied empty object: callers use `{}` to clear a
- * previous session selection without changing the selected model.
+ * A saved Agent-level model that its official
+ * route no longer lists falls back to the same provider's delivered default,
+ * never to the Runtime default of another provider. `undefined` means the
+ * saved model is used as stored.
  */
-export function readLocalModelThinkingSelection(
-  value: unknown,
-): LocalModelThinkingSelection | undefined {
-  if (!isRecord(value)) return undefined;
-  const effort = readOptionalString(value.effort);
-  const offBehavior = readOptionalString(value.off_behavior ?? value.offBehavior);
-  const budgets = readThinkingBudgets(value.budgets);
-  return {
-    ...(effort ? { effort } : {}),
-    ...(offBehavior ? { off_behavior: offBehavior } : {}),
-    ...(budgets ? { budgets } : {}),
-  };
+export function resolveSavedAgentModelReplacement(
+  config: LocalRuntimeConfig,
+  selection: { readonly providerId: string; readonly modelId: string },
+): { readonly providerId: string; readonly modelId: string } | undefined {
+  const outcome = resolveModelReplacement({
+    config,
+    providerId: selection.providerId,
+    modelId: selection.modelId,
+    preset: getRuntimePresetKey(),
+  });
+  return outcome.kind === 'replaced' ? outcome.model : undefined;
 }
 
-/** Session storage uses null for an explicit clear instead of persisting an empty object. */
-export function readPersistedLocalModelThinkingSelection(
-  value: unknown,
-): LocalModelThinkingSelection | null {
-  const selection = readLocalModelThinkingSelection(value);
-  return selection && Object.keys(selection).length > 0 ? selection : null;
-}
-
-export function readLocalModelOverride(value: unknown): LocalModelOverride | undefined {
-  if (!isRecord(value)) return undefined;
-  const override = readLocalModelOverrideFields(value);
-  if (Object.prototype.hasOwnProperty.call(value, 'thinking')) return override;
-  return Object.keys(override).length > 0 ? override : undefined;
-}
-
-function readLocalModelOverrideFields(value: Record<string, unknown>): LocalModelOverride {
-  return {
-    ...readLocalModelIdentityFields(value),
-    ...readLocalModelBehaviorFields(value),
-  };
-}
-
-function readLocalModelIdentityFields(value: Record<string, unknown>): LocalModelOverride {
-  const providerId = readOptionalString(value.provider_id ?? value.providerId);
-  const modelId = readOptionalString(value.model_id ?? value.modelId);
-  return {
-    ...(providerId ? { provider_id: providerId } : {}),
-    ...(modelId ? { model_id: modelId } : {}),
-  };
-}
-
-function readLocalModelBehaviorFields(value: Record<string, unknown>): LocalModelOverride {
-  const variant = typeof value.variant === 'string' ? value.variant : undefined;
-  const reasoning = typeof value.reasoning === 'boolean' ? value.reasoning : undefined;
-  const hasThinking = Object.prototype.hasOwnProperty.call(value, 'thinking');
-  const thinking = hasThinking ? readLocalModelThinkingSelection(value.thinking) : undefined;
-  return {
-    ...(variant !== undefined ? { variant } : {}),
-    ...(reasoning !== undefined ? { reasoning } : {}),
-    ...(thinking !== undefined ? { thinking } : {}),
-  };
-}
+export const SELECTED_THINKING_EFFORT_CAPABILITY = 'selected_thinking_effort';
 
 export function readSelectedThinkingEffort(
   capabilities: Record<string, unknown> | undefined,
@@ -225,46 +158,315 @@ export function savedSessionModel(
   };
 }
 
-/** Preserve the selected global effort when ordinary create supplies only its model identity. */
-function resolveCreateThinking(
+export interface StoredModelParametersInput {
+  readonly variant?: string;
+  readonly thinking?: ConversationModelThinkingSelection;
+  readonly contextLimit?: number;
+}
+
+export interface RuntimeDefaultModelSelection extends StoredModelParametersInput {
+  readonly providerId: string;
+  readonly modelId: string;
+  readonly replaced: boolean;
+}
+
+/**
+ * Drops stored variant, thinking effort, or context window values that the
+ * model's current catalog no longer accepts, falling back to catalog defaults.
+ */
+export function sanitizeStoredModelParameters(
   config: LocalRuntimeConfig,
-  requested: ConversationModelSelection,
   providerId: string,
   modelId: string,
-): ConversationModelSelection['thinking'] {
-  const fallback = parseSourceQualifiedModelKey(config.defaultModel);
-  const inheritsGlobalEffort =
+  params: StoredModelParametersInput,
+): StoredModelParametersInput {
+  const modelConfig = modelConfigForRef(config, providerId, modelId);
+  if (!modelConfig) {
+    return {
+      ...(params.variant === undefined ? {} : { variant: params.variant }),
+      ...(params.thinking === undefined ? {} : { thinking: params.thinking }),
+      ...(params.contextLimit === undefined ? {} : { contextLimit: params.contextLimit }),
+    };
+  }
+  const managed = providerId === 'minimax' && config.minimaxModelSource !== 'minimax_api_key';
+  const variant = sanitizeStoredVariant(modelConfig, managed, params.variant);
+  const thinking = sanitizeStoredThinking(modelConfig, managed, params.thinking);
+  const contextLimit = sanitizeStoredContextLimit(modelConfig, managed, params.contextLimit);
+  return {
+    ...(variant === undefined ? {} : { variant }),
+    ...(thinking === undefined ? {} : { thinking }),
+    ...(contextLimit === undefined ? {} : { contextLimit }),
+  };
+}
+
+type ResolvedCatalogModelConfig = NonNullable<ReturnType<typeof modelConfigForRef>>;
+
+const ALLOWED_MANAGED_VARIANTS = new Set(['', 'none-thinking', 'thinking']);
+const MAX_SAFE_CONTEXT_LIMIT = 2_147_483_647;
+
+function sanitizeStoredVariant(
+  modelConfig: ResolvedCatalogModelConfig,
+  managed: boolean,
+  variant: string | undefined,
+): string | undefined {
+  if (variant === undefined || !managed) return variant;
+  if (!ALLOWED_MANAGED_VARIANTS.has(variant)) return undefined;
+  const mode = modelConfig.thinking_config?.mode;
+  const thinkingVariant = variant === 'thinking';
+  if (mode === 'forced_on' && !thinkingVariant) return undefined;
+  if (mode === 'forced_off' && thinkingVariant) return undefined;
+  return variant;
+}
+
+function isValidStoredEffortString(effort: unknown): effort is string {
+  return typeof effort === 'string' && effort.trim().length > 0 && effort === effort.trim();
+}
+
+function isAcceptedManagedStoredEffort(
+  modelConfig: ResolvedCatalogModelConfig,
+  effort: string,
+): boolean {
+  if (modelConfig.thinking_config?.mode === 'forced_off') return false;
+  const isBinarySwitch = effort === 'on' || effort === 'off';
+  if (!modelConfig.thinking?.effortOptions && modelConfig.variants && isBinarySwitch) return true;
+  if (modelConfig.parameterErrors?.effortOptions) return false;
+  const defaultEffort = normalizeModelThinkingEffort(modelConfig.thinking?.defaultEffort);
+  const options =
+    normalizeModelThinkingEffortOptions(modelConfig.thinking?.effortOptions) ??
+    (defaultEffort ? [defaultEffort] : []);
+  return options.includes(effort);
+}
+
+function isAcceptedUnmanagedStoredEffort(
+  modelConfig: ResolvedCatalogModelConfig,
+  effort: string,
+): boolean {
+  if (isThinkingEffortDisabled(effort)) {
+    return modelConfig.thinking_config?.mode !== 'forced_on';
+  }
+  const options = normalizeModelThinkingEffortOptions(modelConfig.thinking?.effortOptions);
+  return !options?.length || Boolean(matchEffortOption(options, effort));
+}
+
+function sanitizeStoredThinking(
+  modelConfig: ResolvedCatalogModelConfig,
+  managed: boolean,
+  thinking: ConversationModelThinkingSelection | undefined,
+): ConversationModelThinkingSelection | undefined {
+  if (!thinking || thinking.effort === undefined) return thinking;
+  if (!isValidStoredEffortString(thinking.effort)) return undefined;
+  const accepted = managed
+    ? isAcceptedManagedStoredEffort(modelConfig, thinking.effort)
+    : isAcceptedUnmanagedStoredEffort(modelConfig, thinking.effort);
+  return accepted ? thinking : undefined;
+}
+
+function isPositiveContextWindow(value: number | undefined): value is number {
+  return (
+    value !== undefined &&
+    Number.isSafeInteger(value) &&
+    value > 0 &&
+    value <= MAX_SAFE_CONTEXT_LIMIT
+  );
+}
+
+function isAcceptedManagedContextLimit(
+  modelConfig: ResolvedCatalogModelConfig,
+  contextLimit: number,
+): boolean {
+  if (modelConfig.parameterErrors?.contextOptions) return false;
+  const fallback =
+    typeof modelConfig.limit?.context === 'number' ? [modelConfig.limit.context] : [];
+  const allowed = modelConfig.contextWindowOptions ?? fallback;
+  return allowed.includes(contextLimit);
+}
+
+function isAcceptedUnmanagedContextLimit(
+  modelConfig: ResolvedCatalogModelConfig,
+  contextLimit: number,
+): boolean {
+  const options = modelConfig.contextWindowOptions;
+  const hasOptions = Array.isArray(options) && options.length > 0;
+  if (hasOptions && options.includes(contextLimit)) return true;
+  const maxContext = modelConfig.limit?.context;
+  if (typeof maxContext === 'number' && Number.isFinite(maxContext) && maxContext > 0) {
+    return contextLimit <= maxContext;
+  }
+  return !hasOptions;
+}
+
+function sanitizeStoredContextLimit(
+  modelConfig: ResolvedCatalogModelConfig,
+  managed: boolean,
+  contextLimit: number | undefined,
+): number | undefined {
+  if (!isPositiveContextWindow(contextLimit)) return undefined;
+  const accepted = managed
+    ? isAcceptedManagedContextLimit(modelConfig, contextLimit)
+    : isAcceptedUnmanagedContextLimit(modelConfig, contextLimit);
+  return accepted ? contextLimit : undefined;
+}
+
+/**
+ * Single read boundary for `config.defaultModel` and its companion parameters:
+ * resolves legacy aliases and retired official models (dropping stale parameters
+ * from the old model) and strips any parameter the active model's catalog rejects.
+ */
+export function readRuntimeDefaultModelSelection(
+  config: LocalRuntimeConfig,
+): RuntimeDefaultModelSelection | undefined {
+  const configured = parseSourceQualifiedModelKey(config.defaultModel);
+  if (!configured) return undefined;
+  const legacy = resolveLegacyMinimaxModel(config, configured);
+  const candidate = legacy ?? configured;
+  const outcome = resolveModelReplacement({
+    config,
+    providerId: candidate.providerId,
+    modelId: candidate.modelId,
+    preset: getRuntimePresetKey(),
+  });
+  if (outcome.kind === 'replaced') {
+    return {
+      providerId: outcome.model.providerId,
+      modelId: outcome.model.modelId,
+      replaced: true,
+    };
+  }
+  if (legacy) {
+    return { providerId: legacy.providerId, modelId: legacy.modelId, replaced: true };
+  }
+  return {
+    providerId: configured.providerId,
+    modelId: configured.modelId,
+    replaced: false,
+    ...sanitizeStoredModelParameters(config, configured.providerId, configured.modelId, {
+      variant: config.defaultModelVariant,
+      thinking: config.defaultModelThinking,
+      contextLimit: config.defaultModelContextWindow,
+    }),
+  };
+}
+
+/** Preserve the selected global effort when ordinary create supplies only its model identity. */
+function resolveCreateThinking(scope: {
+  readonly runtimeDefault: RuntimeDefaultModelSelection | undefined;
+  readonly config: LocalRuntimeConfig;
+  readonly requested: ConversationModelSelection;
+  readonly providerId: string;
+  readonly modelId: string;
+}): ConversationModelSelection['thinking'] {
+  const { runtimeDefault, config, requested, providerId, modelId } = scope;
+  const sameManagedDefault =
+    !runtimeDefault?.replaced &&
     providerId === 'minimax' &&
     config.minimaxModelSource !== 'minimax_api_key' &&
-    providerId === fallback?.providerId &&
-    modelId === fallback?.modelId &&
+    providerId === runtimeDefault?.providerId &&
+    modelId === runtimeDefault?.modelId;
+  const allowsEffort =
     requested.thinking === undefined &&
     requested.reasoning !== false &&
     requested.variant !== '' &&
     requested.variant !== 'none-thinking';
-  return inheritsGlobalEffort ? config.defaultModelThinking : requested.thinking;
+  return sameManagedDefault && allowsEffort ? runtimeDefault?.thinking : requested.thinking;
+}
+
+function hasExplicitCreateThinkingSwitch(input: ConversationModelSelection): boolean {
+  const effort = input.thinking?.effort;
+  return (
+    input.reasoning !== undefined ||
+    input.variant !== undefined ||
+    effort === 'on' ||
+    effort === 'off'
+  );
+}
+
+function disablesCreateThinking(input: ConversationModelSelection): boolean {
+  return (
+    input.reasoning === false ||
+    input.variant === '' ||
+    input.variant === 'none-thinking' ||
+    input.thinking?.effort === 'off'
+  );
+}
+
+function conflictsWithDefaultThinking(
+  input: ConversationModelSelection,
+  defaultThinking: ConversationModelThinkingSelection | undefined,
+): boolean {
+  if (disablesCreateThinking(input)) return true;
+  const enablesThinking =
+    input.reasoning === true || input.variant === 'thinking' || input.thinking?.effort === 'on';
+  return enablesThinking && isThinkingEffortDisabled(defaultThinking?.effort);
+}
+
+function applyRuntimeDefaultCreateParameters(
+  input: ConversationModelSelection,
+  runtimeDefault: RuntimeDefaultModelSelection | undefined,
+): ConversationModelSelection {
+  const variant = hasExplicitCreateThinkingSwitch(input)
+    ? input.variant
+    : (input.variant ?? runtimeDefault?.variant);
+  const contextLimit = input.contextLimit ?? runtimeDefault?.contextLimit;
+  const thinking = conflictsWithDefaultThinking(input, runtimeDefault?.thinking)
+    ? input.thinking
+    : (input.thinking ?? runtimeDefault?.thinking);
+  return {
+    ...input,
+    ...(variant === undefined ? {} : { variant }),
+    ...(contextLimit === undefined ? {} : { contextLimit }),
+    ...(thinking === undefined ? {} : { thinking }),
+  };
+}
+
+function resolveCreateModelIdentity(
+  input: ConversationModelSelection,
+  runtimeDefault: RuntimeDefaultModelSelection | undefined,
+): {
+  readonly providerId: string;
+  readonly modelId: string;
+  readonly usesRuntimeDefault: boolean;
+} {
+  const explicitProviderId = input.providerId?.trim();
+  const explicitModelId = input.modelId?.trim();
+  const providerId = explicitProviderId || runtimeDefault?.providerId;
+  const modelId = explicitModelId || runtimeDefault?.modelId;
+  if (!providerId || !modelId) {
+    throw new LocalModelProviderError(400, 'Model selection is incomplete', 'VALIDATION_ERROR');
+  }
+  return { providerId, modelId, usesRuntimeDefault: !explicitProviderId && !explicitModelId };
 }
 
 /** Resolves explicit create input before any Session record is written. */
 export function resolveRequestedSessionModel(
   config: LocalRuntimeConfig,
-  requested: ConversationModelSelection,
+  input: ConversationModelSelection,
 ): ConversationModelSelection {
-  const fallback = parseSourceQualifiedModelKey(config.defaultModel);
-  const providerId = requested.providerId?.trim() || fallback?.providerId;
-  const modelId = requested.modelId?.trim() || fallback?.modelId;
-  if (!providerId || !modelId)
-    throw new LocalModelProviderError(400, 'Model selection is incomplete', 'VALIDATION_ERROR');
-  const availability = resolveModelAvailability({
+  const runtimeDefault = readRuntimeDefaultModelSelection(config);
+  const initial = resolveCreateModelIdentity(input, runtimeDefault);
+  // A retired official model is replaced (its parameters do not carry over);
+  // anything else is created as requested and the upstream decides.
+  const outcome = resolveModelReplacement({
     config,
+    providerId: initial.providerId,
+    modelId: initial.modelId,
+    preset: getRuntimePresetKey(),
+    fallbacks: [runtimeDefault],
+  });
+  const replaced = outcome.kind === 'replaced';
+  const providerId = replaced ? outcome.model.providerId : initial.providerId;
+  const modelId = replaced ? outcome.model.modelId : initial.modelId;
+  let requested: ConversationModelSelection = input;
+  if (replaced) requested = { providerId, modelId };
+  else if (initial.usesRuntimeDefault) {
+    requested = applyRuntimeDefaultCreateParameters(input, runtimeDefault);
+  }
+  const thinking = resolveCreateThinking({
+    runtimeDefault,
+    config,
+    requested,
     providerId,
     modelId,
-    preset: getRuntimePresetKey(),
-    source: 'explicit_request',
   });
-  if (!availability.available)
-    throw new LocalModelProviderError(400, availability.message, availability.code);
-  const thinking = resolveCreateThinking(config, requested, providerId, modelId);
   const resolved = freezeManagedQueueModel(
     config,
     {},
@@ -297,10 +499,14 @@ export function freezeManagedQueueModel(
   const saved = queueSessionModel(session, frozenModel);
   const inherited = inheritedQueueSelection(config, session, saved);
   const selection = requested ?? inherited;
-  const provider = selection.provider_id ?? inherited.provider_id;
+  const requestedProvider = selection.provider_id ?? inherited.provider_id;
   const modelId = selection.model_id ?? inherited.model_id ?? '';
-  if (provider !== 'minimax' || config.minimaxModelSource === 'minimax_api_key') return requested;
-  const model = availableManagedQueueModel(config, modelId);
+  // Only a listed managed model is frozen at admission. Anything else (another
+  // route, or a model the catalog no longer lists) is left to Turn preparation,
+  // which applies the replacement rule and repairs the Session.
+  const model = listedManagedQueueModel(config, requestedProvider, modelId);
+  if (!model) return requested;
+  const provider = MANAGED_QUEUE_PROVIDER_ID;
   if (!requested && saved && !saved.parameterSnapshot) {
     return freezeLegacyQueueSelection(provider, modelId, model, selection);
   }
@@ -320,16 +526,17 @@ function queueSessionModel(session: SessionSelection, frozenModel?: FrozenQueueS
   return savedSessionModel(session, frozenModel);
 }
 
-function availableManagedQueueModel(config: LocalRuntimeConfig, modelId: string) {
+const MANAGED_QUEUE_PROVIDER_ID = 'minimax';
+
+function listedManagedQueueModel(
+  config: LocalRuntimeConfig,
+  provider: string | undefined,
+  modelId: string,
+) {
+  if (provider !== MANAGED_QUEUE_PROVIDER_ID || config.minimaxModelSource === 'minimax_api_key')
+    return undefined;
   const model = config.provider?.minimax?.models?.[modelId];
-  if (!modelId || !model || model.enabled === false) {
-    throw new LocalModelProviderError(
-      400,
-      'Selected managed model is unavailable',
-      'VALIDATION_ERROR',
-    );
-  }
-  return model;
+  return modelId && model && model.enabled !== false ? model : undefined;
 }
 
 function freezeLegacyQueueSelection(
@@ -394,20 +601,202 @@ function inheritedQueueSelection(
       context_limit: frozen.contextWindow,
       parameterSnapshot: frozen.parameterSnapshot,
     };
-  const key = session.effectiveModel ?? config.defaultModel ?? '';
-  const separator = key.indexOf('/');
-  const parameters = session.effectiveModel
-    ? session
-    : {
-        effectiveModelVariant: config.defaultModelVariant,
-        effectiveModelContextWindow: config.defaultModelContextWindow,
-        effectiveModelThinking: config.defaultModelThinking,
-      };
+  if (session.effectiveModel) {
+    const separator = session.effectiveModel.indexOf('/');
+    return {
+      provider_id: session.effectiveModel.slice(0, separator),
+      model_id: session.effectiveModel.slice(separator + 1),
+      variant: session.effectiveModelVariant ?? undefined,
+      context_limit: session.effectiveModelContextWindow ?? undefined,
+      thinking: session.effectiveModelThinking ?? undefined,
+    };
+  }
+  const runtimeDefault = readRuntimeDefaultModelSelection(config);
   return {
-    provider_id: key.slice(0, separator),
-    model_id: key.slice(separator + 1),
-    variant: parameters.effectiveModelVariant ?? undefined,
-    context_limit: parameters.effectiveModelContextWindow ?? undefined,
-    thinking: parameters.effectiveModelThinking ?? undefined,
+    provider_id: runtimeDefault?.providerId ?? '',
+    model_id: runtimeDefault?.modelId ?? '',
+    variant: runtimeDefault?.variant,
+    context_limit: runtimeDefault?.contextLimit,
+    thinking: runtimeDefault?.thinking,
   };
 }
+
+const DEFAULT_OFFICIAL_TITLE_EFFORT = 'low';
+
+function matchListedModelId(
+  listed: readonly string[],
+  modelId: string | undefined,
+): string | undefined {
+  if (!modelId) return undefined;
+  const normalized = modelId.trim().toLowerCase();
+  if (!normalized) return undefined;
+  return listed.find((id) => id.trim().toLowerCase() === normalized);
+}
+
+function parseOfficialModelOverride(raw: string, providerId: string): string | undefined {
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  if (!trimmed.includes('/')) return trimmed;
+  const parsed = parseSourceQualifiedModelKey(trimmed);
+  if (!parsed || parsed.providerId !== providerId) return undefined;
+  return parsed.modelId;
+}
+
+function matchEffortOption(
+  options: readonly string[] | undefined,
+  requested: string,
+): string | undefined {
+  if (!options) return undefined;
+  const normalized = requested.trim().toLowerCase();
+  return options.find((opt) => opt.trim().toLowerCase() === normalized);
+}
+
+/**
+ * 解析官方托管渠道（managed_token_plan）下统一的默认 Flash / 轻量模型（当前供标题链路使用，
+ * 后续其他轻量辅助能力可直接复用）。
+ * 优先级：本地 config.defaultLightModel（同官方渠道，覆盖云端）> 云端下发
+ * provider.minimax.defaultFlashModel；未配置且云端未下发、非官方渠道或目标不在可用目录中时返回 undefined。
+ */
+export function resolveOfficialDefaultFlashModel(
+  config: LocalConversationRuntimeConfig,
+  providerId: string,
+): { readonly providerId: string; readonly modelId: string } | undefined {
+  if (resolveModelCallRoute(config, providerId) !== 'managed_token_plan') {
+    return undefined;
+  }
+  const listed = listRouteModelIds(config, providerId, getRuntimePresetKey());
+  const explicitLight = parseSourceQualifiedModelKey(config.defaultLightModel);
+  const normalizedLight = explicitLight
+    ? (resolveLegacyMinimaxModel(config, explicitLight) ?? explicitLight)
+    : undefined;
+  if (normalizedLight && normalizedLight.providerId === providerId) {
+    const matched = matchListedModelId(listed, normalizedLight.modelId);
+    if (matched) return { providerId, modelId: matched };
+    logger.warn(
+      {
+        event: 'official_default_flash_model_skipped',
+        source: 'local_default_light_model',
+        reason: 'not_listed',
+        provider: providerId,
+        wantedModelId: normalizedLight.modelId,
+      },
+      'Configured local defaultLightModel is not in the official catalog; falling back to cloud defaultFlashModel',
+    );
+  }
+  const cloudDefault = readProviderDefaultFlashModel(config.provider?.[providerId]);
+  if (!cloudDefault) return undefined;
+  const matchedCloud = matchListedModelId(listed, cloudDefault);
+  if (!matchedCloud) {
+    logger.warn(
+      {
+        event: 'official_default_flash_model_skipped',
+        source: 'cloud_default_flash_model',
+        reason: 'not_listed',
+        provider: providerId,
+        wantedModelId: cloudDefault,
+      },
+      'Cloud-delivered defaultFlashModel is not in the official catalog; keeping session model',
+    );
+    return undefined;
+  }
+  return { providerId, modelId: matchedCloud };
+}
+
+function resolveExplicitTitleModelId(
+  config: LocalConversationRuntimeConfig,
+  providerId: string,
+  configuredTitleModel: string,
+): string | undefined {
+  const wanted = parseOfficialModelOverride(configuredTitleModel, providerId);
+  if (!wanted) {
+    logger.warn(
+      {
+        event: 'session_title_model_override_skipped',
+        reason: 'provider_mismatch',
+        provider: providerId,
+        configuredModel: configuredTitleModel,
+      },
+      'Ignoring sessionTitle.model that does not match the official managed provider',
+    );
+    return undefined;
+  }
+  const listed = listRouteModelIds(config, providerId, getRuntimePresetKey());
+  const matched = matchListedModelId(listed, wanted);
+  if (!matched) {
+    logger.warn(
+      {
+        event: 'session_title_model_override_skipped',
+        reason: 'not_listed',
+        provider: providerId,
+        wantedModelId: wanted,
+      },
+      'Configured sessionTitle.model is not listed in the official catalog; keeping session model',
+    );
+  }
+  return matched;
+}
+
+/**
+ * 标题辅助请求专用：仅在官方托管渠道（managed_token_plan）下生效。
+ * 模型优先级：本地 sessionTitle.model（设为 null/空串可关闭）> 本地 defaultLightModel（同官方渠道）>
+ * 云端下发 provider.minimax.defaultFlashModel；均未设置或不在当前目录中时返回 undefined，调用方保持原模型。
+ * 思考档位取 sessionTitle.effort（默认 low，大小写不敏感匹配；不支持时告警并退回最低档）。
+ */
+export function resolveOfficialTitleModelRef(
+  config: LocalConversationRuntimeConfig,
+  selectedModel: IModelRef,
+): IModelRef | undefined {
+  if (resolveModelCallRoute(config, selectedModel.provider) !== 'managed_token_plan') {
+    return undefined;
+  }
+  const configuredTitleModel = config.sessionTitle?.model;
+  if (configuredTitleModel === null) return undefined;
+  const targetModelId =
+    typeof configuredTitleModel === 'string'
+      ? resolveExplicitTitleModelId(config, selectedModel.provider, configuredTitleModel)
+      : resolveOfficialDefaultFlashModel(config, selectedModel.provider)?.modelId;
+  if (!targetModelId) return undefined;
+  const targetModelConfig = modelConfigForRef(config, selectedModel.provider, targetModelId);
+  const baseRef = modelRefForModel(selectedModel.provider, targetModelId, targetModelConfig, {
+    managed: true,
+  });
+  const explicitEffort = normalizeModelThinkingEffort(config.sessionTitle?.effort);
+  const desiredEffort = explicitEffort ?? DEFAULT_OFFICIAL_TITLE_EFFORT;
+  const effortOptions = normalizeModelThinkingEffortOptions(
+    targetModelConfig?.thinking?.effortOptions,
+  );
+  const matchedEffort = matchEffortOption(effortOptions, desiredEffort);
+  if (matchedEffort) {
+    const capabilities = { ...baseRef.capabilities };
+    Reflect.set(capabilities, SELECTED_THINKING_EFFORT_CAPABILITY, matchedEffort);
+    const result: IModelRef = {
+      ...baseRef,
+      capabilities,
+      thinking_level: isThinkingEffortDisabled(matchedEffort)
+        ? ThinkingLevel.OFF
+        : ThinkingLevel.MINIMAL,
+      thinking_effort: matchedEffort,
+    };
+    delete result.thinking_budgets;
+    return result;
+  }
+  if (explicitEffort) {
+    logger.warn(
+      {
+        event: 'session_title_effort_fallback',
+        provider: selectedModel.provider,
+        modelId: targetModelId,
+        configuredEffort: explicitEffort,
+      },
+      'Configured sessionTitle.effort is not supported by the title model; using minimum thinking',
+    );
+  }
+  return withMinimumModelThinking(baseRef, targetModelConfig);
+}
+
+export type { LocalModelThinkingBudgets } from '../../../infra/conversation/model-selection.js';
+export type { LocalModelThinkingSelection } from '../../../infra/conversation/model-selection.js';
+export type { LocalModelOverride } from '../../../infra/conversation/model-selection.js';
+export { readLocalModelThinkingSelection } from '../../../infra/conversation/model-selection.js';
+export { readPersistedLocalModelThinkingSelection } from '../../../infra/conversation/model-selection.js';
+export { readLocalModelOverride } from '../../../infra/conversation/model-selection.js';

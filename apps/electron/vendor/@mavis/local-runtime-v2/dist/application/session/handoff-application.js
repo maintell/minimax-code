@@ -2,7 +2,7 @@ import { resolve } from 'node:path';
 import { LocalSessionHandoffUploadState, } from '@mavis/thrift-gen/generated/desktop-service/types';
 import { isTaskSession, SessionServiceError } from '../../service/session-system/index.js';
 import { completedHandoffCheckpoint, SessionHandoffError, handoffStage, } from '../../service/session-handoff/index.js';
-import { AppError } from '../errors.js';
+import { ACCOUNT_ON_HOLD_ERROR_KEY, AppError } from '../errors.js';
 const HISTORY_PAGE_SIZE = 500;
 const MAX_HISTORY_PAGES = 20;
 const HANDOFF_APPROVAL_TTL_MS = 24 * 60 * 60 * 1_000;
@@ -50,6 +50,12 @@ export class SessionHandoffApplication {
     options;
     backgroundUploads = new Map();
     finalizeRecoveries = new Map();
+    /**
+     * Dispatches this process proposed. Startup recovery runs after
+     * the runtime is ready, so it must not settle them as work a previous
+     * process left behind.
+     */
+    processDispatchIds = new Set();
     detachedTasks = new Map();
     closed = false;
     closePromise;
@@ -119,6 +125,7 @@ export class SessionHandoffApplication {
                 dispatchId,
                 commit: async () => {
                     assertExecution();
+                    this.processDispatchIds.add(dispatchId);
                     await stage('proposal_commit', () => this.options.handoff.createRecommendationOperation(proposal));
                     committed = true;
                 },
@@ -149,13 +156,16 @@ export class SessionHandoffApplication {
             ? { dispatchId: operation.dispatchId }
             : undefined;
     }
-    async recoverPendingUploads() {
-        if (this.closed)
+    async recoverPendingUploads(signal) {
+        const stopped = () => this.closed || signal?.aborted === true;
+        if (stopped())
             return;
         const operations = await this.options.handoff.listActiveUploadOperations();
         for (const operation of operations) {
-            if (this.closed)
+            if (stopped())
                 return;
+            if (this.processDispatchIds.has(operation.dispatchId))
+                continue;
             if (operation.state === 'recommending') {
                 await this.recoverRecommendingOperation(operation);
                 continue;
@@ -532,7 +542,8 @@ function assertHandoffSessionScope(session) {
         throw new AppError(409, 'HANDOFF_SUBAGENT_UNSUPPORTED', 'Subagent sessions cannot be handed off to the cloud', false);
     }
 }
-function handoffApplicationError(error) {
+/** @internal Exported only for focused tests. */
+export function handoffApplicationError(error) {
     if (error instanceof AppError)
         return error;
     if (error instanceof SessionServiceError) {
@@ -541,6 +552,11 @@ function handoffApplicationError(error) {
     }
     if (!(error instanceof SessionHandoffError))
         return error;
+    // 账号封控在发请求之前就被拒：不是「交接不可用」，重新登录也没用。
+    // 落到 HANDOFF_UNAVAILABLE/404 会让端上把它当成资源缺失。
+    if (error.diagnostic?.reason === 'account_on_hold') {
+        return new AppError(400, ACCOUNT_ON_HOLD_ERROR_KEY, error.message, false);
+    }
     return new AppError(HANDOFF_ERROR_STATUS[error.code], error.code, error.message, error.retryable || isRetryableSelectionError(error));
 }
 function persistedUploadSelection(operation) {

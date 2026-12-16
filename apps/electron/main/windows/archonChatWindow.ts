@@ -1,12 +1,13 @@
 /**
- * Archon Chat Window
  * The new default primary window after login.
  * Loads the /archon-chat Next.js page (single-tab architecture).
  * Managed by WindowManager as type 'archon', same level as 'main'.
  */
+import { supportsBunnyIsland, BUNNY_ISLAND_FRAME, attachBunnyIsland, bunnyIslandOptions } from "./bunny-island";
 import * as path from "path";
+import { randomUUID } from "node:crypto";
 import { shell } from "electron";
-import { MAIN_WINDOW_WIDTH, MAIN_WINDOW_HEIGHT, MAIN_WINDOW_MIN_WIDTH, MAIN_WINDOW_MIN_HEIGHT, isDev, PAGE_URLS, IPC_CHANNELS } from "../config";
+import { MAIN_WINDOW_WIDTH, MAIN_WINDOW_HEIGHT, MAIN_WINDOW_MIN_WIDTH, MAIN_WINDOW_MIN_HEIGHT, PAGE_URLS, isDev, IPC_CHANNELS } from "../config";
 import { waitForServer } from "../utils";
 import { waitForLocalRuntime, getLocalRuntimeFailReason } from "../modules/local-runtime";
 import { getDeviceInfo } from "../utils/device-info";
@@ -19,6 +20,9 @@ import { recordElectronStartupMainMilestone } from "../modules/observability/sta
 import { readMainWindowStartupState, attachMainWindowStatePersistence } from "../modules/window-state";
 import { createDesktopRendererWindow } from "./desktopRendererWindow";
 import { WINDOWS_TITLEBAR_HEIGHT, installWindowsTitlebar } from "./windows-titlebar";
+import { attachShareLinkClipboardDetection } from "../modules/share-link/clipboard-detection";
+import { browserGuestRegistry } from "../modules/browser/browser-guest-registry.js";
+import { attachPluginBootOverlay, notifyPluginBootRuntimeResult } from "../modules/plugin-appearance/pages";
 let primaryRendererIncidentHandler;
 /** Register the lifecycle-owned observer for every primary Archon renderer. */
 export function setPrimaryRendererIncidentHandler(handler) {
@@ -29,6 +33,7 @@ export function setPrimaryRendererIncidentHandler(handler) {
  */
 export async function createArchonChatWindow(context) {
     const isMac = process.platform === 'darwin';
+    const islandFrame = supportsBunnyIsland ? `${BUNNY_ISLAND_FRAME}-${randomUUID()}` : undefined;
     // 恢复上次退出时的窗口几何；存档缺失或已越界时回落到默认尺寸并由系统居中。
     const startupState = readMainWindowStartupState();
     const window = createDesktopRendererWindow('main', {
@@ -50,20 +55,55 @@ export async function createArchonChatWindow(context) {
         backgroundColor: getBackgroundColor(),
         webPreferences: {
             ...DEFAULT_SECURE_WEB_PREFERENCES,
+            webviewTag: true,
+            additionalArguments: islandFrame ? [`--mavis-bunny-island=${islandFrame}`] : [],
             scrollBounce: isMac,
             preload: path.join(__dirname, '..', 'preload.js'),
         },
         show: false,
     });
     recordElectronStartupMainMilestone('browser_window_created');
+    // Renderer console is invisible to the main log, but the offline-mode
+    // diagnosis needs the exact exception useInitFetch.d() throws (its catch
+    // only console.errors). Mirror error-level messages and the bootstrap
+    // diagnostics into the main log so an offline machine can be diagnosed
+    // from api-*/main-*.log alone, without opening DevTools.
+    window.webContents.on('console-message', (details) => {
+        try {
+            const message = String(details && details.message ? details.message : '');
+            const level = details && details.level;
+            const isBootstrap = /useInitFetch|getCurrentUser|cloudReachable|offline stub|account_unavailable/iu.test(message);
+            if (level !== 'error' && !isBootstrap)
+                return;
+            logger.info(`[Renderer:${String(level)}] ${message.slice(0, 900)}`);
+        }
+        catch {
+            // Diagnostics must never affect window creation.
+        }
+    });
+    browserGuestRegistry.install(window, (value) => {
+        try {
+            const url = new URL(value);
+            const expected = new URL(PAGE_URLS.ARCHON_CHAT);
+            return (url.origin === expected.origin &&
+                url.protocol === expected.protocol &&
+                url.host === expected.host &&
+                url.pathname.replace(/\/$/, '') === expected.pathname.replace(/\/$/, ''));
+        }
+        catch {
+            return false;
+        }
+    });
     context.setWindow(window);
     installWindowsTitlebar(window);
     context.setWindowType('archon');
     attachMainWindowStatePersistence(window);
+    attachShareLinkClipboardDetection(window);
     primaryRendererIncidentHandler?.(window);
+    // Plugin boot screen: only on the first main window load after launch (spec 4.1).
+    attachPluginBootOverlay(window, 'main');
     // Production: daemon API proxy handled by app:// protocol handler (modules/protocol)
     // Dev mode: Next.js rewrites in next.config.js forward /mavis/* → 127.0.0.1:15321
-    // Show window when ready
     window.once('ready-to-show', () => {
         // 先还原最大化再 show，避免窗口先以常态尺寸闪现一帧。
         if (startupState.maximized) {
@@ -72,7 +112,6 @@ export async function createArchonChatWindow(context) {
         window?.show();
         window?.focus();
     });
-    // Handle load failure with retry in dev mode
     window.webContents.on('did-fail-load', async (_event, errorCode, errorDescription, validatedURL) => {
         console.error(`[ArchonChat] Failed to load: ${validatedURL}, Error: ${errorDescription} (${errorCode})`);
         if (isDev && errorCode !== -3) {
@@ -89,7 +128,6 @@ export async function createArchonChatWindow(context) {
             abortAllStreams();
         }
     });
-    // Check for --target-url command-line parameter
     const targetUrlArg = process.argv.find((arg) => arg.startsWith('--target-url='));
     const targetUrl = targetUrlArg ? targetUrlArg.replace('--target-url=', '') : null;
     const getArchonPageUrl = () => {
@@ -100,6 +138,7 @@ export async function createArchonChatWindow(context) {
         return PAGE_URLS.ARCHON_CHAT;
     };
     waitForLocalRuntime().then((healthy) => {
+        notifyPluginBootRuntimeResult(healthy);
         if (window?.isDestroyed?.())
             return;
         if (healthy) {
@@ -151,12 +190,30 @@ export async function createArchonChatWindow(context) {
         }
     });
     // Open external links in default browser
-    window.webContents.setWindowOpenHandler(({ url }) => {
+    window.webContents.on('did-create-window', (child, details) => {
+        if (islandFrame &&
+            details.frameName === islandFrame &&
+            details.url === 'about:blank')
+            attachBunnyIsland(window, child);
+    });
+    window.webContents.setWindowOpenHandler(({ url, frameName }) => {
+        if (frameName.startsWith(BUNNY_ISLAND_FRAME)) {
+            if (frameName !== islandFrame || url !== 'about:blank')
+                return { action: 'deny' };
+            return { action: 'allow', overrideBrowserWindowOptions: bunnyIslandOptions(window) };
+        }
         if (shouldDenyWindowOpen(url)) {
             shell.openExternal(url);
             return { action: 'deny' };
         }
         return { action: 'allow' };
+    });
+    // Once application quit is underway, bypass page beforeunload guards so
+    // unsaved editor state cannot silently cancel BrowserWindow.close().
+    window.webContents.on('will-prevent-unload', (event) => {
+        if (context.isAppQuitting() || context.isForceQuit()) {
+            event.preventDefault();
+        }
     });
     // Close handler
     // - forceQuit (renderer confirmed / update installed) → close immediately
@@ -187,7 +244,6 @@ export async function createArchonChatWindow(context) {
             }
         }
     });
-    // Monitor maximize/fullscreen state changes
     window.on('maximize', () => {
         context.getWindow()?.webContents.send(IPC_CHANNELS.WINDOW_MAXIMIZED_CHANGED, true);
     });

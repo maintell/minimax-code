@@ -27,7 +27,6 @@ export function resolveExtensions(base, additions, overlays, profile) {
     if (!overlay)
         return [...base];
     const disableIds = new Set(overlay.disable ?? []);
-    // 1. 从 base 出发
     let result = [...base];
     // 2. disable：从 base 里移除；id 必须在 base 里
     for (const id of disableIds) {

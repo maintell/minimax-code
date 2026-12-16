@@ -97,24 +97,37 @@ function observeProgress(
       const continuous = next.get(view.loopKey);
       prior = continuous?.continuousPolling === true ? continuous : undefined;
     }
-    if (view.verifiedProgress) {
+    const cursorAdvanced =
+      view.continuousPolling &&
+      view.cursor !== undefined &&
+      prior?.cursor !== undefined &&
+      view.cursor > prior.cursor;
+    if (view.verifiedProgress || cursorAdvanced) {
       next.set(view.loopKey, {
         progressKey: view.progressKey,
         occurrences: 0,
         ...(view.continuousPolling ? { continuousPolling: true } : {}),
         ...(view.reminderEligible ? { reminderEligible: true } : {}),
+        ...(view.cursor === undefined ? {} : { cursor: view.cursor }),
       });
       pollingCandidates.delete(view.loopKey);
       continue;
     }
-    const occurrences = prior?.progressKey === view.progressKey ? prior.occurrences + 1 : 1;
+    const occurrences = view.continuousPolling
+      ? (prior?.occurrences ?? 0) + 1
+      : prior?.progressKey === view.progressKey
+        ? prior.occurrences + 1
+        : 1;
     next.set(view.loopKey, {
       progressKey: view.progressKey,
       occurrences,
       ...(view.continuousPolling ? { continuousPolling: true } : {}),
       ...(view.reminderEligible ? { reminderEligible: true } : {}),
+      ...(view.cursor === undefined ? {} : { cursor: view.cursor }),
     });
-    if (prior?.progressKey !== view.progressKey) pollingCandidates.delete(view.loopKey);
+    if (!view.continuousPolling && prior?.progressKey !== view.progressKey) {
+      pollingCandidates.delete(view.loopKey);
+    }
     const signalKind: RunawayGuardSignalKind =
       view.kind === 'polling' ? 'polling_repeat' : 'unchanged_progress_repeat';
     recordMaxOccurrences(sinks.state, signalKind, occurrences);

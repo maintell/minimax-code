@@ -16,12 +16,16 @@
  * via `__setPtySpawnerForTests` without paying the cost of loading the
  * native binding (which is also unavailable in vitest's sandbox).
  */
+import { homedir } from "node:os";
 import { v4 } from "uuid";
+import { LOCAL_DESKTOP_RUNTIME_ID } from "@mavis/shared/desktop-runtime";
 import { nativeTheme } from "electron";
 import { logger } from "../../utils";
 import { IPC_CHANNELS } from "../../config/constants";
 import { detectShell } from "./shell-detect";
 import { resolveTerminalCwd } from "./cwd";
+import { resolveWindowsPtyCommand, formatWindowsMissingPtyCommandError } from "./windows-command";
+import { isIgnoredWindowsConsoleHelper, createWindowsChildProcessProbe } from "./windows-process-probe";
 import { OscTitleParser } from "./osc-parser";
 import { ScrollbackBuffer } from "./ring-buffer";
 let cachedSpawner = null;
@@ -46,12 +50,17 @@ const TITLE_BROADCAST_DEBOUNCE_MS = 80;
 export class TerminalManager {
     constructor(options = {}) {
         this.terminals = new Map();
+        this.runtimeSuspensions = new Map();
         this.pendingCreations = new Set();
         this.dataObservers = new Set();
+        this.windowsProbe = null;
         this.options = {
             spawner: options.spawner ?? null,
             scrollbackCapacity: options.scrollbackCapacity ?? 10000,
             titleBroadcastDebounceMs: options.titleBroadcastDebounceMs ?? TITLE_BROADCAST_DEBOUNCE_MS,
+            windowsCommandDeps: options.windowsCommandDeps,
+            windowsChildProcessProbe: options.windowsChildProcessProbe,
+            windowsProcessProbeOptions: options.windowsProcessProbeOptions,
         };
     }
     /**
@@ -77,31 +86,82 @@ export class TerminalManager {
         if (!requestedCwd) {
             throw new Error('TerminalManager.create: cwd is required');
         }
-        const pending = { sessionId, cancelled: false };
-        this.pendingCreations.add(pending);
+        const runtimeId = params.runtimeId ?? LOCAL_DESKTOP_RUNTIME_ID;
+        const reservation = this.reserveCreation(sessionId, runtimeId);
         let resolved;
         try {
             resolved = await resolveTerminalCwd(requestedCwd);
         }
         finally {
-            this.pendingCreations.delete(pending);
+            reservation.release();
         }
-        if (pending.cancelled)
-            throw new Error('Terminal creation cancelled during cleanup');
+        reservation.assertActive();
         const { cwd, cwdFallbackFrom } = resolved;
         const shellInfo = detectShell();
         const shellPath = shellOverride && shellOverride.length > 0 ? shellOverride : shellInfo.path;
         const shellType = shellOverride ? shellInfo.type : shellInfo.type;
-        const spawner = this.options.spawner ?? loadDefaultSpawner();
         // Use login + interactive flags on Unix so user dotfiles run; on Windows
         // PowerShell we suppress the profile to keep startup deterministic.
         const args = computeShellArgs(shellInfo.isWindows, shellType);
-        const env = buildTerminalEnv(process.env);
+        // A reassignment while the cwd resolves moves this terminal along with the others.
+        const result = await this.createProgram(reservation.sessionId, {
+            command: shellPath,
+            args,
+            cwd,
+            shellType,
+            title: shellType,
+            runtimeId,
+        });
+        return { ...result, ...(cwdFallbackFrom ? { cwdFallbackFrom } : {}) };
+    }
+    /** Keep async preparation within session/runtime cleanup ownership. */
+    reserveCreation(sessionId, runtimeId) {
+        const pending = { sessionId, runtimeId, cancelled: false };
+        this.pendingCreations.add(pending);
+        return {
+            get sessionId() {
+                return pending.sessionId;
+            },
+            assertActive: () => {
+                if (pending.cancelled)
+                    throw new Error('Terminal creation cancelled during cleanup');
+            },
+            release: () => {
+                this.pendingCreations.delete(pending);
+            },
+        };
+    }
+    /** Spawn a Main-authorized program, used by SSH and inline terminals. */
+    async createProgram(sessionId, spec) {
+        if (!sessionId)
+            throw new Error('TerminalManager.createProgram: sessionId is required');
+        if (!spec.command)
+            throw new Error('TerminalManager.createProgram: command is required');
+        if (this.runtimeSuspensions.has(spec.runtimeId)) {
+            throw new Error('Terminal runtime is unavailable');
+        }
+        const spawnCwd = spec.cwd || homedir();
+        const shellInfo = detectShell();
+        const spawner = this.options.spawner ?? loadDefaultSpawner();
+        const env = buildTerminalEnv(spec.env ?? process.env);
+        let spawnCommand = spec.command;
+        if (shellInfo.isWindows) {
+            const resolution = resolveWindowsPtyCommand(spec.command, env, {
+                platform: 'win32',
+                cwd: spawnCwd,
+                ...this.options.windowsCommandDeps,
+            });
+            if (!resolution.resolvedPath) {
+                logger.error(`[TerminalManager] executable not found on Windows: command=${spec.command} cwd=${spawnCwd} checkedSystemFallback=${resolution.checkedSystemFallback}`);
+                throw new Error(formatWindowsMissingPtyCommandError(spec.command, resolution.checkedSystemFallback));
+            }
+            spawnCommand = resolution.resolvedPath;
+        }
         let ptyHandle;
         try {
-            ptyHandle = spawner(shellPath, args, {
+            ptyHandle = spawner(spawnCommand, [...spec.args], {
                 name: 'xterm-256color',
-                cwd,
+                cwd: spawnCwd,
                 env,
                 cols: DEFAULT_COLS,
                 rows: DEFAULT_ROWS,
@@ -110,17 +170,18 @@ export class TerminalManager {
             });
         }
         catch (err) {
-            logger.error(`[TerminalManager] failed to spawn pty: shell=${shellPath} cwd=${cwd} err=${String(err)}`);
+            logger.error(`[TerminalManager] failed to spawn pty: command=${spec.command}${spawnCommand !== spec.command ? ` resolved=${spawnCommand}` : ''} cwd=${spawnCwd} err=${String(err)}`);
             throw err instanceof Error ? err : new Error(String(err));
         }
         const id = v4();
         const record = {
             id,
             sessionId,
-            cwd,
-            shell: shellPath,
-            shellType,
-            title: shellType,
+            runtimeId: spec.runtimeId,
+            cwd: spawnCwd,
+            shell: spawnCommand,
+            shellType: spec.shellType,
+            title: spec.title,
             createdAt: Date.now(),
             pty: ptyHandle,
             subscribers: new Map(),
@@ -129,7 +190,11 @@ export class TerminalManager {
             oscParser: new OscTitleParser(),
             exited: false,
             exitCode: null,
-            disposers: [],
+            disposers: spec.onDispose ? [spec.onDispose] : [],
+            preserveCwd: spec.preserveCwd,
+            inline: spec.inline,
+            outputFilter: spec.outputFilter,
+            onExit: spec.onExit,
             pendingTitle: null,
             titleBroadcastTimer: null,
         };
@@ -142,25 +207,44 @@ export class TerminalManager {
         record.disposers.push(() => safeDispose(dataDisp));
         record.disposers.push(() => safeDispose(exitDisp));
         this.terminals.set(id, record);
-        logger.info(`[TerminalManager] created terminal id=${id} session=${sessionId} shell=${shellPath} cwd=${cwd}`);
+        if (spec.initialInput) {
+            try {
+                ptyHandle.write(spec.initialInput);
+            }
+            catch (error) {
+                this.terminals.delete(id);
+                for (const dispose of record.disposers)
+                    dispose();
+                ptyHandle.kill();
+                throw error;
+            }
+        }
+        if (process.platform === 'win32' &&
+            !spec.inline &&
+            spec.runtimeId === LOCAL_DESKTOP_RUNTIME_ID &&
+            !this.options.windowsChildProcessProbe) {
+            this.getOrCreateWindowsProbe().warmUp();
+        }
+        logger.info(`[TerminalManager] created terminal id=${id} session=${sessionId} runtime=${spec.runtimeId} command=${spec.command}${spawnCommand !== spec.command ? ` resolved=${spawnCommand}` : ''} cwd=${spawnCwd}`);
         return {
             terminalId: id,
             title: record.title,
             shellType: record.shellType,
-            ...(cwdFallbackFrom ? { cwdFallbackFrom } : {}),
+            cwd: spawnCwd,
         };
     }
-    /** Return metadata for every terminal owned by `sessionId`. */
+    /** Return sidebar terminal metadata; inline PTYs retain their message owner. */
     list(params) {
-        const { sessionId } = params;
+        const { sessionId, runtimeId = LOCAL_DESKTOP_RUNTIME_ID } = params;
         const out = [];
         for (const t of this.terminals.values()) {
-            if (t.sessionId === sessionId) {
+            if (t.sessionId === sessionId && t.runtimeId === runtimeId && !t.inline) {
                 out.push({
                     id: t.id,
                     title: t.title,
                     shellType: t.shellType,
                     exited: t.exited,
+                    cwd: t.cwd,
                 });
             }
         }
@@ -171,13 +255,16 @@ export class TerminalManager {
      * the scrollback snapshot, and resizes the PTY to the renderer's
      * viewport so output wraps correctly.
      */
-    async attach(terminalId, subscriber, cols, rows) {
-        const record = this.requireTerminal(terminalId);
+    async attach(terminalId, subscriber, cols, rows, runtimeId = LOCAL_DESKTOP_RUNTIME_ID) {
+        const record = this.requireTerminalForRuntime(terminalId, runtimeId);
         if (subscriber.isDestroyed()) {
             logger.warn(`[TerminalManager] attach skipped — subscriber destroyed (terminal=${terminalId})`);
             return { scrollback: record.scrollback.snapshot() };
         }
-        if (!record.exited && !record.directoryRecoveryCompleted) {
+        if (record.runtimeId === LOCAL_DESKTOP_RUNTIME_ID &&
+            !record.exited &&
+            !record.preserveCwd &&
+            !record.directoryRecoveryCompleted) {
             const resolved = await resolveTerminalCwd(record.cwd);
             if (this.terminals.get(terminalId) !== record)
                 throw new Error(`Terminal not found: ${terminalId}`);
@@ -199,13 +286,14 @@ export class TerminalManager {
                     return { scrollback: record.scrollback.snapshot() };
                 record.recovery ?? (record.recovery = this.create({
                     sessionId: record.sessionId,
+                    runtimeId: record.runtimeId,
                     cwd: resolved.cwd,
                     shellOverride: record.shell,
                 }));
                 try {
                     const replacementTerminal = await record.recovery;
                     if (this.terminals.get(terminalId) !== record) {
-                        this.dispose(replacementTerminal.terminalId);
+                        this.dispose(replacementTerminal.terminalId, record.runtimeId);
                         throw new Error(`Terminal not found: ${terminalId}`);
                     }
                     // The renderer may discard this reply after switching away. Only an
@@ -252,8 +340,8 @@ export class TerminalManager {
         this.removeSubscriber(record, subscriber.id);
     }
     /** Forward stdin from the renderer into the PTY. */
-    write(terminalId, data) {
-        const record = this.terminals.get(terminalId);
+    write(terminalId, data, runtimeId = LOCAL_DESKTOP_RUNTIME_ID) {
+        const record = this.getTerminalForRuntime(terminalId, runtimeId);
         if (!record || record.exited)
             return;
         try {
@@ -264,8 +352,8 @@ export class TerminalManager {
         }
     }
     /** Resize the PTY (rows/cols must be >= 1). */
-    resize(terminalId, cols, rows) {
-        const record = this.terminals.get(terminalId);
+    resize(terminalId, cols, rows, runtimeId = LOCAL_DESKTOP_RUNTIME_ID) {
+        const record = this.getTerminalForRuntime(terminalId, runtimeId);
         if (!record || record.exited)
             return;
         if (!Number.isFinite(cols) || !Number.isFinite(rows) || cols < 1 || rows < 1) {
@@ -280,13 +368,103 @@ export class TerminalManager {
     }
     /**
      * Kill the PTY and remove the record. Subsequent calls are no-ops.
-     * Subscribers receive a final `TERMINAL_EXIT` event.
+     * Explicit disposal removes listeners before killing the PTY. Runtime
+     * revocation uses disposeByRuntime to notify subscribers of the forced exit.
      */
-    dispose(terminalId) {
-        const record = this.terminals.get(terminalId);
+    dispose(terminalId, runtimeId = LOCAL_DESKTOP_RUNTIME_ID) {
+        const record = this.getTerminalForRuntime(terminalId, runtimeId);
         if (!record)
             return;
         this.killAndCleanup(record);
+    }
+    /**
+     * Check whether a local interactive terminal currently has an active
+     * foreground/child command running (excluding an idle login shell).
+     * SSH terminals run `ssh` locally and cannot inspect remote shell children
+     * from the host OS, so they report `{ running: false }`.
+     */
+    async getActiveProcess(terminalId, runtimeId = LOCAL_DESKTOP_RUNTIME_ID) {
+        const record = this.getTerminalForRuntime(terminalId, runtimeId);
+        if (!record ||
+            record.exited ||
+            record.inline ||
+            record.runtimeId !== LOCAL_DESKTOP_RUNTIME_ID) {
+            return { running: false };
+        }
+        if (process.platform === 'win32') {
+            return this.getActiveWindowsProcess(terminalId, record);
+        }
+        return getActivePosixProcess(record);
+    }
+    async getActiveWindowsProcess(terminalId, record) {
+        const pid = record.pty.pid;
+        if (!Number.isInteger(pid) || pid <= 0)
+            return { running: false };
+        const childName = this.options.windowsChildProcessProbe
+            ? await this.options.windowsChildProcessProbe(pid)
+            : await this.getOrCreateWindowsProbe().probe(pid);
+        if (this.terminals.get(terminalId) !== record ||
+            record.exited ||
+            !childName ||
+            isIgnoredWindowsConsoleHelper(childName)) {
+            return { running: false };
+        }
+        const display = cleanProcessDisplayName(childName);
+        return display ? { running: true, processName: display } : { running: true };
+    }
+    getOrCreateWindowsProbe() {
+        this.windowsProbe ?? (this.windowsProbe = createWindowsChildProcessProbe(this.options.windowsProcessProbeOptions));
+        return this.windowsProbe;
+    }
+    releaseWindowsProbeIfIdle() {
+        if (!this.windowsProbe)
+            return;
+        for (const record of this.terminals.values()) {
+            if (!record.exited && !record.inline && record.runtimeId === LOCAL_DESKTOP_RUNTIME_ID) {
+                return;
+            }
+        }
+        this.windowsProbe.dispose();
+        this.windowsProbe = null;
+    }
+    /** Revoke interactive PTYs only; Runtime daemon tasks have a separate owner. */
+    disposeByRuntime(runtimeId) {
+        for (const pending of this.pendingCreations) {
+            if (pending.runtimeId === runtimeId)
+                pending.cancelled = true;
+        }
+        for (const record of Array.from(this.terminals.values())) {
+            if (record.runtimeId === runtimeId)
+                this.killAndCleanup(record, true);
+        }
+    }
+    /** Prevent replacement PTYs while project removal awaits transport cleanup. */
+    suspendRuntime(runtimeId) {
+        this.runtimeSuspensions.set(runtimeId, (this.runtimeSuspensions.get(runtimeId) ?? 0) + 1);
+        this.disposeByRuntime(runtimeId);
+        let released = false;
+        return () => {
+            if (released)
+                return;
+            released = true;
+            const remaining = (this.runtimeSuspensions.get(runtimeId) ?? 1) - 1;
+            if (remaining === 0)
+                this.runtimeSuspensions.delete(runtimeId);
+            else
+                this.runtimeSuspensions.set(runtimeId, remaining);
+        };
+    }
+    /** Move live PTYs to a new owner, e.g. when a Home draft becomes a session. */
+    reassignSession(fromSessionId, toSessionId, runtimeId = LOCAL_DESKTOP_RUNTIME_ID) {
+        for (const t of this.terminals.values()) {
+            if (t.sessionId === fromSessionId && t.runtimeId === runtimeId)
+                t.sessionId = toSessionId;
+        }
+        for (const pending of this.pendingCreations) {
+            if (pending.sessionId === fromSessionId && pending.runtimeId === runtimeId) {
+                pending.sessionId = toSessionId;
+            }
+        }
     }
     /** Dispose every PTY belonging to `sessionId`. */
     disposeBySession(sessionId) {
@@ -310,6 +488,8 @@ export class TerminalManager {
         for (const t of Array.from(this.terminals.values())) {
             this.killAndCleanup(t);
         }
+        this.windowsProbe?.dispose();
+        this.windowsProbe = null;
     }
     /**
      * Visible for tests — read the internal record. Do NOT use from production
@@ -332,8 +512,22 @@ export class TerminalManager {
         }
         return record;
     }
+    requireTerminalForRuntime(id, runtimeId) {
+        const record = this.requireTerminal(id);
+        if (record.runtimeId !== runtimeId) {
+            throw new Error(`Terminal runtime mismatch: ${id}`);
+        }
+        return record;
+    }
+    getTerminalForRuntime(id, runtimeId) {
+        const record = this.terminals.get(id);
+        return record?.runtimeId === runtimeId ? record : undefined;
+    }
     handleData(record, data) {
         if (this.terminals.get(record.id) !== record || record.exited)
+            return;
+        data = record.outputFilter ? record.outputFilter(data) : data;
+        if (!data)
             return;
         record.scrollback.append(data);
         // Title extraction — emit only on change so renderers don't churn.
@@ -348,10 +542,16 @@ export class TerminalManager {
         this.broadcast(record, IPC_CHANNELS.TERMINAL_OUTPUT, {
             terminalId: record.id,
             data,
+            runtimeId: record.runtimeId,
         });
         for (const observer of this.dataObservers) {
             try {
-                observer({ sessionId: record.sessionId, terminalId: record.id, data });
+                observer({
+                    sessionId: record.sessionId,
+                    terminalId: record.id,
+                    runtimeId: record.runtimeId,
+                    data,
+                });
             }
             catch (err) {
                 logger.warn(`[TerminalManager] data observer failed: ${String(err)}`);
@@ -361,11 +561,19 @@ export class TerminalManager {
     handleExit(record, exitCode) {
         if (this.terminals.get(record.id) !== record || record.exited)
             return;
+        if (record.outputFilter) {
+            const final = record.outputFilter('', true);
+            record.outputFilter = undefined;
+            if (final)
+                this.handleData(record, final);
+        }
         record.exited = true;
         record.exitCode = exitCode;
+        record.onExit?.(exitCode);
         this.broadcast(record, IPC_CHANNELS.TERMINAL_EXIT, {
             terminalId: record.id,
             exitCode,
+            runtimeId: record.runtimeId,
         });
         this.clearPendingTitleBroadcast(record);
         // Drop the listener disposers — keep the record so a renderer can still
@@ -373,6 +581,7 @@ export class TerminalManager {
         for (const fn of record.disposers)
             fn();
         record.disposers = [];
+        this.releaseWindowsProbeIfIdle();
     }
     broadcast(record, channel, payload) {
         const dead = [];
@@ -412,6 +621,7 @@ export class TerminalManager {
             this.broadcast(record, IPC_CHANNELS.TERMINAL_TITLE, {
                 terminalId: record.id,
                 title: pendingTitle,
+                runtimeId: record.runtimeId,
             });
         }, this.options.titleBroadcastDebounceMs);
     }
@@ -422,7 +632,7 @@ export class TerminalManager {
         }
         record.pendingTitle = null;
     }
-    killAndCleanup(record) {
+    killAndCleanup(record, notifyRevocation = false) {
         this.terminals.delete(record.id);
         this.clearPendingTitleBroadcast(record);
         // Dispose listeners BEFORE kill to prevent ThreadSafeFunction callbacks
@@ -431,6 +641,13 @@ export class TerminalManager {
             fn();
         record.disposers = [];
         if (!record.exited) {
+            if (notifyRevocation) {
+                this.broadcast(record, IPC_CHANNELS.TERMINAL_EXIT, {
+                    terminalId: record.id,
+                    runtimeId: record.runtimeId,
+                    exitCode: null,
+                });
+            }
             try {
                 record.pty.kill();
             }
@@ -442,13 +659,11 @@ export class TerminalManager {
             this.removeSubscriber(record, id);
         record.scrollback.clear();
         record.oscParser.reset();
+        this.releaseWindowsProbeIfIdle();
         logger.info(`[TerminalManager] disposed terminal id=${record.id}`);
     }
 }
 
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
 function computeShellArgs(isWindows, shellType) {
     if (!isWindows) {
         // Unix: load the user's profile so PATH and aliases match the regular
@@ -514,6 +729,47 @@ function resolveTerminalUtf8LocaleFallback() {
     }
     return 'C.UTF-8';
 }
+function getActivePosixProcess(record) {
+    let rawProcess;
+    try {
+        rawProcess = record.pty.process;
+    }
+    catch {
+        return { running: false };
+    }
+    if (!rawProcess || rawProcess === 'kernel_task') {
+        return { running: false };
+    }
+    const fgName = normalizeProcessBaseName(rawProcess);
+    if (!fgName)
+        return { running: false };
+    const shellBase = normalizeProcessBaseName(record.shell);
+    const shellTypeBase = normalizeProcessBaseName(record.shellType);
+    // Darwin truncates `p_comm` to MAXCOMLEN (16 bytes).
+    const matchesShell = fgName === shellBase ||
+        fgName === shellTypeBase ||
+        (process.platform === 'darwin' && shellBase.length > 16 && fgName === shellBase.slice(0, 16));
+    if (matchesShell) {
+        return { running: false };
+    }
+    const display = cleanProcessDisplayName(rawProcess);
+    return display ? { running: true, processName: display } : { running: true };
+}
+function normalizeProcessBaseName(raw) {
+    const trimmed = raw.trim().replace(/^-+/, '');
+    if (!trimmed)
+        return '';
+    const base = trimmed.split(/[\\/]/).pop() ?? '';
+    return base.replace(/\.exe$/i, '').toLowerCase();
+}
+function cleanProcessDisplayName(raw) {
+    const trimmed = raw.trim().replace(/^-+/, '');
+    if (!trimmed)
+        return '';
+    const token = trimmed.split(/\s+/)[0] ?? '';
+    const base = token.split(/[\\/]/).pop() ?? token;
+    return base.replace(/\.exe$/i, '');
+}
 function safeDispose(disp) {
     try {
         disp?.dispose();
@@ -523,9 +779,6 @@ function safeDispose(disp) {
         // already gone.
     }
 }
-// ---------------------------------------------------------------------------
-// Singleton accessor
-// ---------------------------------------------------------------------------
 let singleton = null;
 export function getTerminalManager() {
     if (!singleton) {

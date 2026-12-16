@@ -3,11 +3,18 @@ import { isInlineDisplayDataUrl, toConversationCommittedMessage, } from '../sess
 /** v2 service implementation injected into hosted v1 compatibility consumers. */
 export class V1ConversationCompatibilityService {
     options;
+    taskConcurrency;
     constructor(options) {
         this.options = options;
+        const { taskOccupancy } = options;
+        if (taskOccupancy) {
+            this.taskConcurrency = {
+                occupancy: async (parentSessionId) => taskOccupancy(parentSessionId),
+            };
+        }
     }
     query = {
-        getSession: async (sessionId) => toConversationSession(await this.options.sessions.query.find(sessionId)),
+        getSession: async (sessionId) => this.withSideChatRelation(toConversationSession(await this.options.sessions.query.find(sessionId))),
         listSessions: async (options) => (await this.options.sessions.query.listExact(toSessionListOptions(options))).map(toRequiredConversationSession),
         listMessages: async (sessionId, options) => {
             const page = await this.options.sessions.messages.query.list({
@@ -73,6 +80,9 @@ export class V1ConversationCompatibilityService {
                     completion: this.resolveAcceptedTurn(input.sessionId, result.turnId, result.completion),
                 };
             }
+            if (result.mode === 'queued') {
+                return { turnId: result.turnId, mode: 'queued', queue: result.queue };
+            }
             return { turnId: result.turnId, mode: result.mode };
         },
         listQueued: async (sessionId) => (await this.options.sessions.queue.list(sessionId)).map(toQueuedItem),
@@ -131,6 +141,27 @@ export class V1ConversationCompatibilityService {
             });
             return result.status === 'aborted' || result.status === 'released';
         },
+        interruptTurn: async ({ sessionId, reason, turnId, initiator }) => {
+            const result = await this.options.turns.abort({
+                sessionId,
+                reason,
+                ...(turnId ? { turnId } : {}),
+                ...(initiator ? { initiator } : {}),
+            });
+            // `released` means the Turn was claimed but had not started executing;
+            // either way it is gone, which is what the caller asked for.
+            switch (result.status) {
+                case 'aborted':
+                case 'released':
+                    return { status: 'aborted', turnId: result.turnId };
+                case 'abort-timeout':
+                    return { status: 'abort-timeout', turnId: result.turnId };
+                case 'not-running':
+                    return { status: 'not-running' };
+                case 'turn-mismatch':
+                    return { status: 'turn-mismatch' };
+            }
+        },
         dispatchQueue: (sessionId) => this.wake(sessionId),
     };
     maintenance = {
@@ -150,6 +181,12 @@ export class V1ConversationCompatibilityService {
             return toCompactionOutcome(result, input.sessionId);
         },
     };
+    withSideChatRelation(session) {
+        if (!session)
+            return undefined;
+        const relation = this.options.sessions.sideChats?.relation(session.sessionId);
+        return relation ? { ...session, sideChat: { mainSessionId: relation.mainSessionId } } : session;
+    }
     async createSession(input) {
         const agentName = await this.options.resolveAgentWriteTarget(input.agentName);
         if (input.sessionType === 'root') {
@@ -204,6 +241,9 @@ export class V1ConversationCompatibilityService {
                         itemId: result.queue.itemId,
                         position: result.queue.position,
                         ahead: result.queue.ahead,
+                        ...(result.queue.dispatched !== undefined
+                            ? { dispatched: result.queue.dispatched }
+                            : {}),
                     },
                 }
                 : {}),
@@ -262,12 +302,14 @@ function sessionClassification(input) {
         ...(input.visibility ? { visibility: input.visibility } : {}),
         ...(input.purpose ? { purpose: input.purpose } : {}),
         ...(input.originCronId ? { originCronId: input.originCronId } : {}),
+        ...(input.createdBySessionId ? { createdBySessionId: input.createdBySessionId } : {}),
     };
 }
 function sessionPresentation(input) {
     return {
         ...(input.title !== undefined ? { title: input.title } : {}),
         ...(input.runLocation ? { runLocation: input.runLocation } : {}),
+        ...(input.runLocationRequest ? { runLocationRequest: input.runLocationRequest } : {}),
         ...(input.appMode ? { appMode: input.appMode } : {}),
     };
 }
@@ -283,10 +325,12 @@ function sessionExecutionPreferences(input) {
         ...(hasConversationTaskModelSelection(input.taskModelSelection)
             ? { taskModelSelection: input.taskModelSelection }
             : {}),
+        ...(input.taskToolEntry ? { taskToolEntry: input.taskToolEntry } : {}),
         ...(input.isDefaultWorkspace !== undefined
             ? { isDefaultWorkspace: input.isDefaultWorkspace }
             : {}),
         ...(input.origin ? { origin: input.origin } : {}),
+        ...(input.pluginAgentDefinition ? { pluginAgentDefinition: input.pluginAgentDefinition } : {}),
     };
 }
 function toQueueMessage(message) {
@@ -317,11 +361,22 @@ function toQueueAttachment(input) {
             ...(dataUrl ? { dataUrl } : {}),
             ...(input.assetId ? { assetId: input.assetId } : {}),
             ...(input.error ? { error: input.error } : {}),
+            ...queueAssetReferenceFields(input),
         },
     ];
 }
+function queueAssetReferenceFields(input) {
+    if (!input.driveNodeId)
+        return {};
+    return {
+        driveNodeId: input.driveNodeId,
+        ...(input.drivePath ? { drivePath: input.drivePath } : {}),
+        ...(input.sizeBytes !== undefined ? { sizeBytes: input.sizeBytes } : {}),
+    };
+}
 function hasQueueAttachmentPayload(input, filePath, dataUrl) {
-    return Boolean(filePath || dataUrl || input.assetId || input.error);
+    // An asset library reference has no local payload; its node is the payload.
+    return Boolean(filePath || dataUrl || input.assetId || input.error || input.driveNodeId);
 }
 async function cleanupRejectedRegistration(operation, discardCreated) {
     try {
@@ -334,10 +389,15 @@ async function cleanupRejectedRegistration(operation, discardCreated) {
 }
 function queueAttachmentMetadata(input, filePath) {
     return {
-        type: input.type === 'image' ? 'image' : 'file',
+        type: queueAttachmentType(input),
         fileName: input.fileName?.trim() || attachmentFileName(filePath),
         mimeType: input.mimeType?.trim() ?? '',
     };
+}
+function queueAttachmentType(input) {
+    if (input.type === 'folder' && input.driveNodeId)
+        return 'folder';
+    return input.type === 'image' ? 'image' : 'file';
 }
 function attachmentFileName(filePath) {
     const normalized = filePath.replaceAll('\\', '/');
@@ -374,11 +434,19 @@ function toQueuedItem(item) {
             ...(item.message.channelContext ? { channelContext: item.message.channelContext } : {}),
             ...(item.model ? { model: toConversationQueueModel(item.model) } : {}),
         },
+        ...queuedBatchOrigins(item),
         createdAt: item.createdAt,
         ...(item.clientRequestId ? { clientRequestId: item.clientRequestId } : {}),
         ...(item.dedupeKey ? { dedupeKey: item.dedupeKey } : {}),
         ...(item.expiresAt !== undefined ? { expiresAt: item.expiresAt } : {}),
     };
+}
+function queuedBatchOrigins(item) {
+    const batchOrigins = item.immediateSendBatch?.members.flatMap((member) => {
+        const origin = member.message.origin ?? member.provenance.sourceContext?.origin;
+        return origin === undefined ? [] : [origin];
+    });
+    return batchOrigins ? { batchOrigins } : {};
 }
 function toConversationAttachment(attachment) {
     if (!isInlineDisplayDataUrl(attachment.dataUrl))
@@ -409,14 +477,29 @@ function toTurnResult(turnId, outcome, messages, workspaceDir) {
 }
 function toConversationCommittedFacts(facts) {
     const observation = facts.fileChangeObservation;
-    if (!observation)
+    const savedPtcScripts = facts.savedPtcScripts;
+    if (!observation && !savedPtcScripts?.length)
         return {};
     return {
-        fileChangeObservation: {
-            fileChange: observation.fileChange,
-            ...(observation.changedFiles ? { changedFiles: [...observation.changedFiles] } : {}),
-            observationNotes: [...observation.observationNotes],
-        },
+        ...(observation
+            ? {
+                fileChangeObservation: {
+                    fileChange: observation.fileChange,
+                    ...(observation.changedFiles ? { changedFiles: [...observation.changedFiles] } : {}),
+                    observationNotes: [...observation.observationNotes],
+                },
+            }
+            : {}),
+        ...(savedPtcScripts?.length
+            ? {
+                savedPtcScripts: savedPtcScripts.map((script) => ({
+                    path: script.path,
+                    scope: script.scope,
+                    ...(script.description ? { description: script.description } : {}),
+                    overwritten: script.overwritten,
+                })),
+            }
+            : {}),
     };
 }
 function toCompactionOutcome(result, sessionId) {

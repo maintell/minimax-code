@@ -1,10 +1,15 @@
-import { getRuntimePresetKey, resolveModelAvailability } from '@mavis/config';
+import {
+  getRuntimePresetKey,
+  resolveModelAvailability,
+  resolveModelReplacement,
+  type ModelReference,
+} from '@mavis/config';
 import { ThinkingLevel } from '@mavis/protocol';
 
 import type { LocalConversationRuntimeConfig, LocalModelConfig } from '../contracts.js';
 import { MANAGED_MINIMAX_PROVIDER_ID } from '../identity.js';
 import { modelConfigForRef } from './list-models.js';
-import { resolveLegacyMinimaxModel } from './model-selection.js';
+import { resolveLegacyMinimaxModel, sanitizeStoredModelParameters } from './model-selection.js';
 import {
   CUSTOM_PROVIDER_ID_PREFIX,
   formatModelKey,
@@ -17,7 +22,7 @@ import {
   resolveMiniMaxM3ThinkingMode,
   normalizeModelThinkingEffort,
   normalizeModelThinkingEffortOptions,
-  resolveModelThinkingMiddleEffort,
+  resolveDefaultThinkingEffort,
   modelRefForModel,
   type ManagedModelParameterSnapshot,
 } from '../resolution/model-ref.js';
@@ -50,6 +55,22 @@ export interface AgentModelSelectionSource {
   readonly defaultMissingEffortOff?: boolean;
   /** Only the Runtime default may apply `defaultModelVariant` to an omitted M3 switch. */
   readonly usesRuntimeDefaultVariant?: boolean;
+  /**
+   * 这一级给了模型却没给强度时，只要这个模型有可选的思考强度就直接报错并列出可选值，
+   * 不替它选默认档位，也不当成关闭思考。
+   */
+  readonly requireExplicitEffort?: boolean;
+  /**
+   * 新建子对话的目标 Agent 显式配了与父会话相同的模型：未显式填写的参数继续继承下一级同模型来源。
+   */
+  readonly inheritSameModelSource?: boolean;
+  /**
+   * 这一级的 `contextWindow` 来自已保存的 Agent 定义（agent.md）：当前受管目录不再提供这个
+   * 窗口时忽略它、回退到模型自己的默认窗口，并记一条诊断，而不是抛 400。官方目录撤下某个
+   * 窗口或换账号之后，已保存该窗口的 Agent 仍然要能启动和派发。请求直传的来源不带这个标记，
+   * 保持严格校验。
+   */
+  readonly dropUnavailableContextWindow?: boolean;
 }
 
 export interface AgentModelSelectionDiagnostic {
@@ -67,10 +88,13 @@ export interface ResolvedAgentModelSelection {
   readonly providerId: string;
   readonly modelId: string;
   readonly source: string;
+  readonly inheritedSource?: string;
   readonly effort?: string;
   readonly contextWindow?: number;
   readonly maxOutputTokens?: number;
   readonly diagnostics: readonly AgentModelSelectionDiagnostic[];
+  /** Set when an execution-time read replaced a retired official model. */
+  readonly replacedFrom?: ModelReference;
 }
 
 /**
@@ -82,12 +106,20 @@ export interface ResolvedAgentModelSelection {
 export function resolveEffectiveAgentModelSelection(input: {
   readonly config: LocalConversationRuntimeConfig;
   readonly sources: readonly AgentModelSelectionSource[];
+  /**
+   * Execution reads replace a retired official model (its effort/limits are
+   * dropped) instead of failing; saves keep validating strictly.
+   */
+  readonly replaceRetired?: boolean;
 }): ResolvedAgentModelSelection | undefined {
+  const retired = input.replaceRetired
+    ? replaceRetiredSourceModel(input.config, input.sources)
+    : undefined;
   let resolved: ResolvedAgentModelSelection;
   try {
     resolved = resolveAgentModelSelection({
       config: input.config,
-      sources: input.sources,
+      sources: retired?.sources ?? input.sources,
     });
   } catch (error) {
     if (error instanceof AgentModelSelectionError && error.code === 'MODEL_SELECTION_INCOMPLETE') {
@@ -102,8 +134,61 @@ export function resolveEffectiveAgentModelSelection(input: {
     preset: getRuntimePresetKey(),
     source: 'config_default',
   });
-  if (availability.available) return resolved;
+  if (availability.available) {
+    return retired ? { ...resolved, replacedFrom: retired.replacedFrom } : resolved;
+  }
   throw new AgentModelSelectionError('MODEL_SELECTION_INVALID', availability.message);
+}
+
+/**
+ * The winning model source with a retired official model swapped for its
+ * replacement (Runtime default, else delivered default). The replaced group
+ * keeps no effort/limits: they belonged to the retired model.
+ *
+ * With no source naming a model (an AUTO Agent), the Runtime default is the
+ * model this read runs, so it is checked the same way. Its replacement is
+ * inserted ahead of the Runtime default that `withRuntimeDefault` appends;
+ * sources below the winning model never contribute, so the retired default's
+ * effort, context and variant stay behind.
+ */
+function replaceRetiredSourceModel(
+  config: LocalConversationRuntimeConfig,
+  sources: readonly AgentModelSelectionSource[],
+):
+  | {
+      readonly sources: readonly AgentModelSelectionSource[];
+      readonly replacedFrom: ModelReference;
+    }
+  | undefined {
+  const index = sources.findIndex(({ selection }) => selection?.model !== undefined);
+  const source = index < 0 ? undefined : sources[index];
+  const parsed = parseSourceQualifiedModelKey(
+    source ? source.selection?.model : config.defaultModel,
+  );
+  if (!parsed) return undefined;
+  const outcome = resolveModelReplacement({
+    config,
+    providerId: parsed.providerId,
+    modelId: parsed.modelId,
+    preset: getRuntimePresetKey(),
+    fallbacks: source ? [parseSourceQualifiedModelKey(config.defaultModel)] : [],
+  });
+  if (outcome.kind !== 'replaced') return undefined;
+  const model = formatModelKey(outcome.model.providerId, outcome.model.modelId);
+  const next = [...sources];
+  if (source) {
+    next[index] = {
+      source: source.source,
+      selection: { model },
+      ...(source.requireCatalog ? { requireCatalog: true } : {}),
+    };
+  } else {
+    next.push({ source: 'runtime-default', selection: { model } });
+  }
+  return {
+    sources: next,
+    replacedFrom: { providerId: parsed.providerId, modelId: parsed.modelId },
+  };
 }
 
 /** Config editing must remain available when a previously selected model was removed. */
@@ -185,6 +270,7 @@ export class AgentModelSelectionError extends Error {
       | 'MODEL_SELECTION_INCOMPLETE'
       | 'MODEL_SELECTION_INVALID'
       | 'MODEL_EFFORT_UNSUPPORTED'
+      | 'MODEL_EFFORT_REQUIRED'
       | 'MODEL_LIMIT_INVALID'
       | 'MODEL_LIMIT_UNAVAILABLE',
     message: string,
@@ -205,7 +291,9 @@ export function resolveAgentModelSelection(input: {
   readonly sources: readonly AgentModelSelectionSource[];
 }): ResolvedAgentModelSelection {
   const context = resolveSelectionContext(input);
-  const { sources, modelIndex, modelSource, model, modelConfig, contributors } = context;
+  assertExplicitEffort(input.config, context);
+  const { sources, modelIndex, modelSource, model, modelConfig, contributors, inheritedSource } =
+    context;
   if (
     model.providerId === MANAGED_MINIMAX_PROVIDER_ID &&
     input.config.minimaxModelSource !== 'minimax_api_key'
@@ -235,6 +323,7 @@ export function resolveAgentModelSelection(input: {
     providerId: model.providerId,
     modelId: model.modelId,
     source: modelSource.source,
+    ...(inheritedSource ? { inheritedSource: inheritedSource.source } : {}),
     ...(effort ? { effort } : {}),
     ...(contextWindow.effective === undefined ? {} : { contextWindow: contextWindow.effective }),
     ...(maxOutputTokens.effective === undefined
@@ -253,55 +342,184 @@ function resolveManagedAgentSelection(
   config: LocalConversationRuntimeConfig,
   context: ReturnType<typeof resolveSelectionContext>,
 ): ResolvedAgentModelSelection {
-  const { modelSource, model, modelConfig, contributors } = context;
-  validateManagedAgentOverrides(context);
+  const { modelSource, contributors } = context;
+  const snapshotSource = contributors.find((source) => source.parameterSnapshot !== undefined);
+  validateManagedAgentOverrides(context, snapshotSource);
   const effort = firstString(contributors, 'effort');
-  const reasoning = contributors.find(({ selection }) => selection?.reasoning !== undefined)
-    ?.selection?.reasoning;
-  const variant = contributors.find(({ selection }) => selection?.variant !== undefined)?.selection
-    ?.variant;
   const parameterSnapshot: ManagedModelParameterSnapshot = {
-    context: managedParameterOrigin(contributors, modelSource, 'contextWindow', 'context'),
-    effort: managedParameterOrigin(contributors, modelSource, 'effort', 'effort'),
+    context: managedParameterOrigin(contributors, snapshotSource, 'contextWindow', 'context'),
+    effort: managedParameterOrigin(contributors, snapshotSource, 'effort', 'effort'),
   };
-  const ref = modelRefForModel(model.providerId, model.modelId, modelConfig, {
-    managed: true,
-    ...(modelSource.parameterSnapshot ? { parameterSnapshot } : {}),
-    ...managedAgentThinkingInput(effort),
-    ...(reasoning === undefined ? {} : { reasoning }),
-    variant:
-      variant ?? (modelSource.usesRuntimeDefaultVariant ? config.defaultModelVariant : undefined),
-    contextLimit: firstNumber(contributors, 'contextWindow'),
+  const contextWindow = managedContextLimit({
+    requested: firstNumber(contributors, 'contextWindow'),
+    source: contributorFor(contributors, 'contextWindow'),
+    modelConfig: context.modelConfig,
+  });
+  const ref = managedAgentModelRef(config, context, {
+    effort,
+    parameterSnapshot,
+    contextLimit: contextWindow.contextLimit,
   });
   const output = resolveLimit({
     field: 'maxOutputTokens',
     requested: firstNumber(contributors, 'maxOutputTokens'),
     source: sourceFor(contributors, 'maxOutputTokens') ?? modelSource.source,
-    physicalLimit: positiveLimit(modelConfig?.limit?.output),
+    physicalLimit: positiveLimit(context.modelConfig?.limit?.output),
   });
+  return managedAgentSelectionResult(context, ref, {
+    parameterSnapshot,
+    output,
+    diagnostics: contextWindow.diagnostics,
+  });
+}
+
+/**
+ * The context window a managed source asks for, after dropping one the current
+ * catalog no longer offers from a source that tolerates catalog drift. Only an
+ * Agent definition opts in, and only when the model still declares a default
+ * window to fall back to; everything else keeps the strict 400.
+ */
+function managedContextLimit(input: {
+  readonly requested: number | undefined;
+  readonly source: AgentModelSelectionSource | undefined;
+  readonly modelConfig: LocalModelConfig | undefined;
+}): {
+  readonly contextLimit: number | undefined;
+  readonly diagnostics: readonly AgentModelSelectionDiagnostic[];
+} {
+  const { requested, source, modelConfig } = input;
+  if (requested === undefined || source?.dropUnavailableContextWindow !== true) {
+    return { contextLimit: requested, diagnostics: [] };
+  }
+  if (!isManagedContextWindowUnavailable(requested, modelConfig)) {
+    return { contextLimit: requested, diagnostics: [] };
+  }
+  const effective = positiveLimit(modelConfig?.limit?.context);
+  // No default window to fall back to: keep the strict failure rather than
+  // silently running the model without any context limit at all.
+  if (effective === undefined) return { contextLimit: requested, diagnostics: [] };
+  const options = modelConfig?.contextWindowOptions?.filter(
+    (value) => positiveLimit(value) !== undefined,
+  );
+  return {
+    contextLimit: undefined,
+    diagnostics: [
+      {
+        code: 'context_window_clamped',
+        source: source.source,
+        requested,
+        effective,
+        physicalLimit: options?.length ? Math.max(...options) : effective,
+      },
+    ],
+  };
+}
+
+/** Mirrors `validateManagedContext` in resolution/model-ref.ts, minus the value shape check. */
+function isManagedContextWindowUnavailable(
+  requested: number,
+  modelConfig: LocalModelConfig | undefined,
+): boolean {
+  if (modelConfig?.parameterErrors?.contextOptions) return true;
+  const allowed =
+    modelConfig?.contextWindowOptions ??
+    (typeof modelConfig?.limit?.context === 'number' ? [modelConfig.limit.context] : []);
+  return !allowed.includes(requested);
+}
+
+/** An effort switch owns reasoning and variant; any other switch keeps them as given. */
+function managedSwitchParameters(contributors: readonly AgentModelSelectionSource[]): {
+  readonly switchByEffort: boolean;
+  readonly reasoning: boolean | undefined;
+  readonly variant: string | undefined;
+} {
+  const switchSource = contributors.find(
+    ({ selection }) =>
+      selection?.effort === 'on' ||
+      selection?.effort === 'off' ||
+      selection?.reasoning !== undefined ||
+      selection?.variant !== undefined,
+  );
+  const switchByEffort =
+    switchSource?.selection?.effort === 'on' || switchSource?.selection?.effort === 'off';
+  return {
+    switchByEffort,
+    reasoning: switchByEffort ? undefined : switchSource?.selection?.reasoning,
+    variant: switchByEffort ? undefined : switchSource?.selection?.variant,
+  };
+}
+
+function managedAgentModelRef(
+  config: LocalConversationRuntimeConfig,
+  context: ReturnType<typeof resolveSelectionContext>,
+  input: {
+    readonly effort: string | undefined;
+    readonly parameterSnapshot: ManagedModelParameterSnapshot;
+    readonly contextLimit: number | undefined;
+  },
+): ReturnType<typeof modelRefForModel> {
+  const { effort, parameterSnapshot, contextLimit } = input;
+  const { modelSource, model, modelConfig, contributors } = context;
+  const snapshotSource = contributors.find((source) => source.parameterSnapshot !== undefined);
+  const { switchByEffort, reasoning, variant } = managedSwitchParameters(contributors);
+  return modelRefForModel(model.providerId, model.modelId, modelConfig, {
+    managed: true,
+    ...(snapshotSource?.parameterSnapshot ? { parameterSnapshot } : {}),
+    ...managedAgentThinkingInput(effort),
+    ...(reasoning === undefined ? {} : { reasoning }),
+    variant:
+      variant ??
+      (!switchByEffort && modelSource.usesRuntimeDefaultVariant
+        ? config.defaultModelVariant
+        : undefined),
+    contextLimit,
+  });
+}
+
+function managedAgentSelectionResult(
+  context: ReturnType<typeof resolveSelectionContext>,
+  ref: ReturnType<typeof modelRefForModel>,
+  input: {
+    readonly parameterSnapshot: ManagedModelParameterSnapshot;
+    readonly output: ReturnType<typeof resolveLimit>;
+    readonly diagnostics: readonly AgentModelSelectionDiagnostic[];
+  },
+): ResolvedAgentModelSelection {
+  const { parameterSnapshot, output, diagnostics } = input;
+  const { model, modelSource, inheritedSource } = context;
   return {
     ...model,
     source: modelSource.source,
+    ...(inheritedSource ? { inheritedSource: inheritedSource.source } : {}),
     reasoning: ref.thinking_level !== ThinkingLevel.OFF,
     parameterSnapshot,
     effort: ref.thinking_effort ?? (ref.thinking_level === ThinkingLevel.OFF ? 'off' : undefined),
     ...(ref.context_window === undefined ? {} : { contextWindow: ref.context_window }),
     ...(output.effective === undefined ? {} : { maxOutputTokens: output.effective }),
-    diagnostics: output.diagnostics,
+    diagnostics: Object.freeze([...diagnostics, ...output.diagnostics]),
   };
 }
 
-function validateManagedAgentOverrides(context: ReturnType<typeof resolveSelectionContext>): void {
-  const { modelSource, model, modelConfig, contributors } = context;
-  if (!modelSource.parameterSnapshot) return;
+function validateManagedAgentOverrides(
+  context: ReturnType<typeof resolveSelectionContext>,
+  snapshotSource: AgentModelSelectionSource | undefined,
+): void {
+  const { model, modelConfig, contributors } = context;
+  if (!snapshotSource?.parameterSnapshot) return;
   // A new partial override cannot borrow the inherited group's acceptance.
   // Validate only its winning fields before freezing the merged selection.
+  const unacceptedEffort = unacceptedManagedField(contributors, 'effort');
+  const unacceptedReasoning = unacceptedManagedField(contributors, 'reasoning');
   modelRefForModel(model.providerId, model.modelId, modelConfig, {
     managed: true,
-    ...managedAgentThinkingInput(unacceptedManagedField(contributors, 'effort')),
-    reasoning: unacceptedManagedField(contributors, 'reasoning'),
+    ...managedAgentThinkingInput(unacceptedEffort),
+    ...(unacceptedReasoning === undefined ? {} : { reasoning: unacceptedReasoning }),
     variant: unacceptedManagedField(contributors, 'variant'),
-    contextLimit: unacceptedManagedField(contributors, 'contextWindow'),
+    contextLimit: managedContextLimit({
+      requested: unacceptedManagedField(contributors, 'contextWindow'),
+      source: contributorFor(contributors, 'contextWindow'),
+      modelConfig,
+    }).contextLimit,
   });
 }
 
@@ -309,19 +527,19 @@ function unacceptedManagedField<K extends 'effort' | 'reasoning' | 'variant' | '
   contributors: readonly AgentModelSelectionSource[],
   field: K,
 ): AgentModelSelectionInput[K] {
-  const contributor = contributors.find(({ selection }) => selection?.[field] !== undefined);
+  const contributor = contributorFor(contributors, field);
   return contributor?.parameterSnapshot ? undefined : contributor?.selection?.[field];
 }
 
 function managedParameterOrigin(
   contributors: readonly AgentModelSelectionSource[],
-  modelSource: AgentModelSelectionSource,
+  snapshotSource: AgentModelSelectionSource | undefined,
   field: 'contextWindow' | 'effort',
   key: keyof ManagedModelParameterSnapshot,
 ): 'default' | 'selection' | 'legacy' {
   const contributor = contributors.find(({ selection }) => selection?.[field] !== undefined);
-  if ((!contributor || contributor === modelSource) && modelSource.parameterSnapshot) {
-    return modelSource.parameterSnapshot[key];
+  if ((!contributor || contributor === snapshotSource) && snapshotSource?.parameterSnapshot) {
+    return snapshotSource.parameterSnapshot[key];
   }
   return contributor ? 'selection' : 'default';
 }
@@ -345,12 +563,33 @@ function resolveSelectionContext(input: {
     parsedModel,
     modelSource,
   );
-  // Only sources at or above the model source may contribute field overrides.
-  // This is the reset boundary that prevents an old model's effort/limits from
-  // following a higher-priority model selection.
-  const contributors = sources.slice(0, modelIndex + 1);
+  // Only sources at or above the model source may contribute field overrides,
+  // except when a new Task target Agent explicitly pins the same model as its
+  // parent and inherits the parent's unconfigured parameters.
+  const baseContributors = sources.slice(0, modelIndex + 1);
+  const inheritedSource = modelSource.inheritSameModelSource
+    ? findSameModelFallbackSource(input.config, sources.slice(modelIndex + 1), model)
+    : undefined;
+  const contributors = inheritedSource
+    ? [...baseContributors, inheritedSource]
+    : baseContributors;
   assertRequiredCatalogModel(modelSource, modelConfig, model);
-  return { sources, modelIndex, modelSource, model, modelConfig, contributors };
+  return { sources, modelIndex, modelSource, model, modelConfig, contributors, inheritedSource };
+}
+
+function findSameModelFallbackSource(
+  config: LocalConversationRuntimeConfig,
+  lowerSources: readonly AgentModelSelectionSource[],
+  model: { readonly providerId: string; readonly modelId: string },
+): AgentModelSelectionSource | undefined {
+  const nextModelSource = lowerSources.find(({ selection }) => selection?.model !== undefined);
+  if (!nextModelSource?.selection?.model) return undefined;
+  const canonical = canonicalSelectionModelKey(config, nextModelSource.selection.model, {
+    allowCustomProviderPrefixFallback: nextModelSource.allowCustomProviderPrefixFallback === true,
+  });
+  return canonical === formatModelKey(model.providerId, model.modelId)
+    ? nextModelSource
+    : undefined;
 }
 
 function resolveContextWindow(input: {
@@ -384,6 +623,89 @@ function assertRequiredCatalogModel(
   );
 }
 
+/**
+ * 要求显式强度的一级给了模型却没给强度：模型有可选的强度就报错并列出可选值；
+ * 强制关闭思考、没有声明档位的模型没有可选值，照常放行。
+ */
+function assertExplicitEffort(
+  config: LocalConversationRuntimeConfig,
+  context: ReturnType<typeof resolveSelectionContext>,
+): void {
+  const { modelSource, model, modelConfig, contributors } = context;
+  if (!modelSource.requireExplicitEffort) return;
+  const given = contributors.some(
+    ({ selection }) =>
+      selection?.effort !== undefined ||
+      selection?.reasoning !== undefined ||
+      selection?.variant !== undefined,
+  );
+  if (given) return;
+  const choices = selectableEfforts(config, model, modelConfig);
+  if (!choices) return;
+  throw new AgentModelSelectionError(
+    'MODEL_EFFORT_REQUIRED',
+    `Model ${formatModelKey(model.providerId, model.modelId)} from ${modelSource.source} requires an explicit thinking effort: ${choices.join(', ')}.`,
+  );
+}
+
+/** 模型可以选的思考强度，和强度解析接受的值保持一致；没有可选值时返回 undefined。 */
+function selectableEfforts(
+  config: LocalConversationRuntimeConfig,
+  model: { readonly providerId: string; readonly modelId: string },
+  modelConfig: LocalModelConfig | undefined,
+): readonly string[] | undefined {
+  if (modelConfig?.thinking_config?.mode === 'forced_off') return undefined;
+  // 只有非 custom_provider 的 MiniMax M3 走 on/off 开关。
+  const nativeModelId = model.providerId.startsWith(CUSTOM_PROVIDER_ID_PREFIX)
+    ? undefined
+    : model.modelId;
+  if (resolveMiniMaxM3ThinkingMode(nativeModelId, modelConfig)) return ['on', 'off'];
+  return (
+    normalizeModelThinkingEffortOptions(modelConfig?.thinking?.effortOptions) ??
+    managedSwitchEfforts(config, model, modelConfig)
+  );
+}
+
+/** 没有档位时，只有托管 MiniMax 模型还能用 on/off 开关思考；其他模型不接受任何强度。 */
+function managedSwitchEfforts(
+  config: LocalConversationRuntimeConfig,
+  model: { readonly providerId: string },
+  modelConfig: LocalModelConfig | undefined,
+): readonly string[] | undefined {
+  const managed =
+    model.providerId === MANAGED_MINIMAX_PROVIDER_ID &&
+    config.minimaxModelSource !== 'minimax_api_key';
+  const mode = modelConfig?.thinking_config?.mode;
+  if (!managed || mode === 'forced_on') return undefined;
+  if (mode === 'switchable') return ['on', 'off'];
+  // 旧版目录靠 thinking / none-thinking 两个 variant 开关思考，两个都能用才算可选。
+  const usable = (name: string) => {
+    const variant = modelConfig?.variants?.[name];
+    return variant !== undefined && variant.disabled !== true;
+  };
+  return usable('thinking') && usable('none-thinking') ? ['on', 'off'] : undefined;
+}
+
+/**
+ * 按选模型时同样的规则把模型 key 规范成 `<providerId>/<modelId>`，用来判断两种写法是否
+ * 指同一个模型；`allowCustomProviderPrefixFallback` 兼容不带 `custom_provider:` 前缀的旧写法。
+ */
+export function canonicalSelectionModelKey(
+  config: LocalConversationRuntimeConfig,
+  value: string | undefined,
+  options: { readonly allowCustomProviderPrefixFallback?: boolean } = {},
+): string | undefined {
+  const parsed = parseSourceQualifiedModelKey(value);
+  if (!parsed) return undefined;
+  const { model } = resolveModelCatalogReference(config, parsed, {
+    source: 'model-key',
+    ...(options.allowCustomProviderPrefixFallback
+      ? { allowCustomProviderPrefixFallback: true }
+      : {}),
+  });
+  return formatModelKey(model.providerId, model.modelId);
+}
+
 function withRuntimeDefault(
   config: LocalConversationRuntimeConfig,
   sources: readonly AgentModelSelectionSource[],
@@ -398,6 +720,14 @@ function withRuntimeDefault(
   const model = replacement
     ? formatModelKey(replacement.providerId, replacement.modelId)
     : config.defaultModel;
+  const sanitized =
+    !replacement && parsed
+      ? sanitizeStoredModelParameters(config, parsed.providerId, parsed.modelId, {
+          variant: config.defaultModelVariant,
+          thinking: config.defaultModelThinking,
+          contextLimit: config.defaultModelContextWindow,
+        })
+      : undefined;
   return [
     ...sources,
     {
@@ -405,15 +735,17 @@ function withRuntimeDefault(
       selection: model
         ? {
             model,
-            ...(!replacement
+            ...(sanitized
               ? {
-                  effort: config.defaultModelThinking?.effort,
-                  contextWindow: config.defaultModelContextWindow,
+                  effort: sanitized.thinking?.effort,
+                  contextWindow: sanitized.contextLimit,
                 }
               : {}),
           }
         : undefined,
-      usesRuntimeDefaultVariant: !replacement,
+      usesRuntimeDefaultVariant:
+        !replacement &&
+        (config.defaultModelVariant === undefined || sanitized?.variant !== undefined),
       // Route availability owns Runtime-default drift diagnostics. Agent-owned
       // groups are catalog-gated above; a retired default still reaches the
       // same stable route failure rather than becoming an ambiguous parse error.
@@ -532,7 +864,9 @@ function resolveListedEffort(
   requested: string | undefined,
 ): string | undefined {
   if (!requested) {
-    return input.defaultMissingEffortOff ? 'off' : resolveModelThinkingMiddleEffort(options);
+    return input.defaultMissingEffortOff
+      ? 'off'
+      : resolveDefaultThinkingEffort(options, input.modelConfig?.thinking?.defaultEffort);
   }
   if (requested === 'off' && !isOnOffThinkingOptions(options)) return 'off';
   if (options.includes(requested)) return requested;
@@ -625,11 +959,18 @@ function firstNumber(
   return undefined;
 }
 
+function contributorFor(
+  sources: readonly AgentModelSelectionSource[],
+  field: Exclude<keyof AgentModelSelectionInput, 'model'>,
+): AgentModelSelectionSource | undefined {
+  return sources.find((source) => source.selection?.[field] !== undefined);
+}
+
 function sourceFor(
   sources: readonly AgentModelSelectionSource[],
   field: Exclude<keyof AgentModelSelectionInput, 'model'>,
 ): string | undefined {
-  return sources.find((source) => source.selection?.[field] !== undefined)?.source;
+  return contributorFor(sources, field)?.source;
 }
 
 function defaultsMissingEffortOff(

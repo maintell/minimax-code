@@ -1,14 +1,16 @@
-import { LocalQuestionnaireService, createLocalRuntimeHost as createLocalRuntimeHostV1, ensureCurrentLocalRuntimeDataMigratedToV2OrThrow, isLocalRuntimeStartupExecutionEnabled, createDeferredLocalAgentRuntimePort, resolveAgentBashEnvPolicy, buildLocalTrajectoryId, } from '@mavis/local-runtime';
+import { acquireLocalRuntimeMigrationLock } from '@mavis/shared/local-runtime-migration-lock';
 import { DeferredRuntimeConversation } from '@mavis/conversation-contract';
-import { ownsElectronRuntimeCapabilities } from './application/index.js';
+import { bindImFollowUpHostPorts, createRuntimePtcDefault, ownsElectronRuntimeCapabilities, startupRecoveryFaultOption, } from './application/index.js';
+import { reportAgentCutover, reportLegacySessionRecovery, reportProjectMigrationRecovery, reportAgentIdentityDetach, reportLegacyCustomAgentMaterialization, } from './application/agent/runtime-agent-startup-reporting.js';
+import { cleanupFailedStartup, closeOwnerResources, createSharedClose, } from './application/session/runtime-resource-teardown.js';
 import { logger } from '@mavis/shared/local-runtime-logging';
+import { redactErrorForLog } from '@mavis/shared/logging/redact-log-secret';
 import { createBackgroundRuntime } from './background-runtime.js';
-import { cleanupFailedV1Startup, createV1RuntimeCompatibility, createDeferredAgentRuntimeTelemetry, withAgentStorageLock, } from './compat/v1/runtime.js';
-import { createLocalRuntimeV2FrontDoor, createV2AgentRuntimeManagementPort, ownerCapabilitiesForServices, } from './http/app.js';
-import { DatabaseClient } from './infra/db/client.js';
-import { initializeDatabase } from './infra/db/initialize.js';
+import { createDeferredAgentRuntimeTelemetry, createV1RuntimeBridges, } from './compat/v1/runtime.js';
+import { cleanupFailedV1Startup, createV1RuntimeCompatibility, withAgentStorageScope, createLocalRuntimeV2FrontDoor, createLocalRuntimeHost as createLocalRuntimeHostV1, createV2AgentRuntimeManagementPort, ownerCapabilitiesForServices, } from './http/app.js';
+import { backupReuseWarning, databaseInitializationTimingFields, initializeRuntimeStorage, migrationSafeModeWarning, recordBunnyStoreOpenMetric, } from './infra/db/initialize.js';
 import { createCliService } from './local/app.js';
-import { createRuntimeAgentComposition, createDeferredLocalSandboxBashOperationsFactory, createRuntimeServices, prepareRuntimeServices, } from './services.js';
+import { createPtcDeviceCohortStore, createRuntimeAgentComposition, bindAskUserRuntimeProbes, CRON_SCHEDULER_HANDLER_KEY, createRuntimeServicePorts, createRuntimeServices, prepareRuntimeServices, } from './services.js';
 const V2_LAYOUT_MIGRATION_RECEIPT_CARRIER = Symbol.for('mavis.local-runtime.v2-layout-migration-receipt');
 /** Creates a fully initialized local runtime. The returned compatibility `ready` is resolved. */
 export function createLocalRuntimeHostV2(options) {
@@ -17,13 +19,6 @@ export function createLocalRuntimeHostV2(options) {
 /** @internal Direct-module test seam; intentionally absent from the package facade. */
 export function createLocalRuntimeHostV2ForTest(options, overrides = {}) {
     return createLocalRuntimeHostV2Internal(options, overrides);
-}
-function bindAskUserSuppressionProbe(apiHost, turnSystem) {
-    const turnInspection = turnSystem?.inspection;
-    if (!turnInspection?.hasPendingUserSteering)
-        return;
-    const hasPendingUserSteering = turnInspection.hasPendingUserSteering.bind(turnInspection);
-    apiHost.hasPendingUserSteeringProbe = (sessionId) => hasPendingUserSteering(sessionId);
 }
 function bindV2AgentRuntimeManagementPort(agentRuntimePort, ownerRuntime, agentOwner) {
     agentRuntimePort.bindManagement(createV2AgentRuntimeManagementPort({
@@ -39,31 +34,13 @@ async function createLocalRuntimeHostV2Internal(options, overrides) {
     let v1;
     let legacyClose;
     let ownerRuntime;
-    const agentRuntimePort = createDeferredLocalAgentRuntimePort();
-    const sandboxOperationsFactory = createDeferredLocalSandboxBashOperationsFactory(() => options.configGetter?.().sandbox?.enabled ?? false, resolveAgentBashEnvPolicy(options.dataDir));
     const agentTelemetry = createDeferredAgentRuntimeTelemetry();
     let database;
+    let bunnyStore;
     let preparedServices;
     const startupStartedAtMs = Date.now();
-    const stageTimings = {};
-    const measureStage = (stage, run) => {
-        const stageStartedAtMs = Date.now();
-        try {
-            return run();
-        }
-        finally {
-            stageTimings[stage] = Math.max(0, Date.now() - stageStartedAtMs);
-        }
-    };
-    const measureStageAsync = async (stage, run) => {
-        const stageStartedAtMs = Date.now();
-        try {
-            return await run();
-        }
-        finally {
-            stageTimings[stage] = Math.max(0, Date.now() - stageStartedAtMs);
-        }
-    };
+    const { stageTimings, measureStageAsync } = createStartupStageTimer();
+    const ptcDefault = createRuntimePtcDefault();
     try {
         // 2026-09-03: the startup generation checkpoint (whole-dataDir copy +
         // fingerprint verification for the manual `generation rollback` CLI) was
@@ -73,54 +50,67 @@ async function createLocalRuntimeHostV2Internal(options, overrides) {
         // (a 17G dataDir starved the 600s bootstrap watchdog six times in a row).
         // The rootless-v2-generation module remains for the CLI, which acquires
         // its own operation fence.
+        // Exactly one process per dataDir may run the startup storage segment
+        // (layout migration, database initialization and the Agent cutover);
+        // competitors wait behind the cross-process lock and effectively no-op
+        // once the receipt, schema and Agent target are current. The lock records
+        // its holder pid, so a holder that dies inside the segment (app.exit, a
+        // forced kill) is reclaimed by the next startup instead of blocking it.
+        // Lock failures propagate: fail-stop beats concurrent migration.
+        const migrationLock = await measureStageAsync('migration_lock_ms', () => acquireLocalRuntimeMigrationLock({ dataDir: options.dataDir }));
         // Layout migration must complete before the authoritative V2 target is
         // opened.  The services composition below gates all legacy access on the
         // target Agent row count.
-        const completedLayoutMigration = measureStage('layout_migration_ms', () => ensureCurrentLocalRuntimeDataMigratedToV2OrThrow(() => options.dataDir, options.nowMs));
-        database = measureStage('db_open_ms', () => new DatabaseClient({
-            dataDir: options.dataDir,
-            ...(overrides.database?.sqlite3ModulePath
-                ? { sqlite3ModulePath: overrides.database.sqlite3ModulePath }
-                : {}),
-        }));
-        const resolvedDatabase = database;
-        const initialization = await measureStageAsync('db_initialize_ms', () => initializeDatabase({
-            database: resolvedDatabase,
-            dataDir: options.dataDir,
-            onMigration: options.onDatabaseMigration,
-        }));
-        reportLegacySessionRecovery({
-            recoveredLegacySessionCount: initialization.recoveredLegacySessionCount,
-            degradedLegacySessionCount: initialization.degradedLegacySessionCount,
+        let storage;
+        try {
+            storage = await initializeRuntimeStorage({
+                dataDir: options.dataDir,
+                nowMs: options.nowMs,
+                sqlite3ModulePath: overrides.database?.sqlite3ModulePath,
+                onMigration: options.onDatabaseMigration,
+                stageTimings,
+                readAccountHold: () => v1?.apiHost.accountHold?.currentHold(),
+            });
+            database = storage.database;
+            bunnyStore = storage.bunnyStore;
+            const lockedDatabase = storage.database;
+            reportStorageInitialization(storage.initialization);
+            // The Agent cutover reads and rewrites legacy Agent storage, so it runs
+            // under this lock instead of taking a lock of its own.
+            agentOwner = await measureStageAsync('agent_composition_ms', () => createRuntimeAgentComposition({
+                db: lockedDatabase.db,
+                dataDir: options.dataDir,
+                ...(options.promptMode
+                    ? { promptMode: options.promptMode, promptVersion: options.appVersion }
+                    : {}),
+                ...(options.nowMs ? { nowMs: options.nowMs } : {}),
+                withAgentStorageLock: (operation) => withAgentStorageScope(options.dataDir, operation),
+                reportCutover: reportAgentCutover,
+                reportIdentityDetach: reportAgentIdentityDetach,
+                reportLegacyCustomMaterialization: reportLegacyCustomAgentMaterialization,
+                facts: agentTelemetry.facts,
+            }));
+        }
+        finally {
+            migrationLock.release();
+        }
+        const resolvedDatabase = storage.database;
+        const { initialization, layoutMigration: completedLayoutMigration } = storage;
+        const getConfig = () => v1?.apiHost.configGetter() ?? options.configGetter?.();
+        const { agentRuntimePort, sandboxOperationsFactory } = createRuntimeServicePorts({
+            sandboxEnabled: () => options.configGetter?.().sandbox?.enabled ?? false,
+            bashEnvPolicy: (plan) => storage.resolveBashEnvPolicy(plan?.nativeDelete ?? getConfig()?.permission?.nativeDelete === true),
+            getSkipParentDeathGuard: () => options.runtimeOwnerKind === 'tui' && getConfig()?.skipParentDeathGuard === true,
         });
-        reportProjectMigrationRecovery({
-            recoveredProjectPreferenceCount: initialization.recoveredProjectPreferenceCount,
-            skippedSessionProjectRepairCount: initialization.skippedSessionProjectRepairCount,
-        });
-        agentOwner = await measureStageAsync('agent_composition_ms', () => createRuntimeAgentComposition({
-            db: resolvedDatabase.db,
-            dataDir: options.dataDir,
-            ...(options.promptMode
-                ? { promptMode: options.promptMode, promptVersion: options.appVersion }
-                : {}),
-            ...(options.nowMs ? { nowMs: options.nowMs } : {}),
-            withAgentStorageLock: (operation) => withAgentStorageLock(options.dataDir, operation),
-            reportCutover: reportAgentCutover,
-            reportIdentityDetach: reportAgentIdentityDetach,
-            reportLegacyCustomMaterialization: reportLegacyCustomAgentMaterialization,
-            facts: agentTelemetry.facts,
-        }));
         agentRuntimePort.bindResolver(agentOwner.service);
         preparedServices = compatibility
             ? prepareRuntimeServices({
-                db: database.db,
-                runtimeOwnerKind: options.runtimeOwnerKind,
+                ...options,
+                db: resolvedDatabase.db,
             })
             : undefined;
-        const configuredOptions = configureV1HostOptions(options, compatibility, agentRuntimePort, {
-            sandboxOperationsFactory,
-            prepared: preparedServices,
-        });
+        const configuredOptions = configureV1HostOptions({ ...options, accountHoldBashShimDir: storage.accountHoldBashShimDir }, compatibility, agentRuntimePort, { sandboxOperationsFactory, prepared: preparedServices });
+        configuredOptions.ptcDefault = ptcDefault;
         Object.defineProperty(configuredOptions, V2_LAYOUT_MIGRATION_RECEIPT_CARRIER, {
             value: completedLayoutMigration,
             enumerable: false,
@@ -133,8 +123,13 @@ async function createLocalRuntimeHostV2Internal(options, overrides) {
             metricsClient: resolvedV1.metricsClient,
             emitBusEvent: (type, payload) => resolvedV1.apiHost.emitBusEvent(type, payload),
         });
+        // The Bunny store opens on first use, which can come before the metrics client exists;
+        // its outcome is reported once, when it opens or here if it already has.
+        storage.bunnyStore.whenOpened((store) => recordBunnyStoreOpenMetric(resolvedV1.metricsClient, store));
         legacyClose = v1.apiHost.close.bind(v1.apiHost);
         await measureStageAsync('v1_host_ready_ms', async () => resolvedV1.ready);
+        // Storage is migrated and no request reaches the front door before it is assembled below.
+        decidePtcDeviceCohort({ options, ptcDefault, database: resolvedDatabase, v1: resolvedV1 });
         const legacyHandleRequest = v1.apiHost.handleRequest.bind(v1.apiHost);
         if (compatibility) {
             if (!preparedServices)
@@ -146,11 +141,15 @@ async function createLocalRuntimeHostV2Internal(options, overrides) {
                 compatibility,
                 agentOwner: owner,
                 database: resolvedDatabase,
+                bunnyStore: storage.bunnyStore,
                 sandboxOperationsFactory,
                 prepared,
                 disabledLegacyScheduleCount: initialization.disabledLegacyScheduleCount,
+                mainDatabaseSafeMode: initialization.safeMode,
+                backupToKeep: initialization.backupToKeep,
                 options,
                 overrides,
+                ptcDefault,
             }));
             bindOwnerRuntimeIntegrations({
                 ownerRuntime,
@@ -167,7 +166,6 @@ async function createLocalRuntimeHostV2Internal(options, overrides) {
             overrides,
             computerUseClient: options.computerUseClient,
         });
-        const cliService = ownerRuntime ? createCliService(ownerRuntime.services) : undefined;
         compatibility?.bindHandleRequest(frontDoor.handleRequest);
         const close = createSharedClose({
             ownerRuntime,
@@ -176,6 +174,7 @@ async function createLocalRuntimeHostV2Internal(options, overrides) {
             agentTelemetry,
             v1,
             database,
+            bunnyStore,
         });
         const ownerCompromiseGuard = createRuntimeOwnerCompromiseGuard(ownerRuntime, close);
         ownerCompromiseGuard.assertHealthy();
@@ -202,7 +201,11 @@ async function createLocalRuntimeHostV2Internal(options, overrides) {
         }
         ownerCompromiseGuard.publish();
         ownerRuntime?.background.startMaintenance();
-        return createStartedHost(v1, ownerRuntime, cliService, v1.ready);
+        // Assembled: left-over work resumes in the background (test-only seam, like `channelBridgeInfra`).
+        if (ownerRuntime) {
+            Reflect.set(v1.apiHost, 'startupRecovery', ownerRuntime.services.startStartupRecovery());
+        }
+        return createStartedHost(v1, ownerRuntime, v1.ready);
     }
     catch (error) {
         compatibility?.failConversation(error);
@@ -213,16 +216,16 @@ async function createLocalRuntimeHostV2Internal(options, overrides) {
             agentOwner,
             agentTelemetry,
             database,
-        });
+            bunnyStore,
+        }, (warn) => cleanupFailedV1Startup(v1, legacyClose, warn));
         throw error;
     }
 }
 function createV1Compatibility(ownsV2Runtime) {
     if (!ownsV2Runtime)
         return undefined;
-    return createV1RuntimeCompatibility(new DeferredRuntimeConversation(), {
-        createQuestionnaireService: (host) => new LocalQuestionnaireService(host.apiHost.questionnaireServiceDeps()),
-    });
+    const conversation = new DeferredRuntimeConversation();
+    return createV1RuntimeCompatibility(createV1RuntimeBridges(conversation));
 }
 async function startChannelSubsystemAfterOwnerAgentDefinitions(ownerRuntime, apiHost, onOwnerChannelStartupSettled) {
     try {
@@ -237,6 +240,7 @@ async function startChannelSubsystemAfterOwnerAgentDefinitions(ownerRuntime, api
             logger.error({
                 event: 'rootless_im_startup_detached_rejected',
                 error_code: runtimeOwnerErrorCode(error),
+                ...detachedStartupErrorFields(error),
             }, 'Detached Rootless IM startup rejected after core Runtime became ready');
         }
         catch {
@@ -257,7 +261,22 @@ function reportDetachedOwnerChannelStartupTiming(startupStartedAtMs, channelStar
         outcome: 'ready',
     });
 }
-function createStartedHost(v1, ownerRuntime, cliService, ready) {
+/** Collects per-stage wall-clock timings for the startup telemetry line. */
+function createStartupStageTimer() {
+    const stageTimings = {};
+    const measureStageAsync = async (stage, run) => {
+        const stageStartedAtMs = Date.now();
+        try {
+            return await run();
+        }
+        finally {
+            stageTimings[stage] = Math.max(0, Date.now() - stageStartedAtMs);
+        }
+    };
+    return { stageTimings, measureStageAsync };
+}
+function createStartedHost(v1, ownerRuntime, ready) {
+    const cliService = ownerRuntime ? createCliService(ownerRuntime.services) : undefined;
     return {
         ...v1,
         ...(ownerRuntime ? { application: ownerRuntime.services.application } : {}),
@@ -267,6 +286,7 @@ function createStartedHost(v1, ownerRuntime, cliService, ready) {
         ...(ownerRuntime
             ? {
                 notifyAuthContextChanged: (authState) => ownerRuntime.services.notifyAuthContextChanged(authState),
+                notifyRoutingContextChanged: () => ownerRuntime.services.notifyRoutingContextChanged(),
             }
             : {}),
     };
@@ -316,15 +336,29 @@ async function closeCompromisedRuntime(instanceId, error, close) {
         }, 'V2 Runtime failed to close after owner lease compromise');
     }
 }
+/** Log-only error code: string `code`, else the string `key` an `AppError` carries. */
 function runtimeOwnerErrorCode(error) {
-    if (!error || typeof error !== 'object' || !('code' in error))
+    if (!error || typeof error !== 'object')
         return 'UNKNOWN';
-    const code = error.code;
-    return typeof code === 'string' && code.length > 0 ? code : 'UNKNOWN';
+    const { code, key } = error;
+    if (typeof code === 'string' && code.length > 0)
+        return code;
+    return typeof key === 'string' && key.length > 0 ? key : 'UNKNOWN';
+}
+/** Bounded, redacted name / message / top frames of an uncoded IM startup failure. */
+function detachedStartupErrorFields(error) {
+    const facts = redactErrorForLog(error, { messageChars: 300, stackFrames: 3 });
+    return {
+        error_name: facts.errorName,
+        error_message: facts.errorMessage,
+        error_stack_top: facts.errorStackTop,
+    };
 }
 function isV2RuntimeOwner(options) {
     return ((options.runtimeOwnerKind === 'electron' && options.capabilities?.electronHost === true) ||
-        ((options.runtimeOwnerKind === 'cli' || options.runtimeOwnerKind === 'tui') &&
+        ((options.runtimeOwnerKind === 'cli' ||
+            options.runtimeOwnerKind === 'tui' ||
+            options.runtimeOwnerKind === 'app-server') &&
             options.capabilities?.cliEmbedded === true));
 }
 export { createLocalRuntimeHostV2 as createLocalRuntimeHost };
@@ -341,7 +375,7 @@ export { createLocalRuntimeHostV2 as createLocalRuntimeHost };
  * fast one.
  */
 function reportStartupTimings(input) {
-    const { backup, pendingVersions, timings } = input.initialization;
+    const { pendingVersions, timings } = input.initialization;
     try {
         logger.info({
             outcome: input.outcome,
@@ -358,14 +392,7 @@ function reportStartupTimings(input) {
             ...(pendingVersions && pendingVersions.length > 0
                 ? { pending_migration_versions: pendingVersions }
                 : {}),
-            backup_created: backup?.created === true,
-            ...(backup?.created
-                ? {
-                    backup_copy_ms: backup.backupMs,
-                    backup_integrity_ms: backup.integrityMs,
-                    ...(backup.sizeBytes === undefined ? {} : { backup_size_bytes: backup.sizeBytes }),
-                }
-                : {}),
+            ...databaseInitializationTimingFields(input.initialization),
         }, 'local-runtime-v2 startup timings');
     }
     catch {
@@ -374,109 +401,30 @@ function reportStartupTimings(input) {
         // starting.
     }
 }
-function reportLegacySessionRecovery(result) {
-    if (result.recoveredLegacySessionCount <= 0 && result.degradedLegacySessionCount <= 0)
-        return;
-    logger.warn(result, 'local-runtime-v2 recovered or degraded malformed Session records before migration');
-}
-function reportProjectMigrationRecovery(result) {
-    if (result.recoveredProjectPreferenceCount <= 0 && result.skippedSessionProjectRepairCount <= 0) {
-        return;
+/** A degraded database (safe mode) warns on every boot. */
+/** Startup storage facts are reported while the migration lock still holds the segment. */
+function reportStorageInitialization(initialization) {
+    reportLegacySessionRecovery({
+        recoveredLegacySessionCount: initialization.recoveredLegacySessionCount,
+        degradedLegacySessionCount: initialization.degradedLegacySessionCount,
+    });
+    reportProjectMigrationRecovery({
+        recoveredProjectPreferenceCount: initialization.recoveredProjectPreferenceCount,
+        skippedSessionProjectRepairCount: initialization.skippedSessionProjectRepairCount,
+    });
+    if (initialization.repairedTurnIngressAllocator) {
+        logger.warn({ ...initialization.repairedTurnIngressAllocator }, 'local-runtime-v2 raised a lagging Turn sequence allocator high-water');
     }
-    logger.warn(result, 'local-runtime-v2 skipped malformed Project migration data');
-}
-function reportAgentCutover(event) {
-    const fields = {
-        migration_id: event.migrationId,
-        ...(event.collisionMigrationId ? { collision_migration_id: event.collisionMigrationId } : {}),
-        phase: event.phase,
-        status: event.status,
-        source_kind: event.sourceKind,
-        target_kind: event.targetKind,
-        conflict_count: event.conflictCount,
-        mapping: event.mapping,
-        reference_counts: event.referenceCounts,
-        source_row_count: event.sourceRowCount,
-        imported_row_count: event.importedRowCount,
-        recovered_timestamp_count: event.recoveredTimestampCount,
-        recoveries: event.recoveries,
-        target_row_count: event.targetRowCount,
-        duration_ms: event.durationMs,
-        ...(event.failureStep ? { failure_step: event.failureStep } : {}),
-        ...(event.secondaryFailureStep ? { secondary_failure_step: event.secondaryFailureStep } : {}),
-        ...(event.skipCode ? { skip_code: event.skipCode } : {}),
-        ...(event.errorCode ? { error_code: event.errorCode } : {}),
-    };
-    if (event.status === 'failed') {
-        logger.error(fields, 'V2 Agent cutover failed');
-        return;
+    if (initialization.turnIngressAllocatorRepairError !== undefined) {
+        logger.warn({ error: initialization.turnIngressAllocatorRepairError }, 'local-runtime-v2 could not repair the Turn sequence allocator; retrying on next startup');
     }
-    logger.info(fields, 'V2 Agent cutover');
-}
-/**
- * Startup-only detached-identity record. The fields are deliberately bounded:
- * no Persona, Prompt, Memory, credential, avatar URL, or error text reaches
- * runtime logs.
- */
-function reportAgentIdentityDetach(event) {
-    const fields = {
-        event: 'legacy_builtin_identity_detach',
-        agent_name: event.agentName,
-        phase: event.phase,
-        outcome: event.outcome,
-        ...(event.asset ? { asset: event.asset } : {}),
-        ...(event.action ? { action: event.action } : {}),
-        ...(event.avatarDecision ? { avatar_decision: event.avatarDecision } : {}),
-    };
-    if (event.outcome === 'failed') {
-        logger.error(fields, 'V2 Agent identity detach failed');
-        return;
+    for (const warning of [
+        migrationSafeModeWarning(initialization),
+        backupReuseWarning(initialization.backup),
+    ]) {
+        if (warning)
+            logger.warn(warning.fields, warning.message);
     }
-    logger.info(fields, 'V2 Agent identity detach');
-}
-function reportLegacyCustomAgentMaterialization(event) {
-    if (event.kind === 'summary') {
-        reportLegacyCustomAgentMaterializationSummary(event);
-        return;
-    }
-    reportLegacyCustomAgentMaterializationAgent(event);
-}
-function reportLegacyCustomAgentMaterializationSummary(event) {
-    const fields = {
-        event: 'legacy_custom_agent_materialization_summary',
-        materialized: event.materialized,
-        canonical_identity_reconciled: event.canonicalIdentityReconciled,
-        already_canonical: event.alreadyCanonical,
-        not_legacy: event.notLegacy,
-        invalid: event.invalid,
-        failed: event.failed,
-        receipt_completed: event.receiptCompleted,
-    };
-    if (event.invalid > 0 || event.failed > 0) {
-        logger.warn(fields, 'V2 legacy Custom Agent materialization incomplete');
-        return;
-    }
-    logger.info(fields, 'V2 legacy Custom Agent materialization summary');
-}
-function reportLegacyCustomAgentMaterializationAgent(event) {
-    const deferred = event.outcome === 'invalid' || event.outcome === 'failed';
-    const fields = {
-        event: deferred
-            ? 'legacy_custom_agent_materialization_deferred'
-            : 'legacy_custom_agent_materialization',
-        agent_name: event.agentName,
-        outcome: event.outcome,
-        identity_source: event.identitySource,
-        recovered_fields: event.recoveredFields,
-        ...(event.errorCode ? { error_code: event.errorCode } : {}),
-        ...(event.stage ? { stage: event.stage } : {}),
-        ...(event.reason ? { reason: event.reason } : {}),
-    };
-    if (deferred) {
-        logger.warn(fields, 'V2 legacy Custom Agent materialization deferred');
-        return;
-    }
-    logger.info(fields, 'V2 legacy Custom Agent materialization');
 }
 /** Fail-closed non-owner startup: channel errors abort with a failed timing report. */
 async function awaitNonOwnerChannelStartup(input) {
@@ -499,7 +447,13 @@ function bindOwnerRuntimeIntegrations(input) {
     // Decision v3: late-bind the ask_user suppression probe now that the
     // V2 Turn system exists. V1-only hosts (and partial test graphs) keep
     // the probe unset, which means never suppress.
-    bindAskUserSuppressionProbe(apiHost, ownerRuntime.services.turnSystem);
+    bindAskUserRuntimeProbes(apiHost, ownerRuntime.services.turnSystem);
+    bindImFollowUpHostPorts(apiHost, ownerRuntime.services);
+    const turnInspection = ownerRuntime.services.turnSystem?.inspection;
+    if (turnInspection) {
+        apiHost.isTurnOwnedByOtherRuntime = async (sessionId) => (await turnInspection.activeTurn(sessionId))?.ownedByOtherRuntime === true;
+    }
+    apiHost.coordinatorRoster = ownerRuntime.services.sessionSystem?.coordinatorOwnership.roster;
 }
 /**
  * MR2 two-phase assembly, phase 2: hand the v2-owned channel subsystem to
@@ -522,16 +476,18 @@ function bindV2ChannelSubsystem(apiHost, channelSystem) {
 }
 function configureV1HostOptions(options, compatibility, agentRuntimePort, owners) {
     const { sandboxOperationsFactory, prepared } = owners;
-    const { browserAdapter, browserToolExposure, promptConfigKey, promptMode, wordEditor, excelEditor, ...v1Options } = options;
+    const { browserAdapter, browserToolExposure, promptConfigKey, promptMode, systemPromptOverrides, modelAccessExecutionMode, pptPreviewRenderHost, ...v1Options } = options;
     void browserAdapter;
     void browserToolExposure;
     void promptConfigKey;
     void promptMode;
-    void wordEditor;
-    void excelEditor;
+    void systemPromptOverrides;
+    void modelAccessExecutionMode;
+    void pptPreviewRenderHost;
     // V2 owns the channel startup point: the V1 shell must build stores, APIs,
     // runner and registries without restoring a single transport.
     delete v1Options.computerUseClient;
+    delete v1Options.resolveComputerUseCapture;
     if (compatibility) {
         if (!prepared)
             throw new Error('V2 owner services were not prepared before V1 construction');
@@ -564,6 +520,7 @@ function createFrontDoor(input) {
         ? {
             ...ownerRuntime.services,
             disabledLegacyScheduleCount: ownerRuntime.disabledLegacyScheduleCount,
+            storageSmartCleanup: ownerRuntime.background.storageSmartCleanup,
         }
         : undefined;
     return createLocalRuntimeV2FrontDoor({
@@ -595,30 +552,68 @@ function createBrowserUseServiceOptions(options) {
         ...(options.browserToolExposure ? { toolExposure: options.browserToolExposure } : {}),
     };
 }
+/**
+ * Decides this device's PTC cohort — Desktop only.
+ *
+ * The Desktop is the only host that fetches Apollo and can act on the answer, and the record it
+ * writes is written exactly once. A TUI, `mcode exec` or SSH App Server run shares the same data
+ * directory, database and config.yaml, yet never reads Apollo: a decision taken there could not
+ * be carried out, and because the record never changes, a data directory the TUI opened first
+ * would still call itself a fresh install the day the Desktop finally signs in, long after it
+ * stopped being one. Those hosts therefore leave the device undecided — `cohort()` stays
+ * `unknown`, `applied()` stays false, and an apply that cannot reach this process answers
+ * `none`.
+ */
+function decidePtcDeviceCohort(input) {
+    if (input.options.runtimeOwnerKind !== 'electron')
+        return;
+    input.ptcDefault.decideCohort({
+        store: createPtcDeviceCohortStore(input.database.db),
+        readExplicitPtc: () => input.v1.apiHost.configGetter().explicitPtc,
+        appVersion: input.options.appVersion ?? '',
+        nowMs: input.options.nowMs ?? Date.now,
+        logger,
+    });
+}
+function ownsBackgroundScheduler(runtimeOwnerKind) {
+    return runtimeOwnerKind === 'electron' || runtimeOwnerKind === 'app-server';
+}
 async function initializeOwnerRuntime(input) {
-    const { v1, compatibility, agentOwner, database, prepared, options, overrides, sandboxOperationsFactory, } = input;
+    const { v1, compatibility, agentOwner, database, bunnyStore, prepared, options, overrides, sandboxOperationsFactory, } = input;
     let background;
     let services;
     try {
-        const startupExecutionEnabled = isLocalRuntimeStartupExecutionEnabled(options.startupExecutionPolicy);
+        const startupExecutionEnabled = options.startupExecutionPolicy !== 'quarantined';
         const electronOwner = options.runtimeOwnerKind === 'electron';
         background = await createBackgroundRuntime({
             db: database.db,
             dataDir: v1.dataDir,
+            backupToKeep: input.backupToKeep,
             logger,
+            isStorageCleanupEnabled: () => (v1.apiHost.configGetter?.() ?? options.configGetter?.())?.smartCleanup?.enabled !== false,
             metrics: v1.metricsClient,
             ...(options.nowMs ? { nowMs: options.nowMs } : {}),
+            onPowerDemandChanged: options.onPowerDemandChanged,
+            storageCleanupHost: options.storageCleanupHost,
+            powerDemandSchedulerHandlerKey: CRON_SCHEDULER_HANDLER_KEY,
             restorePersistedJobExecution: startupExecutionEnabled,
-            enableScheduler: electronOwner,
+            // The SSH app-server owns long-lived scheduled work independently of
+            // attached Desktop clients. Interactive CLI/TUI hosts remain timer-free.
+            enableScheduler: ownsBackgroundScheduler(options.runtimeOwnerKind),
+            enableHeapUsageMetrics: ownsBackgroundScheduler(options.runtimeOwnerKind),
+            readStorageRetentionSettings: () => (v1.apiHost.configGetter?.() ?? options.configGetter?.())?.storageRetention,
+            reclaimDatabaseSpace: (limits) => database.reclaimFreePages(limits),
         });
         services = await createRuntimeServices({
             db: database.db,
+            bunnyStore,
             dataDir: v1.dataDir,
             logger,
             ...(background.clients.scheduler ? { scheduler: background.clients.scheduler } : {}),
             metrics: v1.metricsClient,
             eventBus: background.clients.eventBus,
             forkWorktree: background.clients.forkWorktree,
+            subscribeConfigChanges: background.clients.subscribeConfigChanges,
             compatibility: {
                 create: (hosted) => compatibility.createServiceCompatibility(v1, options, hosted),
             },
@@ -628,20 +623,41 @@ async function initializeOwnerRuntime(input) {
             ...(options.configSource ? { configSource: options.configSource } : {}),
             ...(options.nowMs ? { nowMs: options.nowMs } : {}),
             recoverPersistedState: startupExecutionEnabled,
+            mainDatabaseSafeMode: input.mainDatabaseSafeMode,
+            onActiveTurnCountChanged: (count) => {
+                background?.reportActiveTurnCount(count);
+            },
+            onAgentShellDiscoveryChanged: options.onAgentShellDiscoveryChanged,
+            createMiniAppCreationObservationSink: options.createMiniAppCreationObservationSink,
+            ...startupRecoveryFaultOption(options.configGetter?.().startupRecoveryFault, logger),
             greetingEnabled: electronOwner && startupExecutionEnabled,
             runtimeOwnerKind: options.runtimeOwnerKind,
+            appVersion: options.appVersion,
             runtimeCapabilities: options.capabilities,
             browserUse: createBrowserUseServiceOptions(options),
-            wordEditor: options.wordEditor,
-            excelEditor: options.excelEditor,
+            pptPreviewRenderHost: options.pptPreviewRenderHost,
+            executionAuthMode: options.executionAuthMode,
             ...(options.promptConfigKey ? { promptConfigKey: options.promptConfigKey } : {}),
             capabilityProfile: options.capabilityProfile,
+            systemPromptOverrides: options.systemPromptOverrides,
+            modelAccessExecutionMode: options.modelAccessExecutionMode,
+            // Build gate: products that turn `beta.modelAccess` off never create the owner.
+            modelAccessEnabled: modelAccessBuildEnabled(v1.apiHost.configGetter, options.configGetter),
             getRunawayGuardConfig: options.getRunawayGuardConfig,
+            getPromptSuggestionPolicy: options.getPromptSuggestionPolicy,
+            isDeviceOnline: options.isDeviceOnline,
+            probeHostReachable: options.probeHostReachable,
+            ptcDefault: input.ptcDefault,
+            promptSuggestionSurface: options.promptSuggestionSurface,
+            partialStreamRecoverySurface: options.partialStreamRecoverySurface,
+            resolveComputerUseCapture: options.resolveComputerUseCapture,
             ...(options.getToolResultCompactionConfig
                 ? {
                     getToolResultCompactionConfig: options.getToolResultCompactionConfig,
                 }
                 : {}),
+            getBunnyContextConfig: options.getBunnyContextConfig,
+            ...bunnyModelDefaultsOption(options),
             runtimeOwnerIdentity: background.clients.runtimeOwnerIdentity,
             ...exposeComputerUseClient(options.computerUseClient),
             sessionClio: {
@@ -649,22 +665,25 @@ async function initializeOwnerRuntime(input) {
                 // Clio ships through it rather than opening its own route to the server.
                 gateway: () => v1.evalReporterFactory,
                 authContext: () => options.authContextGetter?.(),
-                trajectoryId: buildLocalTrajectoryId,
                 // Capture follows its own switch, not raw Eval sampling. Recording is
                 // durable and offline-tolerant, so it stays on while a token is absent;
                 // only the upload waits for receiving capabilities to be ready.
+                //
+                // Uploads are never gated on running Turns: capture and upload are decoupled, and a
+                // gate on "any Turn is active" kept Bunny's records from ever shipping, because its
+                // main conversation always has one.
                 enabled: () => v1.evalReporterFactory?.isClioCaptureEnabled?.() === true,
             },
             sandboxOperationsFactory,
             ...sandboxRuntimeOptions(options),
             ...(overrides.services ? { overrides: overrides.services } : {}),
         });
-        const ownedServices = services;
-        background.registerMaintenance('turn-diff-retention', () => ownedServices.sessionSystem.runStorageMaintenance());
+        services.storageRetentionPolicies.forEach(background.registerRetentionPolicy);
         await background.start();
         await services.ready();
         return {
             database,
+            bunnyStore,
             background,
             services,
             disabledLegacyScheduleCount: input.disabledLegacyScheduleCount,
@@ -678,140 +697,27 @@ async function initializeOwnerRuntime(input) {
 function exposeComputerUseClient(client) {
     return client ? { computerUseClient: client } : {};
 }
+/**
+ * The Bunny rollout payload already carries `default_model` and `default_task_model`, so they ride
+ * the existing `getBunnyPolicy` channel rather than a second one. Hosts without that policy (TUI,
+ * CLI) get no option at all and keep the built-in defaults.
+ */
+function bunnyModelDefaultsOption(options) {
+    return options.getBunnyPolicy ? { getBunnyModelDefaults: options.getBunnyPolicy } : {};
+}
 function sandboxRuntimeOptions(options) {
     const sandboxConfig = options.configGetter?.().sandbox;
-    return sandboxConfig ? { sandboxConfig } : {};
-}
-function createSharedClose(state) {
-    let closePromise;
-    return () => {
-        if (!closePromise) {
-            state.v1?.apiHost.beginShutdown();
-            closePromise = closeRuntime(state);
-        }
-        return closePromise;
+    return {
+        ...(sandboxConfig ? { sandboxConfig } : {}),
+        getSkipParentDeathGuard: () => options.runtimeOwnerKind === 'tui' && options.configGetter?.().skipParentDeathGuard === true,
     };
 }
-async function closeRuntime({ ownerRuntime, closeV1, agentOwner, agentTelemetry, v1, database, }) {
-    let firstError;
-    await stopV1Producers(v1, (error) => {
-        firstError ??= error;
-    });
-    await closeOwnerResources(ownerRuntime?.background, ownerRuntime?.services, 'close', (error) => {
-        firstError ??= error;
-    });
-    try {
-        agentTelemetry.close();
+function modelAccessBuildEnabled(...getters) {
+    for (const getter of getters) {
+        const config = getter?.();
+        if (config)
+            return config.beta?.modelAccess !== false;
     }
-    catch (error) {
-        firstError ??= error;
-    }
-    try {
-        agentOwner?.close();
-    }
-    catch (error) {
-        firstError ??= error;
-    }
-    try {
-        await closeV1?.();
-    }
-    catch (error) {
-        firstError ??= error;
-    }
-    try {
-        database?.close();
-    }
-    catch (error) {
-        firstError ??= error;
-    }
-    if (firstError !== undefined)
-        throw firstError;
-}
-async function closeOwnerResources(background, services, operation, recordError) {
-    const steps = [
-        ['stop_background', () => background?.stop()],
-        ['close_services', () => services?.close()],
-        ['close_background', () => background?.close()],
-    ];
-    for (const [cleanupStep, step] of steps) {
-        try {
-            await step();
-        }
-        catch (err) {
-            recordError?.(err);
-            try {
-                logger.warn({ cleanupStep, err }, `local-runtime-v2 ${operation} failed`);
-            }
-            catch {
-                // Resource cleanup and the original runtime failure remain primary.
-            }
-        }
-    }
-}
-async function cleanupFailedStartup({ ownerRuntime, v1, closeV1, agentOwner, agentTelemetry, database, }) {
-    await stopV1Producers(v1, (error) => {
-        try {
-            logger.warn({ cleanupStep: 'stop_v1_producers', err: error }, 'local-runtime-v2 startup cleanup failed');
-        }
-        catch {
-            // Continue cleanup.
-        }
-    });
-    await closeOwnerResources(ownerRuntime?.background, ownerRuntime?.services, 'startup cleanup');
-    try {
-        agentTelemetry.close();
-    }
-    catch (error) {
-        try {
-            logger.warn({ cleanupStep: 'close_agent_telemetry', err: error }, 'local-runtime-v2 startup cleanup failed');
-        }
-        catch {
-            // Continue cleanup.
-        }
-    }
-    try {
-        agentOwner?.close();
-    }
-    catch (error) {
-        try {
-            logger.warn({ cleanupStep: 'close_agent_owner', err: error }, 'local-runtime-v2 startup cleanup failed');
-        }
-        catch {
-            // Keep running cleanup even when reporting the owner failure fails.
-        }
-    }
-    await cleanupFailedV1Startup(v1, closeV1, (cleanupStep, err) => {
-        try {
-            logger.warn({ cleanupStep, err }, 'local-runtime-v2 startup cleanup failed');
-        }
-        catch {
-            // Continue cleanup even when reporting itself fails.
-        }
-    });
-    try {
-        database?.close();
-    }
-    catch (error) {
-        try {
-            logger.warn({ cleanupStep: 'close_database', err: error }, 'local-runtime-v2 startup cleanup failed');
-        }
-        catch {
-            // Continue cleanup.
-        }
-    }
-}
-async function stopV1Producers(v1, recordError) {
-    const steps = [
-        () => v1?.apiHost.cronRuntime.stop(),
-        () => v1?.apiHost.shutdownChannelSubsystem(),
-    ];
-    for (const step of steps) {
-        try {
-            await step();
-        }
-        catch (error) {
-            recordError(error);
-        }
-    }
+    return true;
 }
 //# sourceMappingURL=runtime.js.map

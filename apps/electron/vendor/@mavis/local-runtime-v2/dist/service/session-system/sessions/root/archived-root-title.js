@@ -1,7 +1,10 @@
+import { resolveRuntimeProcessLocale } from '@mavis/shared/runtime-i18n';
 const DEFAULT_ROOT_TITLE = 'Main';
 export const ARCHIVE_TITLE_RECENT_MESSAGE_LIMIT = 30;
 export const ARCHIVE_TITLE_PER_MESSAGE_CHAR_CAP = 500;
 export const ARCHIVE_TITLE_MAX_LEN = 12;
+/** Longest word tail kept past the limit; longer runs are cut at the limit instead. */
+const ARCHIVE_TITLE_WORD_OVERFLOW = 12;
 export const ARCHIVE_TITLE_TIMEOUT_MS = 15_000;
 export const ARCHIVE_TITLE_MAX_TOKENS = 1_024;
 const ARCHIVE_TITLE_SYSTEM_PROMPT_ZH = '你是一个对话主题概括助手。请阅读用户提供的对话片段，给出一个 4-12 个字的主题标题。' +
@@ -19,10 +22,7 @@ export function archivedRootPrefix(locale) {
     return locale?.split('-')[0]?.toLowerCase() === 'zh' ? '记忆归档：' : 'Memory archive: ';
 }
 export function resolveArchiveTitleLocale() {
-    const electronLocale = process.env.MAVIS_ELECTRON_LOCALE?.trim();
-    if (electronLocale === 'en' || electronLocale === 'zh')
-        return electronLocale;
-    return Intl.DateTimeFormat().resolvedOptions().locale || 'en';
+    return resolveRuntimeProcessLocale();
 }
 export function buildArchiveTitlePrompts(locale, transcript, systemPrompt) {
     const isZh = locale.split('-')[0]?.toLowerCase() === 'zh';
@@ -47,7 +47,20 @@ export function parseArchiveTitleVerdict(raw) {
         .replace(/[\r\n]+/gu, ' ')
         .replace(/\s+/gu, ' ')
         .trim();
-    return extracted ? Array.from(extracted).slice(0, ARCHIVE_TITLE_MAX_LEN).join('') : null;
+    if (!extracted)
+        return null;
+    const characters = Array.from(extracted);
+    if (characters.length <= ARCHIVE_TITLE_MAX_LEN)
+        return extracted;
+    let end = ARCHIVE_TITLE_MAX_LEN;
+    // Extend through an English word instead of cutting it in half, including long first words.
+    while (end < characters.length &&
+        /[\p{Script=Latin}\p{N}_'-]/u.test(characters[end - 1]) &&
+        /[\p{Script=Latin}\p{N}_'-]/u.test(characters[end]))
+        end++;
+    if (end - ARCHIVE_TITLE_MAX_LEN > ARCHIVE_TITLE_WORD_OVERFLOW)
+        end = ARCHIVE_TITLE_MAX_LEN;
+    return characters.slice(0, end).join('').trim();
 }
 export function isArchiveTitleFallback(input) {
     const title = input.title?.trim() ?? '';

@@ -1,154 +1,22 @@
 import { randomUUID } from 'node:crypto';
 import { ConnectorGatewayError, } from '../../../host-connector-system/index.js';
 import { bindMiniAppIpcChannel, encodeMiniAppIpcMessage, sendMiniAppIpcMessage, } from '../node-runtime/ipc-transport.js';
+import { raceWithSignal } from './host-connector-abort.js';
+import { createHostAgentSession } from './agent/agent-session.js';
+import { connectorGrantRefusal, createConnectorGrantView, } from './host-connector-grants.js';
+import { createHostToolSession } from './host-connector-tool.js';
 import { createHostConnectorGatewayRelease, HostConnectorSessionLifecycle, } from './host-connector-quiesce.js';
-import { HostConnectorCancelledError, HostConnectorError, HostConnectorProtocolError, HostConnectorRequestTimeoutError, isSafeHostConnectorDiagnosticConstraint, isSafeHostConnectorDiagnosticPath, normalizeGatewayError, providerWireError, serviceRestartedWireError, staleToolWireError, unavailableWireError, } from './host-connector-errors.js';
-const REQUEST_MAX_BYTES = 256 * 1024;
-const RESPONSE_MAX_BYTES = 8 * 1024 * 1024;
-const MAX_IDENTIFIER_BYTES = 256;
-const MAX_PENDING = 16;
-/** Child-side implementation injected into `start(context)`. */
-export function createMiniAppHostConnectorRuntimeClient(options) {
-    const pending = new Map();
-    let nextRequestId = 1n;
-    let closed = false;
-    let writeTail = Promise.resolve();
-    const detach = bindMiniAppIpcChannel(options.transport, {
-        type: 'miniapp:connector',
-        maxBytes: RESPONSE_MAX_BYTES,
-        onMessage: handleResponse,
-        onFatal: fatal,
-    });
-    function fatal(error) {
-        if (closed)
-            return;
-        closed = true;
-        const normalized = error instanceof Error ? error : new HostConnectorProtocolError('Host Connector failed');
-        for (const [id, entry] of pending) {
-            entry.abortCleanup?.();
-            entry.reject(disconnectedError(id, entry));
-        }
-        pending.clear();
-        detach();
-        options.onFatal?.(normalized);
+import { HostConnectorCancelledError, HostConnectorProtocolError, HostConnectorRequestTimeoutError, normalizeGatewayError, providerWireError, serviceRestartedWireError, staleToolWireError, unavailableWireError, } from './host-connector-errors.js';
+import { hasExactKeys, hasHostConnectorRequestCapacity, isAgentMethod, isAgentSessionReadMethod, isAgentStreamMethod, isBoundedIdentifier, isCancelMethod, isRecord, isRequestId, isToolMethod, REQUEST_MAX_BYTES, RESPONSE_MAX_BYTES, } from './host-connector-wire.js';
+export { createMiniAppHostConnectorRuntimeClient, } from './host-connector-client.js';
+export { createMiniAppDeprecationReporter, } from './host-connector-deprecation.js';
+function requireHostRequestAdmission(id, method, highestRequestId, requests) {
+    const numericId = BigInt(id);
+    if (numericId <= highestRequestId ||
+        !hasHostConnectorRequestCapacity(method, requests.values())) {
+        throw new HostConnectorProtocolError('Host Connector request ordering is invalid');
     }
-    function handleResponse(value) {
-        if (!isRecord(value) || value.v !== 1 || !isRequestId(value.id)) {
-            throw new HostConnectorProtocolError('Host Connector response envelope is invalid');
-        }
-        const entry = pending.get(value.id);
-        if (!entry)
-            throw new HostConnectorProtocolError('Host Connector response id is unknown');
-        if (value.receipt === 'admitted') {
-            recordAdmissionReceipt(value, entry);
-            return;
-        }
-        const success = value.ok === true;
-        const keys = success ? ['v', 'id', 'ok', 'result'] : ['v', 'id', 'ok', 'error'];
-        if (!hasExactKeys(value, keys)) {
-            throw new HostConnectorProtocolError('Host Connector response shape is invalid');
-        }
-        if (success) {
-            const result = decodeChildResult(entry.method, value.result);
-            assertInvocationIdentity(entry, result);
-            settle(value.id, entry, undefined, result);
-            return;
-        }
-        const decoded = decodeWireError(value.error);
-        assertInvocationIdentity(entry, decoded);
-        settle(value.id, entry, decoded);
-    }
-    function settle(id, entry, error, result) {
-        pending.delete(id);
-        entry.abortCleanup?.();
-        if (error)
-            entry.reject(error);
-        else
-            entry.resolve(result);
-    }
-    function send(method, params, signal) {
-        if (closed)
-            return Promise.reject(unavailableError());
-        if (signal?.aborted)
-            return Promise.reject(cancelledError());
-        if (pending.size >= MAX_PENDING)
-            return Promise.reject(unavailableError(true));
-        const id = allocateRequestId();
-        let frame;
-        try {
-            frame = encodeMiniAppIpcMessage('miniapp:connector', { v: 1, id, method, params }, REQUEST_MAX_BYTES);
-        }
-        catch {
-            return Promise.reject(method === 'connector.call'
-                ? invalidArgumentsError()
-                : new HostConnectorProtocolError('Host Connector list request is invalid'));
-        }
-        return new Promise((resolve, reject) => {
-            const entry = { method, resolve, reject, written: false };
-            pending.set(id, entry);
-            const onAbort = () => {
-                if (!entry.written) {
-                    settle(id, entry, cancelledError());
-                    return;
-                }
-                enqueueWrite(async () => {
-                    if (pending.has(id)) {
-                        await sendMiniAppIpcMessage(options.transport, encodeMiniAppIpcMessage('miniapp:connector', { v: 1, id, method: 'connector.cancel' }, REQUEST_MAX_BYTES));
-                    }
-                });
-            };
-            if (signal) {
-                signal.addEventListener('abort', onAbort, { once: true });
-                entry.abortCleanup = () => signal.removeEventListener('abort', onAbort);
-            }
-            enqueueWrite(async () => {
-                if (!pending.has(id))
-                    return;
-                await sendMiniAppIpcMessage(options.transport, frame, () => {
-                    entry.written = true;
-                });
-                if (signal?.aborted)
-                    onAbort();
-            });
-        });
-    }
-    function enqueueWrite(operation) {
-        writeTail = runChildWrite(writeTail, operation, fatal);
-    }
-    function allocateRequestId() {
-        if (nextRequestId > 18446744073709551615n) {
-            throw new HostConnectorProtocolError('Host Connector request ids exhausted');
-        }
-        const value = nextRequestId.toString();
-        nextRequestId += 1n;
-        return value;
-    }
-    const client = Object.freeze({
-        async list(callOptions) {
-            return (await send('connector.list', {}, callOptions?.signal));
-        },
-        async call(toolRef, arguments_, callOptions) {
-            if (!isBoundedIdentifier(toolRef) || !isRecord(arguments_)) {
-                throw invalidArgumentsError();
-            }
-            return (await send('connector.call', { toolRef, arguments: arguments_ }, callOptions?.signal));
-        },
-    });
-    return {
-        client,
-        close() {
-            fatal(new HostConnectorProtocolError('Host Connector client closed'));
-        },
-    };
-}
-async function runChildWrite(previous, operation, fatal) {
-    try {
-        await previous;
-        await operation();
-    }
-    catch (error) {
-        fatal(error);
-    }
+    return numericId;
 }
 function markHostRequestDispatched(requests, id) {
     const request = requests.get(id);
@@ -163,22 +31,134 @@ function dispatchedRequestCompletions(requests) {
 function requestCompletions(requests) {
     return [...requests.values()].map((request) => request.completion);
 }
-function registerActiveHostRequest(requests, id, controller) {
+function registerActiveHostRequest(requests, id, method, activity) {
+    const controller = new AbortController();
     let resolveCompletion;
     const completion = new Promise((resolve) => {
         resolveCompletion = resolve;
     });
+    let endActivity = activity.start(method);
     const request = {
+        method,
         controller,
         completion,
+        endsOnCutover: isAgentStreamMethod(method) || isAgentSessionReadMethod(method),
         dispatched: false,
+        waiting: false,
+        activity: {
+            pause: () => endActivity(),
+            resume: () => {
+                endActivity = activity.start(method);
+            },
+        },
         complete: () => {
             requests.delete(id);
             resolveCompletion();
+            endActivity();
         },
     };
     requests.set(id, request);
     return request;
+}
+/**
+ * What the Host does when one request starts or stops waiting for the user's grant. Waiting:
+ * it leaves its lane (marked before the receipt is written, so the child, which only drops it on
+ * reading the receipt, never counts less than the Host), a quiesce no longer waits for it, its
+ * deadline stops and it is no longer activity. Released: a full new deadline and activity again;
+ * it does not take a lane slot again.
+ */
+function hostRequestWaiting(id, request, deadline, postResponse) {
+    return (waiting) => {
+        if (!waiting) {
+            deadline.start();
+            request.activity.resume();
+            return;
+        }
+        if (!request.waiting) {
+            request.waiting = true;
+            postResponse({ v: 1, id, receipt: 'waiting' });
+        }
+        request.dispatched = false;
+        deadline.stop();
+        request.activity.pause();
+    };
+}
+/** Runs one admitted request under its deadline, telling the Host when it waits for the user. */
+function startHostRequest(input) {
+    const { request, frame } = input;
+    const deadline = createHostRequestDeadline(request.controller, input.timeoutMs);
+    // The child keeps counting the request until it reads the receipt: a lost receipt must end
+    // the channel like any failed response write, or the child's lane stays occupied for good.
+    const postResponse = (value) => input.postResponse(value, input.fail);
+    const onWaiting = hostRequestWaiting(frame.id, request, deadline, postResponse);
+    request.execution = runTimedHostRequest({
+        frame,
+        deadline,
+        dispatch: (next, signal) => input.dispatch(next, signal, onWaiting),
+        signal: request.controller.signal,
+        fail: input.fail,
+        complete: request.complete,
+    });
+}
+/**
+ * Retirement aborts Agent work, then gives the rest a grace period to answer; past it, nothing
+ * more is published and everything still running is aborted.
+ */
+async function drainRetiringRequests(requests, writer, timeouts, stopPublishing) {
+    abortAgentRequests(requests);
+    const pending = requestCompletions(requests);
+    if (!(await settleWithin(Promise.allSettled(pending), timeouts.graceMs))) {
+        stopPublishing();
+        for (const request of requests.values())
+            request.controller.abort();
+    }
+    await settleWithin(Promise.allSettled([...requestCompletions(requests), writer.idle()]), timeouts.settleMs);
+}
+/**
+ * Agent turns, observers and session reads never hold a cutover open: once it commits they are
+ * cancelled, so the retired generation receives no more of the user's sessions.
+ */
+function abortAgentRequests(requests) {
+    for (const request of requests.values()) {
+        if (request.endsOnCutover) {
+            request.controller.abort(new HostConnectorCancelledError('Mini App Agent run cancelled'));
+        }
+    }
+}
+/**
+ * A forced cutover stops waiting for dispatched work that missed the drain deadline. Responses
+ * still publish, so each child caller gets its terminal outcome (unknown after dispatch for a
+ * call) before the root stops.
+ */
+function abortDispatchedRequests(requests) {
+    for (const request of requests.values()) {
+        if (request.dispatched)
+            request.controller.abort();
+    }
+}
+function createHostRequestActivityLedger(activity, pluginId) {
+    const open = new Set();
+    return {
+        start(method) {
+            if (!activity)
+                return () => undefined;
+            activity.requestStarted(pluginId, method);
+            let ended = false;
+            const end = () => {
+                if (ended)
+                    return;
+                ended = true;
+                open.delete(end);
+                activity.requestEnded(pluginId, method);
+            };
+            open.add(end);
+            return end;
+        },
+        endAll() {
+            for (const end of [...open])
+                end();
+        },
+    };
 }
 /** Host-side generation-bound session backed only by the ConnectorGateway seam. */
 export function createMiniAppHostConnectorSessionFactory(options) {
@@ -198,15 +178,24 @@ function createHostConnectorSession(options, input) {
     let refs = new Map();
     let refsByHandle = new Map();
     const lifecycle = new HostConnectorSessionLifecycle();
+    const connectorSwitches = createConnectorGrantView(options.grants, input);
     let handshakeStarted = false;
     let fatalReported = false;
     let publishResponses = true;
-    let writeTail = Promise.resolve();
     let retirePromise;
-    const releaseGateway = createHostConnectorGatewayRelease(options.gateway, input);
     const makeToolRef = options.makeToolRef ?? randomUUID;
     const makeInvocationId = options.makeInvocationId ?? randomUUID;
     const timeouts = hostSessionTimeouts(options);
+    const activity = createHostRequestActivityLedger(options.activity, input.pluginId);
+    const writer = createHostResponseWriter(input.transport, () => publishResponses && !lifecycle.isRetired() && input.transport.connected !== false);
+    const enqueueResponse = writer.enqueue;
+    const { agent, tool, releaseBindings } = createHostSessionBindings({
+        options,
+        input,
+        lifecycle,
+        makeInvocationId: () => requireInvocationId(makeInvocationId()),
+        enqueueResponse,
+    });
     const detach = bindMiniAppIpcChannel(input.transport, {
         type: 'miniapp:connector',
         maxBytes: REQUEST_MAX_BYTES,
@@ -220,33 +209,28 @@ function createHostConnectorSession(options, input) {
     });
     function handleFrame(value) {
         const frame = decodeRequest(value);
-        if (frame.method === 'connector.cancel') {
-            const request = requests.get(frame.id);
-            if (request) {
-                request.controller.abort(new HostConnectorCancelledError('Request cancelled'));
-            }
-            else if (BigInt(frame.id) > highestRequestId) {
-                throw new HostConnectorProtocolError('Host Connector cancel id is unknown');
-            }
+        if (isCancelMethod(frame.method)) {
+            cancelHostRequest(requests, frame.id, highestRequestId);
             return;
         }
-        const numericId = BigInt(frame.id);
-        if (numericId <= highestRequestId || requests.size >= MAX_PENDING) {
-            throw new HostConnectorProtocolError('Host Connector request ordering is invalid');
-        }
-        highestRequestId = numericId;
-        const controller = new AbortController();
-        const request = registerActiveHostRequest(requests, frame.id, controller);
-        request.execution = runTimedHostRequest({
+        highestRequestId = requireHostRequestAdmission(frame.id, frame.method, highestRequestId, requests);
+        startHostRequest({
+            request: registerActiveHostRequest(requests, frame.id, frame.method, activity),
             frame,
-            controller,
-            timeoutMs: timeouts.requestMs,
+            timeoutMs: requestTimeoutMs(frame, timeouts),
+            postResponse: writer.post,
             dispatch,
             fail,
-            complete: request.complete,
         });
     }
-    async function dispatch(frame, signal) {
+    async function dispatch(frame, signal, onWaiting) {
+        const markDispatched = () => markHostRequestDispatched(requests, frame.id);
+        if (isAgentMethod(frame.method)) {
+            return agent.handle({ ...frame, method: frame.method }, signal, markDispatched, onWaiting);
+        }
+        if (isToolMethod(frame.method)) {
+            return tool.handle({ ...frame, method: frame.method }, signal, markDispatched);
+        }
         const gate = lifecycle.gate();
         if (gate !== 'open') {
             await respondError(frame.id, gate === 'service-restarted' ? serviceRestartedWireError() : unavailableWireError());
@@ -263,81 +247,78 @@ function createHostConnectorSession(options, input) {
             await respondError(frame.id, unavailableWireError());
             return;
         }
-        await call(frame.id, callParams.toolRef, callParams.arguments, signal);
-    }
-    async function list(id, signal) {
-        try {
-            const inventory = await listHostConnectorTools({
-                gateway: options.gateway,
-                pluginId: input.pluginId,
-                processGeneration: input.processGeneration,
-                providers: input.providers,
-                signal,
-                makeToolRef,
-                previousRefs: refsByHandle,
-                markDispatched: () => markHostRequestDispatched(requests, id),
-            });
-            refs = inventory.refs;
-            refsByHandle = inventory.refsByHandle;
-            await respond(id, { tools: inventory.tools, partial: inventory.partial });
-        }
-        catch (error) {
-            await respondError(id, normalizeGatewayError(error));
-        }
-    }
-    async function call(id, toolRef, arguments_, signal) {
         await dispatchHostConnectorCall({
-            id,
-            toolRef,
-            arguments: arguments_,
+            id: frame.id,
+            toolRef: callParams.toolRef,
+            arguments: callParams.arguments,
             signal,
             refs,
+            grants: connectorSwitches,
+            grantWaits: options.grantWaits,
+            onWaiting,
             gateway: options.gateway,
-            pluginId: input.pluginId,
-            processGeneration: input.processGeneration,
+            identity: input,
             makeInvocationId,
             admissionGate: () => lifecycle.gate(),
-            markDispatched: () => markHostRequestDispatched(requests, id),
+            markDispatched,
             enqueueResponse,
             respond,
             respondError,
         });
     }
+    async function list(id, signal) {
+        try {
+            const inventory = await listHostConnectorTools({
+                gateway: options.gateway,
+                session: input,
+                signal,
+                makeToolRef,
+                previousRefs: refsByHandle,
+                markDispatched: () => markHostRequestDispatched(requests, id),
+            });
+            ({ refs, refsByHandle } = inventory);
+            const tools = connectorSwitches.visible(inventory.tools);
+            await respond(id, { tools, partial: inventory.partial });
+        }
+        catch (error) {
+            await respondError(id, normalizeGatewayError(error));
+        }
+    }
     const respond = (id, result) => enqueueResponse({ v: 1, id, ok: true, result });
     const respondError = (id, error) => enqueueResponse({ v: 1, id, ok: false, error });
-    function enqueueResponse(value) {
-        const operation = writeHostResponse(writeTail, () => publishResponses && !lifecycle.isRetired() && input.transport.connected !== false, input.transport, value);
-        writeTail = ignoreFailure(operation);
-        return operation;
-    }
+    /** Calls of this generation still waiting for the user end unanswered, page calls included. */
+    const endGrantWaits = () => options.grantWaits?.endGeneration(input.pluginId, input.processGeneration);
     async function retire() {
+        endGrantWaits();
         if (!lifecycle.beginRetirement())
             return;
-        const pending = requestCompletions(requests);
-        if (!(await settleWithin(Promise.allSettled(pending), timeouts.graceMs))) {
+        await drainRetiringRequests(requests, writer, timeouts, () => {
             publishResponses = false;
-            for (const request of requests.values())
-                request.controller.abort();
-        }
-        await settleWithin(Promise.allSettled([...requestCompletions(requests), writeTail]), timeouts.settleMs);
+        });
         lifecycle.markRetired();
+        activity.endAll();
         refs.clear();
         refsByHandle.clear();
         detach();
-        releaseGateway();
+        releaseBindings();
+    }
+    function teardown() {
+        endGrantWaits();
+        publishResponses = false;
+        for (const request of requests.values())
+            request.controller.abort();
+        refs.clear();
+        refsByHandle.clear();
+        detach();
+        releaseBindings();
+        activity.endAll();
     }
     function fail(error) {
         if (fatalReported || lifecycle.isRetired())
             return;
         fatalReported = true;
         lifecycle.beginRetirement();
-        publishResponses = false;
-        refs.clear();
-        refsByHandle.clear();
-        for (const request of requests.values())
-            request.controller.abort();
-        detach();
-        releaseGateway();
+        teardown();
         retirePromise ??= retire();
         input.onFatal(error instanceof Error ? error : new HostConnectorProtocolError('Host Connector failed'));
     }
@@ -346,16 +327,25 @@ function createHostConnectorSession(options, input) {
             if (!lifecycle.isRetired())
                 handshakeStarted = true;
         },
-        activate: () => lifecycle.activate(),
+        activate() {
+            lifecycle.activate();
+            agent.activate();
+        },
         beginQuiesce(quiesceInput) {
             return lifecycle.beginQuiesce({
                 pending: dispatchedRequestCompletions(requests),
                 deadlineMs: quiesceInput.deadlineMs,
                 signal: quiesceInput.signal,
-                commit: () => {
+                // Agent turns are aborted only once the switch is final: a `busy` or resumed quiesce
+                // leaves the old generation running, and its in-flight turns must survive that.
+                commit: (forced) => {
+                    endGrantWaits();
+                    abortAgentRequests(requests);
+                    if (forced)
+                        abortDispatchedRequests(requests);
                     refs.clear();
                     refsByHandle.clear();
-                    releaseGateway();
+                    releaseBindings();
                 },
             });
         },
@@ -364,15 +354,41 @@ function createHostConnectorSession(options, input) {
             return retirePromise;
         },
         close() {
-            publishResponses = false;
-            for (const request of requests.values())
-                request.controller.abort();
-            refs.clear();
-            refsByHandle.clear();
-            detach();
-            releaseGateway();
+            teardown();
             retirePromise ??= retire();
             return retirePromise;
+        },
+    };
+}
+/** Agent and tool handlers sharing the session's lifecycle, identity and response queue. */
+function createHostSessionBindings(binding) {
+    const { options, input, lifecycle, makeInvocationId, enqueueResponse } = binding;
+    const releaseGateway = createHostConnectorGatewayRelease(options.gateway, input);
+    const agent = createHostAgentSession({
+        gateway: options.agentGateway,
+        ...(options.grantWaits ? { grantWaits: options.grantWaits } : {}),
+        identity: input,
+        lifecycle,
+        makeInvocationId,
+        maxFrameBytes: RESPONSE_MAX_BYTES,
+        enqueueResponse,
+        ...(options.logger ? { logger: options.logger } : {}),
+    });
+    const tool = createHostToolSession({
+        gateway: options.toolGateway,
+        identity: input,
+        lifecycle,
+        makeInvocationId,
+        maxFrameBytes: RESPONSE_MAX_BYTES,
+        enqueueResponse,
+    });
+    return {
+        agent,
+        tool,
+        releaseBindings: () => {
+            releaseGateway();
+            agent.release();
+            tool.release();
         },
     };
 }
@@ -380,6 +396,11 @@ async function dispatchHostConnectorCall(input) {
     const handle = input.refs.get(input.toolRef);
     if (!handle) {
         await input.respondError(input.id, staleToolWireError());
+        return;
+    }
+    const refusal = await connectorGrantRefusal(input);
+    if (refusal) {
+        await input.respondError(input.id, refusal);
         return;
     }
     let invocationId;
@@ -398,8 +419,8 @@ async function dispatchHostConnectorCall(input) {
             gateway: input.gateway,
             handle,
             arguments: input.arguments,
-            pluginId: input.pluginId,
-            processGeneration: input.processGeneration,
+            pluginId: input.identity.pluginId,
+            processGeneration: input.identity.processGeneration,
             clientRequestId: input.id,
             invocationId,
             signal: input.signal,
@@ -422,29 +443,64 @@ function hostSessionTimeouts(options) {
         graceMs: Math.max(1, options.graceTimeoutMs ?? 4_000),
         settleMs: Math.max(1, options.settleTimeoutMs ?? 1_000),
         requestMs: Math.max(1, options.requestTimeoutMs ?? 30_000),
+        mcpToolMs: Math.max(1, options.mcpToolRequestTimeoutMs ?? 120_000),
+    };
+}
+/**
+ * `tool.call` / `tool.request` wait for the user's approval, so the tool gateway bounds each of
+ * their phases itself; `tool.list` discovers MCP servers and gets the MCP bound. `agent.run` /
+ * `agent.answer` / `agent.observe` have none: the stream owns completion.
+ */
+function requestTimeoutMs(frame, timeouts) {
+    if (isAgentStreamMethod(frame.method))
+        return undefined;
+    if (frame.method === 'tool.call' || frame.method === 'tool.request')
+        return undefined;
+    return frame.method === 'tool.list' ? timeouts.mcpToolMs : timeouts.requestMs;
+}
+/**
+ * Aborts the request once a period passes without it settling. Stopped while the request waits
+ * for the user, then started again for a full period: waiting never counts against it.
+ */
+function createHostRequestDeadline(controller, 
+/** Absent: the request has no deadline. */
+timeoutMs) {
+    let timer;
+    const stop = () => {
+        clearTimeout(timer);
+        timer = undefined;
+    };
+    return {
+        start() {
+            if (timeoutMs === undefined)
+                return;
+            stop();
+            timer = setTimeout(() => controller.abort(new HostConnectorRequestTimeoutError('Host Connector request timed out')), timeoutMs);
+            timer.unref();
+        },
+        stop,
     };
 }
 async function runTimedHostRequest(input) {
-    const timer = setTimeout(() => input.controller.abort(new HostConnectorRequestTimeoutError('Host Connector request timed out')), input.timeoutMs);
-    timer.unref();
+    input.deadline.start();
     try {
-        await input.dispatch(input.frame, input.controller.signal);
+        await input.dispatch(input.frame, input.signal);
     }
     catch (error) {
         input.fail(error);
     }
     finally {
-        clearTimeout(timer);
+        input.deadline.stop();
         input.complete();
     }
 }
 async function listHostConnectorTools(input) {
     const operation = input.gateway.list({
-        providerAllowlist: input.providers,
+        providerAllowlist: input.session.providers,
         caller: {
             kind: 'host-process',
-            pluginId: input.pluginId,
-            processGeneration: input.processGeneration,
+            pluginId: input.session.pluginId,
+            processGeneration: input.session.processGeneration,
         },
         signal: input.signal,
     });
@@ -535,26 +591,45 @@ function mintToolRef(handle, target, makeToolRef) {
     }
     throw new HostConnectorProtocolError('Host Connector could not mint a tool ref');
 }
+function cancelHostRequest(requests, id, highestRequestId) {
+    const request = requests.get(id);
+    if (request) {
+        request.controller.abort(new HostConnectorCancelledError('Request cancelled'));
+    }
+    else if (BigInt(id) > highestRequestId) {
+        throw new HostConnectorProtocolError('Host Connector cancel id is unknown');
+    }
+}
+function createHostResponseWriter(transport, shouldPublish) {
+    let tail = Promise.resolve();
+    return {
+        enqueue(value) {
+            const operation = writeHostResponse(tail, shouldPublish, transport, value);
+            tail = ignoreFailure(operation);
+            return operation;
+        },
+        /**
+         * Queues a frame nobody waits for. A failed write goes to `onFailure`, as an awaited
+         * response's would: the transport can fail a send without a channel event.
+         */
+        post(value, onFailure) {
+            tail = reportFailure(writeHostResponse(tail, shouldPublish, transport, value), onFailure);
+        },
+        idle: () => tail,
+    };
+}
 async function writeHostResponse(previous, shouldPublish, transport, value) {
     await previous;
     if (!shouldPublish())
         return;
     await sendMiniAppIpcMessage(transport, encodeMiniAppIpcMessage('miniapp:connector', value, RESPONSE_MAX_BYTES));
 }
-async function raceWithSignal(operation, signal) {
-    if (signal.aborted)
-        return Promise.reject(signal.reason);
-    let rejectOnAbort = () => undefined;
-    const aborted = new Promise((_resolve, reject) => {
-        rejectOnAbort = reject;
-    });
-    const onAbort = () => rejectOnAbort(signal.reason);
+async function reportFailure(operation, onFailure) {
     try {
-        signal.addEventListener('abort', onAbort, { once: true });
-        return await Promise.race([operation, aborted]);
+        await operation;
     }
-    finally {
-        signal.removeEventListener('abort', onAbort);
+    catch (error) {
+        onFailure(error);
     }
 }
 async function ignoreFailure(operation) {
@@ -577,117 +652,20 @@ function decodeCallParams(params) {
 function decodeRequest(value) {
     if (!isRecord(value) || value.v !== 1 || !isRequestId(value.id))
         throw protocolParamsError();
-    if (value.method === 'connector.cancel' && hasExactKeys(value, ['v', 'id', 'method'])) {
+    if (isCancelMethod(value.method) && hasExactKeys(value, ['v', 'id', 'method'])) {
         return { id: value.id, method: value.method };
     }
-    if ((value.method !== 'connector.list' && value.method !== 'connector.call') ||
+    if (!isParamsMethod(value.method) ||
         !hasExactKeys(value, ['v', 'id', 'method', 'params']) ||
         !isRecord(value.params)) {
         throw protocolParamsError();
     }
     return { id: value.id, method: value.method, params: value.params };
 }
-function decodeChildResult(method, value) {
-    if (!isRecord(value))
-        throw new HostConnectorProtocolError('Host Connector result is invalid');
-    if (method === 'connector.list') {
-        if (!hasExactKeys(value, ['tools', 'partial']) ||
-            !Array.isArray(value.tools) ||
-            typeof value.partial !== 'boolean') {
-            throw new HostConnectorProtocolError('Host Connector inventory is invalid');
-        }
-        return value;
-    }
-    if (!hasExactKeys(value, ['invocationId', 'value']) || !isBoundedIdentifier(value.invocationId)) {
-        throw new HostConnectorProtocolError('Host Connector call result is invalid');
-    }
-    return value;
-}
-function decodeWireError(value) {
-    if (!isWireErrorEnvelope(value)) {
-        throw new HostConnectorProtocolError('Host Connector error is invalid');
-    }
-    const diagnostic = 'diagnostic' in value ? decodeWireDiagnostic(value.diagnostic) : undefined;
-    if ((value.code === 'INVALID_ARGUMENTS' || diagnostic) && !isInvalidArgumentsWireError(value)) {
-        throw new HostConnectorProtocolError('Host Connector error is invalid');
-    }
-    return new HostConnectorError(value.code, value.message, value.disposition, {
-        retryable: value.retryable,
-        ...(typeof value.invocationId === 'string' ? { invocationId: value.invocationId } : {}),
-        ...(diagnostic ? { diagnostic } : {}),
-    });
-}
-function isWireErrorEnvelope(value) {
-    if (!isRecord(value))
-        return false;
-    return (hasExactKeys(value, [
-        'code',
-        'message',
-        'disposition',
-        'retryable',
-        ...('invocationId' in value ? ['invocationId'] : []),
-        ...('diagnostic' in value ? ['diagnostic'] : []),
-    ]) &&
-        typeof value.code === 'string' &&
-        typeof value.message === 'string' &&
-        isHostConnectorDisposition(value.disposition) &&
-        typeof value.retryable === 'boolean' &&
-        (!('invocationId' in value) || isBoundedIdentifier(value.invocationId)));
-}
-function isHostConnectorDisposition(value) {
-    return ['not_dispatched', 'provider_reported', 'unknown_after_dispatch'].includes(String(value));
-}
-function isInvalidArgumentsWireError(value) {
-    return (value.code === 'INVALID_ARGUMENTS' &&
-        value.message === 'Connector arguments are invalid' &&
-        value.disposition === 'not_dispatched' &&
-        !value.retryable);
-}
-function decodeWireDiagnostic(value) {
-    if (!isRecord(value) ||
-        !hasExactKeys(value, ['issues']) ||
-        !Array.isArray(value.issues) ||
-        value.issues.length === 0 ||
-        value.issues.length > 4) {
-        throw new HostConnectorProtocolError('Host Connector error diagnostic is invalid');
-    }
-    return { issues: value.issues.map(decodeWireDiagnosticIssue) };
-}
-function decodeWireDiagnosticIssue(value) {
-    if (!isRecord(value) ||
-        !hasExactKeys(value, ['path', 'constraint', ...('limit' in value ? ['limit'] : [])]) ||
-        !isSafeHostConnectorDiagnosticPath(value.path) ||
-        !isSafeHostConnectorDiagnosticConstraint(value.constraint) ||
-        ('limit' in value && (typeof value.limit !== 'number' || !Number.isFinite(value.limit)))) {
-        throw new HostConnectorProtocolError('Host Connector error diagnostic is invalid');
-    }
-    return {
-        path: value.path,
-        constraint: value.constraint,
-        ...('limit' in value ? { limit: value.limit } : {}),
-    };
-}
-function recordAdmissionReceipt(value, entry) {
-    if (entry.method !== 'connector.call' ||
-        entry.invocationId ||
-        !hasExactKeys(value, ['v', 'id', 'receipt', 'invocationId']) ||
-        !isBoundedIdentifier(value.invocationId)) {
-        throw new HostConnectorProtocolError('Host Connector admission receipt is invalid');
-    }
-    entry.invocationId = value.invocationId;
-}
-function assertInvocationIdentity(entry, value) {
-    if (entry.method !== 'connector.call')
-        return;
-    let actual;
-    if (value instanceof HostConnectorError)
-        actual = value.invocationId;
-    else if (isRecord(value) && typeof value.invocationId === 'string') {
-        actual = value.invocationId;
-    }
-    if (entry.invocationId === actual)
-        return;
-    throw new HostConnectorProtocolError('Host Connector invocation identity is invalid');
+function isParamsMethod(value) {
+    return (value === 'connector.list' ||
+        value === 'connector.call' ||
+        (typeof value === 'string' && (isAgentMethod(value) || isToolMethod(value))));
 }
 function parseJson(json, maxBytes) {
     if (Buffer.byteLength(json) > maxBytes) {
@@ -719,20 +697,6 @@ async function resolvesTrue(operation) {
     await operation;
     return true;
 }
-function disconnectedError(id, request) {
-    return request.method === 'connector.call' && request.written
-        ? new HostConnectorError('CONNECTOR_OUTCOME_UNKNOWN', 'Host Connector transport ended after dispatch became possible', 'unknown_after_dispatch', { retryable: false, invocationId: request.invocationId ?? id })
-        : unavailableError(true);
-}
-function unavailableError(retryable = false) {
-    return new HostConnectorError('CONNECTOR_UNAVAILABLE', 'Host Connector is unavailable', 'not_dispatched', { retryable });
-}
-function cancelledError() {
-    return new HostConnectorError('REQUEST_CANCELLED', 'Host Connector request was cancelled', 'not_dispatched', { retryable: false });
-}
-function invalidArgumentsError() {
-    return new HostConnectorError('INVALID_ARGUMENTS', 'Host Connector arguments must fit one JSON frame', 'not_dispatched', { retryable: false });
-}
 function protocolParamsError() {
     return new HostConnectorProtocolError('Host Connector request is invalid');
 }
@@ -741,28 +705,5 @@ function requireInvocationId(value) {
         throw new HostConnectorProtocolError('Host Connector invocation id is invalid');
     }
     return value;
-}
-function isRecord(value) {
-    return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-function isBoundedIdentifier(value) {
-    return (typeof value === 'string' &&
-        value.length > 0 &&
-        Buffer.byteLength(value) <= MAX_IDENTIFIER_BYTES);
-}
-function isRequestId(value) {
-    if (typeof value !== 'string' || !/^[1-9]\d{0,19}$/u.test(value))
-        return false;
-    try {
-        return BigInt(value) <= 18446744073709551615n;
-    }
-    catch {
-        return false;
-    }
-}
-function hasExactKeys(value, keys) {
-    const actual = Object.keys(value).sort();
-    const expected = [...keys].sort();
-    return actual.length === expected.length && actual.every((key, index) => key === expected[index]);
 }
 //# sourceMappingURL=host-connector.js.map

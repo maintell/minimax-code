@@ -6,7 +6,7 @@ Desktop、Web、Native 共用仓库内 PDF.js 4.2.67 阅读资源。`PdfView` �
 PPT 的跨源 `mavis-preview` bridge 保持独立。
 
 阅读器只显示一条应用工具栏：页码、缩放与适合页面/宽度、区域截图、搜索、旋转和下载。
-`packages/ui/src/components/file-preview/pdf/PdfReaderToolbar.tsx` 通过 PDF.js application /
+`packages/ui/src/components/file-preview/documents/pdf/PdfReaderToolbar.tsx` 通过 PDF.js application /
 event bus 操作导航和全文查找；搜索显示当前/总匹配数，支持 Enter、Shift+Enter、Esc
 和阅读器范围内的 Ctrl/Cmd+F，高级匹配选项按需展开。旧 findbar 与底部页码缩放条仅在
 本组件拥有的 iframe 内隐藏，没有改写三端静态资源或其他类型的预览 UI。窄面板收起
@@ -23,7 +23,7 @@ LICENSE。三端副本必须字节一致。下载包 SHA-256：
 第一批交付：工作区内阅读、搜索、缩放、旋转、下载原文件；文字选择和单页区域截图加入
 已有 Selection Session 上下文及图片附件。文字按 PDF 文本层顺序保留逐页内容和 PDF 用户
 空间坐标；CropBox、缩放、旋转通过 viewport 转换。多栏阅读顺序不保证语义重排，复杂表格
-或扫描页可用截图。选区面板先展示引用内容和页码，用户确认后加入对话。
+或扫描页可用截图。选区面板先展示引用内容和页码，用户确认后引用到对话。
 
 文件由既有本地文件 API / 已鉴权的云端下载地址获取；临时 Blob 和控制器在切换文件时释放。
 文件字节计算 SHA-256，与页码、坐标、路径或资产身份一起进入上下文。远端下载 URL 不进入

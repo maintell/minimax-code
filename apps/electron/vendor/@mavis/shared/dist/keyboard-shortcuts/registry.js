@@ -2,13 +2,24 @@ import { normalizeAccelerator } from './accelerator.js';
 const definition = (value) => value;
 const baseDefinitions = [
     definition({
+        id: 'composer.screenshot',
+        category: 'common',
+        scope: 'global',
+        labelKey: 'settings.shortcuts.actions.screenshot.label',
+        descriptionKey: 'settings.shortcuts.actions.screenshot.description',
+        searchKeywordsKey: 'settings.shortcuts.actions.screenshot.keywords',
+        defaults: { mac: null, windows: null },
+        configurable: true,
+        handledBy: 'electron-global',
+    }),
+    definition({
         id: 'miniChat.toggle',
         category: 'miniChat',
         scope: 'global',
         labelKey: 'settings.shortcuts.actions.mini_chat.label',
         descriptionKey: 'settings.shortcuts.actions.mini_chat.description',
         searchKeywordsKey: 'settings.shortcuts.actions.mini_chat.keywords',
-        defaults: { mac: 'Alt+A', windows: 'Alt+A' },
+        defaults: { mac: null, windows: null },
         configurable: true,
         handledBy: 'electron-global',
     }),
@@ -34,6 +45,17 @@ const baseDefinitions = [
         descriptionKey: 'settings.shortcuts.actions.search_sessions.description',
         searchKeywordsKey: 'settings.shortcuts.actions.search_sessions.keywords',
         defaults: { mac: 'Command+G', windows: 'Ctrl+G' },
+        configurable: true,
+        handledBy: 'renderer',
+    }),
+    definition({
+        id: 'search.history',
+        category: 'common',
+        scope: 'app',
+        labelKey: 'settings.shortcuts.actions.search_history.label',
+        descriptionKey: 'settings.shortcuts.actions.search_history.description',
+        searchKeywordsKey: 'settings.shortcuts.actions.search_history.keywords',
+        defaults: { mac: 'Command+Y', windows: 'Ctrl+H' },
         configurable: true,
         handledBy: 'renderer',
     }),
@@ -77,6 +99,18 @@ const baseDefinitions = [
         commandMenuGroup: 'recommended',
     }),
     definition({
+        id: 'sidechat.create',
+        category: 'panels',
+        scope: 'app',
+        labelKey: 'settings.shortcuts.actions.sidechat_create.label',
+        descriptionKey: 'settings.shortcuts.actions.sidechat_create.description',
+        searchKeywordsKey: 'settings.shortcuts.actions.sidechat_create.keywords',
+        defaults: { mac: 'Option+Command+S', windows: 'Ctrl+Alt+S' },
+        configurable: true,
+        handledBy: 'renderer',
+        commandMenuGroup: 'panels',
+    }),
+    definition({
         id: 'sidebar.toggle',
         category: 'panels',
         scope: 'app',
@@ -113,6 +147,18 @@ const baseDefinitions = [
         commandMenuGroup: 'panels',
     }),
     definition({
+        id: 'browser.reopenClosedTab',
+        category: 'panels',
+        scope: 'session',
+        labelKey: 'settings.shortcuts.actions.browser_reopen_closed_tab.label',
+        descriptionKey: 'settings.shortcuts.actions.browser_reopen_closed_tab.description',
+        searchKeywordsKey: 'settings.shortcuts.actions.browser_reopen_closed_tab.keywords',
+        defaults: { mac: 'Command+Shift+T', windows: 'Ctrl+Shift+T' },
+        configurable: true,
+        handledBy: 'renderer',
+        commandMenuGroup: 'panels',
+    }),
+    definition({
         id: 'files.open',
         category: 'panels',
         scope: 'session',
@@ -132,6 +178,18 @@ const baseDefinitions = [
         descriptionKey: 'settings.shortcuts.actions.workspace_panel_toggle.description',
         searchKeywordsKey: 'settings.shortcuts.actions.workspace_panel_toggle.keywords',
         defaults: { mac: 'Command+Alt+B', windows: 'Ctrl+Alt+B' },
+        configurable: true,
+        handledBy: 'renderer',
+        commandMenuGroup: 'panels',
+    }),
+    definition({
+        id: 'workspacePanel.toggleOverview',
+        category: 'panels',
+        scope: 'app',
+        labelKey: 'settings.shortcuts.actions.workspace_panel_toggle_overview.label',
+        descriptionKey: 'settings.shortcuts.actions.workspace_panel_toggle_overview.description',
+        searchKeywordsKey: 'settings.shortcuts.actions.workspace_panel_toggle_overview.keywords',
+        defaults: { mac: 'Command+Alt+W', windows: 'Ctrl+Alt+W' },
         configurable: true,
         handledBy: 'renderer',
         commandMenuGroup: 'panels',
@@ -231,8 +289,9 @@ const baseDefinitions = [
         labelKey: 'settings.shortcuts.actions.asr_toggle.label',
         descriptionKey: 'settings.shortcuts.actions.asr_toggle.description',
         searchKeywordsKey: 'settings.shortcuts.actions.asr_toggle.keywords',
-        // Ctrl (not Command) on macOS as well, matching ChatGPT's voice toggle.
-        defaults: { mac: 'Ctrl+Shift+D', windows: 'Ctrl+Shift+D' },
+        // Ctrl (not Command) on macOS as well: one key starts dictation and the
+        // same key finishes it (the ✓ tooltip shows it as ⌃D).
+        defaults: { mac: 'Ctrl+D', windows: 'Ctrl+D' },
         configurable: true,
         handledBy: 'renderer',
     }),
@@ -267,6 +326,17 @@ const baseDefinitions = [
         descriptionKey: 'settings.shortcuts.actions.session_pin.description',
         searchKeywordsKey: 'settings.shortcuts.actions.session_pin.keywords',
         defaults: { mac: 'Command+Alt+P', windows: 'Ctrl+Alt+P' },
+        configurable: true,
+        handledBy: 'renderer',
+    }),
+    definition({
+        id: 'session.markUnread',
+        category: 'common',
+        scope: 'session',
+        labelKey: 'settings.shortcuts.actions.session_mark_unread.label',
+        descriptionKey: 'settings.shortcuts.actions.session_mark_unread.description',
+        searchKeywordsKey: 'settings.shortcuts.actions.session_mark_unread.keywords',
+        defaults: { mac: 'Command+Shift+U', windows: 'Ctrl+Shift+U' },
         configurable: true,
         handledBy: 'renderer',
     }),
@@ -348,6 +418,17 @@ export const SHORTCUT_DEFINITIONS = [
     ...baseDefinitions,
     ...sessionSlotDefinitions,
 ];
+export function isStandardShortcutAction(id) {
+    return id === 'session.find' || id === 'workspacePanel.closeCurrentTab';
+}
+const disabledAppShortcutOverrides = Object.fromEntries(SHORTCUT_DEFINITIONS.filter(({ id }) => !isStandardShortcutAction(id)).map(({ id }) => [
+    id,
+    null,
+]));
+/** Suspend MCode bindings while retaining the platform's default Find and Close commands. */
+export function getActiveShortcutOverrides(overrides, enabled) {
+    return enabled ? overrides : disabledAppShortcutOverrides;
+}
 const definitionsById = new Map(SHORTCUT_DEFINITIONS.map((value) => [value.id, value]));
 export function getShortcutDefinition(id) {
     const value = definitionsById.get(id);

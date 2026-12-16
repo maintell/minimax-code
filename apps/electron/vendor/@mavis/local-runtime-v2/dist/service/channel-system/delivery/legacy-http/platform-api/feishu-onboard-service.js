@@ -1,5 +1,6 @@
 import { json, notFound, readFirstString, readJsonBody } from '../http-helpers.js';
 import { AgentContractHttpError, isAgentContractLikeError } from '../agent-contract-error.js';
+import { isCoordinatorAgentName } from '../../../ingress/coordinator-inbound.js';
 import { captureConnectionBindingCompensation, logConnectionBindingState, } from './connection-binding.js';
 import { LocalFeishuOnboardHttpClient } from './feishu-onboard-http.js';
 import { LocalImConnectionError, } from '../../../binding/im-connection-types.js';
@@ -212,6 +213,17 @@ export class LocalFeishuOnboardService {
         }
         if (poll.pending)
             return;
+        const creatorOpenId = poll.creatorOpenId?.startsWith('ou_') ? poll.creatorOpenId : undefined;
+        if (!creatorOpenId && (session.skipUserAuth || isCoordinatorAgentName(session.agentName))) {
+            // Nothing later in this flow can name the human behind the bot, so the
+            // binding would stay unclaimed and every inbound denied. A coordinator
+            // (Bunny) binding needs the app-registration proof itself: the later
+            // OAuth identity is never accepted in its place, so it fails closed here
+            // instead of binding a bot its Creator Gate can never satisfy.
+            this.markError(session, 'FEISHU_CREATOR_IDENTITY_UNAVAILABLE');
+            return;
+        }
+        session.registrationCreatorOpenId = creatorOpenId;
         session.appId = poll.appId;
         session.appSecret = poll.appSecret;
         if (!(await this.bindBotWithCompensation(session)))
@@ -254,7 +266,11 @@ export class LocalFeishuOnboardService {
         }
         const bound = await this.bindBot(session);
         if (!bound.ok) {
-            this.markError(session, 'FEISHU_ONBOARD_FAILED');
+            if (bound.boundAgentName)
+                session.boundAgentName = bound.boundAgentName;
+            // Keep the platform's stable refusal code (e.g. a duplicate bot) so the
+            // client can explain the failure instead of showing a generic one.
+            this.markError(session, bound.code ?? 'FEISHU_ONBOARD_FAILED');
             return false;
         }
         session.clientName = bound.clientName;
@@ -300,8 +316,18 @@ export class LocalFeishuOnboardService {
         }
         if (poll.pending)
             return;
+        const userOpenId = poll.openId?.startsWith('ou_') ? poll.openId : undefined;
+        if (!userOpenId) {
+            this.markError(session, 'FEISHU_CREATOR_IDENTITY_UNAVAILABLE');
+            return;
+        }
         session.userOpenId = poll.openId;
         session.userName = poll.name;
+        // The app registration named no creator, so this scan is what proves who
+        // the human behind the bot is; without an owner the binding is unusable.
+        if (!session.registrationCreatorOpenId && session.clientName) {
+            await this.feishu.claimOwner(session.clientName, userOpenId);
+        }
         this.finish(session);
     }
     finish(session) {
@@ -318,10 +344,7 @@ export class LocalFeishuOnboardService {
         this.metrics?.incr('channel_onboard_total', { channel: 'feishu', status: 'error' });
         const connectionLink = this.connectionLink(session);
         if (!wasError && connectionLink) {
-            logConnectionBindingState(connectionLink, 'failed', {
-                status: 502,
-                code: 'FEISHU_ONBOARD_FAILED',
-            });
+            logConnectionBindingState(connectionLink, 'failed', { status: 502, code: error });
         }
     }
     markExpired(session) {
@@ -347,9 +370,13 @@ export class LocalFeishuOnboardService {
             appSecret: session.appSecret,
             botName: 'Mavis Feishu Bot',
             mode: 'websocket',
-        });
+        }, session.registrationCreatorOpenId);
         if ('error' in result) {
-            return { ok: false };
+            return {
+                ok: false,
+                ...(result.errorCode ? { code: result.errorCode } : {}),
+                ...(result.boundAgentName ? { boundAgentName: result.boundAgentName } : {}),
+            };
         }
         return { ok: true, clientName: result.record.clientId };
     }
@@ -423,7 +450,7 @@ export class LocalFeishuOnboardService {
             await this.imConnectionStore.expireAuthorization(session.connectionId);
             return;
         }
-        await this.imConnectionStore.markAuthorizationError(session.connectionId, 'feishu', 'FEISHU_ONBOARD_FAILED');
+        await this.imConnectionStore.markAuthorizationError(session.connectionId, 'feishu', session.error ?? 'FEISHU_ONBOARD_FAILED');
     }
     async sweep() {
         const now = this.nowMs();

@@ -65,6 +65,13 @@ export async function dispatchTelegramAdapterRoute(input) {
     }
     if (method === 'POST' && path === 'telegram/inbound') {
         const body = await readJsonBody(request);
+        // The claim gate runs BEFORE normalizeInbound / attachment download /
+        // dispatchInbound: while the binding still owes its one-time code nothing
+        // may reach the Agent, and the code itself must be claimed (never parsed
+        // as an ordinary message) by the same seam the webhook entry uses.
+        const claimed = await input.ownerClaimGate?.(body);
+        if (claimed)
+            return claimed;
         const agentName = readFirstString(body, ['agentName', 'agentId', 'agent']) ?? defaultAgentName;
         const adapter = registry.get('telegram', telegramClientId(agentName));
         if (!adapter)

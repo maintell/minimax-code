@@ -56,7 +56,6 @@ function legacyMsField() {
         return Number.isFinite(parsed) ? parsed : Date.now();
     });
 }
-// ─── Plan Task ──────────────────────────────────────────────────────
 /**
  * Expected output from a task — engine checks existence, not quality.
  * Quality judgment is left to verifier agents.
@@ -128,12 +127,9 @@ export const PlanTaskSchema = z.object({
         .default(15 * 60 * 1000),
     added_in_cycle: z.number().int().optional(),
 });
-// ─── Plan ───────────────────────────────────────────────────────────
-/** Top-level plan definition. */
 export const PlanSchema = z.object({
     /** Schema version for forward compatibility. */
     version: z.literal(1),
-    /** Plan metadata. */
     plan: z.object({
         /** Display name. */
         name: z.string().min(1),
@@ -157,7 +153,6 @@ export const PlanSchema = z.object({
     /** Initial task list. PM can add more during execution. */
     tasks: z.array(PlanTaskSchema).min(1),
 });
-// ─── Task Status ────────────────────────────────────────────────────
 export const TaskStatusEnum = z.enum([
     'blocked', // dependencies not met — engine will NOT allocate a session
     'ready', // dependencies met, eligible for batch selection
@@ -165,7 +160,6 @@ export const TaskStatusEnum = z.enum([
     'verifying', // output delivered, verifier is checking
     'done', // verified and accepted
 ]);
-/** Valid state transitions — code-enforced. */
 export const VALID_TASK_TRANSITIONS = {
     blocked: ['ready'], // dependencies satisfied
     ready: ['producing'], // selected into batch, session spawned
@@ -180,7 +174,6 @@ export function assertValidTaskTransition(from, to, taskId) {
             `Allowed from ${from}: [${(allowed ?? []).join(', ')}]`);
     }
 }
-// ─── Cycle State ────────────────────────────────────────────────────
 export const CyclePhaseEnum = z.enum([
     'determining', // selecting batch of ready tasks
     'producing', // agents are delivering
@@ -302,7 +295,6 @@ export const DecisionSchema = z.object({
         task_id: z.string().min(1),
         /** accept = mark done, reject = back to ready, override_accept = ignore verifier reject, manual_retry = retry with owner's correction. */
         verdict: z.enum(['accept', 'reject', 'override_accept', 'manual_retry']),
-        /** Owner's reasoning. */
         reason: z.string().min(1),
     })),
     /** Tasks to execute in the next cycle. Owner specifies full details. */

@@ -6,7 +6,7 @@
  * Handler 返 `DofldOutput`(success/failure 统一形态),抛 Error 由 dispatcher
  * top-level catch 兜底成 unknown failure。
  */
-import { archonBusinessFailure, success } from '../output.js';
+import { archonBusinessFailure, readArchonResponseVerdict, success, } from '../output.js';
 /**
  * 写类 RPC 共用收尾 —— `base_resp.status_code != 0` 走业务错误通道,否则原 resp
  * 当成功返回。每个 commands/*.ts 文件都用得到,集中在这里避免重复。
@@ -17,7 +17,7 @@ import { archonBusinessFailure, success } from '../output.js';
  */
 export function baseRespOrSuccess(command, resp, path) {
     if (resp.base_resp && resp.base_resp.status_code !== 0) {
-        return archonBusinessFailure(command, resp.base_resp, path);
+        return archonBusinessFailure(command, resp.base_resp, path, readArchonResponseVerdict(resp));
     }
     return success(command, resp);
 }

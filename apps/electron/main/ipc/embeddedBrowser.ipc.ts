@@ -1,9 +1,16 @@
+import { trustedPreviewHost, validPreviewTarget, validPreviewBounds } from "./preview-host-guard";
 import { getDesktopConfig } from "./storage.ipc";
 import { ipcMain, BrowserWindow, nativeImage, clipboard } from "electron";
 import { withTimeout, BROWSER_TIMEOUTS, browserOperationFailure } from "@mavis/browser-core";
+import { getActiveShortcutOverrides } from "@mavis/shared/keyboard-shortcuts";
 import { IPC_CHANNELS } from "../config/constants";
+import { isBrowserPreviewScope, isBrowserPreviewLayout, isBrowserDevicePreviewRequest } from "@mavis/shared/browser-device-preview";
 import { getEmbeddedBrowserManager, openEmbeddedBrowserExternally } from "../modules/browser/embedded-browser-manager";
+import { normalizeCommentKeys, normalizeCommentRevisions, validateCommentKey } from "../modules/browser/embedded-browser-manager-helpers";
 import { createNewEmbeddedBrowserTab } from "../modules/browser/embedded-browser-new-tab";
+import { normalizeFindInPageRequest, normalizeFindInPageStopAction } from "../modules/browser/embedded-browser-find";
+import { isDesktopRuntimeId } from "@mavis/shared/desktop-runtime";
+import { MAX_LOCAL_SERVER_HINTS } from "@mavis/shared/local-server-origins";
 import { getLocalServerRegistry } from "../modules/local-servers/registry";
 import { getTerminalManager } from "../modules/terminal";
 import { getCategoryLogger } from "../utils/logger";
@@ -37,6 +44,22 @@ function normalizeCommentThemePalette(value) {
     }
     return Object.fromEntries(COMMENT_THEME_PALETTE_KEYS.map((key) => [key, raw[key].trim()]));
 }
+const COMMENT_STRING_KEYS = [
+    'propsOnlyFeedback',
+    'autosaved',
+    'undo',
+    'pending',
+    'done',
+    'voice',
+];
+/** Copy only the known UI strings; the bridge renders them as text, never HTML. */
+function normalizeCommentStrings(value) {
+    if (!value || typeof value !== 'object')
+        return undefined;
+    const raw = value;
+    const entries = COMMENT_STRING_KEYS.flatMap((key) => typeof raw[key] === 'string' ? [[key, raw[key].slice(0, 200)]] : []);
+    return entries.length > 0 ? Object.fromEntries(entries) : undefined;
+}
 function normalizeBounds(value) {
     const raw = value && typeof value === 'object' ? value : {};
     return {
@@ -57,6 +80,16 @@ function normalizeBrowserTarget(value) {
 }
 function normalizeDestroyParams(value) {
     return normalizeBrowserTarget(value);
+}
+function validPreviewLayoutRequest(event, bounds, params) {
+    const raw = params;
+    if (raw?.previewLayout === undefined)
+        return true;
+    return (trustedPreviewHost(event) &&
+        validPreviewTarget(params) &&
+        isBrowserPreviewScope(raw.previewScope) &&
+        (raw.previewLayout === null || isBrowserPreviewLayout(raw.previewLayout)) &&
+        validPreviewBounds(bounds));
 }
 function normalizeDevicePreviewMode(value) {
     return value === 'responsive' ||
@@ -82,11 +115,13 @@ function normalizeExecuteToolParams(value) {
 }
 function normalizeNavigateParams(value) {
     if (typeof value === 'string')
-        return { url: value, target: {} };
+        return { url: value, target: {}, typed: false };
     const raw = value && typeof value === 'object' ? value : {};
     return {
         url: typeof raw.url === 'string' ? raw.url : '',
         target: normalizeBrowserTarget(value),
+        // Only address bar input counts as typed in history, not retries or opened links.
+        typed: raw.source === 'address-bar',
     };
 }
 function finiteNumber(value) {
@@ -128,6 +163,7 @@ function normalizeRendererViewport(value) {
 }
 let terminalObserverWired = false;
 let nextLayoutCommandId = 1;
+let nextBrowserCreateDiagnosticId = 1;
 const browserInputDiagnosticLogger = getCategoryLogger('archon', 'browser-input');
 const lastIpcDiagnosticByAction = new Map();
 function pageIdentity(url) {
@@ -170,49 +206,97 @@ function getBrowserLayoutContext(event) {
 }
 export function setupEmbeddedBrowserIPC() {
     const manager = getEmbeddedBrowserManager();
-    manager.setShortcutOverridesProvider(() => getDesktopConfig().shortcutOverrides ?? {});
+    manager.setShortcutOverridesProvider(() => {
+        const config = getDesktopConfig();
+        return getActiveShortcutOverrides(config.shortcutOverrides ?? {}, config.shortcutsEnabled !== false);
+    });
     if (!terminalObserverWired) {
         terminalObserverWired = true;
-        getTerminalManager().addDataObserver((event) => getLocalServerRegistry().ingest(event));
+        getTerminalManager().addDataObserver((event) => {
+            // The registry places each address on the Runtime whose terminal printed it.
+            getLocalServerRegistry().ingest(event);
+        });
     }
     ipcMain.handle(IPC_CHANNELS.EMBEDDED_BROWSER_COMMENT_BRIDGE_EVENT, (event, envelope) => manager.handleCommentBridgeEvent(event.sender, envelope));
     ipcMain.handle(IPC_CHANNELS.EMBEDDED_BROWSER_AGENT_CURSOR_EVENT, (event, envelope) => manager.handleAgentCursorBridgeEvent(event.sender, envelope));
+    ipcMain.on(IPC_CHANNELS.EMBEDDED_BROWSER_PAGE_SHORTCUT_KEY, (event, report) => {
+        manager.handlePageShortcutKey(event.sender, report);
+    });
     ipcMain.handle(IPC_CHANNELS.EMBEDDED_BROWSER_CREATE, async (event, params) => {
+        const createDiagnosticId = nextBrowserCreateDiagnosticId++;
         logIpcReceipt('create', event, {
+            createDiagnosticId,
+            newTab: params?.newTab === true,
+            restoreOnly: params?.restoreOnly === true,
+            hasInitialUrl: Boolean(params?.initialUrl),
+            ...pageIdentity(params?.initialUrl ?? ''),
             sessionId: typeof params?.sessionId === 'string' ? params.sessionId : null,
             visible: params?.visible !== false,
             bounds: normalizeBounds(params?.bounds),
         });
         // The invoking renderer is the window that hosts the FilePanel browser
-        // viewport — attach the WebContentsView there (works for main/archon).
+        // viewport — host the Browser webview there (works for main/archon).
         manager.setHostWindow(BrowserWindow.fromWebContents(event.sender), event.sender.id, getHostZoomFactor(event));
         const viewport = normalizeRendererViewport(params?.viewport);
         const bounds = normalizeBounds(params?.bounds);
         const sessionId = typeof params?.sessionId === 'string' ? params.sessionId : null;
         const options = {
             visible: params?.visible !== false,
+            ...(params?.restoreOnly === true ? { restoreOnly: true } : {}),
             ...(typeof params?.initialUrl === 'string' ? { initialUrl: params.initialUrl } : {}),
+            ...(params?.initialUrlSource === 'address-bar' ? { initialUrlTyped: true } : {}),
             layoutContext: getBrowserLayoutContext(event),
             ...(viewport ? { viewport } : {}),
         };
-        return params?.newTab === true
-            ? createNewEmbeddedBrowserTab(manager, bounds, sessionId, options)
-            : manager.createOrShow(bounds, sessionId, options);
+        try {
+            const result = await (params?.newTab === true
+                ? createNewEmbeddedBrowserTab(manager, bounds, sessionId, options)
+                : manager.createOrShow(bounds, sessionId, options));
+            browserInputDiagnosticLogger.info({
+                msg: '[EmbeddedBrowserInput] create-completed',
+                createDiagnosticId,
+                sessionId,
+                tabId: result.tabId ?? null,
+                selectedTabId: result.selectedTabId ?? null,
+                tabIds: Array.isArray(result.tabs)
+                    ? result.tabs.map((tab) => tab.tabId)
+                    : undefined,
+                success: result.success !== false,
+                ...pageIdentity(typeof result.url === 'string' ? result.url : ''),
+            });
+            return result;
+        }
+        catch (error) {
+            browserInputDiagnosticLogger.info({
+                msg: '[EmbeddedBrowserInput] create-failed',
+                createDiagnosticId,
+                sessionId,
+                errorName: error instanceof Error ? error.name : 'unknown',
+            });
+            throw error;
+        }
     });
     ipcMain.handle(IPC_CHANNELS.EMBEDDED_BROWSER_SHOW, async (event, bounds, params) => {
+        if (!validPreviewLayoutRequest(event, bounds, params))
+            return { success: false, error: 'Invalid device preview layout' };
         const layoutCommandId = issueLayoutCommandId();
         manager.setHostWindow(BrowserWindow.fromWebContents(event.sender), event.sender.id, getHostZoomFactor(event));
         const normalizedBounds = normalizeBounds(bounds);
-        const target = normalizeBrowserTarget(params);
+        const target = {
+            ...normalizeBrowserTarget(params),
+            ...(params?.selectForAgent === true ? { selectForAgent: true } : {}),
+        };
         const viewport = normalizeRendererViewport(params?.viewport);
         logIpcReceipt('show', event, {
             sessionId: target.sessionId ?? null,
             tabId: target.tabId ?? null,
             bounds: normalizedBounds,
         });
-        return manager.show(normalizedBounds, target, viewport, getBrowserLayoutContext(event), layoutCommandId);
+        return manager.show(normalizedBounds, target, viewport, getBrowserLayoutContext(event), layoutCommandId, ...(params?.previewLayout !== undefined ? [params.previewLayout] : []));
     });
     ipcMain.handle(IPC_CHANNELS.EMBEDDED_BROWSER_SET_BOUNDS, async (event, bounds, params) => {
+        if (!validPreviewLayoutRequest(event, bounds, params))
+            return { success: false, error: 'Invalid device preview layout' };
         const layoutCommandId = issueLayoutCommandId();
         // Refresh the host because a hot reload/window switch can leave the
         // manager with a stale BrowserWindow even when create is not re-issued.
@@ -226,6 +310,7 @@ export function setupEmbeddedBrowserIPC() {
         const layoutOptions = {
             layoutCommandId,
             layoutContext: getBrowserLayoutContext(event),
+            ...(params?.previewLayout !== undefined ? { previewLayout: params.previewLayout } : {}),
         };
         logIpcReceipt('set-bounds', event, {
             sessionId: target.sessionId ?? null,
@@ -243,26 +328,38 @@ export function setupEmbeddedBrowserIPC() {
             return { success: false, error: 'Invalid device preview mode' };
         return manager.setDevicePreviewMode(mode, normalizeBrowserTarget(params));
     });
-    ipcMain.handle(IPC_CHANNELS.EMBEDDED_BROWSER_SET_NATIVE_OVERLAY_OCCLUSION, async (_event, params) => {
-        const raw = params && typeof params === 'object' ? params : {};
-        const leaseId = typeof raw.leaseId === 'string' ? raw.leaseId.trim() : '';
-        if (!leaseId)
-            return { success: false, error: 'leaseId is required' };
-        if (leaseId.length > 200)
-            return { success: false, error: 'leaseId is too long' };
-        if (typeof raw.active !== 'boolean') {
-            return { success: false, error: 'active must be a boolean' };
+    ipcMain.handle(IPC_CHANNELS.EMBEDDED_BROWSER_UPDATE_DEVICE_PREVIEW, async (event, params) => {
+        if (!trustedPreviewHost(event) || !validPreviewTarget(params)) {
+            return { success: false, error: 'Invalid device preview host or target' };
         }
-        if (raw.policy !== undefined && raw.policy !== 'blocking' && raw.policy !== 'resize') {
-            return { success: false, error: 'Invalid native overlay policy' };
+        const raw = params;
+        if (!isBrowserPreviewScope(raw.previewScope) || !isBrowserDevicePreviewRequest(raw.request)) {
+            return { success: false, error: 'Invalid local device preview request' };
         }
-        return manager.setNativeOverlayOcclusion(leaseId, raw.active, raw.policy ?? 'blocking');
+        return manager.updateDevicePreview(raw.request, {
+            sessionId: params.sessionId,
+            tabId: params.tabId,
+        });
     });
     ipcMain.handle(IPC_CHANNELS.EMBEDDED_BROWSER_HIDE, async (_event, params) => {
         const layoutCommandId = issueLayoutCommandId();
-        return manager.hide({ ...normalizeDestroyParams(params), ...(params?.select === true ? { select: true } : {}) }, layoutCommandId);
+        return manager.hide({
+            ...normalizeDestroyParams(params),
+            ...(params?.select === true ? { select: true } : {}),
+            ...(params?.selectIfAgentTarget === true ? { selectIfAgentTarget: true } : {}),
+        }, layoutCommandId);
     });
-    ipcMain.handle(IPC_CHANNELS.EMBEDDED_BROWSER_DESTROY, async (_event, params) => manager.destroy(normalizeDestroyParams(params)));
+    ipcMain.handle(IPC_CHANNELS.EMBEDDED_BROWSER_DESTROY, async (_event, params) => manager.destroy(normalizeDestroyParams(params), { closedByUser: true }));
+    ipcMain.handle(IPC_CHANNELS.EMBEDDED_BROWSER_ADOPT_SESSION, async (_event, params) => {
+        const { fromSessionId, toSessionId } = (params ?? {});
+        if (typeof fromSessionId !== 'string' ||
+            !fromSessionId ||
+            typeof toSessionId !== 'string' ||
+            !toSessionId) {
+            throw new Error('fromSessionId and toSessionId are required');
+        }
+        manager.adoptSession(fromSessionId, toSessionId);
+    });
     ipcMain.handle(IPC_CHANNELS.EMBEDDED_BROWSER_GET_STATE, async (_event, params) => manager.getState({
         ...normalizeBrowserTarget(params),
         ...(typeof params?.afterEventId === 'number' ? { afterEventId: params.afterEventId } : {}),
@@ -294,10 +391,13 @@ export function setupEmbeddedBrowserIPC() {
             tabId: normalized.target.tabId ?? null,
             ...pageIdentity(normalized.url),
         });
-        void Promise.resolve(manager.navigate(normalized.url, normalized.target)).catch(() => { });
+        void Promise.resolve(normalized.typed
+            ? manager.navigate(normalized.url, normalized.target, { typed: true })
+            : manager.navigate(normalized.url, normalized.target)).catch(() => { });
         return { success: true };
     });
     ipcMain.handle(IPC_CHANNELS.EMBEDDED_BROWSER_SCREENSHOT, async (_event, params) => {
+        manager.takeOverForUserScreenshot(normalizeBrowserTarget(params));
         const result = (await manager.executeTool('screenshot', normalizeBrowserTarget(params)));
         if (result?.success === true && typeof result.data === 'string') {
             const image = nativeImage.createFromBuffer(Buffer.from(result.data, 'base64'));
@@ -323,13 +423,69 @@ export function setupEmbeddedBrowserIPC() {
         return { success: true };
     });
     ipcMain.handle(IPC_CHANNELS.EMBEDDED_BROWSER_FORCE_RELOAD, async (_event, params) => manager.forceReload(normalizeBrowserTarget(params)));
+    ipcMain.handle(IPC_CHANNELS.EMBEDDED_BROWSER_TAKE_OVER, async (_event, params) => {
+        const record = params && typeof params === 'object' ? params : {};
+        const sessionId = typeof record.sessionId === 'string' ? record.sessionId.trim() : '';
+        const tabId = typeof record.tabId === 'number' ? record.tabId : NaN;
+        if (!sessionId || !Number.isSafeInteger(tabId)) {
+            return { success: false, error: 'sessionId and tabId are required' };
+        }
+        return manager.takeOverAgentControl(sessionId, tabId);
+    });
+    ipcMain.handle(IPC_CHANNELS.EMBEDDED_BROWSER_CONSUME_PENDING_REVEAL, async (_event, params) => {
+        const record = params && typeof params === 'object' ? params : {};
+        const sessionId = typeof record.sessionId === 'string' ? record.sessionId.trim() : '';
+        if (!sessionId)
+            return { success: false, error: 'sessionId is required' };
+        const tabId = typeof record.tabId === 'number' && Number.isSafeInteger(record.tabId)
+            ? record.tabId
+            : undefined;
+        return {
+            success: true,
+            reveal: manager.consumePendingReveal(sessionId, {
+                peek: record.peek === true,
+                ...(tabId !== undefined ? { tabId } : {}),
+            }),
+        };
+    });
+    ipcMain.handle(IPC_CHANNELS.EMBEDDED_BROWSER_DESCRIBE_TABS, async (_event, params) => {
+        const record = params && typeof params === 'object' ? params : {};
+        const sessionId = typeof record.sessionId === 'string' ? record.sessionId.trim() : '';
+        if (!sessionId)
+            return { success: false, error: 'sessionId is required' };
+        return { success: true, tabs: manager.describeTabsForTurn(sessionId) };
+    });
     ipcMain.handle(IPC_CHANNELS.EMBEDDED_BROWSER_SET_ZOOM, async (_event, params) => manager.setZoom(typeof params?.factor === 'number' ? params.factor : 1, normalizeBrowserTarget(params)));
+    ipcMain.handle(IPC_CHANNELS.EMBEDDED_BROWSER_FIND_IN_PAGE, async (_event, params) => {
+        const request = normalizeFindInPageRequest(params);
+        if (!request)
+            return { success: false, error: 'text is required' };
+        return manager.findInPage(request, normalizeBrowserTarget(params));
+    });
+    ipcMain.handle(IPC_CHANNELS.EMBEDDED_BROWSER_STOP_FIND_IN_PAGE, async (_event, params) => manager.stopFindInPage(normalizeFindInPageStopAction(params?.action), normalizeBrowserTarget(params)));
     ipcMain.handle(IPC_CHANNELS.EMBEDDED_BROWSER_CLEAR_COOKIES, async (_event, params) => manager.clearCookies(normalizeBrowserTarget(params)));
     ipcMain.handle(IPC_CHANNELS.EMBEDDED_BROWSER_CLEAR_CACHE, async (_event, params) => manager.clearCache(normalizeBrowserTarget(params)));
     ipcMain.handle(IPC_CHANNELS.EMBEDDED_BROWSER_SET_COMMENT_MODE, async (_event, params) => {
         const palette = normalizeCommentThemePalette(params?.palette);
+        const strings = normalizeCommentStrings(params?.strings);
+        if (params &&
+            'modeId' in params &&
+            (typeof params.modeId !== 'string' || !params.modeId || params.modeId.length > 128)) {
+            return { success: false, error: 'Invalid annotation mode ID' };
+        }
+        // Only a missing field opts into legacy full-page handling.
+        // Explicit malformed values must never widen the operation.
+        let selectiveKeys;
+        if (params && 'commentKeys' in params) {
+            const result = normalizeCommentKeys(params.commentKeys);
+            if (!result.ok)
+                return { success: false, error: result.error };
+            if (result.selective)
+                selectiveKeys = result.keys;
+        }
         return manager.setCommentMode(Boolean(params?.enabled), typeof params?.placeholder === 'string' ? params.placeholder : undefined, {
             clearComments: Boolean(params?.clearComments),
+            ...(typeof params?.modeId === 'string' ? { modeId: params.modeId } : {}),
             ...(params?.selectionMode === 'dom_node' || params?.selectionMode === 'free_rect'
                 ? { selectionMode: params.selectionMode }
                 : {}),
@@ -337,10 +493,110 @@ export function setupEmbeddedBrowserIPC() {
                 ? { theme: params.theme }
                 : {}),
             ...(palette ? { palette } : {}),
+            ...(strings ? { strings } : {}),
+            ...(typeof params?.locale === 'string' && params.locale
+                ? { locale: params.locale.slice(0, 20) }
+                : {}),
+            ...(params?.markSent === true ? { markSent: true } : {}),
+            ...(selectiveKeys !== undefined ? { commentKeys: selectiveKeys } : {}),
+            ...(typeof params?.propsExpanded === 'boolean'
+                ? { propsExpanded: params.propsExpanded }
+                : {}),
             ...normalizeBrowserTarget(params),
         });
     });
-    ipcMain.handle(IPC_CHANNELS.EMBEDDED_BROWSER_CLEAR_COMMENTS, async (_event, params) => manager.clearComments(normalizeBrowserTarget(params)));
+    ipcMain.handle(IPC_CHANNELS.EMBEDDED_BROWSER_RESOLVE_SENT_COMMENTS, async (_event, params) => {
+        let selectiveKeys;
+        if (params && 'commentKeys' in params) {
+            const result = normalizeCommentKeys(params.commentKeys);
+            if (!result.ok)
+                return { success: false, error: result.error };
+            if (result.selective)
+                selectiveKeys = result.keys;
+        }
+        let revisions;
+        if (params && 'commentRevisions' in params) {
+            const result = normalizeCommentRevisions(params.commentRevisions, selectiveKeys);
+            if (!result.ok)
+                return { success: false, error: result.error };
+            revisions = result.revisions;
+        }
+        return manager.resolveSentComments(params?.status === 'done' ? 'done' : 'cancelled', normalizeBrowserTarget(params), selectiveKeys !== undefined
+            ? { commentKeys: selectiveKeys, ...(revisions ? { commentRevisions: revisions } : {}) }
+            : undefined);
+    });
+    ipcMain.handle(IPC_CHANNELS.EMBEDDED_BROWSER_REMOVE_COMMENT, async (_event, params) => {
+        const commentId = Number(params?.commentId);
+        if (!Number.isInteger(commentId) || commentId <= 0) {
+            return { success: false, error: 'Invalid comment id' };
+        }
+        // An explicit bad `commentKey` must be refused outright: a stale or
+        // malformed key cannot fall back to the mutable commentId, and we
+        // must not silently strip it. The host should retry with a valid
+        // (or omitted) key.
+        let validatedKey;
+        if (params && 'commentKey' in params) {
+            const result = validateCommentKey(params.commentKey);
+            if (!result.ok)
+                return { success: false, error: result.error };
+            validatedKey = result.key;
+        }
+        return manager.removeComment({
+            commentId,
+            ...(validatedKey !== undefined ? { commentKey: validatedKey } : {}),
+            ...(typeof params?.selector === 'string' ? { selector: params.selector } : {}),
+            ...(typeof params?.pageUrl === 'string' ? { pageUrl: params.pageUrl } : {}),
+        }, normalizeBrowserTarget(params));
+    });
+    ipcMain.handle(IPC_CHANNELS.EMBEDDED_BROWSER_COMMENT_VOICE_UPDATE, async (_event, params) => manager.updateCommentVoice({
+        state: params?.state === 'listening' || params?.state === 'transcribing'
+            ? params.state
+            : 'idle',
+        ...(typeof params?.text === 'string' ? { text: params.text.slice(0, 4000) } : {}),
+    }, normalizeBrowserTarget(params)));
+    ipcMain.handle(IPC_CHANNELS.EMBEDDED_BROWSER_COMMENT_HOST_OBSTACLE, async (_event, params) => {
+        const box = (value, keys) => {
+            if (!value || typeof value !== 'object')
+                return null;
+            const record = value;
+            return keys.every((key) => typeof record[key] === 'number' && Number.isFinite(record[key]))
+                ? record
+                : null;
+        };
+        const rect = box(params?.rect, ['x', 'y', 'width', 'height']);
+        const viewport = box(params?.viewport, ['width', 'height']);
+        return manager.setCommentHostObstacle(rect && viewport
+            ? {
+                rect: rect,
+                viewport: viewport,
+            }
+            : null, normalizeBrowserTarget(params));
+    });
+    ipcMain.handle(IPC_CHANNELS.EMBEDDED_BROWSER_CLEAR_COMMENTS, async (_event, params) => {
+        // Only a missing field opts into legacy full-page handling. An
+        // explicit malformed `commentKeys` array must fail closed without
+        // ever widening into a full clear.
+        let selectiveKeys;
+        if (params && 'commentKeys' in params) {
+            const result = normalizeCommentKeys(params.commentKeys);
+            if (!result.ok)
+                return { success: false, error: result.error };
+            if (result.selective)
+                selectiveKeys = result.keys;
+        }
+        let revisions;
+        if (params && 'commentRevisions' in params) {
+            const result = normalizeCommentRevisions(params.commentRevisions, selectiveKeys);
+            if (!result.ok)
+                return { success: false, error: result.error };
+            revisions = result.revisions;
+        }
+        return manager.clearComments(normalizeBrowserTarget(params), {
+            ...(params?.markSent === true ? { markSent: true } : {}),
+            ...(selectiveKeys !== undefined ? { commentKeys: selectiveKeys } : {}),
+            ...(revisions ? { commentRevisions: revisions } : {}),
+        });
+    });
     ipcMain.handle(IPC_CHANNELS.EMBEDDED_BROWSER_ACK_COMMENT_EVENTS, async (_event, params) => manager.ackCommentEvents({
         ...normalizeBrowserTarget(params),
         ...(typeof params?.throughEventId === 'number'
@@ -348,9 +604,33 @@ export function setupEmbeddedBrowserIPC() {
             : {}),
     }));
     ipcMain.handle(IPC_CHANNELS.EMBEDDED_BROWSER_OPEN_EXTERNAL, async (_event, params) => openEmbeddedBrowserExternally(normalizeBrowserTarget(params)));
-    ipcMain.handle(IPC_CHANNELS.EMBEDDED_BROWSER_CAPTURE_FRAME, async (_event, params) => manager.captureFrame(normalizeBrowserTarget(params)));
-    ipcMain.handle(IPC_CHANNELS.EMBEDDED_BROWSER_LIST_LOCAL_SERVERS, async (_event, params) => ({
-        success: true,
-        servers: await getLocalServerRegistry().list(typeof params?.sessionId === 'string' ? params.sessionId : null),
-    }));
+    ipcMain.handle(IPC_CHANNELS.EMBEDDED_BROWSER_LIST_LOCAL_SERVERS, async (event, params) => {
+        if (params?.hints !== undefined && !trustedPreviewHost(event)) {
+            return { success: false, error: 'untrusted_sender', servers: [] };
+        }
+        const sessionId = typeof params?.sessionId === 'string' ? params.sessionId : null;
+        const runtimeId = isDesktopRuntimeId(params?.runtimeId) ? params.runtimeId : undefined;
+        const registry = getLocalServerRegistry();
+        if (sessionId && runtimeId && Array.isArray(params?.hints) && params.hints.length > 0) {
+            const hints = [];
+            for (const raw of params.hints.slice(0, MAX_LOCAL_SERVER_HINTS)) {
+                if (!raw || typeof raw !== 'object')
+                    continue;
+                const item = raw;
+                if (typeof item.origin !== 'string')
+                    continue;
+                hints.push({
+                    origin: item.origin.slice(0, 128),
+                    seenAtMs: typeof item.seenAtMs === 'number' ? item.seenAtMs : 0,
+                });
+            }
+            if (hints.length > 0) {
+                registry.ingestHints?.({ sessionId, runtimeId, hints });
+            }
+        }
+        return {
+            success: true,
+            servers: await registry.list(sessionId, runtimeId),
+        };
+    });
 }

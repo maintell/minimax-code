@@ -17,6 +17,7 @@ export class LocalWeChatChannelStore {
     nowMs;
     loaded = false;
     bindings = new Map();
+    pendingCreatorWrites = new Set();
     familyHook;
     constructor(dataDir, nowMs) {
         this.dataDir = dataDir;
@@ -82,10 +83,12 @@ export class LocalWeChatChannelStore {
         // it proves neither a credential nor a transport and must never become a
         // family winner before the confirmation write below.
         const primaryFamily = input.suppressFamilyMutation !== true && (await this.isPrimaryFamilyAgent(agentName));
+        this.assertPendingSession(clientId, input.expectedPendingSessionId);
         const record = {
             clientId,
             agentName,
             botToken,
+            ...(input.registrationCreator ? { registrationCreator: input.registrationCreator } : {}),
             ...readTrimmedBindOptionals(input),
             connected: input.connected ?? false,
             enabled: !pending && !primaryFamily,
@@ -93,8 +96,7 @@ export class LocalWeChatChannelStore {
             createdAt: existing?.createdAt ?? now,
             updatedAt: now,
         };
-        this.bindings.set(clientId, record);
-        await this.save();
+        await this.saveBinding(record, existing);
         // Pending QR creation still resolved the trusted family above (so a manual
         // reserved primary name fails closed), but does not reconcile/activate a
         // placeholder. The confirmed write is the first mutation that may start a
@@ -103,6 +105,35 @@ export class LocalWeChatChannelStore {
             await this.familyHook?.afterMutation({ agentName, kind: 'bind' });
         }
         return { ...(this.bindings.get(clientId) ?? record) };
+    }
+    assertPendingSession(clientId, expectedSessionId) {
+        if (!expectedSessionId)
+            return;
+        const current = this.bindings.get(clientId);
+        if (current?.bindSessionId !== expectedSessionId ||
+            !isPendingWeChatBindingToken(current.botToken)) {
+            throw new Error('WeChat authorization changed. Please use the current QR code.');
+        }
+    }
+    async saveBinding(record, existing) {
+        const { clientId } = record;
+        this.pendingCreatorWrites.add(record);
+        this.bindings.set(clientId, record);
+        try {
+            await this.save();
+        }
+        catch (error) {
+            if (this.bindings.get(clientId) === record) {
+                if (existing)
+                    this.bindings.set(clientId, existing);
+                else
+                    this.bindings.delete(clientId);
+            }
+            throw error;
+        }
+        finally {
+            this.pendingCreatorWrites.delete(record);
+        }
     }
     async unbind(agentName, options) {
         await this.load();
@@ -149,6 +180,50 @@ export class LocalWeChatChannelStore {
         this.bindings.set(clientId, updated);
         await this.save();
         return true;
+    }
+    /**
+     * The preconditions a creator proof needs, none of them session-specific: a
+     * usable binding, no creator write in flight for it, and a creator recorded
+     * for this very bot. {@link checkCreator} adds the chat, sender and poll-binding
+     * checks on top; {@link getVerifiedCreator} needs nothing more.
+     */
+    verifiedCreatorRecord(clientName) {
+        const record = this.bindings.get(clientName);
+        if (!isUsableWeChatBinding(record) ||
+            [...this.pendingCreatorWrites].some((pending) => pending.clientId === clientName)) {
+            return undefined;
+        }
+        const creator = record.registrationCreator;
+        if (!creator || creator.botId !== record.ilinkBotId)
+            return undefined;
+        return { record, creator };
+    }
+    /** `grant` (a Computer Use grant's kept address) checks chat and sender like `delivery`. */
+    async checkCreator(ctx, mode) {
+        await this.load();
+        if (ctx.platform !== 'wechat' || ctx.chatType !== 'p2p')
+            return false;
+        const verified = this.verifiedCreatorRecord(ctx.clientName);
+        if (!verified)
+            return false;
+        const { creator } = verified;
+        if (ctx.chatId !== creator.userId || ctx.senderId !== creator.userId)
+            return false;
+        return mode !== 'inbound' || ctx.wechatPollBindingId === creator.bindingId;
+    }
+    /**
+     * The verified registration creator for one client, or `undefined` when this
+     * binding carries no matching creator proof.
+     *
+     * Exactly the identity {@link checkCreator} admits. The creator's private
+     * chat is their own user id, which is also what an outbound send addresses.
+     */
+    async getVerifiedCreator(clientName) {
+        await this.load();
+        const verified = this.verifiedCreatorRecord(clientName);
+        if (!verified)
+            return undefined;
+        return { userId: verified.creator.userId, bindingId: verified.creator.bindingId };
     }
     async get(agentName) {
         await this.load();

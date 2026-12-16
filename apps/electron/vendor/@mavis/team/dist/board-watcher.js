@@ -38,7 +38,6 @@
  * It uses setInterval for polling and is stopped when the production phase ends.
  */
 import { backgroundCtx, logger } from './host-utils.js';
-// ─── Constants ──────────────────────────────────────────────────────
 export const BOARD_POLL_INTERVAL_MS = 90_000; // 90s — original value
 export const BOARD_AGGREGATION_INTERVAL_MS = 180_000; // 3min
 export const MAX_NUDGE_COUNT = 3;
@@ -71,7 +70,6 @@ export function parseBoardEntries(content) {
     }
     return entries;
 }
-// ─── BoardWatcher ───────────────────────────────────────────────────
 export class BoardWatcher {
     planId;
     deps;
@@ -94,7 +92,6 @@ export class BoardWatcher {
     agentTaskToSession = new Map();
     /** Per-session epoch-ms of last observed board entry (null until first write). */
     lastBoardUpdateMs = new Map();
-    /** Last time we sent an aggregation to owner. */
     lastAggregationTime = 0;
     /** Plan start time captured at watcher start (used as the "no board entries yet" baseline). */
     startedAtMs = Date.now();
@@ -111,7 +108,6 @@ export class BoardWatcher {
         const state = this.deps.store.getState(this.planId);
         if (!state)
             return;
-        // Initialize per-session tracking
         for (const [sessionId, info] of sessionMap) {
             this.sessionAgents.set(sessionId, info.agentName);
             this.sessionTasks.set(sessionId, info.taskId);
@@ -160,7 +156,6 @@ export class BoardWatcher {
             clearInterval(this.aggregationTimer);
             this.aggregationTimer = null;
         }
-        // Clear all nudge flags for sessions this watcher was tracking
         for (const sessionId of this.sessionAgents.keys()) {
             this.deps.nudgeRegistry.clear(sessionId);
         }
@@ -171,7 +166,6 @@ export class BoardWatcher {
         this.lastBoardUpdateMs.clear();
         logger.info(ctx, `[board-watcher] Stopped: planId=${this.planId}`);
     }
-    // ─── Public board-health surface ──────────────────────────────────
     /**
      * Snapshot per-session board-health signals for heartbeat consumption.
      *
@@ -203,7 +197,6 @@ export class BoardWatcher {
         }
         return out;
     }
-    // ─── Internal ─────────────────────────────────────────────────────
     /** Read all current board entries (best-effort; returns [] on read error). */
     readAllEntries() {
         const content = this.deps.workspace.readBoard(this.planId);
@@ -295,7 +288,6 @@ export class BoardWatcher {
             const taskId = this.sessionTasks.get(sessionId);
             if (!taskId)
                 continue;
-            // Skip workers whose (agent, taskId) wrote this cycle
             if (activePairs.has(agentTaskKey(agentName, taskId)))
                 continue;
             const ns = this.nudgeState.get(sessionId);
@@ -355,7 +347,6 @@ export class BoardWatcher {
             for (const entry of allEntries) {
                 taskStatus.set(entry.taskId, entry);
             }
-            // Calculate elapsed time since plan started
             const elapsed = state.created_at
                 ? formatElapsed(Date.now() - new Date(state.created_at).getTime())
                 : 'unknown';
@@ -375,7 +366,6 @@ export class BoardWatcher {
         }
     }
 }
-// ─── Utility ────────────────────────────────────────────────────────
 function agentTaskKey(agentName, taskId) {
     return `${agentName}::${taskId}`;
 }

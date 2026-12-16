@@ -8,8 +8,11 @@ import type { MavisRegion } from '@mavis/config';
 import { createTuiProgram, type TuiInteractiveLaunchRequest } from './program.js';
 import type { McodeProviderCliRequest } from './provider-command.js';
 import type { McodePluginCliRequest } from '../plugin/contract.js';
+import type { McodeMcpCliRequest } from './mcp-command.js';
 import { tuiErrorDiagnostic } from '../user-facing-failure.js';
 import { configureTuiNetworkProxy } from './network-proxy.js';
+import { shouldExposeTuiManagedBackendLane } from './environment.js';
+import { isMcodeInternalFeatureReleased } from '../auth/environment.js';
 import { consumeLoginRestartHandoff } from '../tui/login-restart-handoff.js';
 import type { SystemPromptOverrides } from './system-prompt-options.js';
 import type { McodeTelemetryCliAction } from './telemetry-command.js';
@@ -55,6 +58,8 @@ export interface RunTuiCliDependencies {
     version: string,
     lane?: string,
     systemPromptOverrides?: SystemPromptOverrides,
+    ptc?: boolean,
+    profile?: string,
   ) => Promise<void>;
   readonly runLogin?: (
     region?: MavisRegion,
@@ -78,8 +83,14 @@ export interface RunTuiCliDependencies {
     version: string,
     environment: NodeJS.ProcessEnv,
   ) => Promise<string> | string;
+  readonly runMcp?: (
+    request: McodeMcpCliRequest,
+    version: string,
+    lane?: string,
+  ) => Promise<string>;
   readonly configureNetworkProxy?: typeof configureTuiNetworkProxy;
   readonly allowStartupEnvironmentSelection?: boolean;
+  readonly exposeBunny?: boolean;
   readonly outputDrainTimeoutMs?: number;
 }
 
@@ -107,15 +118,21 @@ export async function runTuiCli(dependencies: RunTuiCliDependencies = {}): Promi
     await createProgram({
       version: MINIMAX_CODE_VERSION,
       allowStartupEnvironmentSelection: dependencies.allowStartupEnvironmentSelection,
+      exposeBunny: dependencies.exposeBunny ?? dependencies.allowStartupEnvironmentSelection,
+      exposeManagedBackendLane: shouldExposeTuiManagedBackendLane(),
+      exposeAdvisor: isMcodeInternalFeatureReleased('advisor'),
       launchTui: async ({
         initialPrompt,
+        bunny,
         model,
+        advisor,
         sessionId,
         showSessionPicker,
         continueLatestSession,
         workspaceDir,
         tuiMode,
         contextMode,
+        ptc,
         lane,
         systemPromptOverrides,
       }) => {
@@ -123,13 +140,16 @@ export async function runTuiCli(dependencies: RunTuiCliDependencies = {}): Promi
         await launchTui({
           version: MINIMAX_CODE_VERSION,
           ...(initialPrompt ? { initialPrompt } : {}),
+          ...(bunny ? { bunny: true } : {}),
           ...(model ? { model } : {}),
+          ...(advisor ? { advisor } : {}),
           ...(sessionId ? { sessionId } : {}),
           ...(showSessionPicker ? { showSessionPicker: true } : {}),
           ...(continueLatestSession ? { continueLatestSession: true } : {}),
           ...(workspaceDir ? { workspaceDir } : {}),
           ...(tuiMode ? { tuiMode } : {}),
           ...(contextMode ? { contextMode } : {}),
+          ...(ptc !== undefined ? { ptc } : {}),
           ...(lane ? { lane } : {}),
           ...(systemPromptOverrides ? { systemPromptOverrides } : {}),
           ...(resumeDraftAfterLogin ? { resumeDraftAfterLogin: true } : {}),
@@ -145,11 +165,15 @@ export async function runTuiCli(dependencies: RunTuiCliDependencies = {}): Promi
         );
         completedCommandExitMode = 'natural';
       },
-      runAcp: async (lane, systemPromptOverrides) => {
+      runAcp: async (lane, systemPromptOverrides, ptc, profile) => {
         const runAcp = dependencies.runAcp ?? defaultRunAcp;
-        await (systemPromptOverrides
-          ? runAcp(MINIMAX_CODE_VERSION, lane, systemPromptOverrides)
-          : runAcp(MINIMAX_CODE_VERSION, lane));
+        await (profile !== undefined
+          ? runAcp(MINIMAX_CODE_VERSION, lane, systemPromptOverrides, ptc, profile)
+          : ptc !== undefined
+            ? runAcp(MINIMAX_CODE_VERSION, lane, systemPromptOverrides, ptc)
+            : systemPromptOverrides
+              ? runAcp(MINIMAX_CODE_VERSION, lane, systemPromptOverrides)
+              : runAcp(MINIMAX_CODE_VERSION, lane));
         completedCommandExitMode = 'natural';
       },
       runLogin: async (region, openBrowser, lane) => {
@@ -180,6 +204,11 @@ export async function runTuiCli(dependencies: RunTuiCliDependencies = {}): Promi
       runTelemetry: async (action) => {
         const runTelemetry = dependencies.runTelemetry ?? defaultRunTelemetry;
         processRef.stdout.write(await runTelemetry(action, MINIMAX_CODE_VERSION, processRef.env));
+        completedCommandExitMode = 'natural';
+      },
+      runMcp: async (request, lane) => {
+        const runMcp = dependencies.runMcp ?? defaultRunMcp;
+        processRef.stdout.write(`${await runMcp(request, MINIMAX_CODE_VERSION, lane)}\n`);
         completedCommandExitMode = 'natural';
       },
     }).parseAsync(processRef.argv, { from: 'node' });
@@ -286,11 +315,17 @@ async function defaultRunAcp(
   version: string,
   lane?: string,
   systemPromptOverrides?: SystemPromptOverrides,
+  ptc?: boolean,
+  profile?: string,
 ): Promise<void> {
   const { runTuiAcpCommand } = await import('./run-acp-command.js');
-  await (systemPromptOverrides
-    ? runTuiAcpCommand(version, {}, lane, systemPromptOverrides)
-    : runTuiAcpCommand(version, {}, lane));
+  await (profile !== undefined
+    ? runTuiAcpCommand(version, {}, lane, systemPromptOverrides, ptc, profile)
+    : ptc !== undefined
+      ? runTuiAcpCommand(version, {}, lane, systemPromptOverrides, ptc)
+      : systemPromptOverrides
+        ? runTuiAcpCommand(version, {}, lane, systemPromptOverrides)
+        : runTuiAcpCommand(version, {}, lane));
 }
 
 async function defaultRunLogin(
@@ -337,4 +372,13 @@ async function defaultRunTelemetry(
 ): Promise<string> {
   const { runMcodeTelemetryCommand } = await import('./telemetry-command.js');
   return runMcodeTelemetryCommand(action, version, { environment });
+}
+
+async function defaultRunMcp(
+  request: McodeMcpCliRequest,
+  version: string,
+  lane?: string,
+): Promise<string> {
+  const { runMcodeMcpCommand } = await import('./mcp-command.js');
+  return runMcodeMcpCommand({ request, version, lane });
 }

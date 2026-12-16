@@ -1,7 +1,4 @@
 /**
- * File Permission Module
- * 跨平台文件权限管理
- *
  * ## 平台差异说明
  *
  * ### Windows
@@ -37,15 +34,9 @@ function getModeValue(mode) {
             return 0o755;
     }
 }
-/**
- * 递归设置目录权限
- */
 async function chmodRecursive(dirPath, mode) {
-    // 先设置目录本身的权限
     await fs.chmod(dirPath, mode);
-    // 读取目录内容
     const entries = await fs.readdir(dirPath, { withFileTypes: true });
-    // 递归处理每个条目
     for (const entry of entries) {
         const fullPath = path.join(dirPath, entry.name);
         if (entry.isDirectory()) {
@@ -100,7 +91,6 @@ export async function chmodFileCommand(params) {
         const { file_path: rawFilePath, mode, recursive = false, is_windows: isWindows = false, } = params;
         const file_path = expandTilde(rawFilePath);
         logger.info(`[FileModule] chmod params: ${JSON.stringify(params)}`);
-        // 检查文件是否存在
         try {
             await fs.access(file_path);
         }
@@ -112,7 +102,6 @@ export async function chmodFileCommand(params) {
                 duration: Date.now() - startTime,
             };
         }
-        // Windows 平台特殊处理
         if (isWindows) {
             logger.info(`[FileModule] chmod skipped on Windows: ${file_path}`);
             return {
@@ -122,16 +111,13 @@ export async function chmodFileCommand(params) {
                 duration: Date.now() - startTime,
             };
         }
-        // Unix-like 平台：执行 chmod
         const modeValue = getModeValue(mode);
         const stats = await fs.stat(file_path);
         if (stats.isDirectory() && recursive) {
-            // 递归设置目录权限
             await chmodRecursive(file_path, modeValue);
             logger.info(`[FileModule] chmod completed (recursive): ${file_path} -> ${modeValue.toString(8)}`);
         }
         else {
-            // 设置单个文件权限
             await fs.chmod(file_path, modeValue);
             logger.info(`[FileModule] chmod completed: ${file_path} -> ${modeValue.toString(8)}`);
         }

@@ -52,6 +52,7 @@ export function createSessionForkDataCapability(input: {
           agentName: session.agentName,
           workspaceDir: session.workspaceDir,
           title: session.title,
+          titleSource: session.titleSource,
           sessionType: 'branch',
           sessionKind: session.sessionKind ?? 'conversation',
           parentSessionId: session.parentSessionId ?? null,
@@ -63,6 +64,8 @@ export function createSessionForkDataCapability(input: {
               }
             : {}),
           ...(session.appMode ? { appMode: session.appMode } : {}),
+          // ForkService always sets it from the source; no branch keeps create() under budget.
+          toolCallMode: session.toolCallMode,
           ...(session.runLocation ? { runLocation: session.runLocation } : {}),
           ...(await readForkedBindingFields(input.records, session)),
           ...(session.effectiveModel !== undefined
@@ -74,6 +77,7 @@ export function createSessionForkDataCapability(input: {
           effectiveModelThinking: session.effectiveModelThinking,
           effectiveModelContextWindow: session.effectiveModelContextWindow,
           effectiveModelMaxOutputTokens: session.effectiveModelMaxOutputTokens,
+          advisor: session.advisor,
           ...(session.purpose ? { purpose: session.purpose } : {}),
           origin: 'user',
         });
@@ -132,7 +136,9 @@ type ForkSessionInput = {
   readonly workspaceDir: string;
   readonly isDefaultWorkspace?: SessionRecord['isDefaultWorkspace'];
   readonly title: string;
+  readonly titleSource?: SessionRecord['titleSource'];
   readonly appMode?: SessionRecord['appMode'];
+  readonly toolCallMode?: SessionRecord['toolCallMode'];
   readonly runLocation?: Parameters<
     SessionRecordService['createInternalSession']
   >[0]['runLocation'];
@@ -141,6 +147,7 @@ type ForkSessionInput = {
   readonly effectiveModelThinking?: SessionRecord['effectiveModelThinking'];
   readonly effectiveModelContextWindow?: SessionRecord['effectiveModelContextWindow'];
   readonly effectiveModelMaxOutputTokens?: SessionRecord['effectiveModelMaxOutputTokens'];
+  readonly advisor?: SessionRecord['advisor'];
   readonly parentSessionId?: string;
   readonly visibility?: 'hidden' | 'visible';
   readonly purpose?: string;

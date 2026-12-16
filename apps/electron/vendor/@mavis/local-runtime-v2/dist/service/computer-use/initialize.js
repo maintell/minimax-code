@@ -1,12 +1,17 @@
+import { isComputerUseOsSupported } from './host/os-support.js';
+import { createComputerUsePluginRevocationHandler, resolveComputerUseSelection, } from './session-selection.js';
 import { isComputerUseEnabled, setComputerUseEnabled, } from './state.js';
-import { resolveComputerUseSelection, createComputerUsePluginRevocationHandler, } from './session-selection.js';
-import { buildComputerUseRuntimeTools } from './tools.js';
+import { buildComputerUseRuntimeTools, } from './tools.js';
+/** The official Plugin whose Binding admits Computer Use in harness preflight. */
+export const COMPUTER_USE_PLUGIN_ID = 'computer-use@official';
 /** Bind plugin publication and explicit revocation to the same Computer Use owner. */
-export function createComputerUsePluginCallbacks(client, preferences) {
+export function createComputerUsePluginCallbacks(client, preferences, options = {}) {
+    const computerUseSupported = Boolean(client) && isComputerUseOsSupported(undefined, undefined, options);
     const revoke = createComputerUsePluginRevocationHandler(preferences);
-    const publish = computerUsePluginCapabilitiesChanged(client);
+    const publish = computerUsePluginCapabilitiesChanged(client, options);
     let revoking = 0;
     return {
+        computerUseSupported,
         onOfficialPluginRevoked: async (input) => {
             if (input.pluginName !== 'computer-use')
                 return;
@@ -23,16 +28,16 @@ export function createComputerUsePluginCallbacks(client, preferences) {
             }
         },
         onCapabilitiesChanged: (capabilities) => {
-            // Do not reopen admission while the revocation is still being persisted.
             if (!revoking)
                 publish(capabilities);
         },
     };
 }
 /** Project the trusted official Plugin snapshot into the native control lifecycle. */
-function computerUsePluginCapabilitiesChanged(client) {
+function computerUsePluginCapabilitiesChanged(client, options = {}) {
     return (capabilities) => {
         const enabled = Boolean(client &&
+            isComputerUseOsSupported(undefined, undefined, options) &&
             capabilities.plugins.some((plugin) => plugin.name === 'computer-use' &&
                 plugin.source === 'official' &&
                 plugin.hostCapabilities?.includes('computer-use')));
@@ -45,16 +50,40 @@ function computerUsePluginCapabilitiesChanged(client) {
 /** Composes the V2-owned Computer Use catalog without leaking it into V1 compatibility. */
 export function initializeComputerUseProductCapabilities(input) {
     const preferences = input.preferences;
+    const osOptions = { desktopHost: input.desktopHost };
+    const backgroundAttempts = new Map();
+    const failureStreaks = new Map();
     return {
         turnRuntimeFacts: {
-            // Preflight checks the trusted enabled plugin before resolving session selection.
+            computerUsePluginId: COMPUTER_USE_PLUGIN_ID,
             ...(input.client && preferences
                 ? {
+                    resolveComputerUseDefault: async () => {
+                        const scope = input.selectionScope?.();
+                        return scope &&
+                            isComputerUseEnabled() &&
+                            isComputerUseOsSupported(undefined, undefined, osOptions) &&
+                            input.client?.selectionPolicy !== 'explicit-interactive'
+                            ? 'enabled'
+                            : 'disabled';
+                    },
+                    persistComputerUseSelection: async ({ sessionId }) => {
+                        const scope = input.selectionScope?.();
+                        if (!scope)
+                            return false;
+                        const selected = await resolveComputerUseSelection(preferences, { sessionId, selection: true }, scope);
+                        const current = input.selectionScope?.();
+                        return (selected &&
+                            current?.principalId === scope.principalId &&
+                            current?.deployment === scope.deployment);
+                    },
                     resolveComputerUseSelection: async (selection) => {
                         const scope = input.selectionScope?.();
                         if (!scope)
                             return false;
                         const selected = await resolveComputerUseSelection(preferences, selection, scope);
+                        if (selected)
+                            await input.client?.ensureReady?.();
                         const current = input.selectionScope?.();
                         return (selected &&
                             current?.principalId === scope.principalId &&
@@ -62,16 +91,18 @@ export function initializeComputerUseProductCapabilities(input) {
                     },
                 }
                 : {}),
-            snapshot: () => ({ computerUseGloballyEnabled: isComputerUseEnabled() }),
+            snapshot: () => ({
+                computerUseGloballyEnabled: isComputerUseEnabled(),
+                computerUseRequiresInteractiveTurn: input.client?.selectionPolicy === 'explicit-interactive',
+            }),
         },
         toolSources: {
             resolve: async (toolInput) => {
                 const sources = await input.baseToolSources.resolve(toolInput);
                 const nativeTools = sources.nativeTools.filter((tool) => !tool.def.name.startsWith('computer_'));
-                if (input.client && toolInput.computerUseActive)
-                    await input.client.ensureReady?.();
+                const onDemand = input.client?.selectionPolicy !== 'explicit-interactive';
                 const computerTools = input.client && toolInput.computerUseActive
-                    ? buildComputerUseRuntimeTools(input.client)
+                    ? buildComputerUseRuntimeTools(input.client, input.readSessionTitle, backgroundAttempts, { failureStreaks, onDemand })
                     : [];
                 return {
                     ...sources,

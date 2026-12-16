@@ -45,9 +45,11 @@ export {
   withOpenRouterAttributionHeaders,
 } from './openrouter-attribution.js';
 export {
+  isRetryableWindowsFileError,
   retryWindowsFileSystemOperation,
   type WindowsFileSystemRetryOptions,
 } from './windows-file-system.js';
+export { isPidAlive } from './process-alive.js';
 
 export { SESSION_LLM_RETRY_EVENT_TYPE } from './llm-retry-event.js';
 export type {
@@ -425,3 +427,23 @@ export type IMDirectoryEntry = import('./channel-plugin.js').ChannelDirectoryEnt
 export type IMChannelPlugin = import('./channel-plugin.js').ChannelPlugin;
 
 export { withOpenCodeGoHeaders } from './opencode-go-headers.js';
+
+export {
+  formatPluginId,
+  isBuiltInPluginMarketplace,
+  isValidPluginMarketplaceName,
+  LOCAL_PLUGIN_MARKETPLACE,
+  OFFICIAL_PLUGIN_MARKETPLACE,
+  parsePluginSelector,
+  pluginIdKey,
+  samePluginId,
+  type PluginId,
+  type PluginSelector,
+} from './plugin-id.js';
+export { MINIMAX_CODE_USER_AGENT, withMiniMaxCodeUserAgent } from './minimax-code-user-agent.js';
+
+export { createMemoryContextBudget, memoryContextCharsUsed } from './memory-context-budget.js';
+
+export { CHANNEL_STEER_PRODUCER_ID } from './channel-route.js';
+
+export { MEMORY_CONTEXT_CAP_CHARS, MEMORY_TOOL_OUTPUT_MAX_BYTES } from './memory-limits.js';

@@ -1,7 +1,5 @@
-/**
- * 对话框相关工具函数
- */
 import { BrowserWindow } from "electron";
+import { browserGuestRegistry } from "../modules/browser/browser-guest-registry.js";
 /**
  * 显示对话框而不产生遮罩层
  *
@@ -20,7 +18,6 @@ export async function showDialogWithoutOverlay(parentWindow, dialogFn) {
         return result;
     }
     finally {
-        // 恢复父窗口鼠标交互
         if (!parentWindow.isDestroyed()) {
             parentWindow.setIgnoreMouseEvents(false);
         }
@@ -28,24 +25,26 @@ export async function showDialogWithoutOverlay(parentWindow, dialogFn) {
 }
 /**
  * 根据 webContents 获取所属的 BrowserWindow
- * 支持主窗口和 WebContentsView
+ * 支持主窗口、Browser / Mini App 的 webview guest，以及 PPT 预览等 WebContentsView
  */
 export function getWindowFromEvent(event) {
-    // 尝试从 event.sender 获取窗口
+    const guestOwner = browserGuestRegistry.owner(event.sender);
+    if (guestOwner && !guestOwner.isDestroyed())
+        return guestOwner;
+    if (event.sender.getType?.() === 'webview')
+        return null;
     const senderWindow = BrowserWindow.fromWebContents(event.sender);
     if (senderWindow) {
         return senderWindow;
     }
-    // 如果 sender 是 WebContentsView，尝试获取其父窗口
+    // 如果 sender 是 PPT 预览等 WebContentsView，尝试获取其父窗口
     // WebContentsView 的 webContents 没有直接关联 BrowserWindow
     // 但我们可以遍历所有窗口找到包含这个 webContents 的窗口
     const allWindows = BrowserWindow.getAllWindows();
     for (const win of allWindows) {
-        // 检查主窗口的 webContents
         if (win.webContents.id === event.sender.id) {
             return win;
         }
-        // 检查子视图
         const views = win.contentView?.children || [];
         for (const view of views) {
             if ('webContents' in view && view.webContents?.id === event.sender.id) {
@@ -67,14 +66,14 @@ export function getWindowFromEvent(event) {
  * @param getMainWindow 获取主窗口的函数
  */
 export function resolveParentWindow(event, getMainWindow) {
-    // 1. 优先从事件中获取发送方窗口
     const fromEvent = getWindowFromEvent(event);
     if (fromEvent)
         return fromEvent;
+    if (event.sender.getType?.() === 'webview')
+        return null;
     // 2. 尝试获取当前焦点窗口（自动处理所有窗口类型，包括 MiniChat）
     const focused = BrowserWindow.getFocusedWindow();
     if (focused && !focused.isDestroyed())
         return focused;
-    // 3. 回退到主窗口
     return getMainWindow();
 }

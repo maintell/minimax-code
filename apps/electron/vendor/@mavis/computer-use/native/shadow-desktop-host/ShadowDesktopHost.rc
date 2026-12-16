@@ -1,0 +1,32 @@
+// Version resource of minimax-background-desktop.exe (built from ShadowDesktopHost.cpp).
+// Keep both versions equal to VERSION in scripts/shadow-desktop-host/manifest.mjs;
+// package.test.mjs checks it.
+#include <winver.h>
+
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION 1,0,0,0
+PRODUCTVERSION 1,0,0,0
+FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
+FILEFLAGS 0x0L
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+FILESUBTYPE VFT2_UNKNOWN
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904b0"
+    BEGIN
+      VALUE "CompanyName", "MiniMax"
+      VALUE "FileDescription", "MiniMax Code Background Desktop"
+      VALUE "FileVersion", "1.0.0"
+      VALUE "InternalName", "minimax-background-desktop"
+      VALUE "OriginalFilename", "minimax-background-desktop.exe"
+      VALUE "ProductName", "MiniMax Code"
+      VALUE "ProductVersion", "1.0.0"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x409, 1200
+  END
+END

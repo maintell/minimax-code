@@ -31,7 +31,6 @@ export class LocalChannelAdapterRegistry {
     unregister(platform, clientName) {
         return this.adapters.delete(adapterKey(platform, clientName));
     }
-    /** Exact lookup by `(platform, clientName)`. */
     get(platform, clientName) {
         return this.adapters.get(adapterKey(platform, clientName));
     }
@@ -52,7 +51,6 @@ export class LocalChannelAdapterRegistry {
     getForContext(ctx) {
         return this.get(ctx.platform, ctx.clientName);
     }
-    /** Number of registered adapter instances. */
     get size() {
         return this.adapters.size;
     }

@@ -9,6 +9,7 @@ import {
 } from '../../../infra/legacy-db/agent-source.js';
 import { decryptIdentityField, encryptIdentityField } from './identity-codec.js';
 import { AgentFiles, type CanonicalCustomAgentFile } from './agent-files.js';
+import { BuiltinAgentFiles } from './builtin-agent-files.js';
 import {
   canonicalConfigForInsert,
   discardInitialCustomConfig,
@@ -18,7 +19,7 @@ import {
   type PublishedCustomConfig,
   unsupportedCustomLegacyAsset,
 } from './agent-create-publication.js';
-import { LegacyCustomAgentIdentityReceipt } from './legacy-custom-identity-receipt.js';
+import { LegacyCustomAgentIdentityReceipt } from './legacy-migration/legacy-custom-identity-receipt.js';
 import {
   canonicalCustomRuntimeFields,
   canonicalCustomTimestamps,
@@ -26,11 +27,10 @@ import {
   runtimeUpdateValues,
   type RuntimeIndexInput,
 } from './runtime-index.js';
-import { resolveFrozenLegacyHistoryNotice } from './_migration-legacy-agents.js';
+import { resolveFrozenLegacyHistoryNotice } from './legacy-migration/_migration-legacy-agents.js';
 import { AgentServiceError } from '../errors.js';
 import {
   AgentConfigError,
-  type BuiltinCanonicalAgentConfigForWrite,
   type CanonicalAgentConfig,
   type CanonicalAgentMavisConfig,
 } from './canonical-agent-config.js';
@@ -106,17 +106,23 @@ function primaryFamilyNormalizationValues(
 /** Agent owner persistence: shared AppDb plus the existing on-disk Agent layout. */
 export class DrizzleAgentRepository implements AgentStorePort {
   private readonly files: AgentFiles;
+  private readonly builtinFiles: BuiltinAgentFiles;
   private readonly identityReceipt: LegacyCustomAgentIdentityReceipt;
   private readonly observedRoles = new Set<string>();
   private legacySourceDisplayNames: Promise<ReadonlyMap<string, string>> | undefined;
 
   constructor(private readonly options: AgentRepositoryOptions) {
     this.files = new AgentFiles(options.dataDir);
+    this.builtinFiles = new BuiltinAgentFiles(this.files, options.dataDir);
     this.identityReceipt = new LegacyCustomAgentIdentityReceipt(options.dataDir);
   }
 
   withDisplayNameLock<T>(operation: () => Promise<T>): Promise<T> {
     return this.files.withLock(DISPLAY_NAME_LOCK_KEY, operation);
+  }
+
+  withCreationLock<T>(name: string, operation: () => Promise<T>): Promise<T> {
+    return this.files.withCreationLock(name, operation);
   }
 
   normalizePrimaryFamilyRows(): Promise<number> {
@@ -330,7 +336,7 @@ export class DrizzleAgentRepository implements AgentStorePort {
 
   async getConfig(name: string): Promise<AgentStoreConfig | null> {
     const builtin = await this.getTrustedBuiltinMeta(name);
-    if (builtin) return this.files.getConfig(name);
+    if (builtin) return this.builtinFiles.config(name);
     const config = await this.readCanonicalCustomConfigIfPresent(name);
     if (config) {
       return config.xMavis?.defaultWorkspaceDir
@@ -1068,11 +1074,16 @@ export class DrizzleAgentRepository implements AgentStorePort {
     return this.files.getBuiltinCanonicalConfig(name);
   }
 
-  writeBuiltinCanonicalConfig(
-    name: string,
-    config: BuiltinCanonicalAgentConfigForWrite,
-  ): Promise<void> {
-    return this.files.writeBuiltinCanonicalConfig(name, config);
+  writeBuiltinCanonicalConfig(...args: Parameters<BuiltinAgentFiles['seed']>) {
+    return this.builtinFiles.seed(...args);
+  }
+
+  rewriteBuiltinCanonicalConfig(...args: Parameters<BuiltinAgentFiles['reload']>) {
+    return this.builtinFiles.reload(...args);
+  }
+
+  replaceCorruptedBuiltinCanonicalConfig(...args: Parameters<BuiltinAgentFiles['repair']>) {
+    return this.builtinFiles.repair(...args);
   }
 
   removeBuiltinCanonicalConfig(name: string): Promise<boolean> {

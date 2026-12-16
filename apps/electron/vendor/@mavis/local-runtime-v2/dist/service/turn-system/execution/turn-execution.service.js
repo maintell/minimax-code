@@ -1,36 +1,68 @@
 import { randomUUID } from 'node:crypto';
+import { describeEvalTurnAbort } from '@mavis/harness';
 import { normalizeAbortSource } from '@mavis/agent-core/pi-turn-runner';
-import { digestTurnInput } from './turn-input-identity.js';
-import { isUserAuthoredSource } from './message-query-authorship.js';
+import { admissionInput, compactionAdmission, compactionInput, digestTurnInput, hostRequest, isQueueSubmission, submissionProvenance, } from './turn-input-identity.js';
+import { contextResetRoute } from './context-reset/requests.js';
 /** Durable admission, in-process ownership, and AgentHost execution only. */
 export function createTurnExecutionService(options) {
     const nowMs = options.nowMs ?? Date.now;
     const makeTurnId = options.makeTurnId ?? (() => `turn_${randomUUID()}`);
     const pending = new PendingSubmissions();
     const context = { options, nowMs, makeTurnId, pending };
+    const resetContext = contextResetRoute(options, nowMs, makeTurnId);
     return {
         submit: async (input) => {
-            // FIFO queue delivery keeps its original semantics. Explicit sends (including
-            // activation of a legacy send-now claim) replace the active Turn instead.
-            if (input.clientIntent === 'cloud-handoff' && !isQueueSubmission(input)) {
-                return submitInterruptingHandoff(context, input);
+            const admission = options.controller.tryEnterAdmission();
+            if (!admission)
+                return runtimeDrainingRejection();
+            try {
+                if (input.clientIntent === 'cloud-handoff' && !isQueueSubmission(input)) {
+                    return await submitInterruptingHandoff(context, input);
+                }
+                const result = await options.operations.tryRun(input.sessionId, () => submitTurn(context, input));
+                return result.entered ? result.value : { accepted: false, reason: 'session-deleting' };
             }
-            const result = await options.operations.tryRun(input.sessionId, () => submitTurn(context, input));
-            return result.entered ? result.value : { accepted: false, reason: 'session-deleting' };
+            finally {
+                admission.release();
+            }
         },
-        submitTrusted: (input) => submitTurn(context, input, { bypassPriorityFence: true, bypassSessionMutation: true }),
+        submitTrusted: async (input) => {
+            const admission = options.controller.tryEnterAdmission();
+            if (!admission)
+                return runtimeDrainingRejection();
+            try {
+                return await submitTurn(context, input, {
+                    bypassPriorityFence: true,
+                    bypassSessionMutation: true,
+                });
+            }
+            finally {
+                admission.release();
+            }
+        },
         requestCompaction: async (input) => {
-            const result = await options.operations.tryRun(input.sessionId, () => beginCompaction(options, input, nowMs, makeTurnId));
-            if (!result.entered)
-                return { accepted: false, reason: 'session-deleting' };
-            const handoff = result.value;
-            if (!handoff.accepted)
-                return handoff;
-            return {
-                accepted: true,
-                turnId: handoff.turnId,
-                outcome: await handoff.run(),
-            };
+            const reset = await resetContext?.(input);
+            if (reset)
+                return reset;
+            const admission = options.controller.tryEnterAdmission();
+            if (!admission)
+                return runtimeDrainingRejection();
+            try {
+                const result = await options.operations.tryRun(input.sessionId, () => beginCompaction(options, input, nowMs, makeTurnId));
+                if (!result.entered)
+                    return { accepted: false, reason: 'session-deleting' };
+                const handoff = result.value;
+                if (!handoff.accepted)
+                    return handoff;
+                return {
+                    accepted: true,
+                    turnId: handoff.turnId,
+                    outcome: await handoff.run(),
+                };
+            }
+            finally {
+                admission.release();
+            }
         },
         steerActiveTurn: async (input) => {
             const result = await options.operations.tryRun(input.sessionId, () => options.controller.steerActiveTurn(input));
@@ -47,15 +79,17 @@ export function createTurnExecutionService(options) {
             const targetsCurrentTurn = !input.turnId || !activeTurnId || input.turnId === activeTurnId;
             if (targetsCurrentTurn)
                 pending.stop(input);
-            // Open the suppression window BEFORE aborting, so a task driven terminal by
-            // the abort cannot slip a delivery through. The Goal is NOT paused here: only
-            // an accepted stop may do that (controller `onAccepted`, or `not-running`).
+            // From the identity read through controller.abort there must be no await: a
+            // user stop acts on the Turn running when it arrives. The cascade opens its
+            // delivery window synchronously; Session scope resolution stays in its handle.
+            // The Goal is NOT paused here: only an accepted stop may do that (controller
+            // `onAccepted`, or `not-running`).
             const cascade = targetsCurrentTurn
-                ? await beginUserStopCascade(options, input)
+                ? beginUserStopCascade(options, input)
                 : skipStaleUserStopCascade(options, input, activeTurnId);
             let result;
             try {
-                result = await options.controller.abort(withUserStopAcceptance(input, cascade));
+                result = await options.controller.abort(withUserStopAcceptance(options, input, cascade));
             }
             catch (error) {
                 // `begin` already opened the Session's delivery window. Without a result
@@ -76,9 +110,19 @@ export function createTurnExecutionService(options) {
             }
             if (result.status === 'not-running') {
                 // Nothing was running, so the controller had no identity to check and
-                // never ran `onAccepted` — the stop is accepted as is. The Goal must be
-                // paused here, BEFORE the cascade stops tasks: a terminal task wakes the
-                // queue, and a live Goal would otherwise start a new Turn on its own.
+                // never ran `onAccepted` — the stop is accepted as is. The boundary is
+                // fixed first: pausing the Goal awaits storage, and this path holds no
+                // Session lock, so a new Turn can start and spawn work meanwhile. The
+                // Goal must still be paused BEFORE the cascade stops tasks: a terminal
+                // task wakes the queue, and a live Goal would otherwise start a new Turn.
+                markUserStopBoundary(options, input, cascade, 'not_running');
+                if (cascade && (await isOwnedByOtherRuntime(options, input.sessionId))) {
+                    // Not running here because another live Runtime runs it, and only that
+                    // Runtime can stop it. Pausing its Goal or sweeping its work from here
+                    // would act on a Turn this stop never reached (IM `/stop` lands here).
+                    releaseUserStopCascade(cascade, 'owned_by_other_runtime');
+                    return result;
+                }
                 await acceptUserStopCascade(cascade, 'not_running');
             }
             // Detached on purpose: the cascade is a follow-up action and the stop
@@ -91,6 +135,13 @@ export function createTurnExecutionService(options) {
         activeTurnId: (sessionId) => options.controller.activeTurnId(sessionId),
     };
 }
+function runtimeDrainingRejection() {
+    return {
+        accepted: false,
+        reason: 'policy:runtime:draining',
+        queueDisposition: 'defer',
+    };
+}
 /**
  * Starts the user-stop cascade for an explicit stop only.
  *
@@ -98,13 +149,13 @@ export function createTurnExecutionService(options) {
  * cascade: it pauses the old Session's Goal and Queue exactly like today, but
  * leaving a conversation must not kill the background build still running in it.
  */
-async function beginUserStopCascade(options, input) {
+function beginUserStopCascade(options, input) {
     if (!options.userStop)
         return undefined;
     if (normalizeAbortSource(input.reason) !== 'user_stop')
         return undefined;
     try {
-        return await options.userStop.begin(input.sessionId);
+        return options.userStop.begin(input.sessionId);
     }
     catch {
         // The stop itself is authoritative and must succeed even if the cascade
@@ -141,8 +192,14 @@ function skipStaleUserStopCascade(options, input, activeTurnId) {
  * `onAccepted` (ConversationApplication's Goal pause) runs first and unchanged;
  * the cascade's pause is idempotent, so the overlap is harmless, and paths that
  * pass no `onAccepted` at all (IM `/stop`) now pause the Goal too.
+ *
+ * The cascade's target boundary is fixed from `onReleased`, at the stopped
+ * Turn's release. The abort itself returns only after `onAccepted` (a Goal
+ * pause that writes to storage), and the Turn may release — letting the next
+ * Turn in — long before that; a boundary taken when the abort returns would
+ * sweep that next Turn's background work into this stop.
  */
-function withUserStopAcceptance(input, cascade) {
+function withUserStopAcceptance(options, input, cascade) {
     if (!cascade)
         return input;
     return {
@@ -150,6 +207,10 @@ function withUserStopAcceptance(input, cascade) {
         onAccepted: async () => {
             await input.onAccepted?.();
             await acceptUserStopCascade(cascade, 'controller_accepted');
+        },
+        onReleased: () => {
+            markUserStopBoundary(options, input, cascade, 'released');
+            input.onReleased?.();
         },
     };
 }
@@ -160,6 +221,29 @@ async function acceptUserStopCascade(cascade, how) {
     }
     catch {
         // Swallowed on purpose: accepting is a best-effort side effect of the stop.
+    }
+}
+/**
+ * The port contract says `markBoundary` never throws; guard anyway, because it
+ * also runs inside the controller's release of the stopped Turn. Without a mark
+ * the cascade takes its boundary at `complete`, i.e. the behaviour before marks.
+ */
+function markUserStopBoundary(options, input, cascade, source) {
+    try {
+        cascade?.markBoundary(source);
+    }
+    catch (error) {
+        try {
+            options.logger?.info({
+                event: 'user_stop_cascade_mark_boundary_failed',
+                session_id: input.sessionId,
+                boundary_source: source,
+                error: error instanceof Error ? error.message : String(error),
+            }, 'User stop could not fix its cascade boundary; the cascade takes it at completion');
+        }
+        catch {
+            // Diagnostics must never change the outcome of a stop.
+        }
     }
 }
 /**
@@ -175,6 +259,15 @@ function releaseUserStopCascade(cascade, reason) {
         // Swallowed on purpose: the original abort failure is what must surface.
     }
 }
+/** A read failure keeps today's behaviour: the stop is treated as local. */
+async function isOwnedByOtherRuntime(options, sessionId) {
+    try {
+        return (await options.repository.findActiveTurn(sessionId))?.ownedByOtherRuntime === true;
+    }
+    catch {
+        return false;
+    }
+}
 /**
  * `TurnController` owns a Turn only from `register()` on, so an abort that lands while a
  * submission is still inside product preparation has nothing to stop and answers
@@ -185,12 +278,27 @@ function releaseUserStopCascade(cascade, reason) {
  */
 class PendingSubmissions {
     submissions = new Set();
-    enroll(sessionId, turnId) {
-        const submission = { sessionId, turnId, stopped: false };
+    enroll(sessionId, turnId, signal) {
+        const submission = {
+            sessionId,
+            turnId,
+            stopped: signal?.aborted === true,
+            ...(signal?.aborted ? { stop: signalStop(signal) } : {}),
+        };
+        if (signal && !signal.aborted) {
+            const onAbort = () => {
+                submission.stop ??= signalStop(signal);
+                submission.stopped = true;
+                submission.onStop?.();
+            };
+            signal.addEventListener('abort', onAbort, { once: true });
+            submission.cleanupSignal = () => signal.removeEventListener('abort', onAbort);
+        }
         this.submissions.add(submission);
         return submission;
     }
     release(submission) {
+        submission.cleanupSignal?.();
         this.submissions.delete(submission);
     }
     /** An abort without a `turnId` stops whatever this Session is currently starting. */
@@ -199,16 +307,27 @@ class PendingSubmissions {
             if (submission.sessionId !== input.sessionId)
                 continue;
             if (!input.turnId || input.turnId === submission.turnId) {
+                submission.stop ??= {
+                    reason: input.reason,
+                    ...(input.initiator ? { initiator: input.initiator } : {}),
+                };
                 submission.stopped = true;
                 submission.onStop?.();
             }
         }
     }
 }
+function signalStop(signal) {
+    const { abortInitiator } = describeEvalTurnAbort({ signal });
+    return { reason: signal.reason, ...(abortInitiator ? { initiator: abortInitiator } : {}) };
+}
 class StoppedBeforeRegistrationError extends DOMException {
     constructor() {
         super('Turn stopped before execution', 'AbortError');
     }
+}
+function isAbortError(error) {
+    return (typeof error === 'object' && error !== null && 'name' in error && error.name === 'AbortError');
 }
 /** Only submissions enrolled before the abort observe it, so the next request still starts. */
 const STOPPED_BEFORE_ADMISSION = {
@@ -329,12 +448,17 @@ async function waitForHandoffDrain(drained) {
 async function submitTurn(context, input, policy = {}, pendingSubmission) {
     const { options } = context;
     const turnId = input.requestedTurnId ?? context.makeTurnId();
-    const submission = pendingSubmission ?? context.pending.enroll(input.sessionId, turnId);
+    const submission = pendingSubmission ??
+        context.pending.enroll(input.sessionId, turnId, !isQueueSubmission(input) ? input.signal : undefined);
     try {
+        if (submission.stopped)
+            return STOPPED_BEFORE_ADMISSION;
         // Enroll before the first asynchronous check so an early stop is not lost.
         const unavailable = await sessionUnavailable(options, input.sessionId);
         if (unavailable)
             return unavailable;
+        if (submission.stopped)
+            return STOPPED_BEFORE_ADMISSION;
         const admission = await admitTurnWithSubmissionPreparation({
             options,
             input,
@@ -393,6 +517,7 @@ async function admitTurnWithSubmissionPreparation(request) {
             turnId,
             turnSequence: admitted.acceptedSequence,
             eventId: `${turnId}:pre-host-started`,
+            provenance: { source: submissionProvenance(input).source },
         });
         await preparation?.commit();
     }
@@ -453,6 +578,7 @@ async function failAcceptedBeforeRegistration(options, failure) {
             ...(failure.admitted.foreground ? { foreground: true } : {}),
         },
         error: failure.error,
+        provenance: { source: submissionProvenance(failure.input).source },
     });
     return {
         accepted: true,
@@ -461,19 +587,46 @@ async function failAcceptedBeforeRegistration(options, failure) {
         completion: failed.completion,
     };
 }
+/** How a submission rolled back before registration ends: failed, or aborted and by whom. */
+function preHostOutcome(submission, failure) {
+    // A pre-delivery hook throws AbortError to withdraw a delivery that a user stop
+    // caught in flight. That is cancellation, not a failed Turn: project it as
+    // aborted just like a stop before registration, never as a Session error.
+    if (!isAbortError(failure))
+        return { error: failure };
+    // A stop that reached the submission projects with its own reason and initiator, as a
+    // stop before AgentHost does, so a user stop is recorded as the user's.
+    const stop = submission.stopped ? submission.stop : undefined;
+    if (!stop)
+        return { error: failure, status: 'aborted' };
+    return {
+        error: stop.reason,
+        status: 'aborted',
+        ...(stop.initiator ? { abortInitiator: stop.initiator } : {}),
+    };
+}
+/** The provenance fields the active-Turn entry keeps, narrowed to what readers need. */
+function activeProvenance(input) {
+    const provenance = submissionProvenance(input);
+    return {
+        source: provenance.source,
+        ...(provenance.routingFingerprint ? { routingFingerprint: provenance.routingFingerprint } : {}),
+        ...(provenance.sourceContext ? { sourceContext: provenance.sourceContext } : {}),
+    };
+}
 async function rollbackAcceptedSubmission(options, accepted, error) {
-    const { input, turnId, admitted, preparation } = accepted;
+    const { input, turnId, admitted, preparation, submission } = accepted;
     const failure = await compensateStartedPreparation(preparation, error);
-    const status = failure instanceof StoppedBeforeRegistrationError ? 'aborted' : undefined;
+    const outcome = preHostOutcome(submission, failure);
     let revoked = false;
     try {
         await options.failures.project({
             sessionId: input.sessionId,
             turnId,
             turnSequence: admitted.acceptedSequence,
-            eventId: `${turnId}:pre-host-${status ?? 'failed'}`,
-            error: failure,
-            ...(status ? { status } : {}),
+            eventId: `${turnId}:pre-host-${outcome.status ?? 'failed'}`,
+            ...outcome,
+            provenance: { source: submissionProvenance(input).source },
         });
         revoked = await options.repository.revokeAdmission({
             sessionId: input.sessionId,
@@ -515,9 +668,12 @@ async function startAcceptedTurn(options, accepted) {
     try {
         if (submission.stopped)
             throw new StoppedBeforeRegistrationError();
-        if (!isQueueSubmission(input)) {
-            await input.preDelivery?.accept({ mode: 'activated', turnId });
-        }
+        // A synchronous hook is not awaited, so its decision, the stopped check below
+        // and controller.register run in one synchronous step. A stop cannot land
+        // between final admission and this Turn becoming visible to activeTurnId.
+        const accepting = acceptActivatedDelivery(input, turnId);
+        if (accepting)
+            await accepting;
         if (submission.stopped)
             throw new StoppedBeforeRegistrationError();
     }
@@ -526,11 +682,19 @@ async function startAcceptedTurn(options, accepted) {
     }
     let turn;
     try {
-        turn = options.controller.register(admission);
+        // The provenance rides on the registration, not on `admission`: a failure path
+        // projects `admission` on its own and must not see this. A continuation Turn has
+        // no durable user row, so this in-process copy is the only readable record of the
+        // `continuedFromTurnId` it resumed.
+        turn = options.controller.register({ ...admission, provenance: activeProvenance(input) });
     }
     catch (error) {
         const failure = await compensateStartedPreparation(preparation, error);
-        const failed = await options.coordinator.failAdmission({ admission, error: failure });
+        const failed = await options.coordinator.failAdmission({
+            admission,
+            error: failure,
+            provenance: { source: submissionProvenance(input).source },
+        });
         return {
             accepted: true,
             turnId,
@@ -556,7 +720,11 @@ async function startAcceptedTurn(options, accepted) {
     }
     catch (error) {
         const failure = await compensateStartedPreparation(preparation, error);
-        const failed = await options.coordinator.failTurn({ turn, error: failure });
+        const failed = await options.coordinator.failTurn({
+            turn,
+            error: failure,
+            provenance: { source: submissionProvenance(input).source },
+        });
         return {
             accepted: true,
             turnId,
@@ -564,6 +732,12 @@ async function startAcceptedTurn(options, accepted) {
             completion: failed.completion,
         };
     }
+}
+function acceptActivatedDelivery(input, turnId) {
+    if (isQueueSubmission(input))
+        return undefined;
+    const accepting = input.preDelivery?.accept({ mode: 'activated', turnId });
+    return accepting === undefined ? undefined : accepting;
 }
 async function compensateStartedPreparation(preparation, error) {
     if (!preparation)
@@ -630,200 +804,10 @@ async function sessionUnavailable(options, sessionId) {
     }
     return undefined;
 }
-function admissionInput(input, values) {
-    const base = admissionBase(input, values);
-    if (isQueueSubmission(input)) {
-        return {
-            ...base,
-            priority: queueAdmissionPriority(input, values.candidateCreatedAtMs),
-            queueIngress: input.ingress,
-            ...(input.ingress.clientRequestId ? { clientRequestId: input.ingress.clientRequestId } : {}),
-        };
-    }
-    return {
-        ...base,
-        priority: directAdmissionPriority(input, values.candidateCreatedAtMs),
-        ...(input.resume ? { userInputResume: input.resume } : {}),
-        ...(input.clientRequestId ? { clientRequestId: input.clientRequestId } : {}),
-    };
-}
-function admissionBase(input, values) {
-    const foreground = isForegroundTurn(input);
-    return {
-        sessionId: input.sessionId,
-        turnId: values.turnId,
-        busyReason: 'turn',
-        inputDigest: digestTurnInput(input.input, input.clientIntent),
-        inputMetadata: {
-            ...metadata(input.input),
-            source: isQueueSubmission(input) ? input.ingress.provenance.source : input.provenance.source,
-        },
-        candidateCreatedAtMs: values.candidateCreatedAtMs,
-        ...genuineUserAdmission(input),
-        ...(foreground ? { foreground: true } : {}),
-        ...(consumesQueuePause(input, foreground) ? { consumeQueuePause: true } : {}),
-        ...(input.clientIntent ? { clientIntent: input.clientIntent } : {}),
-        ...(values.bypassPriorityFence ? { bypassPriorityFence: true } : {}),
-        ...(values.bypassSessionMutation ? { bypassSessionMutation: true } : {}),
-    };
-}
-function queueAdmissionPriority(input, candidateCreatedAtMs) {
-    if (input.queueSelection === 'exact') {
-        return { kind: 'selected-queue-item', queueClaimId: input.ingress.claimId };
-    }
-    // An exact claim already bypasses queue order, so the yield only has to reach
-    // the two fenced selections.
-    const yielded = input.yieldedQueueItemIds && input.yieldedQueueItemIds.length > 0
-        ? { yieldedQueueItemIds: input.yieldedQueueItemIds }
-        : {};
-    if (input.queueSelection === 'continued-fifo') {
-        return { kind: 'continued-queue-head', queueClaimId: input.ingress.claimId, ...yielded };
-    }
-    return { kind: 'fifo', candidateCreatedAtMs, queueClaimId: input.ingress.claimId, ...yielded };
-}
-function directAdmissionPriority(input, candidateCreatedAtMs) {
-    if (input.admissionPriority)
-        return input.admissionPriority;
-    if (isPausedQueueSend(input.clientIntent))
-        return { kind: 'paused-queue-send' };
-    return { kind: 'fifo', candidateCreatedAtMs };
-}
-function consumesQueuePause(input, foreground) {
-    if (isQueueSubmission(input))
-        return input.queueSelection === 'continued-fifo';
-    return (foreground &&
-        input.clientIntent !== 'retry-continuation' &&
-        input.clientIntent !== 'cloud-handoff');
-}
-function isForegroundTurn(input) {
-    if (!isQueueSubmission(input)) {
-        if (input.executionMode === 'continuation')
-            return true;
-        if (input.resume)
-            return false;
-        if (isPausedQueueSend(input.clientIntent))
-            return true;
-    }
-    const source = submissionProvenance(input).source;
-    return source === 'conversation-mutation' || isUserAuthoredSource(source);
-}
-function isPausedQueueSend(clientIntent) {
-    return clientIntent === 'paused-queue-keep' || clientIntent === 'paused-queue-clear';
-}
-function genuineUserAdmission(input) {
-    return isGenuineUserMessage(input) ? { genuineUserMessage: true } : {};
-}
-function isGenuineUserMessage(input) {
-    if (input.genuineUserQueryText.length > 0)
-        return true;
-    if (!input.input.attachments?.length)
-        return false;
-    const source = isQueueSubmission(input)
-        ? input.ingress.provenance.source
-        : input.provenance.source;
-    return isUserAuthoredSource(source);
-}
-function compactionAdmission(input, turnId, candidateCreatedAtMs) {
-    return {
-        sessionId: input.sessionId,
-        turnId,
-        busyReason: 'compaction',
-        inputDigest: digestTurnInput({
-            text: input.reason ?? '',
-            origin: input.customInstructions ?? '',
-        }),
-        inputMetadata: { attachmentCount: 0, hasContent: Boolean(input.reason) },
-        candidateCreatedAtMs,
-        priority: { kind: 'fifo', candidateCreatedAtMs },
-    };
-}
-function compactionInput(lease, input) {
-    return {
-        lease,
-        ...(input.reason ? { reason: input.reason } : {}),
-        ...(input.customInstructions ? { customInstructions: input.customInstructions } : {}),
-    };
-}
-function hostRequest(input) {
-    const common = commonHostRequest(input);
-    if (isQueueSubmission(input)) {
-        const userMessageId = queueUserMessageId(input);
-        return {
-            ...common,
-            provenance: input.ingress.provenance,
-            queueItemIds: [input.ingress.itemId],
-            ...(input.ingress.clientRequestId ? { clientRequestId: input.ingress.clientRequestId } : {}),
-            ...(userMessageId ? { userMessageId } : {}),
-        };
-    }
-    return {
-        ...common,
-        provenance: input.provenance,
-        ...(input.clientRequestId ? { clientRequestId: input.clientRequestId } : {}),
-        ...(input.userMessageId ? { userMessageId: input.userMessageId } : {}),
-        ...(input.executionMode ? { executionMode: input.executionMode } : {}),
-    };
-}
-function commonHostRequest(input) {
-    return {
-        input: input.input,
-        ...(!isQueueSubmission(input) && input.outputContract
-            ? { outputContract: input.outputContract }
-            : {}),
-        ...(!isQueueSubmission(input) && input.executionDeadlineAtMs !== undefined
-            ? { executionDeadlineAtMs: input.executionDeadlineAtMs }
-            : {}),
-        ...(input.immediateSendBatch
-            ? {
-                immediateSendBatch: {
-                    id: input.immediateSendBatch.id,
-                    members: input.immediateSendBatch.members.map((member) => ({
-                        input: {
-                            text: member.message.content,
-                            attachments: member.message.attachments,
-                            ...(member.message.quotedMessage
-                                ? { quotedMessage: member.message.quotedMessage }
-                                : {}),
-                        },
-                        genuineUserQueryText: member.message.displayContent ?? member.message.content,
-                        userMessageId: member.userMessageId,
-                        messageKey: member.messageKey,
-                        createdAt: member.createdAt,
-                        provenance: member.provenance,
-                    })),
-                },
-            }
-            : {}),
-        genuineUserQueryText: input.genuineUserQueryText,
-        ...(input.inputSafetyDecision ? { inputSafetyDecision: input.inputSafetyDecision } : {}),
-        ...(input.requiresInputReview ? { requiresInputReview: true } : {}),
-        ...(input.clientIntent ? { clientIntent: input.clientIntent } : {}),
-    };
-}
-function queueUserMessageId(input) {
-    if (input.userMessageId &&
-        input.ingress.userMessageId &&
-        input.userMessageId !== input.ingress.userMessageId) {
-        throw new Error('Queue user message identity changed before AgentHost execution');
-    }
-    return input.userMessageId ?? input.ingress.userMessageId;
-}
-function isQueueSubmission(input) {
-    return 'ingress' in input;
-}
-function submissionProvenance(input) {
-    return isQueueSubmission(input) ? input.ingress.provenance : input.provenance;
-}
 function rejection(input) {
     if (input.status === 'duplicate') {
         return { accepted: false, reason: 'duplicate', turnId: input.turnId };
     }
     return { accepted: false, reason: input.reason };
-}
-function metadata(input) {
-    return {
-        attachmentCount: input.attachments?.length ?? 0,
-        hasContent: input.text.length > 0,
-    };
 }
 //# sourceMappingURL=turn-execution.service.js.map

@@ -144,7 +144,9 @@ export function collectEmbeddedBrowserResourceSnapshot(args) {
             ...args.counters,
             balance: args.counters.created - args.counters.destroyed,
             logicalTabBalance: args.counters.created - args.counters.destroyed,
-            webContentsBalance: args.counters.created - args.counters.webContentsDestroyed,
+            webContentsBalance: args.counters.created +
+                (args.counters.guestRebuilt ?? 0) -
+                args.counters.webContentsDestroyed,
         },
         manager: {
             trackedTabCount: args.tabs.length,
@@ -195,6 +197,9 @@ export class EmbeddedBrowserResourceDiagnostics {
     }
     onWebContentsDestroyed() {
         this.counters.webContentsDestroyed += 1;
+    }
+    onGuestRebuilt() {
+        this.counters.guestRebuilt = (this.counters.guestRebuilt ?? 0) + 1;
     }
     onRenderProcessGone() {
         this.counters.renderProcessGone += 1;

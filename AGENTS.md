@@ -5,7 +5,6 @@ This repository is the reviewed public projection of an internal monorepo, not a
 ## Layout
 
 - `packages/` — first-party workspace packages. `packages/agent-modules/*` is a second level of packages, not a package itself.
-- `apps/` — first-party applications. `apps/electron` is the desktop client (restored from the publicly distributed build; see `docs/desktop-client.md`). It is installed standalone (`pnpm install --ignore-workspace` inside the directory), is not a workspace member, and is not part of `packageRoots`.
 - `third_party/` — vendored upstream packages (`pi-mono`, `sandbox-runtime`) with their own licenses. Their test suites are not part of this distribution's verification.
 - `release/` — machine-read release contracts. `extraction.json` pins the source baseline and package scope, `public-source.json` is the file inventory, `dependency-licenses.json` records declared dependency licenses. Build, type-check, test resolution, and source checks all read from here.
 - `docs/` — human-readable documentation and supporting media.
@@ -31,6 +30,20 @@ Name new branches by the purpose of the change: `feat/<short-description>` for f
 
 Never merge internal Git history or cherry-pick internal commits into this repository. Follow `docs/source-sync.md`, keep unreviewed candidates outside the repository, and apply reviewed files individually. Advance `release/extraction.json`'s `sourceRevision` only after reviewing all differences for the selected source revision.
 
+## Update check and release flow
+
+The periodic update check covers both tracks, and neither is released until the packaged client has run a real task on the remote Windows 10 host.
+
+The desktop version follows the official download page and must never run ahead of it: restore a client only for a version the page publishes, and never bump `apps/electron/package.json` to a version the page does not offer. When the page's version equals the repository version but the tree still carries a restore of an older installer, restore the official installer for that version so content and version agree. Upstream commits are part of the same check: port any `upstream/main` commit not yet in `main` in the same run rather than deferring it.
+
+1. **Check both tracks.** Read `apps/electron/package.json` for the desktop version, compare it with the public download page (`https://code.minimax.io/about`, strict `MiniMax%20Code-(\d+\.\d+\.\d+)` — a loose pattern swallows the `20` in `%20`), then `git fetch upstream` and compare `main` with `upstream/main`. A new client build and new upstream commits are independent: either one is work.
+2. **Port upstream by file, not by history.** This projection and `upstream/main` share no commit ancestry (`git merge-base` is empty and `git merge` refuses), so apply the trees path by path and regenerate the generated files. Before replacing a whole directory, compare our copy against the upstream release tag the baseline came from, and keep this distribution's own material (`test:prc`, the `publishedClientExceptions` mechanism, the desktop client tree). Never move `release/extraction.json`'s `sourceRevision`: it pins the internal baseline, not the public upstream.
+3. **Verify locally.** `pnpm verify --profile windows` on a clean tracked tree, plus the packaging check below for a client restore.
+4. **Run it on the remote host before releasing.** Deploy the packaged build to the Windows 10 host over `winrdp` and drive one simple end-to-end task through the UI. Compile success and byte-identical output do not accept a build on their own; the run has to produce a real answer.
+5. **Release through Actions.** Only after step 4 passes, push the version tag (`desktop-v<version>` for the client) and let the workflow package and publish. A local artifact is not a release.
+
+For a client restore, the packaging layout must match the shipped overlay file by file (`resources/app.asar.unpacked`), because a module the build unpacks differently fails at runtime with `Cannot find module` while every compile-time check stays green.
+
 ## Single sources of truth
 
 | Concern | Declared in | Consumed by |
@@ -39,16 +52,14 @@ Never merge internal Git history or cherry-pick internal commits into this repos
 | Package export → source file | each package's `exports` via `scripts/lib/package-exports.mjs` | `tsconfig.standalone.json`, `vitest.oss.config.mjs` |
 | Vitest files per gate | `test/vitest-suites.json` | `vitest.oss.config.mjs`, `scripts/run-vitest-suite.mjs` |
 | Retired source paths | `scripts/lib/retired-sources.mjs` | `check:source` (must not exist), `check:standalone` (must not be bundled) |
-| Published-client string exceptions | `scripts/lib/published-client-exceptions.mjs` | `check:source` (internal-reference pattern) |
 | Verification pipeline | `scripts/verify.mjs` | GitHub CI, `pnpm verify` |
 | Documentation-only classification | `scripts/ci-changes.mjs` | source verification, release audit |
 | Source archive validation/extraction | `scripts/lib/source-archive.mjs` | source export, candidate validation |
+| Desktop update channel and release notes | `apps/electron/main/modules/updater/release-channel.json`, `apps/electron/CHANGELOG.md` | desktop update check, `scripts/desktop-release-notes.mjs`, `desktop-release.yml` |
 
 ## Common changes
 
 Adding a workspace package: add it to `pnpm-workspace.yaml` and to `packageRoots` in `release/extraction.json`, then run `pnpm gen:tsconfig` and `node scripts/source-inventory.mjs --write`.
-
-Changing the desktop client: build and verify it inside `apps/electron` (`pnpm build`, `pnpm package`); its files are inventoried like any other published file, and any new internal-reference string it carries must be reviewed and, when it comes from the shipped build, declared in `scripts/lib/published-client-exceptions.mjs`.
 
 Changing package exports: run `pnpm gen:tsconfig` after adding or changing an export subpath.
 
@@ -60,7 +71,9 @@ Adding a verification gate: add a step to `scripts/verify.mjs`, with `platforms`
 
 `pnpm verify` runs the same gates as CI in the same order; `pnpm verify --list` shows which apply on the current platform. Run it before opening a pull request. Individual gates such as `pnpm typecheck`, `pnpm build`, and `pnpm test:byok` remain available for iteration.
 
-The full profile is the local default. `platform` omits only duplicate type checking. Use `pnpm verify --profile docs` only when every changed path qualifies under `scripts/ci-changes.mjs`; it runs source inventory, generated-path, source-export, and release-tool checks. `AGENTS.md`, bundled runtime prompts, and `release/` changes do not qualify for that profile. `archive` skips Git export for source archives; the candidate workflow authenticates the archive before invoking it. Keep profile selection in the shared verifier.
+The full profile is the local default; on Windows use
+`pnpm verify --profile windows`, because the capability suite assumes POSIX paths
+and signals (CI's Windows job runs the same focused contract). `platform` omits only duplicate type checking. Use `pnpm verify --profile docs` only when every changed path qualifies under `scripts/ci-changes.mjs`; it runs source inventory, generated-path, source-export, and release-tool checks. `AGENTS.md`, bundled runtime prompts, and `release/` changes do not qualify for that profile. `archive` skips Git export for source archives; the candidate workflow authenticates the archive before invoking it. Keep profile selection in the shared verifier.
 
 Source export reads committed `HEAD` and rejects uncommitted tracked changes. During editing, run the relevant individual gates; run the complete applicable profile on the reviewed commit with a clean tracked working tree before opening a PR. Report the checks actually run and any blocked or untested boundaries. Offline tests do not establish live-service or cross-platform acceptance.
 

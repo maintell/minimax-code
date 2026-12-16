@@ -1,5 +1,7 @@
 import { matchesMcpServerRuntimeName } from './mcp-runtime-name.js';
-import { getContentRulesForTool, hasWholeToolRule, isBypassMode, isInteractiveTool, } from './context.js';
+import { hasWholeToolRule, isBypassMode, isInteractiveTool, } from './context.js';
+import { extractToolInputContent, matchesContentAskRule } from './content-ask-rule.js';
+import { decideMcpAllow, findMcpSubjectRule } from './mcp-rule-subject.js';
 /**
  * Production policy reducer used when Core owns the final decision. Existing
  * tool checkers keep their local ToolCheckResult interface; this reducer owns
@@ -7,7 +9,10 @@ import { getContentRulesForTool, hasWholeToolRule, isBypassMode, isInteractiveTo
  */
 export function reducePermissionDecision(input) {
     const { toolName, context, checkerResult } = input;
-    const denyRule = hasWholeToolRule(context, toolName, 'deny') ?? findMcpServerRule(toolName, context, 'deny');
+    const subject = input.mcpRuleSubject;
+    const denyRule = hasWholeToolRule(context, toolName, 'deny') ??
+        findMcpServerRule(toolName, context, 'deny') ??
+        findMcpSubjectRule(subject, context, 'deny');
     if (denyRule)
         return { behavior: 'deny', reason: { type: 'rule', rule: denyRule } };
     // A tool/content checker deny is an explicit deny for this invocation. It
@@ -28,7 +33,7 @@ export function reducePermissionDecision(input) {
             rewrittenInput: checkerResult?.rewrittenInput,
         };
     }
-    const mcpAskRule = findMcpServerRule(toolName, context, 'ask');
+    const mcpAskRule = findMcpServerRule(toolName, context, 'ask') ?? findMcpSubjectRule(subject, context, 'ask');
     if (mcpAskRule) {
         return {
             behavior: 'ask',
@@ -36,10 +41,13 @@ export function reducePermissionDecision(input) {
             ruleContents: resolveRuleContents(toolName, input.input),
         };
     }
-    if (input.checkerError) {
+    if (input.checkerError !== undefined) {
         return {
             behavior: 'ask',
-            reason: { type: 'safetyCheck', description: `Tool checker error: ${input.checkerError}` },
+            reason: {
+                type: 'safetyCheck',
+                description: `Tool checker error: ${input.checkerError || 'Unknown tool permission checker failure'}`,
+            },
             ruleContents: resolveRuleContents(toolName, input.input),
         };
     }
@@ -63,6 +71,7 @@ export function reducePermissionDecision(input) {
             ruleMatchers: resolveRuleMatchers(checkerResult),
             candidateScopes: resolveCandidateScopes(checkerResult),
             bypassImmune: true,
+            rewrittenInput: checkerResult.rewrittenInput,
             skipAutoClassifier: checkerResult.skipAutoClassifier,
         };
     }
@@ -95,13 +104,11 @@ export function reducePermissionDecision(input) {
             rewrittenInput: checkerResult?.rewrittenInput,
         };
     }
-    const allowRule = hasWholeToolRule(context, toolName, 'allow') ?? findMcpServerRule(toolName, context, 'allow');
-    if (allowRule) {
-        return {
-            behavior: 'allow',
-            reason: { type: 'rule', rule: allowRule },
-            rewrittenInput: checkerResult?.rewrittenInput,
-        };
+    const subjectAllow = decideMcpAllow(subject, context, (scope) => hasWholeToolRule(scope, toolName, 'allow') ?? findMcpServerRule(toolName, scope, 'allow'));
+    if (subjectAllow) {
+        return subjectAllow.behavior === 'allow'
+            ? { ...subjectAllow, rewrittenInput: checkerResult?.rewrittenInput }
+            : { ...subjectAllow, ruleContents: resolveRuleContents(toolName, input.input) };
     }
     if (checkerResult?.behavior === 'allow') {
         return {
@@ -157,29 +164,6 @@ function findMcpServerRule(toolName, context, behavior) {
     return context.rules.find((rule) => rule.ruleBehavior === behavior &&
         !rule.ruleValue.ruleContent &&
         matchesMcpServerRuntimeName(toolName, rule.ruleValue.toolName));
-}
-function matchesContentAskRule(toolName, input, context) {
-    const inputContent = extractToolInputContent(toolName, input);
-    if (!inputContent)
-        return undefined;
-    return getContentRulesForTool(context, toolName, 'ask').find((rule) => {
-        const ruleContent = rule.ruleValue.ruleContent;
-        return Boolean(ruleContent && inputContent.includes(ruleContent));
-    });
-}
-function extractToolInputContent(toolName, input) {
-    if (toolName === 'bash')
-        return typeof input.command === 'string' ? input.command : undefined;
-    if (['edit', 'write', 'read', 'glob'].includes(toolName)) {
-        if (typeof input.filePath === 'string')
-            return input.filePath;
-        if (typeof input.path === 'string')
-            return input.path;
-        return typeof input.pattern === 'string' ? input.pattern : undefined;
-    }
-    if (typeof input.command === 'string')
-        return input.command;
-    return typeof input.url === 'string' ? input.url : undefined;
 }
 function resolveRuleContents(toolName, input, checkerResult) {
     if (checkerResult?.ruleContents?.length)

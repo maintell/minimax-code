@@ -40,7 +40,6 @@ export class InMemoryCloudGatewayClient {
         }
         return this.picker(req);
     }
-    /** Reset the recorded request log. */
     clear() {
         this.requests.length = 0;
     }

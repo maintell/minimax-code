@@ -302,7 +302,6 @@ export const grepHandler = async (argv, ctx) => {
             files.push({ abs, display: p });
         }
     }
-    // Decide filename prefix.
     let showPrefix;
     if (opts.filenamePrefix === 'force')
         showPrefix = true;

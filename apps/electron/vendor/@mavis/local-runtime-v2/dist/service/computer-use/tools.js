@@ -1,640 +1,742 @@
-import { defineRuntimeTool, } from '@mavis/agent-core/tools';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { attachProgrammaticErrorData, defineRuntimeTool, repairRuntimeToolInput, withProgrammaticResult, } from '@mavis/agent-core/tools';
 import { Type } from '@sinclair/typebox';
-import { computerUseToolResult } from './client.js';
-import { isComputerUseEnabled, registerComputerUseAbortController } from './state.js';
-const ACTIONS = [
-    [
-        'computer_app_list',
-        'Find running or installed desktop applications. For a specific app pass name; matching installed-but-not-running apps include their bundle_id so you can call computer_app_launch directly. An unfiltered summary may list only running apps. Prefer the returned bundle_id for an unambiguous launch.',
-        'app_list',
-        {
-            name: {
-                type: 'string',
-                description: 'Case-insensitive app name or bundle ID substring. If a localized name has no matches, try the English application name. Omit or use empty string for the default inventory.',
-            },
-        },
-    ],
-    [
-        'computer_window_list',
-        'List exact native windows owned by one running application process. Select a specific window_ref from this fresh result; on_current_space describes Space membership and is_on_screen is not a reliable frontmost/visibility signal.',
-        'window_list',
-        { pid: { type: 'integer', minimum: 1 } },
-    ],
-    [
-        'computer_display_list',
-        'Read the current connected displays, including primary/internal flags, logical desktop bounds, work areas, scale factors and current cursor coordinates/display_id. Cursor coordinates also use electron_dip, not screenshot pixels. Resolution does not establish display position. Only combine these bounds with native window coordinates when matches_native_window_coordinates is true; screenshot pixels are a different space.',
-        'display_list',
-        {},
-    ],
-    [
-        'computer_window_set_frame',
-        'Move or resize one exact window using desktop coordinates from computer_window_list, not screenshot pixels. For moving between displays first read computer_display_list and use a compatible destination work_area. For a move, OMIT width and height: the host preserves the current window dimensions. Provide dimensions only when the user requests resizing. Native geometry readback reports the effect; refresh window_list and app_state afterward. This does not imply that desktop screenshots can capture secondary displays.',
-        'window_set_frame',
-        {
-            pid: { type: 'integer', minimum: 1 },
-            window_ref: { type: 'string' },
-            x: { type: 'number' },
-            y: { type: 'number' },
-            width: {
-                type: 'number',
-                minimum: 1,
-                description: 'Optional resize width; omit to preserve the current width.',
-            },
-            height: {
-                type: 'number',
-                minimum: 1,
-                description: 'Optional resize height; omit to preserve the current height.',
-            },
-        },
-    ],
-    [
-        'computer_desktop_state',
-        'Inspect the primary display and return its screenshot. Use this for system launcher recovery when no actionable application window exists; this facade intentionally pins desktop capture to the CUA driver primary display on multi-display systems.',
-        'desktop_state',
-        {},
-    ],
-    [
-        'computer_app_launch',
-        'Launch a desktop application in the background. Prefer bundle_id from computer_app_list; launch does not foreground an existing window, so use an exact window_ref and supported background actions for interaction. Before foreground recovery, tell the user which app will take focus and why; then proceed without extra confirmation unless the user requires background-only.',
-        'app_launch',
-        {
-            name: { type: 'string' },
-            bundle_id: { type: 'string' },
-            launch_path: {
-                type: 'string',
-                description: 'Windows only: copy the exact launch_path from computer_app_list for a registered desktop application. Do not invent an executable path. For packaged apps prefer their observed AUMID in bundle_id. Omit on macOS.',
-            },
-            urls: {
-                type: 'array',
-                items: { type: 'string' },
-                description: 'On macOS, open the requested document or URL in this application, including when it has no document window; for a local document use its file:// URL and inspect the returned window. On Windows the native urls route uses the system URL handler and does not guarantee the specified application: use that application’s observed Open dialog for a document instead.',
-            },
-        },
-    ],
-    [
-        'computer_app_activate',
-        'Persistently activate a running app during window recovery after telling the user that foreground recovery is needed, unless the user requires background-only. This steals foreground and leaves it there. Use pid from app_list/launch; optionally pass a fresh window_ref to activate one exact existing window. After activation, list windows and read state: activation alone does not prove a closed window reopened. Do not use Cmd+Tab as a substitute.',
-        'app_activate',
-        { pid: { type: 'integer', minimum: 1 }, window_ref: { type: 'string' } },
-    ],
-    [
-        'computer_app_state',
-        'Inspect one exact application window and return its AX/UIA state plus screenshot. For a known target such as Search, pass query to return matching semantic nodes and their exact tokens without reading a large unrelated tree. Use only a fresh exact window_ref; if the result is degraded, follow its recovery guidance and do not substitute another same-process window.',
-        'app_state',
-        {
-            pid: { type: 'integer' },
-            window_ref: { type: 'string' },
-            include_screenshot: {
-                type: 'boolean',
-                description: 'Default false: AX state is sufficient for semantic controls. Set true when you need visual inspection or screenshot coordinates. This captures the exact window; separately rendered menus or popups may be absent. Use desktop_state or inspect the popup window itself to verify those surfaces.',
-            },
-            max_elements: {
-                type: 'integer',
-                minimum: 1,
-                description: 'Normally OMIT: native default is designed for ordinary observations. This counts visited nodes, not returned elements. Use to widen an explicitly truncated tree; lowering it may hide visible controls. Do not infer absence from truncation.',
-            },
-            max_depth: {
-                type: 'integer',
-                minimum: 1,
-                description: 'Normally OMIT, including with query. Lowering the native tree depth can hide nested visible controls; only change it for a demonstrated observation need.',
-            },
-            query: {
-                type: 'string',
-                description: 'Optional case-insensitive semantic text filter for the target control; use the displayed UI language. Omit to inspect the full window. For unnamed window buttons, inspect with include_screenshot:true and match the Window-level AXButton controls summary to the screenshot instead of repeatedly querying Close.',
-            },
-        },
-    ],
-    [
-        'computer_click',
-        'Click using either a full element_token from the latest state or x/y from that exact window screenshot. These target modes are mutually exclusive: set unused target fields to null or omit them; mixed targets are rejected before input. Background delivery is the default; if background is unsupported, tell the user you will work in the foreground BEFORE retrying with foreground delivery, without asking for additional confirmation. Respect an explicit background-only constraint and verify prior effects before retrying. Prefer a supported semantic action from the observed element and verify the resulting UI.',
-        'click',
-        {
-            scope: {
-                type: 'string',
-                enum: ['window', 'desktop'],
-                description: 'Default window. desktop targets the primary display for visible desktop interaction or recovery from verified window-input no-ops. Omit pid, window_ref and element_token. Inspect computer_desktop_state first and establish the intended foreground control before desktop keys or typing.',
-            },
-            pid: { type: 'integer' },
-            window_ref: { type: 'string' },
-            x: {
-                type: 'number',
-                description: 'X in pixels of the original latest screenshot, relative to that exact window (or primary desktop for desktop scope). Use the reported screenshot dimensions; do not use logical display points or absolute AX frame coordinates.',
-            },
-            y: {
-                type: 'number',
-                description: 'Y in pixels of the original latest screenshot, using the same coordinate space as x.',
-            },
-            element_token: {
-                type: 'string',
-                description: 'Copy the full opaque element_token from the latest state. Never use a numeric display index or invent a token. Omit this field for coordinate targeting.',
-            },
-            action: {
-                type: 'string',
-                enum: ['auto', 'press', 'show_menu', 'pick', 'confirm', 'cancel', 'open'],
-                description: 'Use auto for ordinary element or coordinate clicks (equivalent to omitting action). Other values explicitly select a macOS AX action matching an action advertised by the observed element (AXConfirm/confirm -> confirm; AXShowMenu/showmenu -> show_menu; AXPress/press -> press). Only non-auto actions require element_token, left button and a single click. Use auto or omit action for coordinate clicks or double clicks. This does not synthesize a keyboard shortcut or guarantee an application effect; inspect fresh state afterward.',
-            },
-            button: { type: 'string' },
-            click_count: { type: 'integer' },
-            delivery_mode: { type: 'string', enum: ['background', 'foreground'] },
-        },
-    ],
-    [
-        'computer_drag',
-        'Drag within an exact application window using coordinates from its fresh screenshot. Official CUA 0.22.1 on macOS supports foreground drag only: tell the user which app will take mouse/keyboard control BEFORE the first call, then explicitly use delivery_mode:"foreground"; do not probe the known-unsupported background route. On Windows prefer supported background delivery. Respect an explicit background-only constraint and verify effects before retrying.',
-        'drag',
-        {
-            pid: { type: 'integer' },
-            window_ref: { type: 'string' },
-            from_x: { type: 'number' },
-            from_y: { type: 'number' },
-            to_x: { type: 'number' },
-            to_y: { type: 'number' },
-            delivery_mode: { type: 'string', enum: ['background', 'foreground'] },
-        },
-    ],
-    [
-        'computer_type',
-        'Type UTF-8 text into an exact field. In rich-text editors, a multi-line string may not create paragraph breaks: use separate text and Return operations, verifying the resulting blocks. A type_text_incomplete count is not a proven prefix boundary; inspect actual content before recovery. Background delivery is the default; if background is unsupported, tell the user you will work in the foreground BEFORE retrying with foreground delivery, without asking for additional confirmation. Respect an explicit background-only constraint and verify prior effects before retrying. Never replace this with shell or AppleScript GUI automation.',
-        'type',
-        {
-            scope: {
-                type: 'string',
-                enum: ['window', 'desktop'],
-                description: 'Default window. desktop targets the primary display for visible desktop interaction or recovery from verified window-input no-ops. Omit pid, window_ref and element_token. Inspect computer_desktop_state first and establish the intended foreground control before desktop keys or typing.',
-            },
-            pid: { type: 'integer' },
-            window_ref: { type: 'string' },
-            text: { type: 'string' },
-            element_token: {
-                type: 'string',
-                description: 'Copy the full opaque element_token from the latest state. Never use a numeric display index or invent a token. Omit this field for coordinate targeting.',
-            },
-            x: {
-                type: 'number',
-                description: 'Optional with y and without element_token: locate the editable control using pixels from the latest exact window screenshot. This performs a real click before typing and can move the caret or collapse a selection. After establishing and verifying focus, omit x/y for continued typing or replacement of the current selection; do not repeatedly click old coordinates. Verify the resulting text and selection.',
-            },
-            y: {
-                type: 'number',
-                description: 'Screenshot-pixel Y paired with x. Use numbers, not strings.',
-            },
-            delivery_mode: { type: 'string', enum: ['background', 'foreground'] },
-        },
-    ],
-    [
-        'computer_set_value',
-        'Set the native value of an accessible control in an exact window. A visible value change does not prove the application input handler ran; verify dependent UI such as search results. If it does not update, select the existing text and use computer_type instead of repeating set_value. This is an accessibility-only operation; native set_value has no delivery_mode or foreground fallback. If it cannot change this control, inspect fresh state and use computer_type with an explicitly supported delivery mode.',
-        'set_value',
-        {
-            pid: { type: 'integer' },
-            window_ref: { type: 'string' },
-            value: { type: 'string' },
-            element_token: {
-                type: 'string',
-                description: 'Copy the full opaque element_token from the latest state. Never use a numeric display index or invent a token. Omit this field for coordinate targeting.',
-            },
-        },
-    ],
-    [
-        'computer_select_text',
-        'Select all text in the observed editable field. Use its fresh element_token for background delivery. Before foreground recovery, tell the user which app will take focus and why; then proceed without extra confirmation unless the user requires background-only. If an authorized foreground modifier shortcut is refused, do not retry the same token: inspect the exact window with include_screenshot:true, then use this tool with delivery_mode:"foreground" and x/y inside that field in the original screenshot, omitting element_token. This coordinate route clicks the field before selecting; verify selection or replacement from fresh state.',
-        'select_text',
-        {
-            pid: { type: 'integer' },
-            window_ref: { type: 'string' },
-            element_token: {
-                type: 'string',
-                description: 'Copy the full opaque element_token from the latest state. Never use a numeric display index or invent a token. Omit this field for coordinate targeting.',
-            },
-            x: {
-                type: 'number',
-                description: 'Foreground only; ignored in background mode. Optional with y: focus this control before the shortcut. Use pixels from the latest exact window screenshot. Use coordinates only when a new focus click is intended; omit x/y to preserve the current caret or selection.',
-            },
-            y: {
-                type: 'number',
-                description: 'Screenshot-pixel Y of the same observed control; supply with x.',
-            },
-            delivery_mode: { type: 'string', enum: ['background', 'foreground'] },
-        },
-    ],
-    [
-        'computer_key',
-        'Press a key or keyboard shortcut in an exact window. Background delivery is the default; if background is unsupported, tell the user you will work in the foreground BEFORE retrying with foreground delivery, without asking for additional confirmation. Respect an explicit background-only constraint and verify prior effects before retrying. Do not use shell/AppleScript as a fallback.',
-        'key',
-        {
-            scope: {
-                type: 'string',
-                enum: ['window', 'desktop'],
-                description: 'Default window. desktop targets the primary display for visible desktop interaction or recovery from verified window-input no-ops. Omit pid, window_ref and element_token. Inspect computer_desktop_state first and establish the intended foreground control before desktop keys or typing.',
-            },
-            pid: { type: 'integer' },
-            window_ref: { type: 'string' },
-            element_token: {
-                type: 'string',
-                minLength: 1,
-                description: 'For an element-targeted key, copy the full element_token from the latest state. For foreground coordinate targeting, omit element_token or set it to null and supply x/y instead; these are alternative target modes. Also omit it for a window-level shortcut or desktop scope. Do not use a numeric display index.',
-            },
-            key: {
-                type: 'string',
-                description: 'One base key only, for example f, Return, or Escape. Put modifiers in the separate modifiers array: Cmd+F is key:"f", modifiers:["cmd"]. Do not pass cmd+f as the key name.',
-            },
-            modifiers: {
-                type: 'array',
-                items: { type: 'string', enum: ['cmd', 'win', 'shift', 'option', 'alt', 'ctrl', 'fn'] },
-                description: 'Use canonical driver names: cmd (macOS), win (Windows/Meta), shift, option/alt, ctrl, or fn. Win is not Ctrl.',
-            },
-            x: {
-                type: 'number',
-                description: 'Foreground only; ignored in background mode. Optional with y: focus this control before the shortcut. Use pixels from the latest exact window screenshot. Use coordinates only when a new focus click is intended; omit x/y to preserve the current caret or selection.',
-            },
-            y: {
-                type: 'number',
-                description: 'Screenshot-pixel Y of the same observed control; supply with x.',
-            },
-            delivery_mode: { type: 'string', enum: ['background', 'foreground'] },
-        },
-    ],
-    [
-        'computer_scroll',
-        'Scroll an exact application window or element. Background delivery is the default; if background is unsupported, tell the user you will work in the foreground BEFORE retrying with foreground delivery, without asking for additional confirmation. Respect an explicit background-only constraint and verify prior effects before retrying.',
-        'scroll',
-        {
-            pid: { type: 'integer' },
-            window_ref: { type: 'string' },
-            direction: { type: 'string', enum: ['up', 'down', 'left', 'right'] },
-            by: {
-                type: 'string',
-                enum: ['line', 'page'],
-                description: 'Scroll granularity; default line.',
-            },
-            amount: {
-                type: 'integer',
-                minimum: 1,
-                maximum: 50,
-                description: 'Count of wheel notches or key repetitions, NOT pixels. Default 3. Start with 1-3 and inspect the result.',
-            },
-            x: {
-                type: 'number',
-                description: 'With y, use a point inside the visible scroll region in the latest exact window screenshot. Omit element_token for this route. Use it when an element center is outside the viewport; do not change to foreground merely to reuse an out-of-bounds center.',
-            },
-            y: { type: 'number', description: 'Window screenshot pixel Y; supply with x.' },
-            element_token: {
-                type: 'string',
-                description: 'Copy the full opaque element_token from the latest state. Never use a numeric display index or invent a token. Omit this field for coordinate targeting.',
-            },
-            delivery_mode: { type: 'string', enum: ['background', 'foreground'] },
-        },
-    ],
-    [
-        'computer_secondary_action',
-        'Invoke a native menu command by its complete observed path, for example ["File", "Save"], on an exact window. This operation manages foreground activation internally and requires a user-visible foreground notice before invocation, even if it restores the prior app afterward; respect an explicit background-only constraint. On an unverified-focus error, stop and inspect the actual desktop; do not retry with delivery_mode or another element token.',
-        'secondary_action',
-        {
-            pid: { type: 'integer' },
-            window_ref: { type: 'string' },
-            action: { type: 'string', enum: ['show_menu'] },
-            path: { type: 'array', items: { type: 'string' } },
-        },
-    ],
-    [
-        'computer_verify_state',
-        'Verify a bounded expected state after an action. Derive predicates from the original user request, not merely your action arguments or observed output. Match the complete requested text including whitespace and non-ASCII characters. Satisfied predicates alone do not prove the whole task is complete.',
-        'verify_state',
-        {
-            pid: { type: 'integer' },
-            window_ref: { type: 'string' },
-            expect: {
-                type: 'array',
-                minItems: 1,
-                maxItems: 8,
-                description: 'One to eight predicates combined with AND. Use one assertion per item: window.exists, window.bounds, or element.selector plus exactly one of exists/value_equals/enabled/selected. Put multiple assertions in separate items; never add unrelated placeholder conditions. Example: [{element:{selector:{role:"AXTextArea"},value_equals:"expected text"}}]. Use an observed role/label; multiple matching elements return unknown. selected is the control selection state, not a text selection range.',
-                items: {
-                    anyOf: [
-                        {
-                            type: 'object',
-                            additionalProperties: false,
-                            required: ['window'],
-                            properties: {
-                                window: {
-                                    type: 'object',
-                                    additionalProperties: false,
-                                    required: ['exists'],
-                                    properties: {
-                                        exists: {
-                                            type: 'boolean',
-                                        },
-                                    },
-                                },
-                            },
-                        },
-                        {
-                            type: 'object',
-                            additionalProperties: false,
-                            required: ['window'],
-                            properties: {
-                                window: {
-                                    type: 'object',
-                                    additionalProperties: false,
-                                    required: ['bounds'],
-                                    properties: {
-                                        bounds: {
-                                            type: 'object',
-                                            additionalProperties: false,
-                                            required: ['x', 'y', 'width', 'height'],
-                                            properties: {
-                                                x: {
-                                                    type: 'number',
-                                                },
-                                                y: {
-                                                    type: 'number',
-                                                },
-                                                width: {
-                                                    type: 'number',
-                                                },
-                                                height: {
-                                                    type: 'number',
-                                                },
-                                                tolerance_px: {
-                                                    type: 'number',
-                                                    minimum: 0,
-                                                    maximum: 100,
-                                                },
-                                            },
-                                        },
-                                    },
-                                },
-                            },
-                        },
-                        {
-                            type: 'object',
-                            additionalProperties: false,
-                            required: ['element'],
-                            properties: {
-                                element: {
-                                    type: 'object',
-                                    additionalProperties: false,
-                                    required: ['selector', 'exists'],
-                                    properties: {
-                                        selector: {
-                                            type: 'object',
-                                            additionalProperties: false,
-                                            properties: {
-                                                role: {
-                                                    type: 'string',
-                                                    minLength: 1,
-                                                },
-                                                label_contains: {
-                                                    type: 'string',
-                                                    minLength: 1,
-                                                },
-                                            },
-                                        },
-                                        exists: {
-                                            type: 'boolean',
-                                            enum: [true],
-                                        },
-                                    },
-                                },
-                            },
-                        },
-                        {
-                            type: 'object',
-                            additionalProperties: false,
-                            required: ['element'],
-                            properties: {
-                                element: {
-                                    type: 'object',
-                                    additionalProperties: false,
-                                    required: ['selector', 'value_equals'],
-                                    properties: {
-                                        selector: {
-                                            type: 'object',
-                                            additionalProperties: false,
-                                            properties: {
-                                                role: {
-                                                    type: 'string',
-                                                    minLength: 1,
-                                                },
-                                                label_contains: {
-                                                    type: 'string',
-                                                    minLength: 1,
-                                                },
-                                            },
-                                        },
-                                        value_equals: {
-                                            type: 'string',
-                                        },
-                                    },
-                                },
-                            },
-                        },
-                        {
-                            type: 'object',
-                            additionalProperties: false,
-                            required: ['element'],
-                            properties: {
-                                element: {
-                                    type: 'object',
-                                    additionalProperties: false,
-                                    required: ['selector', 'enabled'],
-                                    properties: {
-                                        selector: {
-                                            type: 'object',
-                                            additionalProperties: false,
-                                            properties: {
-                                                role: {
-                                                    type: 'string',
-                                                    minLength: 1,
-                                                },
-                                                label_contains: {
-                                                    type: 'string',
-                                                    minLength: 1,
-                                                },
-                                            },
-                                        },
-                                        enabled: {
-                                            type: 'boolean',
-                                        },
-                                    },
-                                },
-                            },
-                        },
-                        {
-                            type: 'object',
-                            additionalProperties: false,
-                            required: ['element'],
-                            properties: {
-                                element: {
-                                    type: 'object',
-                                    additionalProperties: false,
-                                    required: ['selector', 'selected'],
-                                    properties: {
-                                        selector: {
-                                            type: 'object',
-                                            additionalProperties: false,
-                                            properties: {
-                                                role: {
-                                                    type: 'string',
-                                                    minLength: 1,
-                                                },
-                                                label_contains: {
-                                                    type: 'string',
-                                                    minLength: 1,
-                                                },
-                                            },
-                                        },
-                                        selected: {
-                                            type: 'boolean',
-                                        },
-                                    },
-                                },
-                            },
-                        },
-                    ],
-                },
-            },
-            timeout_ms: { type: 'integer', minimum: 0, maximum: 10000 },
-            stable_samples: { type: 'integer', minimum: 1, maximum: 5 },
-            include_screenshot: { type: 'boolean' },
-        },
-    ],
-];
-function computerUseProperties(kind, properties) {
-    return Object.fromEntries(Object.entries(properties)
-        .filter(([key]) => !(kind === 'app_launch' && process.platform !== 'win32' && key === 'launch_path'))
-        .map(([key, schema]) => {
-        if (['key', 'type'].includes(kind) && key === 'scope') {
-            return [
-                key,
-                {
-                    ...schema,
-                    description: `${schema.description} Desktop key/type use the current focus: omit x/y or set both to null. Coordinates do not focus a desktop control. Click separately when needed and verify focus/selection before typing.`,
-                },
-            ];
-        }
-        if (kind === 'app_state' && ['max_depth', 'max_elements'].includes(key)) {
-            return [
-                key,
-                {
-                    anyOf: [schema, { type: 'null' }],
-                    description: 'Normally use null or omit this field to keep the native observation default. Set a number only to recover a demonstrably truncated observation; do not invent a small bound, including with query.',
-                },
-            ];
-        }
-        if (['click', 'type', 'key', 'select_text', 'scroll'].includes(kind) &&
-            ['pid', 'window_ref', 'element_token', 'x', 'y'].includes(key)) {
-            const description = schema.description;
-            return [
-                key,
-                {
-                    anyOf: [
-                        key === 'element_token'
-                            ? { ...schema, minLength: 1 }
-                            : schema,
-                        { type: 'null' },
-                    ],
-                    description: `${typeof description === 'string' ? description : ''} Optional target field: null means omitted. Coordinate input uses element_token:null; element input uses x:null and y:null. Never invent a target.`,
-                },
-            ];
-        }
-        return [key, schema];
-    }));
+import { createComputerBatchTool, KEY_REPEAT_PROPERTY } from './batch-tool.js';
+import { isBackgroundInputRefusal } from './observation/background-refusal.js';
+import { computerUseToolResult } from './observation/client.js';
+import { shouldAutoFallbackToWindowScreenshot } from './observation/interactive-compact.js';
+import { ACTIONS, computerUseDescription, computerUseProperties } from './actions.js';
+import { isElementRef, resolveElementRef, resolveWindowRef, sessionObservations, } from './observation/observation-cache.js';
+import { thrownComputerUseData } from './result/action-data.js';
+import { APP_LIST_PAGE_ARGUMENTS } from './result/app-list.js';
+import { describeReread, REREAD_FAILED, SCREENSHOT_MAY_BE_GONE, SCREENSHOT_REPLACED, ZOOM_DOES_NOT_RESTORE_PIXELS, } from './result/window-changes.js';
+import { isAbortOrDisableError, withTurnFailureGuard, } from './result/failure-guard.js';
+import { isComputerUseEnabled, registerComputerUseCall } from './state.js';
+import { ZOOM_DESCRIPTION, ZOOM_PROPERTIES, zoomWindowObservation, } from './observation/zoom.js';
+/** Only a watched Turn may stop for the background desktop setup card. */
+function attendedRequest(ctx) {
+    return ctx.computerUseAttended === true ? { interactive: true } : {};
 }
-/** Keep null targets and invalid values intact; only decimal numeric strings are compatible. */
-function prepareComputerUseArguments(args, properties) {
-    if (!args || typeof args !== 'object' || Array.isArray(args)) {
-        return args;
+/**
+ * The gateway's damage to arguments (`{"item": [...]}` arrays, numbers as strings) is
+ * undone before schema validation; null targets and values of an allowed type stay as sent.
+ */
+function prepareComputerUseArguments(args, schema) {
+    return repairRuntimeToolInput(schema, args).value;
+}
+/**
+ * Every registered Computer Use tool name, the Task capability ceiling; this does not
+ * enable or instantiate tools. computer_batch is last: it composes the single tools and,
+ * unlike them, has no native result shape for run_code.
+ */
+export const COMPUTER_USE_TOOL_NAMES = Object.freeze([
+    ...ACTIONS.map(([name]) => name),
+    'computer_zoom',
+    'computer_batch',
+]);
+/**
+ * Read on every operation so renamed sessions keep the same native identity.
+ * Display lookup failures must not prevent an otherwise valid operation.
+ */
+async function currentSessionTitle(readSessionTitle, sessionId) {
+    try {
+        return await readSessionTitle?.(sessionId);
     }
-    const prepared = { ...args };
-    for (const [key, schema] of Object.entries(properties)) {
-        const type = schema.type;
-        if (type !== 'number' && type !== 'integer')
-            continue;
-        const value = prepared[key];
-        if (typeof value !== 'string')
-            continue;
-        const numeric = decimalArgument(value, type === 'integer');
-        if (numeric !== undefined)
-            prepared[key] = numeric;
+    catch {
+        return undefined;
     }
-    return prepared;
 }
-function decimalArgument(value, integer) {
-    const trimmed = value.trim();
-    if (!/^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/.test(trimmed))
+/** Stops a call before it is registered: the toggle, an abort, then the macOS foreground gate. */
+function refusedBeforeDispatch(caller, name, kind, input) {
+    if (!isComputerUseEnabled()) {
+        const text = 'Computer Use is not enabled';
+        return { tool_name: name, text, content: [{ type: 'text', text }], isError: true };
+    }
+    if (caller.signal?.aborted)
+        throw new Error('computer_aborted');
+    const refusal = foregroundGateRefusal(kind, input, caller.backgroundAttempts.get(caller.ctx.sessionId));
+    if (!refusal)
         return undefined;
-    const numeric = Number(trimmed);
-    if (!Number.isFinite(numeric) || (integer && !Number.isSafeInteger(numeric)))
-        return undefined;
-    return numeric;
+    return withProgrammaticResult({
+        tool_name: name,
+        text: refusal,
+        content: [{ type: 'text', text: refusal }],
+        isError: true,
+    }, { data: { code: FOREGROUND_GATE_CODE, completion: 'not_started' } });
 }
-/** Registered names for Task capability ceilings; this does not enable or instantiate tools. */
-export const COMPUTER_USE_TOOL_NAMES = Object.freeze(ACTIONS.map(([name]) => name));
-export function buildComputerUseRuntimeTools(client) {
+function hasDeliveredDriverImage(value) {
+    if (!value || typeof value !== 'object')
+        return false;
+    const record = value;
+    return record.isError !== true && Array.isArray(record.images) && record.images.length > 0;
+}
+function mergeInitialDesktopFallback(initialValue, nextValue) {
+    if (!initialValue || typeof initialValue !== 'object')
+        return nextValue;
+    if (!nextValue || typeof nextValue !== 'object')
+        return nextValue;
+    const initial = initialValue;
+    const next = nextValue;
+    if (typeof initial.hostDesktopFallback !== 'string' || next.hostDesktopFallback !== undefined) {
+        return nextValue;
+    }
+    return {
+        ...next,
+        hostDesktopFallback: initial.hostDesktopFallback,
+        ...(typeof initial.hostDesktopFallbackWords === 'string'
+            ? { hostDesktopFallbackWords: initial.hostDesktopFallbackWords }
+            : {}),
+    };
+}
+function throwIfAborted(signal, caughtError) {
+    if (caughtError !== undefined) {
+        if (isAbortOrDisableError(caughtError, signal) || !isComputerUseEnabled())
+            throw caughtError;
+        return;
+    }
+    if (!isComputerUseEnabled())
+        throw new Error('computer_disabled');
+    if (signal.aborted)
+        throw signal.reason ?? new Error('computer_aborted');
+}
+async function maybeRetryAppStateWithAutoScreenshot(input) {
+    const { caller, kind, rawInput, initialValue, retryWithScreenshot, signal } = input;
+    const updateBaseline = caller.updateBaseline ?? true;
+    if (kind !== 'app_state' || caller.hostInternalRead || !updateBaseline || signal.aborted) {
+        return { value: initialValue, autoScreenshotFallback: false };
+    }
+    if (!shouldAutoFallbackToWindowScreenshot(initialValue, rawInput)) {
+        return { value: initialValue, autoScreenshotFallback: false };
+    }
+    try {
+        const withScreenshot = await retryWithScreenshot();
+        throwIfAborted(signal);
+        if (hasDeliveredDriverImage(withScreenshot)) {
+            return {
+                value: mergeInitialDesktopFallback(initialValue, withScreenshot),
+                autoScreenshotFallback: true,
+            };
+        }
+    }
+    catch (error) {
+        throwIfAborted(signal, error);
+        // Keep the initial AX observation if the fallback screenshot capture fails.
+    }
+    return { value: initialValue, autoScreenshotFallback: false };
+}
+function handleActionCatch(error, name, kind) {
+    const recovery = windowTargetRecovery(error);
+    const data = thrownComputerUseData(error);
+    if (!recovery) {
+        attachProgrammaticErrorData(error, data);
+        throw describeCompletion(error, kind);
+    }
+    return withProgrammaticResult({
+        tool_name: name,
+        text: recovery,
+        content: [{ type: 'text', text: recovery }],
+        isError: true,
+    }, { data: { ...data, code: error.message } });
+}
+/** One gated, abortable Computer Use call; shared by every tool and by computer_batch. */
+async function runComputerUseAction(caller, name, kind, input) {
+    const { client, readSessionTitle, ctx, signal } = caller;
+    const refused = refusedBeforeDispatch(caller, name, kind, input);
+    if (refused)
+        return refused;
+    const combined = registerComputerUseCall(signal);
+    try {
+        const sessionTitle = await currentSessionTitle(readSessionTitle, ctx.sessionId);
+        if (!isComputerUseEnabled())
+            throw new Error('computer_disabled');
+        if (combined.signal.aborted)
+            throw new Error('computer_aborted');
+        const payload = await resolveElementTarget(caller, driverPayload(kind, input));
+        const observations = sessionObservations(ctx.sessionId);
+        const unseen = unseenPixelRefusal(observations, name, kind, payload);
+        if (unseen)
+            return unseen;
+        const baseRequest = {
+            kind,
+            sessionId: ctx.sessionId,
+            ...(sessionTitle != null ? { sessionTitle } : {}),
+            turnId: ctx.turnId,
+            ...attendedRequest(ctx),
+            generation: 0,
+        };
+        const initialValue = await callDriver(client, { ...baseRequest, payload }, { observations, signal: combined.signal });
+        const rawInput = input;
+        const { value, autoScreenshotFallback } = await maybeRetryAppStateWithAutoScreenshot({
+            caller,
+            kind,
+            rawInput,
+            initialValue,
+            signal: combined.signal,
+            retryWithScreenshot: () => callDriver(client, { ...baseRequest, payload: { ...payload, include_screenshot: true } }, { observations, signal: combined.signal }),
+        });
+        if (isBackgroundInputRefusal(value, name)) {
+            recordBackgroundRefusal(caller.backgroundAttempts, ctx.sessionId, kind, payload);
+        }
+        return computerUseToolResult(name, value, rawInput, {
+            observations,
+            updateBaseline: caller.updateBaseline ?? true,
+            ...(autoScreenshotFallback ? { autoScreenshotFallback: true } : {}),
+        });
+    }
+    catch (error) {
+        return handleActionCatch(error, name, kind);
+    }
+    finally {
+        combined.release();
+    }
+}
+/** A thrown call releases the lease, whose end_session drops every snapshot (measured). */
+async function callDriver(client, request, options) {
+    try {
+        return await client.call(request, options.signal);
+    }
+    catch (error) {
+        options.observations.endPixelContexts();
+        throw error;
+    }
+}
+/** Kinds whose x/y (from_x for a drag) are pixels of a window screenshot. */
+const PIXEL_KINDS = new Set([
+    'click',
+    'drag',
+    'type',
+    'select_text',
+    'key',
+    'scroll',
+]);
+const UNSEEN_PIXELS = 'screenshot_context_missing: The screenshot these x/y would map to is one you have not seen in full: computer_zoom took it after your last full screenshot of this window stopped applying (a later read replaced it, or the window screenshot is now another size). Call computer_app_state for this window with include_screenshot:true and take x/y from that new image. The action was not started.';
+/**
+ * The driver maps x/y to its latest screenshot of the window, and computer_zoom takes
+ * one the model only sees a crop of. When the model's full screenshot no longer applied
+ * at that zoom, its x/y may come from an older layout the driver would map silently
+ * (measured: after a resize, old x/y pressed another button), so they are refused here.
+ */
+function unseenPixelRefusal(observations, name, kind, payload) {
+    const windowRef = payload.window_ref;
+    if (!PIXEL_KINDS.has(kind) || payload.scope === 'desktop' || typeof windowRef !== 'string') {
+        return undefined;
+    }
+    if (!isCoordinateTarget(payload) || observations.pixelContext(windowRef) !== 'unseen') {
+        return undefined;
+    }
+    return withProgrammaticResult({
+        tool_name: name,
+        text: UNSEEN_PIXELS,
+        content: [{ type: 'text', text: UNSEEN_PIXELS }],
+        isError: true,
+    }, { data: { code: 'screenshot_context_missing', completion: 'not_started' } });
+}
+/** Whether x/y of the window still mapped to a screenshot before an action ran. */
+function hadPixelContext(ctx, windowRef) {
+    return (typeof windowRef === 'string' &&
+        sessionObservations(ctx.sessionId).pixelContext(windowRef) !== 'none');
+}
+/**
+ * A read the host makes for itself, whose result the model never sees whole. Computer Use
+ * tells why it runs on the user's own desktop only on the first successful observation of
+ * a conversation, so a note this read took is kept for the tool's own result. The
+ * background desktop note is not kept: it comes with every observation.
+ */
+async function readUnseen(caller, name, kind, input) {
+    const read = await runComputerUseAction({ ...caller, hostInternalRead: true }, name, kind, input);
+    const { hostDesktopFallback, note } = read.programmatic?.data ?? {};
+    if (typeof hostDesktopFallback === 'string' && typeof note === 'string') {
+        caller.unseenNotes.push({ hostDesktopFallback, note });
+    }
+    return read;
+}
+/**
+ * Leads the tool's result with the notes its unseen reads took, as an observation leads
+ * with its own, unless the result already shows that read whole. A program that reads
+ * only the data gets the note there too.
+ */
+function withUnseenNotes(caller, result) {
+    const notes = caller.unseenNotes.filter(({ note }) => !result.text.includes(note));
+    const last = notes.at(-1);
+    if (!last)
+        return result;
+    const text = [...notes.map(({ note }) => note), result.text].join('\n\n');
+    const told = {
+        ...result,
+        text,
+        content: [{ type: 'text', text }, ...result.content.slice(1)],
+    };
+    return result.programmatic
+        ? withProgrammaticResult(told, { data: { ...result.programmatic.data, ...last } })
+        : told;
+}
+/**
+ * The driver keeps one snapshot per process, so reading another window of the app
+ * drops this window's tokens. Such a ref is read back once (the model never sees that
+ * read, so the change list keeps its "before"); a control that is really gone still fails.
+ */
+async function resolveElementTarget(caller, payload) {
+    const observations = sessionObservations(caller.ctx.sessionId);
+    const ref = payload.element_token;
+    const windowRef = typeof payload.window_ref === 'string' ? payload.window_ref : undefined;
+    const resolved = isElementRef(ref) ? observations.resolve(windowRef, ref) : undefined;
+    if (resolved?.status === 'stale') {
+        try {
+            await readUnseen({ ...caller, updateBaseline: false }, 'computer_app_state', 'app_state', {
+                pid: payload.pid ?? resolved.pid,
+                window_ref: resolved.windowRef,
+                include_screenshot: false,
+            });
+        }
+        catch {
+            // A failed read leaves the ref stale, and resolveElementRef reports it as before.
+        }
+    }
+    return resolveElementRef(observations, payload);
+}
+const SETTLE_MS = 300;
+const CHANGE_REPORTING_KINDS = {
+    click: true,
+    type: true,
+    key: true,
+    set_value: true,
+    select_text: true,
+    scroll: true,
+    drag: true,
+    secondary_action: true,
+};
+const NO_CHANGES = { text: '', images: [] };
+/** The window an observation after an action reads; none for desktop scope or no window_ref. */
+function observableWindowTarget(input) {
+    const { pid, window_ref: windowRef, scope } = input;
+    return scope === 'desktop' || typeof windowRef !== 'string' ? undefined : { pid, windowRef };
+}
+/**
+ * Waits for the UI to settle, then reads `target` once, or the desktop without one.
+ * `describe` turns the read into the section the model gets, against `before`; a
+ * failed settle or read (an abort rejects the sleep) becomes `failed(error)`.
+ */
+async function settleAndRead(caller, target, read) {
+    try {
+        await sleep(SETTLE_MS, undefined, { signal: caller.signal });
+        if (!target) {
+            const desktop = await readUnseen(caller, 'computer_desktop_state', 'desktop_state', {});
+            return read.describe(desktop, read.before, undefined);
+        }
+        const window = await readUnseen(caller, 'computer_app_state', 'app_state', {
+            pid: target.pid,
+            window_ref: target.windowRef,
+            include_screenshot: read.screenshot,
+        });
+        const after = sessionObservations(caller.ctx.sessionId).baseline(target.windowRef);
+        return read.describe(window, read.before, after);
+    }
+    catch (error) {
+        return read.failed(error);
+    }
+}
+/**
+ * What the last action changed in a window this session has read, as a text section
+ * without a leading separator, plus the window screenshot when `screenshot` is set (a
+ * coordinate action: its next coordinates come from that image). Without a screenshot
+ * it is empty when the window was never read, or only through a query (this re-read
+ * then becomes the "before" of the next action). A run_code child gets nothing: the
+ * program never shows the model this read, so it would cost a settle and a desktop read
+ * per action and move the model's baseline. Never throws: the action has already
+ * happened, so a failed read must not look like a failed action.
+ */
+async function observeWindowChanges(caller, target, screenshot, hadPixels) {
+    const observations = sessionObservations(caller.ctx.sessionId);
+    // A run_code child skips the re-read, so the driver's snapshot (and the model's image) stays.
+    if (caller.ctx.parentToolCallId ||
+        (!screenshot && !observations.has(target.windowRef)) ||
+        caller.signal?.aborted) {
+        return NO_CHANGES;
+    }
+    return settleAndRead(caller, target, {
+        screenshot,
+        before: observations.baseline(target.windowRef),
+        describe: (read, before, after) => {
+            const changes = describeReread(read, before, after);
+            // This text-only read is now the driver's snapshot: the model's image no longer maps x/y.
+            if (!hadPixels || observations.pixelContext(target.windowRef) !== 'none')
+                return changes;
+            return withPixelNote(changes, read.isError ? SCREENSHOT_MAY_BE_GONE : SCREENSHOT_REPLACED);
+        },
+        failed: () => {
+            if (caller.signal?.aborted)
+                return NO_CHANGES;
+            // The thrown read ended the session's snapshots (callDriver).
+            return hadPixels ? withPixelNote(REREAD_FAILED, SCREENSHOT_MAY_BE_GONE) : REREAD_FAILED;
+        },
+    });
+}
+/** `changes` with a line saying the model's last screenshot no longer maps x/y. */
+function withPixelNote(changes, note) {
+    return { text: [changes.text, note].filter(Boolean).join('\n'), images: changes.images };
+}
+/** x/y (from_x for a drag) without an element target: the model works from a screenshot. */
+function isCoordinateTarget(input) {
+    return input.element_token == null && (input.x != null || input.from_x != null);
+}
+/**
+ * `text` followed by what the action(s) changed in the window `input` targets, with the
+ * screenshot when that input was at x/y. `hadPixels` is read before the action(s) ran.
+ */
+async function withWindowChanges(caller, text, input, hadPixels) {
+    const target = observableWindowTarget(input);
+    if (!target)
+        return { text, content: [] };
+    const changes = await observeWindowChanges(caller, target, isCoordinateTarget(input), hadPixels);
+    return { text: changes.text ? `${text}\n\n${changes.text}` : text, content: changes.images };
+}
+async function appendWindowChanges(caller, { kind, input, hadPixels }, result) {
+    if (!CHANGE_REPORTING_KINDS[kind] || result.isError)
+        return result;
+    const { text, content } = await withWindowChanges(caller, result.text, input, hadPixels);
+    return {
+        ...result,
+        text,
+        content: [{ type: 'text', text }, ...result.content.slice(1), ...content],
+    };
+}
+/**
+ * computer_key repeat. One OSWorld run pressed the same
+ * key 1392 times, one call each. The host presses it `repeat` times and stops at the
+ * first failure, so a failed press is never followed by more input. Once a press took
+ * effect, a failure reports how many did instead of the failed press's completion:
+ * "not started" would read as nothing happened and invite repeating all of them.
+ */
+async function runKeyAction(run, input) {
+    const { repeat, ...payload } = (input ?? {});
+    const times = typeof repeat === 'number' && Number.isInteger(repeat) ? repeat : 1;
+    let result = await run(payload);
+    if (times <= 1 || result.isError)
+        return result;
+    for (let pressed = 1; pressed < times; pressed += 1) {
+        let failure;
+        try {
+            result = await run(payload);
+            if (!result.isError)
+                continue;
+            failure = {
+                text: result.text,
+                content: result.content.slice(1),
+                data: result.programmatic?.data ?? {},
+            };
+        }
+        catch (error) {
+            failure = thrownKeyPressFailure(error, pressed + 1);
+        }
+        return partialKeyFailure(result.tool_name, failure, pressed, times);
+    }
+    const text = `${result.text}\nPressed ${times} times.`;
+    return withProgrammaticResult({ ...result, text, content: [{ type: 'text', text }, ...result.content.slice(1)] }, { data: { ...result.programmatic?.data, pressed: times, requested: times } });
+}
+/** A press after `pressed` successful ones failed: the counts replace the call's completion. */
+function partialKeyFailure(toolName, failure, pressed, requested) {
+    // The call's `completion` would describe the failed press as if it were the whole call.
+    const { completion, ...data } = failure.data;
+    const text = `Pressed ${pressed} of ${requested} times, then press ${pressed + 1} failed; no later press was sent. Do not repeat the presses that took effect.\n${failure.text}`;
+    return withProgrammaticResult({
+        tool_name: toolName,
+        text,
+        content: [{ type: 'text', text }, ...failure.content],
+        isError: true,
+    }, {
+        data: {
+            ...data,
+            ...(completion === undefined ? {} : { failedPressCompletion: completion }),
+            pressed,
+            requested,
+        },
+    });
+}
+const PRESS_COMPLETION_SENTENCES = {
+    not_started: 'was not started.',
+    completed: 'completed before the error.',
+    unknown: 'may have run; read the window state before pressing again.',
+};
+/**
+ * The error ends with a completion sentence worded for a whole action; it is
+ * restated for the failed press.
+ */
+function thrownKeyPressFailure(error, press) {
+    const data = thrownComputerUseData(error);
+    const message = error instanceof Error ? error.message : String(error);
+    const completion = typeof data.completion === 'string' ? data.completion : '';
+    const actionSentence = COMPLETION_SENTENCES[completion];
+    const reason = actionSentence && message.endsWith(actionSentence)
+        ? message.slice(0, -actionSentence.length).trimEnd()
+        : message;
+    const pressSentence = PRESS_COMPLETION_SENTENCES[completion];
+    const separator = /[.!?。]$/u.test(reason) || !reason ? ' ' : '. ';
+    return {
+        text: pressSentence ? `${reason}${separator}Press ${press} ${pressSentence}`.trim() : reason,
+        content: [],
+        data,
+    };
+}
+function batchTool(client, readSessionTitle, state) {
+    return createComputerBatchTool({
+        onDemand: state.onDemand,
+        failureStreaks: state.failureStreaks,
+        createCaller: (ctx, signal) => ({
+            client,
+            readSessionTitle,
+            ctx,
+            signal,
+            backgroundAttempts: state.backgroundAttempts,
+            unseenNotes: [],
+        }),
+        withDriverWindowRefs,
+        hadPixelContext,
+        runAction: runComputerUseAction,
+        runKeyAction,
+        observableWindowTarget,
+        settleAndRead,
+        withWindowChanges,
+        withUnseenNotes,
+    });
+}
+/**
+ * A zoom while the model's full screenshot no longer applies gives it only a crop of the
+ * driver's new one, so x/y stay refused (unseenPixelRefusal) and the result says so.
+ */
+function withZoomPixelNote(ctx, windowRef, zoomed) {
+    if (zoomed.isError || sessionObservations(ctx.sessionId).pixelContext(windowRef) !== 'unseen') {
+        return zoomed;
+    }
+    const text = `${zoomed.text}\n\n${ZOOM_DOES_NOT_RESTORE_PIXELS}`;
+    return {
+        ...zoomed,
+        text,
+        content: [{ type: 'text', text }, ...zoomed.content.slice(1)],
+    };
+}
+/** computer_zoom: a crop of a fresh window screenshot of the exact window. */
+function zoomTool(client, readSessionTitle, state) {
+    const { backgroundAttempts, failureStreaks, onDemand } = state;
+    const schema = {
+        type: 'object',
+        additionalProperties: false,
+        required: ['window_ref', 'x', 'y', 'width', 'height'],
+        properties: ZOOM_PROPERTIES,
+    };
+    return defineRuntimeTool({
+        name: 'computer_zoom',
+        ...(onDemand ? { loading: 'on_demand' } : {}),
+        description: ZOOM_DESCRIPTION,
+        prepareArguments: (args) => prepareComputerUseArguments(args, schema),
+        schema: Type.Unsafe(schema),
+        execute: async (ctx, input, signal) => withTurnFailureGuard({ streaks: failureStreaks, ctx, name: 'computer_zoom', signal }, async () => {
+            const resolved = withDriverWindowRefs(ctx, 'zoom', input);
+            const { pid, window_ref: windowRef, ...region } = resolved;
+            const caller = {
+                client,
+                readSessionTitle,
+                ctx,
+                signal,
+                backgroundAttempts,
+                unseenNotes: [],
+            };
+            const observation = await readUnseen({ ...caller, updateBaseline: false }, 'computer_app_state', 'app_state', {
+                ...(pid !== undefined ? { pid } : {}),
+                window_ref: windowRef,
+                include_screenshot: true,
+            });
+            return withUnseenNotes(caller, withZoomPixelNote(ctx, windowRef, zoomWindowObservation(observation, region)));
+        }),
+    });
+}
+export function buildComputerUseRuntimeTools(client, readSessionTitle, 
+// Tools are rebuilt every turn: the owner keeps this map so the gate remembers a session's refusals.
+backgroundAttempts = new Map(), options) {
     if (!client)
         return [];
-    return ACTIONS.map(([name, description, kind, properties]) => defineRuntimeTool({
-        name,
-        description,
-        prepareArguments: (args) => prepareComputerUseArguments(args, properties),
-        schema: Type.Unsafe({
-            type: 'object',
-            additionalProperties: false,
-            properties: computerUseProperties(kind, properties),
-            ...(['window_list', 'app_activate'].includes(kind) ? { required: ['pid'] } : {}),
-            ...(kind === 'verify_state' ? { required: ['window_ref', 'expect'] } : {}),
-            ...(kind === 'window_set_frame' ? { required: ['pid', 'window_ref', 'x', 'y'] } : {}),
+    const opts = options instanceof Map ? { failureStreaks: options } : options;
+    const failureStreaks = opts?.failureStreaks ?? new Map();
+    const onDemand = opts?.onDemand === true;
+    return [
+        ...ACTIONS.map(([name, description, kind, properties]) => {
+            const schema = {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                    ...computerUseProperties(kind, properties),
+                    ...(kind === 'key' ? { repeat: KEY_REPEAT_PROPERTY } : {}),
+                },
+                ...(['window_list', 'app_activate'].includes(kind) ? { required: ['pid'] } : {}),
+                ...(kind === 'verify_state' ? { required: ['window_ref', 'expect'] } : {}),
+                ...(kind === 'window_set_frame' ? { required: ['pid', 'window_ref', 'x', 'y'] } : {}),
+            };
+            return defineRuntimeTool({
+                name,
+                ...(onDemand ? { loading: 'on_demand' } : {}),
+                description: computerUseDescription(kind, description),
+                prepareArguments: (args) => prepareComputerUseArguments(args, schema),
+                schema: Type.Unsafe(schema),
+                execute: async (ctx, input, signal) => withTurnFailureGuard({ streaks: failureStreaks, ctx, name, signal }, async () => {
+                    const caller = {
+                        client,
+                        readSessionTitle,
+                        ctx,
+                        signal,
+                        backgroundAttempts,
+                        unseenNotes: [],
+                    };
+                    const resolved = withDriverWindowRefs(ctx, kind, input);
+                    const hadPixels = hadPixelContext(ctx, resolved.window_ref);
+                    const run = (payload) => runComputerUseAction(caller, name, kind, payload);
+                    try {
+                        const result = await (kind === 'key' ? runKeyAction(run, resolved) : run(resolved));
+                        return withUnseenNotes(caller, await appendWindowChanges(caller, { kind, input: resolved, hadPixels }, result));
+                    }
+                    catch (error) {
+                        // The action failed after a read the model never saw: the error tells its note.
+                        if (error instanceof Error && caller.unseenNotes.length > 0) {
+                            error.message = [...caller.unseenNotes.map(({ note }) => note), error.message].join('\n\n');
+                        }
+                        throw error;
+                    }
+                }),
+            });
         }),
-        execute: async (ctx, input, signal) => {
-            if (!isComputerUseEnabled()) {
-                const text = 'Computer Use is not enabled';
-                return {
-                    tool_name: name,
-                    text,
-                    content: [{ type: 'text', text }],
-                    isError: true,
-                };
-            }
-            if (signal?.aborted)
-                throw new Error('computer_aborted');
-            // The runtime control endpoint can abort calls independently of the
-            // agent turn. Register every call before dispatch so setEnabled(false)
-            // and /computer-use/abort reach the actual CUA transport.
-            const controller = new AbortController();
-            const unregister = registerComputerUseAbortController(controller);
-            const combined = combineAbortSignals(signal, controller.signal);
-            try {
-                // Re-check the gate after registration to close the disable/dispatch
-                // race: a toggle may have changed while this tool was being queued.
-                if (!isComputerUseEnabled())
-                    throw new Error('computer_disabled');
-                if (combined.signal.aborted)
-                    throw new Error('computer_aborted');
-                const value = await client.call({
-                    kind,
-                    sessionId: ctx.sessionId,
-                    turnId: ctx.turnId,
-                    generation: 0,
-                    payload: (input ?? {}),
-                }, combined.signal);
-                return computerUseToolResult(name, value);
-            }
-            catch (error) {
-                const recovery = windowTargetRecovery(error);
-                if (!recovery)
-                    throw error;
-                return {
-                    tool_name: name,
-                    text: recovery,
-                    content: [{ type: 'text', text: recovery }],
-                    isError: true,
-                };
-            }
-            finally {
-                combined.cleanup();
-                unregister();
-            }
-        },
-    }));
+        zoomTool(client, readSessionTitle, { backgroundAttempts, failureStreaks, onDemand }),
+        batchTool(client, readSessionTitle, { backgroundAttempts, failureStreaks, onDemand }),
+    ];
+}
+const INTERACTIVE_ONLY_DEFAULT_MAX_ELEMENTS = 2000;
+/** Host-only options are stripped here so the driver and utility keep their wire contract. */
+function driverPayload(kind, input) {
+    const payload = (input ?? {});
+    if (kind === 'app_state' && 'interactive_only' in payload) {
+        const { interactive_only: interactiveOnly, ...rest } = payload;
+        return interactiveOnly === true && rest.max_elements == null
+            ? { ...rest, max_elements: INTERACTIVE_ONLY_DEFAULT_MAX_ELEMENTS }
+            : rest;
+    }
+    if (kind !== 'app_list' || !APP_LIST_PAGE_ARGUMENTS.some((key) => key in payload))
+        return payload;
+    return Object.fromEntries(Object.entries(payload).filter(([key]) => !APP_LIST_PAGE_ARGUMENTS.includes(key)));
+}
+const FOREGROUND_GATE_CODE = 'computer_foreground_requires_background_attempt';
+const FOREGROUND_GATED_INPUT_KINDS = new Set([
+    'click',
+    'type',
+    'key',
+    'select_text',
+    'scroll',
+]);
+const MAX_TRACKED_SESSIONS = 256;
+/** Same rule as the driver mapping: window_ref names the app, and pid 0 is a placeholder. */
+function targetPid(payload) {
+    if (typeof payload.window_ref === 'string') {
+        const match = /^w:([1-9][0-9]*):[1-9][0-9]*$/.exec(payload.window_ref);
+        return match ? Number(match[1]) : undefined;
+    }
+    const { pid } = payload;
+    return typeof pid === 'number' && Number.isSafeInteger(pid) && pid > 0 ? pid : undefined;
+}
+function isWindowBackgroundInput(kind, payload) {
+    return ((FOREGROUND_GATED_INPUT_KINDS.has(kind) || kind === 'set_value') &&
+        payload.scope !== 'desktop' &&
+        payload.delivery_mode !== 'foreground');
+}
+/**
+ * macOS background-first policy: foreground input and activation steal focus
+ * (and can switch Spaces), so they need a background input on the same app
+ * that the driver refused in this session.
+ */
+function foregroundGateRefusal(kind, input, attempted) {
+    if (process.platform !== 'darwin')
+        return;
+    const payload = (input ?? {});
+    const activation = kind === 'app_activate';
+    const foregroundInput = FOREGROUND_GATED_INPUT_KINDS.has(kind) &&
+        payload.scope !== 'desktop' &&
+        payload.delivery_mode === 'foreground';
+    if (!activation && !foregroundInput)
+        return;
+    const pid = targetPid(payload);
+    if (pid !== undefined && attempted?.has(pid))
+        return;
+    const action = activation ? 'Activation' : 'Foreground input';
+    return `${FOREGROUND_GATE_CODE}: ${action} was not sent. On macOS, try background input on this app's exact window first; foreground takes focus from the user and can switch desktop Spaces. A window covered by other windows is normal: computer_app_state with include_screenshot:true captures the exact window even when it is occluded, and background element_token or screenshot x/y input reaches it without bringing it forward. Shell screen captures show whatever is on top of the screen, not the target window. Foreground is accepted only after a background input on this app's window is refused or returns unconfirmed/noop. For text fields that ignore AX input, try single-call background computer_type with window x/y (omitting element_token) first, then single-call delivery_mode:"foreground" (which briefly fronts the window and restores the user's frontmost app) rather than persistent computer_app_activate.`;
+}
+function recordBackgroundRefusal(attempts, sessionId, kind, payload) {
+    if (!isWindowBackgroundInput(kind, payload))
+        return;
+    const pid = targetPid(payload);
+    if (pid === undefined)
+        return;
+    let pids = attempts.get(sessionId);
+    if (!pids) {
+        if (attempts.size >= MAX_TRACKED_SESSIONS) {
+            const oldest = attempts.keys().next().value;
+            if (oldest !== undefined)
+                attempts.delete(oldest);
+        }
+        pids = new Set();
+        attempts.set(sessionId, pids);
+    }
+    pids.add(pid);
+}
+/**
+ * A short window ref (w1) becomes the driver's window_ref before anything else reads
+ * the input, including a batch's items; an unknown one fails before any call.
+ */
+function withDriverWindowRefs(ctx, kind, input) {
+    const observations = sessionObservations(ctx.sessionId);
+    try {
+        const resolved = resolveWindowRef(observations, (input ?? {}));
+        if (!Array.isArray(resolved.actions))
+            return resolved;
+        const actions = resolved.actions.map((item) => resolveWindowRef(observations, item, resolved.pid));
+        return { ...resolved, actions };
+    }
+    catch (error) {
+        attachProgrammaticErrorData(error, thrownComputerUseData(error));
+        throw describeCompletion(error, kind);
+    }
+}
+const COMPLETION_SENTENCES = {
+    not_started: 'The action was not started.',
+    completed: 'The action completed before the error; do not repeat it.',
+    unknown: 'The action may have run; read the window state before repeating it.',
+};
+/**
+ * Observation tools only read the desktop (the same kinds the Computer Use
+ * client treats as observations). A failed read cannot have changed anything,
+ * so "the action may have run" would be false and only prompts a needless
+ * re-read; their errors keep `completion` but get no sentence.
+ */
+const OBSERVATION_KINDS = new Set([
+    'app_list',
+    'window_list',
+    'display_list',
+    'desktop_state',
+    'app_state',
+    'verify_state',
+]);
+/**
+ * A model sees only the message of a thrown error, not its `completion`.
+ * Without it, it cannot tell whether an irreversible action (send, delete)
+ * may already have happened, so it may repeat it or wrongly assume nothing
+ * happened. The sentence is appended in place: the same error object keeps
+ * its type, `code` and `completion` for every other consumer.
+ */
+function describeCompletion(error, kind) {
+    if (!(error instanceof Error) || OBSERVATION_KINDS.has(kind))
+        return error;
+    const completion = Reflect.get(error, 'completion');
+    const sentence = typeof completion === 'string' ? COMPLETION_SENTENCES[completion] : undefined;
+    if (!sentence || error.message.endsWith(sentence))
+        return error;
+    const message = error.message.trimEnd();
+    error.message =
+        `${message}${/[.!?。]$/u.test(message) || !message ? ' ' : '. '}${sentence}`.trim();
+    return error;
 }
 function windowTargetRecovery(error) {
     if (!(error instanceof Error))
@@ -647,31 +749,6 @@ function windowTargetRecovery(error) {
     const reason = reasons[error.message];
     if (!reason)
         return;
-    return `${error.message}: ${reason} Refresh computer_app_list if the process may have changed, then computer_window_list for that PID. Choose only an observed window_ref and inspect it with computer_app_state before taking a fresh element token. Never guess a neighboring window ID. If the intended window is closed, use computer_app_launch in background for that application or the known document URL, then observe again. If no matching actionable window returns, stop and report the limitation. Do not substitute Bash, AppleScript/osascript, browser scripting, or another GUI automation path. For an identified application needing foreground recovery, announce the focus change before activation or desktop recovery; respect an explicit background-only constraint. Never act on an unidentified window.`;
-}
-function combineAbortSignals(...signals) {
-    const controller = new AbortController();
-    const listeners = [];
-    const abort = () => {
-        if (!controller.signal.aborted)
-            controller.abort();
-    };
-    for (const signal of signals) {
-        if (!signal)
-            continue;
-        if (signal.aborted) {
-            abort();
-            break;
-        }
-        signal.addEventListener('abort', abort, { once: true });
-        listeners.push({ signal, listener: abort });
-    }
-    return {
-        signal: controller.signal,
-        cleanup: () => {
-            for (const { signal, listener } of listeners)
-                signal.removeEventListener('abort', listener);
-        },
-    };
+    return `${error.message}: ${reason} Refresh computer_app_list if the process may have changed, then computer_window_list for that PID. Choose only an observed window_ref and inspect it with computer_app_state before taking a fresh element token. Never guess a neighboring window ID. If the intended window is closed, use computer_app_launch in background for that application or the known document URL, then observe again. On macOS, when the application has no window at all, open one with computer_key addressed by pid alone and its New Window shortcut (cmd+n) instead: an application with no window comes to the front when it opens a document. If no matching actionable window returns, stop and report the limitation. For an identified application needing foreground recovery, announce the focus change before activation or desktop recovery; respect an explicit background-only constraint. Never act on an unidentified window.`;
 }
 //# sourceMappingURL=tools.js.map

@@ -33,6 +33,8 @@ import type {
   GetPeekContextResult as GetPeekContextResp,
   GetQueueItemInput as GetQueueItemReq,
   GetQueueItemResult as GetQueueItemResp,
+  GetSessionActivityInput as GetSessionActivityReq,
+  GetSessionActivityResult as GetSessionActivityResp,
   GetSessionForkOptionsInput as GetSessionForkOptionsReq,
   GetSessionForkOptionsResult as GetSessionForkOptionsResp,
   GetSessionUsageInput as GetSessionUsageReq,
@@ -87,17 +89,62 @@ import type {
 } from "@mavis/conversation-contract";
 
 import type {
+  CliArtifactPage,
+  CliArtifactQuery,
+  CliBunnyAssignment,
+  CliBunnyAssignmentPort,
+  CliBunnySpace,
+  CliDispatchedTaskSession,
+  CliSessionSystemPort,
+} from "./cli-contract.js";
+export type {
+  CliArtifactPage,
+  CliArtifactQuery,
+  CliBunnyAssignment,
+  CliBunnySpace,
+  CliDispatchedTaskSession,
+} from "./cli-contract.js";
+import type {
   ConversationApplication,
   ConversationSendMessageRequest,
   ConversationSendOptions,
 } from "../application/conversation/conversation-application.js";
 import type { RuntimeApplications } from "../application/initialize.js";
-import type { LocalRuntimeApplication } from "../application/session/process-local-application-contract.js";
+import type { SessionActivityApplication } from "../application/session/activity-application.js";
+import type { SessionCreateOptions } from "../application/session/lifecycle-application.js";
+import type {
+  LocalRuntimeApplication,
+  McpAuthStartResult,
+  McpAuthStateView,
+  McpAuthTarget,
+  McpAuthTestResult,
+} from "../application/session/process-local-application-contract.js";
+
+export interface CliBunnyViewState {
+  readonly panelOpen: boolean;
+  readonly spaceId?: string;
+  readonly reportedAtMs: number;
+}
+
+interface CliBunnyPort {
+  ensure(): Promise<{ bunny: { agentName: string; mainSessionId: string } }>;
+  viewState(): CliBunnyViewState | undefined;
+  reportViewState(input: Omit<CliBunnyViewState, "reportedAtMs">): void;
+}
+
+interface CliBunnyWorklinePort {
+  list(): Promise<readonly { id: string; name: string }[]>;
+}
 
 export interface CliServiceOptions {
   readonly applications: RuntimeApplications;
   readonly application: LocalRuntimeApplication;
   readonly conversation: ConversationApplication;
+  readonly bunny?: CliBunnyPort;
+  readonly worklines?: CliBunnyWorklinePort;
+  readonly assignments?: CliBunnyAssignmentPort;
+  readonly sessionSystem?: CliSessionSystemPort;
+  readonly sessionActivity?: SessionActivityApplication;
 }
 
 export type CliSendMessageReq = ConversationSendMessageRequest;
@@ -106,6 +153,10 @@ export type CliSendMessageOptions = ConversationSendOptions;
 /** In-process CLI entry point: call local Application directly, without HTTP or RPC envelopes. */
 export class CliService {
   constructor(private readonly options: CliServiceOptions) {}
+
+  get pluginHookSessions(): LocalRuntimeApplication["pluginHookSessions"] {
+    return this.options.application.pluginHookSessions;
+  }
 
   listSessions(
     req: ListSessionsReq,
@@ -117,14 +168,20 @@ export class CliService {
   createSession(
     req: CreateSessionReq,
     ctx: ProcessLocalContext = {},
+    options: SessionCreateOptions = {},
   ): Promise<CreateSessionResp> {
     if (req.workspaceDir?.trim()) {
       return this.options.applications.session.lifecycle.createExplicitWorkspaceSession(
         ctx,
         req,
+        options,
       );
     }
-    return this.options.applications.session.lifecycle.createSession(ctx, req);
+    return this.options.applications.session.lifecycle.createSession(ctx, req, options);
+  }
+
+  newSessionId(): string {
+    return this.options.applications.session.lifecycle.newSessionId();
   }
 
   configureSessionMcpServers(
@@ -147,6 +204,45 @@ export class CliService {
     if (!workspaceRoot)
       throw new Error("Session has no workspace for project MCP.");
     return { sessionId, workspaceRoot };
+  }
+
+  async listMcpAuthStates(input: {
+    sessionId?: string;
+    workspaceRoot?: string;
+  }): Promise<{ states: McpAuthStateView[] }> {
+    const mcpAuth = this.requireCapability("mcpAuth", "MCP Auth");
+    const context =
+      input.sessionId && !input.workspaceRoot
+        ? await this.projectMcpContext(input.sessionId)
+        : input;
+    return { states: await mcpAuth.listStates(context) };
+  }
+
+  testMcpAuthTarget(target: McpAuthTarget): Promise<McpAuthTestResult> {
+    return this.requireCapability("mcpAuth", "MCP Auth").test(target);
+  }
+
+  startMcpAuth(target: McpAuthTarget, options?: { force?: boolean }): Promise<McpAuthStartResult> {
+    return this.requireCapability("mcpAuth", "MCP Auth").start(target, options);
+  }
+
+  cancelMcpAuth(attemptId: string): Promise<boolean> {
+    return this.requireCapability("mcpAuth", "MCP Auth").cancel(attemptId);
+  }
+
+  completeMcpAuth(
+    attemptId: string,
+    callbackUrl: string,
+  ): Promise<{ state: McpAuthStateView; errorCode?: string }> {
+    return this.requireCapability("mcpAuth", "MCP Auth").complete(attemptId, callbackUrl);
+  }
+
+  clearMcpAuth(target: McpAuthTarget): Promise<{ state: McpAuthStateView; revoked: boolean }> {
+    return this.requireCapability("mcpAuth", "MCP Auth").clear(target);
+  }
+
+  setMcpUserClientSecret(serverName: string, secret: string | undefined): Promise<boolean> {
+    return this.requireCapability("mcpAuth", "MCP Auth").setUserClientSecret(serverName, secret);
   }
 
   clearSessionMcpServers(sessionId: string): Promise<void> {
@@ -641,12 +737,29 @@ export class CliService {
     ).setPermissionMode(input);
   }
 
-  listModels(
-    input?: Parameters<
-      NonNullable<LocalRuntimeApplication["models"]>["list"]
-    >[0],
-  ) {
-    return this.requireCapability("models", "Model").list(input);
+  /** Undefined when this host cannot read the next-message suggestion switch. */
+  getPromptSuggestionEnabled(): Promise<boolean> | undefined {
+    return this.options.application.configuration?.getPromptSuggestionEnabled?.();
+  }
+
+  /** Undefined when this host cannot persist the next-message suggestion switch. */
+  setPromptSuggestionEnabled(enabled: boolean): Promise<boolean> | undefined {
+    return this.options.application.configuration?.setPromptSuggestionEnabled?.({ enabled });
+  }
+
+  /** Undefined when this host cannot read the PTC switch. */
+  getPtcEnabled(): Promise<boolean> | undefined {
+    return this.options.application.configuration?.getPtcEnabled?.();
+  }
+
+  /** Undefined when this host cannot persist the PTC switch. */
+  setPtcEnabled(enabled: boolean): Promise<boolean> | undefined {
+    return this.options.application.configuration?.setPtcEnabled?.({ enabled });
+  }
+
+
+  listModels(input?: Parameters<NonNullable<LocalRuntimeApplication['models']>['list']>[0]) {
+    return this.requireCapability('models', 'Model').list(input);
   }
 
   selectModel(
@@ -655,6 +768,16 @@ export class CliService {
     >[0],
   ) {
     return this.requireCapability("models", "Model").select(input);
+  }
+
+  getAdvisor(input?: Parameters<NonNullable<LocalRuntimeApplication["models"]>["getAdvisor"]>[0]) {
+    return this.requireCapability("models", "Model").getAdvisor(input);
+  }
+
+  selectAdvisor(
+    input: Parameters<NonNullable<LocalRuntimeApplication["models"]>["selectAdvisor"]>[0],
+  ) {
+    return this.requireCapability("models", "Model").selectAdvisor(input);
   }
 
   /** Resolves false when the host has no model-favorite store. */
@@ -839,6 +962,15 @@ export class CliService {
     return this.options.application.skills.listRuntimeSkills(input);
   }
 
+  getSessionActivity(
+    req: GetSessionActivityReq,
+    ctx: ProcessLocalContext = {},
+  ): Promise<GetSessionActivityResp> {
+    const activity = this.options.sessionActivity;
+    if (!activity) throw new Error("Runtime does not expose Session Activity.");
+    return activity.getSessionActivity(ctx, req);
+  }
+
   listBackgroundTasks(
     input: Parameters<
       NonNullable<LocalRuntimeApplication["backgroundTasks"]>["list"]
@@ -859,6 +991,96 @@ export class CliService {
     return mcp.listMcpCapabilities
       ? mcp.listMcpCapabilities({ keyword: input.keyword, context })
       : mcp.listLocalMcpServers(input);
+  }
+
+
+  /** Ensures Bunny exists and returns its (hidden) root Session identity. */
+  async getBunnyRoot(): Promise<{ agentName: string; mainSessionId: string }> {
+    const { bunny } = await this.requireBunny().ensure();
+    return { agentName: bunny.agentName, mainSessionId: bunny.mainSessionId };
+  }
+
+  getBunnyViewState(): CliBunnyViewState | undefined {
+    return this.requireBunny().viewState();
+  }
+
+  reportBunnyViewState(input: { panelOpen: boolean; spaceId?: string }): void {
+    this.requireBunny().reportViewState(
+      input.panelOpen && input.spaceId
+        ? { panelOpen: true, spaceId: input.spaceId }
+        : { panelOpen: false },
+    );
+  }
+
+  async listBunnySpaces(): Promise<CliBunnySpace[]> {
+    const worklines = this.options.worklines;
+    if (!worklines) throw new Error("Runtime does not expose Bunny spaces.");
+    return (await worklines.list()).map(({ id, name }) => ({ id, name }));
+  }
+
+  async listBunnyOpenAssignments(agentName: string, limit = 20): Promise<CliBunnyAssignment[]> {
+    const assignments = this.options.assignments;
+    if (!assignments) throw new Error("Runtime does not expose Bunny assignments.");
+    return (await assignments.list(agentName, limit))
+      .filter((status) => !status.assignment?.completion)
+      .map((status) => ({
+        sessionId: status.session.sessionId,
+        title: status.session.title?.trim() || status.session.sessionId,
+        state: status.state,
+        ...(status.worklineId ? { spaceId: status.worklineId } : {}),
+      }));
+  }
+
+  async getDispatchedTaskAssigner(sessionId: string): Promise<string | undefined> {
+    const assignments = this.options.assignments;
+    if (!assignments) return undefined;
+    return assignments.assignerSessionOf(sessionId);
+  }
+
+  async listDispatchedTaskSessions(
+    assignerSessionIds: readonly string[],
+    limit?: number,
+  ): Promise<CliDispatchedTaskSession[]> {
+    const assignments = this.options.assignments;
+    if (!assignments) throw new Error("Runtime does not expose Bunny assignments.");
+    return (await assignments.listDispatched(assignerSessionIds, limit)).map(
+      ({ sessionId, assignerSessionId, session, completionState }) => ({
+        sessionId,
+        assignerSessionId,
+        ...(completionState ? { assignmentCompletionState: completionState } : {}),
+        agentName: session.agentName,
+        ...(session.title ? { title: session.title } : {}),
+        sessionType: session.sessionType,
+        ...(session.sessionKind ? { sessionKind: session.sessionKind } : {}),
+        ...(session.purpose ? { purpose: session.purpose } : {}),
+        ...(session.archived === undefined ? {} : { archived: session.archived }),
+        ...(session.workspaceDir ? { workspaceDir: session.workspaceDir } : {}),
+        createdAtMs: session.createdAtMs,
+        updatedAtMs: session.updatedAtMs,
+        status: session.status,
+        ...(session.errorMessage ? { errorMessage: session.errorMessage } : {}),
+      }),
+    );
+  }
+
+  async listArtifacts(query: CliArtifactQuery = {}): Promise<CliArtifactPage> {
+    const catalog = this.options.sessionSystem?.artifactCatalog;
+    if (!catalog) throw new Error("Runtime does not expose the artifact catalog.");
+    return catalog.list(query);
+  }
+
+  getAdvisorEnabled(): Promise<boolean> | undefined {
+    return this.options.application.configuration?.getAdvisorEnabled?.();
+  }
+
+  setAdvisorEnabled(enabled: boolean): Promise<boolean> | undefined {
+    return this.options.application.configuration?.setAdvisorEnabled?.({ enabled });
+  }
+
+  private requireBunny(): CliBunnyPort {
+    const bunny = this.options.bunny;
+    if (!bunny) throw new Error("Runtime does not expose Bunny.");
+    return bunny;
   }
 
   private requireQuestionnaires(): NonNullable<

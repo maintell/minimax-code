@@ -1,24 +1,35 @@
+import { isDeepStrictEqual } from 'node:util';
 import type { Agent, AgentMessage, StreamFn } from '@earendil-works/pi-agent-core';
 import { streamSimple, type CacheRetention, type SimpleStreamOptions } from '@earendil-works/pi-ai';
+import { withContentReviewErrorShield } from './content-review.js';
 import { LLM_REQUEST_TIMEOUT_MS } from './defaults.js';
-import { resolveLLMStreamTimeouts, withLLMStreamTimeouts } from './llm-stream-timeout.js';
+import {
+  resolveLLMStreamTimeouts,
+  withLLMStreamTimeouts,
+  type LLMStreamResumeGuard,
+} from './llm-stream-timeout.js';
 import type {
   PiAfterLlmReplacementCommit,
   PiBeforeLlmCallAppendMessage,
   PiBeforeLlmCallReplaceMetadata,
+  PiLlmCallRecovery,
 } from './hooks.js';
 import type { LLMModelConfig } from './types.js';
+import { isBackgroundTaskUserMessage } from '../protocol/user-message-origin.js';
 import type { turnHistory } from './history.js';
 import type { turnState } from './turn.js';
 
-export function composeStreamFn(resolved: LLMModelConfig): StreamFn {
+export function composeStreamFn(resolved: LLMModelConfig, resume?: LLMStreamResumeGuard): StreamFn {
   // Order matters: each wrapper only fills the option it owns, while
   // explicit per-call options from upstream wrappers still win. The host
   // ceiling is the exception and therefore the innermost link: it has to see
   // the fully accumulated options in order to shrink them.
   const callerHeaders =
     resolved.headers && Object.keys(resolved.headers).length > 0 ? resolved.headers : undefined;
-  const hostClamped = withHostMaxOutputTokens(resolved.streamFn, resolved.hostMaxOutputTokens);
+  // 网关 content_error 的引导词只给模型看：紧贴 provider 换成中性文案，外层的重试、
+  // 指标、超时、事件和历史都看不到它。
+  const shielded = withContentReviewErrorShield(resolved.streamFn);
+  const hostClamped = withHostMaxOutputTokens(shielded, resolved);
   const cacheWrapped = withCacheRetention(hostClamped, resolved.cacheRetention);
   const maxTokensWrapped =
     typeof resolved.maxTokens === 'number' && resolved.maxTokens > 0
@@ -37,14 +48,33 @@ export function composeStreamFn(resolved: LLMModelConfig): StreamFn {
       firstEventTimeoutMs: resolved.firstEventTimeoutMs,
       streamIdleTimeoutMs: resolved.streamIdleTimeoutMs,
     }),
+    resume,
   );
 }
 
 export function setLLMHook(agent: Agent, turn: turnState, history: turnHistory): void {
-  if (turn.hooks.beforeLLM.length === 0 && turn.hooks.afterLLM.length === 0) return;
+  if (
+    turn.hooks.beforeLLM.length === 0 &&
+    turn.hooks.afterLLM.length === 0 &&
+    turn.hooks.turnFailure.length === 0 &&
+    !turn.input.llmPreemption
+  ) {
+    return;
+  }
 
   let checkpointCallCount = 0;
   agent.transformContext = async (messages, signal) => {
+    turn.recovery.lastRequestPrepared = false;
+    turn.recovery.replaying = false;
+    const request = await prepareRequest(messages, signal);
+    turn.recovery.lastRequest = [...request];
+    turn.recovery.lastRequestPrepared = true;
+    return request;
+  };
+  const prepareRequest = async (
+    messages: AgentMessage[],
+    signal: AbortSignal | undefined,
+  ): Promise<AgentMessage[]> => {
     const rejectedMessages = messages.filter((message) =>
       turn.rejectedAssistantMessages.has(message),
     );
@@ -57,10 +87,20 @@ export function setLLMHook(agent: Agent, turn: turnState, history: turnHistory):
       for (const message of rejectedMessages) turn.rejectedAssistantMessages.delete(message);
     }
 
+    const recovery = turn.recovery.active;
+    delete turn.recovery.active;
+    // A replayed recovery resends the failed request as it was sent: no hook
+    // may change it, and none runs.
+    if (recovery?.replay) {
+      checkpointCallCount += 1;
+      turn.recovery.replaying = true;
+      return [...recovery.requestMessages];
+    }
     if (turn.hooks.beforeLLM.length === 0) return messages;
+    // A call aborted before its request was prepared sent nothing: preparing
+    // it again (a turn-failure recovery) is still the Turn's initial call.
     const phase = checkpointCallCount === 0 ? 'initial' : 'iteration';
-    checkpointCallCount += 1;
-    const checkpoint = await runBeforeLLM(turn, messages, phase, signal);
+    const checkpoint = await runBeforeLLM(turn, messages, phase, signal, recovery);
     if (checkpoint.type === 'abort') {
       turn.metrics.tryRecordTerminalFailure({
         errorSource: 'before_llm_hook',
@@ -68,6 +108,7 @@ export function setLLMHook(agent: Agent, turn: turnState, history: turnHistory):
       });
       throw new Error(`before_llm_checkpoint_aborted: ${checkpoint.reason}`);
     }
+    checkpointCallCount += 1;
     if (checkpoint.type === 'respond') {
       turn.syntheticResponse.pending = {
         text: checkpoint.text,
@@ -78,16 +119,10 @@ export function setLLMHook(agent: Agent, turn: turnState, history: turnHistory):
     if (checkpoint.type === 'requestOnly') {
       return checkpoint.messages;
     }
-    if (checkpoint.type !== 'replace' && checkpoint.type !== 'append') return messages;
+    if (checkpoint.type !== 'commit') return messages;
 
-    const replacement =
-      checkpoint.type === 'replace'
-        ? {
-            messages: checkpoint.durableMessages,
-            metadata: checkpoint.metadata,
-            ...(checkpoint.afterCommit ? { afterCommit: checkpoint.afterCommit } : {}),
-          }
-        : checkpoint.durableReplacement;
+    let requestMessages = checkpoint.messages;
+    const replacement = checkpoint.durableReplacement;
     if (replacement) {
       // Pi passes the provider-bound context array into transformContext, but
       // Agent.state.messages is the transcript later event reducers read. A
@@ -99,6 +134,10 @@ export function setLLMHook(agent: Agent, turn: turnState, history: turnHistory):
       try {
         await history.replace(replacement.messages, previousMessages, replacement.metadata);
       } catch (err) {
+        // Nothing was replaced durably: the Turn goes on from the transcript
+        // it had, so a later history flush appends only this Turn's records.
+        messages.splice(0, messages.length, ...previousMessages);
+        agent.state.messages = previousMessages;
         const message = err instanceof Error ? err.message : String(err);
         throw new Error(`before_llm_checkpoint_persistence_failed: ${message}`);
       }
@@ -108,18 +147,29 @@ export function setLLMHook(agent: Agent, turn: turnState, history: turnHistory):
         if (invalidAppendReason) {
           throw new Error(`after_commit append message invalid: ${invalidAppendReason}`);
         }
-        const appendMessage = checkpoint.type === 'append' ? checkpoint.messages.at(-1) : undefined;
-        checkpoint.messages = appendMessage
-          ? [...checkpoint.messages.slice(0, -1), postCommitMessage, appendMessage]
-          : [...checkpoint.messages, postCommitMessage];
+        // The post-commit message belongs to the durable replacement, so it
+        // precedes every tail marker registered by later hooks, both in the
+        // request and in history. A request-only filter may have dropped the
+        // tail markers from the request; then the message simply goes last.
+        const tailMarkers = new Set<AgentMessage>(checkpoint.tailMessages);
+        const firstTailIndex = requestMessages.findIndex((message) => tailMarkers.has(message));
+        requestMessages =
+          firstTailIndex < 0
+            ? [...requestMessages, postCommitMessage]
+            : [
+                ...requestMessages.slice(0, firstTailIndex),
+                postCommitMessage,
+                ...requestMessages.slice(firstTailIndex),
+              ];
         messages.push(postCommitMessage);
         agent.state.messages = [...agent.state.messages, postCommitMessage];
         await history.flushTail();
       }
     }
 
-    if (checkpoint.type === 'replace') return checkpoint.messages;
-
+    if (checkpoint.tailMessages.length === 0) return requestMessages;
+    // Every tail marker is committed in registration order with a single
+    // delivery ack; any failure keeps the provider call fail-closed.
     messages.push(...checkpoint.tailMessages);
     agent.state.messages = [...agent.state.messages, ...checkpoint.tailMessages];
     try {
@@ -128,7 +178,7 @@ export function setLLMHook(agent: Agent, turn: turnState, history: turnHistory):
       const message = err instanceof Error ? err.message : String(err);
       throw new Error(`before_llm_append_persistence_failed: ${message}`);
     }
-    return checkpoint.messages;
+    return requestMessages;
   };
 }
 
@@ -137,41 +187,40 @@ async function runBeforeLLM(
   messages: AgentMessage[],
   phase: 'initial' | 'iteration',
   signal?: AbortSignal,
+  recovery?: PiLlmCallRecovery,
 ): Promise<
   | { type: 'unchanged'; messages: AgentMessage[] }
   | { type: 'requestOnly'; messages: AgentMessage[] }
   | {
-      type: 'replace';
+      /**
+       * Durable work to commit before the provider call: at most one durable
+       * replacement (already carrying placed markers) followed by every tail
+       * marker in hook registration order. `messages` is the final request view.
+       */
+      type: 'commit';
       messages: AgentMessage[];
-      durableMessages: AgentMessage[];
-      metadata: PiBeforeLlmCallReplaceMetadata;
-      afterCommit?: PiAfterLlmReplacementCommit;
-    }
-  | {
-      type: 'append';
-      messages: AgentMessage[];
-      message: PiBeforeLlmCallAppendMessage;
-      tailMessages: AgentMessage[];
-      durableReplacement?: {
-        messages: AgentMessage[];
-        metadata: PiBeforeLlmCallReplaceMetadata;
-        afterCommit?: PiAfterLlmReplacementCommit;
-      };
+      tailMessages: PiBeforeLlmCallAppendMessage[];
+      durableReplacement?: DurableReplacement;
     }
   | { type: 'respond'; text: string; reason: string }
   | { type: 'abort'; reason: string }
 > {
   const initialCurrentUser = captureInitialCurrentUser(messages, phase);
+  // Two views flow through the pipeline:
+  // - `currentMessages` is the Provider request view. Request-only hooks may
+  //   rewrite it; every registered append marker is inserted here at once so
+  //   later hooks (e.g. final-request budget admission) see the real request.
+  // - `canonicalMessages` is the canonical history as it will look after this
+  //   checkpoint commits: the durable replacement base (already carrying placed
+  //   markers) followed by every pending tail marker in registration order.
   let currentMessages = [...messages];
   let canonicalMessages = [...messages];
   let requestMessagesReplaced = false;
-  let durableReplacement:
-    | {
-        messages: AgentMessage[];
-        metadata: PiBeforeLlmCallReplaceMetadata;
-        afterCommit?: PiAfterLlmReplacementCommit;
-      }
-    | undefined;
+  let durableReplacement: DurableReplacement | undefined;
+  // Successful appends no longer end the pipeline; tail markers accumulate here
+  // and are committed with one history flush after every hook has run.
+  const pendingTailMessages: PiBeforeLlmCallAppendMessage[] = [];
+  let pendingAppendCount = 0;
   for (const hook of turn.hooks.beforeLLM) {
     let decision: Awaited<ReturnType<typeof hook>>;
     try {
@@ -179,6 +228,7 @@ async function runBeforeLLM(
         sessionId: turn.input.sessionId,
         turnId: turn.input.turnId,
         phase,
+        ...(recovery ? { recovery } : {}),
         messages: [...currentMessages],
         canonicalMessages: [...canonicalMessages],
         model: turn.llm.model,
@@ -309,11 +359,14 @@ async function runBeforeLLM(
         };
       }
       if (decision.placement === 'before-current-user') {
+        // Pending tail markers stay at the request tail after the real user, the
+        // same position they take in canonical history once committed.
+        const pendingTails = new Set<AgentMessage>(pendingTailMessages);
         const placement = placeBeforeCurrentUser({
           phase,
           initialMessages: messages,
           initialCurrentUser,
-          currentMessages,
+          currentMessages: currentMessages.filter((message) => !pendingTails.has(message)),
           durableReplacement,
           marker: decision.message,
         });
@@ -331,24 +384,48 @@ async function runBeforeLLM(
         }
         if (placement.type === 'defer') continue;
         if (placement.type === 'placed') {
-          return {
-            type: 'append',
-            messages: placement.messages,
-            message: decision.message,
-            tailMessages: [],
-            durableReplacement: placement.durableReplacement,
+          currentMessages = [
+            ...placement.messages,
+            ...currentMessages.filter((message) => pendingTails.has(message)),
+          ];
+          durableReplacement = {
+            ...placement.durableReplacement,
+            ...(durableReplacement?.afterCommit
+              ? { afterCommit: durableReplacement.afterCommit }
+              : {}),
           };
+          canonicalMessages = [...durableReplacement.messages, ...pendingTailMessages];
+          pendingAppendCount += 1;
+          logAppendRegistered(turn, phase, decision.reason, 'before-current-user');
+          continue;
         }
         // 'tail': a continuation has no current user to precede, so the ordinary
         // tail append already keeps real user input last.
       }
-      return {
-        type: 'append',
-        messages: [...currentMessages, decision.message],
-        message: decision.message,
-        tailMessages: [decision.message],
-        ...(durableReplacement ? { durableReplacement } : {}),
-      };
+      pendingTailMessages.push(decision.message);
+      currentMessages = [...currentMessages, decision.message];
+      canonicalMessages = [...canonicalMessages, decision.message];
+      pendingAppendCount += 1;
+      logAppendRegistered(turn, phase, decision.reason, 'tail');
+      continue;
+    }
+    if (pendingAppendCount > 0) {
+      // A durable replacement after a registered marker would have to rebase
+      // markers the hook never saw onto a history it rewrote. Production
+      // registers context compaction before every appending reminder, so this
+      // order is a composition bug; fail closed instead of guessing a rebase.
+      const reason =
+        'beforeLlmCall durable replacement after a pending appendMessage is unsupported';
+      turn.logger.error(
+        {
+          session_id: turn.input.sessionId,
+          turn_id: turn.input.turnId,
+          phase,
+          reason,
+        },
+        '[pi-turn-runner] beforeLlmCall replacement rejected',
+      );
+      return { type: 'abort', reason };
     }
     const invalidReplacementReason = validReplacement(decision.metadata);
     if (invalidReplacementReason) {
@@ -396,18 +473,41 @@ async function runBeforeLLM(
       '[pi-turn-runner] beforeLlmCall replaced context messages',
     );
   }
-  if (durableReplacement) {
+  if (durableReplacement || pendingTailMessages.length > 0) {
     return {
-      type: 'replace',
+      type: 'commit',
       messages: currentMessages,
-      durableMessages: durableReplacement.messages,
-      metadata: durableReplacement.metadata,
-      ...(durableReplacement.afterCommit ? { afterCommit: durableReplacement.afterCommit } : {}),
+      tailMessages: pendingTailMessages,
+      ...(durableReplacement ? { durableReplacement } : {}),
     };
   }
   return requestMessagesReplaced
     ? { type: 'requestOnly', messages: currentMessages }
     : { type: 'unchanged', messages };
+}
+
+interface DurableReplacement {
+  messages: AgentMessage[];
+  metadata: PiBeforeLlmCallReplaceMetadata;
+  afterCommit?: PiAfterLlmReplacementCommit;
+}
+
+function logAppendRegistered(
+  turn: turnState,
+  phase: 'initial' | 'iteration',
+  reason: string,
+  placement: 'tail' | 'before-current-user',
+): void {
+  turn.logger.info(
+    {
+      session_id: turn.input.sessionId,
+      turn_id: turn.input.turnId,
+      phase,
+      reason,
+      placement,
+    },
+    '[pi-turn-runner] beforeLlmCall registered hidden context message',
+  );
 }
 
 function captureInitialCurrentUser(
@@ -416,7 +516,7 @@ function captureInitialCurrentUser(
 ): AgentMessage | undefined {
   if (phase !== 'initial') return undefined;
   const candidate = messages.at(-1);
-  if (candidate?.role !== 'user') return undefined;
+  if (candidate?.role !== 'user' || isBackgroundTaskUserMessage(candidate)) return undefined;
   return messages.filter((message) => message === candidate).length === 1 ? candidate : undefined;
 }
 
@@ -445,36 +545,52 @@ function placeBeforeCurrentUser(input: {
   if (!input.durableReplacement) return { type: 'defer' };
   const currentUser = input.initialCurrentUser;
   if (!currentUser) {
-    // Continuation re-enters from history that can end with a tool round; with
-    // no real user at the tail there is nothing to precede. Aborting here would
-    // discard the durable replacement (e.g. a finished compaction) every retry.
-    if (input.initialMessages.at(-1)?.role !== 'user') return { type: 'tail' };
+    const tail = input.initialMessages.at(-1);
+    // A continuation or an explicitly internal user at the tail has no real
+    // user to precede. The ordinary tail path keeps the durable replacement
+    // (e.g. a finished compaction) while still appending the marker.
+    if (tail?.role !== 'user' || isBackgroundTaskUserMessage(tail)) return { type: 'tail' };
     return 'before-current-user could not locate one current real user';
   }
   const sourceIndex = input.initialMessages.length - 1;
+  // `currentUserSourceIndex` is reserved for placement (validReplacement
+  // rejects it from hooks), so its presence means an earlier hook in this
+  // pipeline already placed a marker and moved the exact current user to the
+  // tail of both views.
+  if (input.durableReplacement.metadata.currentUserSourceIndex !== undefined) {
+    return placeAfterEarlierPlacement(
+      { ...input, durableReplacement: input.durableReplacement },
+      currentUser,
+    );
+  }
+  const durable = input.durableReplacement.messages;
   const sourceIndexes = input.durableReplacement.metadata.replacementSourceIndexes;
-  const durableMatches = input.durableReplacement.messages.flatMap((message, index) =>
+  const durableMatches = durable.flatMap((message, index) =>
     message === currentUser || sourceIndexes?.[index] === sourceIndex ? [index] : [],
   );
   if (new Set(durableMatches).size > 1) {
     return 'before-current-user located multiple replacement users';
   }
-  const durableUserIndex = durableMatches[0];
-  const currentMatches = input.currentMessages.flatMap((message, index) =>
-    message === currentUser || index === durableUserIndex ? [index] : [],
-  );
-  if (new Set(currentMatches).size > 1) {
-    return 'before-current-user located multiple request users';
-  }
-  const currentUserIndex = currentMatches[0];
+  const durableUserIndex =
+    durableMatches[0] ?? lastIndexWhere(durable, (message) => isSameUser(message, currentUser));
+  const durableUser = durableUserIndex === undefined ? undefined : durable[durableUserIndex];
+  const currentUserIndex = locateRequestUser(input.currentMessages, {
+    currentUser,
+    durableUser,
+    durableMessages: durable,
+  });
+  if (typeof currentUserIndex === 'string') return currentUserIndex;
   const requestBase = input.currentMessages.filter((_message, index) => index !== currentUserIndex);
-  const durableBase = input.durableReplacement.messages.filter(
-    (_message, index) => index !== durableUserIndex,
-  );
+  const located =
+    currentUserIndex === undefined ? undefined : input.currentMessages[currentUserIndex];
+  // The compactor's copy leaves both views as the exact current user; anything
+  // else a hook put in the request is a request-only rewrite and stays there.
+  const requestUser = located === undefined || located === durableUser ? currentUser : located;
+  const durableBase = durable.filter((_message, index) => index !== durableUserIndex);
   const durableMessages = [...durableBase, input.marker, currentUser];
   return {
     type: 'placed',
-    messages: [...requestBase, input.marker, currentUser],
+    messages: [...requestBase, input.marker, requestUser],
     durableReplacement: {
       messages: durableMessages,
       metadata: withCurrentUserTailMetadata(
@@ -483,6 +599,125 @@ function placeBeforeCurrentUser(input: {
         durableMessages.length,
         sourceIndex,
       ),
+    },
+  };
+}
+
+/**
+ * Finds the current user in the request view. Durable positions say nothing
+ * here, because request-only hooks insert, drop and rewrite messages. The exact
+ * object (the initial user or the durable copy) wins. Otherwise only a message
+ * durable history does not hold can be the user: a clone with the same content
+ * and timestamp, or, while durable history still holds the user, a rewrite of
+ * it. A rewrite keeps the user's position, so only the last non-custom request
+ * message after the latest compaction summary qualifies; request-only user
+ * markers placed elsewhere (Tool Search catalog, PTC reminder) never do.
+ * Returns undefined when the request has none.
+ */
+function locateRequestUser(
+  messages: readonly AgentMessage[],
+  known: {
+    readonly currentUser: AgentMessage;
+    readonly durableUser: AgentMessage | undefined;
+    readonly durableMessages: readonly AgentMessage[];
+  },
+): number | string | undefined {
+  const identityMatches = messages.flatMap((message, index) =>
+    message === known.currentUser || message === known.durableUser ? [index] : [],
+  );
+  if (identityMatches.length > 1) return 'before-current-user located multiple request users';
+  if (identityMatches.length === 1) return identityMatches[0];
+  const durable = new Set(known.durableMessages);
+  const clone = lastIndexWhere(
+    messages,
+    (message) => !durable.has(message) && isSameUser(message, known.currentUser),
+  );
+  if (clone !== undefined || !known.durableUser) return clone;
+  const rewriteIndex = lastIndexWhere(messages, (message) => message.role !== 'custom');
+  if (rewriteIndex === undefined) return undefined;
+  const summaryIndex =
+    lastIndexWhere(messages, (message) => message.role === 'compactionSummary') ?? -1;
+  const rewrite = messages[rewriteIndex]!;
+  return rewriteIndex > summaryIndex &&
+    rewrite.role === 'user' &&
+    !durable.has(rewrite) &&
+    !isBackgroundTaskUserMessage(rewrite)
+    ? rewriteIndex
+    : undefined;
+}
+
+function isSameUser(message: AgentMessage, user: AgentMessage): boolean {
+  return (
+    message.role === 'user' &&
+    user.role === 'user' &&
+    message.timestamp === user.timestamp &&
+    isDeepStrictEqual(message.content, user.content)
+  );
+}
+
+function lastIndexWhere(
+  messages: readonly AgentMessage[],
+  predicate: (message: AgentMessage) => boolean,
+): number | undefined {
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    if (predicate(messages[index]!)) return index;
+  }
+  return undefined;
+}
+
+/**
+ * Places another marker once an earlier placement already put the exact
+ * current user at the durable tail. Markers keep registration order, all
+ * before the current user. In the request view `locateRequestUser` finds the
+ * user even if a request-only hook rewrote it since (e.g. a media guard
+ * replacing an image block).
+ */
+function placeAfterEarlierPlacement(
+  input: {
+    readonly currentMessages: readonly AgentMessage[];
+    readonly durableReplacement: {
+      readonly messages: AgentMessage[];
+      readonly metadata: PiBeforeLlmCallReplaceMetadata;
+    };
+    readonly marker: PiBeforeLlmCallAppendMessage;
+  },
+  currentUser: AgentMessage,
+):
+  | string
+  | {
+      readonly type: 'placed';
+      readonly messages: AgentMessage[];
+      readonly durableReplacement: {
+        readonly messages: AgentMessage[];
+        readonly metadata: PiBeforeLlmCallReplaceMetadata;
+      };
+    } {
+  const durable = input.durableReplacement.messages;
+  if (durable.at(-1) !== currentUser || durable.indexOf(currentUser) !== durable.length - 1) {
+    return 'before-current-user lost the placed current user';
+  }
+  const requestUserIndex = locateRequestUser(input.currentMessages, {
+    currentUser,
+    durableUser: currentUser,
+    durableMessages: durable,
+  });
+  if (typeof requestUserIndex === 'string') return requestUserIndex;
+  if (requestUserIndex === undefined) return 'before-current-user lost the placed request user';
+  const durableMessages = [...durable.slice(0, -1), input.marker, currentUser];
+  return {
+    type: 'placed',
+    messages: [
+      ...input.currentMessages.slice(0, requestUserIndex),
+      input.marker,
+      ...input.currentMessages.slice(requestUserIndex),
+    ],
+    durableReplacement: {
+      messages: durableMessages,
+      metadata: {
+        ...input.durableReplacement.metadata,
+        messagesAfter: durableMessages.length,
+        placedMarkerCount: (input.durableReplacement.metadata.placedMarkerCount ?? 1) + 1,
+      },
     },
   };
 }
@@ -501,6 +736,7 @@ function withCurrentUserTailMetadata(
     ...metadata,
     messagesAfter,
     currentUserSourceIndex,
+    placedMarkerCount: 1,
     ...(replacementSourceIndexes === undefined ? {} : { replacementSourceIndexes }),
   };
 }
@@ -525,6 +761,9 @@ function validReplacement(metadata: PiBeforeLlmCallReplaceMetadata): string | un
   if (!metadata || typeof metadata !== 'object') return 'metadata is required';
   if (Object.hasOwn(metadata, 'currentUserSourceIndex')) {
     return 'currentUserSourceIndex is reserved for placement';
+  }
+  if (Object.hasOwn(metadata, 'placedMarkerCount')) {
+    return 'placedMarkerCount is reserved for placement';
   }
   if (!metadata.replacementId) return 'replacementId is required';
   if (!metadata.strategyVersion) return 'strategyVersion is required';
@@ -569,6 +808,21 @@ function withHeaders(inner: StreamFn | undefined, headers: Record<string, string
   }) as StreamFn;
 }
 
+/**
+ * A request that carries a session identifier carries `resolve()` instead,
+ * read as it is sent; the Providers derive their cache key and affinity
+ * headers from it. A request without one (an isolated side request) keeps none.
+ */
+export function withSessionIdentity(inner: StreamFn | undefined, resolve: () => string): StreamFn {
+  const base = inner ?? streamSimple;
+  return ((model, context, options) =>
+    base(
+      model,
+      context,
+      options?.sessionId === undefined ? options : { ...options, sessionId: resolve() },
+    )) as StreamFn;
+}
+
 function withFetch(inner: StreamFn | undefined, fetch: SimpleStreamOptions['fetch']): StreamFn {
   const base = inner ?? streamSimple;
   return ((model, context, options) => {
@@ -601,25 +855,43 @@ function withMaxTokens(inner: StreamFn | undefined, maxTokens: number): StreamFn
  * cap, so a provider that allows less still wins and nothing downstream can
  * widen a budget the host already clamped.
  *
- * No cap means the caller keeps its stream function untouched. A cap that is
- * present but not a positive integer is rejected here, while the turn is being
- * assembled, rather than silently degrading into "no ceiling".
+ * No cap means the caller keeps its stream function untouched. Static caps
+ * are validated at assembly; dynamic allowance is re-read and validated at
+ * every physical attempt, so retries cannot reuse an exhausted allowance.
  */
+function assertOutputTokenCap(cap: number): void {
+  if (!Number.isInteger(cap) || cap <= 0) {
+    throw new TypeError(`host_max_output_tokens_invalid: ${String(cap)} is not a positive integer`);
+  }
+}
+
+/** Numeric view for request diagnostics and the final provider admission seam. */
+export function resolveHostOutputTokenCap(
+  config: Pick<LLMModelConfig, 'hostMaxOutputTokens' | 'resolveHostMaxOutputTokens'>,
+): number | undefined {
+  const dynamic = config.resolveHostMaxOutputTokens?.();
+  if (dynamic === 0) throw new Error('host_output_budget_exhausted');
+  if (dynamic !== undefined) assertOutputTokenCap(dynamic);
+  if (config.hostMaxOutputTokens !== undefined) assertOutputTokenCap(config.hostMaxOutputTokens);
+  const caps = [dynamic, config.hostMaxOutputTokens].filter(
+    (cap): cap is number => cap !== undefined,
+  );
+  return caps.length ? Math.min(...caps) : undefined;
+}
+
 function withHostMaxOutputTokens(
   inner: StreamFn | undefined,
-  hostMaxOutputTokens: number | undefined,
+  config: Pick<LLMModelConfig, 'hostMaxOutputTokens' | 'resolveHostMaxOutputTokens'>,
 ): StreamFn | undefined {
-  if (hostMaxOutputTokens === undefined) return inner;
-  if (!Number.isInteger(hostMaxOutputTokens) || hostMaxOutputTokens <= 0) {
-    throw new TypeError(
-      `host_max_output_tokens_invalid: ${String(hostMaxOutputTokens)} is not a positive integer`,
-    );
-  }
+  if (config.hostMaxOutputTokens === undefined && !config.resolveHostMaxOutputTokens) return inner;
+  if (config.hostMaxOutputTokens !== undefined) assertOutputTokenCap(config.hostMaxOutputTokens);
   const base = inner ?? streamSimple;
   return ((model, context, options) => {
+    const cap = resolveHostOutputTokenCap(config);
+    if (cap === undefined) return base(model, context, options);
     return base(model, context, {
       ...(options ?? {}),
-      maxTokens: smallestPositive([hostMaxOutputTokens, options?.maxTokens, model?.maxTokens]),
+      maxTokens: smallestPositive([cap, options?.maxTokens, model?.maxTokens]),
     });
   }) as StreamFn;
 }

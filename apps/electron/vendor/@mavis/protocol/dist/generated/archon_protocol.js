@@ -1,5 +1,6 @@
 /* eslint-disable */
-// AUTO-GENERATED from weaver/idl/matrix/archon_server/archon_protocol.thrift via
+// AUTO-GENERATED from weaver/idl/matrix/archon_server/archon_protocol.thrift
+// and SafetyAction in the sibling archon_server.thrift via
 // @creditkarma/thrift-typescript. Do NOT edit by hand. Run `pnpm gen:ts` in
 // packages/protocol to regenerate.
 //
@@ -18,6 +19,14 @@ export var PluginCapabilityType;
     PluginCapabilityType[PluginCapabilityType["MCP"] = 2] = "MCP";
     PluginCapabilityType[PluginCapabilityType["SKILL"] = 3] = "SKILL";
 })(PluginCapabilityType || (PluginCapabilityType = {}));
+export var SafetyAction;
+(function (SafetyAction) {
+    SafetyAction[SafetyAction["Pass"] = 1] = "Pass";
+    SafetyAction[SafetyAction["Block"] = 2] = "Block";
+    SafetyAction[SafetyAction["Replace"] = 3] = "Replace";
+    SafetyAction[SafetyAction["Guide"] = 4] = "Guide";
+    SafetyAction[SafetyAction["Unavailable"] = 5] = "Unavailable";
+})(SafetyAction || (SafetyAction = {}));
 export var ProtocolErrorCode;
 (function (ProtocolErrorCode) {
     ProtocolErrorCode[ProtocolErrorCode["INVALID_REQUEST"] = 1] = "INVALID_REQUEST";
@@ -28,6 +37,10 @@ export var ProtocolErrorCode;
     ProtocolErrorCode[ProtocolErrorCode["ABORTED"] = 6] = "ABORTED";
     ProtocolErrorCode[ProtocolErrorCode["RUNTIME_UNAVAILABLE"] = 7] = "RUNTIME_UNAVAILABLE";
     ProtocolErrorCode[ProtocolErrorCode["INTERNAL"] = 8] = "INTERNAL";
+    ProtocolErrorCode[ProtocolErrorCode["RUN_TOKEN_INVALID"] = 40101] = "RUN_TOKEN_INVALID";
+    ProtocolErrorCode[ProtocolErrorCode["RUN_NOT_FOUND"] = 40401] = "RUN_NOT_FOUND";
+    ProtocolErrorCode[ProtocolErrorCode["LEASE_STALE"] = 40901] = "LEASE_STALE";
+    ProtocolErrorCode[ProtocolErrorCode["NOT_CONTINUABLE"] = 40903] = "NOT_CONTINUABLE";
     ProtocolErrorCode[ProtocolErrorCode["USAGE_LIMIT_EXCEEDED"] = 42212] = "USAGE_LIMIT_EXCEEDED";
     ProtocolErrorCode[ProtocolErrorCode["INTERNAL_ERROR"] = 50001] = "INTERNAL_ERROR";
     ProtocolErrorCode[ProtocolErrorCode["LLM_CREDITS_EXHAUSTED"] = 50110] = "LLM_CREDITS_EXHAUSTED";
@@ -37,6 +50,8 @@ export var ProtocolErrorCode;
     ProtocolErrorCode[ProtocolErrorCode["LLM_MIGRATION_ERROR"] = 50114] = "LLM_MIGRATION_ERROR";
     ProtocolErrorCode[ProtocolErrorCode["SAFETY_UNAVAILABLE"] = 50200] = "SAFETY_UNAVAILABLE";
     ProtocolErrorCode[ProtocolErrorCode["SAFETY_SENSITIVE"] = 50201] = "SAFETY_SENSITIVE";
+    ProtocolErrorCode[ProtocolErrorCode["HARNESS_SATURATED"] = 50301] = "HARNESS_SATURATED";
+    ProtocolErrorCode[ProtocolErrorCode["HARNESS_DRAINING"] = 50302] = "HARNESS_DRAINING";
     ProtocolErrorCode[ProtocolErrorCode["CORRUPTED_THINKING"] = 60001] = "CORRUPTED_THINKING";
 })(ProtocolErrorCode || (ProtocolErrorCode = {}));
 export var PermissionPolicyType;
@@ -98,6 +113,7 @@ export var AttachmentKind;
     AttachmentKind[AttachmentKind["IMAGE"] = 1] = "IMAGE";
     AttachmentKind[AttachmentKind["VIDEO"] = 2] = "VIDEO";
     AttachmentKind[AttachmentKind["AUDIO"] = 3] = "AUDIO";
+    AttachmentKind[AttachmentKind["FOLDER"] = 4] = "FOLDER";
 })(AttachmentKind || (AttachmentKind = {}));
 export var RuntimeActionType;
 (function (RuntimeActionType) {
@@ -128,7 +144,14 @@ export var RuntimeEventType;
     RuntimeEventType[RuntimeEventType["TURN_TERMINAL"] = 4] = "TURN_TERMINAL";
     RuntimeEventType[RuntimeEventType["DEBUG_TRACE"] = 5] = "DEBUG_TRACE";
     RuntimeEventType[RuntimeEventType["MESSAGE_PERSISTED"] = 6] = "MESSAGE_PERSISTED";
+    RuntimeEventType[RuntimeEventType["SAFETY_RECALL"] = 7] = "SAFETY_RECALL";
 })(RuntimeEventType || (RuntimeEventType = {}));
+export var SafetyRecallScope;
+(function (SafetyRecallScope) {
+    SafetyRecallScope[SafetyRecallScope["ATTEMPT"] = 1] = "ATTEMPT";
+    SafetyRecallScope[SafetyRecallScope["TURN"] = 2] = "TURN";
+    SafetyRecallScope[SafetyRecallScope["MESSAGE"] = 3] = "MESSAGE";
+})(SafetyRecallScope || (SafetyRecallScope = {}));
 export var RuntimeDebugTraceLevel;
 (function (RuntimeDebugTraceLevel) {
     RuntimeDebugTraceLevel[RuntimeDebugTraceLevel["DEBUG"] = 1] = "DEBUG";
@@ -144,7 +167,19 @@ export var HarnessControlMode;
     HarnessControlMode[HarnessControlMode["REWIND"] = 4] = "REWIND";
     HarnessControlMode[HarnessControlMode["INJECT"] = 5] = "INJECT";
     HarnessControlMode[HarnessControlMode["START_TRANSFER"] = 6] = "START_TRANSFER";
+    HarnessControlMode[HarnessControlMode["EXECUTION_ATTACH"] = 7] = "EXECUTION_ATTACH";
+    HarnessControlMode[HarnessControlMode["EXECUTION_STOP"] = 8] = "EXECUTION_STOP";
+    HarnessControlMode[HarnessControlMode["EXECUTION_STATUS"] = 9] = "EXECUTION_STATUS";
+    HarnessControlMode[HarnessControlMode["EXECUTION_SNAPSHOT"] = 10] = "EXECUTION_SNAPSHOT";
+    HarnessControlMode[HarnessControlMode["EXECUTION_READ_SNAPSHOT"] = 11] = "EXECUTION_READ_SNAPSHOT";
+    HarnessControlMode[HarnessControlMode["INJECT_USER_MESSAGE"] = 1006] = "INJECT_USER_MESSAGE";
 })(HarnessControlMode || (HarnessControlMode = {}));
+export var SessionExecutionAdmissionKind;
+(function (SessionExecutionAdmissionKind) {
+    SessionExecutionAdmissionKind[SessionExecutionAdmissionKind["TURN"] = 1] = "TURN";
+    SessionExecutionAdmissionKind[SessionExecutionAdmissionKind["SHELL"] = 2] = "SHELL";
+    SessionExecutionAdmissionKind[SessionExecutionAdmissionKind["CONTROL"] = 3] = "CONTROL";
+})(SessionExecutionAdmissionKind || (SessionExecutionAdmissionKind = {}));
 export var AgentToolMode;
 (function (AgentToolMode) {
     AgentToolMode[AgentToolMode["OMIT"] = 1] = "OMIT";
@@ -159,10 +194,19 @@ export var SystemReminderFrequencyType;
     SystemReminderFrequencyType[SystemReminderFrequencyType["COOLDOWN"] = 4] = "COOLDOWN";
     SystemReminderFrequencyType[SystemReminderFrequencyType["ONE_SHOT"] = 5] = "ONE_SHOT";
 })(SystemReminderFrequencyType || (SystemReminderFrequencyType = {}));
+export var SafetyStage;
+(function (SafetyStage) {
+    SafetyStage[SafetyStage["INPUT"] = 1] = "INPUT";
+    SafetyStage[SafetyStage["OUTPUT"] = 2] = "OUTPUT";
+    SafetyStage[SafetyStage["THINKING"] = 3] = "THINKING";
+    SafetyStage[SafetyStage["TOOL_ARGS"] = 4] = "TOOL_ARGS";
+    SafetyStage[SafetyStage["TOOL_RESULT"] = 5] = "TOOL_RESULT";
+})(SafetyStage || (SafetyStage = {}));
 export var CommunicateSource;
 (function (CommunicateSource) {
     CommunicateSource[CommunicateSource["ToolCall"] = 1] = "ToolCall";
     CommunicateSource[CommunicateSource["TeamEngine"] = 2] = "TeamEngine";
+    CommunicateSource[CommunicateSource["ExternalSession"] = 3] = "ExternalSession";
 })(CommunicateSource || (CommunicateSource = {}));
 export var HarnessSessionTransferPurpose;
 (function (HarnessSessionTransferPurpose) {
@@ -174,6 +218,41 @@ export var SafetyCheckVersion;
     SafetyCheckVersion[SafetyCheckVersion["V1"] = 1] = "V1";
     SafetyCheckVersion[SafetyCheckVersion["V2"] = 2] = "V2";
 })(SafetyCheckVersion || (SafetyCheckVersion = {}));
+export var HarnessBusyReason;
+(function (HarnessBusyReason) {
+    HarnessBusyReason[HarnessBusyReason["TURN"] = 1] = "TURN";
+    HarnessBusyReason[HarnessBusyReason["COMPACTION"] = 2] = "COMPACTION";
+    HarnessBusyReason[HarnessBusyReason["MATERIALIZE"] = 3] = "MATERIALIZE";
+    HarnessBusyReason[HarnessBusyReason["MUTATION"] = 4] = "MUTATION";
+})(HarnessBusyReason || (HarnessBusyReason = {}));
+export var HarnessResumeFrom;
+(function (HarnessResumeFrom) {
+    HarnessResumeFrom[HarnessResumeFrom["TAIL"] = 1] = "TAIL";
+    HarnessResumeFrom[HarnessResumeFrom["PENDING_TOOL_CALLS"] = 2] = "PENDING_TOOL_CALLS";
+})(HarnessResumeFrom || (HarnessResumeFrom = {}));
+export var HarnessContinuationState;
+(function (HarnessContinuationState) {
+    HarnessContinuationState[HarnessContinuationState["UNAVAILABLE"] = 0] = "UNAVAILABLE";
+    HarnessContinuationState[HarnessContinuationState["AVAILABLE"] = 1] = "AVAILABLE";
+    HarnessContinuationState[HarnessContinuationState["WAITING_FOR_USER"] = 3] = "WAITING_FOR_USER";
+})(HarnessContinuationState || (HarnessContinuationState = {}));
+export var HarnessYieldReason;
+(function (HarnessYieldReason) {
+    HarnessYieldReason[HarnessYieldReason["APPROVAL_HOLD"] = 3] = "APPROVAL_HOLD";
+    HarnessYieldReason[HarnessYieldReason["USER_INPUT_HOLD"] = 4] = "USER_INPUT_HOLD";
+    HarnessYieldReason[HarnessYieldReason["DRAIN"] = 5] = "DRAIN";
+})(HarnessYieldReason || (HarnessYieldReason = {}));
+export var HarnessAbortResult;
+(function (HarnessAbortResult) {
+    HarnessAbortResult[HarnessAbortResult["ABORTED"] = 1] = "ABORTED";
+    HarnessAbortResult[HarnessAbortResult["ALREADY_TERMINAL"] = 2] = "ALREADY_TERMINAL";
+    HarnessAbortResult[HarnessAbortResult["TIMEOUT"] = 3] = "TIMEOUT";
+})(HarnessAbortResult || (HarnessAbortResult = {}));
+export var HarnessMaterializeMode;
+(function (HarnessMaterializeMode) {
+    HarnessMaterializeMode[HarnessMaterializeMode["DISPATCH"] = 1] = "DISPATCH";
+    HarnessMaterializeMode[HarnessMaterializeMode["SUPPLEMENTAL"] = 2] = "SUPPLEMENTAL";
+})(HarnessMaterializeMode || (HarnessMaterializeMode = {}));
 export var RespDataType;
 (function (RespDataType) {
     RespDataType[RespDataType["AGENT_MESSAGE"] = 2] = "AGENT_MESSAGE";

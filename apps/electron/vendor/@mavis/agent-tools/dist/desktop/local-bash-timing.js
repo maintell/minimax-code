@@ -2,8 +2,16 @@ export const DEFAULT_FOREGROUND_BASH_TIMEOUT_SECONDS = 120;
 export const MAX_FOREGROUND_BASH_TIMEOUT_SECONDS = 300;
 export const MAX_MANAGED_BASH_TIMEOUT_SECONDS = 3_600;
 export const MAX_BASH_TIMEOUT_SECONDS = 2_147_483;
+/** Most seconds an explicit background command runs; a longer request is capped and stated. */
+export const MAX_EXPLICIT_BACKGROUND_BASH_TIMEOUT_SECONDS = 86_400;
 export const DEFAULT_FOREGROUND_BASH_SOFT_YIELD_MS = 60_000;
-export function resolveLocalBashTiming(timeout, mode) {
+/**
+ * `maxManagedSeconds`: default and cap of a managed foreground command, for a
+ * host whose limit is lower than the desktop one. `maxForegroundSeconds`: most
+ * seconds a host runs one foreground command; a direct foreground command takes
+ * the lower of it and the ordinary 300s.
+ */
+export function resolveLocalBashTiming(timeout, mode, maxManagedSeconds = MAX_MANAGED_BASH_TIMEOUT_SECONDS, maxForegroundSeconds = MAX_FOREGROUND_BASH_TIMEOUT_SECONDS) {
     const normalizedTimeout = mode === 'managed_foreground' &&
         timeout !== undefined &&
         (!Number.isFinite(timeout) || timeout <= 0)
@@ -12,20 +20,29 @@ export function resolveLocalBashTiming(timeout, mode) {
     if (normalizedTimeout !== undefined &&
         (!Number.isFinite(normalizedTimeout) ||
             normalizedTimeout <= 0 ||
-            (mode !== 'managed_foreground' && normalizedTimeout > MAX_BASH_TIMEOUT_SECONDS))) {
-        throw new Error(`timeout must be a finite positive number of seconds, at most ${MAX_BASH_TIMEOUT_SECONDS}.`);
+            (mode === 'direct_foreground' && normalizedTimeout > MAX_BASH_TIMEOUT_SECONDS))) {
+        throw new Error(`timeout_ms must be a finite positive number of milliseconds, at most ${MAX_BASH_TIMEOUT_SECONDS * 1000}.`);
     }
     const commandTimeoutSeconds = mode === 'explicit_background'
-        ? normalizedTimeout
+        ? normalizedTimeout === undefined
+            ? undefined
+            : Math.min(normalizedTimeout, MAX_EXPLICIT_BACKGROUND_BASH_TIMEOUT_SECONDS)
         : mode === 'managed_foreground'
-            ? Math.min(normalizedTimeout ?? MAX_MANAGED_BASH_TIMEOUT_SECONDS, MAX_MANAGED_BASH_TIMEOUT_SECONDS)
-            : Math.min(normalizedTimeout ?? DEFAULT_FOREGROUND_BASH_TIMEOUT_SECONDS, MAX_FOREGROUND_BASH_TIMEOUT_SECONDS);
+            ? Math.min(normalizedTimeout ?? maxManagedSeconds, maxManagedSeconds)
+            : Math.min(normalizedTimeout ?? DEFAULT_FOREGROUND_BASH_TIMEOUT_SECONDS, MAX_FOREGROUND_BASH_TIMEOUT_SECONDS, maxForegroundSeconds);
     return {
         commandTimeoutSeconds,
         ...(normalizedTimeout !== undefined && normalizedTimeout !== commandTimeoutSeconds
             ? { requestedTimeoutSeconds: normalizedTimeout }
             : {}),
     };
+}
+/**
+ * A timeout held in seconds, written as the model passes it (`timeout_ms`).
+ * Rounded: a fractional second comes from a millisecond request.
+ */
+export function bashTimeoutMs(seconds) {
+    return `${Math.round(seconds * 1000)}ms`;
 }
 export function validateBashCommand(command) {
     if (typeof command !== 'string' || command.trim().length === 0) {
@@ -34,7 +51,7 @@ export function validateBashCommand(command) {
 }
 export function withLocalBashTiming(result, timing) {
     const text = timing.requestedTimeoutSeconds !== undefined
-        ? `${result.text}\n\n[bash timeout: requested ${timing.requestedTimeoutSeconds}s; effective ${timing.commandTimeoutSeconds}s command limit.]`
+        ? `${result.text}\n\n[bash timeout: requested ${bashTimeoutMs(timing.requestedTimeoutSeconds)}; effective ${bashTimeoutMs(timing.commandTimeoutSeconds ?? 0)} command limit.]`
         : result.text;
     return {
         ...result,

@@ -6,7 +6,7 @@ import { LocalSkillHubInstallError } from './hub-errors.js';
 import { writeInstalledSkill } from './hub-install.js';
 import { deriveSkillName, resolveInstallSkillName } from './skill-name-utils.js';
 import { scanRemoteSkillArchiveSource, selectRemoteSkillInstall, toLocalSkillPreviewResp, } from './remote/archive.js';
-import { remoteSkillArchiveCacheKeys, remoteSkillInstallHint, remoteSkillUrlCacheKey, RemoteSkillPreviewCache, } from './remote/cache.js';
+import { narrowRemoteSkillScan, remoteSkillCacheLookups, remoteSkillInstallHint, remoteSkillResolvedCacheKeys, remoteSkillResolvedScope, remoteSkillUrlCacheKey, RemoteSkillPreviewCache, } from './remote/cache.js';
 import { managedBackendRoutingHeaders, } from '@mavis/agent-tools/desktop';
 export { LocalSkillHubInstallError } from './hub-errors.js';
 const USER_SOURCE_TYPE = 2;
@@ -225,18 +225,21 @@ export class LocalSkillHubStore {
         return selectRemoteSkillInstall(await this.scanRemoteSkill(sourceUrl, { promoteRepoKeys: false }), remoteSkillInstallHint(sourceUrl));
     }
     async scanRemoteSkill(sourceUrl, options) {
-        const lookupKeys = remoteSkillArchiveCacheKeys(sourceUrl, undefined, options.ref);
-        const cached = this.remoteSkillPreviewCache.read(lookupKeys);
-        if (cached)
-            return cached;
+        const cached = this.remoteSkillPreviewCache.read(remoteSkillCacheLookups(sourceUrl, options.ref));
+        if (cached) {
+            const result = await cached.promise;
+            if (!cached.scope)
+                return result;
+            const narrowed = narrowRemoteSkillScan(result, sourceUrl, cached.scope);
+            if (narrowed)
+                return narrowed;
+        }
         const promise = scanRemoteSkillArchiveSource(sourceUrl, {
             fetch: this.options.fetch ?? fetch,
             ref: options.ref,
         });
-        const writeKeys = options.promoteRepoKeys
-            ? lookupKeys
-            : [remoteSkillUrlCacheKey(sourceUrl, options.ref)];
-        const initialEntry = this.remoteSkillPreviewCache.write(writeKeys, promise);
+        // Until the download resolves which ref the URL names, only this exact URL may share it.
+        const initialEntry = this.remoteSkillPreviewCache.write([remoteSkillUrlCacheKey(sourceUrl, options.ref)], promise);
         let result;
         try {
             result = await promise;
@@ -247,7 +250,7 @@ export class LocalSkillHubStore {
         }
         try {
             if (options.promoteRepoKeys) {
-                this.remoteSkillPreviewCache.write(remoteSkillArchiveCacheKeys(sourceUrl, result.repoInfo, options.ref), Promise.resolve(result));
+                this.remoteSkillPreviewCache.write(remoteSkillResolvedCacheKeys(sourceUrl, result.repoInfo, options.ref), Promise.resolve(result), remoteSkillResolvedScope(sourceUrl, result.repoInfo, options.ref));
             }
         }
         catch {
@@ -285,18 +288,10 @@ export class LocalSkillHubStore {
     async queryRemote(input, file) {
         if (!(this.options.remoteEnabled ?? isManagedRuntime)())
             return undefined;
-        const { requestUrl, accessToken, buildEnv } = this.remoteRequest(input);
+        const initial = this.remoteRequest(input);
         let response;
         try {
-            response = await (this.options.fetch ?? fetch)(requestUrl, {
-                method: 'GET',
-                headers: {
-                    'User-Agent': 'MiniMaxAgent',
-                    ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
-                    ...managedBackendRoutingHeaders(this.options.routingContextGetter?.(), this.options.buildEnv ? buildEnv : process.env.MAVIS_BUILD_ENV),
-                },
-                signal: AbortSignal.timeout(REMOTE_SKILL_HUB_TIMEOUT_MS),
-            });
+            response = await this.fetchRemoteHub(input, initial);
         }
         catch {
             return undefined;
@@ -314,15 +309,44 @@ export class LocalSkillHubStore {
             return undefined;
         return projectRemoteHubResponse(payload, file);
     }
+    async fetchRemoteHub(input, initial) {
+        const response = await this.sendRemoteHubQuery(initial);
+        if (response.status !== 401 ||
+            !initial.accessToken ||
+            !this.options.authContextInvalidator ||
+            this.options.authContextGetter?.()?.loginEpoch !== initial.loginEpoch) {
+            return response;
+        }
+        await this.options.authContextInvalidator(initial.accessToken, initial.loginEpoch);
+        const refreshed = this.remoteRequest(input);
+        if (refreshed.loginEpoch !== initial.loginEpoch ||
+            !refreshed.accessToken ||
+            refreshed.accessToken === initial.accessToken) {
+            return response;
+        }
+        return this.sendRemoteHubQuery(refreshed);
+    }
+    sendRemoteHubQuery({ requestUrl, accessToken, buildEnv, }) {
+        return (this.options.fetch ?? fetch)(requestUrl, {
+            method: 'GET',
+            headers: {
+                'User-Agent': 'MiniMaxAgent',
+                ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
+                ...managedBackendRoutingHeaders(this.options.routingContextGetter?.(), this.options.buildEnv ? buildEnv : process.env.MAVIS_BUILD_ENV),
+            },
+            signal: AbortSignal.timeout(REMOTE_SKILL_HUB_TIMEOUT_MS),
+        });
+    }
     remoteRequest(input) {
         const buildEnv = (this.options.buildEnv ?? getRuntimeBuildEnv)();
         const requestUrl = buildRemoteQuery(this.remoteUrl(undefined, buildEnv), input);
         const authContext = this.options.authContextGetter?.();
         const accessToken = authContext?.accessToken?.trim();
         const realUserID = authContext?.realUserID?.trim();
+        const loginEpoch = authContext?.loginEpoch;
         if (accessToken && realUserID)
             requestUrl.searchParams.set('user_id', realUserID);
-        return { requestUrl, accessToken, buildEnv };
+        return { requestUrl, accessToken, loginEpoch, buildEnv };
     }
     remoteUrl(region, buildEnv) {
         const resolvedRegion = region ?? (this.options.region ?? getRuntimeRegion)();
@@ -425,7 +449,8 @@ function readNumberRecord(value) {
 function isHttpUrl(value) {
     return /^https?:\/\//iu.test(value);
 }
-function skillLocationUri(filePath) {
+/** Registry `locationUri` (`files://`) of a SKILL.md path; also keys Work Share provenance. */
+export function skillLocationUri(filePath) {
     return pathToFileURL(filePath).href.replace(/^file:/u, 'files:');
 }
 function validateAgentName(agentName) {

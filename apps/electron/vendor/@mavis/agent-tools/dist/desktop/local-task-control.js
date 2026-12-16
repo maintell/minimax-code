@@ -32,11 +32,17 @@ var __runInitializers = (this && this.__runInitializers) || function (thisArg, i
     }
     return useValue ? value : void 0;
 };
-import { bindTool } from '@mavis/agent-core/tools';
+import { bindTool, withProgrammaticResult, } from '@mavis/agent-core/tools';
 import { isActiveTaskStatus } from '@mavis/background-task';
 import { LocalTaskOutputToolDef, LocalTaskQueryToolDef, LocalTaskStopToolDef, } from './builtin-defs.js';
 import { formatBashExecutionOutcome, readBashExecutionOutcome } from './local-bash-result.js';
+import { isPtcChildCall } from './output-limit.js';
+import { withDesktopCompletenessReport } from './ptc-result-projection.js';
+export const TASK_POLLING_NO_PROGRESS_CODE = 'TASK_POLLING_NO_PROGRESS';
 const MAX_TASK_OUTPUT_WAIT_MS = 30_000;
+const PTC_NO_PROGRESS_READ_LIMIT = 3;
+const MAX_TRACKED_TASK_READS = 64;
+const MAX_TRACKED_PTC_PROGRAMS = 32;
 let LocalTaskQueryTool = (() => {
     let _classDecorators = [bindTool(LocalTaskQueryToolDef)];
     let _classDescriptor;
@@ -95,8 +101,10 @@ let LocalTaskOutputTool = (() => {
             __runInitializers(_classThis, _classExtraInitializers);
         }
         adapter;
-        // A turn's tool instance only needs its latest read, not a growing task/session cache.
-        lastRead;
+        // Keyed per (sessionId, turnId, taskId) so alternating reads of parallel tasks keep independent state.
+        lastReads = new Map();
+        // Bounded per-(sessionId, turnId, parentToolCallId) streaks to break no-progress while loops inside run_code.
+        ptcProgramReads = new Map();
         constructor(adapter) {
             this.adapter = adapter;
         }
@@ -106,18 +114,56 @@ let LocalTaskOutputTool = (() => {
             const waitMsClamped = requestedWaitMs !== undefined && requestedWaitMs > MAX_TASK_OUTPUT_WAIT_MS;
             const task = await this.adapter.get(ctx, input.task_id);
             if (!task) {
-                this.lastRead = undefined;
+                this.lastReads.delete(taskReadKey(ctx, input.task_id));
+                this.clearPtcTaskStreak(ctx, input.task_id);
                 return notFound(LocalTaskOutputToolDef.name, input.task_id, {
                     effective_wait_ms: effectiveWaitMs,
                     wait_ms_clamped: waitMsClamped,
                 });
             }
-            const read = await this.adapter.readOutput(ctx, input.task_id, {
-                ...(input.offset === undefined ? {} : { offset: input.offset }),
-                waitMs: effectiveWaitMs,
-                ...(signal ? { signal } : {}),
-            });
+            const ptcChild = isPtcChildCall(ctx);
+            const priorPtcStreak = ptcChild ? this.getPtcTaskStreak(ctx, input.task_id) : undefined;
+            let preRead;
+            if (priorPtcStreak &&
+                priorPtcStreak.noProgressCount >= PTC_NO_PROGRESS_READ_LIMIT - 1 &&
+                !signal?.aborted &&
+                isActiveTaskStatus(task.status)) {
+                const probe = await this.adapter.readOutput(ctx, input.task_id, {
+                    offset: priorPtcStreak.nextOffset,
+                    waitMs: 0,
+                    ...(signal ? { signal } : {}),
+                });
+                const probeStatus = probe.status ?? task.status;
+                const hasNewOutput = (probe.nextOffset !== undefined && probe.nextOffset > priorPtcStreak.nextOffset) ||
+                    (probe.nextOffset === undefined && Boolean(probe.content));
+                if (isActiveTaskStatus(probeStatus) &&
+                    probeStatus === priorPtcStreak.status &&
+                    !hasNewOutput) {
+                    const nextCount = priorPtcStreak.noProgressCount + 1;
+                    this.setPtcTaskStreak(ctx, input.task_id, {
+                        status: probeStatus,
+                        nextOffset: priorPtcStreak.nextOffset,
+                        noProgressCount: nextCount,
+                    });
+                    return pollingNoProgressError(LocalTaskOutputToolDef.name, input.task_id, probeStatus, priorPtcStreak.nextOffset, nextCount, {
+                        effective_wait_ms: 0,
+                        wait_ms_clamped: waitMsClamped,
+                    });
+                }
+                if (input.offset === priorPtcStreak.nextOffset) {
+                    preRead = probe;
+                }
+            }
+            const read = preRead ??
+                (await this.adapter.readOutput(ctx, input.task_id, {
+                    ...(input.offset === undefined ? {} : { offset: input.offset }),
+                    waitMs: effectiveWaitMs,
+                    ...(signal ? { signal } : {}),
+                }));
             const status = read.status ?? task.status;
+            if (!signal?.aborted && ptcChild) {
+                this.recordPtcTaskRead(ctx, input.task_id, status, read.nextOffset);
+            }
             const snapshot = read.task ?? task;
             const execution = readBashExecutionOutcome(snapshot.metadata?.bashDetails);
             const output = snapshot.metadata?.bashDetails?.output;
@@ -156,20 +202,20 @@ let LocalTaskOutputTool = (() => {
             return result;
         }
         pollingHint(ctx, taskId, read) {
-            const previous = this.lastRead;
-            this.lastRead = undefined;
+            const key = taskReadKey(ctx, taskId);
+            const previous = this.lastReads.get(key);
             if (!isActiveTaskStatus(read.status) ||
                 read.nextOffset === undefined ||
                 !Number.isSafeInteger(read.nextOffset) ||
                 read.nextOffset < 0) {
+                this.lastReads.delete(key);
                 return '';
             }
-            const key = JSON.stringify([ctx.sessionId, ctx.turnId, taskId]);
-            this.lastRead = { key, status: read.status, nextOffset: read.nextOffset };
-            if (previous?.key !== key ||
+            setBoundedMap(this.lastReads, key, { status: read.status, nextOffset: read.nextOffset }, MAX_TRACKED_TASK_READS);
+            if (!previous ||
                 previous.status !== read.status ||
                 previous.nextOffset !== read.nextOffset ||
-                read.timedOut === true) {
+                (read.timedOut === true && Boolean(read.content))) {
                 return '';
             }
             const nextRead = JSON.stringify({ task_id: taskId, offset: read.nextOffset, wait_ms: 30_000 });
@@ -177,6 +223,46 @@ let LocalTaskOutputTool = (() => {
                 `To wait for new output, use task_output(${nextRead}). ` +
                 'offset=0 replays existing output and can return immediately even with wait_ms. ' +
                 'Avoid repeated immediate checks; continue independent work and wait for the completion notification when available.</task_output_hint>\n');
+        }
+        getPtcTaskStreak(ctx, taskId) {
+            const key = ptcProgramKey(ctx);
+            return key ? this.ptcProgramReads.get(key)?.get(taskId) : undefined;
+        }
+        setPtcTaskStreak(ctx, taskId, streak) {
+            const key = ptcProgramKey(ctx);
+            if (!key)
+                return;
+            let map = this.ptcProgramReads.get(key);
+            if (!map) {
+                map = new Map();
+            }
+            map.set(taskId, streak);
+            setBoundedMap(this.ptcProgramReads, key, map, MAX_TRACKED_PTC_PROGRAMS);
+        }
+        clearPtcTaskStreak(ctx, taskId) {
+            const key = ptcProgramKey(ctx);
+            if (!key)
+                return;
+            this.ptcProgramReads.get(key)?.delete(taskId);
+        }
+        recordPtcTaskRead(ctx, taskId, status, nextOffset) {
+            if (!isActiveTaskStatus(status) ||
+                nextOffset === undefined ||
+                !Number.isSafeInteger(nextOffset) ||
+                nextOffset < 0) {
+                this.clearPtcTaskStreak(ctx, taskId);
+                return;
+            }
+            const prior = this.getPtcTaskStreak(ctx, taskId);
+            if (!prior || prior.status !== status || nextOffset > prior.nextOffset) {
+                this.setPtcTaskStreak(ctx, taskId, { status, nextOffset, noProgressCount: 1 });
+                return;
+            }
+            this.setPtcTaskStreak(ctx, taskId, {
+                status,
+                nextOffset,
+                noProgressCount: prior.noProgressCount + 1,
+            });
         }
     };
     return LocalTaskOutputTool = _classThis;
@@ -274,8 +360,59 @@ function executionMode(task) {
     const mode = task.metadata?.executionMode;
     return typeof mode === 'string' && mode ? mode : undefined;
 }
+/** Successful task-control results also state their completeness for PTC (side channel only). */
 function ok(toolName, text, details) {
-    return { tool_name: toolName, text, content: [{ type: 'text', text }], details };
+    return withDesktopCompletenessReport(toolName, {
+        tool_name: toolName,
+        text,
+        content: [{ type: 'text', text }],
+        details,
+    });
+}
+function taskReadKey(ctx, taskId) {
+    return JSON.stringify([ctx.sessionId, ctx.turnId, taskId]);
+}
+function ptcProgramKey(ctx) {
+    return typeof ctx.parentToolCallId === 'string' && ctx.parentToolCallId.length > 0
+        ? JSON.stringify([ctx.sessionId, ctx.turnId, ctx.parentToolCallId])
+        : undefined;
+}
+function setBoundedMap(map, key, value, maxEntries) {
+    if (map.has(key))
+        map.delete(key);
+    map.set(key, value);
+    while (map.size > maxEntries) {
+        const oldest = map.keys().next().value;
+        if (oldest === undefined)
+            break;
+        map.delete(oldest);
+    }
+}
+function pollingNoProgressError(toolName, taskId, status, nextOffset, readCount, extraDetails = {}) {
+    const text = `Task ${taskId} is still ${status} with no new output after ${readCount} consecutive reads in this run_code call. ` +
+        'Background tasks automatically notify and resume this conversation when they finish — do not poll in a loop. ' +
+        'Return from run_code now and end your turn to wait for the completion notification.';
+    const data = {
+        task_id: taskId,
+        status,
+        next_offset: nextOffset,
+    };
+    return withProgrammaticResult({
+        tool_name: toolName,
+        text,
+        content: [{ type: 'text', text }],
+        isError: true,
+        details: {
+            ok: false,
+            error_code: TASK_POLLING_NO_PROGRESS_CODE,
+            errorCode: TASK_POLLING_NO_PROGRESS_CODE,
+            ...data,
+            ...extraDetails,
+        },
+    }, {
+        errorCode: TASK_POLLING_NO_PROGRESS_CODE,
+        data,
+    });
 }
 function notFound(toolName, taskId, extraDetails = {}) {
     const text = `<task_error>Local background task not found: ${taskId}</task_error>`;

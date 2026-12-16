@@ -1,4 +1,9 @@
+import { PLUGIN_APPEARANCE_DECLARATION_PATH } from '@mavis/shared/plugin-appearance';
+import { validatePluginAppearanceDeclaration } from '@mavis/shared/plugin-appearance-validation';
+import { APPEARANCE_ARCHIVE_MAX_BYTES, APPEARANCE_PACKAGE_SIZE_LIMITS, } from '../appearance/size-limits.js';
 import { computePluginContentDigest, PLUGIN_PACKAGE_V1_LIMITS, PluginPackageContractError, } from './package-contract.js';
+const MANIFEST_PATH = '.minimax-plugin/plugin.json';
+const UTF8_DECODER = new TextDecoder('utf-8', { fatal: true });
 const LOCAL_HEADER_SIGNATURE = 0x04034b50;
 const CENTRAL_HEADER_SIGNATURE = 0x02014b50;
 const END_SIGNATURE = 0x06054b50;
@@ -16,9 +21,9 @@ export class PluginArchiveError extends Error {
         this.name = 'PluginArchiveError';
     }
 }
-export function parsePluginArchive(archive) {
+export function parsePluginArchive(archive, options = {}) {
     try {
-        return parseArchiveUnchecked(archive);
+        return parseArchiveUnchecked(archive, options);
     }
     catch (error) {
         if (error instanceof PluginArchiveError)
@@ -29,15 +34,54 @@ export function parsePluginArchive(archive) {
         throw error;
     }
 }
-function parseArchiveUnchecked(archive) {
-    if (archive.length > PLUGIN_PACKAGE_V1_LIMITS.maxArchiveBytes) {
+/**
+ * Whether the archived package gets the appearance budget (spec 1.7). The condition is the one
+ * the local reader applies (`pluginPackageSizeLimits`): the manifest points at the declaration
+ * and the declaration is valid as a whole. It is read from the archive because the limits are
+ * needed before anything is extracted; whether single items are valid does not matter here, they
+ * are dropped one by one when the extracted package is read (spec 1.6).
+ */
+function hasValidAppearanceDeclaration(archive, entries, centralOffset) {
+    const manifest = readJsonEntry(archive, entries, centralOffset, MANIFEST_PATH);
+    if (!isRecord(manifest) || manifest.appearance !== PLUGIN_APPEARANCE_DECLARATION_PATH) {
+        return false;
+    }
+    const declaration = readJsonEntry(archive, entries, centralOffset, PLUGIN_APPEARANCE_DECLARATION_PATH);
+    return (validatePluginAppearanceDeclaration(declaration, { files: {}, directories: {} })
+        .contribution !== undefined);
+}
+/** A JSON file of the archive under the rules the package reader has for one; else `undefined`. */
+function readJsonEntry(archive, entries, centralOffset, entryPath) {
+    const entry = entries.find((item) => item.kind === 'file' && item.path === entryPath);
+    if (!entry || entry.uncompressedSize > PLUGIN_PACKAGE_V1_LIMITS.maxFileBytes)
+        return undefined;
+    try {
+        const local = parseLocalEntry(archive, entry, centralOffset);
+        return JSON.parse(UTF8_DECODER.decode(archive.subarray(local.dataOffset, local.endOffset)));
+    }
+    catch {
+        return undefined;
+    }
+}
+function isRecord(value) {
+    return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+function parseArchiveUnchecked(archive, options) {
+    const archiveLimit = options.allowAppearanceSize
+        ? APPEARANCE_ARCHIVE_MAX_BYTES
+        : PLUGIN_PACKAGE_V1_LIMITS.maxArchiveBytes;
+    if (archive.length > archiveLimit) {
         fail('ARCHIVE_TOO_LARGE', `${archive.length} bytes exceed the archive limit`);
     }
     if (archive.length < 22)
         fail('INVALID_ZIP', 'end-of-central-directory record is missing');
     const directory = readCentralDirectoryRecord(archive);
     const centralEntries = readCentralEntries(archive, directory);
-    return parseArchiveEntries(archive, centralEntries, directory.centralOffset);
+    const sizeLimits = options.allowAppearanceSize &&
+        hasValidAppearanceDeclaration(archive, centralEntries, directory.centralOffset)
+        ? APPEARANCE_PACKAGE_SIZE_LIMITS
+        : undefined;
+    return parseArchiveEntries(archive, centralEntries, directory.centralOffset, sizeLimits);
 }
 function readCentralDirectoryRecord(archive) {
     const endOffset = archive.length - 22;
@@ -78,7 +122,7 @@ function readCentralEntries(archive, directory) {
     }
     return centralEntries;
 }
-function parseArchiveEntries(archive, centralEntries, centralOffset) {
+function parseArchiveEntries(archive, centralEntries, centralOffset, sizeLimits) {
     const parsedEntries = [];
     const localRanges = [];
     const contractEntries = [];
@@ -100,8 +144,8 @@ function parseArchiveEntries(archive, centralEntries, centralOffset) {
         }
     }
     assertLocalRangesDoNotOverlap(localRanges);
-    const digest = computePluginContentDigest(contractEntries);
-    return { entries: parsedEntries, digest };
+    const digest = computePluginContentDigest(contractEntries, sizeLimits === undefined ? {} : { sizeLimits });
+    return { entries: parsedEntries, digest, ...(sizeLimits ? { sizeLimits } : {}) };
 }
 function parseCentralEntry(archive, offset, centralEnd) {
     ensureRange(archive, offset, 46, 'central directory header');

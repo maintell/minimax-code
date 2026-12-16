@@ -4,6 +4,8 @@ export interface McodePluginCapabilities {
   readonly appCount: number;
   readonly mcpServerCount: number;
   readonly skillCount: number;
+  /** Plugin subagents (official or local); absent when the Runtime reports none. */
+  readonly agentCount?: number;
 }
 
 export interface McodePluginView {
@@ -16,6 +18,8 @@ export interface McodePluginView {
   readonly author?: string;
   readonly installed: boolean;
   readonly enabled: boolean;
+  /** Runtime availability is independent of the saved installed/enabled state. */
+  readonly unavailableReason?: string;
   readonly capabilities: McodePluginCapabilities;
 }
 

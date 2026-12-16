@@ -1,4 +1,4 @@
-import type { AskQuestionnaireRequest } from "./questionnaire.js";
+import type { AskQuestionnaireRequest, AskQuestionnaireState } from "./questionnaire.js";
 import type { SessionLLMRetryEventPayload } from "./llm-retry-event.js";
 
 // Contract admission rules: ./global-events/README.md
@@ -6,6 +6,10 @@ import type { SessionLLMRetryEventPayload } from "./llm-retry-event.js";
 export const GLOBAL_EVENT_TYPES = [
   "agent.created",
   "agent.updated",
+  "background_task.updated",
+  "bunny.greeting.updated",
+  "assignment.updated",
+  "workline.updated",
   "session.created",
   "session.visibility_updated",
   "session.deleted",
@@ -26,10 +30,13 @@ export const GLOBAL_EVENT_TYPES = [
   "permission.resolved",
   "config.permission_mode.changed",
   "config.browser_use_tooling.changed",
+  "questionnaire.state",
   "questionnaire.ask",
   "questionnaire.dismiss",
   "questionnaire.superseded",
   "message.rewind",
+  "turn.prompt_suggestion.generated",
+  "turn.prompt_suggestion.status",
   "notification.read",
   "notification.refresh",
   "content.retry.exceeded",
@@ -38,6 +45,10 @@ export const GLOBAL_EVENT_TYPES = [
   "thread_goal.cleared",
   "thread_goal.objective_updated_steering",
   "workspace.git.changed",
+  "subagent.execution",
+  "mcp.auth_updated",
+  "mcp.auth_required",
+  "content.review.slow",
 ] as const satisfies readonly (keyof GlobalEventPayloadMap)[];
 
 export type GlobalEventType = keyof GlobalEventPayloadMap;
@@ -49,6 +60,32 @@ export interface CompactionTokenUsage {
   cacheWriteTokens: number;
   totalTokens: number;
   incomplete: boolean;
+}
+
+export interface CompactionEventDisplay {
+  display?: false;
+}
+
+export type GlobalMcpAuthState =
+  | "unknown"
+  | "not_required"
+  | "static"
+  | "needs_auth"
+  | "authorizing"
+  | "authorized"
+  | "needs_reauth"
+  | "failed";
+
+export type GlobalMcpAuthAttemptOutcome = "authorized" | "failed" | "cancelled" | "expired";
+
+export interface GlobalMcpAuthTarget {
+  kind: "user" | "project" | "plugin";
+  serverName: string;
+  pluginName?: string;
+  pluginMarketplace?: string;
+  pluginSource?: string;
+  sessionId?: string;
+  workspaceRoot?: string;
 }
 
 /** Correlated event name + payload emitted by backend product-event producers. */
@@ -75,6 +112,12 @@ type SessionTerminalPayload<
   agentName: string;
   turnId: string;
   status: Status;
+  goalId?: string;
+  silent?: true;
+  waitingForUser?: boolean;
+  hasNextStepCard?: true;
+  bunnyNotification?: { messageId: string };
+  backgroundProgress?: true;
   taskId?: string;
   source?: SessionTerminalSource;
   date?: string;
@@ -91,8 +134,10 @@ export type GlobalThreadGoalStatusReason =
   | "complete(user_requested)"
   | "paused(user_requested)"
   | "paused(retracted)"
+  | "paused(message_undelivered)"
   | "paused(infra_retryable)"
   | "paused(accounting_unavailable)"
+  | "paused(questionnaire_failed)"
   | "paused(verifier_unavailable)"
   | "paused(route_unavailable)"
   | "paused(verifier_timeout)"
@@ -161,7 +206,46 @@ export type GlobalThreadGoal = {
 };
 
 /** Closed catalog of product events exchanged between the runtime and its frontends. */
+/** Why a settled Turn produced no next-message suggestion. */
+export type PromptSuggestionUnavailableReason =
+  | 'kill_switch'
+  | 'not_sampled'
+  | 'concurrency_limit'
+  | 'skipped_pending_input'
+  | 'abstained'
+  | 'rejected_validation'
+  | 'rejected_safety'
+  | 'cancelled'
+  | 'error';
+
+/** Usage of the suggestion request alone, never of the main Turn. */
+export type PromptSuggestionUsage = {
+  /** The whole prompt, including any provider-cached prefix. */
+  inputTokens?: number;
+  outputTokens?: number;
+};
+
+/**
+ * Facts about one suggestion attempt that a terminal event carries for
+ * analytics. Never the suggestion text, the prompt or any conversation.
+ */
+export type PromptSuggestionAttempt = {
+  /** Binds this attempt to the exact prompt that drove it. */
+  promptVersion?: string;
+  /** Model id of the suggestion request; the main Turn's model. */
+  model?: string;
+  /** msg_id of the reply this suggestion follows. */
+  msgId?: string;
+  /** Present once a model request was issued. */
+  elapsedMs?: number;
+  usage?: PromptSuggestionUsage;
+};
+
 export type GlobalEventPayloadMap = {
+  "background_task.updated": Record<string, unknown>;
+  "bunny.greeting.updated": { greeting: Record<string, unknown> };
+  "assignment.updated": { assignment: Record<string, unknown> };
+  "workline.updated": { workline: Record<string, unknown> };
   "agent.created": { agentName: string };
   "agent.updated": {
     agentName: string;
@@ -202,6 +286,7 @@ export type GlobalEventPayloadMap = {
     variant?: string | null;
     thinking?: { effort?: string } | null;
     contextLimit?: number | null;
+    replacedFrom?: { providerId: string; modelId: string; reason?: "unavailable" };
   };
   "session.interaction_mode.changed": {
     sessionId: string;
@@ -211,6 +296,8 @@ export type GlobalEventPayloadMap = {
     sessionId: string;
     agentName: string;
     turnId?: string;
+    turnSequence?: number;
+    goalId?: string;
     taskId?: string;
     source?: SessionStartSource;
     queueItemIds?: string[];
@@ -254,7 +341,7 @@ export type GlobalEventPayloadMap = {
     errorSource?: string;
     error?: string;
   };
-  "session.compaction.started": { sessionId: string; compactionId: string };
+  "session.compaction.started": { sessionId: string; compactionId: string } & CompactionEventDisplay;
   "session.compaction.completed": {
     sessionId: string;
     compactionId: string;
@@ -263,12 +350,12 @@ export type GlobalEventPayloadMap = {
     tokensBefore: number;
     tokensAfter: number;
     tokenUsage?: CompactionTokenUsage;
-  };
+  } & CompactionEventDisplay;
   "session.compaction.failed": {
     sessionId: string;
     compactionId: string;
     tokenUsage?: CompactionTokenUsage;
-  };
+  } & CompactionEventDisplay;
   "session.llm_retry": SessionLLMRetryEventPayload;
   "permission.ask": {
     requestId: string;
@@ -280,6 +367,12 @@ export type GlobalEventPayloadMap = {
     ruleContents: string[];
     toolInput?: string;
     toolDescription?: string;
+    /** Parent run_code id for a PTC child request. */
+    parentToolCallId?: string;
+    /** Model-provided outer run_code description, displayed by current Desktop UI. */
+    parentToolDescription?: string;
+    /** Denial stops only the enclosing PTC program, never the entire Turn. */
+    stopPtcOnDeny?: boolean;
     reason: string;
     allowAlwaysSupported: boolean;
     createdAt: number;
@@ -298,11 +391,18 @@ export type GlobalEventPayloadMap = {
       | "off";
   };
   "config.browser_use_tooling.changed": { browserUseTooling: boolean };
+  "questionnaire.state": {
+    requestId: string;
+    sessionId: string;
+    agentName?: string;
+    state: AskQuestionnaireState;
+  };
   "questionnaire.ask": {
     requestId: string;
     sessionId: string;
     agentName?: string;
     request: AskQuestionnaireRequest;
+    deliveryReason?: string;
   };
   "questionnaire.dismiss": {
     requestId: string;
@@ -317,7 +417,21 @@ export type GlobalEventPayloadMap = {
     keepRequestId: string;
     supersededAt: number;
   };
-  "message.rewind": { sessionId: string; contextReset?: boolean };
+  'message.rewind': { sessionId: string; contextReset?: boolean };
+  'turn.prompt_suggestion.status': PromptSuggestionAttempt & {
+    sessionId: string;
+    turnId: string;
+    status: 'generating' | 'unavailable' | 'cancelled';
+    /** Set on a terminal status: why this Turn ended without a suggestion. */
+    reason?: PromptSuggestionUnavailableReason;
+    /** Set on a terminal status: whether a model request was issued. */
+    requested?: boolean;
+  };
+  'turn.prompt_suggestion.generated': PromptSuggestionAttempt & {
+    sessionId: string;
+    turnId: string;
+    suggestion: string;
+  };
   "notification.read": {
     notification_id: string;
     read_at_ms: number;
@@ -332,7 +446,8 @@ export type GlobalEventPayloadMap = {
   };
   "content.retry.exceeded": {
     sessionId: string;
-    variant: "content" | "network" | "auth";
+    turnId?: string;
+    variant: "content" | "network" | "auth" | "reply";
     lastUserMsgId?: string;
   };
   "rotation.completed": {
@@ -356,6 +471,33 @@ export type GlobalEventPayloadMap = {
     kind: "workspace" | "repository";
     reason: "watcher" | "watcher-error" | "mutation" | "manual";
   };
+  "subagent.execution": {
+    eventType: "subagent.execution";
+    sessionId: string;
+    msgId: string;
+    timestamp: number;
+    parent_session_id: string;
+    child_session_id: string;
+    turn_id: string;
+    agent_name: string;
+    agent_display_name?: string;
+    status: "started" | "completed" | "failed" | "aborted" | "interrupted";
+  };
+  "mcp.auth_updated": {
+    target: GlobalMcpAuthTarget;
+    authState: GlobalMcpAuthState;
+    reason?: string;
+    attemptId?: string;
+    attemptOutcome?: GlobalMcpAuthAttemptOutcome;
+    errorCode?: string;
+  };
+  "mcp.auth_required": {
+    target: GlobalMcpAuthTarget;
+    reason: "auth_required" | "insufficient_scope" | "reauth_required";
+    sessionId?: string;
+    turnId?: string;
+  };
+  "content.review.slow": { sessionId: string; turnId: string; cleared?: boolean };
 };
 
 type AssertNever<Value extends never> = Value;
@@ -430,4 +572,72 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function isTimestamp(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+export type GlobalEventPublisher = (event: GlobalEventInput) => void;
+
+export function publishBestEffort(
+  publisher: GlobalEventPublisher,
+  event: GlobalEventInput,
+  onFailure?: (event: GlobalEventInput, error: unknown) => void,
+): void {
+  try {
+    publisher(event);
+  } catch (error) {
+    try {
+      onFailure?.(event, error);
+    } catch {
+      // A committed business result remains primary.
+    }
+  }
+}
+
+export type GlobalUiRequestTarget =
+  | { operation: 'session.open'; target: { sessionId: string } }
+  | { operation: 'session.mark_read'; target: { sessionId: string; read: boolean } }
+  | {
+      operation: 'sidebar.preferences.update';
+      target: { agentName: string; viewMode: 'recents' | 'projects' };
+    }
+  | { operation: 'usage.get'; target: Record<string, never> }
+  | { operation: 'app.update_check'; target: Record<string, never> }
+  | {
+      operation: 'panel.open_file';
+      target: { path: string; line?: number; lineEnd?: number };
+    }
+  | {
+      operation: 'panel.open_review';
+      target: { path?: string; line?: number };
+    };
+
+
+export type WorktreeCreationStepKind = 'workspace' | 'fetch' | 'checkout';
+
+export type WorktreeCreationStepStatus = 'pending' | 'running' | 'completed' | 'failed';
+
+export interface SessionBackgroundTaskWait {
+  turnId: string;
+  turnSequence: number;
+  revision: number;
+  waiting: boolean;
+}
+
+
+
+export interface WorktreeCreationProgressStep {
+  kind: WorktreeCreationStepKind;
+  status: WorktreeCreationStepStatus;
+  /** Percentage reported by Git (0-100) while the step runs; absent otherwise. */
+  percent?: number;
+}
+
+/** Full snapshot of a worktree creation; every event replaces the previous one. */
+export interface WorktreeCreationProgress {
+  /** Repository the worktree is created from, as requested by the caller. */
+  workspace: string;
+  /** Branch created for the new worktree; identifies one creation attempt. */
+  branch: string;
+  steps: WorktreeCreationProgressStep[];
+  /** Bounded tail of the Git output, with carriage-return progress collapsed. */
+  output: string;
 }

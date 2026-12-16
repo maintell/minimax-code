@@ -16,6 +16,7 @@ import { LocalModelResolver } from '../src/service/model-system/index.js';
 import {
   createProductionAgentPreparation,
   createGlobalMemoryModelCompletion,
+  createMemoryContextCompactor,
 } from '../src/service/turn-system/index.js';
 import { resolveBuiltinPromptAssetsDir } from '../src/service/prompt-config/index.js';
 import { MemoryV2ModelGateway } from '../src/service/memory-system/adapters/model-gateway.js';
@@ -24,12 +25,13 @@ import { MemoryFileStoreImpl } from '../src/service/memory-system/adapters/file-
 import { SessionMemorySourceAdapter } from '../src/service/memory-system/adapters/session-source.js';
 import { createProductionSessionSystemPort } from '../src/service/memory-system/adapters/session-source.production.js';
 import { MemoryDiagnostics, traceMemoryPort } from '../src/service/memory-system/diagnostics.js';
-import { MemoryScopeMutationCoordinator } from '../src/service/memory-system/scope-mutation.js';
-import { accessPolicy } from '../src/service/memory-system/access-policy.js';
+import { MemoryScopeMutationCoordinator } from '../src/service/memory-system/policies/scope-mutation.js';
+import { accessPolicy } from '../src/service/memory-system/policies/access-policy.js';
 import { MemoryCaptureService } from '../src/service/memory-system/orchestration/capture-service.js';
 import { MemoryConsolidationService } from '../src/service/memory-system/orchestration/consolidation-service.js';
 import { MemoryLegacyMigrationService } from '../src/service/memory-system/orchestration/legacy-migration-service.js';
 import { MemoryGovernanceService } from '../src/service/memory-system/orchestration/governance-service.js';
+import { MemoryOnboardingStore } from '../src/service/memory-system/onboarding.js';
 import type { SessionRecord } from '../src/service/session-system/index.js';
 
 const SOURCE_TEXT =
@@ -85,7 +87,7 @@ export async function createMemoryRealHarness(caseName: string) {
     const preparation = createProductionAgentPreparation({
       configBuilder: {
         config: () => appConfig,
-        skills: { listRuntimeSkills: async () => ({ skills: [] }), renderCatalog: async () => '' },
+        skills: { listRuntimeSkills: async () => ({ skills: [] }), listCatalogEntries: async () => [] },
       },
       modelResolver: resolver,
     });
@@ -102,6 +104,7 @@ export async function createMemoryRealHarness(caseName: string) {
         config,
         readPrompt: (kind) => readFile(join(assets, promptNames[kind]), 'utf8'),
         completion: createGlobalMemoryModelCompletion({
+          createContextCompactor: createMemoryContextCompactor,
           preparation,
           defaultModelName: () => appConfig.defaultModel ?? 'minimax/MiniMax-M3',
           nowMs,
@@ -165,11 +168,13 @@ export async function createMemoryRealHarness(caseName: string) {
       'consolidation',
       new MemoryConsolidationService({ ...shared, model }),
     );
+    const onboarding = new MemoryOnboardingStore(client.db, repository, nowMs);
     const migration = traceMemoryPort(
       diagnostics,
       'migration',
       new MemoryLegacyMigrationService({
         ...shared,
+        onboarding,
         modelGateway: model,
         disableLegacyRecall: async (agentName) => {
           await writeFile(
@@ -182,7 +187,11 @@ export async function createMemoryRealHarness(caseName: string) {
     const governance = traceMemoryPort(
       diagnostics,
       'governance',
-      new MemoryGovernanceService(shared),
+      new MemoryGovernanceService({
+        ...shared,
+        model,
+        isRootInputTurn: () => true,
+      }),
     );
     await writeFile(
       join(dataDir, 'input.json'),
@@ -208,6 +217,7 @@ export async function createMemoryRealHarness(caseName: string) {
       capture,
       consolidation,
       migration,
+      onboarding,
       governance,
       diagnostics,
       candidate: {

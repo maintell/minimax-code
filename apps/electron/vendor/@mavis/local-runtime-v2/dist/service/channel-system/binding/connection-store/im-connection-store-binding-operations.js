@@ -3,7 +3,7 @@
  */
 import { mutateDurableYaml } from '../storage/durable-yaml.js';
 import { findBindingForConnection, findBindingForTransportClient, invalidImStorage, nextBindingUpdatedAt, newImEntityId, readBindingData, requiredString, requireBindingSessionState, writeBindingData, } from './im-connection-store-data.js';
-import { advanceImBinding, ensureImBindingSession, } from './im-connection-store-conversations.js';
+import { advanceImBinding, ensureImBindingSession, repinCoordinatorBinding, } from './im-connection-store-conversations.js';
 import { assertImBindingRuntimeState, bindingConversationOperations, clearImPendingLegacyMigration, getImAuthorization, getImBindingForConnection, getImBindingForTransportClient, readImBindingState, requireImConnection, sameLegacyRouteKeys, normalizeLegacyRouteKeys, } from './im-connection-store-operations.js';
 import { LocalImConnectionError, } from '../im-connection-types.js';
 /** Read one physical Binding with the Connection that owns its live cursor. */
@@ -120,6 +120,7 @@ export async function bindImConnection(operations, input) {
             clientName,
             expectedPendingLegacyRouteKeys,
             migration: input.migration === true,
+            expectedPlatformSessionId: input.expectedPlatformSessionId,
         });
         if (existing)
             return existing;
@@ -147,9 +148,7 @@ async function checkBindPreconditions(operations, check) {
         assertLegacyRouteKeysUnchanged(existing.migratedLegacyRouteKeys, expectedPendingLegacyRouteKeys);
         return existing;
     }
-    const authorization = getImAuthorization(operations, current.connectionId);
-    if (!check.migration &&
-        (!authorization || authorization.channel !== current.channel || authorization.errorCode)) {
+    if (!check.migration && !hasCurrentAuthorization(operations, current, check.expectedPlatformSessionId)) {
         throw new LocalImConnectionError(409, 'CHANNEL_CONNECTION_AUTHORIZATION_REQUIRED', 'The Channel Connection no longer has an active authorization.');
     }
     // Connection lane serializes one Connection; nested transport lane
@@ -159,6 +158,15 @@ async function checkBindPreconditions(operations, check) {
         throw new LocalImConnectionError(409, 'CHANNEL_EXTERNAL_ALREADY_BOUND', 'The external Channel account is already bound.');
     }
     return undefined;
+}
+function hasCurrentAuthorization(operations, connection, expectedPlatformSessionId) {
+    const authorization = getImAuthorization(operations, connection.connectionId);
+    if (!authorization || authorization.channel !== connection.channel || authorization.errorCode)
+        return false;
+    if (expectedPlatformSessionId === undefined)
+        return true;
+    return authorization.platformSessionId === expectedPlatformSessionId &&
+        authorization.expiresAt != null && authorization.expiresAt > operations.options.nowMs();
 }
 /** CAS guard: the caller-observed legacy route keys must still be current. */
 function assertLegacyRouteKeysUnchanged(actual, expected) {
@@ -273,14 +281,24 @@ export async function resolveImRoute(operations, ctx) {
     if (!resolved)
         return undefined;
     const binding = requireBindingSessionState(resolved.binding).currentSessionId
-        ? resolved.binding
+        ? ((await repinCoordinatorBinding(bindingConversationOperations(operations), resolved.connection, resolved.binding.bindingId)) ?? resolved.binding)
         : await ensureImBindingSession(bindingConversationOperations(operations), resolved.connection, resolved.binding.bindingId);
     return toPinnedRoute(resolved.connection, binding);
 }
-/** Reads a physical IM route without creating a Session for an empty cursor. */
+/**
+ * Reads a physical IM route without creating a Session for an empty cursor.
+ * A populated coordinator (Bunny) cursor that drifted from the main
+ * conversation is re-pinned in place; that moves the cursor only and never
+ * creates a Session.
+ */
 export async function peekImRoute(operations, ctx) {
     const resolved = await resolveImBindingAndConnection(operations, ctx);
-    return resolved ? toPinnedRoute(resolved.connection, resolved.binding) : undefined;
+    if (!resolved)
+        return undefined;
+    const binding = requireBindingSessionState(resolved.binding).currentSessionId
+        ? ((await repinCoordinatorBinding(bindingConversationOperations(operations), resolved.connection, resolved.binding.bindingId)) ?? resolved.binding)
+        : resolved.binding;
+    return toPinnedRoute(resolved.connection, binding);
 }
 export async function advanceImRoute(operations, ctx, requestId, telemetry) {
     const resolved = await resolveImBindingAndConnection(operations, ctx);

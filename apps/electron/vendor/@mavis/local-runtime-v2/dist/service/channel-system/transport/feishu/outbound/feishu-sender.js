@@ -2,10 +2,19 @@
  * Migration copy (MR1) of v1 `channels/adapters/feishu/feishu-sender.ts`.
  */
 import { readFile } from 'node:fs/promises';
-import { MIME_BY_EXTENSION } from '@mavis/shared';
 import { withRetry } from '../../../delivery/attachment-retry.js';
+import { isChannelEnglishLocale } from '../../../delivery/receipt-locale.js';
 import { imLogger as logger } from '@mavis/shared/local-runtime-logging/im-logger';
 import { getFeishuUserDisplayName } from '../feishu-user.js';
+import { fetchFeishuChatName } from './feishu-chat-info.js';
+import { resolveFeishuFileUploadSpec, resolveFeishuUploadFileName, resolveFeishuUploadMimeType, resolveFeishuUploadSpec, } from './feishu-upload-spec.js';
+/**
+ * Re-exported so existing importers of the sender keep working.
+ *
+ * @internal Exported only for focused tests; production imports the spec
+ * module directly.
+ */
+export { resolveFeishuFileUploadSpec, resolveFeishuUploadFileName, resolveFeishuUploadMimeType, resolveFeishuUploadSpec, } from './feishu-upload-spec.js';
 /**
  * Feishu / Lark **outbound** sender (MR-C §D3).
  *
@@ -38,182 +47,8 @@ import { getFeishuUserDisplayName } from '../feishu-user.js';
  * (which can echo a request) are NEVER logged. Errors surface only the HTTP
  * status + a stable code string.
  */
-/** Feishu open-apis origin. */
 /** @public exercised directly by the colocated unit suite (v1 twin). */
 export const FEISHU_API_BASE = 'https://open.feishu.cn/open-apis';
-const FEISHU_IMAGE_EXTENSIONS = new Set([
-    'jpg',
-    'jpeg',
-    'png',
-    'webp',
-    'gif',
-    'bmp',
-    'ico',
-    'tif',
-    'tiff',
-    'heic',
-]);
-const FEISHU_FILE_TYPE_BY_EXTENSION = {
-    pdf: 'pdf',
-    doc: 'doc',
-    docx: 'doc',
-    xls: 'xls',
-    xlsx: 'xls',
-    ppt: 'ppt',
-    pptx: 'ppt',
-};
-const FEISHU_MIME_BY_EXTENSION = {
-    tif: 'image/tiff',
-    tiff: 'image/tiff',
-    heic: 'image/heic',
-    opus: 'audio/ogg',
-};
-const CANONICAL_EXTENSION_BY_MIME = {
-    'text/html': 'html',
-    'text/plain': 'txt',
-    'application/pdf': 'pdf',
-    'application/msword': 'doc',
-    'application/vnd.openxmlformats-officedocument.wordprocessingml.document': 'docx',
-    'application/vnd.ms-excel': 'xls',
-    'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': 'xlsx',
-    'application/vnd.ms-powerpoint': 'ppt',
-    'application/vnd.openxmlformats-officedocument.presentationml.presentation': 'pptx',
-    'image/jpeg': 'jpg',
-    'image/png': 'png',
-    'image/webp': 'webp',
-    'image/gif': 'gif',
-    'image/bmp': 'bmp',
-    'image/x-icon': 'ico',
-    'image/tiff': 'tiff',
-    'image/heic': 'heic',
-    'image/svg+xml': 'svg',
-    'video/mp4': 'mp4',
-    'audio/ogg': 'ogg',
-    'audio/opus': 'opus',
-    'audio/mpeg': 'mp3',
-};
-const FEISHU_GENERIC_MEDIA_TYPES = new Set(['image', 'audio', 'video', 'file', 'document']);
-function extensionOf(value) {
-    if (!value)
-        return '';
-    const withoutQuery = value.trim().split(/[?#]/u)[0] ?? '';
-    const lastSegment = withoutQuery.split(/[\\/]/u).at(-1) ?? '';
-    const dot = lastSegment.lastIndexOf('.');
-    if (dot < 0 || dot === lastSegment.length - 1)
-        return '';
-    return lastSegment.slice(dot + 1).toLowerCase();
-}
-function decodeUriComponentSafely(value) {
-    try {
-        return decodeURIComponent(value);
-    }
-    catch {
-        return value;
-    }
-}
-function sanitizeBasename(value) {
-    if (!value)
-        return undefined;
-    const withoutQuery = value.split(/[?#]/u)[0] ?? '';
-    const lastSegment = withoutQuery
-        .split(/[\\/]/u)
-        .reverse()
-        .find((segment) => segment.trim().length > 0);
-    const sanitized = lastSegment
-        ?.replace(/[\u0000-\u001f\u007f]/gu, '')
-        .trim()
-        .replace(/[.]+$/u, '')
-        .trim();
-    if (!sanitized || sanitized === '.' || sanitized === '..')
-        return undefined;
-    return sanitized;
-}
-function sourceBasename(path) {
-    const trimmed = path.trim();
-    let source = trimmed;
-    if (/^(?:https?|file):\/\//iu.test(trimmed)) {
-        try {
-            source = new URL(trimmed).pathname;
-        }
-        catch {
-            source = trimmed.replace(/^[a-z][a-z0-9+.-]*:\/\//iu, '');
-        }
-    }
-    return sanitizeBasename(decodeUriComponentSafely(source));
-}
-function typeExtension(type) {
-    const normalized = type?.trim().toLowerCase().replace(/^\./u, '');
-    if (!normalized || FEISHU_GENERIC_MEDIA_TYPES.has(normalized))
-        return undefined;
-    return Object.prototype.hasOwnProperty.call(MIME_BY_EXTENSION, normalized) ||
-        Object.prototype.hasOwnProperty.call(FEISHU_MIME_BY_EXTENSION, normalized)
-        ? normalized
-        : undefined;
-}
-/** Resolve the safe Feishu transport filename without doing I/O. */
-/** @public exercised directly by the colocated unit suite (v1 twin). */
-export function resolveFeishuUploadFileName(ref) {
-    const sourceName = sourceBasename(ref.path);
-    const candidate = ref.nameSource === 'caption' || ref.nameSource === 'path'
-        ? sourceName
-        : (sanitizeBasename(ref.name) ?? sourceName);
-    const baseName = candidate ?? 'attachment';
-    if (extensionOf(baseName))
-        return baseName;
-    const extension = extensionOf(sourceName) ||
-        typeExtension(ref.type) ||
-        CANONICAL_EXTENSION_BY_MIME[ref.mimeType?.trim().toLowerCase() ?? ''] ||
-        'bin';
-    return `${baseName}.${extension}`;
-}
-/** Resolve Blob MIME extension-first, with only Feishu-specific overrides. */
-/** @public exercised directly by the colocated unit suite (v1 twin). */
-export function resolveFeishuUploadMimeType(ref, uploadFileName) {
-    const extension = extensionOf(uploadFileName);
-    return (FEISHU_MIME_BY_EXTENSION[extension] ??
-        MIME_BY_EXTENSION[extension] ??
-        ref.mimeType?.trim().toLowerCase() ??
-        'application/octet-stream');
-}
-/** Resolve the exact Feishu upload endpoint/file type/message type whitelist. */
-/** @public exercised directly by the colocated unit suite (v1 twin). */
-export function resolveFeishuUploadSpec(uploadFileName) {
-    const extension = extensionOf(uploadFileName);
-    if (FEISHU_IMAGE_EXTENSIONS.has(extension)) {
-        return {
-            endpoint: 'images',
-            fileTypeField: 'image_type',
-            fileType: 'message',
-            msgType: 'image',
-            contentKey: 'image_key',
-        };
-    }
-    if (extension === 'opus') {
-        return {
-            endpoint: 'files',
-            fileTypeField: 'file_type',
-            fileType: 'opus',
-            msgType: 'audio',
-            contentKey: 'file_key',
-        };
-    }
-    if (extension === 'mp4') {
-        return {
-            endpoint: 'files',
-            fileTypeField: 'file_type',
-            fileType: 'mp4',
-            msgType: 'media',
-            contentKey: 'file_key',
-        };
-    }
-    return {
-        endpoint: 'files',
-        fileTypeField: 'file_type',
-        fileType: FEISHU_FILE_TYPE_BY_EXTENSION[extension] ?? 'stream',
-        msgType: 'file',
-        contentKey: 'file_key',
-    };
-}
 function operationPhase(operation, event) {
     if (operation === 'upload')
         return `upload_${event}`;
@@ -297,9 +132,27 @@ export class FeishuSender {
      * `ref.caption` remains filename metadata and is not sent separately.
      */
     async sendMedia(chatId, ref, receiveIdType = 'chat_id', thread) {
+        return await this.deliverMedia(chatId, ref, {
+            receiveIdType,
+            ...(thread ? { thread } : {}),
+        });
+    }
+    /**
+     * Notification-only: always `/im/v1/files` with `msg_type: file`, whatever
+     * the extension says. A notification downgrades an image over the image
+     * ceiling to a file, and `/im/v1/images` refuses it on size alone. The reply
+     * path keeps the extension-driven resolver.
+     */
+    async sendMediaAsFile(chatId, ref, receiveIdType = 'chat_id') {
+        return await this.deliverMedia(chatId, ref, { receiveIdType, forceFileUpload: true });
+    }
+    async deliverMedia(chatId, ref, options) {
+        const { receiveIdType, thread } = options;
         const uploadFileName = resolveFeishuUploadFileName(ref);
         const uploadMimeType = resolveFeishuUploadMimeType(ref, uploadFileName);
-        const spec = resolveFeishuUploadSpec(uploadFileName);
+        const spec = options.forceFileUpload === true
+            ? resolveFeishuFileUploadSpec(uploadFileName)
+            : resolveFeishuUploadSpec(uploadFileName);
         const buffer = await this.resolveBytes(ref.path);
         const logMetadata = {
             fileName: uploadFileName,
@@ -308,7 +161,6 @@ export class FeishuSender {
             fileType: spec.fileType,
             msgType: spec.msgType,
         };
-        // Step 1: upload to mint a key.
         const key = await this.withLoggedRetry({
             operation: 'upload',
             endpoint: `/im/v1/${spec.endpoint}`,
@@ -339,7 +191,6 @@ export class FeishuSender {
                 return minted;
             },
         });
-        // Step 2: send the message referencing the minted key.
         const content = JSON.stringify({ [spec.contentKey]: key });
         const sent = await this.sendMessage({
             receiveId: chatId,
@@ -538,6 +389,10 @@ export class FeishuSender {
      * placeholder label stored at onboard time. Cached for the sender's lifetime;
      * returns `undefined` on any failure so callers can fall back gracefully.
      */
+    /** Best-effort group display name; see {@link fetchFeishuChatName}. */
+    getChatName(chatId) {
+        return fetchFeishuChatName(this.fetcher, FEISHU_API_BASE, () => this.ensureToken(), chatId);
+    }
     async getBotName() {
         return (await this.getBotIdentity())?.name;
     }
@@ -649,17 +504,16 @@ export class FeishuSender {
     async sendMessage(send) {
         const { receiveId, msgType, content, receiveIdType, thread, metadata } = send;
         const requireMessageId = send.requireMessageId === true;
-        // Thread-aware path: route through the `reply` endpoint with
-        // `reply_in_thread: true` so the message lands inside the originating
-        // thread/topic. The `receive_id` / `receive_id_type` pair is NOT sent to
-        // the reply endpoint — the target is fixed by the anchor message ID.
-        const run = async (recordWire = () => { }) => {
+        // Quoted-reply path: route through the `reply` endpoint with the caller's
+        // `reply_in_thread` flag. The `receive_id` / `receive_id_type` pair is NOT
+        // sent to the reply endpoint — the target is fixed by the anchor message ID.
+        const post = async (mode, recordWire = () => { }) => {
             const token = await this.ensureToken();
             let url;
             let body;
-            if (thread?.replyToMessageId) {
+            if (mode === 'reply' && thread) {
                 url = `${FEISHU_API_BASE}/im/v1/messages/${encodeURIComponent(thread.replyToMessageId)}/reply`;
-                body = JSON.stringify({ msg_type: msgType, content, reply_in_thread: true });
+                body = JSON.stringify({ msg_type: msgType, content, reply_in_thread: thread.inThread });
             }
             else {
                 const messageUrl = new URL(`${FEISHU_API_BASE}/im/v1/messages`);
@@ -675,7 +529,7 @@ export class FeishuSender {
                 },
                 body,
             });
-            const parsed = (await this.assertOkAndParse(response, thread?.replyToMessageId ? 'replyMessage' : 'sendMessage'));
+            const parsed = (await this.assertOkAndParse(response, mode === 'reply' ? 'replyMessage' : 'sendMessage'));
             recordWire({ httpStatus: response.status, feishuCode: responseFeishuCode(parsed) });
             const messageId = parsed?.data?.message_id;
             if (typeof messageId === 'string' && messageId.length > 0)
@@ -685,15 +539,37 @@ export class FeishuSender {
             }
             return undefined;
         };
-        if (!metadata)
-            return withRetry(() => run(), this.retry);
-        return this.withLoggedRetry({
-            operation: 'message',
-            endpoint: thread?.replyToMessageId ? '/im/v1/messages/reply' : '/im/v1/messages',
-            chatId: receiveId,
-            metadata,
-            run,
-        });
+        const attempt = (mode) => {
+            if (!metadata)
+                return withRetry(() => post(mode), this.retry);
+            return this.withLoggedRetry({
+                operation: 'message',
+                endpoint: mode === 'reply' ? '/im/v1/messages/reply' : '/im/v1/messages',
+                chatId: receiveId,
+                metadata,
+                run: (recordWire) => post(mode, recordWire),
+            });
+        };
+        if (!thread?.replyToMessageId)
+            return attempt('plain');
+        try {
+            return await attempt('reply');
+        }
+        catch (err) {
+            // The anchor can be gone (recalled / deleted / never existed). A reply is
+            // never worth losing over that, so fall back to one ordinary send.
+            if (!isUnusableReplyTarget(err))
+                throw err;
+            logger.info({
+                operation: 'feishu_reply_fallback',
+                chatId: receiveId,
+                msgType,
+                clientName: this.clientName,
+                httpStatus: errorHttpStatus(err),
+                feishuCode: errorFeishuCode(err),
+            }, 'Feishu reply target rejected; falling back to a plain send');
+            return attempt('plain');
+        }
     }
     /** Resolve raw bytes for a media ref. `http(s)://` / `file://` / abs path only. */
     async resolveBytes(path) {
@@ -713,7 +589,9 @@ export class FeishuSender {
         if (schemeMatch) {
             const scheme = (schemeMatch[1] ?? '').toLowerCase();
             if (scheme === 'sandbox' || scheme === 'sandbox-job') {
-                throw withStatus(new Error('agent 引用 sandbox 文件但无解析器；请让 agent 调用图片生成工具返回 https URL'), 400);
+                throw withStatus(new Error(isChannelEnglishLocale()
+                    ? 'Agent referenced a sandbox file without a resolver; ask the agent to return an https URL from the image tool'
+                    : 'agent 引用 sandbox 文件但无解析器；请让 agent 调用图片生成工具返回 https URL'), 400);
             }
             throw withStatus(new Error(`unsupported media path scheme "${scheme}"`), 400);
         }
@@ -755,7 +633,7 @@ export class FeishuSender {
      */
     async assertOkAndParse(response, method) {
         if (!response.ok) {
-            throw withStatus(new Error(`feishu ${method} HTTP ${response.status}`), response.status, undefined, response.status);
+            throw withRetryAfter(withStatus(new Error(`feishu ${method} HTTP ${response.status}`), response.status, undefined, response.status), response);
         }
         const parsed = (await parseJsonQuietly(response));
         if (!parsed) {
@@ -763,7 +641,7 @@ export class FeishuSender {
         }
         if (parsed.code !== 0) {
             const status = mapFeishuCodeToStatus(parsed.code ?? -1);
-            throw withStatus(new Error(`feishu ${method} code=${parsed.code}`), status, parsed.code, response.status);
+            throw withRetryAfter(withStatus(new Error(`feishu ${method} code=${parsed.code}`), status, parsed.code, response.status), response);
         }
         return parsed;
     }
@@ -790,6 +668,45 @@ const FEISHU_CODE_STATUS = {
 };
 function mapFeishuCodeToStatus(code) {
     return FEISHU_CODE_STATUS[code] ?? 500;
+}
+/**
+ * Whether a failed `reply` call means the ANCHOR is unusable (recalled,
+ * deleted, never existed), so the same content can still be delivered as an
+ * ordinary message.
+ *
+ * Only definitive rejections qualify: an HTTP 4xx, or an HTTP 2xx carrying a
+ * non-zero Feishu business code — Feishu creates no message in either case, so
+ * the fallback cannot duplicate anything. A 5xx or a network error is NOT
+ * re-sent: `withRetry` already owns those, and the request may have been
+ * accepted server-side.
+ */
+function isUnusableReplyTarget(err) {
+    const httpStatus = errorHttpStatus(err);
+    if (httpStatus !== null) {
+        if (httpStatus >= 500)
+            return false;
+        if (httpStatus >= 400)
+            return true;
+        return errorFeishuCode(err) !== null;
+    }
+    const status = err?.status;
+    return typeof status === 'number' && status >= 400 && status < 500;
+}
+/** Positive whole seconds from a Retry-After header, when the platform sent one. */
+function readRetryAfterSeconds(response) {
+    const raw = response.headers?.get?.('retry-after') ?? undefined;
+    if (!raw)
+        return undefined;
+    const seconds = Number(raw.trim());
+    return Number.isInteger(seconds) && seconds > 0 ? seconds : undefined;
+}
+/** A rate-limited caller waits instead of retrying immediately, so keep the hint. */
+function withRetryAfter(err, response) {
+    const seconds = readRetryAfterSeconds(response);
+    if (seconds !== undefined) {
+        err.retryAfterSeconds = seconds;
+    }
+    return err;
 }
 /** Attach safe HTTP/Feishu fields to an error without retaining raw responses. */
 function withStatus(err, status, feishuCode, httpStatus) {

@@ -9,13 +9,18 @@
  * ready-made Response; this facade maps it back to the exact v1 JSON shape.
  */
 import { imLogger as logger } from '@mavis/shared/local-runtime-logging/im-logger';
+import { isCoordinatorAgentName } from '../../../ingress/coordinator-inbound.js';
 import { clearOwnerAllConventions } from '../../../binding/storage/owner-store.js';
 import { isUsableTelegramBinding, telegramClientId, } from '../../../transport/telegram/telegram-store.js';
 import { extractTelegramAttachmentRefs, parseLocalTelegramUpdate, } from '../../../transport/telegram/telegram-events.js';
 import { TelegramAttachmentDownloader } from '../../../transport/telegram/telegram-attachment-downloader.js';
-import { TelegramSender } from '../../../transport/telegram/telegram-sender.js';
-import { LocalTelegramChannelClient, } from '../../../transport/telegram/telegram-outbound-client.js';
+import { interceptTelegramOwnerClaim } from '../../../transport/telegram/telegram-owner-claim.js';
+import { TelegramSender } from '../../../transport/telegram/outbound/telegram-sender.js';
+import { LocalTelegramChannelClient, } from '../../../transport/telegram/outbound/telegram-outbound-client.js';
 import { json, readFirstString, readJsonBody } from '../http-helpers.js';
+import { collectTransportClients } from './connection-transport.js';
+/** Stable refusal code: one bot cannot serve two Agents at the same time. */
+const TELEGRAM_BOT_ALREADY_BOUND = 'TELEGRAM_BOT_ALREADY_BOUND';
 export class LocalTelegramChannelApi {
     store;
     runner;
@@ -48,6 +53,7 @@ export class LocalTelegramChannelApi {
         const adapter = this.options.adapterForAgent?.(agentName) ??
             (agentName === this.defaultAgentName ? this.options.adapter : undefined);
         const client = new LocalTelegramChannelClient(this.runner.outboundStore, this.buildResolveSend(), telegramClientId(agentName), adapter);
+        client.setBotNameResolver(async () => record?.botName);
         this.runner.clients.registerExact(client);
     }
     /**
@@ -85,6 +91,17 @@ export class LocalTelegramChannelApi {
         }
         return clients;
     }
+    /**
+     * Live receive-channel state keyed by clientId, for the Connection list.
+     * Only records whose poller should be running right now are listed — the
+     * restore / winner start gate: enabled, `sdk` mode, a real (non-pending)
+     * token — and only when the provider reports for them. Disabled family
+     * shadows and quarantined startups stay absent, so the panel keeps its
+     * default.
+     */
+    async transportClients() {
+        return collectTransportClients(await this.store.list(), runsTelegramPoller, this.options.transportStatusProvider);
+    }
     async configCheck(agentName) {
         const record = await this.store.get(agentName ?? this.defaultAgentName);
         return {
@@ -111,12 +128,50 @@ export class LocalTelegramChannelApi {
         if ('error' in verified)
             return verified.error;
         const verifiedBotName = verified.botName;
+        const duplicate = await this.findDuplicateBotBinding(agentName, botToken, verified.botId);
+        if (duplicate) {
+            const boundAgentName = duplicate.agentName;
+            logger.warn({
+                agentName,
+                boundAgentName,
+                platform: 'telegram',
+                code: TELEGRAM_BOT_ALREADY_BOUND,
+            }, 'Telegram bind rejected: bot already bound to another Agent');
+            return json({
+                ok: false,
+                error: 'This Telegram bot is already bound to another Agent. Unbind it there before binding it here.',
+                code: TELEGRAM_BOT_ALREADY_BOUND,
+                boundAgentName,
+                platform: 'telegram',
+                clientId: telegramClientId(agentName),
+                localRuntime: true,
+            }, { status: 409 });
+        }
+        const existing = await this.store.get(agentName);
+        const tokenChanged = !existing || existing.botToken.trim() !== botToken.trim();
         const record = await this.store.bind({
             agentName,
             botToken,
             botName: verifiedBotName ?? readFirstString(body, ['botName', 'username', 'botUsername']),
+            ...(verified.botId ? { botId: verified.botId } : {}),
             mode: 'sdk',
         });
+        // A different credential, or a binding nobody ever claimed, must be
+        // re-proved: the previous owner (and the previous claim code) is void.
+        const hasOwner = this.ownerStore
+            ? Boolean(await this.ownerStore.getOwner(record.clientId))
+            : false;
+        // A coordinator (Bunny) binding owes its own claim proof: an existing
+        // public owner row says nothing about who owns the bot, and the Creator
+        // Gate accepts only this binding's own claim. So a legacy Bunny binding
+        // that reconnects with the same token gets a fresh code to migrate with.
+        const needsCoordinatorClaim = isCoordinatorAgentName(agentName) && record.verifiedOwner?.source !== 'telegram-claim';
+        if (tokenChanged || !hasOwner || needsCoordinatorClaim) {
+            if (this.ownerStore) {
+                await clearOwnerAllConventions(this.ownerStore, agentName, 'telegram', telegramClientId(agentName));
+            }
+            await this.store.resetOwnerClaim(agentName, verified.botId ? { botId: verified.botId } : {});
+        }
         // Plan §5.2: a staged / non-winner record registers no outbound client.
         if (record.enabled === false || (await this.store.isPrimaryFamilyAgent(agentName))) {
             logger.info({ agentName, platform: 'telegram', clientId: record.clientId }, 'Telegram bind transport start delegated to family reconciler');
@@ -142,7 +197,9 @@ export class LocalTelegramChannelApi {
             return;
         }
         try {
-            const pollerStarted = await adapter.startPoller(record.botToken);
+            const pollerStarted = await adapter.startPoller(record.botToken, {
+                dropPendingOnStart: true,
+            });
             logger.info({ agentName, clientId: record.clientId, pollerStarted, source: 'api-bind' }, 'Telegram bind inbound poller start attempted');
         }
         catch (err) {
@@ -176,6 +233,10 @@ export class LocalTelegramChannelApi {
             // mention + command matchers compare against.
             return {
                 botName: result?.username ? `@${result.username}` : (result?.first_name ?? undefined),
+                // The bot identity, so an ownership claim stays tied to this exact bot.
+                botId: typeof result?.id === 'number' && Number.isFinite(result.id)
+                    ? String(result.id)
+                    : undefined,
             };
         }
         catch (err) {
@@ -189,6 +250,42 @@ export class LocalTelegramChannelApi {
                 }, { status: 502 }),
             };
         }
+    }
+    /**
+     * The stored record that already owns this bot for a different Agent, or
+     * `undefined` when the bind may proceed. One bot cannot serve two Agents.
+     * Allowed: the same Agent re-binding its own bot, and the primary Agent
+     * family, which deliberately shares one credential across its members.
+     */
+    async findDuplicateBotBinding(agentName, botToken, botId) {
+        const normalizedToken = botToken.trim();
+        const requester = agentName.trim();
+        const clientId = telegramClientId(agentName);
+        const sameBot = (await this.store.list()).filter((record) => record.clientId !== clientId &&
+            record.agentName.trim() !== requester &&
+            (record.botToken.trim() === normalizedToken || (Boolean(botId) && record.botId === botId)));
+        if (sameBot.length === 0)
+            return undefined;
+        const requesterIsFamily = await this.isPrimaryFamilyMember(requester);
+        for (const record of sameBot) {
+            if (requesterIsFamily && (await this.isPrimaryFamilyMember(record.agentName)))
+                continue;
+            return record;
+        }
+        return undefined;
+    }
+    /** Read-only primary-family probe; an unresolvable family simply is not one. */
+    async isPrimaryFamilyMember(agentName) {
+        try {
+            return await this.store.isPrimaryFamilyAgent(agentName, 'unbind');
+        }
+        catch {
+            return false;
+        }
+    }
+    /** Unconsumed one-time owner claim code; absent once the owner is claimed. */
+    async ownerClaimCodeFor(agentName) {
+        return (await this.store.get(agentName))?.pendingOwnerClaimCode;
     }
     async unbind(request) {
         const body = await readJsonBody(request);
@@ -222,12 +319,39 @@ export class LocalTelegramChannelApi {
             if (gate)
                 return gate;
         }
+        if (dispatch) {
+            const claim = await this.claimGate(body);
+            if (claim)
+                return claim;
+        }
         const envelope = parseLocalTelegramUpdate(body, this.defaultAgentName);
         if ('error' in envelope)
             return wireValidationResponse(envelope.error);
         if (!dispatch)
             return json({ ok: true, envelope, localRuntime: true });
         return this.dispatchUpdate(body, envelope);
+    }
+    /**
+     * Ownership-claim gate for every inbound entry (webhook + the registry
+     * adapter route), mirroring the long-poll wire. It runs before parsing so
+     * an unclaimed binding answers nothing at all — not even a validation error
+     * that would confirm a bot exists. Public because
+     * `telegram-adapter-routes.ts` has to run this exact gate before it
+     * normalizes, downloads attachments for, or dispatches an inbound update.
+     */
+    async claimGate(body) {
+        const agentName = readFirstString(body, ['agentName', 'agentId', 'agent']) ?? this.defaultAgentName;
+        const clientName = readFirstString(body, ['clientName', 'clientId', 'client_id']) ?? telegramClientId(agentName);
+        const claim = await interceptTelegramOwnerClaim({
+            store: this.store,
+            ...(this.ownerStore ? { ownerStore: this.ownerStore } : {}),
+            senderFactory: this.senderFactory,
+            agentName,
+            clientName,
+        }, isRecord(body.update) ? body.update : body);
+        return claim.handled
+            ? json({ ok: true, ownerClaim: 'handled', localRuntime: true })
+            : undefined;
     }
     /** Dispatch tail: resolve attachments (if any) then run the inbound turn. */
     async dispatchUpdate(body, envelope) {
@@ -309,6 +433,16 @@ function validateTelegramBindMode(requestedMode) {
 /** Maps the v2 structured wire error back to the exact v1 400 JSON shape. */
 function wireValidationResponse(error) {
     return json({ error: error.message, code: error.code }, { status: error.status });
+}
+/**
+ * Whether this record's poller should be running: the gates of the restore
+ * pass (`visitTelegramRecord`) and the family winner start, in that order.
+ */
+function runsTelegramPoller(record) {
+    return (record.enabled &&
+        record.mode === 'sdk' &&
+        Boolean(record.botToken) &&
+        !record.botToken.startsWith('pending:'));
 }
 function serializeTelegramBinding(record) {
     return {

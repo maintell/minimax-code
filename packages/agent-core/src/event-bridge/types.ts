@@ -8,6 +8,7 @@
 import type { RuntimeEvent, RuntimeProtocolError } from '../protocol/runtime-event.js';
 import type { ToolCallProvenanceResolver } from '../tools/types.js';
 import type { RespDataTransform } from './resp-data.js';
+import type { TurnToolCallContent } from './tool-call-content.js';
 import type { PiTurnRunnerLogger } from '../pi-turn-runner/types.js';
 
 /**
@@ -46,12 +47,13 @@ export interface EventBridgeContext {
   /** Optional hook applied to completed AgentMessage RespData before serialization. */
   respDataTransform?: RespDataTransform;
   logger?: PiTurnRunnerLogger;
-  /** Optional context-window size for the active model. */
   contextWindow?: number;
   /** Measure per-tool-call `duration_ms` (start → end). Host sets it non-prod only. */
   captureToolTiming?: boolean;
   /** Turn-local, fail-open resolver for Plugin capability attribution. */
   toolCallProvenanceResolver?: ToolCallProvenanceResolver;
+  /** Host-owned turn registry; receives each call's raw arguments and final result. */
+  toolCallContent?: TurnToolCallContent;
 }
 
 /**

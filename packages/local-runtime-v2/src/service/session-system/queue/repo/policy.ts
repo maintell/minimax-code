@@ -1,4 +1,9 @@
-import type { QueueEnqueueInput, QueueUpdateInput, QueueItem } from './contract.js';
+import type {
+  QueueClaimRecoveryScope,
+  QueueEnqueueInput,
+  QueueUpdateInput,
+  QueueItem,
+} from './contract.js';
 import { queueRoutingFingerprint } from '../routing.js';
 import { isQueueMessageInput, isQueueMessageSource, isQueueImmediateSendBatch } from './codec.js';
 
@@ -65,4 +70,56 @@ function validEnqueueMetadata(input: QueueEnqueueInput): boolean {
     (input.createdAt === undefined || Number.isFinite(input.createdAt)) &&
     (input.expiresAt === undefined || Number.isFinite(input.expiresAt))
   );
+}
+
+export interface ClaimLiveness {
+  readonly nowMs: number;
+  readonly isOwnerAlive: (ownerId: string) => boolean;
+  readonly claimLeaseMs: number;
+  readonly scope?: QueueClaimRecoveryScope;
+}
+
+function activeClaim(item: QueueItem, liveness: ClaimLiveness): boolean {
+  if (
+    liveness.scope?.claimedAtOrBeforeMs !== undefined &&
+    item.claimedAt !== undefined &&
+    item.claimedAt <= liveness.scope.claimedAtOrBeforeMs
+  ) {
+    return false;
+  }
+  return (
+    Boolean(item.claimOwnerId) &&
+    item.claimedAt !== undefined &&
+    (item.claimLeaseExpiresAt ?? item.claimedAt + liveness.claimLeaseMs) > liveness.nowMs &&
+    liveness.isOwnerAlive(item.claimOwnerId as string)
+  );
+}
+
+export function transferExpired(item: QueueItem, nowMs: number): boolean {
+  return item.expiresAt !== undefined && item.expiresAt <= nowMs;
+}
+
+export function groupRecoverable(items: readonly QueueItem[], liveness: ClaimLiveness) {
+  const grouped = new Map<string, QueueItem[]>();
+  items.forEach((item) => {
+    if (item.status !== 'claimed' || !item.claimId) return;
+    grouped.set(item.claimId, [...(grouped.get(item.claimId) ?? []), item]);
+  });
+  return new Map(
+    [...grouped].filter(([, claimed]) => !claimed.some((item) => activeClaim(item, liveness))),
+  );
+}
+
+export function replaceItemMessage(item: QueueItem, message: QueueItem['message']): QueueItem {
+  const { channelContext, ...withoutContext } = item;
+  void channelContext;
+  const replacement = {
+    ...message,
+    ...(item.message.clientIntent !== undefined ? { clientIntent: item.message.clientIntent } : {}),
+  };
+  return {
+    ...withoutContext,
+    message: replacement,
+    ...(replacement.channelContext ? { channelContext: replacement.channelContext } : {}),
+  };
 }

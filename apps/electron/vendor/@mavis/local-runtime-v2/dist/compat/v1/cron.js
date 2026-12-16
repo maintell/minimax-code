@@ -23,10 +23,12 @@ export function createV1CronAgentCleanupBridge() {
         },
     };
 }
-/** Stable adapter passed to v1 before the v2 HTTP handler exists. */
+/** Stable in-process request adapter; the delivery owner supplies its handler. */
 export function createV1MavisCronAdapterBridge() {
     let handleRequest;
     let reminders;
+    let mainConversation;
+    let recordOrigin;
     const adapter = createLocalMavisCronAdapter(createDesktopServiceClient({
         baseUrl: 'http://local-runtime-v2.internal',
         fetch: (input, init) => {
@@ -48,9 +50,13 @@ export function createV1MavisCronAdapterBridge() {
                     throw new CronUnavailableError();
                 return reminders.cancel(request.sessionId);
             },
+            targetsMainConversation: (agentName) => mainConversation?.(agentName) === true,
+            recordScheduleOrigin: (request) => recordOrigin?.(request) === true,
         },
         bindSelfReminders(service) {
             reminders = service.selfReminders;
+            mainConversation = service.targetsMainConversation?.bind(service);
+            recordOrigin = service.recordScheduleOrigin?.bind(service);
         },
         bindHandleRequest(next) {
             if (handleRequest)

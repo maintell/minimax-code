@@ -3,7 +3,7 @@
  *
  * Owns exactly one live WebSocket to the remote gateway:
  *   URL        wss://<endpoint>?binding_id=<id>&ticket=<t>&client_version=<v>&last_event_id=<seq>
- *              (endpoint/ticket/binding_id come fresh from GET /binding via the
+ *              (endpoint/ticket/binding_id come fresh from GET /desktop/bindings via the
  *              injected credential provider — never hardcoded; the raw
  *              desktop_device_id never appears on the URL)
  *   handshake  ctrl.hello {connection_id, server_time_ms, max_message_bytes}
@@ -37,6 +37,11 @@ export const INBOUND_IDLE_TIMEOUT_MS = 15_000;
 export const HANDSHAKE_TIMEOUT_MS = 15_000;
 export const HEALTH_CHECK_INTERVAL_MS = 10_000;
 export const HEALTH_RECOVERY_POLL_MS = 5_000;
+function isPromiseLike(value) {
+    return (typeof value === 'object' &&
+        value !== null &&
+        typeof value.then === 'function');
+}
 /** Wave-1 placeholder for the wave-2 command-router injection point. */
 export function createNotImplementedCommandRouter(logger) {
     return {
@@ -55,6 +60,7 @@ export class RcConnection {
     wsFactory;
     commandRouter;
     ws = null;
+    attemptController = new AbortController();
     state = 'idle';
     stopRequested = false;
     retryAttempt = 0;
@@ -127,15 +133,20 @@ export class RcConnection {
         if (this.state === 'stopped' && !this.ws)
             return;
         this.stopRequested = true;
+        this.attemptController.abort();
         this.clearAllTimers();
         const ws = this.ws;
         this.ws = null;
-        if (ws && ws.readyState === WebSocket.OPEN) {
-            const frame = makeDisconnectReasonFrame(reason);
-            if (this.currentTraceId)
-                frame.trace_id = this.currentTraceId;
-            this.sendRaw(ws, frame);
+        if (ws) {
+            if (ws.readyState === WebSocket.OPEN) {
+                const frame = makeDisconnectReasonFrame(reason);
+                if (this.currentTraceId)
+                    frame.trace_id = this.currentTraceId;
+                this.sendRaw(ws, frame);
+            }
             try {
+                // CONNECTING also owns a socket/HTTP upgrade. Revoking callbacks
+                // without closing it would leave a late connection alive forever.
                 ws.close(1000, reason);
             }
             catch {
@@ -157,7 +168,7 @@ export class RcConnection {
         const ws = this.ws;
         if (!ws || this.state !== 'connected')
             return false;
-        return this.sendRaw(ws, frame);
+        return this.sendRaw(ws, frame).ok;
     }
     /**
      * Byte-level outbound path (M3): `text` is a complete, already-serialized
@@ -182,24 +193,36 @@ export class RcConnection {
             return { ok: false, reason: 'send_failed' };
         }
     }
+    /**
+     * Encode + write one frame. The result separates "the frame never fit the
+     * negotiated cap" from "the socket refused it": only the former is something
+     * the peer can be told about, and only the former is worth answering with a
+     * substitute err frame.
+     */
     sendRaw(ws, frame) {
         const encoded = encodeFrame(frame, { maxMessageBytes: this.maxMessageBytes });
         if (!encoded.ok) {
             this.opts.logger.error(`[rc.conn] drop outbound ${frame.type}: ${encoded.error.code} ${encoded.error.message}`);
-            return false;
+            if (encoded.error.code === 'frame_too_large') {
+                return { ok: false, reason: 'frame_too_large', sizeBytes: encoded.error.sizeBytes };
+            }
+            return { ok: false, reason: 'send_failed' };
         }
         try {
             ws.send(encoded.text);
-            return true;
+            return { ok: true };
         }
         catch (err) {
             this.opts.logger.warn(`[rc.conn] send ${frame.type} failed: ${connectionErrorForLog(err)}`);
-            return false;
+            return { ok: false, reason: 'send_failed' };
         }
     }
     async attempt() {
         if (this.stopRequested)
             return;
+        this.attemptController.abort();
+        const attemptController = new AbortController();
+        this.attemptController = attemptController;
         this.state = 'connecting';
         this.attemptStartedAtMs = Date.now();
         this.connectedAtMs = undefined;
@@ -222,15 +245,17 @@ export class RcConnection {
             creds = await this.opts.credentials.getCredentials();
         }
         catch (err) {
+            if (attemptController.signal.aborted)
+                return;
             this.opts.logger.warn(`[rc.conn] credential refresh failed: ${connectionErrorForLog(err)}`);
             this.scheduleRetry('credential_refresh');
             return;
         }
-        if (this.stopRequested)
+        if (this.stopRequested || attemptController.signal.aborted)
             return;
         this.currentBindingId = creds.state === 'bound' ? creds.bindingId : undefined;
         if (creds.state !== 'bound') {
-            // No usable ticket in hand. The main process CANNOT sign GET /binding,
+            // No usable ticket in hand. The main process CANNOT sign GET /desktop/bindings,
             // so instead of building a doomed socket we ask the renderer to re-sign
             // (owner forwards a need-credentials event → rc:refresh-binding). A
             // backoff re-attempt is still armed so a slow/absent renderer never
@@ -250,7 +275,7 @@ export class RcConnection {
             url = u.toString();
         }
         catch (err) {
-            this.opts.logger.error(`[rc.conn] invalid endpoint from GET /binding: ${connectionErrorForLog(err)}`);
+            this.opts.logger.error(`[rc.conn] invalid endpoint from GET /desktop/bindings: ${connectionErrorForLog(err)}`);
             this.scheduleRetry('invalid_endpoint');
             return;
         }
@@ -271,14 +296,29 @@ export class RcConnection {
         }
         let ws;
         try {
-            ws = this.wsFactory(url, {
+            const created = this.wsFactory(url, {
                 headers,
                 maxPayload: DEFAULT_MAX_MESSAGE_BYTES,
             });
+            ws = isPromiseLike(created) ? await created : created;
         }
         catch (err) {
+            if (this.stopRequested || attemptController.signal.aborted)
+                return;
             this.opts.logger.warn(`[rc.conn] ws create failed: ${connectionErrorForLog(err)}`);
             this.scheduleRetry('ws_create_failed');
+            return;
+        }
+        if (this.stopRequested || attemptController.signal.aborted) {
+            try {
+                if (typeof ws.terminate === 'function')
+                    ws.terminate();
+                else
+                    ws.close(1000);
+            }
+            catch {
+                // ignore — late socket created after the attempt was cancelled
+            }
             return;
         }
         this.ws = ws;
@@ -287,7 +327,7 @@ export class RcConnection {
         this.handshakeTimer = setTimeout(() => {
             this.opts.logger.warn('[rc.conn] handshake timeout waiting for ctrl.hello');
             this.forcedCloseCause = 'handshake_timeout';
-            this.forceClose(ws);
+            this.forceClose(ws, 'terminate');
         }, HANDSHAKE_TIMEOUT_MS);
         ws.on('open', () => {
             this.opts.logger.debug('[rc.conn] ws open; awaiting ctrl.hello');
@@ -300,7 +340,7 @@ export class RcConnection {
             this.opts.logger.warn(`[rc.conn] ws error: ${connectionErrorForLog(err)}`);
         });
         ws.on('close', (code, nativeReason) => {
-            if (this.ws === ws || this.state === 'connecting')
+            if (this.ws === ws)
                 this.handleClose(code, nativeReason);
         });
     }
@@ -346,12 +386,30 @@ export class RcConnection {
                 break;
         }
         if (isCmdFrame(frame)) {
+            const signal = this.attemptController.signal;
+            if (signal.aborted || this.state !== 'connected')
+                return;
             this.opts.logger.info(`[rc.conn] event=cmd_in trace_id=${frame.trace_id ?? ''} rc_cmd_id=${frame.id} type=${frame.type}${frame.in_reply_to ? ` in_reply_to=${frame.in_reply_to}` : ''}`);
             void this.commandRouter
                 .handleCommand(frame, (reply) => {
-                this.sendRaw(ws, reply);
-            }, this.currentConnectionId ? { streamScope: this.currentConnectionId } : undefined)
+                if (signal.aborted || this.ws !== ws)
+                    return;
+                const result = this.sendRaw(ws, reply);
+                if (result.ok || result.reason !== 'frame_too_large')
+                    return;
+                // Silently dropping the reply leaves the phone waiting for RGW's
+                // ack timeout and then re-issuing the same command. Answer the
+                // command explicitly instead so it fails fast and visibly.
+                this.opts.logger.error(`[rc.conn] event=reply_frame_too_large trace_id=${frame.trace_id ?? ''} rc_cmd_id=${frame.id} cmd_type=${frame.type} reply_type=${reply.type} size_bytes=${result.sizeBytes ?? 0} max_frame=${this.maxMessageBytes}B`);
+                this.sendRaw(ws, makeFrame(errTypeForCmd(frame.type), {
+                    code: 'PAYLOAD_TOO_LARGE',
+                    message: `the ${frame.type} reply is ${result.sizeBytes ?? 0} bytes, over this connection's ${this.maxMessageBytes} byte frame limit`,
+                    retryable: false,
+                }, { inReplyTo: frame.id, traceId: frame.trace_id }));
+            }, { streamScope: this.currentConnectionId, signal, commandScope: this.opts.commandScope })
                 .catch((err) => {
+                if (signal.aborted || this.ws !== ws)
+                    return;
                 this.opts.logger.error(`[rc.conn] command router threw for ${frame.type}: ${connectionErrorForLog(err)}`);
                 this.sendRaw(ws, makeFrame(errTypeForCmd(frame.type), { code: 'internal_error', message: 'command handling failed', retryable: true }, { inReplyTo: frame.id, traceId: frame.trace_id }));
             });
@@ -360,6 +418,10 @@ export class RcConnection {
         this.opts.logger.debug(`[rc.conn] ignoring frame type=${frame.type}`);
     }
     handleHello(ws, frame) {
+        // One hello owns one socket lifetime. Repeated hello must not silently
+        // change the owner of commands already dispatched on that socket.
+        if (this.state !== 'connecting' || this.attemptController.signal.aborted)
+            return;
         if (this.handshakeTimer) {
             clearTimeout(this.handshakeTimer);
             this.handshakeTimer = null;
@@ -402,6 +464,7 @@ export class RcConnection {
         this.opts.onEvent({ kind: 'connected', connectionId });
     }
     handleClose(code, nativeReason) {
+        this.attemptController.abort();
         // While health-gated the recovery poll owns the next attempt — the close
         // we triggered ourselves must not clear its timer.
         if (this.state === 'health-gated')
@@ -530,7 +593,7 @@ export class RcConnection {
                 // Gateway went silent past the liveness window — assume dead.
                 this.opts.logger.warn('[rc.conn] no inbound frames for 15s; forcing reconnect');
                 this.forcedCloseCause = 'idle_timeout';
-                this.forceClose(ws);
+                this.forceClose(ws, 'terminate');
                 return;
             }
             this.sendRaw(ws, makeFrame(FRAME_TYPES.CTRL_PING, {}));
@@ -549,6 +612,7 @@ export class RcConnection {
     }
     /** D-15: daemon down → tell the gateway why, close, poll for recovery. */
     tripHealthGate() {
+        this.attemptController.abort();
         const ws = this.ws;
         this.clearSocketTimers();
         this.state = 'health-gated';
@@ -604,12 +668,26 @@ export class RcConnection {
             void this.attempt();
         }, HEALTH_RECOVERY_POLL_MS);
     }
-    forceClose(ws) {
+    /**
+     * Close a socket this connection has already given up on.
+     *
+     * `terminate` (idle / handshake timeout) drops the socket outright: the peer
+     * is assumed dead, and a graceful close would let it keep draining a queued
+     * multi-megabyte reply onto the same uplink the replacement connection now
+     * needs. Deliberate shutdowns (`stop`, health gate) keep using `close` so the
+     * gateway still receives ctrl.disconnect_reason.
+     */
+    forceClose(ws, mode = 'close') {
+        if (this.ws === ws)
+            this.attemptController.abort();
         try {
-            ws.close(1000);
+            if (mode === 'terminate' && typeof ws.terminate === 'function')
+                ws.terminate();
+            else
+                ws.close(1000);
         }
         catch {
-            // ignore — close() on a broken socket
+            // ignore — close()/terminate() on a broken socket
         }
         // If the socket never opened, `close` may not fire; treat as closed now.
         if (this.ws === ws && ws.readyState !== WebSocket.OPEN) {
@@ -652,6 +730,7 @@ function connectionErrorForLog(error) {
 }
 function redactConnectionLogValue(value) {
     return value
+        .replace(/((?:https?|wss?):\/\/)[^/\s:@]+:[^/\s@]+@/gi, '$1<redacted>@')
         .replace(/(["']?(?:ticket|token|jwt|access_token|refresh_token|credential)["']?\s*[:=]\s*)["']?[^"'\s,&}]+/gi, '$1<redacted>')
         .replace(/(bearer\s+)[^\s"']+/gi, '$1<redacted>');
 }

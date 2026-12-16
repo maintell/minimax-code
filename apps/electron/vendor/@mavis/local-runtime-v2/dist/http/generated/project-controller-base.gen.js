@@ -10,6 +10,11 @@ export class ProjectControllerBase {
         void req;
         throw new NotImplementedError('listProjectSessions');
     }
+    async createProject(ctx, req) {
+        void ctx;
+        void req;
+        throw new NotImplementedError('createProject');
+    }
     async updateProject(ctx, req) {
         void ctx;
         void req;
@@ -64,6 +69,11 @@ export class ProjectControllerBase {
         void ctx;
         void req;
         throw new NotImplementedError('getSidebarSession');
+    }
+    async moveSidebarProject(ctx, req) {
+        void ctx;
+        void req;
+        throw new NotImplementedError('moveSidebarProject');
     }
 }
 //# sourceMappingURL=project-controller-base.gen.js.map

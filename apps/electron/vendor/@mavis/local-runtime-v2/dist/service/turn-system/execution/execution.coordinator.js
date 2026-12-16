@@ -1,4 +1,5 @@
-import { pausesQueueOnAbort } from './queue-pause-on-abort.js';
+import { describeEvalTurnAbort, } from '@mavis/harness';
+import { pausesQueueOnAbort, wakesQueueOnAbort } from './queue-pause-on-abort.js';
 /**
  * Settles Turn ownership after AgentHost completes. AgentHost exclusively owns
  * runtime Session/history/stream projection. Pre-Host preparation explicitly
@@ -17,11 +18,11 @@ export function createExecutionCoordinator(options) {
                 }),
             };
         },
-        failTurn: async ({ turn, error }) => ({
-            completion: settlePreHostFailure(options, turn, error),
+        failTurn: async ({ turn, error, provenance }) => ({
+            completion: settlePreHostFailure(options, turn, error, provenance),
         }),
-        failAdmission: async ({ admission, error }) => ({
-            completion: settleFailedAdmission(options, admission, error),
+        failAdmission: async ({ admission, error, provenance }) => ({
+            completion: settleFailedAdmission(options, admission, error, provenance),
         }),
         compact: async (input) => {
             let outcome;
@@ -46,6 +47,7 @@ async function executeAgentTurn(options, { turn, request, executionStart, before
                 turnId: turn.turnId,
                 turnSequence: turn.acceptedSequence,
                 eventId: `${turn.turnId}:pre-host-started`,
+                provenance: { source: request.provenance.source },
             });
             turn.signal.throwIfAborted();
             await beforeHost(turn.signal);
@@ -68,7 +70,7 @@ async function executeAgentTurn(options, { turn, request, executionStart, before
         if (turn.signal.aborted) {
             return settleAgentTurn(options, turn, request, runHost(options, turn, request));
         }
-        return settlePreHostFailure(options, turn, error);
+        return settlePreHostFailure(options, turn, error, originOf(request));
     }
     return settleAgentTurn(options, turn, request, runHost(options, turn, request, beforeCapabilityCapture));
 }
@@ -83,7 +85,14 @@ async function prepareTurnStart(options, turn, request) {
     });
     try {
         const guard = await Promise.race([
-            options.beforeStart({ input: request.input, signal: turn.signal }),
+            options.beforeStart({
+                input: request.input,
+                sessionId: turn.sessionId,
+                turnId: turn.turnId,
+                turnSequence: turn.acceptedSequence,
+                source: request.provenance.source,
+                signal: turn.signal,
+            }),
             cancelled,
         ]);
         return guard ?? undefined;
@@ -96,7 +105,11 @@ async function runHost(options, turn, request, beforeCapabilityCapture) {
     if (turn.signal.aborted) {
         // The display input and Query may already be committed before Host entry.
         // Project their terminal fact while keeping cancelled work out of AgentHost.
-        const error = await projectPreHostTerminal(options.failures, turn, turn.signal.reason, 'aborted');
+        const error = await projectPreHostTerminal(options.failures, turn, turn.signal.reason, {
+            status: 'aborted',
+            abortInitiator: describeEvalTurnAbort({ signal: turn.signal }).abortInitiator,
+            provenance: originOf(request),
+        });
         return error
             ? { status: 'failed', error }
             : { status: 'aborted', reason: String(turn.signal.reason) };
@@ -109,23 +122,91 @@ async function runHost(options, turn, request, beforeCapabilityCapture) {
 }
 async function settleAgentTurn(options, turn, request, pending) {
     let outcome;
+    let settlementStarted = false;
     try {
         outcome = await pending;
     }
     catch (error) {
+        // Ended by force (context reset spec 3.2): it was already settled as stopped.
+        const forced = settleIfForceReleased(options, turn, false);
+        if (forced)
+            return forced;
         outcome = { status: 'failed', error };
+        // Close admission cancellation before the failure projection.
+        options.onBeginSettlement?.(turn.sessionId, turn.turnId);
+        settlementStarted = true;
+        await projectPostHostFailure(options, turn, error, originOf(request));
     }
-    const settlementError = await settleAndRelease(options, {
+    const forced = settleIfForceReleased(options, turn, settlementStarted);
+    if (forced)
+        return forced;
+    const settlementOptions = settlementStarted
+        ? { ...options, onBeginSettlement: undefined }
+        : options;
+    const settlementError = await settleAndRelease(settlementOptions, {
         turn,
         outcome: outcome.status,
         controllerTurn: turn,
-        wakeQueue: outcome.status === 'completed' &&
-            (outcome.waitingForUser !== true || request.provenance.source === 'thread-goal'),
+        wakeQueue: outcome.status === 'completed'
+            ? outcome.waitingForUser !== true ||
+                request.provenance.source === 'thread-goal' ||
+                (await wakesQueueWhileWaitingForUser(options, turn.sessionId))
+            : outcome.status === 'aborted' && wakesQueueOnAbort(turn.signal.reason),
     });
     return settlementError ? { status: 'failed', error: settlementError } : outcome;
 }
-async function settlePreHostFailure(options, turn, error) {
-    const projectionError = await projectPreHostTerminal(options.failures, turn, error);
+function settleIfForceReleased(options, turn, settlementStarted) {
+    if (!options.controller.isForceReleased?.(turn.sessionId, turn.turnId))
+        return undefined;
+    if (!settlementStarted)
+        options.onBeginSettlement?.(turn.sessionId, turn.turnId);
+    return { status: 'aborted', reason: 'force-released' };
+}
+async function wakesQueueWhileWaitingForUser(options, sessionId) {
+    try {
+        return (await options.wakesQueueWhileWaitingForUser?.(sessionId)) === true;
+    }
+    catch {
+        return false;
+    }
+}
+/**
+ * A rejected Host run may have died before writing its own terminal Session
+ * state (for example when a full disk fails that write), which would leave the
+ * Session `started` forever. Project the failure once more while this Turn
+ * still holds its durable lock and in-process owner. When the Host already
+ * wrote its terminal, the Session state fence rejects this write as a
+ * conflict: an expected no-op that never changes the Turn outcome.
+ */
+async function projectPostHostFailure(options, turn, error, provenance) {
+    try {
+        await options.failures.project({
+            sessionId: turn.sessionId,
+            turnId: turn.turnId,
+            turnSequence: turn.acceptedSequence,
+            eventId: `${turn.turnId}:post-host-failed`,
+            error,
+            provenance,
+        });
+    }
+    catch (projectionError) {
+        try {
+            options.logger?.debug?.({
+                event: 'turn_post_host_failure_projection_skipped',
+                session_id: turn.sessionId,
+                turn_id: turn.turnId,
+                error: describeError(projectionError),
+            }, '[local-runtime-v2] Post-Host failure projection skipped');
+        }
+        catch {
+            // Diagnostics must never change the Turn outcome.
+        }
+    }
+}
+async function settlePreHostFailure(options, turn, error, provenance) {
+    const projectionError = await projectPreHostTerminal(options.failures, turn, error, {
+        provenance,
+    });
     const settlementError = await settleAndRelease(options, {
         turn,
         outcome: 'failed',
@@ -137,9 +218,11 @@ async function settlePreHostFailure(options, turn, error) {
         error: settlementError ?? projectionError ?? error,
     };
 }
-async function settleFailedAdmission(options, admission, error) {
+async function settleFailedAdmission(options, admission, error, provenance) {
     options.onBeginSettlement?.(admission.sessionId, admission.turnId);
-    const projectionError = await projectPreHostTerminal(options.failures, admission, error);
+    const projectionError = await projectPreHostTerminal(options.failures, admission, error, {
+        provenance,
+    });
     const settlementError = await settleAndRelease(options, {
         turn: admission,
         outcome: 'failed',
@@ -159,7 +242,7 @@ async function settleCompaction(options, turn, outcome) {
     });
     return settlementError ? { status: 'failed', error: settlementError } : outcome;
 }
-async function projectPreHostTerminal(failures, turn, error, status) {
+async function projectPreHostTerminal(failures, turn, error, { status, abortInitiator, provenance, } = {}) {
     const input = {
         sessionId: turn.sessionId,
         turnId: turn.turnId,
@@ -167,6 +250,8 @@ async function projectPreHostTerminal(failures, turn, error, status) {
         eventId: `${turn.turnId}:pre-host-${status ?? 'failed'}`,
         error,
         ...(status ? { status } : {}),
+        ...(abortInitiator ? { abortInitiator } : {}),
+        ...(provenance ? { provenance } : {}),
     };
     try {
         await failures.project(input);
@@ -202,8 +287,10 @@ async function settleAndRelease(options, input) {
         outcome: input.outcome,
         ...(queuePauseCause ? { queuePauseCause } : {}),
     });
-    if (settlement.error)
+    if (settlement.error) {
+        await releaseUnsettledTurn(options, input, settlement.error);
         return settlement.error;
+    }
     if (input.controllerTurn)
         options.controller.complete(input.controllerTurn);
     await notifyAfterSettlement(options, settlement.value, input.turn, input.outcome);
@@ -214,7 +301,7 @@ async function settleAndRelease(options, input) {
             status: input.outcome,
         })
         : undefined;
-    if (shouldWakeQueue(settlement.value, productSettlementError, input.wakeQueue, input.outcome)) {
+    if (shouldWakeQueue(settlement.value, productSettlementError, input)) {
         try {
             await options.released.publish(input.turn.sessionId);
         }
@@ -227,6 +314,65 @@ async function settleAndRelease(options, input) {
     return settlement.value?.status === 'stale-owner'
         ? new Error(`Turn settlement lost ownership: ${input.turn.sessionId}/${input.turn.turnId}`)
         : undefined;
+}
+/**
+ * Terminal persistence failed after its retry. The repository keeps a pending
+ * settlement that the next admission recovers inside its own transaction,
+ * failing the Turn and applying the same Queue pause, so the durable lock heals
+ * itself. The in-process owner has no such recovery: left registered, a stop
+ * times out and every later send or rewind of the Session fails until the
+ * Runtime restarts. Release it here unless discarded steering of this Turn is
+ * still unpersisted. No Queue wake: nothing durable changed, and the next
+ * admission must recover the lock and pause first.
+ */
+async function releaseUnsettledTurn(options, input, error) {
+    const release = !hasUnpersistedSteering(options, input.turn);
+    // The decision and the release stay synchronous: no await in between.
+    if (release && input.controllerTurn)
+        options.controller.complete(input.controllerTurn);
+    logSettlementPersistenceFailure(options, input, error, release);
+    if (release && input.turn.busyReason === 'turn' && options.turnSettlement) {
+        await abandonProductTurn(options.turnSettlement, input.turn);
+    }
+}
+function hasUnpersistedSteering(options, turn) {
+    const steering = options.steeringTeardown;
+    if (!steering?.hasPendingForTurn)
+        return false;
+    try {
+        return steering.hasPendingForTurn({ sessionId: turn.sessionId, turnId: turn.turnId });
+    }
+    catch {
+        // Unknown durability: keep the owner rather than let the next Turn overtake it.
+        return true;
+    }
+}
+function logSettlementPersistenceFailure(options, input, error, ownerReleased) {
+    const logger = options.logger;
+    if (!logger)
+        return;
+    try {
+        const fields = {
+            event: 'turn_settlement_persist_failed',
+            session_id: input.turn.sessionId,
+            turn_id: input.turn.turnId,
+            busy_reason: input.turn.busyReason,
+            outcome: input.outcome,
+            owner_released: ownerReleased,
+            error: describeError(error),
+        };
+        const message = '[local-runtime-v2] Turn settlement persistence failed';
+        if (logger.error)
+            logger.error(fields, message);
+        else
+            logger.warn(fields, message);
+    }
+    catch {
+        // Diagnostics must never change the Turn outcome.
+    }
+}
+function describeError(error) {
+    return error instanceof Error ? error.message : String(error);
 }
 async function notifyAfterSettlement(options, settlement, turn, outcome) {
     if (settlement?.status !== 'settled')
@@ -275,11 +421,12 @@ function terminalQueuePauseCause(input) {
 function shouldSettleProductTurn(settlement, turn) {
     return settlement?.status === 'settled' && turn.busyReason === 'turn';
 }
-function shouldWakeQueue(settlement, productSettlementError, wakeQueue, outcome) {
+function shouldWakeQueue(settlement, productSettlementError, input) {
     return (settlement?.status !== 'stale-owner' &&
         !productSettlementError &&
-        wakeQueue &&
-        outcome !== 'aborted');
+        input.wakeQueue &&
+        (input.outcome !== 'aborted' ||
+            (input.controllerTurn !== undefined && wakesQueueOnAbort(input.controllerTurn.signal.reason))));
 }
 async function settleRequiredProductTurn(settlement, input) {
     if (!settlement)
@@ -328,5 +475,9 @@ function compactionTerminal(outcome) {
     if (outcome.status === 'failed')
         return 'failed';
     return 'completed';
+}
+/** Display projections only need where the Turn came from, never its routing data. */
+function originOf(request) {
+    return { source: request.provenance.source };
 }
 //# sourceMappingURL=execution.coordinator.js.map

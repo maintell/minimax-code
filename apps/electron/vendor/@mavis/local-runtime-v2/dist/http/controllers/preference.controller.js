@@ -9,51 +9,45 @@ function isComposerEnterBehavior(value) {
     return value === 'enter' || value === 'cmdIfMultiline' || value === 'cmdAlways';
 }
 export class PreferenceController extends PreferenceControllerBase {
-    globalInstructions;
-    workspaceIndexing;
-    composerSendBehavior;
-    composerEnterBehavior;
-    constructor(globalInstructions, workspaceIndexing, composerSendBehavior, composerEnterBehavior) {
+    options;
+    constructor(options = {}) {
         super();
-        this.globalInstructions = globalInstructions;
-        this.workspaceIndexing = workspaceIndexing;
-        this.composerSendBehavior = composerSendBehavior;
-        this.composerEnterBehavior = composerEnterBehavior;
+        this.options = options;
     }
     async getComposerSendBehavior(ctx, req) {
         void ctx;
         void req;
-        if (!this.composerSendBehavior)
+        if (!this.options.composerSendBehavior)
             throw new NotImplementedError('getComposerSendBehavior');
-        return { behavior: await this.composerSendBehavior.get() };
+        return { behavior: await this.options.composerSendBehavior.get() };
     }
     async putComposerSendBehavior(ctx, req) {
         void ctx;
-        if (!this.composerSendBehavior)
+        if (!this.options.composerSendBehavior)
             throw new NotImplementedError('putComposerSendBehavior');
         const behavior = req.behavior;
         if (!isComposerSendBehavior(behavior)) {
             throw new AppError(400, 'INVALID_COMPOSER_SEND_BEHAVIOR', `composer send behavior must be "queue" or "steer", got ${JSON.stringify(behavior)}`);
         }
-        await this.composerSendBehavior.set(behavior);
+        await this.options.composerSendBehavior.set(behavior);
         return { behavior };
     }
     async getComposerEnterBehavior(ctx, req) {
         void ctx;
         void req;
-        if (!this.composerEnterBehavior)
+        if (!this.options.composerEnterBehavior)
             throw new NotImplementedError('getComposerEnterBehavior');
-        return { behavior: await this.composerEnterBehavior.get() };
+        return { behavior: await this.options.composerEnterBehavior.get() };
     }
     async putComposerEnterBehavior(ctx, req) {
         void ctx;
-        if (!this.composerEnterBehavior)
+        if (!this.options.composerEnterBehavior)
             throw new NotImplementedError('putComposerEnterBehavior');
         const behavior = req.behavior;
         if (!isComposerEnterBehavior(behavior)) {
             throw new AppError(400, 'INVALID_COMPOSER_ENTER_BEHAVIOR', `composer enter behavior must be "enter", "cmdIfMultiline" or "cmdAlways", got ${JSON.stringify(behavior)}`);
         }
-        await this.composerEnterBehavior.set(behavior);
+        await this.options.composerEnterBehavior.set(behavior);
         return { behavior };
     }
     async getGlobalInstructions(ctx, req) {
@@ -68,21 +62,21 @@ export class PreferenceController extends PreferenceControllerBase {
     async getWorkspaceIndexingPreference(ctx, req) {
         void ctx;
         void req;
-        return this.requireWorkspaceIndexing('getWorkspaceIndexingPreference').get();
+        return this.requireWorkspaceIndexing('getWorkspaceIndexingPreference').getPreference();
     }
     async putWorkspaceIndexingPreference(ctx, req) {
         void ctx;
-        return this.requireWorkspaceIndexing('putWorkspaceIndexingPreference').put(req.enabled);
+        return this.requireWorkspaceIndexing('putWorkspaceIndexingPreference').setEnabled(req.enabled);
     }
     requireGlobalInstructions(method) {
-        if (!this.globalInstructions)
+        if (!this.options.globalInstructions)
             throw new NotImplementedError(method);
-        return this.globalInstructions;
+        return this.options.globalInstructions;
     }
     requireWorkspaceIndexing(method) {
-        if (!this.workspaceIndexing)
+        if (!this.options.workspaceIndexing)
             throw new NotImplementedError(method);
-        return this.workspaceIndexing;
+        return this.options.workspaceIndexing;
     }
     async mapGlobalInstructionsErrors(operation) {
         try {

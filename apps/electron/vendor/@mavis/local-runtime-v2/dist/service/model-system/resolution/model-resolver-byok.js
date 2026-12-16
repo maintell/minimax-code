@@ -1,10 +1,20 @@
 import { resolveProviderCredential, minimaxApiModels, getRuntimeRegion } from '@mavis/config';
+import { formatModelKey, parseSourceQualifiedModelKey } from './model-key.js';
 import { mergeProviderHeaders } from '../connectivity/provider-request.js';
-import { isModelProviderApi, MANAGED_MINIMAX_PROVIDER_ID, MINIMAX_API_PROVIDER_ID, } from '../identity.js';
-const BYOK_FALLBACK_MODEL_LIMITS = {
-    contextWindow: 200_000,
+import { enabledApiKeys, resolveApiKeyValue } from '../byok-keys/key-list.js';
+import { isModelProviderApi, MINIMAX_API_PROVIDER_ID, MODEL_ACCESS_PROVIDER_KIND, } from '../identity.js';
+export const BYOK_FALLBACK_MODEL_LIMITS = {
+    contextWindow: 512_000,
     maxTokens: 16_384,
 };
+export const BYOK_FALLBACK_CONTEXT_WINDOW = BYOK_FALLBACK_MODEL_LIMITS.contextWindow;
+export const CODEX_OAUTH_FALLBACK_CONTEXT_WINDOW = 282_000;
+export function isCodexOAuthProviderConfig(config) {
+    return Boolean(config &&
+        (config.api === 'openai-codex-responses' ||
+            config.kind === 'oauth' ||
+            config.options?.authMode === 'oauth'));
+}
 const MESSAGES_API_COMPAT_PATH = '\x61\x6e\x74\x68\x72\x6f\x70\x69\x63';
 export function planMinimaxApiResolution(input) {
     const config = input.byok?.minimax_api;
@@ -34,6 +44,7 @@ export function planMinimaxApiResolution(input) {
 }
 export function planCustomProviderResolution(input) {
     const config = input.byok?.custom_provider?.[input.providerKey];
+    assertNotUnboundExtensionProvider(config, input.provider);
     if (!config || config.enabled === false)
         return undefined;
     const modelConfig = config.models?.[input.modelId];
@@ -46,34 +57,101 @@ export function planCustomProviderResolution(input) {
         provider: input.provider,
         api: resolveCustomProviderApi(config.api),
         ...credentials,
-        ...customProviderLimits(modelConfig),
+        ...customProviderLimits(modelConfig, config),
         ...(configHeaders ? { configHeaders } : {}),
         ...(modelCompat ? { modelCompat } : {}),
+        ...(modelConfig.reasoning === true ? { thinkingCapable: true } : {}),
     };
+}
+/**
+ * The `provider/model` a configured key resolves to, when that differs from the key itself.
+ *
+ * An OAuth custom provider runs under its bare provider key (see
+ * `resolveCustomProviderCredentials`), so `custom_provider:openai-codex/gpt-5.1` really runs as
+ * `openai-codex/gpt-5.1` and anything comparing against a resolved model has to use that form.
+ * Every other provider keeps its configured key.
+ *
+ * `undefined` when the two routes cannot be told apart: a same-named entry of the `provider`
+ * tree is a different route — its own endpoint and credentials — that resolves to the same
+ * runtime key, so reporting one would call two models the same.
+ */
+export function resolveRuntimeModelKey(input) {
+    const parsed = parseSourceQualifiedModelKey(input.modelKey);
+    if (!parsed || parsed.source !== 'custom_provider')
+        return undefined;
+    const config = input.customProviders?.[parsed.providerKey];
+    if (!config)
+        return undefined;
+    if (config.kind !== 'oauth' && config.options?.authMode !== 'oauth')
+        return undefined;
+    if (input.providers?.[parsed.providerKey] !== undefined)
+        return undefined;
+    return formatModelKey(parsed.providerKey, parsed.modelId);
+}
+/**
+ * Owned bindings are routed before this point. An extension entry reaching
+ * the BYOK planner has lost its binding: never route a stray stored key/URL.
+ */
+function assertNotUnboundExtensionProvider(config, provider) {
+    if (config?.kind !== MODEL_ACCESS_PROVIDER_KIND)
+        return;
+    throw new Error(`LocalModelResolver: extension provider "${provider}" has no current binding.`);
 }
 function resolveCustomProviderCredentials(config, input) {
     const authProvider = config.kind === 'oauth' || config.options?.authMode === 'oauth' ? input.providerKey : undefined;
-    const apiKey = resolveProviderCredential({
-        field: 'custom_provider options.apiKey',
-        provider: input.provider,
-        value: config.options?.apiKey,
-    });
+    const keys = authProvider ? [] : resolveEnabledApiKeys(config, input.provider);
+    const apiKey = keys[0]?.value ?? configuredApiKey(config, input.provider);
     if (!apiKey && !authProvider) {
         throw new Error(`LocalModelResolver: api_key not configured for provider "${input.provider}".`);
-    }
-    const baseUrl = config.options?.baseURL?.trim();
-    if (!baseUrl) {
-        throw new Error(`LocalModelResolver: base_url not configured for provider "${input.provider}".`);
     }
     return {
         ...(apiKey ? { apiKey } : {}),
         ...(authProvider ? { authProvider, runtimeProvider: authProvider } : {}),
-        baseUrl,
+        ...(keys.length > 1 ? { apiKeys: { providerKey: input.providerKey, keys } } : {}),
+        baseUrl: requireCustomProviderBaseUrl(config, input.provider),
     };
 }
-function customProviderLimits(modelConfig) {
+function requireCustomProviderBaseUrl(config, provider) {
+    const baseUrl = config.options?.baseURL?.trim();
+    if (!baseUrl) {
+        throw new Error(`LocalModelResolver: base_url not configured for provider "${provider}".`);
+    }
+    return baseUrl;
+}
+function configuredApiKey(config, provider) {
+    return resolveProviderCredential({
+        field: 'custom_provider options.apiKey',
+        provider,
+        value: config.options?.apiKey,
+    });
+}
+/**
+ * The enabled keys whose value resolves. A key whose `${VAR}` is unset is skipped while another
+ * resolves; when none does, the first error stands, as for a single key.
+ */
+function resolveEnabledApiKeys(config, provider) {
+    const keys = [];
+    let firstError;
+    for (const key of enabledApiKeys(config)) {
+        try {
+            const value = resolveApiKeyValue(key, provider)?.trim();
+            if (value)
+                keys.push({ id: key.id, value });
+        }
+        catch (error) {
+            firstError ??= error;
+        }
+    }
+    if (keys.length === 0 && firstError !== undefined)
+        throw firstError;
+    return keys;
+}
+function customProviderLimits(modelConfig, config) {
     return {
-        contextWindow: modelConfig.limit?.context ?? BYOK_FALLBACK_MODEL_LIMITS.contextWindow,
+        contextWindow: modelConfig.limit?.context ??
+            (isCodexOAuthProviderConfig(config)
+                ? CODEX_OAUTH_FALLBACK_CONTEXT_WINDOW
+                : BYOK_FALLBACK_MODEL_LIMITS.contextWindow),
         maxTokens: byokEffectiveOutputLimit(modelConfig),
     };
 }
@@ -91,15 +169,6 @@ function resolveCustomProviderApi(value) {
         return value;
     }
     return 'anthropic-messages';
-}
-export function firstBuiltinModel(providerConfig) {
-    const preferredModelId = Object.keys(providerConfig?.[MANAGED_MINIMAX_PROVIDER_ID]?.models ?? {})[0];
-    if (preferredModelId)
-        return { provider: MANAGED_MINIMAX_PROVIDER_ID, modelId: preferredModelId };
-    return Object.entries(providerConfig ?? {}).flatMap(([provider, config]) => {
-        const modelId = Object.keys(config.models ?? {})[0];
-        return modelId ? [{ provider, modelId }] : [];
-    })[0];
 }
 export function readStringRecord(value) {
     if (!value || typeof value !== 'object' || Array.isArray(value))

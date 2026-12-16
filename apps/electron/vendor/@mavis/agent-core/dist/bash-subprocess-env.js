@@ -24,8 +24,8 @@
  *
  * @module
  */
-import { isAbsolute } from 'node:path';
-import { stripRuntimeBoundaryKeysFrom } from '@mavis/shared/runtime-boundary-env';
+import { isAbsolute, resolve } from 'node:path';
+import { SHARED_HOST_CREDENTIAL_SCRUB_KEYS, expandWithGitHubActionInputAliases, stripRuntimeBoundaryKeysFrom, } from '@mavis/shared/runtime-boundary-env';
 /**
  * Precise `scrub` blocklist. Selection rule (reference CLI GHA_SUBPROCESS_SCRUB
  * parity): the parent process needs these for API calls / lazy SDK reads, but
@@ -43,28 +43,7 @@ export const BASH_SUBPROCESS_SCRUB = [
     'CLAUDE_CODE_OAUTH_TOKEN',
     'ANTHROPIC_FOUNDRY_API_KEY',
     'ANTHROPIC_CUSTOM_HEADERS',
-    'OPENAI_API_KEY',
-    // OTLP exporter headers — documented to carry Authorization bearer tokens
-    'OTEL_EXPORTER_OTLP_HEADERS',
-    'OTEL_EXPORTER_OTLP_LOGS_HEADERS',
-    'OTEL_EXPORTER_OTLP_METRICS_HEADERS',
-    'OTEL_EXPORTER_OTLP_TRACES_HEADERS',
-    // Cloud provider creds — lazy SDK reads in the parent only
-    'AWS_SECRET_ACCESS_KEY',
-    'AWS_SESSION_TOKEN',
-    'AWS_BEARER_TOKEN_BEDROCK',
-    'GOOGLE_APPLICATION_CREDENTIALS',
-    'AZURE_CLIENT_SECRET',
-    'AZURE_CLIENT_CERTIFICATE_PATH',
-    // GitHub Actions OIDC + artifact/cache API — repo-takeover / supply-chain pivots
-    'ACTIONS_ID_TOKEN_REQUEST_TOKEN',
-    'ACTIONS_ID_TOKEN_REQUEST_URL',
-    'ACTIONS_RUNTIME_TOKEN',
-    'ACTIONS_RUNTIME_URL',
-    // MCode-side additions — runtime-only integration tokens, no subprocess use
-    'FIGMA_API_TOKEN',
-    'FIGMA_TOKEN',
-    'E2E_AUTH_TOKEN',
+    ...SHARED_HOST_CREDENTIAL_SCRUB_KEYS,
 ];
 /**
  * Credential keyword core (regex source fragment, no anchors/flags) shared by
@@ -131,10 +110,12 @@ export function resolveBashEnvPolicy(overrides, envSource = process.env) {
         mode,
         ...(overrides?.allowlist ? { allowlist: overrides.allowlist } : {}),
         ...(overrides?.prependPath ? { prependPath: overrides.prependPath } : {}),
+        ...(overrides?.removePath ? { removePath: overrides.removePath } : {}),
         ...(overrides?.spawnPreflight ? { spawnPreflight: overrides.spawnPreflight } : {}),
     };
 }
-export function sanitizeBashSubprocessEnv(env, policy) {
+export function sanitizeBashSubprocessEnv(env, source) {
+    const policy = typeof source === 'function' ? source() : source;
     policy.spawnPreflight?.();
     const out = { ...env };
     const removed = [];
@@ -142,12 +123,10 @@ export function sanitizeBashSubprocessEnv(env, policy) {
     removed.push(...stripRuntimeBoundaryKeysFrom(out, 'agent-runtime'));
     // Layer B — provider and integration secret scrub, gated by mode.
     if (policy.mode === 'scrub') {
-        for (const key of BASH_SUBPROCESS_SCRUB) {
-            for (const name of [key, `INPUT_${key}`]) {
-                if (out[name] !== undefined)
-                    removed.push(name);
-                delete out[name];
-            }
+        for (const name of expandWithGitHubActionInputAliases(BASH_SUBPROCESS_SCRUB)) {
+            if (out[name] !== undefined)
+                removed.push(name);
+            delete out[name];
         }
     }
     else if (policy.mode === 'strict') {
@@ -165,8 +144,34 @@ export function sanitizeBashSubprocessEnv(env, policy) {
         }
     }
     removed.sort();
+    removePathEntries(out, policy.removePath);
     applyPathPrefix(out, policy.prependPath);
     return { env: out, removed };
+}
+/** Remove only the named managed directories, preserving every other PATH entry. */
+function removePathEntries(env, removePath) {
+    if (!removePath?.length)
+        return;
+    const normalize = (entry) => {
+        const absolute = resolve(entry);
+        return process.platform === 'win32' ? absolute.toLowerCase() : absolute;
+    };
+    const removed = new Set(removePath.filter(isAbsolute).map(normalize));
+    const separator = process.platform === 'win32' ? ';' : ':';
+    for (const name of Object.keys(env)) {
+        const isPath = process.platform === 'win32'
+            ? name.toUpperCase() === 'PATH'
+            : name === 'PATH' || name === 'Path';
+        if (!isPath)
+            continue;
+        const current = env[name];
+        if (current === undefined)
+            continue;
+        env[name] = current
+            .split(separator)
+            .filter((entry) => !isAbsolute(entry) || !removed.has(normalize(entry)))
+            .join(separator);
+    }
 }
 /**
  * Prepend runtime-managed shim directories to PATH, de-duplicating so repeated
@@ -179,11 +184,13 @@ function applyPathPrefix(env, prependPath) {
         return;
     const separator = process.platform === 'win32' ? ';' : ':';
     const existing = env.PATH ?? env.Path ?? '';
-    const current = existing.split(separator).filter((entry) => entry !== '');
-    const additions = prependPath.filter((dir) => isAbsolute(dir) && !current.includes(dir));
-    if (additions.length === 0)
+    const prefix = [...new Set(prependPath.filter(isAbsolute))];
+    if (prefix.length === 0)
         return;
-    const nextPath = [...additions, ...current].join(separator);
+    // A shell adapter may prepend its own bin even when our shim was inherited.
+    // Move managed entries to the front on every spawn, preserving the rest.
+    const current = (existing ? existing.split(separator) : []).filter((entry) => !prefix.includes(entry));
+    const nextPath = [...prefix, ...current].join(separator);
     // Windows env lookups are case-insensitive but the object keys are not:
     // overwrite whichever casing the inherited environment actually used.
     if (env.PATH === undefined && env.Path !== undefined)

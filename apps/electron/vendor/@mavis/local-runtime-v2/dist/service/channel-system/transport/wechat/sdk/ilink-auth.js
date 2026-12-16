@@ -13,17 +13,11 @@ import { settleOr } from '../../../settle.js';
 import { ilinkFetch } from './ilink-fetch.js';
 import { imLogger as logger } from '@mavis/shared/local-runtime-logging/im-logger';
 import { buildIlinkCommonHeaders } from './ilink-wire.js';
-// ---------------------------------------------------------------------------
-// Constants
-// ---------------------------------------------------------------------------
 const DEFAULT_BASE_URL = 'https://ilinkai.weixin.qq.com';
 const DEFAULT_BOT_TYPE = '3';
 const QR_LONG_POLL_TIMEOUT_MS = 35_000;
 const DEFAULT_LOGIN_TIMEOUT_MS = 5 * 60_000;
 const MAX_QR_REFRESH_COUNT = 3;
-// ---------------------------------------------------------------------------
-// ILinkAuth
-// ---------------------------------------------------------------------------
 export class ILinkAuth {
     baseUrl;
     botType;
@@ -55,7 +49,6 @@ export class ILinkAuth {
         }, 'ILink QR code response received');
         let qrcodeUrl = data.qrcode_img_content;
         let isImageData = false;
-        // Detect the format of qrcode_img_content
         if (qrcodeUrl) {
             if (qrcodeUrl.startsWith('http://') || qrcodeUrl.startsWith('https://')) {
                 // HTTP URL - this is the content to encode into a QR code
@@ -170,9 +163,6 @@ export class ILinkAuth {
         throw new Error('login timed out, please try again');
     }
 }
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
 function ensureTrailingSlash(url) {
     return url.endsWith('/') ? url : `${url}/`;
 }

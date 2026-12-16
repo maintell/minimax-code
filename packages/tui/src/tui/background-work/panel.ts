@@ -1,3 +1,5 @@
+import { basename, isAbsolute, relative, resolve, sep } from 'node:path';
+import { formatProductTime } from '@mavis/shared/product-time';
 import {
   panelContentWidth,
   renderPanelHeader,
@@ -7,7 +9,11 @@ import {
   renderPanelBottom,
 } from '../widgets/panel-frame.js';
 import { decodePrintableKey, matchesKey, VStack, type Component } from '../engine/public.js';
-import type { TuiBackgroundTask } from '../../runtime/port.js';
+import type {
+  TuiBackgroundTask,
+  TuiBunnyArtifact,
+  TuiBunnyArtifactPage,
+} from '../../runtime/port.js';
 import type { TuiFeatureScreen } from '../shell/surface-host.js';
 import {
   tuiAgentTeamElapsedMs,
@@ -20,11 +26,24 @@ import { sanitizeTerminalText } from '../rendering/terminal-text.js';
 import { tuiChalk as chalk, tuiColors as colors } from '../theme/runtime.js';
 import { TuiSelectionScrollView } from '../widgets/selection-scroll-view.js';
 
+/** Below this content width the path is dropped so the file name and time stay readable. */
+const DELIVERED_PATH_MIN_WIDTH = 48;
+
 export interface TuiBackgroundWorkPanelOptions {
   readonly agentTeam: () => TuiAgentTeamSnapshot;
   readonly backgroundTasks: () => readonly TuiBackgroundTask[];
   readonly activeSessionId: () => string | undefined;
   readonly onOpenAgent: (sessionId: string) => void | Promise<void>;
+  /**
+   * Switch the TUI into the Agent's own Session so its questions can be answered there.
+   * Absent when the host cannot open Sessions, which also hides the key hint.
+   */
+  readonly onEnterSession?: (sessionId: string) => void | Promise<void>;
+  /**
+   * Read the files one dispatched Task delivered. Absent when the host Runtime is not
+   * Bunny-backed, which also hides the key hint.
+   */
+  readonly loadDeliveredFiles?: (sessionId: string) => Promise<TuiBunnyArtifactPage>;
   readonly onCancel: () => void;
   readonly requestRender: () => void;
 }
@@ -32,6 +51,15 @@ export interface TuiBackgroundWorkPanelOptions {
 type BackgroundWorkEntry =
   | { readonly key: string; readonly kind: 'agent'; readonly member: TuiAgentTeamMember }
   | { readonly key: string; readonly kind: 'runtime-task'; readonly task: TuiBackgroundTask };
+
+/**
+ * One Session's deliveries, read once per Session. A failed read stays retryable so a
+ * transient Runtime error does not leave the row permanently empty.
+ */
+type DeliveredFilesState =
+  | { readonly status: 'loading' }
+  | { readonly status: 'ready'; readonly page: TuiBunnyArtifactPage }
+  | { readonly status: 'failed'; readonly message: string };
 
 interface BackgroundWorkView {
   readonly agentTeam: TuiAgentTeamSnapshot;
@@ -46,6 +74,11 @@ export class TuiBackgroundWorkPanel implements TuiFeatureScreen {
   private selectedIndex = 0;
   private selectedKey: string | undefined;
   private detailTaskId: string | undefined;
+  /** Session whose delivered files the detail view is showing, if it is open. */
+  private deliveredSessionId: string | undefined;
+  /** Task title captured when the view opened, so a vanished member still reads right. */
+  private deliveredTaskTitle: string | undefined;
+  private readonly deliveredFiles = new Map<string, DeliveredFilesState>();
 
   constructor(private readonly options: TuiBackgroundWorkPanelOptions) {
     const header: Component = {
@@ -82,8 +115,9 @@ export class TuiBackgroundWorkPanel implements TuiFeatureScreen {
       return;
     }
     if (matchesKey(data, 'escape') || matchesKey(data, 'ctrl+c')) {
-      if (this.detailTaskId) {
+      if (this.detailTaskId || this.deliveredSessionId) {
         this.detailTaskId = undefined;
+        this.deliveredSessionId = undefined;
         this.bodyViewport.setActiveRow(this.selectedIndex, true);
         this.options.requestRender();
       } else {
@@ -91,7 +125,7 @@ export class TuiBackgroundWorkPanel implements TuiFeatureScreen {
       }
       return;
     }
-    if (this.detailTaskId) return;
+    if (this.detailTaskId || this.deliveredSessionId) return;
 
     const entries = this.view().entries;
     this.syncSelection(entries);
@@ -104,15 +138,63 @@ export class TuiBackgroundWorkPanel implements TuiFeatureScreen {
       this.select(entries, (this.selectedIndex + 1) % entries.length);
       return;
     }
-    if (!matchesKey(data, 'enter')) return;
     const selected = entries[this.selectedIndex];
     if (!selected) return;
+    // Enter stays the read-only transcript so the existing habit keeps working; `o` is
+    // the one that hands the Session over to the chat surface.
+    if (selected.kind === 'agent' && (printable === 'o' || printable === 'O')) {
+      void this.options.onEnterSession?.(selected.member.sessionId);
+      return;
+    }
+    // Only an Agent row owns a Session whose deliveries can be read.
+    if (
+      selected.kind === 'agent' &&
+      (printable === 'd' || printable === 'D') &&
+      this.options.loadDeliveredFiles
+    ) {
+      this.openDeliveredFiles(selected.member);
+      return;
+    }
+    if (!matchesKey(data, 'enter')) return;
     if (selected.kind === 'agent') {
       void this.options.onOpenAgent(selected.member.sessionId);
       return;
     }
     this.detailTaskId = selected.task.taskId;
     this.bodyViewport.setActiveRow(0, true);
+    this.options.requestRender();
+  }
+
+  /**
+   * Rendering is synchronous, so the view opens on a loading state and re-renders once
+   * Runtime answered. A Session already read is served from the cache instead of being
+   * asked for again.
+   */
+  private openDeliveredFiles(member: TuiAgentTeamMember): void {
+    const load = this.options.loadDeliveredFiles;
+    if (!load) return;
+    const sessionId = member.sessionId;
+    this.deliveredSessionId = sessionId;
+    this.deliveredTaskTitle = oneLine(member.task) || oneLine(member.agentName) || sessionId;
+    this.bodyViewport.setActiveRow(0, true);
+    const cached = this.deliveredFiles.get(sessionId);
+    if (!cached || cached.status === 'failed') {
+      this.deliveredFiles.set(sessionId, { status: 'loading' });
+      void load(sessionId).then(
+        (page) => {
+          this.deliveredFiles.set(sessionId, { status: 'ready', page });
+          this.options.requestRender();
+        },
+        (error: unknown) => {
+          // A read-only detail view reports the failure instead of taking the panel down.
+          this.deliveredFiles.set(sessionId, {
+            status: 'failed',
+            message: oneLine(errorMessage(error)),
+          });
+          this.options.requestRender();
+        },
+      );
+    }
     this.options.requestRender();
   }
 
@@ -130,10 +212,15 @@ export class TuiBackgroundWorkPanel implements TuiFeatureScreen {
     if (width === 0) return [];
     const { entries } = view;
     const active = entries.filter(isActiveEntry).length;
+    const waiting = entries.filter(isWaitingEntry).length;
     const failed = entries.filter(isFailedEntry).length;
+    // `N waiting` is counted apart from `active` on purpose: a member blocked on the user
+    // is not making progress, and burying it in the active count is how a stalled task
+    // goes unnoticed.
     const counts = [
       `${String(entries.length)} total`,
       active > 0 ? `${String(active)} active` : undefined,
+      waiting > 0 ? `${String(waiting)} waiting` : undefined,
       failed > 0 ? `${String(failed)} failed` : undefined,
     ].filter((value): value is string => Boolean(value));
     return [renderPanelHeader('Tasks', counts.join(' · '), width)].map((line) =>
@@ -151,6 +238,7 @@ export class TuiBackgroundWorkPanel implements TuiFeatureScreen {
     const width = normalizeWidth(rawWidth);
     if (width === 0) return [];
     if (this.detailTaskId) return this.renderTaskDetail(this.detailTaskId, width);
+    if (this.deliveredSessionId) return this.renderDeliveredFiles(this.deliveredSessionId, width);
 
     const { agentTeam, entries } = view;
     this.syncSelection(entries);
@@ -198,22 +286,72 @@ export class TuiBackgroundWorkPanel implements TuiFeatureScreen {
     ];
   }
 
+  /** Read-only list of what one dispatched Task delivered, newest first as Runtime ordered it. */
+  private renderDeliveredFiles(sessionId: string, width: number): string[] {
+    const state = this.deliveredFiles.get(sessionId) ?? { status: 'loading' as const };
+    const heading =
+      state.status === 'ready'
+        ? `Delivered files · ${String(state.page.artifacts.length)}`
+        : 'Delivered files';
+    const head = [
+      ...wrapTextWithAnsi(chalk.bold.hex(colors.accent)(heading), width),
+      ...wrapTextWithAnsi(chalk.hex(colors.muted)(this.deliveredTaskTitle ?? sessionId), width),
+      '',
+    ];
+    if (state.status === 'loading') {
+      return [
+        ...head,
+        ...wrapTextWithAnsi(chalk.hex(colors.dim)('Loading delivered files…'), width),
+      ];
+    }
+    if (state.status === 'failed') {
+      return [
+        ...head,
+        ...wrapTextWithAnsi(
+          chalk.hex(colors.error)(`Failed to load delivered files: ${state.message}`),
+          width,
+        ),
+      ];
+    }
+    const { artifacts, indexing } = state.page;
+    const nowMs = Date.now();
+    const rows =
+      artifacts.length === 0
+        ? wrapTextWithAnsi(chalk.hex(colors.dim)('No delivered files yet'), width)
+        : artifacts.flatMap((artifact) => renderDeliveredFile(artifact, width, nowMs));
+    // A partial page is still worth reading, as long as it says so.
+    const notice = indexing
+      ? [
+          '',
+          ...wrapTextWithAnsi(
+            chalk.hex(colors.muted)(
+              'Older messages are still being indexed, so this list may be incomplete.',
+            ),
+            width,
+          ),
+        ]
+      : [];
+    return [...head, ...rows, ...notice];
+  }
+
   private renderFooter(rawWidth: number, view = this.view()): string[] {
     const width = normalizeWidth(rawWidth);
     if (width === 0) return [];
     let hint: string;
-    if (this.detailTaskId) {
+    if (this.detailTaskId || this.deliveredSessionId) {
       hint = 'PgUp/PgDn scroll · Esc back · Q close';
     } else {
       this.syncSelection(view.entries);
       const selected = view.entries[this.selectedIndex];
-      const action =
-        selected?.kind === 'agent'
-          ? 'Enter open transcript'
-          : selected?.kind === 'runtime-task'
-            ? 'Enter inspect'
-            : undefined;
-      hint = ['↑↓ select', 'PgUp/PgDn scroll', action, 'Esc return'].filter(Boolean).join(' · ');
+      const actions: string[] = [];
+      if (selected?.kind === 'agent') {
+        actions.push('Enter open transcript');
+        if (this.options.onEnterSession) actions.push('o open session');
+        if (this.options.loadDeliveredFiles) actions.push('d delivered files');
+      } else if (selected?.kind === 'runtime-task') {
+        actions.push('Enter inspect');
+      }
+      hint = ['↑↓ select', 'PgUp/PgDn scroll', ...actions, 'Esc return'].join(' · ');
     }
     return [
       renderPanelDivider(width),
@@ -296,6 +434,54 @@ function renderDetailField(
   ];
 }
 
+function renderDeliveredFile(artifact: TuiBunnyArtifact, width: number, nowMs: number): string[] {
+  const path = compactDeliveredPath(artifact.path, artifact.workspaceDir);
+  const name = oneLine(artifact.name) || path || 'file';
+  const time = formatProductTime(artifact.deliveredAtMs, {
+    preset: 'social-compact',
+    locale: 'en',
+    nowMs,
+  });
+  // A path that collapsed to the file name would only repeat the first column.
+  const details = (width >= DELIVERED_PATH_MIN_WIDTH ? [path, time] : [time])
+    .filter(
+      (value, index, values) => Boolean(value) && value !== name && values.indexOf(value) === index,
+    )
+    .join(' · ');
+  const row = `${chalk.bold.hex(colors.text)(name)}${
+    details ? ` ${chalk.hex(colors.muted)(details)}` : ''
+  }`;
+  return [truncateToWidth(row, width, chalk.hex(colors.dim)('…'))];
+}
+
+/**
+ * Show the path relative to the delivering workspace, the same shape the Transcript uses
+ * for delivered assets; fall back to the file name when it lies outside.
+ */
+function compactDeliveredPath(path: string, workspaceDir: string): string {
+  const value = sanitizeTerminalText(path).trim();
+  if (!value) return '';
+  try {
+    const absolutePath = isAbsolute(value) ? value : resolve(workspaceDir || '.', value);
+    const relativePath = workspaceDir ? relative(workspaceDir, absolutePath) : '';
+    if (
+      relativePath &&
+      relativePath !== '..' &&
+      !relativePath.startsWith(`..${sep}`) &&
+      !isAbsolute(relativePath)
+    ) {
+      return relativePath.split(sep).join('/');
+    }
+    return basename(value) || value;
+  } catch {
+    return basename(value) || value;
+  }
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
 function renderEntry(
   entry: BackgroundWorkEntry,
   selected: boolean,
@@ -330,6 +516,10 @@ function isActiveEntry(entry: BackgroundWorkEntry): boolean {
     );
   }
   return isActiveTask(entry.task.status);
+}
+
+function isWaitingEntry(entry: BackgroundWorkEntry): boolean {
+  return entry.kind === 'agent' && entry.member.status === 'waiting';
 }
 
 function isFailedEntry(entry: BackgroundWorkEntry): boolean {

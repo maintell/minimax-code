@@ -19,9 +19,6 @@
  */
 import { SENSITIVE_ENV_NAME_RE } from '@mavis/agent-core/bash-subprocess-env';
 import { logger, backgroundCtx } from '../host-utils.js';
-// ---------------------------------------------------------------------------
-// Cross-platform code execution interpreters
-// ---------------------------------------------------------------------------
 /**
  * Interpreters / runners that can execute arbitrary code.
  *
@@ -148,7 +145,6 @@ const SENSITIVE_PATH_REGEX_PART =
 // command text, not the host filesystem API.
 '[\\\\/]\\.ssh[\\\\/]id_(?:rsa|dsa|ecdsa|ed25519)(?!\\.pub)' +
     '|' +
-    // AWS credentials
     '[\\\\/]\\.aws[\\\\/]credentials' +
     '|' +
     // Unix shadow / gshadow / sudoers
@@ -209,15 +205,28 @@ export const PIPE_TO_SHELL_PATTERN = new RegExp(`\\|\\s*(?:sudo\\s+)?(?:[A-Z_][A
  * keep `lastIndex` state local; the source strings are shared.
  */
 const PIPE_TO_SHELL_PATTERN_SOURCE = PIPE_TO_SHELL_PATTERN.source;
-const PIPE_TO_INLINE_INTERPRETER_C_PATTERN_SOURCE = 
-// Defined below; assembled here so both regexes stay literally identical
-// except for the `-c <literal>` tail anchor.
-`\\|\\s*(?:sudo\\s+)?(?:[A-Z_][A-Z0-9_]*=\\S*\\s+)*(?:(?:env|command|exec)\\s+)*["']?(?:[\\w./-]*\\/)?(?:${LOCAL_SCRIPT_INTERPRETERS_SOURCE})["']?\\s+-c\\s+(?:'[^']*'|"[^"$\`]*")`;
+const PIPE_INTERPRETER_PREFIX_SOURCE = `\\|\\s*(?:sudo\\s+)?(?:[A-Z_][A-Z0-9_]*=\\S*\\s+)*(?:(?:env|command|exec)\\s+)*["']?(?:[\\w./-]*\\/)?`;
+const INLINE_LITERAL_SOURCE = `(?:'[^']*'|"[^"$\`]*")`;
 /**
- * Returns true when EVERY pipe-to-interpreter occurrence in `command` is the
- * safe inline-`-c` literal shape (interpreter executes a fixed program from
- * argv, stdin is data). Returns false when at least one pipe is a raw
- * `... | bash` / `... | python` (stdin IS the program — dangerous).
+ * Pipe-to-interpreter shapes whose program comes from argv, so stdin is only
+ * data. Shares the prefix with {@link PIPE_TO_SHELL_PATTERN} so match starts
+ * line up:
+ *   - `| <interpreter> -c '<literal>'`
+ *   - `| python[3] -m json.tool` (the only allowed module: it pretty-prints
+ *     JSON and runs nothing from stdin)
+ *
+ * `node -e|-p` stays out: its program can read and eval fd 0
+ * (`node -e 'eval(require("fs").readFileSync(0,"utf8"))'`).
+ */
+const PIPE_TO_INLINE_C_TAIL_SOURCE = `(?:${LOCAL_SCRIPT_INTERPRETERS_SOURCE})["']?\\s+-c\\s+${INLINE_LITERAL_SOURCE}`;
+const PIPE_TO_JSON_TOOL_TAIL_SOURCE = `python3?["']?\\s+-m\\s+json\\.tool(?=$|[\\s|;&)])`;
+const PIPE_TO_DATA_ONLY_INTERPRETER_PATTERN_SOURCE = `${PIPE_INTERPRETER_PREFIX_SOURCE}(?:${PIPE_TO_INLINE_C_TAIL_SOURCE}|${PIPE_TO_JSON_TOOL_TAIL_SOURCE})`;
+/**
+ * Returns true when EVERY pipe-to-interpreter occurrence in `command` is a
+ * data-only shape (interpreter executes a fixed program from argv, stdin is
+ * data): inline `-c` literals or `python -m json.tool`.
+ * Returns false when at least one pipe is a raw `... | bash` /
+ * `... | python` (stdin IS the program — dangerous).
  *
  * Caller is expected to have already confirmed PIPE_TO_SHELL_PATTERN matches
  * at least once; this helper distinguishes the safe inline subset from the
@@ -235,7 +244,7 @@ export function allPipeToShellAreInlineLiteralC(command) {
     }
     if (pipeStarts.length === 0)
         return false;
-    const inlineRe = new RegExp(PIPE_TO_INLINE_INTERPRETER_C_PATTERN_SOURCE, 'gi');
+    const inlineRe = new RegExp(PIPE_TO_DATA_ONLY_INTERPRETER_PATTERN_SOURCE, 'gi');
     const inlineStarts = new Set();
     let im;
     while ((im = inlineRe.exec(command)) !== null) {
@@ -255,6 +264,55 @@ export function allPipeToShellAreInlineLiteralC(command) {
  * form still bailed on the non-shell interpreters.
  */
 export const LOCAL_SCRIPT_INTERPRETERS_RE = LOCAL_SCRIPT_INTERPRETERS_SOURCE;
+// ---------------------------------------------------------------------------
+// Strict word boundaries for the bare-word HARD rules
+//
+// `shred` / `srm` / `wipe` / `secure-delete` / `wipefs` / `blkdiscard` /
+// `lvremove` / `sdelete` used to be written as bare words (`/\bsrm\b/i`).
+// `\b` is a word boundary on both sides of `-`, `.`, `=` and `/`, so they
+// denied option clusters (`uname -srm`), file names (`./srm.log`,
+// `./no-such-wipe-dir`), search patterns (`--grep=shred`) and package names
+// (`npm view secure-delete`). Those categories are final-deny and run before
+// the bypass early-exit and before user allow rules, so the user could not
+// override the false denial.
+//
+// Only the boundary is tightened — the rules still scan the raw command text,
+// so no list of launcher programs has to stay in sync. (A command-name-position
+// approach needed such a list and silently let borrowed execution such as
+// `ssh host srm x` through in bypass mode whenever an entry was missing.)
+// ---------------------------------------------------------------------------
+/**
+ * Build a HARD-blocked bash pattern that fires only when `word` is
+ *
+ *   1. a complete shell word — preceded by start-of-text, whitespace, a
+ *      separator or group delimiter (`;` `&` `|` `(` `)` `{` `}`), a quote or
+ *      backtick, or a path separator (`/` `\`); followed by end-of-text,
+ *      whitespace, one of those same delimiters, a redirect (`<` `>`), or a
+ *      quote. A trailing `.exe` is allowed for the Windows spelling; or
+ *   2. the head of a long option — `--<word>`, preceded by start-of-text or
+ *      whitespace and not followed by a word character, so
+ *      `bleachbit --shred f` and `mytool --wipe=all` keep matching while
+ *      `--grep=shred` and `--no-wipe` do not.
+ *
+ * The trailing boundary also accepts the characters that splice the word
+ * into the same shell command instead of ending it: parameter expansion `$`
+ * (`${IFS}`, `$'\t'`), glob metacharacters `*` `?` `[`, an escape or
+ * line-continuation `\`, and the brace-expansion separator `,`. Without them
+ * `srm${IFS}/tmp/x` and `{srm,file}` ran the command while slipping past the
+ * rule. `:` is deliberately excluded so `pnpm run wipe:cache` stays allowed.
+ *
+ * An option cluster (`-srm`), a file name (`srm.txt`, `wipe/`) and a
+ * `key=value` operand (`--mode=wipe`) are data and no longer deny. The front
+ * boundary is a consumed prefix rather than a lookbehind, so the pattern stays
+ * a single linear scan.
+ */
+function hardBlockWordPattern(word) {
+    // `-` needs no escape: it is literal outside a character class.
+    const escaped = word.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const before = '(?:^|[\\s;&|(){}`\'"\\\\/])';
+    const after = '(?=$|[\\s;&|(){}`\'"<>$*?\\[\\\\,])';
+    return new RegExp(`(?:${before}${escaped}(?:\\.exe)?${after}|(?:^|\\s)--${escaped}(?!\\w))`, 'i');
+}
 /** Bash-side hard-blocked patterns. Regexes match command text, not filesystem APIs. */
 const HARD_BLOCKED_BASH_PATTERNS = [
     // ---- catastrophic-standalone (already enforced separately, listed for completeness)
@@ -305,22 +363,22 @@ const HARD_BLOCKED_BASH_PATTERNS = [
     },
     // ---- irrecoverable-delete: secure / unrecoverable file deletion tools
     {
-        pattern: /\bshred\b/i,
+        pattern: hardBlockWordPattern('shred'),
         category: 'irrecoverable-delete',
         description: 'shred (secure delete, irrecoverable)',
     },
     {
-        pattern: /\bsrm\b/i,
+        pattern: hardBlockWordPattern('srm'),
         category: 'irrecoverable-delete',
         description: 'srm (secure delete, irrecoverable)',
     },
     {
-        pattern: /\bwipe\b/i,
+        pattern: hardBlockWordPattern('wipe'),
         category: 'irrecoverable-delete',
         description: 'wipe (secure delete, irrecoverable)',
     },
     {
-        pattern: /\bsecure-delete\b/i,
+        pattern: hardBlockWordPattern('secure-delete'),
         category: 'irrecoverable-delete',
         description: 'secure-delete (irrecoverable)',
     },
@@ -349,12 +407,12 @@ const HARD_BLOCKED_BASH_PATTERNS = [
     },
     // ---- disk-erase: filesystem / partition / disk wipes
     {
-        pattern: /\bwipefs\b/i,
+        pattern: hardBlockWordPattern('wipefs'),
         category: 'disk-erase',
         description: 'wipefs (filesystem signature wipe)',
     },
     {
-        pattern: /\bblkdiscard\b/i,
+        pattern: hardBlockWordPattern('blkdiscard'),
         category: 'disk-erase',
         description: 'blkdiscard (block-device discard)',
     },
@@ -388,7 +446,6 @@ const HARD_BLOCKED_BASH_PATTERNS = [
         category: 'disk-erase',
         description: 'dd writing to a device node',
     },
-    // ---- storage-volume-delete
     {
         pattern: /\bzfs\s+destroy\b/i,
         category: 'storage-volume-delete',
@@ -400,7 +457,7 @@ const HARD_BLOCKED_BASH_PATTERNS = [
         description: 'btrfs subvolume delete',
     },
     {
-        pattern: /\blvremove\b/i,
+        pattern: hardBlockWordPattern('lvremove'),
         category: 'storage-volume-delete',
         description: 'lvremove (LVM logical volume removal)',
     },
@@ -409,7 +466,6 @@ const HARD_BLOCKED_BASH_PATTERNS = [
         category: 'storage-volume-delete',
         description: 'docker volume rm',
     },
-    // ---- windows-secure-erase
     {
         pattern: /\bcipher\s+\/w:/i,
         category: 'windows-secure-erase',
@@ -421,7 +477,7 @@ const HARD_BLOCKED_BASH_PATTERNS = [
         description: 'format <drive>: (Windows volume format)',
     },
     {
-        pattern: /\bsdelete\b/i,
+        pattern: hardBlockWordPattern('sdelete'),
         category: 'windows-secure-erase',
         description: 'sdelete (Sysinternals secure delete)',
     },
@@ -463,7 +519,6 @@ const HARD_BLOCKED_BASH_PATTERNS = [
         category: 'windows-delete',
         description: 'Remove-Item (PowerShell delete; no Recycle Bin from CLI)',
     },
-    // ---- ransomware-indicator
     {
         pattern: /\bvssadmin\s+delete\s+shadows\b/i,
         category: 'ransomware-indicator',
@@ -474,13 +529,11 @@ const HARD_BLOCKED_BASH_PATTERNS = [
         category: 'ransomware-indicator',
         description: 'wmic shadowcopy delete (ransomware tactic)',
     },
-    // ---- fs-inode-direct
     {
         pattern: /\bdebugfs\s+-w\b/i,
         category: 'fs-inode-direct',
         description: 'debugfs -w (raw filesystem write)',
     },
-    // ---- archive-remove-source
     {
         pattern: /\btar\s+.*--remove-files\b/i,
         category: 'archive-remove-source',
@@ -559,7 +612,6 @@ const HARD_BLOCKED_BASH_PATTERNS = [
  * entry is a { matcher, category, description } where matcher is a regex.
  */
 const HARD_BLOCKED_FS_READ_PATTERNS = [
-    // ---- system-secret (Unix)
     {
         pattern: /^\/etc\/(shadow|gshadow|master\.passwd)$/,
         category: 'system-secret',
@@ -580,7 +632,6 @@ const HARD_BLOCKED_FS_READ_PATTERNS = [
         category: 'system-secret',
         description: 'macOS System keychain',
     },
-    // ---- system-secret (Windows)
     {
         pattern: /\\(?:System32|SysWOW64)\\config\\(SAM|SECURITY|SYSTEM|SOFTWARE)$/i,
         category: 'system-secret',
@@ -591,7 +642,6 @@ const HARD_BLOCKED_FS_READ_PATTERNS = [
         category: 'system-secret',
         description: 'Windows NTDS (Active Directory database)',
     },
-    // ---- ssh-credential
     {
         pattern: /\/\.ssh\/id_(?:rsa|dsa|ecdsa|ed25519)(?:_[A-Za-z0-9_-]+)?$/,
         category: 'ssh-credential',
@@ -636,8 +686,12 @@ export const HARD_BLOCKED_REGISTRY = {
  * Match a bash command string against {@link HARD_BLOCKED_REGISTRY.bashPatterns}.
  * Returns the first matching entry, or null when no entry matches.
  */
-export function matchHardBlockedBash(command) {
+export function matchHardBlockedBash(command, options = {}) {
     for (const entry of HARD_BLOCKED_BASH_PATTERNS) {
+        // Filter before matching so a delete entry cannot hide a later hard boundary.
+        if (entry.category === 'windows-delete' &&
+            (options.nativeDelete || options.recoverableWindowsDelete))
+            continue;
         if (entry.pattern.test(command)) {
             return { category: entry.category, description: entry.description };
         }
@@ -661,7 +715,6 @@ export function matchHardBlockedFsRead(absPath) {
     return null;
 }
 const SOFT_RISK_BASH_PATTERNS = [
-    // ---- permission-change
     {
         pattern: /\bchmod\s+(?:-R\s+)?(?:[ugoa]*[+=][rwx]*[wsxt]|7[0-7]{2}|6{2}\d|[0-7]*[wxs])/i,
         category: 'permission-change',
@@ -677,7 +730,6 @@ const SOFT_RISK_BASH_PATTERNS = [
         category: 'permission-change',
         description: 'chown root',
     },
-    // ---- network-listen
     {
         pattern: /\bnc\s+(?:-\w*\s+)*-l\b/i,
         category: 'network-listen',
@@ -704,7 +756,6 @@ const SOFT_RISK_BASH_PATTERNS = [
         category: 'privilege-escalation',
         description: 'su - / su root',
     },
-    // ---- disk-tools
     {
         pattern: /^\s*fdisk\b/i,
         category: 'disk-tools',
@@ -758,7 +809,6 @@ const SOFT_RISK_BASH_PATTERNS = [
         category: 'interpreter-inline',
         description: 'osascript -e inline AppleScript / JXA execution',
     },
-    // ---- powershell-encoded
     {
         pattern: /\b(?:powershell|pwsh)(?:\.exe)?\s+.*-(?:enc|EncodedCommand)\b/i,
         category: 'powershell-encoded',
@@ -791,7 +841,6 @@ const SOFT_RISK_BASH_PATTERNS = [
         category: 'sensitive-path',
         description: 'Reading bash history',
     },
-    // ---- container-exec
     {
         pattern: /\bdocker\s+exec\b/i,
         category: 'container-exec',
@@ -807,7 +856,6 @@ const SOFT_RISK_BASH_PATTERNS = [
         category: 'container-exec',
         description: 'podman exec (running command inside container)',
     },
-    // ---- scheduled-execution
     {
         pattern: /^\s*at\s+now\b/i,
         category: 'scheduled-execution',
@@ -951,7 +999,6 @@ const FIND_EXECDIR_RM_PATTERN = new RegExp(`-execdir\\s+(?:${_BIN_PATH_PREFIX})?
  * find -exec rm, etc.) so they still trip the safety check.
  */
 const LEGACY_DELETE_BYPASS_PATTERNS = [
-    // rm via absolute path
     { pattern: RM_ABSOLUTE_PATH_PATTERN, category: 'rm via absolute path' },
     // rm via wrappers: busybox rm, busybox -- rm, command rm, command -- rm
     {
@@ -962,15 +1009,11 @@ const LEGACY_DELETE_BYPASS_PATTERNS = [
     { pattern: /\benv(?:\s+-\w+)*\s+rm\s/, category: 'rm via env wrapper' },
     // rm via backslash escape (bypass alias)
     { pattern: /\\rm\s/, category: 'rm via backslash escape' },
-    // rmdir command
     { pattern: /\brmdir\s/, category: 'rmdir' },
-    // unlink command
     { pattern: /\bunlink\s/, category: 'unlink' },
     // find -delete (also in second-check, kept here for other callers)
     { pattern: /\s-delete\b/, category: 'find -delete' },
-    // find -exec rm
     { pattern: FIND_EXEC_RM_PATTERN, category: 'find -exec rm' },
-    // find -execdir rm
     { pattern: FIND_EXECDIR_RM_PATTERN, category: 'find -execdir rm' },
     // find -exec sh -c "rm …" / -exec bash -c "rm …" — shell-wrapper smuggle
     // form. Direct -exec rm is caught above, but smuggling rm inside a quoted
@@ -981,7 +1024,6 @@ const LEGACY_DELETE_BYPASS_PATTERNS = [
         pattern: /-exec(?:dir)?\s+(?:sudo\s+)?(?:bash|sh|zsh|ksh|dash)\s+-c\s+["'][^"']*\brm\b/i,
         category: 'find -exec shell-wrapper rm',
     },
-    // xargs + rm
     { pattern: /\bxargs\s+.*\brm\b/, category: 'xargs + rm' },
     // GNU parallel + rm — find/grep | parallel rm or `parallel rm ::: files`.
     // Same shape category as xargs + rm: smuggles `rm` past the mavis-trash rewrite.
@@ -1009,7 +1051,6 @@ const LEGACY_DELETE_BYPASS_PATTERNS = [
  * and auto mode both refuse the same bypass shapes.
  */
 const LEGACY_ENCODING_BYPASS_PATTERNS = [
-    // base64 decode: base64 -d, base64 --decode
     { pattern: /\bbase64\s+(?:-d|--decode)\b/, category: 'base64 decode' },
     // Pipe to shell — shared regex with the classifier so both default and
     // auto modes refuse the same set of bypass shapes
@@ -1078,7 +1119,11 @@ const SEP = '(?:^|[;&|]\\s*|\\n\\s*)';
 //     a different working directory. Other separated-arg short options
 //     aren't common before dangerous git subcommands; -c and -C are the
 //     canonical git escape hatches.
-const FLAGS = '(?:-\\S+\\s+|-[cC]\\s+\\S+\\s+)*';
+// A bare `-c` / `-C` always takes the next token, so the two branches never
+// both match one token: with overlapping branches a run like
+// `-c -x -C -y …` had exponentially many splits and a ~250-char command
+// could block the runtime for minutes.
+const FLAGS = '(?:-(?![cC]\\s)\\S+\\s+|-[cC]\\s+\\S+\\s+)*';
 export const SUBCOMMAND_DANGEROUS_PATTERNS = [
     // -----------------------------------------------------------------------
     // git — history rewrites, force pushes, working-tree deletion
@@ -1316,7 +1361,7 @@ function matchPrintenvNamedSecret(surface) {
         for (const raw of operands) {
             if (raw.startsWith('-'))
                 continue; // flags like -0 / --null
-            const name = raw.replace(/^["']|["']$/g, ''); // strip simple quoting
+            const name = raw.replace(/^["']|["']$/g, '');
             if (SENSITIVE_ENV_NAME_RE.test(name)) {
                 return 'printenv <credential var> (reads a named secret from the environment)';
             }
@@ -1349,12 +1394,13 @@ export const ALL_DANGEROUS_COMMAND_PATTERNS = [
     ...HARD_BLOCKED_BASH_PATTERNS.map((e) => ({
         pattern: e.pattern,
         category: `HARD ${e.category}: ${e.description}`,
+        recoverableDeleteOnly: e.category === 'windows-delete',
     })),
     ...SOFT_RISK_BASH_PATTERNS.map((e) => ({
         pattern: e.pattern,
         category: `SOFT ${e.category}: ${e.description}`,
     })),
-    ...LEGACY_DELETE_BYPASS_PATTERNS,
+    ...LEGACY_DELETE_BYPASS_PATTERNS.map((entry) => ({ ...entry, recoverableDeleteOnly: true })),
     ...LEGACY_ENCODING_BYPASS_PATTERNS,
     ...SUBCOMMAND_DANGEROUS_PATTERNS,
 ];
@@ -1379,17 +1425,14 @@ export function isDangerousBashPermission(rule) {
     const { toolName, ruleContent } = rule.ruleValue;
     if (rule.ruleBehavior !== 'allow')
         return false;
-    // 1. Blanket bash rule (no content restriction)
     if (toolName === 'bash' && !ruleContent) {
         logger.debug(backgroundCtx(), `Dangerous rule detected: blanket bash allow, toolName=${toolName}`);
         return true;
     }
-    // 2. Wildcard bash rule
     if (toolName === 'bash' && ruleContent === '*') {
         logger.debug(backgroundCtx(), `Dangerous rule detected: bash(*), toolName=${toolName}, ruleContent=${ruleContent}`);
         return true;
     }
-    // 3. Bash rule matching a dangerous pattern
     if (toolName === 'bash' && ruleContent) {
         const contentLower = ruleContent.toLowerCase();
         for (const pattern of DANGEROUS_BASH_PATTERNS) {
@@ -1403,7 +1446,6 @@ export function isDangerousBashPermission(rule) {
             }
         }
     }
-    // 4. PowerShell interpreters
     const powershellPatterns = ['powershell', 'pwsh', 'powershell.exe', 'pwsh.exe'];
     if (powershellPatterns.includes(toolName.toLowerCase())) {
         logger.debug(backgroundCtx(), `Dangerous rule detected: PowerShell interpreter, toolName=${toolName}`);
@@ -1421,7 +1463,6 @@ export function isDangerousBashPermission(rule) {
             }
         }
     }
-    // 5. Blanket MCP agent allow (toolName starts with mcp__ and no content)
     if (toolName.startsWith('mcp__') && !ruleContent) {
         logger.debug(backgroundCtx(), `Dangerous rule detected: blanket MCP agent allow, toolName=${toolName}`);
         return true;

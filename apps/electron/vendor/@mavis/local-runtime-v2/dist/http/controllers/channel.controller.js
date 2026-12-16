@@ -4,7 +4,7 @@ import { HTTPException } from 'hono/http-exception';
 import { imLogger as logger } from '@mavis/shared/local-runtime-logging/im-logger';
 import { ChannelControllerBase } from '../generated/channel-controller-base.gen.js';
 import { ChannelApplication } from '../../application/channel/channel-application.js';
-import { isChannelWireError } from '../../application/channel/wire-error.js';
+import { channelWireError, isChannelWireError } from '../../application/channel/wire-error.js';
 const LOCAL_RUNTIME_ORIGIN = 'http://local-runtime.test';
 const LEGACY_JSON_HEADERS = { 'content-type': 'application/json; charset=utf-8' };
 /**
@@ -24,6 +24,7 @@ class ReadyChannelController extends ChannelControllerBase {
         const resolveAgentReadScope = surface.resolveAgentReadScope?.bind(surface);
         this.application = new ChannelApplication({
             gateway: buildChannelLegacyGateway(surface),
+            ...(surface.beginQQBotPairing ? { beginQQBotPairing: surface.beginQQBotPairing } : {}),
             ...(resolveAgentReadScope ? { agentResolver: { resolveAgentReadScope } } : {}),
         });
     }
@@ -58,6 +59,13 @@ class ReadyChannelController extends ChannelControllerBase {
     updateChannelBindingTarget(ctx, req) {
         void ctx;
         return this.run(() => this.application.updateChannelBindingTarget(req));
+    }
+    beginQQBotPairing(ctx, req) {
+        return this.run(async () => {
+            if (ctx.fromRemoteControl)
+                throw channelWireError(403, 'Connect QQ on the local desktop.', 'QQ_LOCAL_ONLY');
+            return this.application.beginQQBotPairing(req);
+        });
     }
     bindTelegram(ctx, req) {
         void ctx;

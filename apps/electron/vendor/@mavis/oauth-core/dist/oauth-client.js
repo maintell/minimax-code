@@ -1,6 +1,16 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { MCODE_OAUTH_AUDIENCE, MCODE_OAUTH_CLIENT_ID, MCODE_OAUTH_SCOPES } from './contracts.js';
+import { recordAuthRefreshBodyFailure, recordAuthRefreshBodyParsed, recordAuthRefreshGrantFields, recordAuthRefreshResponse, } from './refresh-diagnostics.js';
 const DEVICE_GRANT_TYPE = 'urn:ietf:params:oauth:grant-type:device_code';
+/** A login request got no complete response in time; `name` matches the DOM TimeoutError. */
+export class OAuthRequestTimeoutError extends Error {
+    timeoutMs;
+    constructor(timeoutMs) {
+        super(`The OAuth request did not complete within ${timeoutMs} ms.`);
+        this.timeoutMs = timeoutMs;
+        this.name = 'TimeoutError';
+    }
+}
 export class OAuthProtocolError extends Error {
     code;
     httpStatus;
@@ -36,6 +46,7 @@ export class HttpOAuthClient {
         }, {
             headers: this.options.deviceAuthorizationHeaders,
             signal: options.signal,
+            timeoutMs: this.options.loginRequestTimeoutMs,
         });
         const userCode = readString(body, 'user_code');
         const standardDeviceCode = readString(body, 'device_code');
@@ -80,7 +91,7 @@ export class HttpOAuthClient {
                 ...pollingCode,
                 client_id: MCODE_OAUTH_CLIENT_ID,
                 code_verifier: authorization.codeVerifier,
-            }, { signal: options.signal });
+            }, { signal: options.signal, timeoutMs: this.options.loginRequestTimeoutMs });
             const pollingStatus = readString(response.body, 'status');
             if (response.ok && pollingStatus === 'pending') {
                 await sleepWithSignal(this.sleep, intervalMs, options.signal);
@@ -113,6 +124,7 @@ export class HttpOAuthClient {
         throw new OAuthProtocolError('expired_token', 'The OAuth device authorization expired.');
     }
     async refreshToken(refreshToken) {
+        // A caller may stop waiting, but aborting here can discard the only copy of a rotated RT.
         const body = await this.postForm(this.options.tokenEndpoint, {
             grant_type: 'refresh_token',
             refresh_token: refreshToken,
@@ -120,6 +132,8 @@ export class HttpOAuthClient {
             scope: MCODE_OAUTH_SCOPES.join(' '),
             audience: MCODE_OAUTH_AUDIENCE,
         });
+        // Presence only; no-op outside a traced refresh.
+        recordAuthRefreshGrantFields(body, refreshToken);
         return parseTokenGrant(body, refreshToken);
     }
     async revokeToken(refreshToken) {
@@ -137,7 +151,10 @@ export class HttpOAuthClient {
             throw new OAuthProtocolError(response.error ?? 'oauth_request_failed', undefined, response.status);
         return response.body;
     }
-    async postFormAllowOAuthError(endpoint, values, options = {}) {
+    postFormAllowOAuthError(endpoint, values, options = {}) {
+        return withRequestTimeout(options.timeoutMs, options.signal, (signal) => this.sendForm(endpoint, values, { ...options, signal }));
+    }
+    async sendForm(endpoint, values, options) {
         const response = await this.fetchImpl(endpoint, {
             method: 'POST',
             headers: {
@@ -148,7 +165,16 @@ export class HttpOAuthClient {
             body: new URLSearchParams(values),
             signal: options.signal,
         });
-        const body = asRecord(await response.json().catch(() => undefined));
+        // Refresh diagnostics read status/metadata headers only and never the body;
+        // each call is a no-op outside a traced refresh and swallows its own errors.
+        recordAuthRefreshResponse(response);
+        const json = await response.json().catch((error) => {
+            recordAuthRefreshBodyFailure(error);
+            return undefined;
+        });
+        if (json !== undefined)
+            recordAuthRefreshBodyParsed();
+        const body = asRecord(json);
         if (!body && response.ok && options.allowEmptySuccess)
             return { ok: true, status: response.status, body: {} };
         if (!body)
@@ -160,6 +186,37 @@ export class HttpOAuthClient {
             body,
             ...(error ? { error } : {}),
         };
+    }
+}
+/**
+ * Bounds one request, body read included, without changing cancellation: an
+ * external abort still rejects with its own reason. The race settles before the
+ * transport is aborted, so a transport that rejects with a generic AbortError
+ * cannot mask the timeout. AbortSignal.any is avoided because it needs Node 20.3.
+ */
+async function withRequestTimeout(timeoutMs, signal, run) {
+    if (timeoutMs === undefined || !Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+        return run(signal);
+    }
+    signal?.throwIfAborted();
+    const controller = new AbortController();
+    let rejectInterrupted;
+    const interrupted = new Promise((_resolve, reject) => {
+        rejectInterrupted = reject;
+    });
+    const interrupt = (reason) => {
+        rejectInterrupted(reason);
+        controller.abort(reason);
+    };
+    const onAbort = () => interrupt(signal?.reason);
+    signal?.addEventListener('abort', onAbort, { once: true });
+    const timer = setTimeout(() => interrupt(new OAuthRequestTimeoutError(timeoutMs)), timeoutMs);
+    try {
+        return await Promise.race([run(controller.signal), interrupted]);
+    }
+    finally {
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', onAbort);
     }
 }
 async function sleepWithSignal(sleep, durationMs, signal) {

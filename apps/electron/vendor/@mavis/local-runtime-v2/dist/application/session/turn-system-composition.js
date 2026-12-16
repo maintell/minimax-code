@@ -1,29 +1,374 @@
-import { getRuntimeRegion, isLocalSourceProvenanceEnabled, } from '@mavis/config';
+import { initializeMiniAppSuggestion } from '../../service/miniapp-suggestion/index.js';
+import { miniAppAccountId } from './miniapp-launchpad-application.js';
+import path from 'node:path';
+import { withPptPreviewTaskStop } from './ppt-task-stop-cascade.js';
+import { bunnyMemoryRoot, createBunnyFirstLookupDispatchCheck, createBunnyMediaDescriptionRepository, createBunnyRoundBudgetExtension, } from '../../service/bunny/index.js';
+import { createAssignmentPermissionDecisions } from '../../service/assignment/index.js';
+import { createProtectedRootDecisions, readLocalPermissionMode, runtimeStateProtectedRoots, } from '../../service/permission/index.js';
+import { createRuntimeAssignmentExecutionExtension } from './assignment-snapshot-product.js';
+import { withAssignmentTurnSettlement } from './assignment-turn-settlement.js';
+import { createTurnAgentKindResolver } from './turn-agent-kind.js';
+import { ptcScriptHostOptions, ptcScriptsSwitch } from './ptc-script-host-options.js';
+import { agentHomeDirectories } from './agent-homes.js';
+import { getRuntimeBuildEnv, getRuntimeRegion, isLocalSourceProvenanceEnabled, } from '@mavis/config';
+import { resolveBunnyHomeDir } from '@mavis/shared/local-runtime-paths';
+import { createRuntimeAuthSubmissionPreparation } from './runtime-execution-auth.js';
+import { resolveSafetyApiBase, SAFETY_SCENE } from '../../service/content-safety/index.js';
+import { settleInBackground } from '../../service/plugin-system/index.js';
+import { BUNNY_DATABASE_DIR, BUNNY_TRASH_DIR, sessionIsCoordinator, } from '../../service/session-system/index.js';
 import { isCommandLineRuntimeOwner } from '../agent/profile-source.js';
 import { combineLocalTurnToolPolicyGuards, createGoalBudgetToolPolicyGuard, } from '../agent/goal-budget-tool-policy.js';
-import { createGoalBudgetSummaryExtension } from '../agent/goal-budget-summary-reminder.js';
 import { createGoalFinalReply } from '../agent/goal-final-reply.js';
 import { createRuntimeSourceReferenceExtension } from '../agent/source-reference-extension.js';
+import { createBuiltinCoordinatorAgents } from '../agent/agent-surface-policy.js';
 import { createPlanEntrySubmissionPreparation, } from '../../service/plan/index.js';
-import { withSessionClioTurnSettlement, } from '../../service/session-clio/index.js';
-import { combineAgentEventObservers, composeTurnSubmissionPreparations, createGoalTurnSubmissionPreparation, createLocalAgentHost, createSessionLLMRetryEventObserver, hasPriorityUserQueueItem, initializeTurnSystem, requireAgentRuntime, } from '../../service/turn-system/index.js';
-import { createRuntimeQueueSelection } from './runtime-queue-selection.js';
+import { withSessionClioTurnSettlement } from '../../service/session-clio/index.js';
+import { combineAgentEventObservers, contextResetSessions, composeTurnSubmissionPreparations, createGoalTurnSubmissionPreparation, createSubmissionMemoryMetricsPreparation, createLocalAgentHost, createLocalNetworkRecovery, createContentReviewSlowEventObserver, createSessionLLMRetryEventObserver, createPromptSuggestionService, createMiniAppQualityReviewer, createSideMessageFallbackLog, createSteerFaultFilePort, createTurnFaultFilePort, hasPriorityUserQueueItem, initializeTurnSystem, requireAgentRuntime, requireHarnessHistory, } from '../../service/turn-system/index.js';
+import { closeRuntimeTurnSystem } from './runtime-services-lifecycle.js';
+import { createRuntimeUndeliveredSideMessages } from './runtime-user-applications.js';
+import { createQuestionnaireAnswerAdmissionPreparation, createQuestionnaireAnswerSteeringMarker, observeQuestionnaireAnswerSteering, } from './questionnaire-answer-admission.js';
+import { createRuntimeQueueSelection, createWaitingForUserQueueWake, } from './runtime-queue-selection.js';
 import { createRuntimeTurnAdmissionOptions } from './runtime-services-composition.js';
-import { createApprovedTitleHandler, createConsumedSteeringHandler, createQueueWakeFailureReporter, createTurnSystemMessageDelivery, } from './turn-message-delivery.js';
+import { scopeCoordinatorTurnExtensions } from './coordinator-turn-scope.js';
+import { createRuntimeTaskChildResume } from '../conversation/task-child-resume-composition.js';
+import { createApprovedTitleHandler, createReplyTitleReviewHandler, createConsumedSteeringHandler, createQueueWakeFailureReporter, createTurnSystemMessageDelivery, } from './turn-message-delivery.js';
+/** A Turn detached from its deleted Goal goes on as an ordinary Turn. */
+function createRuntimeGoalFinalReply(goalPort) {
+    return createGoalFinalReply({
+        worksForGoal: (turn) => goalPort.goalIdForTurn(turn.sessionId, turn.turnId) !== undefined,
+    });
+}
+function createRuntimePromptSuggestions(input, miniAppRecommendationEnabled) {
+    // Remote rollout policy (Apollo `agent_config.prompt_suggestion`), read fresh
+    // on every admission so a kill switch stops the feature without a restart.
+    // No remote value, or a failed fetch, keeps the feature available to users
+    // who opted in, like the Runaway Guard override.
+    const policy = () => {
+        const remote = input.options.getPromptSuggestionPolicy?.() ?? {};
+        return { killSwitch: remote.killSwitch === true, sampleRate: remote.sampleRate ?? 1 };
+    };
+    // Keep credentials private to the auth adapter; the suggestion service only
+    // sees a process-local epoch that also changes on logout or token rotation.
+    let authSnapshot = input.options.compatibility.commerce.readAuthSnapshot();
+    let authEpoch = 0;
+    const identity = {
+        identity: () => {
+            const next = input.options.compatibility.commerce.readAuthSnapshot();
+            if (next.accessToken !== authSnapshot.accessToken ||
+                next.loginEpoch !== authSnapshot.loginEpoch) {
+                authSnapshot = next;
+                authEpoch += 1;
+            }
+            return next.accessToken?.trim() ? String(authEpoch) : undefined;
+        },
+    };
+    // The suggestion runs outside the main Turn's waiting path. No account or
+    // model is special-cased; only the remote policy narrows it.
+    // Only a host that can show the suggestion pays for it. Headless command-line
+    // owners have no composer; the interactive TUI opts in explicitly.
+    const hasSuggestionSurface = input.options.promptSuggestionSurface ??
+        !isCommandLineRuntimeOwner(input.options.runtimeOwnerKind);
+    const suggestions = createPromptSuggestionService({
+        // `enabled` is already the effective opt-in: the host's config read boundary
+        // fills in the explicit choice, else the remote default (on when absent).
+        enabled: () => hasSuggestionSurface &&
+            input.product.preparation.configBuilder.config().promptSuggestion?.enabled === true,
+        publish: input.writeGlobalEvent,
+        hasPendingInput: async (sessionId) => (await input.sessionSystem.queue.committed.list(sessionId)).length > 0,
+        policy,
+        identity,
+        review: async (text) => !(await input.safety.blocks(text, SAFETY_SCENE.MessageOutput)),
+        log: (fields) => input.options.logger?.info(fields, '[prompt-suggestion]'),
+    });
+    const miniAppSuggestions = initializeMiniAppSuggestion(input.options.db);
+    const miniAppQuality = createMiniAppQualityReviewer({
+        enabled: miniAppRecommendationEnabled,
+        identity: identity.identity,
+        onCandidate: (sessionId) => {
+            settleInBackground((async () => {
+                try {
+                    const accountId = miniAppAccountId(input.options.compatibility.plugin.authContextGetter());
+                    if (accountId)
+                        await miniAppSuggestions.recordGeneration(accountId, sessionId);
+                }
+                catch (error) {
+                    input.options.logger?.warn({ error: String(error) }, 'Could not record the Mini App candidate');
+                }
+            })());
+        },
+        log: (fields) => input.options.logger?.info(fields, '[miniapp-quality]'),
+    });
+    const promptSuggestion = {
+        enabled: () => suggestions.isEnabled() || miniAppQuality.enabled(),
+        turnStarted: (sessionId) => {
+            suggestions.cancel(sessionId);
+            miniAppQuality.turnStarted(sessionId);
+        },
+        committed: (scope, capture) => {
+            if (suggestions.isEnabled())
+                suggestions.schedule(scope.sessionId, scope.turnId, capture, scope.messageId);
+            miniAppQuality.capture(scope, capture);
+        },
+    };
+    return { suggestions, promptSuggestion, miniAppQuality };
+}
+/**
+ * The product with what coordinator-owned Sessions add to it: their `agentKind`
+ * label, Bunny's home readable to Bunny, and assignment-aware permission
+ * decisions over the ordinary policy. The app's own state (databases,
+ * credentials, session history) is denied to every Session's writes first.
+ */
+function withCoordinatorCapabilities(input) {
+    const { roster } = input.sessionSystem.coordinatorOwnership;
+    return {
+        ...input.product,
+        inputPreparation: {
+            ...input.product.inputPreparation,
+            resolveAgentKind: createTurnAgentKindResolver(input.sessionSystem.coordinatorOwnership),
+        },
+        // Bunny reads its own home (worklines, memory, notes) without asking.
+        agentHomeDirectories: (agentName) => agentHomeDirectories(roster, input.options.dataDir, agentName),
+        permission: {
+            ...input.product.permission,
+            decisions: createProtectedRootDecisions({
+                sessions: input.sessionSystem.repositories.sessions,
+                roots: runtimeStateProtectedRoots(input.options.dataDir),
+            }, createAssignmentPermissionDecisions({
+                sessions: input.sessionSystem.repositories.sessions,
+                tasks: input.sessionSystem.repositories.assignmentTasks,
+                ownership: input.sessionSystem.coordinatorOwnership,
+                resolveAssignmentProject: input.resolveAssignmentProject,
+                // The same live view the hosted facade reads, so both see one mode.
+                localPermissionMode: async () => readLocalPermissionMode(input.product.preparation.configBuilder.config().permissionMode),
+            }, input.product.permission.decisions, input.bunnyPermissionMode, {
+                memory: bunnyMemoryRoot(input.options.dataDir),
+                spaces: path.join(resolveBunnyHomeDir(input.options.dataDir), 'spaces'),
+                runtime: [
+                    path.join(resolveBunnyHomeDir(input.options.dataDir), BUNNY_DATABASE_DIR),
+                    path.join(resolveBunnyHomeDir(input.options.dataDir), BUNNY_TRASH_DIR),
+                ],
+            })),
+        },
+    };
+}
+/** Bunny's Turn extensions, mounted only on the Turns of the Sessions they are for. */
+function createCoordinatorTurnExtensions(input) {
+    const firstLookup = createBunnyFirstLookupDispatchCheck();
+    return scopeCoordinatorTurnExtensions(input.sessionSystem.coordinatorOwnership, {
+        executionReminder: createRuntimeAssignmentExecutionExtension(input),
+        roundBudget: createRuntimeBunnyRoundBudget(input, firstLookup),
+        firstLookupDispatchCheck: firstLookup.extension,
+    });
+}
+/** Bunny-only round budget; the refusal is opt-in, count, reminder and summary always run. */
+function createRuntimeBunnyRoundBudget(input, firstLookup) {
+    return createBunnyRoundBudgetExtension({
+        refuseFirstCall: (ctx, call) => firstLookup.refuse(ctx, call),
+        isBlockEnabled: () => input.product.preparation.configBuilder.config().runawayGuard?.bunnyRoundBudgetBlock === true,
+        ...(input.bunnyRoundBudgetSummary ? { onTurnSummary: input.bunnyRoundBudgetSummary } : {}),
+        ...(input.bunnyReviewRound ? { reviewRound: input.bunnyReviewRound } : {}),
+        ...(input.bunnyReferencedSessionRead
+            ? { referencedSessionRead: input.bunnyReferencedSessionRead }
+            : {}),
+    });
+}
+/**
+ * Side message fallback log, plus the steer fault rules that only a
+ * verification instance's `diagnostics.steerFaultFile` config enables; without
+ * that key every steer only reads the config.
+ */
+function createRuntimeSideMessageDiagnostics(input) {
+    const logger = input.options.compatibility.goalHost.observability?.logger;
+    return {
+        faults: createSteerFaultFilePort({
+            filePath: () => input.product.preparation.configBuilder.config().diagnostics?.steerFaultFile,
+            nowMs: input.nowMs,
+            onError: (error) => input.options.logger?.warn({ error: String(error) }, '[steer-fault] rules file unusable'),
+        }),
+        ...(logger ? { observe: createSideMessageFallbackLog(logger, input.nowMs) } : {}),
+        // Spec 4.1-4.4: kept as an undelivered row and the active Goal paused.
+        undelivered: createRuntimeUndeliveredSideMessages({
+            sessionSystem: input.sessionSystem,
+            goalPort: input.goalPort,
+            reportFailure: (sessionId, message) => input.product.executor.reportFailure?.(sessionId, message),
+        }),
+        nowMs: input.nowMs,
+    };
+}
+/**
+ * Whether this host's own display surface can show a mid-stream retry as two
+ * messages: the half answer ends, the resent attempt follows as a new one.
+ *
+ * Owner alone cannot answer it. `tui` is the owner of the interactive TUI *and*
+ * of headless exec, ACP, app-server and inspection runs, so keying on it would
+ * enable the retry for output surfaces that run adjacent assistant messages
+ * together, or that only print the final text — there the split is unreadable.
+ * Those hosts opt in explicitly through `partialStreamRecoverySurface`, exactly
+ * like `promptSuggestionSurface` does for the suggestion.
+ *
+ * Unlike that option, no owner other than Desktop defaults to `true`: the SSH
+ * `app-server` is not a command-line owner yet has no surface that renders the
+ * split either, so "not a CLI" must not imply "renders the two messages".
+ */
+function shouldRecoverPartialStream(options) {
+    // An explicit host choice always wins, including an explicit `false`.
+    if (options.partialStreamRecoverySurface !== undefined)
+        return options.partialStreamRecoverySurface;
+    // Undeclared, only this machine's Desktop is known to render the split: it
+    // hosts exactly one surface.
+    return options.runtimeOwnerKind === 'electron';
+}
+/**
+ * Network handling shared by every Turn of this runtime: one process-wide
+ * network view, so an endpoint reached by any Session may wait out an outage;
+ * an observer that also logs retry states, so an offline wait can be read
+ * back after the UI has moved on; and the content-review offline wait, shown
+ * in the UI as the same network wait as a model call. Committed-stream
+ * recovery (50113) is enabled only when this host's own surface can show the
+ * abandoned attempt and the resend as two messages.
+ */
+/**
+ * The review requests' `contentReview.testBaseURL`. The conversation config
+ * read model does not type it; `resolveSafetyApiBase` applies the test-build
+ * loopback restriction.
+ */
+function reviewTestBaseURL(input) {
+    const contentReview = Reflect.get(input.product.preparation.configBuilder.config(), 'contentReview');
+    const value = contentReview && typeof contentReview === 'object'
+        ? Reflect.get(contentReview, 'testBaseURL')
+        : undefined;
+    return typeof value === 'string' ? value : undefined;
+}
+function createRuntimeLlmRetry(input) {
+    const publish = createSessionLLMRetryEventObserver(input.writeGlobalEvent);
+    const recoverPartialStream = shouldRecoverPartialStream(input.options);
+    const observer = (event) => {
+        input.options.logger?.info({
+            event: 'llm_retry',
+            session_id: event.sessionId,
+            turn_id: event.turnId,
+            call_id: event.callId,
+            scope: event.scope,
+            status: event.status,
+            retry_attempt: event.retryAttempt,
+            request_attempt: event.requestAttempt,
+            ...(event.delayMs === undefined ? {} : { delay_ms: event.delayMs }),
+            ...(event.waitingFor ? { waiting_for: event.waitingFor } : {}),
+            ...(event.exhaustedReason ? { exhausted_reason: event.exhaustedReason } : {}),
+            ...(event.error ? { reason: event.error.reason } : {}),
+        }, '[llm-retry]');
+        return publish(event);
+    };
+    const networkRecovery = createLocalNetworkRecovery({
+        isDeviceOnline: input.options.isDeviceOnline,
+        ...(input.options.probeHostReachable
+            ? { probeHostReachable: input.options.probeHostReachable }
+            : {}),
+        // The probe follows the model requests' route: the host transport, else the
+        // global fetch the TUI points at its environment proxy.
+        fetchImpl: input.product.fileApi?.fetchImpl ?? ((url, init) => globalThis.fetch(url, init)),
+        // Same address source as the review requests, test-build loopback override included.
+        reviewEndpoint: () => resolveSafetyApiBase(getRuntimeRegion(), getRuntimeBuildEnv(), reviewTestBaseURL(input)),
+        onOfflineCheck: (check) => input.options.logger?.info({ event: 'network_offline_check', ...check }, '[network-recovery]'),
+    });
+    const reviewOfflineWait = ({ sessionId, turnId, signal, }) => networkRecovery.createOfflineWait({
+        ...(signal ? { signal } : {}),
+        observer: reviewWaitObserver(observer, sessionId, turnId),
+    });
+    return {
+        llmRetry: {
+            observer,
+            networkRecovery,
+            ...(recoverPartialStream ? { recoverPartialStream: true } : {}),
+        },
+        reviewOfflineWait,
+    };
+}
+/** A content review waiting for the network, reported as a model-call network wait. */
+function reviewWaitObserver(observer, sessionId, turnId) {
+    const event = (fields) => observer({
+        sessionId,
+        turnId,
+        callId: `content-review:${turnId}`,
+        scope: 'agent',
+        retryAttempt: 0,
+        maxRetries: 0,
+        requestAttempt: 1,
+        ...fields,
+    });
+    return {
+        waiting: (delayMs) => event({
+            status: 'waiting',
+            delayMs,
+            nextRetryAtMs: Date.now() + delayMs,
+            waitingFor: 'network',
+            // Same detail as a model call waiting offline, so the notice keeps its info icon.
+            error: { reason: 'network', message: 'Network unavailable' },
+        }),
+        resolved: (online) => event({ status: online ? 'recovered' : 'cancelled' }),
+    };
+}
+/**
+ * The Turn hold that only a verification instance's `diagnostics.turnFaultFile`
+ * config enables (S14#4). The key is read once, when the Turn System is
+ * composed: without it no Turn holds or reads anything. With it every Turn
+ * reads the rules file, which the verification tooling may write at any time.
+ */
+function createRuntimeTurnFaults(input) {
+    const filePath = () => input.product.preparation.configBuilder.config().diagnostics?.turnFaultFile;
+    if (!filePath())
+        return undefined;
+    return createTurnFaultFilePort({
+        filePath,
+        nowMs: input.nowMs,
+        onError: (error) => input.options.logger?.warn({ error: String(error) }, '[turn-fault] rules file unusable'),
+    });
+}
+function createRuntimeTurnSettlement(input) {
+    return withAssignmentTurnSettlement({
+        owns: async (sessionId) => {
+            const session = await input.sessionSystem.repositories.sessions.get(sessionId);
+            return (session !== undefined &&
+                input.sessionSystem.coordinatorOwnership.standing(session) !== undefined);
+        },
+        settled: input.assignmentTurnSettled,
+    }, input.sessionClio
+        ? withSessionClioTurnSettlement(input.sessionClio.capture, input.product.turnSettlement)
+        : input.product.turnSettlement);
+}
 export async function initializeRuntimeTurnSystem(input, dependencies) {
-    const { plan, prepareMiniAppTurn, planEntryEnabled, normalExtensions, resumeSessionDeletion, goalVerifierExtension, goalVerifierOutputTokenCap, } = dependencies;
-    const llmRetryObserver = createSessionLLMRetryEventObserver(input.writeGlobalEvent);
-    let agentRuntime;
+    const { plan } = dependencies;
+    const { llmRetry, reviewOfflineWait } = createRuntimeLlmRetry(input);
+    const { suggestions, promptSuggestion, miniAppQuality } = createRuntimePromptSuggestions(input, dependencies.miniAppRecommendationEnabled);
+    let agentHost;
+    const queueSelection = createTurnQueueSelection(input, plan, dependencies.planEntryEnabled);
     input.options.compatibility.backgroundTasks.bindRuntimeOwner({
         ownerId: input.runtimeOwnerIdentity.createOwnerId('background-task'),
         isOwnerAlive: input.runtimeOwnerIdentity.isOwnerAlive,
     });
-    return initializeTurnSystem({
+    const queueResume = createQueueTaskChildResume(input);
+    const turnSystem = await initializeTurnSystem({
         db: input.options.db,
+        onBackgroundTaskWaitChanged: (payload) => input.writeGlobalEvent({ type: 'session.background_task_wait', payload }),
+        steeringObserver: {
+            admitted: (steer) => input.bunnyTurnTiming?.steeringAdmitted?.(steer),
+            discarded: (batch) => input.bunnyTurnTiming?.steeringDiscarded?.(batch),
+        },
+        onActiveTurnCountChanged: input.options.onActiveTurnCountChanged,
         // Explicit user stops cascade into this Session's background work. Owned by
-        // the V1 compat layer, which holds the task runners and their admissions.
-        userStop: input.options.compatibility.backgroundTasks.userStop,
+        // the injected V2 background owner; an
+        // accepted stop pauses the active Goal through the v2 Goal owner first.
+        userStop: createRuntimeUserStop(input),
+        // `/new-bunny` resets Bunny's main conversation instead of compacting it.
+        contextReset: {
+            ...contextResetSessions(input.sessionSystem),
+            ended: (reset) => input.bunnyContextResetEnded?.(reset),
+        },
+        // A redelivered queue item runs under a fresh Turn id; its Goal token
+        // attribution follows it.
+        onQueuedTurnIdentity: ({ turnId, previousTurnIds }) => input.goalPort.followQueuedTurn({ turnId, previousTurnIds }),
         ...(input.options.logger ? { logger: input.options.logger } : {}),
+        sideMessages: createRuntimeSideMessageDiagnostics(input),
         sessions: input.sessionSystem,
         processStartedAtMs: input.processStartedAtMs,
         makeLeaseId: () => input.runtimeOwnerIdentity.createOwnerId('turn-lease'),
@@ -37,80 +382,392 @@ export async function initializeRuntimeTurnSystem(input, dependencies) {
                 pollRuntimeRecovery: input.options.compatibility.backgroundTasks.pollRecovery,
             }
             : {}),
-        resumeSessionDeletion,
+        resumeSessionDeletion: dependencies.resumeSessionDeletion,
         // Decision v5: teardown fall-to-session uses the delivery service's
         // consumeSteering directly — the wrapped handler above would publish a
         // `session.start` no ended Turn should emit.
         commitSteeringTeardownProjection: (steer) => input.messageDelivery.consumeSteering(steer),
-        createHost: async ({ turnControl, turnFacts, pluginHookSessionOwnership }) => {
-            const goalFinalReply = createGoalFinalReply();
+        // The teardown commit has no Agent config, so a coordinator's fall-to-session
+        // peer message would keep the ordinary session_send reply note its catalog
+        // hides. The shared reader answers from the built-in roster, the same rule
+        // the tool authority uses, and treats an unreadable Session as ordinary.
+        receiverIsCoordinator: (sessionId) => sessionIsCoordinator(input.sessionSystem, sessionId),
+        // An AskUser v2 answer steered into a Stopped/abnormally ended Turn falls
+        // into the conversation through the teardown commit. injected_at is
+        // written only here, after BOTH the display row and the canonical history
+        // row (what the next model request reads) are durable. A failed canonical
+        // append never reaches this hook: the message stays in the teardown retry
+        // lane or falls back to the queue with injected_at still empty, so a crash
+        // at any point leaves it to retry, the queue or startup recovery.
+        onSteeringTeardownCommitted: createQuestionnaireAnswerSteeringMarker(questionnaireAnswerObserver(input, 'steering_teardown_committed')),
+        createHost: async (capabilities) => {
+            const goalFinalReply = createRuntimeGoalFinalReply(input.goalPort);
+            const consumeSteering = createConsumedSteeringHandler(input.messageDelivery, input.sessionSystem, input.writeGlobalEvent, input.product.executor.reportFailure);
             const production = await createLocalAgentHost({
-                product: input.product,
+                pluginHooks: dependencies.pluginHooks,
+                product: withTitleReviewCapability(input),
                 db: input.options.db,
                 preparation: input.preparation,
                 sessions: input.sessionSystem,
                 safety: input.safety,
-                turnControl,
-                turnFacts,
-                pluginHookSessionOwnership,
+                skillReceipts: input.skillReceipts,
+                ...capabilities,
                 turnCapabilities: input.turnCapabilities,
+                promptSuggestion,
                 // `sessionTitle.enabled: false` disables title generation: wire a
                 // no-op so no title model request is issued. Read from the injected
                 // config source (same as beta/custom_provider above), default on.
-                onInputReviewResolved: (input.product.preparation.configBuilder.config().sessionTitle?.enabled ?? true)
-                    ? createApprovedTitleHandler(input.sessionSystem, input.product.executor.reportFailure)
-                    : () => { },
-                onSteeringConsumed: createConsumedSteeringHandler(input.messageDelivery, input.sessionSystem, input.writeGlobalEvent, input.product.executor.reportFailure),
-                toolPolicyGuard: combineLocalTurnToolPolicyGuards(goalFinalReply.toolPolicyGuard, plan.toolGuard, createGoalBudgetToolPolicyGuard()),
-                outputTokenCap: goalVerifierOutputTokenCap,
-                resolveLlmRetry: () => ({ observer: llmRetryObserver }),
+                onInputReviewResolved: createRuntimeTitleHandler(input),
+                onSteeringConsumed: observeQuestionnaireAnswerSteering(async (steer) => {
+                    // Before the display write: a consumed user input forbids a silent finish.
+                    input.bunnyTurnSilence?.recordConsumedSteering(steer);
+                    input.backgroundProgressTurns?.recordConsumedSteering(steer);
+                    input.bunnyTurnTiming?.steeringConsumed?.(steer);
+                    await consumeSteering(steer);
+                }, questionnaireAnswerObserver(input, 'steering_consumed')),
+                toolPolicyGuard: combineLocalTurnToolPolicyGuards(goalFinalReply.toolPolicyGuard, plan.toolGuard, createGoalBudgetToolPolicyGuard({
+                    worksForGoal: (turn) => input.goalPort.goalIdForTurn(turn.sessionId, turn.turnId) !== undefined,
+                })),
+                outputTokenCap: dependencies.goalVerifierOutputTokenCap,
+                askUserPolicy: createAskUserPolicySource(input),
+                resolveLlmRetry: () => llmRetry,
+                compactionLlmRetry: {
+                    observer: llmRetry.observer,
+                    networkRecovery: llmRetry.networkRecovery,
+                },
+                reviewOfflineWait,
+                // 送审等了 15 秒以上时发 `content.review.slow`，界面在输入框上方提示检查电脑负荷。
+                onSlowReview: createContentReviewSlowEventObserver(input.writeGlobalEvent),
+                // 服务端审核开关：默认交给模型网关审核；key 回滚成 false 的轮次在本地送审。
+                gatewayReviewEnabled: input.safety.serverReviewEnabled,
                 normalExtensions: [
+                    ...createCoordinatorTurnExtensions(input),
                     ...(!isLocalSourceProvenanceEnabled(input.options.runtimeOwnerKind)
                         ? []
                         : [
                             createRuntimeSourceReferenceExtension(input.options.compatibility.attachmentRegistration),
                         ]),
                     plan.extension,
-                    goalVerifierExtension,
-                    createGoalBudgetSummaryExtension(),
+                    dependencies.goalVerifierExtension,
                     goalFinalReply.extension,
-                    ...normalExtensions,
+                    ...dependencies.normalExtensions,
                     ...(input.memory ? [input.memory.agentExtension] : []),
                 ],
-                eventObserver: combineAgentEventObservers(...(input.channelSystem ? [input.channelSystem.terminalReplies] : []), input.turnLifecycleEvents),
+                ...memorySummaryHostOptions(input.memory),
+                ...ptcScriptHostOptions(input, ptcScriptsSwitch(input)),
+                eventObserver: combineAgentEventObservers(...(input.channelSystem ? [input.channelSystem.terminalReplies] : []), 
+                // Before the lifecycle: it records each event before the terminal one is published.
+                input.bunnyTurnSilence, input.backgroundProgressTurns, input.turnLifecycleEvents, dependencies.extensionObserver, input.bunnyStateObserver, input.bunnyTurnTiming),
+                turnTiming: input.bunnyTurnTiming,
+                turnFaults: createRuntimeTurnFaults(input),
+                segmentMediaDescriptions: createRuntimeSegmentMediaDescriptions(input),
                 nowMs: input.nowMs,
+                miniAppApprovals: dependencies.miniAppApprovals,
                 ...(isCommandLineRuntimeOwner(input.options.runtimeOwnerKind)
                     ? { cliProductPolicy: true }
                     : {}),
-                ...(input.options.runtimeOwnerKind === 'tui'
-                    ? { tuiProductPolicy: true, contentReviewEnabled: getRuntimeRegion() === 'cn' }
-                    : {}),
+                ...(input.options.runtimeOwnerKind === 'tui' ? { tuiProductPolicy: true } : {}),
                 ...(input.options.getRunawayGuardConfig
                     ? { getRunawayGuardConfig: input.options.getRunawayGuardConfig }
                     : {}),
+                resolveComputerUseCapture: input.options.resolveComputerUseCapture,
                 ...(input.options.getToolResultCompactionConfig
-                    ? {
-                        getToolResultCompactionConfig: input.options.getToolResultCompactionConfig,
-                    }
+                    ? { getToolResultCompactionConfig: input.options.getToolResultCompactionConfig }
                     : {}),
+                getSegmentContextConfig: input.options.getBunnyContextConfig,
             });
-            agentRuntime = production.lifecycle;
+            agentHost = production;
+            bindRuntimePtcStore(input, production);
             return production.host;
         },
+        harnessHistory: lateBoundHarnessHistory(() => agentHost?.history),
         disposeRuntimeSession: async (sessionId) => {
+            suggestions.cancel(sessionId);
             try {
-                await requireAgentRuntime(agentRuntime).disposeSession(sessionId);
+                await requireAgentRuntime(agentHost?.lifecycle).disposeSession(sessionId);
             }
             finally {
                 await dependencies.disposeMcpSession(sessionId);
             }
         },
         ...createRuntimeTurnAdmissionOptions(input, plan.admission),
-        submissionPreparation: composeTurnSubmissionPreparations(createPlanEntrySubmissionPreparation(plan), createGoalTurnSubmissionPreparation({
-            prepare: input.options.compatibility.sessionV2.goals.prepareTurnAdmission,
-            hasPendingPlan: (sessionId) => plan.lifecycleFence.blocks({ sessionId }),
-            hasPriorityMailboxWork: async (sessionId) => hasPriorityUserQueueItem(await input.sessionSystem.queue.committed.list(sessionId)),
-        }), input.options.compatibility.sessionHandoff.hosted.submissionPreparation),
+        submissionPreparation: createRuntimeSubmissionPreparation(input, plan),
+        ...createRuntimeHistoryProjections(input),
+        onTurnDiffRewindSkipped: (event) => input.options.logger?.warn({ ...event }, 'Turn diff rewind phase skipped'),
+        classifyQueuedItem: queueSelection.classifyQueuedItem,
+        shouldYieldFifoPosition: queueSelection.shouldYieldFifoPosition,
+        wakesQueueWhileWaitingForUser: createWaitingForUserQueueWake({
+            queue: input.sessionSystem.queue.committed,
+            sessions: input.sessionSystem.sessions.repository,
+            isCoordinatorAgent: createBuiltinCoordinatorAgents({ agents: input.agentService }),
+        }),
+        createMessageDelivery: createTurnSystemMessageDelivery(input.messageDelivery, queueResume.port),
+        beforeStart: prepareTurnBeforeStart(input, dependencies.prepareMiniAppTurn),
+        onTurnSettling: settleTurnHolds(dependencies.miniAppMemory, input.workspaceIndexing),
+        ...(input.sessionClio ? { sessionClio: input.sessionClio.capture } : {}),
+        turnSettlement: createRuntimeTurnSettlement(input),
+        onQueueWakeFailure: createQueueWakeFailureReporter(input.product.executor.reportFailure, 'turn_submit_queue_wake_failed'),
+        resolveChannelInputModel: input.channelTurnAdmission.resolveChannelInputModel,
+        queueSubmissionRejections: input.channelTurnAdmission.queueSubmissionRejections,
+        onRuntimeRecoveryFailure: createQueueWakeFailureReporter(input.product.executor.reportFailure, 'runtime_recovery_failed'),
+        nowMs: input.nowMs,
+    });
+    queueResume.bindInspection(turnSystem.inspection);
+    input.options.compatibility.backgroundTasks.bindNotificationReceipts(turnSystem.receipts);
+    queueSelection.bindDispatchQueue((sessionId) => turnSystem.turns.dispatchQueue(sessionId));
+    return withRuntimeTurnSystemLifecycle(turnSystem, {
+        suggestions,
+        miniAppQuality,
+        queueSelection,
+        agentHost,
+    });
+}
+/**
+ * Queue dispatch is the third entry that can open a round in a task child
+ * Session, so it makes the same resume decision the composer entries make.
+ * The Turn System that answers `activeTurn` is the one this composition is
+ * building, so its inspection is bound once `initializeTurnSystem` returned.
+ */
+function createQueueTaskChildResume(input) {
+    let inspection;
+    return {
+        port: createRuntimeTaskChildResume({
+            taskHost: input.options.compatibility.extensionTaskHost,
+            messages: input.sessionSystem.messages.repository,
+            inspection: () => inspection,
+            isSessionDeleting: (sessionId) => input.sessionSystem.sessions.deletion.isDeleting(sessionId),
+        }),
+        bindInspection: (next) => {
+            inspection = next;
+        },
+    };
+}
+/** The production harness history exists only after `createHost`; bind it per call. */
+function lateBoundHarnessHistory(current) {
+    return {
+        inspectContinuation: (request) => requireHarnessHistory(current()).inspectContinuation(request),
+        rewind: (request) => requireHarnessHistory(current()).rewind(request),
+        fork: (request) => requireHarnessHistory(current()).fork(request),
+        inspectForkBoundary: (request) => requireHarnessHistory(current()).inspectForkBoundary(request),
+    };
+}
+/**
+ * Queue selection whose AskUser countdown wake dispatches through the Turn
+ * System. That owner does not exist yet when its options are built, so the
+ * dispatch is bound afterwards; only timers armed by queue classification
+ * call it, and classification runs inside the Turn System.
+ */
+function createTurnQueueSelection(input, plan, planEntryEnabled) {
+    let dispatchQueue;
+    const selection = createRuntimeQueueSelection({
+        computerUseClient: input.options.computerUseClient,
+        questionnaires: input.options.compatibility.peripherals.questionnaires,
+        goals: input.goalPort,
+        queue: input.sessionSystem.queue.committed,
+        lifecycleFence: plan.lifecycleFence,
+        entryEnabled: planEntryEnabled,
+        nowMs: input.nowMs,
+        legacyQuestionnaireHoldExempt: createBuiltinCoordinatorAgents({ agents: input.agentService }),
+        dispatchQueue: async (sessionId) => {
+            if (!dispatchQueue)
+                throw new Error('Turn System queue dispatch is not bound');
+            await dispatchQueue(sessionId);
+        },
+        ...(input.options.logger ? { logger: input.options.logger } : {}),
+    });
+    return {
+        ...selection,
+        bindDispatchQueue: (dispatch) => {
+            dispatchQueue = dispatch;
+        },
+    };
+}
+function prepareTurnBeforeStart(input, prepareMiniAppTurn) {
+    const prepareMiniApps = prepareMentionedMiniApps(input, prepareMiniAppTurn);
+    return async (turnInput) => {
+        const captureBeforeStart = input.workspaceIndexing?.captureEvalTurnBeforeStart?.(turnInput.sessionId, {
+            turnId: turnInput.turnId,
+            turnSequence: turnInput.turnSequence ?? 0,
+            signal: turnInput.signal,
+        });
+        const holdWorkspacePrewarm = input.workspaceIndexing?.beginTurn?.(turnInput.sessionId, turnInput.turnId, turnInput.signal);
+        const [guard] = await Promise.all([
+            prepareMiniApps(turnInput),
+            captureBeforeStart,
+            holdWorkspacePrewarm,
+        ]);
+        return guard;
+    };
+}
+/** A session a Mini App started must not cold-start other Mini Apps by mentioning them. */
+function prepareMentionedMiniApps(input, prepareMiniAppTurn) {
+    return async ({ input: message, sessionId, turnId, source, signal }) => {
+        const record = await input.sessionSystem.sessions.repository.get(sessionId);
+        if (record?.miniAppOrigin)
+            return;
+        const members = [message, ...(message.queuedMessages ?? [])];
+        return prepareMiniAppTurn({
+            sessionId,
+            turnId,
+            initiator: mentionInitiator(source, members),
+            messages: members.map(({ text }) => ({ content: text })),
+            signal,
+        });
+    };
+}
+/**
+ * An @ mention counts as the local user's (and may put another Mini App to sleep) only when the
+ * Desktop user typed every message of the turn: `api` source, and no member of the batch has a
+ * channel sender (a remote person on Feishu/Telegram/...) or an origin (a background-task
+ * delivery or another session's `session send`). Every source other than `api` starts the turn
+ * as `agent`: cron, Goal continuation and subagent turns, and also locally typed code review and
+ * questionnaire turns.
+ */
+function mentionInitiator(source, members) {
+    return source === 'api' &&
+        members.every(({ origin, channelContext }) => !origin && !channelContext)
+        ? 'user'
+        : 'agent';
+}
+/**
+ * Drops every hold the turn took (@ references and managed MCP calls). `releaseTurn` cannot throw
+ * today; the guard only keeps settlement total. A thrown release would leave the plugins in the
+ * foreground tier until restart.
+ */
+function settleTurnHolds(memory, workspaceIndexing) {
+    if (!memory && !workspaceIndexing?.endTurn)
+        return undefined;
+    return (turn) => {
+        try {
+            memory?.releaseTurn(turn);
+        }
+        catch {
+            // The Turn settles regardless.
+        }
+        try {
+            workspaceIndexing?.endTurn?.(turn.sessionId, turn.turnId);
+        }
+        catch {
+            // The Turn settles regardless.
+        }
+    };
+}
+/**
+ * Adds the prompt-suggestion port and the harness lifecycle (Plugin Hook
+ * Session events and close), and stops suggestions and countdown wake timers
+ * on close.
+ */
+function withRuntimeTurnSystemLifecycle(turnSystem, owners) {
+    const { suggestions, miniAppQuality, queueSelection } = owners;
+    const harness = requireAgentRuntime(owners.agentHost?.lifecycle);
+    // One close behind both seams: the Turn System's own close releases the Host's
+    // resources (the PTC session store's temp tree) even when `turnSystem.close()`
+    // fails, and `closeHarness` hands the same close to the services lifecycle.
+    // Memoized, so a lifecycle that wraps its own cleanup runs it exactly once.
+    let harnessClosing;
+    const closeAgentHostResources = () => {
+        harnessClosing ??= harness.close();
+        return harnessClosing;
+    };
+    return {
+        ...turnSystem,
+        pluginHooks: harness.pluginHooks,
+        closeHarness: closeAgentHostResources,
+        turns: {
+            ...turnSystem.turns,
+            miniAppQuality: miniAppQuality.port,
+            promptSuggestion: {
+                cancel: (sessionId, turnId) => suggestions.cancelTurn(sessionId, turnId),
+                read: (sessionId, turnId) => suggestions.read(sessionId, turnId),
+            },
+        },
+        close: async () => {
+            suggestions.close();
+            miniAppQuality.close();
+            queueSelection.close();
+            await closeRuntimeTurnSystem(() => turnSystem.close(), closeAgentHostResources);
+        },
+    };
+}
+/**
+ * Binds the PTC session store so a committed context reset reaches it. With
+ * `beta.ptcStore` off there is no store: the binding is told so, and stops
+ * remembering resets for a store that will never exist.
+ *
+ * The Host lifecycle stays on the composition the caller keeps
+ * (`agentHost.lifecycle`), which is what Session disposal and the runtime
+ * close both read.
+ */
+function bindRuntimePtcStore(input, production) {
+    input.options.prepared?.ptcStoreBinding?.bind(production.ptcSessionStore);
+}
+/**
+ * `sessionTitle.enabled: false` disables title generation: wire a no-op so no
+ * title model request is issued. Read from the injected config source (same as
+ * beta/custom_provider above), default on.
+ */
+function createRuntimeTitleHandler(input) {
+    const enabled = input.product.preparation.configBuilder.config().sessionTitle?.enabled ?? true;
+    return enabled
+        ? createApprovedTitleHandler(input.sessionSystem, input.product.executor.reportFailure)
+        : () => { };
+}
+function createRuntimeUserStop(input) {
+    return withPptPreviewTaskStop(input.options.compatibility.backgroundTasks.createUserStop({
+        pauseActiveGoal: input.goalPort.pauseActiveForAbort,
+    }), input.pptPreview);
+}
+/** Records that an AskUser v2 answer reached the model (v1 questionnaire owner, CAS once). */
+function markQuestionnaireAnswerDelivered(input) {
+    return (answer) => input.options.compatibility.questionnaires.createService().markAnswerAdmitted(answer);
+}
+/** Options for observeQuestionnaireAnswerSteering; kept out of createHost's branch budget. */
+function questionnaireAnswerObserver(input, stage) {
+    return {
+        markAnswerDelivered: markQuestionnaireAnswerDelivered(input),
+        stage,
+        ...(input.options.logger ? { logger: input.options.logger } : {}),
+    };
+}
+/**
+ * Turn-start AskUser facts. The Goal fact deliberately reuses the thread-goal
+ * store row (`status === 'active'`) that the questionnaire lifecycle's
+ * `isGoalActive` reads at ask_user call time, so the policy SR and the actual
+ * sync/async decision cannot disagree about "in Goal".
+ */
+function createAskUserPolicySource(input) {
+    return {
+        // The conversation config read model does not type `askUser`; the value is
+        // normalized by `parseAskUserConfig` in the reminder owner.
+        readConfig: () => Reflect.get(input.product.preparation.configBuilder.config(), 'askUser'),
+        isGoalActive: async (sessionId) => (await input.goalPort.getBySession(sessionId))?.status === 'active',
+    };
+}
+function createRuntimeSubmissionPreparation(input, plan) {
+    return composeTurnSubmissionPreparations(createRuntimeAuthSubmissionPreparation(input.options.executionAuthMode, input.product.preparation.modelResolver.authContextGetter), 
+    // Counts submissions that passed auth; it never rejects one.
+    createSubmissionMemoryMetricsPreparation(input.options.metrics), createPlanEntrySubmissionPreparation(plan), createGoalTurnSubmissionPreparation({
+        prepare: input.goalPort.prepareTurnAdmission,
+        hasPendingPlan: (sessionId) => plan.lifecycleFence.blocks({ sessionId }),
+        hasPriorityMailboxWork: async (sessionId) => hasPriorityUserQueueItem(await input.sessionSystem.queue.committed.list(sessionId)),
+    }), input.options.compatibility.sessionHandoff.hosted.submissionPreparation, 
+    // Last: it only records that a v2 questionnaire answer reached the model.
+    createQuestionnaireAnswerAdmissionPreparation({
+        markAnswerAdmitted: markQuestionnaireAnswerDelivered(input),
+        readQueuedOrigins: async (sessionId, itemId) => {
+            const item = await input.sessionSystem.queue.committed.get(sessionId, itemId);
+            return item
+                ? [
+                    item.message.origin,
+                    ...(item.immediateSendBatch?.members.map((member) => member.message.origin ?? member.provenance.sourceContext?.origin) ?? []),
+                ]
+                : [];
+        },
+        ...(input.options.logger ? { logger: input.options.logger } : {}),
+    }));
+}
+function createRuntimeHistoryProjections(input) {
+    return {
         forkProjections: {
             forkPrefix: async (request) => {
                 const sourcePlan = await input.sessionSystem.planDocuments.resolveAndEnsure(request.sourceSessionId);
@@ -128,35 +785,31 @@ export async function initializeRuntimeTurnSystem(input, dependencies) {
                 await input.inspector?.service.deleteTurns(request.sessionId, request.turnIds);
             },
         },
-        onTurnDiffRewindSkipped: (event) => input.options.logger?.warn({ ...event }, 'Turn diff rewind phase skipped'),
-        ...createRuntimeQueueSelection({
-            computerUseClient: input.options.computerUseClient,
-            questionnaires: input.options.compatibility.peripherals.questionnaires,
-            goals: input.options.compatibility.sessionV2.goals,
-            queue: input.sessionSystem.queue.committed,
-            lifecycleFence: plan.lifecycleFence,
-            entryEnabled: planEntryEnabled,
-        }),
-        createMessageDelivery: createTurnSystemMessageDelivery(input.messageDelivery),
-        beforeStart: ({ input: message, signal }) => prepareMiniAppTurn({
-            messages: [message, ...(message.queuedMessages ?? [])].map(({ text }) => ({
-                content: text,
-            })),
-            signal,
-        }),
-        ...(input.sessionClio ? { sessionClio: input.sessionClio.capture } : {}),
-        ...(input.sessionClio || input.product.turnSettlement
-            ? {
-                turnSettlement: input.sessionClio
-                    ? withSessionClioTurnSettlement(input.sessionClio.capture, input.product.turnSettlement)
-                    : input.product.turnSettlement,
-            }
-            : {}),
-        onQueueWakeFailure: createQueueWakeFailureReporter(input.product.executor.reportFailure, 'turn_submit_queue_wake_failed'),
-        resolveChannelInputModel: input.channelTurnAdmission.resolveChannelInputModel,
-        queueSubmissionRejections: input.channelTurnAdmission.queueSubmissionRejections,
-        onRuntimeRecoveryFailure: createQueueWakeFailureReporter(input.product.executor.reportFailure, 'runtime_recovery_failed'),
+    };
+}
+/** Memory owns the summary text; the Turn system places it in history. */
+function memorySummaryHostOptions(memory) {
+    return memory ? { memorySummaryContext: memory.summaryContext } : {};
+}
+function createRuntimeSegmentMediaDescriptions(input) {
+    return createBunnyMediaDescriptionRepository({
+        db: input.options.bunnyDb,
+        // Read when a description is stored, not while the coordinator is composed.
+        messages: {
+            get: (sessionId, id) => input.sessionSystem.repositories.messages.get(sessionId, id),
+        },
         nowMs: input.nowMs,
     });
+}
+function withTitleReviewCapability(input) {
+    return {
+        ...withCoordinatorCapabilities(input),
+        executor: {
+            ...input.product.executor,
+            onReplyCommitted: (input.product.preparation.configBuilder.config().sessionTitle?.enabled ?? true)
+                ? createReplyTitleReviewHandler(input.sessionSystem, input.product.executor.reportFailure)
+                : undefined,
+        },
+    };
 }
 //# sourceMappingURL=turn-system-composition.js.map

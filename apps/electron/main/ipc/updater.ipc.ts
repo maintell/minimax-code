@@ -1,6 +1,4 @@
 /**
- * 自动更新 IPC 处理
- *
  * 具体实现请参考 modules/updater/
  */
 import { ipcMain } from "electron";
@@ -11,9 +9,11 @@ import { IPC_CHANNELS } from "../config/constants";
 import { isVersionLower } from "../utils";
 import { getCategoryLogger } from "../utils/logger";
 import { windowManager } from "../windows/manager";
-import { isNativeUpdateReady, hasUpdateReady, isAutoUpdateEnabled, getDownloadedFilePath, resetUpdateCache, setUpdateStatus, getUpdateStatus, getCachedUpdateInfo, setUserTriggeredCheck, getCachedProgress, setAutoUpdateEnabled, initUpdater } from "../modules/updater";
-import { isPendingUpdateCheck, checkPendingUpdate } from "../modules/updater/pending-check";
+import { isNativeUpdateReady, hasUpdateReady, isAutoUpdateEnabled, getDownloadedFilePath, resetUpdateCache, setUpdateStatus, getUpdateStatus, getCachedUpdateInfo, setUserTriggeredCheck, getCachedProgress, setAutoUpdateEnabled, initUpdater, ensurePublicReleaseFeed } from "../modules/updater";
+import { checkPendingUpdate, isPendingUpdateCheck, waitForPendingUpdateCheck } from "../modules/updater/pending-check";
 import { triggerNativeUpdaterFetch, isNativeUpdaterFetchInFlight } from "../modules/updater/native-fetch";
+import { isTestBranchUpdateBuild, readTestBuild, isNewerTestBuild } from "../modules/updater/test-branch";
+import { isSwitchingTestBranch, getTestBranchInfo, queryTestBranch, testBranchErrorCode, switchTestBranch } from "../modules/updater/test-branch-switch";
 const logger = getCategoryLogger('update');
 /**
  * 轮询等待 macOS Squirrel.Mac 原生更新就绪。
@@ -38,9 +38,18 @@ function waitForNativeReady(timeoutMs) {
         }, POLL_MS);
     });
 }
+/** 已有待安装包时，远端候选是否更新：普通 test 包比较分支构建开始时间，其他包比较版本号。 */
+function isNewerThanPending(remote, pending) {
+    const remoteBuild = isTestBranchUpdateBuild() ? readTestBuild(remote) : null;
+    const pendingBuild = remoteBuild ? readTestBuild(pending) : null;
+    return remoteBuild && pendingBuild
+        ? isNewerTestBuild(remoteBuild, pendingBuild)
+        : isVersionLower(pending?.version, remote.version);
+}
 /** Resolve the normal application-quit plan without claiming lifecycle ownership. */
 export function resolveNormalUpdatePlan() {
-    if (!hasUpdateReady() || !isAutoUpdateEnabled())
+    // 切换测试分支未完成时，普通退出不安装目标分支的包。
+    if (!hasUpdateReady() || !isAutoUpdateEnabled() || isSwitchingTestBranch())
         return { kind: 'exit', code: 0 };
     const installerPath = getDownloadedFilePath();
     if (installerPath && !fs.existsSync(installerPath)) {
@@ -111,25 +120,102 @@ export async function resolveExplicitInstallPlan() {
         },
     };
 }
-/** 设置 IPC 处理器。 */
 function setupUpdaterIPCHandlers(options) {
-    // 检查更新
-    // options.userTriggered: 是否为用户主动触发
-    ipcMain.handle(IPC_CHANNELS.UPDATER_CHECK, async (_event, options) => {
+    ipcMain.handle(IPC_CHANNELS.UPDATER_CHECK, async (_event, checkOptions) => {
         if (isDev) {
             return { success: true, status: 'not-available' };
         }
-        const userTriggered = options?.userTriggered ?? true;
+        // Metadata-only: report whether a newer build exists and stop there.
+        // `checkPendingUpdate` reads the remote feed with autoDownload off and
+        // restores it afterwards, so nothing is fetched or installed and the
+        // updater's own state machine is left exactly as it was.
+        if (checkOptions?.metadataOnly === true) {
+            // A probe must not race whatever already owns the updater: the test
+            // branch switch, a check in progress, or a download. Report what the
+            // updater already knows instead of starting a second `checkForUpdates`,
+            // which would drop that path's events and, with autoDownload off, never
+            // download anything.
+            const busyStatus = getUpdateStatus();
+            if (isSwitchingTestBranch() || busyStatus === 'checking' || busyStatus === 'downloading') {
+                logger.info(`[Updater] 元数据检查跳过，更新器占用中 (status: ${busyStatus})`);
+                return {
+                    success: true,
+                    status: busyStatus,
+                    updateInfo: getCachedUpdateInfo() || undefined,
+                };
+            }
+            try {
+                const result = await checkPendingUpdate();
+                const remoteVersion = result?.updateInfo?.version;
+                logger.info(`[Updater] 元数据检查完成: remote=${remoteVersion}`);
+                return {
+                    success: true,
+                    status: result?.isUpdateAvailable === true ? 'available' : 'not-available',
+                    ...(remoteVersion ? { updateInfo: { version: remoteVersion } } : {}),
+                };
+            }
+            catch (error) {
+                const errorMessage = error instanceof Error ? error.message : String(error);
+                logger.error(`[Updater] 元数据检查失败: ${errorMessage}`);
+                return { success: false, status: 'error', error: errorMessage };
+            }
+        }
+        // 切换测试分支期间由切换流程独占更新器。
+        if (isSwitchingTestBranch()) {
+            return {
+                success: true,
+                status: getUpdateStatus(),
+                updateInfo: getCachedUpdateInfo() || undefined,
+            };
+        }
+        const userTriggered = checkOptions?.userTriggered ?? true;
+        if (!userTriggered && options.isAutoUpdateCheckDisabled?.()) {
+            const current = getUpdateStatus();
+            logger.info(`[Updater] 已开启不自动检查更新，跳过后台更新检查 (status: ${current})`);
+            return {
+                success: true,
+                status: hasUpdateReady() ? 'downloaded' : current === 'idle' ? 'not-available' : current,
+                updateInfo: getCachedUpdateInfo() || undefined,
+            };
+        }
+        logger.info(`[Updater] 收到检查更新请求 (userTriggered: ${userTriggered}, ` +
+            `status: ${getUpdateStatus()}, cachedVersion: ${getCachedUpdateInfo()?.version})`);
+        setUserTriggeredCheck(userTriggered);
+        // 元数据检查不发布临时状态，所以并发请求不能靠它判断有没有包；只有真的
+        // 下载好了才直接返回待安装版本，否则照常走下面的状态机。
+        if (isPendingUpdateCheck() && hasUpdateReady()) {
+            return {
+                success: true,
+                status: 'downloaded',
+                updateInfo: getCachedUpdateInfo() || undefined,
+            };
+        }
+        // 探测进行中时 electron-updater 会把并发的 checkForUpdates 合并成同一个
+        // promise，而探测期间发出的结果事件又会被事件层丢掉，于是这次检查读到的状态
+        // 会永远停在 checking，之后所有检查都直接返回 checking。先等探测结束，再照常
+        // 走下面的状态机，发起一次属于自己的检查。
+        if (isPendingUpdateCheck()) {
+            logger.info('[Updater] 元数据探测进行中，等待其结束后再检查更新');
+            await waitForPendingUpdateCheck();
+        }
+        // 公开包先定位本仓库最新的 release，再交给 electron-updater。检查入口
+        // 必须先等 feed 解析完成，不能让检查落到安装包内 app-update.yml 的
+        // 回退地址（那是上游 CDN，会提示安装官方构建）。
+        try {
+            await ensurePublicReleaseFeed();
+        }
+        catch (error) {
+            const message = error instanceof Error ? error.message : String(error);
+            logger.error(`[Updater] 解析发布源失败: ${message}`);
+            setUpdateStatus('error');
+            return {
+                success: false,
+                status: 'error',
+                error: message,
+            };
+        }
         const currentStatus = getUpdateStatus();
         const cachedInfo = getCachedUpdateInfo();
-        logger.info(`[Updater] 收到检查更新请求 (userTriggered: ${userTriggered}, ` +
-            `status: ${currentStatus}, cachedVersion: ${cachedInfo?.version})`);
-        // 统一设置用户触发标记
-        setUserTriggeredCheck(userTriggered);
-        // 元数据检查不发布临时状态；并发请求直接返回仍可安装的版本。
-        if (isPendingUpdateCheck()) {
-            return { success: true, status: 'downloaded', updateInfo: cachedInfo || undefined };
-        }
         // 1. 如果正在检查中，直接返回（避免重复检查）
         if (currentStatus === 'checking') {
             logger.info('[Updater] 已有检查更新任务在进行中');
@@ -138,7 +224,6 @@ function setupUpdaterIPCHandlers(options) {
                 status: 'checking',
             };
         }
-        // 2. 如果发现新版本（即将开始下载），直接返回
         if (currentStatus === 'available') {
             logger.info('[Updater] 已发现新版本，即将开始下载');
             return {
@@ -174,7 +259,7 @@ function setupUpdaterIPCHandlers(options) {
                     !isNativeUpdaterFetchInFlight() &&
                     result?.isUpdateAvailable &&
                     latestVersion &&
-                    isVersionLower(cachedInfo?.version, latestVersion)) {
+                    isNewerThanPending(result.updateInfo, cachedInfo)) {
                     // 必须在启动下载前清理，避免覆盖快速完成的下载事件。
                     resetUpdateCache();
                     autoUpdater.emit('update-available', result.updateInfo);
@@ -198,7 +283,6 @@ function setupUpdaterIPCHandlers(options) {
             };
         }
         if (userTriggered) {
-            // 4.2 其他状态，去服务端检查
             try {
                 logger.info('[Updater] 用户主动触发，检查服务端最新版本');
                 setUpdateStatus('checking');
@@ -255,6 +339,8 @@ function setupUpdaterIPCHandlers(options) {
     ipcMain.handle(IPC_CHANNELS.UPDATER_DOWNLOAD, async () => {
         if (isDev)
             return { success: false, error: 'dev mode' };
+        if (isSwitchingTestBranch())
+            return { success: false, error: 'TEST_BRANCH_BUSY' };
         logger.info('[Updater] 用户触发下载更新');
         try {
             await autoUpdater.downloadUpdate();
@@ -267,7 +353,7 @@ function setupUpdaterIPCHandlers(options) {
         }
     });
     // 安装更新并重启
-    ipcMain.handle(IPC_CHANNELS.UPDATER_INSTALL, async () => {
+    const requestInstall = async () => {
         if (isDev)
             return { success: false, error: 'dev mode' };
         if (!options.requestQuit) {
@@ -299,20 +385,37 @@ function setupUpdaterIPCHandlers(options) {
         }
         logger.info('[Updater] installer terminal action dispatched by lifecycle coordinator');
         return { success: true };
+    };
+    ipcMain.handle(IPC_CHANNELS.UPDATER_INSTALL, async () => isSwitchingTestBranch() ? { success: false, error: 'TEST_BRANCH_BUSY' } : requestInstall());
+    // 普通 test 包：查看当前分支、查询目标分支、确认切换（下载后走同一安装流程）
+    ipcMain.handle(IPC_CHANNELS.UPDATER_BRANCH_INFO, () => getTestBranchInfo());
+    ipcMain.handle(IPC_CHANNELS.UPDATER_BRANCH_QUERY, async (_event, branch) => {
+        try {
+            return { success: true, target: await queryTestBranch(branch) };
+        }
+        catch (error) {
+            return { success: false, error: testBranchErrorCode(error) };
+        }
+    });
+    ipcMain.handle(IPC_CHANNELS.UPDATER_BRANCH_SWITCH, async (_event, branch) => {
+        if (isDev || windowManager.isAppQuitting())
+            return { success: false, error: 'TEST_BRANCH_BUSY' };
+        try {
+            return await switchTestBranch(branch, requestInstall);
+        }
+        catch (error) {
+            return { success: false, error: testBranchErrorCode(error) };
+        }
     });
     // 设置是否自动安装更新（由渲染进程从 Apollo agentConfig 推送）
     ipcMain.handle(IPC_CHANNELS.UPDATER_SET_AUTO_UPDATE, (_event, enabled) => {
         logger.info(`[Updater] setAutoUpdateEnabled: ${enabled}`);
         setAutoUpdateEnabled(enabled === true);
     });
-    // 获取当前版本
     ipcMain.handle(IPC_CHANNELS.UPDATER_GET_VERSION, () => {
         return autoUpdater.currentVersion.version;
     });
 }
-/**
- * 设置自动更新 IPC 处理器
- */
 export function setupUpdaterIPC(options = {}) {
     // 开发环境不启用自动更新，但仍需注册 IPC handlers
     if (isDev) {
@@ -322,6 +425,5 @@ export function setupUpdaterIPC(options = {}) {
     }
     // 初始化更新模块（配置、事件监听、启动检查）
     initUpdater();
-    // 设置 IPC 处理器
     setupUpdaterIPCHandlers(options);
 }

@@ -18,9 +18,6 @@
  */
 /** Telegram `callback_data` hard limit (64 UTF-8 bytes). */
 export const TELEGRAM_CALLBACK_DATA_MAX_BYTES = 64;
-// ---------------------------------------------------------------------------
-// Permission keyboard
-// ---------------------------------------------------------------------------
 /**
  * Build the three-button permission keyboard (Allow / Deny / Always allow).
  * Returns `undefined` when the requestId is too long to fit in any of the
@@ -66,9 +63,6 @@ export function decodePermissionCallback(raw) {
     }
     return null;
 }
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
 /**
  * Join callback_data parts with `:` and verify the result fits in 64 UTF-8
  * bytes. Returns `null` when oversize so callers can degrade. Rejects parts

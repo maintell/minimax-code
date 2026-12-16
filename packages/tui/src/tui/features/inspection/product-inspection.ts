@@ -1,7 +1,6 @@
 import type {
   TuiAccountStatus,
   TuiContextSnapshotResponse,
-  TuiMcpServer,
   TuiPendingPermission,
   TuiRuntimeDiagnostics,
   TuiModel,
@@ -31,6 +30,9 @@ import type {
 } from '../../transcript/model.js';
 
 export type TuiSkill = NonNullable<TuiSkillList['skills']>[number];
+
+const FIVE_HOUR_WINDOW_MS = 5 * 60 * 60 * 1_000;
+const WEEKLY_WINDOW_MS = 7 * 24 * 60 * 60 * 1_000;
 
 export interface TuiStatusPresentationOptions {
   readonly version?: string;
@@ -63,7 +65,8 @@ export function createTuiAccountStatusInspection(
   const sessionModel = options.model;
   const status = account?.status ?? 'unknown';
   const needsLogin = status === 'needs-login' || account?.managedTokenPresent === false;
-  const identity = account?.identity?.email?.trim() || account?.identity?.name?.trim();
+  // Match Desktop: show the editable profile name, falling back to the email.
+  const identity = account?.identity?.name?.trim() || account?.identity?.email?.trim();
   const accountLabel = options.accountLoading
     ? 'Loading…'
     : needsLogin
@@ -263,14 +266,20 @@ function createTokenPlanQuotaRows(
       : [];
   }
   return [
-    {
-      label: '5-hour',
-      value: formatQuotaWindowDetail(quota.fiveHour),
-      ...(quota.fiveHour.unlimited ? {} : remainingPercentRatio(quota.fiveHour.remainingPercent)),
-    },
+    // Plans without a 5-hour limit (coding_plan/remains status 3) have no 5-hour row,
+    // matching Desktop's isHiddenFiveHourQuota on every usage surface.
+    ...(quota.fiveHour.unlimited
+      ? []
+      : [
+          {
+            label: '5-hour',
+            value: formatQuotaWindowDetail(quota.fiveHour, FIVE_HOUR_WINDOW_MS),
+            ...remainingPercentRatio(quota.fiveHour.remainingPercent),
+          },
+        ]),
     {
       label: 'Weekly',
-      value: formatQuotaWindowDetail(quota.weekly),
+      value: formatQuotaWindowDetail(quota.weekly, WEEKLY_WINDOW_MS),
       ...(quota.weekly.unlimited ? {} : remainingPercentRatio(quota.weekly.remainingPercent)),
     },
     ...(quota.video
@@ -310,13 +319,14 @@ function remainingCountRatio(
 
 function formatQuotaWindowDetail(
   window: NonNullable<TuiAccountStatus['tokenPlanQuota']>['fiveHour'],
+  windowMs: number,
 ): string {
   if (window.unlimited) return 'Unlimited';
   const remaining =
     typeof window.remainingPercent === 'number'
       ? `${formatNumber(window.remainingPercent)}% left`
       : '—';
-  return appendResetTime(remaining, window.resetAtMs);
+  return appendResetTime(remaining, window.resetAtMs, windowMs);
 }
 
 function formatVideoQuotaDetail(
@@ -333,17 +343,22 @@ function formatVideoQuotaDetail(
   return appendResetTime(remaining, video.resetAtMs);
 }
 
-function appendResetTime(value: string, resetAtMs: number | undefined): string {
+function appendResetTime(value: string, resetAtMs: number | undefined, windowMs?: number): string {
   if (resetAtMs === undefined || !Number.isFinite(resetAtMs)) return value;
   const remainingMs = resetAtMs - Date.now();
   if (remainingMs <= 0) return `${value} · reset pending`;
-  const minutes = Math.ceil(remainingMs / 60_000);
+  // A quota window can never reset later than its own length; the server may
+  // round its end time up or run ahead of the local clock, so cap the countdown.
+  const boundedMs = windowMs === undefined ? remainingMs : Math.min(remainingMs, windowMs);
+  const minutes = Math.floor(boundedMs / 60_000);
   const duration =
-    minutes < 60
-      ? `${minutes}m`
-      : minutes < 24 * 60
-        ? `${Math.floor(minutes / 60)}h ${minutes % 60}m`
-        : `${Math.floor(minutes / (24 * 60))}d ${Math.floor((minutes % (24 * 60)) / 60)}h`;
+    minutes < 1
+      ? '<1m'
+      : minutes < 60
+        ? `${minutes}m`
+        : minutes < 24 * 60
+          ? `${Math.floor(minutes / 60)}h ${minutes % 60}m`
+          : `${Math.floor(minutes / (24 * 60))}d ${Math.floor((minutes % (24 * 60)) / 60)}h`;
   return `${value} · resets in ${duration}`;
 }
 
@@ -747,41 +762,32 @@ export function formatTuiSkills(result: TuiSkillList): string {
   return lines.join('\n');
 }
 
-export function formatTuiMcpServers(servers: readonly TuiMcpServer[]): string {
-  const ownershipNote =
-    'Built-in and plugin-owned MCP servers are Runtime-managed and are not included in this list.';
-  if (servers.length === 0) {
-    return [
-      'No user-configured MCP servers matched the current configuration.',
-      ownershipNote,
-    ].join('\n');
-  }
-  return [
-    `User-configured MCP servers · ${servers.length}`,
-    ...servers.map((server) => {
-      const publicStatus = readTuiMcpPublicStatus(server.configJson);
-      const description = server.description ? `\n  ${safe(server.description)}` : '';
-      const status =
-        publicStatus.status && publicStatus.status !== 'disabled'
-          ? ` · ${publicStatus.status}`
-          : '';
-      const error = publicStatus.error ? `\n  ${publicStatus.error}` : '';
-      return `${safe(server.name)} · ${server.enabled ? 'enabled' : 'disabled'} · ${safe(
-        server.transport ?? 'unknown transport',
-      )}${status}${description}${error}`;
-    }),
-    '',
-    ownershipNote,
-    'Configuration payloads and credential references are hidden. Retry the MCP operation, then run /mcp again.',
-  ].join('\n');
-}
-
 const PUBLIC_MCP_ERRORS = new Set([
   'MCP server transport is incomplete. Configure a command or URL and retry.',
   'MCP connection support is unavailable in this Runtime.',
   'MCP server connection failed. Retry or check its configuration.',
   'MCP server connection timed out. Retry or check its configuration.',
+  'MCP server requires authorization.',
+  'MCP server authorization expired or is insufficient. Reauthorize to continue.',
+  'MCP oauth must be an object.',
+  'MCP oauth.clientId must be a non-empty string.',
+  'MCP oauth.scopes must be an array of scope tokens.',
+  'MCP oauth.callbackPort must be an integer from 1024 to 65535.',
+  'MCP oauth.callbackHost must be localhost or 127.0.0.1.',
+  'MCP oauth.authServerMetadataUrl must be an HTTPS URL.',
+  'MCP oauth cannot be combined with a static Authorization header.',
 ]);
+
+/**
+ * The field names come from the user's config keys; only identifier-like names pass, so an
+ * arbitrary key can't smuggle other text into the panel.
+ */
+const UNSUPPORTED_MCP_OAUTH_FIELDS =
+  /^Unsupported MCP oauth fields: [A-Za-z_$][\w$-]{0,63}(?:, [A-Za-z_$][\w$-]{0,63}){0,9}\. Client secrets are stored through the settings secret field\.$/u;
+
+function isPublicMcpError(message: string): boolean {
+  return PUBLIC_MCP_ERRORS.has(message) || UNSUPPORTED_MCP_OAUTH_FIELDS.test(message);
+}
 
 export function readTuiMcpPublicStatus(configJson: string | undefined): {
   status?: 'available' | 'configured' | 'disabled' | 'error' | 'unavailable';
@@ -801,7 +807,7 @@ export function readTuiMcpPublicStatus(configJson: string | undefined): {
     const rawError = typeof value['error'] === 'string' ? value['error'] : undefined;
     return {
       ...(status ? { status } : {}),
-      ...(rawError && PUBLIC_MCP_ERRORS.has(rawError)
+      ...(rawError && isPublicMcpError(rawError)
         ? { error: rawError }
         : status === 'error' || status === 'unavailable'
           ? { error: 'MCP server is unavailable. Retry or check its configuration.' }

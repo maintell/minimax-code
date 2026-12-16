@@ -14,7 +14,11 @@ export function wrapResolvedFetchForCapture(baseFetch) {
         return baseFetch(input, init);
     };
 }
-/** Captures one successful logical Call while discarding every failed attempt. */
+/**
+ * Captures one logical Call with the request of its final attempt. A Call that
+ * failed is kept too (marked `outcome: 'error'`) so the rejected request body
+ * can be inspected; earlier retried attempts are never kept.
+ */
 export function createLlmCaptureRecorder(options) {
     let candidate;
     const persistedCallIds = new Set();
@@ -27,6 +31,7 @@ export function createLlmCaptureRecorder(options) {
             if (settings.scope !== CAPTURED_SCOPE)
                 return inner;
             return (async (model, context, streamOptions) => {
+                await safePrepare(options.prepare);
                 const capture = safeCaptureState(options.captureState);
                 if (!capture.enabled)
                     return inner(model, context, streamOptions);
@@ -39,6 +44,8 @@ export function createLlmCaptureRecorder(options) {
                     apiId,
                     response: createProviderResponseAssembler(apiId, MAX_PAYLOAD_BYTES),
                     acceptRequest(request) {
+                        active.attemptStartedAtMs = options.nowMs();
+                        active.firstEventAtMs = undefined;
                         candidate = {
                             startedAtMs,
                             captureEpoch: capture.epoch,
@@ -59,6 +66,8 @@ export function createLlmCaptureRecorder(options) {
                 const observedOptions = {
                     ...(streamOptions ?? {}),
                     onProviderStreamEvent: (event, eventModel) => {
+                        if (active.firstEventAtMs === undefined)
+                            active.firstEventAtMs = options.nowMs();
                         active.response.observe(event);
                         callProviderEventObserver(callerObserver, event, eventModel);
                     },
@@ -76,7 +85,8 @@ export function createLlmCaptureRecorder(options) {
             if (!shouldPersist(event, settled))
                 return;
             persistedCallIds.add(event.callId);
-            const expectedTools = event.expectedTools ?? [];
+            const failed = event.final.outcome === 'error';
+            const expectedTools = failed ? [] : (event.expectedTools ?? []);
             bindExpectedTools(toolOwners, event.callId, expectedTools);
             const persist = persistSettledCallIgnoringFailure(options.sink, {
                 sessionId: options.sessionId,
@@ -88,11 +98,13 @@ export function createLlmCaptureRecorder(options) {
                 startedAtMs: settled.startedAtMs,
                 durationMs: Math.max(0, options.nowMs() - settled.startedAtMs),
                 attemptCount: Math.max(1, event.requestAttempts),
+                ...attemptTiming(settled.active),
                 request: settled.request,
                 response: settled.active.response.snapshot(),
                 ...(event.usage ? { usage: event.usage } : {}),
                 expectedTools,
                 captureEpoch: settled.captureEpoch,
+                ...(failed ? { outcome: 'error' } : {}),
             });
             pending.add(persist);
         },
@@ -106,7 +118,7 @@ export function createLlmCaptureRecorder(options) {
         },
     };
     function shouldPersist(event, settled) {
-        if (event.scope !== CAPTURED_SCOPE || event.final.outcome !== 'success')
+        if (event.scope !== CAPTURED_SCOPE || event.final.outcome === 'abort')
             return false;
         if (!settled || persistedCallIds.has(event.callId))
             return false;
@@ -116,6 +128,8 @@ export function createLlmCaptureRecorder(options) {
     function observeToolEvent(event) {
         if (event.type !== 'tool_execution_start' && event.type !== 'tool_execution_end')
             return;
+        if (event.type === 'tool_execution_start')
+            bindChildTool(event);
         const owner = toolOwners.get(event.toolCallId);
         if (!owner || owner.toolName !== event.toolName)
             return;
@@ -128,6 +142,9 @@ export function createLlmCaptureRecorder(options) {
                 callId: owner.callId,
                 toolCallId: event.toolCallId,
                 startedAtMs: observedAtMs,
+                ...(owner.parentToolCallId
+                    ? { child: { parentToolCallId: owner.parentToolCallId, toolName: owner.toolName } }
+                    : {}),
             }))
             : persistIgnoringFailure(() => options.sink.recordToolCompleted({
                 sessionId: options.sessionId,
@@ -137,6 +154,24 @@ export function createLlmCaptureRecorder(options) {
                 isError: event.isError,
             }));
         pending.add(persist);
+    }
+    /**
+     * A PTC child has a host-assigned ID that no Response declares. It belongs to
+     * the Call that owns its parent while that parent is still running; a child
+     * of an unknown parent stays unobserved like any other orphan event.
+     */
+    function bindChildTool(event) {
+        const parentToolCallId = event.parentToolCallId;
+        if (!parentToolCallId || toolOwners.has(event.toolCallId))
+            return;
+        const parent = toolOwners.get(parentToolCallId);
+        if (!parent || parent.parentToolCallId)
+            return;
+        toolOwners.set(event.toolCallId, {
+            callId: parent.callId,
+            toolName: event.toolName,
+            parentToolCallId,
+        });
     }
     function ensureToolEventSubscription() {
         if (unsubscribeAgent || !agentEventSource)
@@ -148,6 +183,14 @@ export function createLlmCaptureRecorder(options) {
             // Capture observation is best-effort and cannot change provider behavior.
         }
     }
+}
+function attemptTiming(active) {
+    return {
+        ...(active.attemptStartedAtMs === undefined
+            ? {}
+            : { attemptStartedAtMs: active.attemptStartedAtMs }),
+        ...(active.firstEventAtMs === undefined ? {} : { firstEventAtMs: active.firstEventAtMs }),
+    };
 }
 function withActiveContext(source, active) {
     return {
@@ -210,6 +253,14 @@ function byteLengthOf(value) {
     }
     catch {
         return value.length;
+    }
+}
+async function safePrepare(prepare) {
+    try {
+        await prepare?.();
+    }
+    catch {
+        // Capture must never block or fail the provider call.
     }
 }
 function safeCaptureState(read) {

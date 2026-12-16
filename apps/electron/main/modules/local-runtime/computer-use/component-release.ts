@@ -1,0 +1,2 @@
+export const packagedComponentRelease = "minimax-cu-release-v1.eyJ3aW4zMi1hcm02NCI6ImZlNDU1N2QzYzAwMjc4N2EyNjEyYmQ2YjViYzNmNzI3OTJlY2UzZThkY2M1NDJmMTZiZGFlZDZiNWZmOGNlN2QiLCJ3aW4zMi14NjQiOiJlYWYxMDIzYTZiZDRhN2UyOWFiNzkxMjVlYWFjMTI0NGUyNDZiYWE2ZWQwYWMxYzQ4YmZjMjg3Njc5YzcwNTQyIn0";
+export const readDesktopDevelopmentComponent = () => null;

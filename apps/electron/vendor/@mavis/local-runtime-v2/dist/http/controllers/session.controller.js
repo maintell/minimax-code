@@ -5,6 +5,8 @@ export class SessionController extends SessionControllerBase {
     applications;
     cronDelivery;
     conversation;
+    sessionActivity;
+    remoteMessage;
     constructor(options = {}) {
         super();
         if (options.applications)
@@ -13,6 +15,24 @@ export class SessionController extends SessionControllerBase {
             this.cronDelivery = options.cronDelivery;
         if (options.conversation)
             this.conversation = options.conversation;
+        if (options.sessionActivity)
+            this.sessionActivity = options.sessionActivity;
+        if (options.remoteMessage)
+            this.remoteMessage = options.remoteMessage;
+    }
+    async getSessionActivity(ctx, req) {
+        if (!this.sessionActivity)
+            throw new NotImplementedError('session activity');
+        return this.sessionActivity.getSessionActivity(ctx, req);
+    }
+    createSideChat(ctx, req) {
+        return this.requireApplications().session.sideChat.createSideChat(ctx, req);
+    }
+    createSideChatFromQueue(ctx, req) {
+        return this.requireApplications().session.sideChat.createSideChatFromQueue(ctx, req);
+    }
+    promoteSideChat(ctx, req) {
+        return this.requireApplications().session.sideChat.promoteSideChat(ctx, req);
     }
     async getRootSession(ctx, req) {
         return this.requireApplications().session.root.getRootSession(ctx, req);
@@ -83,11 +103,25 @@ export class SessionController extends SessionControllerBase {
     async getSessionSourceDetail(ctx, req) {
         return this.requireApplications().session.content.getSessionSourceDetail(ctx, req);
     }
+    async getSessionToolCallResult(ctx, req) {
+        return this.requireApplications().session.content.getSessionToolCallResult(ctx, req);
+    }
     async listSessionInputSummaries(ctx, req) {
         return this.requireApplications().session.content.listSessionInputSummaries(ctx, req);
     }
     async abortSession(ctx, req) {
         return this.requireConversation().abortSession(ctx, req);
+    }
+    async cancelPromptSuggestion(ctx, req) {
+        return this.requireConversation().cancelPromptSuggestion(ctx, req);
+    }
+    async getPromptSuggestion(ctx, req) {
+        return this.requireConversation().getPromptSuggestion(ctx, req);
+    }
+    async sendRemoteMessage(_ctx, req) {
+        if (!this.remoteMessage)
+            throw new NotImplementedError('remote message delivery');
+        return this.remoteMessage.deliver(req);
     }
     async steerSession(ctx, req) {
         return this.requireConversation().steerSession(ctx, req);
@@ -127,8 +161,47 @@ export class SessionController extends SessionControllerBase {
     async reapplyTurnDiff(ctx, req) {
         return this.requireApplications().session.diff.reapplyTurnDiff(ctx, req);
     }
+    async getArtifactSpace(ctx, req) {
+        return this.requireApplications().session.content.getArtifactSpace(ctx, req);
+    }
+    async linkArtifactSpaceSession(ctx, req) {
+        return this.requireApplications().session.content.linkArtifactSpaceSession(ctx, req);
+    }
+    async getArtifactSpaceContext(ctx, req) {
+        return this.requireApplications().session.content.getArtifactSpaceContext(ctx, req);
+    }
+    async writeArtifactSpaceContext(ctx, req) {
+        return this.requireApplications().session.content.writeArtifactSpaceContext(ctx, req);
+    }
+    async saveArtifactSpace(ctx, req) {
+        return this.requireApplications().session.content.saveArtifactSpace(ctx, req);
+    }
+    async deleteArtifactSpace(ctx, req) {
+        return this.requireApplications().session.content.deleteArtifactSpace(ctx, req);
+    }
+    async importArtifact(ctx, req) {
+        return this.requireApplications().session.content.importArtifact(ctx, req);
+    }
+    async listArtifacts(ctx, req) {
+        return this.requireApplications().session.content.listArtifacts(ctx, req);
+    }
     async listSessionFiles(ctx, req) {
         return this.requireApplications().session.content.listSessionFiles(ctx, req);
+    }
+    async getSessionFileSyncs(ctx, req) {
+        return this.requireApplications().session.content.getSessionFileSyncs(ctx, req);
+    }
+    async recordSessionFileSync(ctx, req) {
+        return this.requireApplications().session.content.recordSessionFileSync(ctx, req);
+    }
+    async querySessionFileSyncSources(ctx, req) {
+        return this.requireApplications().session.content.querySessionFileSyncSources(ctx, req);
+    }
+    async invalidateSessionFileSyncSources(ctx, req) {
+        return this.requireApplications().session.content.invalidateSessionFileSyncSources(ctx, req);
+    }
+    async bindSessionFileSyncOwner(ctx, req) {
+        return this.requireApplications().session.content.bindSessionFileSyncOwner(ctx, req);
     }
     /**
      * 把一个 Cron 提示轮次投递到已解析的会话。本方法只承担传输衔接：校验强类型请求，

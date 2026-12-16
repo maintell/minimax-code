@@ -13,7 +13,6 @@
  * State (counters, snapshots) lives on SystemReminderService instance fields.
  */
 import { EVOLUTION_CONFIG } from './types.js';
-// ─── Bound helpers ───────────────────────────────────────────────────────────
 const MAX_MAP_SIZE = 200;
 /** Evict oldest entries when a Map exceeds the size bound. */
 export function boundMap(map, max = MAX_MAP_SIZE) {

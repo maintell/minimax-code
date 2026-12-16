@@ -32,7 +32,7 @@ var __runInitializers = (this && this.__runInitializers) || function (thisArg, i
     }
     return useValue ? value : void 0;
 };
-import { bindTool } from '@mavis/agent-core/tools';
+import { bindTool, markToolRejection, } from '@mavis/agent-core/tools';
 import { LocalTaskAppendToolDef } from './builtin-defs.js';
 let LocalTaskAppendTool = (() => {
     let _classDecorators = [bindTool(LocalTaskAppendToolDef)];
@@ -93,9 +93,15 @@ let LocalTaskAppendTool = (() => {
                 tool_name: LocalTaskAppendToolDef.name,
                 text,
                 content: [{ type: 'text', text }],
-                // Admission only: the child Session and Turn stay runtime-internal, and
-                // the task handle is the single way to read or stop the work.
-                details: { task_id: result.taskId, mode: result.mode, accepted: true },
+                // Runtime evidence lets the UI join the durable lifecycle for this exact
+                // round. The model still uses the task handle to read or stop the work.
+                details: {
+                    task_id: result.taskId,
+                    mode: result.mode,
+                    accepted: true,
+                    ...(result.subSessionId ? { sub_session_id: result.subSessionId } : {}),
+                    ...(result.subTurnId ? { sub_turn_id: result.subTurnId } : {}),
+                },
             };
         }
     };
@@ -112,7 +118,7 @@ function toTaskAppendFailure(error) {
 }
 function failure(taskId, error) {
     const text = `<task_append_error task_id="${escapeXmlAttribute(taskId)}" code="${error.code}">${error.message}</task_append_error>`;
-    return {
+    const result = {
         tool_name: LocalTaskAppendToolDef.name,
         text,
         content: [{ type: 'text', text }],
@@ -125,6 +131,11 @@ function failure(taskId, error) {
         },
         isError: true,
     };
+    if (error.code === 'SUBAGENT_CONCURRENCY_LIMIT')
+        return markToolRejection(result, 'business');
+    if (error.code === 'INVALID_ARGUMENT')
+        return markToolRejection(result, 'validation');
+    return result;
 }
 function escapeXmlAttribute(value) {
     return value

@@ -1,6 +1,4 @@
 /**
- * autoUpdater 事件监听
- *
  * 所有 UI 反馈都通过 IPC 发送给渲染进程，由 React UI 处理
  */
 import { autoUpdater } from "electron-updater";
@@ -12,6 +10,7 @@ import { windowManager } from "../../windows/manager";
 import { isAutoUpdateEnabled, isNativeUpdateReady, setUpdateStatus, setCachedUpdateInfo, setNativeUpdateReady, setCachedProgress, markUpdateDownloaded, resetTempFlags, getRetryCount, getMaxRetryCount, incrementRetryCount, resetRetryCount } from "./state";
 import { isPendingUpdateCheck } from "./pending-check";
 import { triggerNativeUpdaterFetch, settleNativeUpdaterFetch } from "./native-fetch";
+import { recordInstalledUpdateDownload } from "./installed-cache-electron";
 /**
  * Prime the macOS Squirrel.Mac native update right after the electron-updater
  * zip finishes downloading.
@@ -38,14 +37,18 @@ function primeNativeUpdateAfterDownload() {
         logger.warn(`[Updater] 预热 Squirrel.Mac 原生更新失败，退出时将回退为普通退出: ${result.error}`);
     }
 }
-/**
- * 设置 autoUpdater 事件监听
- */
+/** 普通 test 包分支指针携带的构建身份；比较待安装包时再校验。 */
+function testBuildOf(info) {
+    return info.testBuild;
+}
 export function setupAutoUpdaterEvents() {
     const sendStatusToRenderer = (event) => {
         // WindowManager's current window (single-tab 'archon' window)
         if (windowManager.isWindowValid()) {
-            logger.info(`[Updater] sendStatusToRenderer via window: status=${event.status}`);
+            // 下载中每个进度回调都会发一次，进度已由「下载进度」日志记录，这里不再逐条记录
+            if (event.status !== 'downloading') {
+                logger.info(`[Updater] sendStatusToRenderer via window: status=${event.status}`);
+            }
             windowManager.sendToWindow(IPC_CHANNELS.UPDATER_STATUS, event);
             return;
         }
@@ -59,7 +62,6 @@ export function setupAutoUpdaterEvents() {
         }
         logger.warn(`[Updater] 无法发送状态到渲染进程: 没有可用的窗口或 Tab`);
     };
-    // 检查更新中
     autoUpdater.on('checking-for-update', () => {
         if (isPendingUpdateCheck())
             return;
@@ -73,7 +75,7 @@ export function setupAutoUpdaterEvents() {
             return;
         logger.info(`[Updater] 发现新版本: ${info.version}`);
         setUpdateStatus('available');
-        setCachedUpdateInfo({ version: info.version });
+        setCachedUpdateInfo({ version: info.version, testBuild: testBuildOf(info) });
         // 发现新版本意味着即将开始新的下载 → Squirrel.Mac 会重新处理，
         // 之前的 nativeUpdateReady 状态不再可靠，需要重置。
         // 注意：不能在 checking-for-update 重置，因为"已下载 → 手动检查 → 同版本"
@@ -85,7 +87,6 @@ export function setupAutoUpdaterEvents() {
             updateInfo: { version: info.version },
         });
     });
-    // 没有可用更新
     autoUpdater.on('update-not-available', async () => {
         if (isPendingUpdateCheck())
             return;
@@ -98,7 +99,6 @@ export function setupAutoUpdaterEvents() {
             updateInfo: { version: currentVersion },
         });
     });
-    // 下载进度
     autoUpdater.on('download-progress', (progress) => {
         setUpdateStatus('downloading');
         setCachedProgress({
@@ -118,15 +118,17 @@ export function setupAutoUpdaterEvents() {
             updateInfo: { progress },
         });
     });
-    // 下载完成
     autoUpdater.on('update-downloaded', async (info) => {
         // electron-updater passes UpdateDownloadedEvent which extends UpdateInfo
         // with a `downloadedFile` property containing the absolute path.
         const downloadedFile = info.downloadedFile;
+        if (downloadedFile) {
+            void recordInstalledUpdateDownload(downloadedFile, info.version);
+        }
         logger.info(`[Updater] 更新下载完成: ${info.version}, file: ${downloadedFile || 'unknown'}`);
         setUpdateStatus('downloaded');
         markUpdateDownloaded(downloadedFile);
-        setCachedUpdateInfo({ version: info.version });
+        setCachedUpdateInfo({ version: info.version, testBuild: testBuildOf(info) });
         setCachedProgress(null);
         sendStatusToRenderer({
             status: 'downloaded',
@@ -137,19 +139,16 @@ export function setupAutoUpdaterEvents() {
         // instead of silently skipping (autoInstallOnAppQuit is disabled).
         primeNativeUpdateAfterDownload();
     });
-    // 更新错误
     autoUpdater.on('error', async (error) => {
         if (isPendingUpdateCheck())
             return;
         logger.error(`[Updater] 更新错误: ${error.message}`);
-        // 检查是否是 HTTP/2 协议错误，如果是则自动重试
         const isHttp2Error = error.message.includes('ERR_HTTP2_PROTOCOL_ERROR') ||
             error.message.includes('ERR_HTTP2') ||
             error.message.includes('PROTOCOL_ERROR');
         if (isHttp2Error && getRetryCount() < getMaxRetryCount()) {
             const count = incrementRetryCount();
             logger.info(`[Updater] 检测到 HTTP/2 错误，正在重试... (${count}/${getMaxRetryCount()})`);
-            // 等待一段时间后重试
             await new Promise((resolve) => setTimeout(resolve, 2000 * count));
             try {
                 await autoUpdater.checkForUpdates();
@@ -159,9 +158,7 @@ export function setupAutoUpdaterEvents() {
                 logger.error(`[Updater] 重试失败: ${retryError}`);
             }
         }
-        // 重置重试计数
         resetRetryCount();
-        // 发送错误状态给渲染进程
         setUpdateStatus('error');
         sendStatusToRenderer({ status: 'error', error: error.message });
         resetTempFlags();

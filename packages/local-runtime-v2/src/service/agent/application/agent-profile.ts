@@ -1,12 +1,17 @@
+import { dirname, join } from 'node:path';
+
+import { BUNNY_AGENT_NAME } from '@mavis/shared/agent-avatar';
 import { toAgentRequestRef } from '@mavis/agent-tools/desktop/subagent-roles';
 import type { PromptReadScope } from '@mavis/agent-runtime';
+import { isPtcTurnEnabled } from '@mavis/config';
 
 import {
   BuiltinAgentCatalog,
   canonicalBuiltinName,
   resolveCanonicalCapabilities,
+  type BuiltinPtcRender,
+  type BuiltinRenderInput,
 } from '../builtin/catalog.js';
-import { mergeBuiltinAgentSystemPrompt } from './config/builtin-canonical-files.js';
 import { AgentServiceError } from '../errors.js';
 import {
   toBuiltinProfile,
@@ -23,18 +28,21 @@ import {
   normalizeRequestRef,
   parseExplicitNameOrStable,
 } from '../domain/names.js';
-import type {
-  AgentAvatarAsset,
-  AgentConfigurationSelection,
-  AgentExecutionProfile,
-  AgentProfileRequest,
-  AgentStoreMeta,
-  AgentStorePort,
-  AgentView,
-  BuiltinAgentDefinition,
-  FrozenAgentExecutionDefinition,
+import {
+  FROZEN_MCP_SERVERS_NONE,
+  FROZEN_SELECTOR_VERSION,
+  type AgentAvatarAsset,
+  type AgentConfigurationSelection,
+  type AgentExecutionProfile,
+  type AgentProfileRequest,
+  type AgentStoreMeta,
+  type AgentStorePort,
+  type AgentView,
+  type BuiltinAgentDefinition,
+  type FrozenAgentExecutionDefinition,
 } from '../contracts.js';
 import { AgentConfigError, type CanonicalAgentConfig } from '../storage/canonical-agent-config.js';
+import { isPerAgentReadAccessError } from '../storage/canonical-agent-patch.js';
 import {
   isPromptSnapshotInvalidError,
   type PromptConfigService,
@@ -56,6 +64,8 @@ export interface AgentProfileRendererDependencies {
   readonly repository: AgentStorePort;
   readonly catalog: BuiltinAgentCatalog;
   readonly resolveContext: (input: AgentProfileRequest) => Promise<AgentProfileRenderContext>;
+  /** Writes the bundled Builtin source only if it is still absent. */
+  readonly reseedMissingBuiltinConfig?: (name: string) => Promise<void>;
 }
 
 export async function buildAgentGreetingReminder(
@@ -152,7 +162,27 @@ export async function resolveAgentProfileRenderContext(
     surface,
     memoryReadAgentNames,
     canonicalBuiltin,
+    // `definition` exists only for a canonical built-in owner.
+    ...builtinCoordination(definition, input.bunnyHelperAgents === true),
   };
+}
+
+/** The read-only sub-agents Bunny's main conversation gets when `bunny.helperAgents` is on. */
+const BUNNY_HELPER_AGENTS = Object.freeze(['explore', 'verifier']) as readonly string[];
+
+/**
+ * Coordination is a bundled built-in declaration; every other owner renders without it.
+ * Bunny's bundled declaration has no helpers; the local `bunny.helperAgents` switch adds them.
+ */
+function builtinCoordination(
+  definition: BuiltinAgentDefinition | undefined,
+  bunnyHelperAgents = false,
+): Pick<BuiltinAgentDefinition, 'coordination'> {
+  if (!definition?.coordination) return {};
+  if (bunnyHelperAgents && definition.name === BUNNY_AGENT_NAME) {
+    return { coordination: { ...definition.coordination, helperAgents: BUNNY_HELPER_AGENTS } };
+  }
+  return { coordination: definition.coordination };
 }
 
 export function createAgentPromptSelection(
@@ -220,13 +250,19 @@ export async function renderFrozenAgentProfile(
     surface,
   });
   const snapshot = definition.promptSnapshot;
-  const renderInput = frozenProfileRenderInput(
-    snapshot ? { ...input, promptMode: snapshot.mode } : input,
-    canonicalViewName,
-    surface,
-    capabilities,
+  // Frozen definitions belong to Task Sessions; they follow the Session mode
+  // like every other profile path.
+  const renderInput = await withPtcRender(
+    dependencies.catalog,
+    input,
+    frozenProfileRenderInput(
+      snapshot ? { ...input, promptMode: snapshot.mode } : input,
+      canonicalViewName,
+      surface,
+      capabilities,
+    ),
   );
-  const [surfacePrompt, sharedBase] = await Promise.all([
+  const [surfacePrompt, sharedBase, renderedDefinition] = await Promise.all([
     // Agent-private surface overrides were never part of the saved definition.
     snapshot && canonicalViewName === PRIMARY_AGENT_NAME && surface !== 'task-child'
       ? Promise.resolve('')
@@ -235,10 +271,11 @@ export async function renderFrozenAgentProfile(
       includeAllLayer:
         canonicalViewName !== PRIMARY_AGENT_NAME || definition.promptSnapshot === undefined,
     }),
+    Promise.resolve(renderFrozenDefinition(dependencies.catalog, renderInput, definition)),
   ]);
   return toFrozenAgentExecutionProfile({
     input,
-    definition: renderFrozenDefinition(dependencies.catalog, renderInput, definition),
+    definition: renderedDefinition,
     builtin,
     exactOwnerName,
     canonicalViewName,
@@ -342,6 +379,7 @@ function toFrozenAgentExecutionProfile(input: {
       .join('\n\n'),
     surfacePrompt,
     capabilityCeiling: toCapabilityCeiling(capabilities),
+    ...builtinCoordination(builtin, request.bunnyHelperAgents === true),
     configSelection,
     provenance: frozenProfileProvenance(request, builtin, canonicalViewName),
   };
@@ -400,69 +438,161 @@ async function renderBuiltinProfile(
   dependencies: AgentProfileRendererDependencies,
   context: AgentProfileRenderContext,
 ): Promise<AgentExecutionProfile> {
-  const renderInput = withPromptReadContext(
+  const baseRenderInput = withPromptReadContext(
     toBuiltinRenderInput(context, resolveLocale),
     context.input,
   );
-  const rendered = await dependencies.catalog.render(renderInput);
-  if (!dependencies.repository.getBuiltinCanonicalConfig) {
-    return bundledBuiltinProfile(context, rendered);
+  const renderInput = await withPtcRender(dependencies.catalog, context.input, baseRenderInput);
+  const read = dependencies.repository.getBuiltinCanonicalConfig;
+  if (!read) {
+    throw new AgentServiceError(
+      'AGENT_CONFIG_NOT_FOUND',
+      'Canonical Built-in Agent configuration storage is unavailable.',
+    );
   }
+  const name = context.canonicalViewName;
   let managed: CanonicalAgentConfig;
   try {
-    managed = await dependencies.repository.getBuiltinCanonicalConfig(context.canonicalViewName);
+    managed = await read.call(dependencies.repository, name);
   } catch (error) {
-    // During the first-start window, bundled content remains safe. A malformed
-    // managed file fails closed rather than borrowing a stale prior file.
-    if (!(error instanceof AgentConfigError) || error.code !== 'AGENT_CONFIG_NOT_FOUND') {
-      throw asAgentConfigServiceError(error);
+    if (!isBuiltinConfigReadFailure(error)) throw asAgentConfigServiceError(error);
+    if (!isMissingBuiltinConfig(error) || !dependencies.reseedMissingBuiltinConfig) {
+      throw await builtinConfigBrokenError(dependencies, name, error);
     }
-    return bundledBuiltinProfile(context, rendered);
+    // The file can disappear while the runtime is running: old
+    // `@minimax-ai/code` ACP clients share the data directory and delete
+    // `.builtin/<name>/agent.md` on every launch, and startup is the only
+    // other place that recreates it. Write it back exactly as startup seeds a
+    // missing file (bundled template, never over existing content), then read
+    // it again. Rendering from an in-memory baseline without the file on disk
+    // is not allowed, so a failed write stops this Turn with an instruction.
+    try {
+      await dependencies.reseedMissingBuiltinConfig(name);
+    } catch (reseedError) {
+      throw await builtinConfigBrokenError(dependencies, name, reseedError, 'missing');
+    }
+    try {
+      managed = await read.call(dependencies.repository, name);
+    } catch (rereadError) {
+      if (!isBuiltinConfigReadFailure(rereadError)) throw asAgentConfigServiceError(rereadError);
+      throw await builtinConfigBrokenError(dependencies, name, rereadError);
+    }
   }
-  if (rendered.promptSnapshot) {
-    const profile = await bundledBuiltinProfile(context, rendered);
-    return { ...profile, configSelection: toConfigSelection(managed) };
-  }
-  const base = toBuiltinProfile(context, rendered, resolveLocale, toCapabilityCeiling);
-  const withoutPersona = { ...base };
-  delete (withoutPersona as { persona?: string }).persona;
-  const sharedBasePrompt = await dependencies.catalog.renderSharedBasePrompt(
+  // Bunny's rules are application-owned, never the seeded data-directory copy.
+  const rendered = await dependencies.catalog.render(
     renderInput,
-    context.executionMeta.agentRole,
-    { includeAllLayer: false },
+    context.canonicalViewName === BUNNY_AGENT_NAME ? undefined : managed.systemPrompt,
   );
   return {
-    ...withoutPersona,
-    agentSystemPrompt: managed.systemPrompt,
-    corePrompt: [managed.systemPrompt.trim(), sharedBasePrompt.trim()].filter(Boolean).join('\n\n'),
-    // Canonical selectors are intersected with the ready inventory at Turn
-    // admission; they are not static builtin MCP tool IDs.
-    capabilityCeiling: toCapabilityCeiling(context.capabilities),
+    ...toBuiltinProfile(context, rendered, resolveLocale, toCapabilityCeiling),
+    agentSystemPrompt: rendered.agentSystemPrompt,
     configSelection: toConfigSelection(managed),
   };
 }
 
-async function bundledBuiltinProfile(
-  context: AgentProfileRenderContext,
-  rendered: Awaited<ReturnType<BuiltinAgentCatalog['render']>>,
-): Promise<AgentExecutionProfile> {
-  return {
-    ...toBuiltinProfile(context, rendered, resolveLocale, toCapabilityCeiling),
-    agentSystemPrompt: mergeBuiltinAgentSystemPrompt(
-      rendered.persona,
-      rendered.promptSnapshot?.systemPrompt ?? rendered.agentSystemPrompt,
-    ),
-  };
+function isBuiltinConfigReadFailure(error: unknown): boolean {
+  return error instanceof AgentConfigError || isPerAgentReadAccessError(error);
+}
+
+function isMissingBuiltinConfig(error: unknown): boolean {
+  return error instanceof AgentConfigError && error.code === 'AGENT_CONFIG_NOT_FOUND';
+}
+
+/**
+ * Startup already archived and rewrote every Builtin source it could, and a
+ * missing file was just reseeded. A file that is still corrupted or unreadable
+ * is not replaced by the bundled baseline on the hot path (that would silently
+ * drop the user's edits); a file that could not be regenerated is not rendered
+ * from memory either. The message itself is a copyable instruction that the
+ * user can hand to another Agent to fix the file.
+ *
+ * A coordinator on the segment profile is the exception (emergency rebuild
+ * spec 8): when this error fails the preparation of its Turn, the Turn system
+ * calls `LocalAgentService.repairCorruptedCoordinatorConfig`, which archives
+ * the corrupted file byte-for-byte as startup does, rewrites it from the
+ * bundled template keeping its valid model group, and lets the Turn prepare
+ * again. When the
+ * emergency rebuild is switched off or that repair cannot run, the user sees
+ * this instruction as for any other Builtin. The hot path itself still never
+ * rewrites a file.
+ */
+async function builtinConfigBrokenError(
+  dependencies: AgentProfileRendererDependencies,
+  name: string,
+  error: unknown,
+  state: 'missing' | 'corrupted' = isMissingBuiltinConfig(error) ? 'missing' : 'corrupted',
+): Promise<AgentServiceError> {
+  const chinese = resolveLocale().toLowerCase().startsWith('zh');
+  const filePath = join(builtinAgentDir(dependencies.repository, name), 'agent.md');
+  const displayName = await builtinDisplayName(dependencies.catalog, name);
+  const reason = builtinConfigFailureReason(error, chinese);
+  const message = (state === 'missing' ? missingBuiltinConfigMessage : brokenBuiltinConfigMessage)(
+    { displayName, filePath, reason },
+    chinese,
+  );
+  return new AgentServiceError('BUILTIN_AGENT_CONFIG_BROKEN', message, undefined, {
+    agentName: name,
+    path: filePath,
+    reason,
+  });
+}
+
+interface BuiltinConfigMessageFacts {
+  readonly displayName: string;
+  readonly filePath: string;
+  readonly reason: string;
+}
+
+function brokenBuiltinConfigMessage(facts: BuiltinConfigMessageFacts, chinese: boolean): string {
+  const { displayName, filePath, reason } = facts;
+  return chinese
+    ? `内置 Agent「${displayName}」的配置文件已损坏，暂时无法回复。请复制下面这段内容，切换到其他 Agent 新建对话发送，让它帮你修复：\n\n` +
+        `请修复 MiniMax Code 内置 Agent 的配置文件 \`${filePath}\`。错误：\`${reason}\`。请检查文件开头两行 \`---\` 之间的 YAML 格式并修正；如果无法修复，删除这个文件后重启 MiniMax Code，系统会按默认配置重新生成。`
+    : `The configuration file of the built-in Agent "${displayName}" is broken, so it cannot reply right now. Copy the text below, switch to another Agent, and send it in a new conversation so that Agent can fix the file:\n\n` +
+        `Please fix the MiniMax Code built-in Agent configuration file \`${filePath}\`. Error: \`${reason}\`. Check the YAML between the two \`---\` lines at the top of the file and correct it. If it cannot be fixed, delete the file and restart MiniMax Code; the default configuration will be regenerated.`;
+}
+
+function missingBuiltinConfigMessage(facts: BuiltinConfigMessageFacts, chinese: boolean): string {
+  const { displayName, filePath, reason } = facts;
+  return chinese
+    ? `内置 Agent「${displayName}」的配置文件缺失，自动重新生成也失败了，暂时无法回复。请复制下面这段内容，切换到其他 Agent 新建对话发送，让它帮你修复：\n\n` +
+        `请修复 MiniMax Code 内置 Agent 的配置文件 \`${filePath}\`：文件不存在，自动重新生成失败，错误：\`${reason}\`。请检查这个文件所在目录是否存在且可写，修好后重启 MiniMax Code，系统会按默认配置重新生成。`
+    : `The configuration file of the built-in Agent "${displayName}" is missing and could not be regenerated, so it cannot reply right now. Copy the text below, switch to another Agent, and send it in a new conversation so that Agent can fix the file:\n\n` +
+        `Please fix the MiniMax Code built-in Agent configuration file \`${filePath}\`: the file does not exist and regenerating it failed with \`${reason}\`. Check that its directory exists and is writable, then restart MiniMax Code; the default configuration will be regenerated.`;
+}
+
+function builtinAgentDir(repository: AgentStorePort, name: string): string {
+  return join(dirname(repository.getAgentDir(name)), '.builtin', name);
+}
+
+async function builtinDisplayName(catalog: BuiltinAgentCatalog, name: string): Promise<string> {
+  try {
+    return (await catalog.readDefinition(name)).identity.displayName?.trim() || name;
+  } catch {
+    // The repair instruction must still reach the user if the roster is unreadable.
+    return name;
+  }
+}
+
+/** One line so the reason stays inside the copyable inline-code span. */
+function builtinConfigFailureReason(error: unknown, chinese: boolean): string {
+  if (error instanceof AgentConfigError && error.code === 'AGENT_CONFIG_NOT_FOUND') {
+    return chinese ? '文件不存在' : 'file not found';
+  }
+  let detail = error instanceof Error ? error.message : String(error);
+  if (error instanceof AgentConfigError) detail = `${error.field}: ${error.message}`;
+  return detail.replace(/[\s`]+/gu, ' ').trim();
 }
 
 async function renderCustomProfile(
   dependencies: AgentProfileRendererDependencies,
   context: AgentProfileRenderContext,
 ): Promise<AgentExecutionProfile> {
-  const renderInput = withPromptReadContext(
+  const baseRenderInput = withPromptReadContext(
     toBuiltinRenderInput(context, resolveLocale),
     context.input,
   );
+  const renderInput = await withPtcRender(dependencies.catalog, context.input, baseRenderInput);
   const [canonical, surfacePrompt, sharedBasePrompt] = await Promise.all([
     readCanonicalAgentConfig(dependencies.repository, context.meta.name),
     dependencies.catalog.renderSurfacePrompt({
@@ -484,6 +614,7 @@ async function renderCustomProfile(
       ...(context.input.promptReadContext === undefined
         ? {}
         : { promptReadContext: context.input.promptReadContext }),
+      ...(renderInput.ptc ? { ptc: renderInput.ptc } : {}),
     }),
     dependencies.catalog.renderSharedBasePrompt(renderInput, context.executionMeta.agentRole),
   ]);
@@ -514,6 +645,27 @@ async function renderCustomProfile(
       locale: context.input.locale ?? resolveLocale(),
     },
   };
+}
+
+/**
+ * Adds the rendered PTC section when the Session runs in PTC mode, the same
+ * isPtcTurnEnabled decision the tool catalog makes from agentConfig.ptc_enabled.
+ * A render without ptcRequested (listing, Task capture) keeps the native prompt
+ * byte for byte.
+ */
+async function withPtcRender<T extends BuiltinRenderInput>(
+  catalog: BuiltinAgentCatalog,
+  request: AgentProfileRequest,
+  renderInput: T,
+): Promise<T> {
+  if (!isPtcTurnEnabled({ requested: request.ptcRequested === true })) return renderInput;
+  const ptc: BuiltinPtcRender = {
+    section: await catalog.renderPtcSection({
+      ...renderInput,
+      ptcStoreRequested: request.ptcStoreRequested === true,
+    }),
+  };
+  return { ...renderInput, ptc };
 }
 
 function withPromptReadContext(
@@ -573,10 +725,9 @@ function toConfigSelection(config: CanonicalAgentConfig): AgentConfigurationSele
     ...(config.tools === undefined ? {} : { tools: config.tools }),
     ...(config.disallowedTools === undefined ? {} : { disallowedTools: config.disallowedTools }),
     ...(config.mcpServers === undefined ? {} : { mcpServers: config.mcpServers }),
+    // Preloaded on the first Turn only. `x-mavis.extensionSkills` is still
+    // parsed and kept in the file but no longer selects Skills.
     ...(config.skills === undefined ? {} : { skills: config.skills }),
-    ...(config.xMavis?.extensionSkills === undefined
-      ? {}
-      : { extensionSkills: config.xMavis.extensionSkills }),
   };
 }
 
@@ -600,19 +751,48 @@ function frozenConfigSelection(
       { field: 'definition.capabilities', reason: 'must be an object' },
     );
   }
+  const current = capabilities.selectorVersion === FROZEN_SELECTOR_VERSION;
   return {
     ...copyFrozenSelector(capabilities, 'tools'),
     ...copyFrozenSelector(capabilities, 'disallowedTools'),
-    ...copyFrozenSelector(capabilities, 'mcpServers'),
-    ...copyFrozenSelector(capabilities, 'skills'),
-    ...copyFrozenSelector(capabilities, 'extensionSkills'),
+    ...frozenMcpServers(copyFrozenSelector(capabilities, 'mcpServers').mcpServers, current),
+    // Frozen `skills` / `extensionSkills` record the Skills ready at capture,
+    // not a preload list, so reading them back would preload every Skill. Only
+    // `preloadSkills` is; a snapshot without it preloads none.
+    ...frozenPreloadSkills(copyFrozenSelector(capabilities, 'preloadSkills').preloadSkills),
+    frozenSelectorVersion: current ? FROZEN_SELECTOR_VERSION : 'legacy',
   };
 }
 
-function copyFrozenSelector(
+function frozenPreloadSkills(
+  value: readonly string[] | undefined,
+): Pick<AgentConfigurationSelection, 'skills'> {
+  return value === undefined ? {} : { skills: value };
+}
+
+/**
+ * Turns a frozen `mcpServers` back into an Agent selector. A version 2
+ * snapshot stores the Agent's own selector in a field releases up to v3.1.4
+ * require, so `[]` means unrestricted and `[":none"]` means no MCP. An older
+ * snapshot stored the servers ready at capture: it is used as written, so
+ * `[]` still means no MCP. See README "Desktop Local Agent 定义".
+ */
+function frozenMcpServers(
+  value: readonly string[] | undefined,
+  current: boolean,
+): Pick<AgentConfigurationSelection, 'mcpServers'> {
+  if (value === undefined) return {};
+  if (!current) return { mcpServers: value };
+  if (value.includes(FROZEN_MCP_SERVERS_NONE)) return { mcpServers: [] };
+  return value.length === 0 ? {} : { mcpServers: value };
+}
+
+function copyFrozenSelector<
+  K extends Exclude<keyof FrozenAgentExecutionDefinition['capabilities'], 'selectorVersion'>,
+>(
   capabilities: FrozenAgentExecutionDefinition['capabilities'],
-  key: keyof FrozenAgentExecutionDefinition['capabilities'],
-): Partial<AgentConfigurationSelection> {
+  key: K,
+): Partial<Record<K, readonly string[]>> {
   const value = capabilities[key];
   if (value === undefined) return {};
   if (!Array.isArray(value) || value.some((entry) => typeof entry !== 'string')) {
@@ -623,7 +803,9 @@ function copyFrozenSelector(
       { field: `definition.capabilities.${key}`, reason: 'must be a string array' },
     );
   }
-  return { [key]: [...value] };
+  const copied: Partial<Record<K, readonly string[]>> = {};
+  copied[key] = [...value];
+  return copied;
 }
 
 export function asAgentConfigServiceError(error: unknown): Error {

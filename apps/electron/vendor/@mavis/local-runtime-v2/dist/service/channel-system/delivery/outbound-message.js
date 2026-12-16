@@ -1,3 +1,4 @@
+import { rebaseMediaPath } from '../ingress/media/media-path-resolve.js';
 import { isChineseLocale, resolveLocalRuntimeLocale } from './receipt-locale.js';
 const ELECTRON_NET_FETCH_BYTESTRING_CODE = 'ELECTRON_NET_FETCH_BYTESTRING';
 const ELECTRON_NET_FETCH_BYTESTRING_MESSAGE = 'Electron network response header is not supported';
@@ -20,6 +21,10 @@ export function prepareChannelOutboundMessage(input) {
         text: executionFailureReplyText(input.error),
         ...(input.sessionId ? { sessionId: input.sessionId } : {}),
         ...(input.queueItemId ? { queueItemId: input.queueItemId } : {}),
+        // Delivery scope survives the rewrite: a wake-up reply stays a wake-up
+        // reply, so it still must not touch the originating message's card.
+        ...(input.noticeKind ? { noticeKind: input.noticeKind } : {}),
+        ...(input.replyScope ? { replyScope: input.replyScope } : {}),
     };
 }
 function executionFailureReplyText(error) {
@@ -29,5 +34,35 @@ function executionFailureReplyText(error) {
         return chinese ? unsupportedUpstreamResponseZh : unsupportedUpstreamResponseEn;
     }
     return chinese ? executionFailedZh : executionFailedEn;
+}
+/**
+ * Rebase relative media paths to `<workspace>/<path>` so IM senders don't ENOENT
+ * on bare basenames, and keep their authorized workspaces with them.
+ */
+function collectedMedia(collected, { workspaceDir, taskFileWorkspaces }) {
+    if (collected.error || !collected.media?.length)
+        return {};
+    return {
+        media: collected.media.map((ref) => rebaseMediaPath(ref, workspaceDir)),
+        ...(workspaceDir ? { workspaceDir } : {}),
+        ...(taskFileWorkspaces ? { taskFileWorkspaces } : {}),
+    };
+}
+/** The outbound message a collected turn response becomes, or nothing to send. */
+export function buildCollectedOutbound(send) {
+    const { ctx, sessionId, queueItemId, collected } = send;
+    const text = collected.error ? '' : collected.text.trim();
+    const attachments = collectedMedia(collected, send);
+    if (!text && !attachments.media && !collected.error)
+        return undefined;
+    return {
+        ctx,
+        text,
+        ...attachments,
+        sessionId,
+        queueItemId,
+        ...(collected.error ? { error: collected.error } : {}),
+        ...(send.replyScope ? { replyScope: send.replyScope } : {}),
+    };
 }
 //# sourceMappingURL=outbound-message.js.map

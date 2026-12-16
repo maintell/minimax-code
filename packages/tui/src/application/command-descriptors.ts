@@ -16,6 +16,10 @@ export const TUI_COMMAND_DESCRIPTORS = {
     name: 'model',
     description: 'Choose a model',
   },
+  advisor: {
+    name: 'advisor',
+    description: 'Choose an advisor model the agent can consult',
+  },
   status: {
     name: 'status',
     description: 'Show account and model status',
@@ -43,6 +47,10 @@ export const TUI_COMMAND_DESCRIPTORS = {
   compact: {
     name: 'compact',
     description: 'Shorten the active conversation',
+  },
+  btw: {
+    name: 'btw',
+    description: 'Ask a side question without adding to the conversation',
   },
   export: {
     name: 'export',

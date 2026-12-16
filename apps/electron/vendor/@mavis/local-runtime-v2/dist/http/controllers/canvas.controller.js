@@ -1,4 +1,4 @@
-import { CanvasServiceError, } from '../../service/canvas/index.js';
+import { CanvasServiceError, isCanvasElementType, isCanvasTextAlign, } from '../../service/canvas/index.js';
 import { CanvasControllerBase } from '../generated/canvas-controller-base.gen.js';
 import { AppError, NotImplementedError } from '../errors.js';
 export class CanvasController extends CanvasControllerBase {
@@ -40,6 +40,32 @@ export class CanvasController extends CanvasControllerBase {
                 },
             });
             return { operationId: result.operationId, document: toWireDocument(result.document) };
+        }
+        catch (error) {
+            throw mapCanvasError(error);
+        }
+    }
+    async removeCanvasImageBackground(ctx, req) {
+        return this.runImageTool(ctx, req, (service, input) => service.removeImageBackground(input));
+    }
+    async enhanceCanvasImage(ctx, req) {
+        return this.runImageTool(ctx, req, (service, input) => service.enhanceImage(input));
+    }
+    async runImageTool(ctx, req, invoke) {
+        if (!req.sessionId.trim() || !req.nodeId.trim()) {
+            throw invalidOperation('Canvas session id and node id are required');
+        }
+        try {
+            const result = await invoke(this.requireService(), {
+                sessionId: req.sessionId,
+                nodeId: req.nodeId,
+                ...(ctx.signal ? { signal: ctx.signal } : {}),
+            });
+            return {
+                file: { ...result.file },
+                ...(result.width !== undefined ? { width: result.width } : {}),
+                ...(result.height !== undefined ? { height: result.height } : {}),
+            };
         }
         catch (error) {
             throw mapCanvasError(error);
@@ -96,33 +122,41 @@ function fromWireSourceTarget(id, target, kind) {
     return { id, kind, sourcePath: target.sourcePath };
 }
 function fromWireMutation(mutation) {
-    if (mutation.kind === 'add_annotation' || mutation.kind === 'update_annotation') {
-        return fromWireAnnotationMutation(mutation, mutation.kind);
-    }
     switch (mutation.kind) {
         case 'add_file':
             return fromWireAddFile(mutation);
         case 'update_layout':
-            rejectUnexpectedMutationFields(mutation, ['layout']);
-            if (mutation.layout === undefined) {
-                throw invalidOperation('update_layout requires layout');
-            }
-            return {
-                kind: 'update_layout',
-                nodeId: mutation.nodeId,
-                layout: fromWireLayout(mutation.layout),
-            };
+            return fromWireUpdateLayout(mutation);
         case 'remove_node':
             rejectUnexpectedMutationFields(mutation, []);
             return {
                 kind: 'remove_node',
                 nodeId: mutation.nodeId,
             };
+        case 'add_annotation':
+        case 'update_annotation':
+            return fromWireAnnotationMutation(mutation, mutation.kind);
         case 'remove_annotation':
             return fromWireRemoveAnnotation(mutation);
+        case 'add_element':
+        case 'update_element':
+            return fromWireElementMutation(mutation, mutation.kind);
+        case 'update_layer':
+            return fromWireUpdateLayer(mutation);
         default:
             throw invalidOperation(`Unsupported Canvas mutation: ${mutation.kind}`);
     }
+}
+function fromWireUpdateLayout(mutation) {
+    rejectUnexpectedMutationFields(mutation, ['layout']);
+    if (mutation.layout === undefined) {
+        throw invalidOperation('update_layout requires layout');
+    }
+    return {
+        kind: 'update_layout',
+        nodeId: mutation.nodeId,
+        layout: fromWireLayout(mutation.layout),
+    };
 }
 function fromWireAddFile(mutation) {
     rejectUnexpectedMutationFields(mutation, ['relativePath', 'layout', 'assetId']);
@@ -167,12 +201,70 @@ function fromWireRemoveAnnotation(mutation) {
         annotationId: mutation.annotationId,
     };
 }
+function fromWireElementMutation(mutation, kind) {
+    rejectUnexpectedMutationFields(mutation, ['element']);
+    if (mutation.element === undefined) {
+        throw invalidOperation(`${kind} requires element`);
+    }
+    return { kind, nodeId: mutation.nodeId, element: fromWireElement(mutation.element) };
+}
+function fromWireUpdateLayer(mutation) {
+    rejectUnexpectedMutationFields(mutation, ['layer']);
+    return {
+        kind: 'update_layer',
+        nodeId: mutation.nodeId,
+        ...(mutation.layer === undefined ? {} : { layer: { ...mutation.layer } }),
+    };
+}
+/** Narrows tagged values; the Canvas domain service validates payloads, bounds and hierarchy. */
+function fromWireElement(element) {
+    if (!isCanvasElementType(element.type)) {
+        throw invalidOperation(`Unsupported Canvas element type: ${element.type}`);
+    }
+    if (typeof element.layout !== 'object' || element.layout === null) {
+        throw invalidOperation('Canvas element requires layout');
+    }
+    return {
+        id: element.id,
+        type: element.type,
+        layout: fromWireLayout(element.layout),
+        ...(element.layer ? { layer: { ...element.layer } } : {}),
+        ...(element.text ? { text: fromWireText(element.text) } : {}),
+        ...(element.shape ? { shape: { ...element.shape } } : {}),
+        ...(element.line ? { line: copyLine(element.line) } : {}),
+        ...(element.pen ? { pen: fromWirePen(element.pen) } : {}),
+        ...(element.frame ? { frame: { ...element.frame } } : {}),
+    };
+}
+function fromWireText(text) {
+    const { align, ...style } = text;
+    if (align === undefined)
+        return style;
+    if (!isCanvasTextAlign(align)) {
+        throw invalidOperation(`Unsupported Canvas text align: ${align}`);
+    }
+    return { ...style, align };
+}
+function fromWirePen(pen) {
+    if (!Array.isArray(pen.points))
+        throw invalidOperation('Canvas pen requires points');
+    return copyPen(pen);
+}
+/** Line and pen payloads share one shape on the wire and in the domain. */
+function copyLine(line) {
+    return { ...line, start: { ...line.start }, end: { ...line.end } };
+}
+function copyPen(pen) {
+    return { ...pen, points: pen.points.map((point) => ({ ...point })) };
+}
 const CANVAS_MUTATION_OPTIONAL_FIELDS = [
     'relativePath',
     'layout',
     'annotation',
     'annotationId',
     'assetId',
+    'element',
+    'layer',
 ];
 function rejectUnexpectedMutationFields(mutation, allowedFields) {
     for (const field of CANVAS_MUTATION_OPTIONAL_FIELDS) {
@@ -209,22 +301,40 @@ function toWireDocument(document) {
         canvasId: document.canvasId,
         sessionId: document.sessionId,
         changeSeq: document.changeSeq,
-        nodes: document.nodes.map((node) => ({
-            id: node.id,
-            type: node.type,
-            relativePath: node.file.relativePath,
-            ...(node.file.assetId ? { assetId: node.file.assetId } : {}),
-            ...(node.file.fileName ? { fileName: node.file.fileName } : {}),
-            ...(node.file.mimeType ? { mimeType: node.file.mimeType } : {}),
-            ...(node.file.sizeBytes !== undefined ? { sizeBytes: node.file.sizeBytes } : {}),
-            ...(node.file.sha256 ? { sha256: node.file.sha256 } : {}),
-            layout: { ...node.layout },
-            annotations: node.annotations.map((annotation) => ({
-                ...annotation,
-                normalizedRect: { ...annotation.normalizedRect },
-            })),
-        })),
+        nodes: document.nodes.map(toWireNode),
+        elements: document.elements.map(toWireElement),
         updatedAtMs: document.updatedAtMs,
+    };
+}
+function toWireNode(node) {
+    return {
+        id: node.id,
+        type: node.type,
+        relativePath: node.file.relativePath,
+        ...(node.file.assetId ? { assetId: node.file.assetId } : {}),
+        ...(node.file.fileName ? { fileName: node.file.fileName } : {}),
+        ...(node.file.mimeType ? { mimeType: node.file.mimeType } : {}),
+        ...(node.file.sizeBytes !== undefined ? { sizeBytes: node.file.sizeBytes } : {}),
+        ...(node.file.sha256 ? { sha256: node.file.sha256 } : {}),
+        layout: { ...node.layout },
+        annotations: node.annotations.map((annotation) => ({
+            ...annotation,
+            normalizedRect: { ...annotation.normalizedRect },
+        })),
+        ...(node.layer ? { layer: { ...node.layer } } : {}),
+    };
+}
+function toWireElement(element) {
+    return {
+        id: element.id,
+        type: element.type,
+        layout: { ...element.layout },
+        ...(element.layer ? { layer: { ...element.layer } } : {}),
+        ...(element.text ? { text: { ...element.text } } : {}),
+        ...(element.shape ? { shape: { ...element.shape } } : {}),
+        ...(element.line ? { line: copyLine(element.line) } : {}),
+        ...(element.pen ? { pen: copyPen(element.pen) } : {}),
+        ...(element.frame ? { frame: { ...element.frame } } : {}),
     };
 }
 function requireSchemaVersion(value) {
@@ -251,5 +361,12 @@ const CANVAS_ERROR_STATUSES = {
     NODE_NOT_FOUND: 404,
     OPERATION_ID_REUSED: 409,
     PERSISTENCE_FAILED: 500,
+    UNSUPPORTED_MEDIA: 400,
+    AUTH_REQUIRED: 401,
+    // The account is on hold: the server-side image tools are unavailable. 400 matches the
+    // plugin, handoff and permission-mode exits so a client can key off the status alone.
+    ACCOUNT_ON_HOLD: 400,
+    PAYMENT_REQUIRED: 402,
+    UPSTREAM_FAILED: 502,
 };
 //# sourceMappingURL=canvas.controller.js.map

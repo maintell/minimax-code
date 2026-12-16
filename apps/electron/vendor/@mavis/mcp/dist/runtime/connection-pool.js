@@ -26,12 +26,36 @@
 import { homedir } from 'node:os';
 import { pathToFileURL } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { ListRootsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
+import { ErrorCode, ListRootsRequestSchema, McpError } from '@modelcontextprotocol/sdk/types.js';
+import { findMcpAuthRequiredError } from './auth.js';
 import { createTransport } from './transport/factory.js';
+import { StandaloneSseOriginLimiter } from './transport/standalone-sse-limiter.js';
 import { MCP_DEFAULTS, NOOP_MCP_RUNTIME_LOGGER, } from './types.js';
 const DEFAULT_IDLE_TIMEOUT_MS = 15 * 60_000;
 const IDLE_CHECK_INTERVAL_MS = 60_000;
 const STDERR_BUFFER_SAFETY_VALVE = 64 * 1024;
+/**
+ * The call provably never reached the server (aborted before or while waiting for a permit).
+ * Callers decide "safe to retry" with `instanceof`, never by matching the message.
+ */
+export class McpToolCallNotDispatchedError extends Error {
+    constructor(serverName, toolName) {
+        super(`MCP tool call aborted before dispatch: ${serverName}/${toolName}`);
+        this.name = 'McpToolCallNotDispatchedError';
+    }
+}
+/**
+ * The call was dispatched and the server did not answer within its timeout (the pool's own bound
+ * or the SDK request timeout), while the caller's signal was not aborted. The tool may have run.
+ */
+export class McpToolCallTimeoutError extends Error {
+    timeoutMs;
+    constructor(serverName, toolName, timeoutMs, options) {
+        super(`MCP tool call failed: MCP tool call "${toolName}" on "${serverName}" timed out after ${timeoutMs}ms`, options);
+        this.timeoutMs = timeoutMs;
+        this.name = 'McpToolCallTimeoutError';
+    }
+}
 class Semaphore {
     max;
     // Each waiter holds its own resolve/reject pair so `acquire(signal)` can
@@ -124,6 +148,7 @@ export class McpConnectionPool {
     stderrObservers = new Set();
     idleTimeoutMs;
     maxConcurrency;
+    standaloneSseLimiter;
     logger;
     fetchImpl;
     metrics;
@@ -131,6 +156,10 @@ export class McpConnectionPool {
         this.lookup = lookup;
         this.idleTimeoutMs = options.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
         this.maxConcurrency = options.maxConcurrency ?? MCP_DEFAULTS.maxConcurrency;
+        this.standaloneSseLimiter =
+            options.maxStandaloneSsePerOrigin !== undefined
+                ? new StandaloneSseOriginLimiter(options.maxStandaloneSsePerOrigin)
+                : undefined;
         this.logger = options.logger ?? NOOP_MCP_RUNTIME_LOGGER;
         this.fetchImpl = options.fetchImpl;
         this.metrics = options.metrics;
@@ -159,11 +188,12 @@ export class McpConnectionPool {
         catch {
             throw new Error(`MCP list tools aborted before dispatch: ${serverName}`);
         }
+        let conn;
         try {
             if (options?.signal?.aborted) {
                 throw new Error(`MCP list tools aborted before dispatch: ${serverName}`);
             }
-            const conn = await this.ensureConnection(serverName, connectionKey, tokenOverrides, options);
+            conn = await this.ensureConnection(serverName, connectionKey, tokenOverrides, options);
             if (conn.tools) {
                 conn.lastUsed = Date.now();
                 return conn.tools;
@@ -172,20 +202,25 @@ export class McpConnectionPool {
             return await this.fetchAndCacheTools(conn, { ...options, timeout: timeoutMs });
         }
         finally {
-            sem.release();
+            if (conn)
+                conn.lastUsed = Date.now();
+            this.releaseSemaphore(connectionKey, sem);
         }
     }
     async refreshTools(serverName, tokenOverrides) {
         const connectionKey = this.resolveConnectionKey(serverName, tokenOverrides);
         const sem = this.getSemaphore(connectionKey);
         await sem.acquire();
+        let conn;
         try {
-            const conn = await this.ensureConnection(serverName, connectionKey, tokenOverrides);
+            conn = await this.ensureConnection(serverName, connectionKey, tokenOverrides);
             conn.tools = null;
             return await this.fetchAndCacheTools(conn);
         }
         finally {
-            sem.release();
+            if (conn)
+                conn.lastUsed = Date.now();
+            this.releaseSemaphore(connectionKey, sem);
         }
     }
     async callTool(serverName, toolName, args, tokenOverrides, options) {
@@ -196,7 +231,7 @@ export class McpConnectionPool {
         // would otherwise sit until an in-flight callTool releases it — turning an
         // "immediate cancel" into "wait for the head of the queue to finish".
         if (options?.signal?.aborted) {
-            throw new Error(`MCP tool call aborted before dispatch: ${serverName}/${toolName}`);
+            throw new McpToolCallNotDispatchedError(serverName, toolName);
         }
         // Abortable acquire: while queued behind an in-flight long-running call
         // (e.g. `image_synthesize`), an abort on `options.signal` splices this
@@ -212,7 +247,7 @@ export class McpConnectionPool {
             // Normalise to the same wire-shape as the other pre-dispatch aborts so
             // callers see a consistent "aborted before dispatch" surface regardless
             // of whether the abort landed on the pre-check or on the queue splice.
-            throw new Error(`MCP tool call aborted before dispatch: ${serverName}/${toolName}`);
+            throw new McpToolCallNotDispatchedError(serverName, toolName);
         }
         // Metrics cover DISPATCHED calls only (permit acquired): the pre-acquire
         // abort short-circuits above never reached a connection and are pure
@@ -221,11 +256,12 @@ export class McpConnectionPool {
         // histogram stays a clean "MCP tool latency" series instead of mixing in
         // instant aborts and connect failures.
         const startMs = Date.now();
+        let conn;
         try {
             if (options?.signal?.aborted) {
-                throw new Error(`MCP tool call aborted before dispatch: ${serverName}/${toolName}`);
+                throw new McpToolCallNotDispatchedError(serverName, toolName);
             }
-            const conn = await this.ensureConnection(serverName, connectionKey, tokenOverrides);
+            conn = await this.ensureConnection(serverName, connectionKey, tokenOverrides);
             conn.lastUsed = Date.now();
             if (!conn.client) {
                 throw new Error(`MCP client not available for "${serverName}"`);
@@ -238,7 +274,11 @@ export class McpConnectionPool {
                 // turn stops waiting on the remote MCP server instantly instead of
                 // ticking down the pool timeout. `timeout` is still honoured as a
                 // belt-and-suspenders bound.
-                const result = await withTimeout(conn.client.callTool({ name: toolName, arguments: args }, undefined, {
+                const result = await withTimeout(conn.client.callTool({
+                    name: toolName,
+                    arguments: args,
+                    ...(options?.meta ? { _meta: options.meta } : {}),
+                }, undefined, {
                     timeout: timeoutMs,
                     ...(options?.signal ? { signal: options.signal } : {}),
                 }), timeoutMs, `MCP tool call "${toolName}" on "${serverName}" timed out after ${timeoutMs}ms`);
@@ -257,7 +297,17 @@ export class McpConnectionPool {
                 return shaped;
             }
             catch (err) {
-                throw new Error(`MCP tool call failed: ${err instanceof Error ? err.message : String(err)}`);
+                // Authorization failures surface as-is so hosts can mark the server as needing auth.
+                const authError = conn.lastAuthFailure ?? findMcpAuthRequiredError(err);
+                if (authError)
+                    throw authError;
+                // Keep the SDK error as `cause`: its JSON-RPC `code`/`data` (McpError)
+                // or connection `code` is the only machine-readable reason, and
+                // programmatic callers hand it to scripts as a raw error.
+                if (!options?.signal?.aborted && isToolCallTimeout(err)) {
+                    throw new McpToolCallTimeoutError(serverName, toolName, timeoutMs, { cause: err });
+                }
+                throw new Error(`MCP tool call failed: ${err instanceof Error ? err.message : String(err)}`, { cause: err });
             }
         }
         catch (err) {
@@ -267,7 +317,9 @@ export class McpConnectionPool {
             throw err;
         }
         finally {
-            sem.release();
+            if (conn)
+                conn.lastUsed = Date.now();
+            this.releaseSemaphore(connectionKey, sem);
         }
     }
     startIdleCheck() {
@@ -289,8 +341,17 @@ export class McpConnectionPool {
             ...this.connectingPromises.keys(),
         ]);
         await Promise.allSettled([...keys].map((key) => this.disconnectConnection(key)));
-        this.semaphores.clear();
-        this.connectionServerNames.clear();
+        for (const key of [...this.semaphores.keys()]) {
+            if (!this.isConnectionBusy(key)) {
+                this.semaphores.delete(key);
+                this.connectionServerNames.delete(key);
+            }
+        }
+        for (const key of [...this.connectionServerNames.keys()]) {
+            if (!this.isConnectionBusy(key)) {
+                this.connectionServerNames.delete(key);
+            }
+        }
         this.logger.info(`All MCP connections closed`, { count: keys.size });
     }
     async reconnect(serverName, tokenOverrides) {
@@ -319,9 +380,6 @@ export class McpConnectionPool {
             maxConcurrency: this.maxConcurrency,
         };
     }
-    // ---------------------------------------------------------------------------
-    // Private
-    // ---------------------------------------------------------------------------
     getSemaphore(connectionKey) {
         let sem = this.semaphores.get(connectionKey);
         if (!sem) {
@@ -329,6 +387,21 @@ export class McpConnectionPool {
             this.semaphores.set(connectionKey, sem);
         }
         return sem;
+    }
+    isConnectionBusy(connectionKey) {
+        const sem = this.semaphores.get(connectionKey);
+        return sem !== undefined && (sem.active > 0 || sem.pending > 0);
+    }
+    releaseSemaphore(connectionKey, sem) {
+        sem.release();
+        if (sem.active === 0 &&
+            sem.pending === 0 &&
+            this.semaphores.get(connectionKey) === sem &&
+            !this.connections.has(connectionKey) &&
+            !this.connectingPromises.has(connectionKey)) {
+            this.semaphores.delete(connectionKey);
+            this.connectionServerNames.delete(connectionKey);
+        }
     }
     resolveConnectionKey(serverName, tokenOverrides) {
         const requestedKey = tokenOverrides?.connectionKey;
@@ -403,7 +476,12 @@ export class McpConnectionPool {
                 // and surface that to the caller of THIS `ensureConnection` as a
                 // disconnected error rather than handing back a stale child.
                 await closeConnectionSafely(connection, this.logger, serverName);
-                throw new Error(`MCP server "${serverName}" was disconnected while connecting`);
+                throw (connection.lastAuthFailure ??
+                    new Error(`MCP server "${serverName}" was disconnected while connecting`));
+            }
+            if (connection.lastAuthFailure) {
+                await closeConnectionSafely(connection, this.logger, serverName);
+                throw connection.lastAuthFailure;
             }
             this.connections.set(connectionKey, connection);
             return connection;
@@ -459,11 +537,29 @@ export class McpConnectionPool {
         if (!server.enabled) {
             throw new Error(`MCP server "${serverName}" is disabled`);
         }
+        let connection = null;
+        let authFailure;
         const transportOverrides = { ...(tokenOverrides ?? {}) };
         delete transportOverrides.serverOverride;
         const transport = createTransport(server.transport, {
             ...transportOverrides,
+            ...(this.standaloneSseLimiter ? { standaloneSseLimiter: this.standaloneSseLimiter } : {}),
             ...(this.fetchImpl ? { fetchImpl: this.fetchImpl } : {}),
+            ...(tokenOverrides?.authorizer
+                ? {
+                    // Close only this connection: stops SSE reconnects and makes the next call
+                    // reconnect with whatever credentials are stored by then.
+                    onAuthRequired: (error) => {
+                        authFailure = error;
+                        if (!connection)
+                            return;
+                        connection.lastAuthFailure = error;
+                        if (this.connections.get(connectionKey) === connection) {
+                            void this.disconnectConnection(connectionKey);
+                        }
+                    },
+                }
+                : {}),
         });
         const client = new Client({ name: 'mavis-local-runtime-mcp', version: '1.0.0' }, { capabilities: { roots: { listChanged: false } } });
         // Respond to roots/list so MCP servers (e.g. Playwright) know the
@@ -476,7 +572,6 @@ export class McpConnectionPool {
                 },
             ],
         }));
-        let connection = null;
         const connectStartedAtMs = Date.now();
         this.logger.info(`Connecting MCP server`, {
             serverName,
@@ -488,6 +583,8 @@ export class McpConnectionPool {
             this.attachStderrLogging(serverName, transport);
             this.attachTransportLifecycleLogging(serverName, connectionKey, transport, () => connection);
             await client.connect(transport, { timeout: timeoutMs, signal });
+            if (authFailure)
+                throw authFailure;
             // Connect outcome is labeled by transport kind only — the server name
             // is user-defined (unbounded cardinality) and stays in logger fields.
             this.metrics?.incr('mcp_connect_total', {
@@ -532,6 +629,9 @@ export class McpConnectionPool {
                     error: toErrorMessage(closeError),
                 });
             }
+            const authError = authFailure ?? findMcpAuthRequiredError(error);
+            if (authError)
+                throw authError;
             throw new Error(`Failed to connect to MCP server "${serverName}": ${toErrorMessage(error)}`);
         }
     }
@@ -627,6 +727,9 @@ export class McpConnectionPool {
             return tools;
         }
         catch (error) {
+            const authError = conn.lastAuthFailure ?? findMcpAuthRequiredError(error);
+            if (authError)
+                throw authError;
             throw new Error(`MCP list tools failed: ${toErrorMessage(error)}`);
         }
     }
@@ -679,8 +782,13 @@ export class McpConnectionPool {
         }
     }
     cleanupDisconnectedBookkeeping(connectionKey, options = {}) {
-        this.connectionServerNames.delete(connectionKey);
-        this.semaphores.delete(connectionKey);
+        // Keep the semaphore mapped until every in-flight and queued permit drains,
+        // otherwise callers arriving right after a disconnect create a parallel
+        // semaphore and exceed `maxConcurrency` against the reconnected server.
+        if (!this.isConnectionBusy(connectionKey)) {
+            this.connectionServerNames.delete(connectionKey);
+            this.semaphores.delete(connectionKey);
+        }
         if (!options.keepGeneration) {
             this.connectGenerations.delete(connectionKey);
         }
@@ -689,7 +797,9 @@ export class McpConnectionPool {
     cleanupIdleConnections() {
         const now = Date.now();
         const idleKeys = [...this.connections.entries()]
-            .filter(([key, conn]) => !this.connectingPromises.has(key) && now - conn.lastUsed >= this.idleTimeoutMs)
+            .filter(([key, conn]) => !this.connectingPromises.has(key) &&
+            !this.isConnectionBusy(key) &&
+            now - conn.lastUsed >= this.idleTimeoutMs)
             .map(([key]) => key);
         if (idleKeys.length === 0) {
             this.stopIdleCheckIfUnused();
@@ -713,9 +823,6 @@ export class McpConnectionPool {
         this.idleCheckTimer = null;
     }
 }
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
 function isRecord(value) {
     return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -750,12 +857,19 @@ async function closeConnectionSafely(connection, logger, serverName) {
         });
     }
 }
+/** Raised by `withTimeout` when the pool's own bound fires. */
+class PoolTimeoutError extends Error {
+}
+function isToolCallTimeout(error) {
+    return (error instanceof PoolTimeoutError ||
+        (error instanceof McpError && error.code === ErrorCode.RequestTimeout));
+}
 function withTimeout(promise, ms, message) {
     if (ms <= 0 || !Number.isFinite(ms))
         return promise;
     return new Promise((resolve, reject) => {
         const timer = setTimeout(() => {
-            reject(new Error(message));
+            reject(new PoolTimeoutError(message));
         }, ms);
         promise.then((value) => {
             clearTimeout(timer);

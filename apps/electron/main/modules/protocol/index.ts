@@ -6,13 +6,13 @@
  * 类似于 electron-serve 库的实现
  *
  * 热更新支持：
- * - 优先从热更新缓存目录加载资源
- * - 如果热更新资源不存在，回退到打包时的资源
+ * - 静态资源只从启动时决定的渲染根目录读取（安装包 out/ 或某个完整的热更新版本目录），
+ *   进程生命周期内不变，不做逐文件回退。
  */
 import * as path from "path";
 import * as fs from "fs";
 import { protocol, app, session, net } from "electron";
-import { getHotUpdateResourceDir, isHotUpdateEnabled } from "../hotUpdate";
+import { getHotUpdateBootRenderer } from "../hotUpdate";
 import { handleLocalRuntimeRequest } from "../local-runtime";
 import { createDocumentPreviewArtifactRequestGuard, createDocumentPreviewProtocolHandler } from "../document-preview/artifact-protocol";
 import { sharedDocumentPreviewArtifactStore } from "../document-preview/artifact-store";
@@ -21,8 +21,11 @@ import * as logger_1 from "../../utils/logger";
 import { PREVIEW_ARTIFACT_PROTOCOL_NAME_V1 } from "@mavis/shared/document-preview";
 import { createPptxCoreRuntimeProtocolHandler } from "../document-preview/pptx-core/runtime-protocol";
 import { DOMAIN_URL } from "../../config/constants";
+import { routeProjectRuntimeMediaRequest } from "./project-runtime-media";
 import { isDeveloperBuildEligible } from "../../config/developer-build-policy";
 import { isDev, isTest, isStaging, isInternalBuild, isInsideBuild } from "../../config/env";
+import { PLUGIN_APPEARANCE_PROTOCOL } from "../plugin-appearance/protocol";
+import { HTML_THUMBNAIL_PROTOCOL } from "../html-thumbnail/protocol";
 /**
  * 注册自定义协议 scheme
  * 必须在 app ready 之前调用
@@ -56,6 +59,28 @@ export function registerProtocolScheme() {
                 secure: true,
                 supportFetchAPI: true,
                 corsEnabled: false,
+                stream: true,
+            },
+        },
+        {
+            // Read-only plugin appearance cache (fonts for product windows, page slots).
+            scheme: PLUGIN_APPEARANCE_PROTOCOL,
+            privileges: {
+                standard: true,
+                secure: true,
+                supportFetchAPI: true,
+                corsEnabled: true,
+                stream: true,
+            },
+        },
+        {
+            // Isolated offscreen HTML thumbnail rendering partition only.
+            scheme: HTML_THUMBNAIL_PROTOCOL,
+            privileges: {
+                standard: true,
+                secure: true,
+                supportFetchAPI: true,
+                corsEnabled: true,
                 stream: true,
             },
         },
@@ -107,13 +132,14 @@ export function createDocumentPreviewGuardHitReporter(enqueue = enqueueElectronO
 }
 function defaultDocumentPreviewProtocolOptions() {
     const appPath = app.getAppPath();
-    const hotUpdatePath = getHotUpdateResourceDir();
+    const rendererRoot = getHotUpdateBootRenderer().root;
+    const bundledOutPath = path.join(appPath, 'out');
     return {
         store: sharedDocumentPreviewArtifactStore,
         pdfRoots: [
-            path.join(appPath, 'out', 'pdf'),
+            path.join(rendererRoot, 'pdf'),
+            ...(rendererRoot === bundledOutPath ? [] : [path.join(bundledOutPath, 'pdf')]),
             path.join(appPath, 'public', 'pdf'),
-            path.join(hotUpdatePath, 'pdf'),
         ],
         logger: (0, logger_1.getCategoryLogger)('document-preview'),
     };
@@ -140,32 +166,27 @@ export function setupDocumentPreviewProtocolHandler(options = defaultDocumentPre
  * @returns 解析后的文件路径
  */
 function resolveFilePath(basePaths, urlPath) {
-    // 遍历所有基础路径，找到第一个存在的文件
     for (const basePath of basePaths) {
         const filePath = path.join(basePath, urlPath);
         // 防止路径穿越：resolved 路径必须在 basePath 内
         if (!filePath.startsWith(basePath))
             continue;
-        // 如果有扩展名，检查文件是否存在
         if (path.extname(filePath)) {
             if (fs.existsSync(filePath)) {
                 return filePath;
             }
             continue;
         }
-        // 检查是否是目录，加载 index.html
         if (fs.existsSync(filePath) && fs.statSync(filePath).isDirectory()) {
             const indexPath = path.join(filePath, 'index.html');
             if (fs.existsSync(indexPath)) {
                 return indexPath;
             }
         }
-        // 尝试 .html 扩展名
         const htmlPath = filePath + '.html';
         if (fs.existsSync(htmlPath)) {
             return htmlPath;
         }
-        // 尝试目录下的 index.html
         const indexPath = path.join(filePath, 'index.html');
         if (fs.existsSync(indexPath)) {
             return indexPath;
@@ -177,7 +198,6 @@ function resolveFilePath(basePaths, urlPath) {
     if (path.extname(filePath)) {
         return filePath;
     }
-    // 默认返回 index.html
     return path.join(primaryPath, urlPath, 'index.html');
 }
 // ─── Upstream connection tracking ──────────────────────────────────────────
@@ -298,24 +318,29 @@ function shouldMaterializeResponse(method, urlPath, response) {
 }
 /**
  * 设置自定义协议处理器
- * 支持热更新：优先从热更新缓存目录加载，回退到打包资源
+ * 静态资源根目录在启动时确定（内置 out/ 或热更新版本目录），进程内固定
  */
 export function setupProtocolHandler(options = {}) {
-    // 打包时的资源目录
-    const bundledOutPath = path.join(app.getAppPath(), 'out');
-    // 热更新资源目录
-    const hotUpdatePath = getHotUpdateResourceDir();
+    const bootRenderer = getHotUpdateBootRenderer();
+    const rendererRoot = bootRenderer.root;
     const pptxCoreRuntimeRoot = app.isPackaged
         ? path.join(process.resourcesPath, 'resources', 'pptx-core')
         : (process.env.MAVIS_PPTX_CORE_RUNTIME_ROOT ??
             path.resolve(app.getAppPath(), '..', '..', 'packages', 'pptx-core', 'wasm-dist'));
+    // Packaged Electron apps keep the short `r/` physical layout for the
+    // PPTX core runtime (Windows MAX_PATH budget); unpackaged dev / hot-update
+    // runs read the historical `wasm-dist/<hash>/...` tree. The layout is
+    // chosen once at startup and is never probed per request. A missing
+    // `runtime.json` only downgrades the response to 503, never the layout.
+    const pptxCoreLayout = app.isPackaged ? 'packaged' : 'dev';
     const handlePptxCoreRuntime = createPptxCoreRuntimeProtocolHandler({
         runtimeRoot: fs.existsSync(path.join(pptxCoreRuntimeRoot, 'runtime.json'))
             ? pptxCoreRuntimeRoot
             : null,
+        layout: pptxCoreLayout,
     });
-    logger_1.default.info(`[Protocol] Bundled resources path: ${bundledOutPath}`);
-    logger_1.default.info(`[Protocol] Hot update resources path: ${hotUpdatePath}`);
+    logger_1.default.info(`[Protocol] Renderer root: ${rendererRoot} (source=${bootRenderer.source}, ` +
+        `version=${bootRenderer.version ?? 'bundled'})`);
     protocol.handle('app', async (request) => {
         const url = new URL(request.url);
         let urlPath = decodeURIComponent(url.pathname);
@@ -387,7 +412,8 @@ export function setupProtocolHandler(options = {}) {
                     signal: combinedSignal,
                     duplex: 'half',
                 });
-                const response = await handleLocalRuntimeRequest(localRequest);
+                const response = (await routeProjectRuntimeMediaRequest(localRequest)) ??
+                    (await handleLocalRuntimeRequest(localRequest));
                 if (isStreaming && response.body) {
                     combinedSignal.addEventListener('abort', () => {
                         response.body?.cancel().catch(() => { });
@@ -431,29 +457,11 @@ export function setupProtocolHandler(options = {}) {
                 });
             }
         }
-        // ── Static files: serve from hot-update or bundled out/ ──
-        // 处理根路径
+        // ── Static files: serve from the boot renderer root ──
         if (urlPath === '/' || urlPath === '') {
             urlPath = '/index.html';
         }
-        // 构建资源路径优先级列表
-        // 如果热更新启用且热更新目录存在，优先使用热更新资源
-        const basePaths = [];
-        if (isHotUpdateEnabled() && fs.existsSync(hotUpdatePath)) {
-            basePaths.push(hotUpdatePath);
-            // 打包资源作为回退
-            basePaths.push(bundledOutPath);
-        }
-        else {
-            // 只使用打包资源
-            basePaths.push(bundledOutPath);
-        }
-        const filePath = resolveFilePath(basePaths, urlPath);
-        // 记录资源加载来源（仅在开发调试时有用）
-        const isFromHotUpdate = filePath.startsWith(hotUpdatePath);
-        if (isFromHotUpdate) {
-            logger_1.default.debug(`[Protocol] Loading from hot update: ${urlPath}`);
-        }
+        const filePath = resolveFilePath([rendererRoot], urlPath);
         const response = await net.fetch('file://' + filePath);
         // Only packaged public fonts are readable from the opaque Word iframe.
         // Do not extend CORS access to app pages, local runtime or cloud API routes.
@@ -469,20 +477,6 @@ export function setupProtocolHandler(options = {}) {
         }
         return response;
     });
-}
-/**
- * 获取当前资源加载路径信息
- * 用于调试和状态显示
- */
-export function getResourcePaths() {
-    const bundledPath = path.join(app.getAppPath(), 'out');
-    const hotUpdatePath = getHotUpdateResourceDir();
-    const isHotUpdateActive = isHotUpdateEnabled() &&
-        fs.existsSync(hotUpdatePath) &&
-        fs.existsSync(path.join(hotUpdatePath, 'index.html'));
-    return {
-        bundledPath,
-        hotUpdatePath,
-        activeSource: isHotUpdateActive ? 'hot-update' : 'bundled',
-    };
+    // The plugin appearance scheme is handled by setupPluginAppearanceIPC, which also runs in
+    // development where this app:// setup is skipped.
 }

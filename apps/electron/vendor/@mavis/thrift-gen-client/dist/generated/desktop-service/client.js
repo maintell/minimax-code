@@ -5,6 +5,120 @@ import { invokeHttpSse, } from '../../runtime/sse.js';
 import { DESKTOP_SERVICE_ROUTES, DESKTOP_SERVICE_SSE_CONTRACTS } from './routes.js';
 export function createDesktopServiceClient(options) {
     return {
+        listBackgroundTasks(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.listBackgroundTasks, req, callOptions);
+        },
+        getBackgroundTask(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.getBackgroundTask, req, callOptions);
+        },
+        readBackgroundTaskOutput(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.readBackgroundTaskOutput, req, callOptions);
+        },
+        stopBackgroundTask(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.stopBackgroundTask, req, callOptions);
+        },
+        deleteBackgroundTask(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.deleteBackgroundTask, req, callOptions);
+        },
+        listModelAccess(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.listModelAccess, req, callOptions);
+        },
+        previewModelAccessPackage(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.previewModelAccessPackage, req, callOptions);
+        },
+        importModelAccessPackage(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.importModelAccessPackage, req, callOptions);
+        },
+        enableModelAccessPackage(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.enableModelAccessPackage, req, callOptions);
+        },
+        disableModelAccessPackage(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.disableModelAccessPackage, req, callOptions);
+        },
+        rollbackModelAccessPackage(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.rollbackModelAccessPackage, req, callOptions);
+        },
+        uninstallModelAccessPackage(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.uninstallModelAccessPackage, req, callOptions);
+        },
+        startModelAccessDevSession(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.startModelAccessDevSession, req, callOptions);
+        },
+        approveModelAccessDevRequest(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.approveModelAccessDevRequest, req, callOptions);
+        },
+        dismissModelAccessDevRequest(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.dismissModelAccessDevRequest, req, callOptions);
+        },
+        reloadModelAccessDevSession(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.reloadModelAccessDevSession, req, callOptions);
+        },
+        stopModelAccessDevSession(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.stopModelAccessDevSession, req, callOptions);
+        },
+        promoteModelAccessDevSession(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.promoteModelAccessDevSession, req, callOptions);
+        },
+        getModelAccessExtensionStatus(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.getModelAccessExtensionStatus, req, callOptions);
+        },
+        exportModelAccessPackage(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.exportModelAccessPackage, req, callOptions);
+        },
+        setModelAccessGlobal(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.setModelAccessGlobal, req, callOptions);
+        },
+        setModelAccessTarget(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.setModelAccessTarget, req, callOptions);
+        },
+        syncModelAccessDelivery(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.syncModelAccessDelivery, req, callOptions);
+        },
+        setModelAccessDeliveryOptIn(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.setModelAccessDeliveryOptIn, req, callOptions);
+        },
+        beginModelAccessLogin(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.beginModelAccessLogin, req, callOptions);
+        },
+        getModelAccessLoginStatus(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.getModelAccessLoginStatus, req, callOptions);
+        },
+        submitModelAccessLogin(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.submitModelAccessLogin, req, callOptions);
+        },
+        cancelModelAccessLogin(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.cancelModelAccessLogin, req, callOptions);
+        },
+        discoverModelAccessBorrow(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.discoverModelAccessBorrow, req, callOptions);
+        },
+        useModelAccessBorrow(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.useModelAccessBorrow, req, callOptions);
+        },
+        scanModelAccessApi(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.scanModelAccessApi, req, callOptions);
+        },
+        listModelAccessApiCandidates(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.listModelAccessApiCandidates, req, callOptions);
+        },
+        importModelAccessApi(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.importModelAccessApi, req, callOptions);
+        },
+        queryModelAccessUsage(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.queryModelAccessUsage, req, callOptions);
+        },
+        enableModelAccessPublicProvider(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.enableModelAccessPublicProvider, req, callOptions);
+        },
+        disableModelAccessPublicProvider(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.disableModelAccessPublicProvider, req, callOptions);
+        },
+        getModelAccessFailover(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.getModelAccessFailover, req, callOptions);
+        },
+        setModelAccessFailover(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.setModelAccessFailover, req, callOptions);
+        },
         ping(req, callOptions) {
             return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.ping, req, callOptions);
         },
@@ -53,6 +167,12 @@ export function createDesktopServiceClient(options) {
         applyCanvasOperation(req, callOptions) {
             return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.applyCanvasOperation, req, callOptions);
         },
+        removeCanvasImageBackground(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.removeCanvasImageBackground, req, callOptions);
+        },
+        enhanceCanvasImage(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.enhanceCanvasImage, req, callOptions);
+        },
         listMarketplacePlugins(req, callOptions) {
             return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.listMarketplacePlugins, req, callOptions);
         },
@@ -86,6 +206,72 @@ export function createDesktopServiceClient(options) {
         importGithubPlugin(req, callOptions) {
             return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.importGithubPlugin, req, callOptions);
         },
+        updatePlugin(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.updatePlugin, req, callOptions);
+        },
+        listPluginMarketplaces(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.listPluginMarketplaces, req, callOptions);
+        },
+        addPluginMarketplace(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.addPluginMarketplace, req, callOptions);
+        },
+        refreshPluginMarketplaces(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.refreshPluginMarketplaces, req, callOptions);
+        },
+        setPluginMarketplaceAutoUpdate(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.setPluginMarketplaceAutoUpdate, req, callOptions);
+        },
+        removePluginMarketplace(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.removePluginMarketplace, req, callOptions);
+        },
+        listExtensionEntries(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.listExtensionEntries, req, callOptions);
+        },
+        renderExtension(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.renderExtension, req, callOptions);
+        },
+        pressExtension(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.pressExtension, req, callOptions);
+        },
+        inputExtension(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.inputExtension, req, callOptions);
+        },
+        selectExtension(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.selectExtension, req, callOptions);
+        },
+        ackExtensionApplied(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.ackExtensionApplied, req, callOptions);
+        },
+        reportExtensionFallback(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.reportExtensionFallback, req, callOptions);
+        },
+        answerExtensionQuery(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.answerExtensionQuery, req, callOptions);
+        },
+        closeExtensionPane(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.closeExtensionPane, req, callOptions);
+        },
+        runExtensionCommand(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.runExtensionCommand, req, callOptions);
+        },
+        packShareWork(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.packShareWork, req, callOptions);
+        },
+        publishShareWork(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.publishShareWork, req, callOptions);
+        },
+        prepareSharedInstall(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.prepareSharedInstall, req, callOptions);
+        },
+        commitSharedInstall(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.commitSharedInstall, req, callOptions);
+        },
+        discardSharedInstall(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.discardSharedInstall, req, callOptions);
+        },
+        listShareInstallations(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.listShareInstallations, req, callOptions);
+        },
         listLocalMcpServers(req, callOptions) {
             return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.listLocalMcpServers, req, callOptions);
         },
@@ -106,6 +292,45 @@ export function createDesktopServiceClient(options) {
         },
         testLocalMcpServer(req, callOptions) {
             return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.testLocalMcpServer, req, callOptions);
+        },
+        setLocalMcpServerOAuthClientSecret(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.setLocalMcpServerOAuthClientSecret, req, callOptions);
+        },
+        listLocalMcpAuthStates(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.listLocalMcpAuthStates, req, callOptions);
+        },
+        testLocalMcpAuthTarget(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.testLocalMcpAuthTarget, req, callOptions);
+        },
+        startLocalMcpAuth(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.startLocalMcpAuth, req, callOptions);
+        },
+        cancelLocalMcpAuth(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.cancelLocalMcpAuth, req, callOptions);
+        },
+        completeLocalMcpAuth(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.completeLocalMcpAuth, req, callOptions);
+        },
+        clearLocalMcpAuth(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.clearLocalMcpAuth, req, callOptions);
+        },
+        listLocalHooks(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.listLocalHooks, req, callOptions);
+        },
+        createLocalHook(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.createLocalHook, req, callOptions);
+        },
+        updateLocalHook(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.updateLocalHook, req, callOptions);
+        },
+        deleteLocalHook(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.deleteLocalHook, req, callOptions);
+        },
+        setLocalHookEnabled(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.setLocalHookEnabled, req, callOptions);
+        },
+        setLocalHookScopeEnabled(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.setLocalHookScopeEnabled, req, callOptions);
         },
         listLocalMcpRuntimeServers(req, callOptions) {
             return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.listLocalMcpRuntimeServers, req, callOptions);
@@ -148,6 +373,9 @@ export function createDesktopServiceClient(options) {
         },
         selectModel(req, callOptions) {
             return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.selectModel, req, callOptions);
+        },
+        selectAdvisorModel(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.selectAdvisorModel, req, callOptions);
         },
         listModelProviders(req, callOptions) {
             return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.listModelProviders, req, callOptions);
@@ -200,6 +428,12 @@ export function createDesktopServiceClient(options) {
         discoverUserModels(req, callOptions) {
             return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.discoverUserModels, req, callOptions);
         },
+        testUserModelApiKey(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.testUserModelApiKey, req, callOptions);
+        },
+        unrestUserModelApiKey(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.unrestUserModelApiKey, req, callOptions);
+        },
         updateMinimaxModelContext(req, callOptions) {
             return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.updateMinimaxModelContext, req, callOptions);
         },
@@ -208,6 +442,72 @@ export function createDesktopServiceClient(options) {
         },
         setMinimaxModelSource(req, callOptions) {
             return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.setMinimaxModelSource, req, callOptions);
+        },
+        ensureBunny(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.ensureBunny, req, callOptions);
+        },
+        resetBunny(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.resetBunny, req, callOptions);
+        },
+        reportBunnyViewState(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.reportBunnyViewState, req, callOptions);
+        },
+        listAgentAssignments(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.listAgentAssignments, req, callOptions);
+        },
+        setAssignmentCompletion(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.setAssignmentCompletion, req, callOptions);
+        },
+        setBunnyPermissionMode(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.setBunnyPermissionMode, req, callOptions);
+        },
+        setBunnyModelPreset(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.setBunnyModelPreset, req, callOptions);
+        },
+        setBunnyTaskModel(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.setBunnyTaskModel, req, callOptions);
+        },
+        listBunnyBackups(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.listBunnyBackups, req, callOptions);
+        },
+        restoreBunnyBackup(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.restoreBunnyBackup, req, callOptions);
+        },
+        listWorkingStateEntries(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.listWorkingStateEntries, req, callOptions);
+        },
+        addWorkingStateEntry(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.addWorkingStateEntry, req, callOptions);
+        },
+        updateWorkingStateEntry(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.updateWorkingStateEntry, req, callOptions);
+        },
+        closeWorkingStateEntry(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.closeWorkingStateEntry, req, callOptions);
+        },
+        confirmWorkingStateEntry(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.confirmWorkingStateEntry, req, callOptions);
+        },
+        listBunnyTraceEvents(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.listBunnyTraceEvents, req, callOptions);
+        },
+        listBunnyTaskTelemetry(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.listBunnyTaskTelemetry, req, callOptions);
+        },
+        ackBunnyTaskTelemetry(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.ackBunnyTaskTelemetry, req, callOptions);
+        },
+        listBunnyMessageReactions(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.listBunnyMessageReactions, req, callOptions);
+        },
+        setBunnyMessageReaction(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.setBunnyMessageReaction, req, callOptions);
+        },
+        getBunnyReadState(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.getBunnyReadState, req, callOptions);
+        },
+        saveBunnyReadState(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.saveBunnyReadState, req, callOptions);
         },
         listAgents(req, callOptions) {
             return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.listAgents, req, callOptions);
@@ -265,6 +565,12 @@ export function createDesktopServiceClient(options) {
         },
         putWorkspaceIndexingPreference(req, callOptions) {
             return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.putWorkspaceIndexingPreference, req, callOptions);
+        },
+        getComputerUseDefaultPreference(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.getComputerUseDefaultPreference, req, callOptions);
+        },
+        putComputerUseDefaultPreference(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.putComputerUseDefaultPreference, req, callOptions);
         },
         getComposerSendBehavior(req, callOptions) {
             return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.getComposerSendBehavior, req, callOptions);
@@ -329,6 +635,9 @@ export function createDesktopServiceClient(options) {
         patchGoal(req, callOptions) {
             return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.patchGoal, req, callOptions);
         },
+        dismissGoal(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.dismissGoal, req, callOptions);
+        },
         deleteGoal(req, callOptions) {
             return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.deleteGoal, req, callOptions);
         },
@@ -358,6 +667,9 @@ export function createDesktopServiceClient(options) {
         },
         bindTelegram(req, callOptions) {
             return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.bindTelegram, req, callOptions);
+        },
+        beginQQBotPairing(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.beginQQBotPairing, req, callOptions);
         },
         startWechatBind(req, callOptions) {
             return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.startWechatBind, req, callOptions);
@@ -394,6 +706,9 @@ export function createDesktopServiceClient(options) {
         },
         getLatestPlanReview(req, callOptions) {
             return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.getLatestPlanReview, req, callOptions);
+        },
+        recordPluginRecommendationDecline(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.recordPluginRecommendationDecline, req, callOptions);
         },
         getSkillEvolveUsage(req, callOptions) {
             return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.getSkillEvolveUsage, req, callOptions);
@@ -476,6 +791,9 @@ export function createDesktopServiceClient(options) {
         listProjectSessions(req, callOptions) {
             return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.listProjectSessions, req, callOptions);
         },
+        createProject(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.createProject, req, callOptions);
+        },
         updateProject(req, callOptions) {
             return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.updateProject, req, callOptions);
         },
@@ -502,6 +820,12 @@ export function createDesktopServiceClient(options) {
         },
         replaceRootSession(req, callOptions) {
             return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.replaceRootSession, req, callOptions);
+        },
+        getArtifactSpaceContext(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.getArtifactSpaceContext, req, callOptions);
+        },
+        writeArtifactSpaceContext(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.writeArtifactSpaceContext, req, callOptions);
         },
         listSessions(req, callOptions) {
             return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.listSessions, req, callOptions);
@@ -557,6 +881,15 @@ export function createDesktopServiceClient(options) {
         compressSession(req, callOptions) {
             return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.compressSession, req, callOptions);
         },
+        createSideChat(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.createSideChat, req, callOptions);
+        },
+        createSideChatFromQueue(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.createSideChatFromQueue, req, callOptions);
+        },
+        promoteSideChat(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.promoteSideChat, req, callOptions);
+        },
         getMessages(req, callOptions) {
             return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.getMessages, req, callOptions);
         },
@@ -565,6 +898,9 @@ export function createDesktopServiceClient(options) {
         },
         getSessionSourceDetail(req, callOptions) {
             return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.getSessionSourceDetail, req, callOptions);
+        },
+        getSessionToolCallResult(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.getSessionToolCallResult, req, callOptions);
         },
         getSessionForkOptions(req, callOptions) {
             return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.getSessionForkOptions, req, callOptions);
@@ -587,11 +923,23 @@ export function createDesktopServiceClient(options) {
         inspectTurnContinuation(req, callOptions) {
             return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.inspectTurnContinuation, req, callOptions);
         },
+        getSessionActivity(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.getSessionActivity, req, callOptions);
+        },
         abortSession(req, callOptions) {
             return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.abortSession, req, callOptions);
         },
+        cancelPromptSuggestion(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.cancelPromptSuggestion, req, callOptions);
+        },
+        getPromptSuggestion(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.getPromptSuggestion, req, callOptions);
+        },
         steerSession(req, callOptions) {
             return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.steerSession, req, callOptions);
+        },
+        sendRemoteMessage(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.sendRemoteMessage, req, callOptions);
         },
         listQueueMessages(req, callOptions) {
             return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.listQueueMessages, req, callOptions);
@@ -626,8 +974,41 @@ export function createDesktopServiceClient(options) {
         reapplyTurnDiff(req, callOptions) {
             return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.reapplyTurnDiff, req, callOptions);
         },
+        listArtifacts(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.listArtifacts, req, callOptions);
+        },
+        getArtifactSpace(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.getArtifactSpace, req, callOptions);
+        },
+        linkArtifactSpaceSession(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.linkArtifactSpaceSession, req, callOptions);
+        },
+        saveArtifactSpace(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.saveArtifactSpace, req, callOptions);
+        },
+        deleteArtifactSpace(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.deleteArtifactSpace, req, callOptions);
+        },
+        importArtifact(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.importArtifact, req, callOptions);
+        },
         listSessionFiles(req, callOptions) {
             return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.listSessionFiles, req, callOptions);
+        },
+        getSessionFileSyncs(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.getSessionFileSyncs, req, callOptions);
+        },
+        recordSessionFileSync(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.recordSessionFileSync, req, callOptions);
+        },
+        querySessionFileSyncSources(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.querySessionFileSyncSources, req, callOptions);
+        },
+        invalidateSessionFileSyncSources(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.invalidateSessionFileSyncSources, req, callOptions);
+        },
+        bindSessionFileSyncOwner(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.bindSessionFileSyncOwner, req, callOptions);
         },
         deliverCron(req, callOptions) {
             return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.deliverCron, req, callOptions);
@@ -740,6 +1121,12 @@ export function createDesktopServiceClient(options) {
         discardLegacyMemoryMigration(req, callOptions) {
             return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.discardLegacyMemoryMigration, req, callOptions);
         },
+        getMemoryV2Onboarding(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.getMemoryV2Onboarding, req, callOptions);
+        },
+        completeMemoryV2Onboarding(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.completeMemoryV2Onboarding, req, callOptions);
+        },
         replyPermission(req, callOptions) {
             return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.replyPermission, req, callOptions);
         },
@@ -748,6 +1135,12 @@ export function createDesktopServiceClient(options) {
         },
         rejectQuestion(req, callOptions) {
             return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.rejectQuestion, req, callOptions);
+        },
+        getPermissionMode(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.getPermissionMode, req, callOptions);
+        },
+        setPermissionMode(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.setPermissionMode, req, callOptions);
         },
         listPendingPermissions(req, callOptions) {
             return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.listPendingPermissions, req, callOptions);
@@ -761,14 +1154,32 @@ export function createDesktopServiceClient(options) {
         listWorkspaceFileTree(req, callOptions) {
             return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.listWorkspaceFileTree, req, callOptions);
         },
+        getWorkspaceFileMetadata(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.getWorkspaceFileMetadata, req, callOptions);
+        },
         readWorkspaceFile(req, callOptions) {
             return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.readWorkspaceFile, req, callOptions);
         },
         saveWorkspaceFile(req, callOptions) {
             return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.saveWorkspaceFile, req, callOptions);
         },
+        beginWorkspaceFileUpload(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.beginWorkspaceFileUpload, req, callOptions);
+        },
+        appendWorkspaceFileUpload(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.appendWorkspaceFileUpload, req, callOptions);
+        },
+        commitWorkspaceFileUpload(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.commitWorkspaceFileUpload, req, callOptions);
+        },
+        abortWorkspaceFileUpload(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.abortWorkspaceFileUpload, req, callOptions);
+        },
         searchWorkspaceFiles(req, callOptions) {
             return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.searchWorkspaceFiles, req, callOptions);
+        },
+        stopWorkspaceFileSearch(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.stopWorkspaceFileSearch, req, callOptions);
         },
         previewWorkspaceFile(req, callOptions) {
             return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.previewWorkspaceFile, req, callOptions);
@@ -872,6 +1283,9 @@ export function createDesktopServiceClient(options) {
         removeManagedWorkspaceGitWorktreesBatch(req, callOptions) {
             return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.removeManagedWorkspaceGitWorktreesBatch, req, callOptions);
         },
+        restoreSessionWorktree(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.restoreSessionWorktree, req, callOptions);
+        },
         listFsDirs(req, callOptions) {
             return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.listFsDirs, req, callOptions);
         },
@@ -883,6 +1297,96 @@ export function createDesktopServiceClient(options) {
         },
         updateReviewPreferences(req, callOptions) {
             return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.updateReviewPreferences, req, callOptions);
+        },
+        listSessionMergeRequests(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.listSessionMergeRequests, req, callOptions);
+        },
+        batchGetSessionMergeRequestBadges(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.batchGetSessionMergeRequestBadges, req, callOptions);
+        },
+        getMergeRequestJobLog(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.getMergeRequestJobLog, req, callOptions);
+        },
+        linkSessionMergeRequest(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.linkSessionMergeRequest, req, callOptions);
+        },
+        unlinkSessionMergeRequest(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.unlinkSessionMergeRequest, req, callOptions);
+        },
+        getCodeHostingStatus(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.getCodeHostingStatus, req, callOptions);
+        },
+        getMergeRequestChanges(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.getMergeRequestChanges, req, callOptions);
+        },
+        getMergeRequestMergeOptions(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.getMergeRequestMergeOptions, req, callOptions);
+        },
+        mergeMergeRequest(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.mergeMergeRequest, req, callOptions);
+        },
+        getMergeRequestCleanupPlan(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.getMergeRequestCleanupPlan, req, callOptions);
+        },
+        cleanupMergeRequestWorktree(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.cleanupMergeRequestWorktree, req, callOptions);
+        },
+        retryMergeRequestPipeline(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.retryMergeRequestPipeline, req, callOptions);
+        },
+        replyMergeRequestDiscussion(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.replyMergeRequestDiscussion, req, callOptions);
+        },
+        resolveMergeRequestDiscussion(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.resolveMergeRequestDiscussion, req, callOptions);
+        },
+        addMergeRequestComment(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.addMergeRequestComment, req, callOptions);
+        },
+        updateMergeRequest(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.updateMergeRequest, req, callOptions);
+        },
+        searchMergeRequestReviewers(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.searchMergeRequestReviewers, req, callOptions);
+        },
+        getMergeRequestCreateDefaults(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.getMergeRequestCreateDefaults, req, callOptions);
+        },
+        createMergeRequest(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.createMergeRequest, req, callOptions);
+        },
+        searchMergeRequestLinkCandidates(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.searchMergeRequestLinkCandidates, req, callOptions);
+        },
+        cancelMergeRequestAutoMerge(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.cancelMergeRequestAutoMerge, req, callOptions);
+        },
+        updateMergeRequestNote(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.updateMergeRequestNote, req, callOptions);
+        },
+        deleteMergeRequestNote(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.deleteMergeRequestNote, req, callOptions);
+        },
+        addMergeRequestDiffComment(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.addMergeRequestDiffComment, req, callOptions);
+        },
+        submitMergeRequestReview(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.submitMergeRequestReview, req, callOptions);
+        },
+        discardMergeRequestReview(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.discardMergeRequestReview, req, callOptions);
+        },
+        revokeMergeRequestApproval(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.revokeMergeRequestApproval, req, callOptions);
+        },
+        getGitHubStar(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.getGitHubStar, req, callOptions);
+        },
+        addGitHubStar(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.addGitHubStar, req, callOptions);
+        },
+        getMergeRequestUpload(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.getMergeRequestUpload, req, callOptions);
         },
         resolveAnnotationTarget(req, callOptions) {
             return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.resolveAnnotationTarget, req, callOptions);
@@ -971,11 +1475,68 @@ export function createDesktopServiceClient(options) {
         getSidebarSession(req, callOptions) {
             return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.getSidebarSession, req, callOptions);
         },
+        moveSidebarProject(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.moveSidebarProject, req, callOptions);
+        },
+        ensureMiniAppHostSession(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.ensureMiniAppHostSession, req, callOptions);
+        },
+        suggestMiniAppCreationIdeas(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.suggestMiniAppCreationIdeas, req, callOptions);
+        },
+        startMiniAppCreation(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.startMiniAppCreation, req, callOptions);
+        },
+        stopMiniAppCreation(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.stopMiniAppCreation, req, callOptions);
+        },
+        removeMiniAppCreation(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.removeMiniAppCreation, req, callOptions);
+        },
+        maintainMiniAppCreation(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.maintainMiniAppCreation, req, callOptions);
+        },
+        getMiniAppCreation(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.getMiniAppCreation, req, callOptions);
+        },
+        reviewMiniAppSuggestion(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.reviewMiniAppSuggestion, req, callOptions);
+        },
+        dismissMiniAppSuggestion(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.dismissMiniAppSuggestion, req, callOptions);
+        },
+        cancelMiniAppSuggestion(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.cancelMiniAppSuggestion, req, callOptions);
+        },
+        listMiniAppLaunchpad(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.listMiniAppLaunchpad, req, callOptions);
+        },
+        listTaskSuggestions(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.listTaskSuggestions, req, callOptions);
+        },
+        updateTaskSuggestion(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.updateTaskSuggestion, req, callOptions);
+        },
+        getSystemPromptOverride(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.getSystemPromptOverride, req, callOptions);
+        },
+        putSystemPromptOverride(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.putSystemPromptOverride, req, callOptions);
+        },
+        deleteSystemPromptOverride(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.deleteSystemPromptOverride, req, callOptions);
+        },
+        previewSystemPrompt(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.previewSystemPrompt, req, callOptions);
+        },
         streamEcho(req, callOptions) {
             return invokeHttpSse(options, DESKTOP_SERVICE_SSE_CONTRACTS.streamEcho, req, callOptions);
         },
         subscribeGlobalEvents(req, callOptions) {
             return invokeHttpSse(options, DESKTOP_SERVICE_SSE_CONTRACTS.subscribeGlobalEvents, req, callOptions);
+        },
+        subscribeExtensionStream(req, callOptions) {
+            return invokeHttpSse(options, DESKTOP_SERVICE_SSE_CONTRACTS.subscribeExtensionStream, req, callOptions);
         },
         sendMessage(req, callOptions) {
             return invokeHttpSse(options, DESKTOP_SERVICE_SSE_CONTRACTS.sendMessage, req, callOptions);
@@ -985,6 +1546,12 @@ export function createDesktopServiceClient(options) {
         },
         continueTurn(req, callOptions) {
             return invokeHttpSse(options, DESKTOP_SERVICE_SSE_CONTRACTS.continueTurn, req, callOptions);
+        },
+        watchWorkspaceFiles(req, callOptions) {
+            return invokeHttpSse(options, DESKTOP_SERVICE_SSE_CONTRACTS.watchWorkspaceFiles, req, callOptions);
+        },
+        streamWorkspaceFileSearch(req, callOptions) {
+            return invokeHttpSse(options, DESKTOP_SERVICE_SSE_CONTRACTS.streamWorkspaceFileSearch, req, callOptions);
         },
     };
 }

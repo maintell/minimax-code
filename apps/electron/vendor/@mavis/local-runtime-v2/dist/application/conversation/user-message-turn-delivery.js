@@ -1,7 +1,8 @@
 import { parsePluginMentions } from '@mavis/shared/plugin-mention';
 import { randomUUID } from 'node:crypto';
-import { UserMessageCommitAdmissionError, UserMessageCommitConflictError, retryUserMessageCommit, writeQueryCollapseView, } from '../../service/session-system/index.js';
-import { isUserSteeringProducer, resolveGenuineUserQueryText, } from '../../service/turn-system/index.js';
+import { UserMessageCommitAdmissionError, UserMessageCommitConflictError, isDeterministicUserMessageCommitRejection, retryUserMessageCommit, writeQueryCollapseView, } from '../../service/session-system/index.js';
+import { CHANNEL_STEER_PRODUCER_ID } from '../../service/channel-system/index.js';
+import { isUserSteeringProducer, resolveGenuineUserQueryText, resolveInputWakeReason, } from '../../service/turn-system/index.js';
 import { sessionClioDirectQueryId, sessionClioSteeringQueryId, } from '../../service/session-clio/index.js';
 import { queryCollapseQueryKey } from './query-collapse-identity.js';
 const STEERED_USER_MESSAGE_KIND = 'steered_user';
@@ -35,9 +36,9 @@ export class UserMessageTurnDeliveryService {
         const attachments = deliveryAttachments(delivery, input.message.message.attachments);
         const queryKey = await resolveQueryKeyForTurn(this.options, input.sessionId, input.turnId);
         // 此处只处理当前 Turn 的追加消息；启动新 Turn 的 task 输入走 deliver()。
-        // task 追加与用户 steer 使用相同的展示标记，避免被拆成新的对话轮次。
-        const displayAsUserSteer = isUserSteeringProducer(input.message.producerId) ||
-            input.message.provenance.source === 'task';
+        // task 追加、IM 追加（channel-steer）与用户 steer 使用相同的展示标记，
+        // 避免被拆成新的对话轮次。只影响展示，不改变 channel-steer 的执行语义。
+        const displayAsUserSteer = displaysAsUserSteer(input.message);
         const commit = await commitMessage(this.options, {
             sessionId: input.sessionId,
             turnId: input.turnId,
@@ -60,6 +61,11 @@ export class UserMessageTurnDeliveryService {
         projectCommitted(this.options, commit);
     }
 }
+function displaysAsUserSteer(message) {
+    return (isUserSteeringProducer(message.producerId) ||
+        message.producerId === CHANNEL_STEER_PRODUCER_ID ||
+        message.provenance.source === 'task');
+}
 async function executeDelivery(options, input) {
     const start = createStartFence();
     const visibleQuery = shouldProjectMessage(input);
@@ -76,7 +82,8 @@ async function executeDelivery(options, input) {
             requestedTurnId: input.requestedTurnId,
             executionStart: start.promise,
             genuineUserQueryText,
-            requiresInputReview: visibleQuery,
+            // A completion summary is visible, but its input remains an internal continuation.
+            requiresInputReview: visibleQuery && input.provenance.source !== 'background-task',
         });
         if (!result.accepted) {
             if (result.reason !== 'duplicate') {
@@ -99,7 +106,9 @@ async function executeDelivery(options, input) {
         // or evidence that a Turn consumed it.
         if (!result)
             await captureSessionClioQuery(options, input, undefined, genuineUserQueryText);
-        if (accepted && input.propagateDeliveryFailure) {
+        if (accepted &&
+            input.propagateDeliveryFailure &&
+            !isDeterministicUserMessageCommitRejection(error)) {
             start.fail(error);
             throw error;
         }
@@ -251,7 +260,10 @@ async function commitTurnMessage(options, input, turnId, queryKey) {
 }
 function commitMessage(options, input) {
     const context = sourceContext(input.provenance);
-    const editContent = input.inputContent !== input.content && parsePluginMentions(input.inputContent).length > 0
+    // History repair reads the original input from editContent when the display row differs.
+    const editContent = input.inputContent !== input.content &&
+        (resolveInputWakeReason(input) === 'task_report' ||
+            parsePluginMentions(input.inputContent).length > 0)
         ? { editContent: input.inputContent }
         : {};
     return retryUserMessageCommit(() => options.messages.commit({
@@ -274,12 +286,12 @@ function commitMessage(options, input) {
         ...(context ? { sourceContext: context } : {}),
     }));
 }
-function shouldProjectMessage(input) {
+export function shouldProjectMessage(input) {
     if (!input)
         return true;
     return input.hideUserMessage !== true || hasDisplayContent(input);
 }
-function projectedMessageContent(input, fallback) {
+export function projectedMessageContent(input, fallback) {
     return hasDisplayContent(input) ? input.displayContent : fallback;
 }
 function hasDisplayContent(input) {

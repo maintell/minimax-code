@@ -1,5 +1,6 @@
 import { and, eq, isNull, ne, or } from 'drizzle-orm';
-import { MsgType, Role } from '@mavis/agent-core/protocol';
+import { queueSessionFilter } from '../../infra/db/queue-storage.js';
+import { isAbandonedStreamClosingMessage, MsgType, Role } from '@mavis/agent-core/protocol';
 import { classifySessionClioSource, EvalCaptureOrigin } from '@mavis/shared/session-clio';
 import { messageRows } from '../../infra/db/schema/messages.js';
 import { queueItems } from '../../infra/db/schema/queue.js';
@@ -63,7 +64,7 @@ export function createSessionClioEligibilityPort(db) {
             const queueSources = db
                 .selectDistinct({ source: queueItems.source })
                 .from(queueItems)
-                .where(and(eq(queueItems.sessionId, input.sessionId), currentItemId ? ne(queueItems.itemId, currentItemId) : undefined))
+                .where(and(queueSessionFilter(input.sessionId), currentItemId ? ne(queueItems.itemId, currentItemId) : undefined))
                 .all();
             if (queueSources.some((row) => hasPotentialQuerySource(row.source))) {
                 return Promise.resolve(true);
@@ -107,6 +108,17 @@ function hasPotentialTurnQuery(turn) {
  * Stop-hook runtime warnings are committed after the model's last text — and
  * they never join the answer either, whatever role they carry.
  */
+/**
+ * Closing tool calls that Bunny routinely runs *after* emitting its visible
+ * `MsgType.AgentContent` reply (e.g. writing space context or ending the turn).
+ * Stepping past these only before any answer row has been collected recovers
+ * the visible reply without pulling in mid-turn narration from ordinary tools.
+ */
+const BUNNY_TRAILING_CLOSING_TOOLS = new Set([
+    'mavis',
+    'bunny_task_space_context_write',
+    'ask_user',
+]);
 export function createSessionClioFinalAnswerPort(options) {
     return {
         read: async (input) => {
@@ -116,34 +128,154 @@ export function createSessionClioFinalAnswerPort(options) {
                 const row = rows[index];
                 if (!row)
                     break;
-                // `MsgType.SystemEvent` is the protocol's own marker for a row the
-                // product renders as its own surface. It is the only class stepped
-                // over: a tool call, a user message, or a row whose review never
-                // completed is a real boundary and still ends the walk.
                 if (Reflect.get(row, 'msg_type') === MsgType.SystemEvent)
                     continue;
+                if (answer.length === 0) {
+                    const wrapUp = extractWrapUpClosingAnswer(row);
+                    if (wrapUp)
+                        return wrapUp;
+                    if (isSkippableTrailingAssistantRow(row))
+                        continue;
+                }
                 if (!isApprovedAssistantAnswer(row))
                     break;
                 answer.unshift(row);
             }
-            return {
-                text: answer.map(assistantBody).join('\n\n'),
-                messageIds: answer.flatMap((row) => (typeof row.msg_id === 'string' ? [row.msg_id] : [])),
-            };
+            if (answer.length > 0) {
+                return {
+                    text: answer.map(assistantBody).join('\n\n'),
+                    messageIds: answer.flatMap((row) => (typeof row.msg_id === 'string' ? [row.msg_id] : [])),
+                };
+            }
+            return extractSendToUserAnswer(rows);
         },
     };
 }
-function isApprovedAssistantAnswer(row) {
+function extractWrapUpClosingAnswer(row) {
+    if (!isApprovedAssistantRow(row))
+        return undefined;
+    const toolCalls = Reflect.get(row, 'tool_calls');
+    if (!Array.isArray(toolCalls) || toolCalls.length === 0)
+        return undefined;
+    if (!toolCalls.every(isWrapUpToolCall))
+        return undefined;
+    const messageIds = typeof row.msg_id === 'string' ? [row.msg_id] : [];
+    const body = assistantBody(row);
+    if (body.trim().length > 0)
+        return { text: body, messageIds };
+    const text = extractWrapUpArgsText(toolCalls);
+    return text.length > 0 ? { text, messageIds } : undefined;
+}
+function isWrapUpToolCall(call) {
+    return call !== null && typeof call === 'object' && Reflect.get(call, 'tool_name') === 'wrap_up';
+}
+function extractWrapUpArgsText(toolCalls) {
+    const texts = [];
+    for (const call of toolCalls) {
+        const rawArgs = Reflect.get(call, 'tool_call_args') ??
+            Reflect.get(call, 'tool_call_args_delta');
+        const record = parseSendToUserArgs(rawArgs);
+        if (!record)
+            continue;
+        pushNonEmptyString(texts, record.recap);
+        pushNonEmptyString(texts, record.ask);
+    }
+    return texts.join('\n\n');
+}
+function pushNonEmptyString(target, value) {
+    if (typeof value === 'string' && value.trim().length > 0)
+        target.push(value);
+}
+function isSkippableTrailingAssistantRow(row) {
+    if (!isApprovedAssistantRow(row))
+        return false;
+    const toolCalls = Reflect.get(row, 'tool_calls');
+    if (!Array.isArray(toolCalls) || toolCalls.length === 0) {
+        return assistantBody(row).trim().length === 0;
+    }
+    return toolCalls.every((call) => Boolean(call) &&
+        typeof call === 'object' &&
+        typeof Reflect.get(call, 'tool_name') === 'string' &&
+        BUNNY_TRAILING_CLOSING_TOOLS.has(Reflect.get(call, 'tool_name')));
+}
+function isApprovedAssistantRow(row) {
     if (row.role !== Role.Assistant)
         return false;
     if (row.kind !== undefined)
         return false;
+    if (isAbandonedStreamClosingMessage(row))
+        return false;
     if (Reflect.get(row, 'safety_review_unknown') === true)
+        return false;
+    return true;
+}
+function isApprovedAssistantAnswer(row) {
+    if (!isApprovedAssistantRow(row))
         return false;
     const toolCalls = Reflect.get(row, 'tool_calls');
     if (Array.isArray(toolCalls) && toolCalls.length > 0)
         return false;
     return assistantBody(row).trim().length > 0;
+}
+function extractSendToUserAnswer(rows) {
+    const texts = [];
+    const messageIds = [];
+    for (const row of rows) {
+        if (!isApprovedAssistantRow(row))
+            continue;
+        const rowTexts = extractSendToUserRowTexts(row);
+        if (rowTexts.length === 0)
+            continue;
+        texts.push(...rowTexts);
+        if (typeof row.msg_id === 'string')
+            messageIds.push(row.msg_id);
+    }
+    return { text: texts.join('\n\n'), messageIds };
+}
+function extractSendToUserRowTexts(row) {
+    const toolCalls = Reflect.get(row, 'tool_calls');
+    if (!Array.isArray(toolCalls))
+        return [];
+    const texts = [];
+    for (const call of toolCalls) {
+        if (!call || typeof call !== 'object')
+            continue;
+        if (Reflect.get(call, 'tool_name') !== 'send_to_user')
+            continue;
+        const rawArgs = Reflect.get(call, 'tool_call_args') ?? Reflect.get(call, 'tool_call_args_delta');
+        const record = parseSendToUserArgs(rawArgs);
+        if (record)
+            texts.push(...extractSendToUserFieldTexts(record));
+    }
+    return texts;
+}
+function parseSendToUserArgs(rawArgs) {
+    if (rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs)) {
+        return rawArgs;
+    }
+    if (typeof rawArgs !== 'string' || rawArgs.trim().length === 0)
+        return undefined;
+    try {
+        const parsed = JSON.parse(rawArgs);
+        return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+            ? parsed
+            : undefined;
+    }
+    catch {
+        return undefined;
+    }
+}
+function extractSendToUserFieldTexts(record) {
+    if (typeof record.content === 'string') {
+        return record.content.trim().length > 0 ? [record.content] : [];
+    }
+    if (Array.isArray(record.content)) {
+        return record.content.filter((item) => typeof item === 'string' && item.trim().length > 0);
+    }
+    if (typeof record.text === 'string') {
+        return record.text.trim().length > 0 ? [record.text] : [];
+    }
+    return [];
 }
 function assistantBody(row) {
     const body = row.msg_content ?? row.msgContent ?? row.content;

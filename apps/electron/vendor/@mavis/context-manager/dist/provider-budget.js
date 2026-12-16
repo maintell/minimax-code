@@ -27,15 +27,72 @@ export function resolveCompactionTokenBudget(input) {
     // limit. providerInputLimit stays the upper bound.
     const outputReserve = Math.min(configuredOutput, Math.floor(input.contextWindow / 4));
     const outputReservedTrigger = Math.floor(((input.contextWindow - outputReserve) * AUTOMATIC_TRIGGER_PERCENT) / 100);
+    const builtInTrigger = Math.min(providerInputLimit, Math.max(1, outputReservedTrigger));
+    const configuredTrigger = resolveConfiguredCompactionTrigger(input.compactionTriggerAt, input.contextWindow);
     return {
         providerInputLimit,
-        automaticTriggerAt: Math.min(providerInputLimit, Math.max(1, outputReservedTrigger)),
+        automaticTriggerAt: configuredTrigger === undefined
+            ? builtInTrigger
+            : Math.min(builtInTrigger, configuredTrigger),
     };
+}
+/**
+ * `compactionTriggerAt` accepts a window ratio in (0, 1] or an absolute token
+ * count as an integer above 1. Anything else, such as 1.5, is invalid.
+ */
+export function isValidCompactionTriggerSetting(value) {
+    if (!Number.isFinite(value) || value <= 0)
+        return false;
+    return value <= 1 || Number.isSafeInteger(value);
+}
+/** Resolves the user setting to tokens, or undefined when it should be ignored. */
+export function resolveConfiguredCompactionTrigger(value, contextWindow) {
+    if (value === undefined || !isValidCompactionTriggerSetting(value))
+        return undefined;
+    if (value > 1)
+        return value;
+    if (!Number.isFinite(contextWindow) || contextWindow <= 0)
+        return undefined;
+    return Math.max(1, Math.floor(contextWindow * value));
 }
 function outputFloor(configuredMaxTokens) {
     return Math.min(configuredMaxTokens, DEFAULT_CONTEXT_MANAGER_SETTINGS.reserveTokens);
 }
 function positive(value) {
     return Number.isFinite(value) && value > 0 ? value : 0;
+}
+/** Segment rebuild budget split: parts of the rebuild budget B, in percent. */
+const SEGMENT_REBUILD_SHARE_PERCENT = {
+    summary: 30,
+    recentTurns: 22,
+    userWords: 20,
+    ledger: 10,
+    spaces: 10,
+    status: 8,
+};
+/**
+ * Segment compaction profile budget: the foreground lines plus the B split, and the default
+ * profile's own hard line and input limit; the global `compactionTriggerAt` setting never
+ * applies here.
+ */
+export function resolveSegmentCompactionBudget(input) {
+    const rebuildBudget = Math.max(0, input.foreground.rebuildBudget);
+    const shares = Object.fromEntries(Object.entries(SEGMENT_REBUILD_SHARE_PERCENT).map(([part, percent]) => [
+        part,
+        Math.floor((rebuildBudget * percent) / 100),
+    ]));
+    const { providerInputLimit, automaticTriggerAt } = resolveCompactionTokenBudget({
+        contextWindow: input.contextWindow,
+        configuredMaxOutputTokens: input.configuredMaxOutputTokens,
+    });
+    return {
+        effectiveWindow: input.foreground.effectiveWindow,
+        softLine: Math.max(1, input.foreground.softLine),
+        rebuildBudget,
+        segmentGrowth: input.foreground.segmentGrowth,
+        shares,
+        hardLine: automaticTriggerAt,
+        providerInputLimit,
+    };
 }
 //# sourceMappingURL=provider-budget.js.map

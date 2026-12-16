@@ -137,8 +137,20 @@ export function applySessionUpdate(
       ? {}
       : { sessionType: normalizeSessionType(fields.sessionType) }),
     ...pickOwnedUpdateFields(fields),
-    updatedAtMs: fields.updatedAtMs ?? fallbackUpdatedAtMs,
+    updatedAtMs:
+      fields.updatedAtMs ??
+      (isArchiveOnlyUpdate(fields) ? existing.updatedAtMs : fallbackUpdatedAtMs),
   };
+}
+
+/**
+ * Archiving or unarchiving is not activity: the Session keeps its place in
+ * recency order, so undoing an archive restores a project's task order exactly.
+ * Any other field in the same update is activity as before.
+ */
+function isArchiveOnlyUpdate(fields: SessionUpdateFields): boolean {
+  const keys = Object.keys(fields);
+  return keys.length === 1 && keys[0] === 'archived' && fields.archived !== undefined;
 }
 
 function normalizeVisibility(
@@ -171,17 +183,24 @@ const DEFINED_UPDATE_FIELDS = [
   'archived',
   'visibility',
   'status',
+  // Only the post-compaction refresh writes it, always with a value; never cleared.
+  'toolCallMode',
 ] as const;
 
 const OWNED_UPDATE_FIELDS = [
   'isDefaultWorkspace',
   'title',
+  'titleSource',
+  'titleReviewState',
+  'titleReviewTurnId',
+  'titleReviewAttempts',
   'parentSessionId',
   'purpose',
   'runLocation',
   'appMode',
   'interactionMode',
   'memoryPolicy',
+  'agentShell',
   'errorMessage',
   'errorCode',
   'errorSource',
@@ -192,6 +211,8 @@ const OWNED_UPDATE_FIELDS = [
   'effectiveModelThinking',
   'effectiveModelContextWindow',
   'effectiveModelMaxOutputTokens',
+  'bunnyModelPlan',
+  'advisor',
   'scratchpadPath',
   'origin',
 ] as const;

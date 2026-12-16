@@ -11,9 +11,9 @@ const DEDUP_EVICT_RATIO = 0.25;
  *    non-p2p event returns `'deny'` *before* the owner check. This is the
  *    safe default: `@bot` mention in a group is a trigger, not an
  *    authorisation, and group allowlist support is deferred to Phase 5.
- * 3. **Owner gate** — if the platform requires it, ask the owner store to
- *    claim or compare. The owner store serialises per `clientName` so two
- *    concurrent first-DM events cannot both bootstrap ownership.
+ * 3. **Owner gate** — if the platform requires it, compare the sender with
+ *    the recorded owner. Ownership is established at bind time, never by an
+ *    inbound message, so a clientName without an owner is denied.
  * 4. **Allow** — for platforms that do not require the owner gate, the
  *    message passes through (e.g. WeChat iLink Bot is p2p-only).
  */
@@ -25,7 +25,6 @@ export async function checkChannelAccess(ctx, eventId, dedupCache, options) {
     //    (D3). `eventId` is optional, so a missing id simply skips dedup.
     if (checkDedupHit(ctx, eventId, dedupCache, options))
         return 'dedup';
-    // 2 + 3. Group hard-block + owner gate.
     const gateDecision = await runOwnerGates(ctx, options);
     if (gateDecision === 'deny')
         return 'deny';
@@ -66,8 +65,10 @@ async function runOwnerGates(ctx, options) {
         // that the gate must not silently disappear if a wiring step is missed.
         return 'deny';
     }
-    const decision = await options.ownerStore.checkAndBootstrap(ctx.clientName, ctx.senderId, undefined);
-    return decision === 'deny' ? 'deny' : 'allow';
+    // Read-only by design: an inbound message can never claim ownership, so a
+    // clientName without an owner stays denied until its bind flow records one.
+    const existing = await options.ownerStore.getOwner(ctx.clientName);
+    return existing?.ownerSenderId === ctx.senderId ? 'allow' : 'deny';
 }
 function buildDedupKey(platform, clientName, eventId) {
     return `${platform}:${clientName}:${eventId}`;

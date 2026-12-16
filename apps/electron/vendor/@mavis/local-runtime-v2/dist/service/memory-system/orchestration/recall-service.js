@@ -34,7 +34,6 @@ export class MemoryRecallService {
             const markdown = await this.deps.fileStore.readMemorySummary(scope.scopeKey);
             if (!markdown)
                 return { status: 'empty' };
-            // Validate first line
             const firstLine = markdown.split('\n')[0]?.trim();
             if (firstLine !== 'v2')
                 return { status: 'empty' };
@@ -274,9 +273,6 @@ export class MemoryRecallService {
             return { status: 'unavailable', reason: 'store-unavailable' };
         }
     }
-    // ---------------------------------------------------------------------------
-    // Private helpers
-    // ---------------------------------------------------------------------------
     async resolveScope(requestSessionId, mode = 'recall') {
         const ctx = await this.deps.source.readContext(requestSessionId);
         if (ctx.status !== 'found')
@@ -310,9 +306,6 @@ export class MemoryRecallService {
         return { status: 'ok', scope, scopeKey: scope.scopeKey };
     }
 }
-// ---------------------------------------------------------------------------
-// Shared helpers
-// ---------------------------------------------------------------------------
 const MEMORY_DIRECTORIES = new Set([
     'sessions',
     'extensions',

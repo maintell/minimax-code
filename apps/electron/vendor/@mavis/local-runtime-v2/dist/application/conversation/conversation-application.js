@@ -1,14 +1,18 @@
 import { toUserModelSelection } from './model-selection.js';
 import { TurnContinuationState as TurnContinuationStateView } from '@mavis/thrift-gen/generated/desktop-service/types';
-import { normalizeAbortSource } from '@mavis/agent-core/pi-turn-runner';
 import { isServerOwnedTurnId } from '@mavis/shared/turn-identity';
-import { isSameSessionAgentName, QueueServiceError, } from '../../service/session-system/index.js';
-import { DEFAULT_RETRY_CONTINUATION_PROMPT } from '../../service/turn-system/index.js';
+import { isSameSessionAgentName, QueueServiceError, reportStartedTurn, stopUserInput, } from '../../service/session-system/index.js';
+import { BunnyContextResetError, DEFAULT_RETRY_CONTINUATION_PROMPT, } from '../../service/turn-system/index.js';
 import { AttachmentRegistrationError, attachmentRegistrationResponse, materializeLocalAttachmentInputs, } from './attachment-registration.js';
-import { ApplicationError, turnAdmissionError } from './errors.js';
+import { buildSessionAbortInput, prepareAbortSession, } from './turn-continuation-delivery.js';
+import { ApplicationError } from './errors.js';
+import { compactionRejectionError, sessionNotFound, submissionApplicationError, } from './turn-rejection-errors.js';
+import { queuedDedupeKey, queuedSendDedupeKey, runUserMessage, userMessageDedupeKey, } from './user-input-relay.js';
+import { outputContractField } from './output-contract.js';
 import { queueServiceApplicationError } from './queue-service-error.js';
 import { countApplicationMetric } from '../session/metrics.js';
-import { mapV2TurnStreamResult, openV2SessionStream } from './session-stream-delivery.js';
+import { mapV2TurnStreamResult, openV2SessionStream, } from './session-stream-delivery.js';
+import { openUndeliveredSideMessageAction } from './undelivered-side-message-send.js';
 import { WorkspaceInitialSnapshotGateError, WORKSPACE_INITIAL_SNAPSHOT_FAILED, WORKSPACE_INITIAL_SNAPSHOT_FAILED_MESSAGE, } from './workspace-snapshot-gate.js';
 /** Owns the conversation use cases migrated from SessionController. */
 export class ConversationApplication {
@@ -20,19 +24,42 @@ export class ConversationApplication {
         return this.options.turnInspection?.activeTurn(sessionId) ?? Promise.resolve(undefined);
     }
     steer(input) {
-        return this.options.steer(input);
-    }
-    async steerSession(_ctx, req) {
-        const result = await this.options.queueSteer.execute({
-            sessionId: req.id,
-            ...(req.queueItemId ? { queueItemId: req.queueItemId } : {}),
+        // Typing into a running Turn from the command line or an editor is the user's own input too
+        // (spec 5.1): the same hand-over as the desktop send, keyed by the steer's own identity. The
+        // Runtime's own producers steer through the ingress, never through this entry.
+        return this.userMessage(input.sessionId, `user_message:${input.sessionId}:steer:${input.idempotencyKey}`, input, async () => {
+            const result = await this.options.steer(input);
+            // Started a Turn with the message, or queued it to run as one; joining one is neither.
+            if (result.mode === 'activated' || result.mode === 'queued')
+                reportStartedTurn(input.sessionId, result.turnId);
+            return result;
         });
-        return { success: true, queueItemId: result.queueItemId, turnId: result.turnId };
     }
-    async sendMessage(_ctx, req, options = {}) {
+    steerSession(_ctx, req) {
+        // Sending a queued message now is the user's own input reaching the Session (spec 5.1).
+        return this.userMessage(req.id, queuedSendDedupeKey(req), req, async () => {
+            const result = await this.options.queueSteer.execute({
+                sessionId: req.id,
+                ...(req.queueItemId ? { queueItemId: req.queueItemId } : {}),
+            });
+            return { success: true, queueItemId: result.queueItemId, turnId: result.turnId };
+        });
+    }
+    sendMessage(ctx, req, options = {}) {
+        const send = () => this.sendMessageNow(ctx, req, options);
+        // Discarding an undelivered message sends nothing: a control action, not input.
+        if (requireNonEmpty(req.discardMessageId))
+            return send();
+        return this.userMessage(req.id, userMessageDedupeKey(req), req, send);
+    }
+    async sendMessageNow(ctx, req, options) {
         const gateError = await this.sendMessageGateError(req, options);
         if (gateError)
             return gateError;
+        const { undeliveredMessages, directSend } = this.options;
+        const action = await openUndeliveredSideMessageAction(req, undeliveredMessages, directSend);
+        if (action)
+            return action;
         let prepared;
         try {
             prepared = await toDirectSendInput(req, this.options.attachmentRegistration);
@@ -44,7 +71,10 @@ export class ConversationApplication {
             }
             throw error;
         }
-        const submission = prepared.submission;
+        const submission = prepared.submission && {
+            ...prepared.submission,
+            provenance: remoteControlProvenance(ctx, prepared.submission.provenance),
+        };
         if (!submission) {
             await prepared.discardCreated();
             return streamOpenError(400, 'local_message_content_required', 'Local message content or attachments are required.');
@@ -54,9 +84,8 @@ export class ConversationApplication {
                 ...submission,
                 ...(options.pausedQueueAction ? { resumePausedQueue: true } : {}),
             });
-            if (!result.accepted)
-                await prepared.discardCreated();
-            return mapV2TurnStreamResult(result);
+            await this.afterDirectSend(req.id, result, prepared);
+            return mapV2TurnStreamResult(result, streamWireOptions(req));
         }
         catch (error) {
             await prepared.discardCreated();
@@ -89,37 +118,41 @@ export class ConversationApplication {
         return this.reviewGateError(req);
     }
     /**
-     * Slash Review admission checks. v1 enforced both in `routes/sessions.ts`
-     * before the turn was admitted; the Agent owner cutover retired that route,
-     * so they live here now.
+     * Slash Review admission check. v1 enforced it in `routes/sessions.ts` before
+     * the turn was admitted; the Agent owner cutover retired that route, so it
+     * lives here now.
      */
-    async reviewGateError(req) {
-        const error = await this.reviewAdmissionError(req);
+    reviewGateError(req) {
+        const error = reviewAdmissionError(req);
         return error ? streamOpenError(error.status, error.key, error.message) : undefined;
-    }
-    async reviewAdmissionError(req) {
-        if (!req.reviewRequest)
-            return undefined;
-        if (req.reviewRequest.scope !== 'local_changes') {
-            return new ApplicationError(400, 'local_review_scope_unsupported', 'Only reviewRequest.scope="local_changes" is supported.');
-        }
-        const session = await this.options.sessionReader.find(req.id);
-        if (session && (session.appMode ?? 'coding') !== 'coding') {
-            return new ApplicationError(400, 'local_review_coding_mode_required', 'Built-in code review is only available in coding mode.');
-        }
-        return undefined;
     }
     async resumeSession(_ctx, req) {
         return this.withSessionLifecycle('resume', async () => {
+            const activeSide = this.options.sideChats.relation(req.id) !== undefined;
             const session = await this.options.sessionReader.find(req.id);
             if (!session) {
                 return streamOpenError(404, 'local_session_not_found', `Session not found: ${req.id}`);
             }
             const frames = this.options.stream.resume({
                 sessionId: req.id,
-                ...(req.afterMsgId ? { afterMsgId: req.afterMsgId } : {}),
-                ...(req.afterCursor ? { afterCursor: req.afterCursor } : {}),
-                waitForTerminal: shouldWaitForTerminal(req.drainQueued === true || req.continuePausedQueue === true, session.status),
+                ...resumeAnchors(req, activeSide),
+                waitForTerminal: activeSide
+                    ? async (lastTerminalTurnId) => {
+                        const pending = await this.options.queue.snapshot(req.id);
+                        const current = await this.options.sessionReader.find(req.id);
+                        if (!current)
+                            return false;
+                        if (shouldWaitForTerminal(req.drainQueued === true ||
+                            req.continuePausedQueue === true ||
+                            (pending.pendingCount > 0 && !pending.pause), current.status))
+                            return true;
+                        // Admission precedes Session started, but terminal projection also
+                        // precedes lease release. Only wait for a Turn whose terminal was
+                        // not already captured at the subscription's replay boundary.
+                        const activeTurn = await this.getActiveTurn(req.id);
+                        return activeTurn !== undefined && activeTurn.turnId !== lastTerminalTurnId;
+                    }
+                    : shouldWaitForTerminal(req.drainQueued === true || req.continuePausedQueue === true, session.status),
             });
             try {
                 if (req.continuePausedQueue) {
@@ -135,7 +168,7 @@ export class ConversationApplication {
                 await frames.return?.();
                 throw error;
             }
-            return openV2SessionStream(frames);
+            return openV2SessionStream(frames, streamWireOptions(req));
         });
     }
     async inspectTurnContinuation(_ctx, req) {
@@ -144,33 +177,95 @@ export class ConversationApplication {
         const result = await this.options.turn.inspectContinuation(req.id);
         return { state: turnContinuationStateView(result.state) };
     }
-    async continueTurn(_ctx, req) {
+    async continueTurn(ctx, req) {
         if (!(await this.options.sessionReader.find(req.id))) {
             return streamOpenError(404, 'local_session_not_found', `Session not found: ${req.id}`);
         }
-        return mapV2TurnStreamResult(await this.options.continuation.open(req.id));
+        return mapV2TurnStreamResult(await this.options.continuation.open(req.id, ...(fromRemoteControl(ctx) ? [{ remoteControl: true }] : [])), streamWireOptions(req));
+    }
+    /**
+     * Cancels the optional next-message suggestion for one exact settled Turn.
+     * It never aborts the main agent Turn, and a stale Turn id cannot cancel a
+     * newer Turn of the same Session.
+     */
+    async cancelPromptSuggestion(_ctx, req) {
+        const turnId = req.turnId.trim();
+        if (!turnId)
+            throw new ApplicationError(400, 'local_prompt_suggestion_turn_required', `turn_id is required to cancel a prompt suggestion: ${req.id}`);
+        // The tombstone is recorded even when nothing is in flight, so a cancel that
+        // beats its own schedule still blocks that late schedule.
+        return { cancelled: this.options.turn.promptSuggestion?.cancel(req.id, turnId) === true };
+    }
+    /**
+     * Restores the optional next-message suggestion for one exact settled Turn.
+     * This is a pure read of an existing result: it issues no model request and
+     * spends no quota. An empty suggestion is a normal response, not an error, so
+     * the status explains every case where nothing is returned.
+     */
+    async getPromptSuggestion(_ctx, req) {
+        const turnId = req.turnId.trim();
+        if (!turnId)
+            throw new ApplicationError(400, 'local_prompt_suggestion_turn_required', `turn_id is required to read a prompt suggestion: ${req.id}`);
+        if (!(await this.options.sessionReader.find(req.id)))
+            throw sessionNotFound(req.id);
+        const result = this.options.turn.promptSuggestion?.read(req.id, turnId);
+        // Absent suggestion is expressed by omission, so the wire shape never
+        // implies an available suggestion the runtime refused to return.
+        return {
+            status: result?.status ?? 'absent',
+            ...(result?.suggestion
+                ? {
+                    suggestion: result.suggestion,
+                    promptVersion: result.promptVersion,
+                    generatedAt: result.generatedAt,
+                    elapsedMs: result.elapsedMs,
+                    usage: result.usage
+                        ? {
+                            inputTokens: result.usage.inputTokens,
+                            outputTokens: result.usage.outputTokens,
+                        }
+                        : undefined,
+                }
+                : {}),
+        };
     }
     async abortSession(_ctx, req) {
-        const abortSource = normalizeAbortSource(req.reason);
+        const prepared = prepareAbortSession(req);
+        // A user stop lands when its Goal pause has run: the Goal is paused and the
+        // stop cascade owns the background work, even while the Turn still closes.
+        let stopLanded = false;
         const result = await this.withSessionLifecycle('abort', async () => {
             if (!(await this.options.sessionReader.find(req.id)))
                 throw sessionNotFound(req.id);
-            return this.options.turn.abort({
-                sessionId: req.id,
-                ...(req.turnId ? { turnId: req.turnId } : {}),
-                reason: req.reason ?? 'user',
-                ...(abortSource === 'user_stop' || abortSource === 'session_leave'
-                    ? {
-                        // Leaving a conversation pauses its Goal exactly like an explicit
-                        // stop; only `user_stop` additionally cascades into background work.
-                        onAccepted: () => this.pauseActiveGoalForAbort(req.id),
-                    }
-                    : {}),
-            });
+            if ((await this.getActiveTurn(req.id))?.ownedByOtherRuntime) {
+                // Only the Runtime holding the lease can stop this Turn. Leaving the
+                // Session is a no-op here; an explicit stop must not report success or
+                // pause a Goal that the other Runtime is still driving. Archiving differs
+                // on purpose (SessionLifecycleApplication.pauseActiveGoalForArchive): it
+                // ends the Session for the user, so it pauses the Goal whoever runs it.
+                if (prepared.abortSource === 'session_leave')
+                    return { status: 'not-running' };
+                throw turnOwnedByOtherRuntimeError();
+            }
+            // A stop of the Session that names no Turn also reaches the user's input still waiting for the
+            // inbox Worker: it never starts, as with a Turn submission stopped before it begins (spec 5).
+            if (!req.turnId)
+                stopUserInput(this.options.userInputInbox?.(), req.id);
+            return this.options.turn.abort(buildSessionAbortInput({
+                req,
+                prepared,
+                onAcceptedGoalPause: async () => {
+                    await this.pauseActiveGoalForAbort(req.id);
+                    stopLanded = true;
+                },
+            }));
         });
         if (result.status === 'aborted' ||
             result.status === 'released' ||
-            result.status === 'not-running') {
+            result.status === 'not-running' ||
+            // The Turn keeps closing after the wait; the stop itself has landed, and
+            // the Turn's terminal event reports the close (see CONTEXT.md, 正在停止).
+            (result.status === 'abort-timeout' && stopLanded)) {
             return { success: true };
         }
         const timeout = result.status === 'abort-timeout';
@@ -184,10 +279,45 @@ export class ConversationApplication {
             // Turn abort is authoritative; Goal pause remains a best-effort side effect.
         }
     }
-    async enqueueMessage(_ctx, req) {
-        const reviewAdmissionError = await this.reviewAdmissionError(req);
-        if (reviewAdmissionError)
-            throw reviewAdmissionError;
+    /**
+     * A side message that only joined the Queue is accepted too, and starts no Turn
+     * that could report the user came back. Attachments the send did not keep are
+     * released here as well.
+     */
+    async afterDirectSend(sessionId, result, prepared) {
+        if (result.accepted)
+            await this.noteUserMessageAccepted(sessionId);
+        if (!keepsCreatedAttachments(result))
+            await prepared.discardCreated();
+    }
+    /**
+     * A message the user submitted means the user is attending this Session again,
+     * so a pending Token Plan auto-resume plan must not outlive it. Best effort:
+     * the submitted message is authoritative either way.
+     */
+    async noteUserMessageAccepted(sessionId) {
+        try {
+            await this.options.noteUserMessageAccepted?.(sessionId);
+        }
+        catch {
+            // The submission stands; dropping a pending plan is a side effect.
+        }
+    }
+    /**
+     * The rest of an entry for the user's message (event-driven spec 5): a coordinator's main
+     * conversation has its inbox's Worker run it in that Session's order; every other Session, or a
+     * host without an inbox, runs it at once. Its answer or error comes back unchanged.
+     */
+    userMessage(sessionId, dedupeKey, request, entry) {
+        return runUserMessage(this.options.userInputInbox?.(), { sessionId, dedupeKey, request }, entry);
+    }
+    enqueueMessage(ctx, req) {
+        return this.userMessage(req.id, queuedDedupeKey(req), req, () => this.enqueueMessageNow(ctx, req));
+    }
+    async enqueueMessageNow(ctx, req) {
+        const reviewError = reviewAdmissionError(req);
+        if (reviewError)
+            throw reviewError;
         let result;
         let discardCreated = async () => undefined;
         try {
@@ -197,7 +327,7 @@ export class ConversationApplication {
                 sessionId: input.sessionId,
                 allowQueue: true,
                 input: input.input,
-                provenance: enqueueMessageProvenance(req),
+                provenance: remoteControlProvenance(ctx, enqueueMessageProvenance(req)),
                 ...enqueueSubmissionMetadata(input),
             });
         }
@@ -212,6 +342,11 @@ export class ConversationApplication {
         if (result.mode !== 'queued') {
             throw new Error('Queue-enabled submit returned a non-queued result');
         }
+        if (!result.queue.replayed)
+            reportStartedTurn(req.id, result.turnId);
+        // A Queue entry starts no Turn, so nothing else tells the Runtime the user
+        // is attending this Session again.
+        await this.noteUserMessageAccepted(req.id);
         return { itemId: result.queue.itemId, status: 'queued', position: result.queue.position };
     }
     async requestCompaction(_ctx, req) {
@@ -273,6 +408,13 @@ function queueContinueApplicationError(result, sessionId) {
     }
     return new ApplicationError(409, 'local_queue_continue_not_ready', 'The paused Queue head could not be started');
 }
+function resumeAnchors(req, activeSide) {
+    return {
+        ...(req.afterMsgId ? { afterMsgId: req.afterMsgId } : {}),
+        ...(req.afterCursor ? { afterCursor: req.afterCursor } : {}),
+        ...(activeSide && !req.afterMsgId && !req.afterCursor ? { replayFromStart: true } : {}),
+    };
+}
 function shouldWaitForTerminal(drainQueued, status) {
     return drainQueued === true || status === 'started';
 }
@@ -296,7 +438,13 @@ function requireNonEmpty(value) {
         return undefined;
     return value.trim().length === 0 ? undefined : value;
 }
-async function toDirectSendInput(req, registration) {
+/** Admissions and recorded undelivered rows keep attachments; a duplicate reuses the original's. */
+function keepsCreatedAttachments(result) {
+    if (!result.accepted)
+        return 'undelivered' in result && result.undelivered !== undefined;
+    return !('outcome' in result && result.outcome === 'duplicate');
+}
+export async function toDirectSendInput(req, registration) {
     const executionOptions = directExecutionOptions(req);
     const materialized = await materializeLocalAttachmentInputs(registration, {
         sessionId: req.id,
@@ -351,128 +499,6 @@ function executionDeadlineAdmissionError(req, options = {}) {
     }
     return undefined;
 }
-function outputContractField(req) {
-    if (req.outputFormat !== undefined && req.outputSchema !== undefined) {
-        throw new ApplicationError(400, 'local_output_format_conflict', 'outputFormat and outputSchema cannot be used together.');
-    }
-    if (req.outputSchema !== undefined) {
-        return {
-            outputContract: {
-                type: 'json_schema',
-                schema: snapshotLegacyOutputSchema(req.outputSchema),
-            },
-        };
-    }
-    if (req.outputFormat === undefined)
-        return {};
-    if (!isPlainRecord(req.outputFormat)) {
-        throw invalidOutputFormat('outputFormat must be an object with a supported type.');
-    }
-    if (req.outputFormat.type === 'json_object') {
-        assertExactKeys(req.outputFormat, ['type'], 'json_object outputFormat');
-        return { outputContract: { type: 'json_object' } };
-    }
-    if (req.outputFormat.type === 'json_schema') {
-        assertExactKeys(req.outputFormat, ['type', 'schema'], 'json_schema outputFormat');
-        return {
-            outputContract: {
-                type: 'json_schema',
-                schema: snapshotJsonSchemaObject(req.outputFormat.schema, 'outputFormat.schema'),
-            },
-        };
-    }
-    throw invalidOutputFormat('outputFormat.type must be json_object or json_schema.');
-}
-function snapshotLegacyOutputSchema(value) {
-    if (!isPlainRecord(value)) {
-        throw invalidOutputFormat('outputSchema must be a JSON Schema object.');
-    }
-    // Keep the legacy Host snapshot semantics, including optional undefined values.
-    // Detach before attachment registration; Host validation still runs downstream.
-    try {
-        return structuredClone(value);
-    }
-    catch {
-        throw invalidOutputFormat('outputSchema must support structured cloning.');
-    }
-}
-function snapshotJsonSchemaObject(value, field) {
-    if (!isPlainRecord(value)) {
-        throw invalidOutputFormat(`${field} must be a JSON Schema object.`);
-    }
-    return snapshotJsonValue(value, field, new Set());
-}
-function snapshotJsonValue(value, path, ancestors) {
-    if (value === null || typeof value === 'string' || typeof value === 'boolean')
-        return value;
-    if (typeof value === 'number') {
-        if (Number.isFinite(value))
-            return value;
-        throw invalidOutputFormat(`${path} must contain only finite JSON numbers.`);
-    }
-    if (typeof value !== 'object') {
-        throw invalidOutputFormat(`${path} must contain only JSON-compatible values.`);
-    }
-    return snapshotJsonComposite(value, path, ancestors);
-}
-function snapshotJsonComposite(value, path, ancestors) {
-    if (ancestors.has(value)) {
-        throw invalidOutputFormat(`${path} must not contain circular references.`);
-    }
-    ancestors.add(value);
-    try {
-        return Array.isArray(value)
-            ? snapshotJsonArray(value, path, ancestors)
-            : snapshotJsonRecord(value, path, ancestors);
-    }
-    finally {
-        ancestors.delete(value);
-    }
-}
-function snapshotJsonArray(value, path, ancestors) {
-    if (Object.getOwnPropertySymbols(value).length > 0) {
-        throw invalidOutputFormat(`${path} must not contain symbol properties.`);
-    }
-    const snapshot = Array.from({ length: value.length }, (_, index) => {
-        if (!Object.prototype.hasOwnProperty.call(value, index)) {
-            throw invalidOutputFormat(`${path}[${String(index)}] must not be an array hole.`);
-        }
-        return snapshotJsonValue(value[index], `${path}[${String(index)}]`, ancestors);
-    });
-    return Object.freeze(snapshot);
-}
-function snapshotJsonRecord(value, path, ancestors) {
-    if (!isPlainRecord(value)) {
-        throw invalidOutputFormat(`${path} must contain only plain JSON objects.`);
-    }
-    if (Object.getOwnPropertySymbols(value).length > 0) {
-        throw invalidOutputFormat(`${path} must not contain symbol properties.`);
-    }
-    const snapshot = {};
-    for (const [key, child] of Object.entries(value)) {
-        Object.defineProperty(snapshot, key, {
-            value: snapshotJsonValue(child, `${path}.${key}`, ancestors),
-            enumerable: true,
-            configurable: false,
-            writable: false,
-        });
-    }
-    return Object.freeze(snapshot);
-}
-function assertExactKeys(value, allowedKeys, field) {
-    if (Object.keys(value).some((key) => !allowedKeys.includes(key))) {
-        throw invalidOutputFormat(`${field} contains unsupported fields.`);
-    }
-}
-function isPlainRecord(value) {
-    if (typeof value !== 'object' || value === null || Array.isArray(value))
-        return false;
-    const prototype = Object.getPrototypeOf(value);
-    return prototype === Object.prototype || prototype === null;
-}
-function invalidOutputFormat(message) {
-    return new ApplicationError(400, 'local_output_format_invalid', message);
-}
 function messageProvenance(req) {
     if (req.clientIntent === 'cloud-handoff') {
         return {
@@ -502,6 +528,21 @@ function messageProvenance(req) {
         },
     };
 }
+/**
+ * Marks a message a paired phone sent over Remote Control (the bridge sets this header, see
+ * http/app.ts): nobody at this computer answers questions such as the background desktop card.
+ */
+function fromRemoteControl(ctx) {
+    return ctx.fromRemoteControl === true;
+}
+function remoteControlProvenance(ctx, provenance) {
+    if (!fromRemoteControl(ctx))
+        return provenance;
+    return {
+        ...provenance,
+        sourceContext: { ...provenance.sourceContext, remoteControl: true },
+    };
+}
 function enqueueMessageProvenance(req) {
     if (req.reviewRequest || req.clientIntent === 'cloud-handoff')
         return messageProvenance(req);
@@ -524,6 +565,7 @@ function normalizedRetryClientIntent(clientIntent, content, hasAttachments) {
 function toAgentHostUserInput(req, text, attachments) {
     return {
         text,
+        ...(req.computerUse ? { computerUse: structuredClone(req.computerUse) } : {}),
         ...(attachments.length > 0 ? { attachments } : {}),
         ...(req.model ? { model: toUserModelSelection(req.model) } : {}),
         ...(req.computerUse ? { computerUse: { enable: req.computerUse.enable } } : {}),
@@ -610,6 +652,11 @@ function compactionResponse(result, sessionId) {
     }
     if (outcome.status === 'failed') {
         const message = outcome.error instanceof Error ? outcome.error.message : String(outcome.error);
+        // Bunny context reset spec 5.4: a file that could not be written has its own prompt.
+        if (outcome.error instanceof BunnyContextResetError &&
+            outcome.error.category === 'write_failed') {
+            throw new ApplicationError(500, 'local_bunny_reset_write_failed', message);
+        }
         throw new ApplicationError(500, 'local_compaction_failed', message);
     }
     throw new ApplicationError(409, 'local_compaction_aborted', outcome.reason ?? 'Compaction aborted');
@@ -621,8 +668,9 @@ function lifecycleSucceeded(result) {
         return result.status === 'aborted' || result.status === 'released';
     return true;
 }
-function sessionNotFound(sessionId) {
-    return new ApplicationError(404, 'local_session_not_found', `Session not found: ${sessionId}`);
+/** Reuses the existing busy key so every client already recognizes it. */
+function turnOwnedByOtherRuntimeError() {
+    return new ApplicationError(409, 'local_session_busy', 'Session is running in another MCode process. Stop it from that process.');
 }
 function enqueueApplicationError(error) {
     if (error instanceof QueueServiceError)
@@ -644,59 +692,21 @@ function sendMessagePreparationError(error) {
 function streamOpenError(status, key, message) {
     return { ok: false, status, body: { sseErrorCode: 0, code: status, key, message } };
 }
-function submissionApplicationError(reason, sessionId) {
-    if (reason === 'invalid-input') {
-        return new ApplicationError(400, 'local_queue_invalid', 'Queue message is invalid');
-    }
-    return compactionRejectionError(reason, sessionId);
+/** Wire options of a stream opened by this request; each stream keeps its own budget. */
+function streamWireOptions(req) {
+    return req.toolResultInlineBytes === undefined
+        ? {}
+        : { toolResultInlineBytes: req.toolResultInlineBytes };
 }
-function compactionRejectionError(...args) {
-    const admissionError = turnAdmissionError(args[0]);
-    return admissionError
-        ? new ApplicationError(admissionError.status, admissionError.key, admissionError.message)
-        : genericRejectionError(...args);
-}
-function genericRejectionError(reason, sessionId) {
-    if (reason === 'invalid-session')
-        return sessionNotFound(sessionId);
-    if (reason === 'invalid-input') {
-        return new ApplicationError(400, 'local_turn_invalid_input', 'Turn input is invalid');
-    }
-    if (reason === 'priority-blocked') {
-        return new ApplicationError(409, 'local_session_has_queued_messages', 'An earlier queued message has priority');
-    }
-    if (reason === 'ingress-conflict') {
-        return new ApplicationError(409, 'local_turn_ingress_conflict', 'Turn ingress conflicts');
-    }
-    const planError = planRejectionError(reason);
-    if (planError)
-        return planError;
-    if (reason === 'duplicate') {
-        return new ApplicationError(409, 'local_turn_duplicate', 'Turn was already accepted');
-    }
-    if (reason === 'session-deleting') {
-        return new ApplicationError(409, 'local_session_deleting', 'Session is being deleted');
-    }
-    if (reason === 'session-mutating') {
-        return new ApplicationError(409, 'local_session_mutating', 'Session conversation is being changed');
-    }
-    if (reason === 'compaction-active') {
-        return new ApplicationError(409, 'local_session_compacting', 'Session compaction is active');
-    }
-    return new ApplicationError(409, 'local_session_busy', 'Session already has an active Turn. Retry with queueing enabled to deliver it later.');
-}
-function planRejectionError(reason) {
-    if (reason === 'policy:plan:lifecycle-active') {
-        return new ApplicationError(409, 'local_plan_lifecycle_active', 'Plan review processing must finish before this request can run');
-    }
-    if (reason === 'policy:plan:questionnaire-active') {
-        return new ApplicationError(409, 'local_plan_questionnaire_active', 'Resolve the pending questionnaire before entering Plan Mode');
-    }
-    if (reason === 'policy:plan:entry-disabled') {
-        return new ApplicationError(409, 'local_plan_entry_disabled', 'New Plan Mode entry is temporarily disabled');
-    }
-    if (reason === 'policy:plan:mode-conflict') {
-        return new ApplicationError(409, 'local_plan_mode_conflict', 'Session mode changed before Plan Mode entry');
+/**
+ * The conversation's create-time app mode does not gate Review: the client offers `/review`
+ * by the current global mode, and the Review child Session always runs in coding mode.
+ */
+export function reviewAdmissionError(req) {
+    if (!req.reviewRequest)
+        return undefined;
+    if (req.reviewRequest.scope !== 'local_changes') {
+        return new ApplicationError(400, 'local_review_scope_unsupported', 'Only reviewRequest.scope="local_changes" is supported.');
     }
     return undefined;
 }

@@ -87,7 +87,6 @@ const SECRET_NAME_REGEX = /^[A-Z][A-Z0-9_]{0,63}$/;
 const SECRET_VALUE_MAX_BYTES = 4096;
 /** 支持的子命令集合 —— 用于 command trim 后的归一化校验。 */
 const SECRET_COMMANDS = ['list', 'create', 'update', 'delete'];
-// ─── tool def ───────────────────────────────────────────────────────────
 export const SecretToolDef = {
     name: 'secret',
     description: `Create, list, update, and delete the user's encrypted secrets for cloud tools.
@@ -104,7 +103,6 @@ Secret names must be uppercase env-var names, e.g. OPENAI_API_KEY.`,
         })),
     }),
 };
-// ─── command / args 归一化 ─────────────────────────────────────────────
 /**
  * 把 raw command 归一化到 `SecretCommand` 之一。
  *   - 多余空白 trim
@@ -167,7 +165,6 @@ function parseCliArgs(raw) {
     }
     return out;
 }
-// ─── 共享 helper ────────────────────────────────────────────────────────
 function businessFailureResult(command, resp) {
     const statusCode = resp.base_resp?.status_code ?? 0;
     const message = resp.base_resp?.status_msg ??
@@ -200,7 +197,6 @@ function projectMeta(meta) {
         ...(meta.last_used_at !== undefined ? { last_used_at: meta.last_used_at } : {}),
     };
 }
-// ─── tool impl ─────────────────────────────────────────────────────────
 let CloudSecretTool = (() => {
     let _classDecorators = [bindTool(SecretToolDef)];
     let _classDescriptor;
@@ -370,7 +366,6 @@ let CloudSecretTool = (() => {
     return CloudSecretTool = _classThis;
 })();
 export { CloudSecretTool };
-// ─── formatters ─────────────────────────────────────────────────────────
 function formatListResp(entries) {
     if (entries.length === 0) {
         return 'No secrets configured. Use secret({ command: "create", args: "--name=... --value=..." }) to add one.';

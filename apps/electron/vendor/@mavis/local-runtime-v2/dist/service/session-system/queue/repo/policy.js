@@ -1,4 +1,3 @@
-import { queueRoutingFingerprint } from '../routing.js';
 import { isQueueMessageInput, isQueueMessageSource, isQueueImmediateSendBatch } from './codec.js';
 export function validEnqueue(input) {
     return (input.session.sessionId.length > 0 &&
@@ -43,9 +42,6 @@ export function completePermutation(items, ids) {
         new Set(ids).size === ids.length &&
         ids.every((id) => items.some((item) => item.itemId === id)));
 }
-export function routingFingerprint(item) {
-    return queueRoutingFingerprint(item);
-}
 function emptyMessage(message) {
     return message.content.length === 0 && message.attachments.length === 0;
 }
@@ -54,5 +50,41 @@ function validEnqueueMetadata(input) {
         isQueueImmediateSendBatch(input.immediateSendBatch)) &&
         (input.createdAt === undefined || Number.isFinite(input.createdAt)) &&
         (input.expiresAt === undefined || Number.isFinite(input.expiresAt)));
+}
+function activeClaim(item, liveness) {
+    if (liveness.scope?.claimedAtOrBeforeMs !== undefined &&
+        item.claimedAt !== undefined &&
+        item.claimedAt <= liveness.scope.claimedAtOrBeforeMs) {
+        return false;
+    }
+    return (Boolean(item.claimOwnerId) &&
+        item.claimedAt !== undefined &&
+        (item.claimLeaseExpiresAt ?? item.claimedAt + liveness.claimLeaseMs) > liveness.nowMs &&
+        liveness.isOwnerAlive(item.claimOwnerId));
+}
+export function transferExpired(item, nowMs) {
+    return item.expiresAt !== undefined && item.expiresAt <= nowMs;
+}
+export function groupRecoverable(items, liveness) {
+    const grouped = new Map();
+    items.forEach((item) => {
+        if (item.status !== 'claimed' || !item.claimId)
+            return;
+        grouped.set(item.claimId, [...(grouped.get(item.claimId) ?? []), item]);
+    });
+    return new Map([...grouped].filter(([, claimed]) => !claimed.some((item) => activeClaim(item, liveness))));
+}
+export function replaceItemMessage(item, message) {
+    const { channelContext, ...withoutContext } = item;
+    void channelContext;
+    const replacement = {
+        ...message,
+        ...(item.message.clientIntent !== undefined ? { clientIntent: item.message.clientIntent } : {}),
+    };
+    return {
+        ...withoutContext,
+        message: replacement,
+        ...(replacement.channelContext ? { channelContext: replacement.channelContext } : {}),
+    };
 }
 //# sourceMappingURL=policy.js.map

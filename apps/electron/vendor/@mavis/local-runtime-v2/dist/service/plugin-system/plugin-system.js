@@ -1,20 +1,22 @@
-import path from 'node:path';
-import { EMPTY_CONNECTOR_RUNTIME } from './app/runtime.js';
+import { LOCAL_PLUGIN_MARKETPLACE } from '@mavis/shared';
+import { logger } from '../../infra/logging/logger.js';
 import { PluginSystemError } from './errors.js';
 import { PluginSystemMetrics } from './metrics.js';
 import { PluginCapabilityGenerationRegistry } from './mcp/generation-registry.js';
 import { PluginMcpRuntime } from './mcp/runtime.js';
 import { PluginMiniAppPublicationController } from './plugin/runtime/miniapp/controller.js';
 import { prepareMiniAppTurn } from './plugin/runtime/miniapp/turn-preparation.js';
-import { deferred, assertOfficialMutationScope, revokeOfficialPluginSelection, assertPluginSystemPublicationAttached, capturePluginSystemTurnCapabilities, findLocalPlugin, ignoreFailure, normalizedPluginName, preparePluginSystemTurnCapabilities, runAfter, scopeKey, resolvePluginRepositoryScope, settleInBackground, waitForScopedOperation, } from './plugin-system-helpers.js';
-import { LocalPluginDirectoryWatcher, } from './plugin/runtime/local-directory-watcher.js';
+import { deferred, assertOfficialMutationScope, revokeOfficialPluginSelection, assertPluginSystemPublicationAttached, capturePluginSystemTurnCapabilities, createPluginAccountHoldGate, createInstalledExtensionSource, ignoreFailure, runAfter, scopeKey, resolvePluginRepositoryScope, settleInBackground, toSelector, waitForScopedOperation, } from './plugin-system-helpers.js';
+import { restoreMacAppLinks } from './plugin/local/mac-app-roots.js';
+import { LocalPluginLifecycle } from './plugin/local/local-plugin-lifecycle.js';
+import { createLocalPluginDirectoryWatcher, } from './plugin/runtime/local-directory-watcher.js';
 import { MarketplacePreviewCache, PluginMarketplacePreview, } from './plugin/runtime/marketplace-preview.js';
-import { decidePreparedOfficialSync, handleIncompleteOfficialSync, OfficialPluginRecovery, prepareOfficialFullState, prepareOfficialMutation, waitForOfficialPublication, } from './plugin/runtime/official-operations.js';
-import { buildCustomOnlySnapshot, localSnapshotInventory, readPluginSnapshotInputs, removedPluginHookNames, } from './plugin/runtime/snapshot-inputs.js';
-import { PluginPackageStorage, } from './plugin/runtime/package-storage.js';
+import { OfficialPluginRecovery, prepareOfficialMutation, runOfficialSynchronizationAttempt, } from './plugin/runtime/official-operations.js';
+import { buildCustomOnlySnapshot, deactivatedPluginNames, localSnapshotInventory, readOfficialPluginInstallations, readPluginSnapshotInputs, } from './plugin/runtime/snapshot-inputs.js';
+import { PluginPackageStorage } from './plugin/runtime/package-storage.js';
 import { materializeOfficialPluginArchive, } from './plugin/package/archive-cache.js';
-import { PluginSnapshotBuilder, EMPTY_PLUGIN_SNAPSHOT, withPluginMcpRuntime, withPluginSnapshotRevision, } from './plugin/runtime/snapshot-builder.js';
-import { assertPluginPublicationFence, completePluginPublication, commitPreparedPluginPublication, isPublicationSuperseded, officialPublicationOptions, preparePluginPublication, recoverDestructivePluginPublication, throwRecoveredDestructivePublicationFailure, preparedPluginPublicationFinalizer, PluginMcpDiscoveryScheduler, rollbackPreparedPluginPublication, sameLocalPluginProjection, } from './publication.js';
+import { PluginSnapshotBuilder, normalizedPluginNames, snapshotBuilderPolicy, EMPTY_PLUGIN_SNAPSHOT, withPluginMcpRuntime, withPluginSnapshotRevision, } from './plugin/runtime/snapshot-builder.js';
+import { assertPluginPublicationFence, completePluginPublication, commitPreparedPluginPublication, officialPublicationOptions, preparePluginPublication, recoverDestructivePluginPublication, throwRecoveredDestructivePublicationFailure, preparedPluginPublicationFinalizer, PluginMcpDiscoveryScheduler, rollbackPreparedPluginPublication, sameLocalPluginProjection, } from './publication.js';
 export class PluginSystem {
     options;
     builder;
@@ -35,6 +37,7 @@ export class PluginSystem {
     snapshotReservations = new WeakMap();
     miniAppPublication;
     lastCachedRestoreScopeKey = '';
+    publishedScopeKey = '';
     cachedRestore;
     desiredScopeKey = '';
     pendingMiniAppScopeRetirement;
@@ -54,12 +57,23 @@ export class PluginSystem {
     mcpRuntime;
     capabilityGenerations;
     metrics;
-    connectorRuntime;
     packageStorage;
     localDirectoryWatcher;
+    local;
+    snapshotListeners = new Set();
+    /** Extension modules of the published snapshot's effective Plugins, whatever their source. */
+    installedExtensions = createInstalledExtensionSource(() => this.snapshot, this.snapshotListeners);
+    forbiddenPluginNames;
+    accountHoldGate;
     constructor(options) {
         this.options = options;
-        this.builder = new PluginSnapshotBuilder(options.mcpNames);
+        this.accountHoldGate = createPluginAccountHoldGate(options, {
+            isDisposed: () => this.disposed,
+            readScope: () => this.readScope(),
+            synchronizeAfterRelease: () => this.synchronizeAfterAccountHoldRelease(),
+        });
+        this.forbiddenPluginNames = normalizedPluginNames(options.forbiddenPluginNames);
+        this.builder = new PluginSnapshotBuilder(options.mcpNames, snapshotBuilderPolicy(this.forbiddenPluginNames, options));
         this.metrics = new PluginSystemMetrics(options.metrics);
         this.packageStorage = new PluginPackageStorage({
             dataDir: options.dataDir,
@@ -87,6 +101,8 @@ export class PluginSystem {
             packageStorage: this.packageStorage,
             builder: this.builder,
             isLocalEnabled: (root) => this.options.repository.isLocalPluginEnabled(root),
+            accountId: () => this.options.authContextGetter()?.realUserID ?? '',
+            miniAppGrants: this.options.repository,
             recordReservations: (snapshot, reservations) => this.snapshotReservations.set(snapshot, reservations),
             initializeStarted: () => this.initializeStarted,
             isDisposed: () => this.disposed,
@@ -103,14 +119,34 @@ export class PluginSystem {
                 this.localStateRevision += 1;
                 this.marketplacePreview.invalidate();
             },
+            requestCachedRebuild: () => this.scheduleCachedRebuild(),
+            officialReconciler: options.officialReconciler,
         });
-        const onLocalDirectoryChange = () => this.publishExternalLocalPluginChanges();
-        this.localDirectoryWatcher = options.localDirectoryWatcherFactory
-            ? options.localDirectoryWatcherFactory(onLocalDirectoryChange)
-            : new LocalPluginDirectoryWatcher(path.join(options.dataDir, 'plugins'), onLocalDirectoryChange);
+        this.localDirectoryWatcher = createLocalPluginDirectoryWatcher(options, () => this.publishExternalLocalPluginChanges(), () => this.packageStorage.listLinkedRoots());
+        this.local = new LocalPluginLifecycle({
+            dataDir: options.dataDir,
+            repository: options.repository,
+            packageStorage: this.packageStorage,
+            admit: async () => {
+                await this.initialization.promise;
+                this.assertUsable();
+            },
+            runExclusive: (operation) => this.runExclusive(operation),
+            readInputs: () => this.readSnapshotBuildInputs(this.readScope(), false, {}),
+            project: (inputs) => this.marketplacePreview.buildFromInputs(inputs),
+            buildPublication: (inputs, buildOptions) => this.miniAppPublication.buildPublicationSnapshot(inputs, buildOptions),
+            publish: (next, publicationOptions) => this.miniAppPublication.prepareSnapshotPublication(next, publicationOptions),
+            readProjection: () => this.refreshLocalPluginsForMarketplace({ reuseCached: true }),
+            recordMutation: () => {
+                this.localStateRevision += 1;
+                this.marketplacePreview.invalidate();
+            },
+            recordLocalRemoval: (name) => this.options.onLocalPluginRemoved?.(name),
+            linksChanged: () => settleInBackground(this.localDirectoryWatcher.refreshRoots?.() ?? Promise.resolve()),
+            pluginRemoved: (id) => options.mcpCredentials?.deleteLocalPlugin(id),
+        });
         this.mcpRuntime = options.mcpRuntime ?? new PluginMcpRuntime();
         this.capabilityGenerations = new PluginCapabilityGenerationRegistry(this.snapshot.revision, this.mcpRuntime);
-        this.connectorRuntime = options.connectorRuntime ?? EMPTY_CONNECTOR_RUNTIME;
         this.officialRecovery = new OfficialPluginRecovery({
             delaysMs: options.officialRecoveryDelaysMs,
             isCurrentScope: (requested) => !this.disposed && requested === this.desiredScopeKey,
@@ -132,6 +168,15 @@ export class PluginSystem {
     }
     get currentSnapshot() {
         return this.snapshot;
+    }
+    /** Notified after every published snapshot replacement; returns the unsubscribe. */
+    subscribeSnapshotChanges(listener) {
+        this.snapshotListeners.add(listener);
+        return () => this.snapshotListeners.delete(listener);
+    }
+    /** Install surface for packages that do not come from the official Registry. */
+    get localInstaller() {
+        return this.local;
     }
     attachPublicationPort(port) {
         if (this.publicationPort)
@@ -155,6 +200,21 @@ export class PluginSystem {
         ]);
         this.assertUsable();
     }
+    /**
+     * Returns the published snapshot once the current scope's cached restore has
+     * completed, or the read-only disk/SQLite projection while startup or scope
+     * restore is still warming MCP servers.
+     */
+    async readReadyRosterSnapshot() {
+        await this.initialization.promise;
+        this.assertUsable();
+        const scope = this.captureOfficialScope();
+        const currentKey = scopeKey(scope);
+        if (this.publishedScopeKey === currentKey && this.desiredScopeKey === currentKey) {
+            return this.snapshot;
+        }
+        return this.marketplacePreview.read({ reuseCached: true });
+    }
     async prepareMiniAppTurn(input) {
         this.assertUsable();
         return prepareMiniAppTurn(this.miniAppPublication, input, () => ({
@@ -162,23 +222,34 @@ export class PluginSystem {
             inventory: this.mcpRuntime.exportInventory?.(),
         }));
     }
-    async prepareTurnCapabilities(signal) {
-        this.assertUsable();
-        return preparePluginSystemTurnCapabilities(this.connectorRuntime, signal);
+    /** A session sees the published snapshot with its own preview overlay applied. */
+    sessionSnapshot(sessionId) {
+        return this.options.sessionOverlays?.snapshotFor(sessionId, this.snapshot) ?? this.snapshot;
     }
-    captureTurnCapabilities(preparation) {
-        return capturePluginSystemTurnCapabilities(this.snapshot.turnCapabilities, preparation);
+    captureTurnCapabilities(input) {
+        this.assertUsable();
+        const snapshot = input ? this.sessionSnapshot(input.sessionId) : this.snapshot;
+        return capturePluginSystemTurnCapabilities(snapshot.turnCapabilities);
     }
     retainTurnCapabilities(capabilities) {
-        this.capabilityGenerations.retain(capabilities.revision);
+        const overlays = this.options.sessionOverlays;
+        if (overlays)
+            overlays.retain(capabilities.revision, this.capabilityGenerations);
+        else
+            this.capabilityGenerations.retain(capabilities.revision);
     }
     releaseTurnCapabilities(capabilities) {
-        this.capabilityGenerations.release(capabilities.revision);
+        const overlays = this.options.sessionOverlays;
+        if (overlays)
+            overlays.release(capabilities.revision, this.capabilityGenerations);
+        else
+            this.capabilityGenerations.release(capabilities.revision);
     }
     onHostIdle() {
         this.attemptPublication();
     }
     authContextChanged() {
+        this.miniAppPublication.grants.authContextChanged();
         if (this.disposed || !this.initializeStarted)
             return;
         this.captureOfficialScope();
@@ -187,6 +258,23 @@ export class PluginSystem {
         this.marketplacePreview.invalidate();
         if (this.initializeStarted)
             this.scheduleCachedRebuild();
+    }
+    /** One tools/list on the published generation with credentials attached; never authorizes. */
+    async probeMcpServer(serverName) {
+        this.assertUsable();
+        return ((await this.mcpRuntime.probe?.(serverName)) ?? new Error('Plugin MCP probe is unavailable'));
+    }
+    /**
+     * Lists these servers again after their credentials changed. The rebuilt generation keeps every
+     * other inventory, so only the forgotten servers are warming and discovered immediately.
+     */
+    async rediscoverMcpServers(serverNames) {
+        await this.initialization.promise;
+        this.assertUsable();
+        await this.runExclusive(async () => {
+            this.mcpRuntime.forgetInventories?.(serverNames);
+            await this.rebuildForCurrentScope(false);
+        });
     }
     async refresh() {
         await this.initialization.promise;
@@ -222,10 +310,29 @@ export class PluginSystem {
         }
         return scope ? { ...scope } : undefined;
     }
-    async revokeOfficialSelection(pluginName, scope) {
+    async revokeOfficialSelection(pluginName, scope, reason) {
         this.assertUsable();
         assertOfficialMutationScope(scope, this.desiredScopeKey, this.readScope());
-        await this.options.onOfficialPluginRevoked?.({ pluginName, scope });
+        await this.options.onOfficialPluginRevoked?.({
+            pluginName,
+            scope,
+            ...(reason ? { reason } : {}),
+        });
+    }
+    /**
+     * 解封后的官方插件补对账。失败不能静默丢掉：记一条 warn 并把当前登录 scope 交给有界恢复器，
+     * 免得解封瞬间的网络抖动让封控期的官方插件状态永久不同步。
+     */
+    async synchronizeAfterAccountHoldRelease() {
+        try {
+            await this.synchronizeOfficialState(true, 'recovery');
+        }
+        catch (error) {
+            logger.warn({ error_name: error instanceof Error ? error.name : 'unknown' }, 'official plugin catch-up after account hold release failed; scheduling recovery');
+            const scope = this.readScope();
+            if (scope)
+                this.requestOfficialRecovery(scope);
+        }
     }
     requestOfficialRecovery(expectedScope) {
         if (this.disposed ||
@@ -265,9 +372,6 @@ export class PluginSystem {
                 await this.miniAppPublication.prepareSnapshotPublication(next, officialPublicationOptions(prepared, completion, () => new PluginSystemError('SCOPE_CHANGED', 'official Plugin identity changed')));
                 this.officialStateRevision += 1;
                 this.marketplacePreview.invalidate();
-                if (!mutation.installExists || !mutation.enabled) {
-                    this.options.onPluginDeactivated?.(mutation.pluginName);
-                }
             }
             catch (error) {
                 await prepared?.abort();
@@ -278,14 +382,7 @@ export class PluginSystem {
     async listOfficialPluginInstallations() {
         await this.initialization.promise;
         const scope = this.captureOfficialScope();
-        if (!scope)
-            return [];
-        try {
-            return this.options.repository.loadOfficialState(scope)?.installations ?? [];
-        }
-        catch {
-            return [];
-        }
+        return readOfficialPluginInstallations(this.options.repository, scope);
     }
     async listOfficialPluginStates() {
         return this.packageStorage.readInstalledOfficialPluginStates(await this.listOfficialPluginInstallations());
@@ -297,70 +394,12 @@ export class PluginSystem {
             cacheRoot: this.options.officialCacheRoot,
         });
     }
-    async setLocalPluginEnabled(pluginName, enabled) {
-        await this.initialization.promise;
-        this.assertUsable();
-        return this.runExclusive(async () => {
-            const inputs = await this.readSnapshotBuildInputs(this.readScope(), false, {});
-            const discovered = this.marketplacePreview.buildFromInputs(inputs);
-            const target = findLocalPlugin(discovered, pluginName);
-            if (!target) {
-                throw new PluginSystemError('PLUGIN_NOT_FOUND', 'local Plugin is not installed');
-            }
-            const priorEnabled = this.options.repository.isLocalPluginEnabled(target.rootPath);
-            const completion = deferred();
-            const next = this.miniAppPublication.buildPublicationSnapshot(inputs, {
-                localEnabledOverrides: new Map([[target.rootPath, enabled]]),
-            });
-            await this.miniAppPublication.prepareSnapshotPublication(next, {
-                completion,
-                commit: async () => this.options.repository.setLocalPluginEnabled(target.rootPath, enabled),
-                rollback: async () => this.options.repository.setLocalPluginEnabled(target.rootPath, priorEnabled),
-            });
-            this.localStateRevision += 1;
-            if (!enabled)
-                this.options.onPluginDeactivated?.(target.name);
-            this.marketplacePreview.invalidate();
-            return { installExists: true, enabled };
-        });
+    /** A bare string is a Plugin name without a marketplace. */
+    setLocalPluginEnabled(selector, enabled) {
+        return this.local.setEnabled(toSelector(selector), enabled);
     }
-    async uninstallLocalPlugin(pluginName) {
-        await this.initialization.promise;
-        this.assertUsable();
-        return this.runExclusive(async () => {
-            const inputs = await this.readSnapshotBuildInputs(this.readScope(), false, {});
-            const discovered = this.marketplacePreview.buildFromInputs(inputs);
-            const target = findLocalPlugin(discovered, pluginName);
-            if (!target)
-                return { installExists: false, enabled: false };
-            const rootPath = target.rootPath;
-            const priorEnabled = this.options.repository.isLocalPluginEnabled(rootPath);
-            const completion = deferred();
-            const next = this.miniAppPublication.buildPublicationSnapshot(inputs, {
-                excludedLocalRoots: new Set([rootPath]),
-            });
-            let staged;
-            await this.miniAppPublication.prepareSnapshotPublication(next, {
-                completion,
-                commit: async () => {
-                    staged = await this.packageStorage.stageAcceptedLocalRoot(rootPath);
-                    this.options.repository.setLocalPluginEnabled(rootPath, true);
-                },
-                rollback: async () => {
-                    try {
-                        this.options.repository.setLocalPluginEnabled(rootPath, priorEnabled);
-                    }
-                    finally {
-                        await staged?.restore();
-                    }
-                },
-                finalize: async () => staged?.discard(),
-            });
-            this.localStateRevision += 1;
-            this.options.onPluginDeactivated?.(target.name);
-            this.marketplacePreview.invalidate();
-            return { installExists: false, enabled: false };
-        });
+    uninstallLocalPlugin(selector) {
+        return this.local.uninstallLocal(toSelector(selector));
     }
     async importGithubPlugin(source) {
         await this.initialization.promise;
@@ -369,51 +408,21 @@ export class PluginSystem {
             throw new PluginSystemError('PLUGIN_IMPORT_UNAVAILABLE', 'GitHub Plugin import is unavailable');
         }
         const prepared = await this.options.githubImporter.prepare(source);
-        try {
-            if (!prepared.canImport) {
-                throw new PluginSystemError('PLUGIN_NO_SUPPORTED_CAPABILITY', 'Plugin contains no valid Skill, MCP, or Hook capability');
-            }
-            return await this.runExclusive(async () => {
-                const officialInstallations = await this.listOfficialPluginInstallations();
-                const currentInputs = await this.readSnapshotBuildInputs(this.readScope(), false, {});
-                const current = this.marketplacePreview.buildFromInputs(currentInputs);
-                const key = normalizedPluginName(prepared.plugin.name);
-                if (officialInstallations.some((item) => item.installed && normalizedPluginName(item.name) === key) ||
-                    current.localPlugins.some((item) => normalizedPluginName(item.name) === key)) {
-                    throw new PluginSystemError('PLUGIN_ALREADY_EXISTS', 'Plugin name is already installed');
-                }
-                const accepted = await this.packageStorage.acceptImportedLocalRoot(prepared.stagingRoot, prepared.plugin.name);
-                try {
-                    const nextInputs = await this.readSnapshotBuildInputs(this.readScope(), false, {});
-                    const imported = nextInputs.localPackages.find((item) => normalizedPluginName(item.plugin.name) === key)?.plugin;
-                    if (!imported) {
-                        throw new PluginSystemError('PLUGIN_IMPORT_INVALID', 'Imported Plugin was not readable');
-                    }
-                    const completion = deferred();
-                    const next = this.miniAppPublication.buildPublicationSnapshot(nextInputs, {});
-                    await this.miniAppPublication.prepareSnapshotPublication(next, {
-                        completion,
-                        commit: async () => this.options.repository.setLocalPluginEnabled(accepted.rootPath, true),
-                        rollback: accepted.restore,
-                    });
-                    this.localStateRevision += 1;
-                    this.marketplacePreview.invalidate();
-                    return imported;
-                }
-                catch (error) {
-                    await ignoreFailure(accepted.restore());
-                    throw error;
-                }
-            });
-        }
-        finally {
+        if (!prepared.canImport) {
             await prepared.discard();
+            throw new PluginSystemError('PLUGIN_NO_SUPPORTED_CAPABILITY', 'Plugin contains no valid App, Skill, MCP, Hook, Agent, or Mini App capability');
         }
+        const accepted = await this.local.acceptPreparedPackage(prepared, {
+            id: { name: prepared.plugin.name, marketplace: LOCAL_PLUGIN_MARKETPLACE },
+        });
+        return accepted.plugin;
     }
+    installSharedPlugin = (input) => this.local.acceptSharedPackage(input);
     async dispose() {
         if (this.disposed)
             return;
         this.disposed = true;
+        this.accountHoldGate.detach();
         this.miniAppPublication.cancelPendingStarts();
         for (const plugin of this.snapshot.enabledPlugins)
             this.options.onPluginDeactivated?.(plugin.name);
@@ -441,8 +450,11 @@ export class PluginSystem {
         try {
             assertPluginSystemPublicationAttached(Boolean(this.publicationPort));
             this.desiredScopeKey = scopeKey(this.readScope());
+            await ignoreFailure(restoreMacAppLinks(this.packageStorage.links, this.options.repository));
             await this.localDirectoryWatcher.start();
+            this.accountHoldGate.attach();
             this.scheduleCachedRestore(true);
+            settleInBackground(this.options.officialReconciler?.pruneUnreferencedCaches?.());
             this.initialization.resolve();
         }
         catch (error) {
@@ -518,11 +530,7 @@ export class PluginSystem {
                 }
                 this.localStateRevision += 1;
                 const completion = deferred();
-                const removedHookPlugins = removedPluginHookNames(this.snapshot, next);
                 await this.miniAppPublication.prepareSnapshotPublication(next, { completion });
-                for (const pluginName of removedHookPlugins) {
-                    this.options.onPluginDeactivated?.(pluginName);
-                }
             });
         }
         catch {
@@ -530,6 +538,8 @@ export class PluginSystem {
         }
     }
     synchronizeOfficialState(forcePublication = false, trigger = forcePublication ? 'manual' : 'startup') {
+        if (this.accountHoldGate.active)
+            return this.accountHoldGate.skipSync(trigger);
         const scope = this.readScope();
         const requestedScopeKey = scopeKey(scope);
         if (this.fullSyncTask) {
@@ -598,93 +608,30 @@ export class PluginSystem {
     }
     async performOfficialSynchronization(scope, requestedScopeKey, forcePublication, trigger) {
         while (!this.disposed && requestedScopeKey === this.desiredScopeKey) {
-            const outcome = await this.performOfficialSynchronizationAttempt(scope, requestedScopeKey, forcePublication, trigger);
+            const outcome = await runOfficialSynchronizationAttempt({
+                reconciler: this.options.officialReconciler,
+                scope,
+                requestedScopeKey,
+                forcePublication,
+                trigger,
+                signal: this.disposalController.signal,
+                isDisposed: () => this.disposed,
+                desiredScopeKey: () => this.desiredScopeKey,
+                isCurrentScope: () => requestedScopeKey === this.desiredScopeKey &&
+                    requestedScopeKey === scopeKey(this.readScope()),
+                officialStateRevision: () => this.officialStateRevision,
+                localStateRevision: () => this.localStateRevision,
+                cachedRestoreCurrent: () => this.lastCachedRestoreScopeKey === requestedScopeKey,
+                recordMetric: (status, startedAt) => this.metrics.officialSync(trigger, status, startedAt),
+                scheduleRecovery: () => this.officialRecovery.schedule(requestedScopeKey),
+                markRecoverySucceeded: () => this.officialRecovery.succeeded(requestedScopeKey),
+                invalidatePreview: () => this.marketplacePreview.invalidate(),
+                buildSnapshot: (prepared) => this.buildSnapshot(scope, true, prepared ? { officialState: prepared.state } : {}),
+                preparePublication: (next, options) => this.preparePublication(next, options),
+                enqueuePublication: (queued) => this.enqueuePreparedOfficialPublication({ requestedScopeKey, ...queued }),
+            });
             if (outcome === 'complete')
                 return;
-        }
-    }
-    async performOfficialSynchronizationAttempt(scope, requestedScopeKey, forcePublication, trigger) {
-        const expectedOfficialRevision = this.officialStateRevision;
-        const expectedLocalRevision = this.localStateRevision;
-        const isCurrentScope = () => requestedScopeKey === this.desiredScopeKey &&
-            requestedScopeKey === scopeKey(this.readScope());
-        const prepared = await prepareOfficialFullState({
-            reconciler: this.options.officialReconciler,
-            scope,
-            isCurrentScope,
-            signal: this.disposalController.signal,
-            trigger,
-            record: (status, startedAt) => this.metrics.officialSync(trigger, status, startedAt),
-            scheduleRecovery: () => this.officialRecovery.schedule(requestedScopeKey),
-        });
-        const decision = await decidePreparedOfficialSync({
-            unavailable: this.disposed || requestedScopeKey !== this.desiredScopeKey,
-            forcePublication,
-            revisionChanged: expectedOfficialRevision !== this.officialStateRevision,
-            cachedRestoreCurrent: this.lastCachedRestoreScopeKey === requestedScopeKey,
-            prepared,
-        });
-        if (decision !== 'proceed') {
-            if (decision === 'complete' && prepared?.incomplete) {
-                handleIncompleteOfficialSync({
-                    trigger,
-                    failedPackageCount: prepared.failedPackageCount,
-                    scheduleRecovery: () => this.officialRecovery.schedule(requestedScopeKey),
-                });
-            }
-            return decision;
-        }
-        const publication = await this.prepareOfficialPublication(scope, prepared);
-        if (!publication)
-            return 'retry';
-        const queued = await this.enqueuePreparedOfficialPublication({
-            requestedScopeKey,
-            expectedOfficialRevision,
-            expectedLocalRevision,
-            next: publication.next,
-            publication: publication.pending,
-        });
-        if (!queued) {
-            await ignoreFailure(publication.pending.cancel?.());
-            return 'retry';
-        }
-        const outcome = await waitForOfficialPublication({
-            completion: publication.completion.promise,
-            requestedScopeKey,
-            currentScopeKey: () => this.desiredScopeKey,
-        });
-        if (outcome !== 'complete')
-            return outcome;
-        this.marketplacePreview.invalidate();
-        if (prepared?.incomplete) {
-            handleIncompleteOfficialSync({
-                trigger,
-                failedPackageCount: prepared.failedPackageCount,
-                scheduleRecovery: () => this.officialRecovery.schedule(requestedScopeKey),
-            });
-            return 'complete';
-        }
-        this.officialRecovery.succeeded(requestedScopeKey);
-        return 'complete';
-    }
-    async prepareOfficialPublication(scope, prepared) {
-        let next;
-        try {
-            next = await this.buildSnapshot(scope, true, prepared ? { officialState: prepared.state } : {});
-        }
-        catch (error) {
-            await prepared?.abort();
-            throw error;
-        }
-        const completion = deferred();
-        try {
-            const pending = await this.preparePublication(next, officialPublicationOptions(prepared, completion, () => new PluginSystemError('SCOPE_CHANGED', 'official Plugin identity changed')));
-            return { next, pending, completion };
-        }
-        catch (error) {
-            if (isPublicationSuperseded(error) && !this.disposed)
-                return undefined;
-            throw error;
         }
     }
     enqueuePreparedOfficialPublication(input) {
@@ -709,6 +656,7 @@ export class PluginSystem {
         this.mcpDiscovery.scopeChanged();
         this.desiredScopeKey = scopeKey(scope);
         this.lastCachedRestoreScopeKey = '';
+        this.publishedScopeKey = '';
         this.snapshotPreparationRevision += 1;
         this.marketplacePreview.invalidate();
         const pending = this.pendingPublication;
@@ -736,10 +684,7 @@ export class PluginSystem {
         if (inventory)
             nextRuntime.importInventory?.(inventory);
         this.mcpRuntime = nextRuntime;
-        this.snapshot = next;
-        if (!this.disposed)
-            this.options.onCapabilitiesChanged?.(this.snapshot.turnCapabilities);
-        this.desiredSnapshot = next;
+        this.replaceSnapshot(next);
         this.capabilityGenerations.replace(next.revision, nextRuntime);
         this.metrics.snapshot(next);
     }
@@ -809,6 +754,7 @@ export class PluginSystem {
             else {
                 await this.publishWithCurrentRuntime(pending, prepared);
             }
+            this.recordScopePublished(pending.scopeKey);
             this.metrics.publication(pending, 'success');
             if (pending.mcpDiscovery) {
                 this.mcpDiscovery.published(pending.mcpDiscovery, this.snapshot, this.desiredScopeKey);
@@ -831,11 +777,9 @@ export class PluginSystem {
                 }, recovery, recovery.preparedRuntime),
                 adoptOwnerFailure: (snapshot) => {
                     const adopted = this.adoptPublishedSnapshot(snapshot, this.snapshot);
-                    this.snapshot = adopted;
-                    if (!this.disposed)
-                        this.options.onCapabilitiesChanged?.(this.snapshot.turnCapabilities);
-                    this.desiredSnapshot = adopted;
+                    this.replaceSnapshot(adopted);
                     this.capabilityGenerations.replaceRevision(adopted.revision);
+                    settleInBackground(this.capabilityGenerations.adoptManagedServers(adopted.mcpServers));
                 },
             });
             if (!recovered && !prepared?.preparedRuntime) {
@@ -852,11 +796,9 @@ export class PluginSystem {
         assertPluginPublicationFence(pending.scopeKey, this.desiredScopeKey);
         this.mcpRuntime = preparedRuntime;
         const published = this.adoptPublishedSnapshot(prepared.snapshot);
-        this.snapshot = published;
-        if (!this.disposed)
-            this.options.onCapabilitiesChanged?.(this.snapshot.turnCapabilities);
-        this.desiredSnapshot = published;
+        this.replaceSnapshot(published);
         this.capabilityGenerations.replace(published.revision, preparedRuntime, preparedPluginPublicationFinalizer(prepared));
+        await this.capabilityGenerations.adoptManagedServers(published.mcpServers);
         pending.completion?.resolve();
     }
     async publishWithCurrentRuntime(pending, prepared) {
@@ -873,15 +815,37 @@ export class PluginSystem {
         if (reservations)
             this.snapshotReservations.set(published, reservations);
         const adopted = this.adoptPublishedSnapshot(published, prepared.snapshot);
-        this.snapshot = adopted;
-        if (!this.disposed)
-            this.options.onCapabilitiesChanged?.(this.snapshot.turnCapabilities);
-        this.desiredSnapshot = adopted;
+        this.replaceSnapshot(adopted);
         this.capabilityGenerations.replaceRevision(adopted.revision);
+        await this.capabilityGenerations.adoptManagedServers(adopted.mcpServers);
         pending.completion?.resolve();
         const finalize = preparedPluginPublicationFinalizer(prepared);
         if (finalize)
             settleInBackground(ignoreFailure(finalize()));
+    }
+    /**
+     * Makes `next` the published snapshot. Effective Plugins that lose their
+     * manifest name are deactivated before capabilities are announced, so a
+     * same-name copy that never loaded cannot stop the effective one.
+     */
+    replaceSnapshot(next) {
+        const previous = this.snapshot;
+        this.snapshot = next;
+        this.desiredSnapshot = next;
+        for (const pluginName of deactivatedPluginNames(previous, next)) {
+            this.options.onPluginDeactivated?.(pluginName);
+        }
+        if (this.disposed)
+            return;
+        this.options.onCapabilitiesChanged?.(next.turnCapabilities);
+        for (const listener of [...this.snapshotListeners]) {
+            try {
+                listener(next);
+            }
+            catch {
+                // A failing subscriber must not block the publication or the others.
+            }
+        }
     }
     adoptPublishedSnapshot(snapshot, buildContextSource = snapshot) {
         const reservations = this.snapshotReservations.get(snapshot);
@@ -893,9 +857,11 @@ export class PluginSystem {
         this.metrics.snapshot(published);
         return published;
     }
-    readScope() {
-        return resolvePluginRepositoryScope(this.options);
+    recordScopePublished(publishedKey) {
+        if (!this.pendingMiniAppScopeRetirement)
+            this.publishedScopeKey = publishedKey;
     }
+    readScope = () => resolvePluginRepositoryScope(this.options);
     runExclusive(operation) {
         const result = runAfter(this.operationTail, async () => {
             this.captureOfficialScope();

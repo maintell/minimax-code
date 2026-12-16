@@ -1,5 +1,40 @@
+import { MsgType } from '@mavis/agent-core/protocol/agent-message';
 import { BoundedRing, SubscriberRegistry, measureValue, } from '../../../infra/sse/index.js';
-import { SessionFrameRetention, sessionRingOptions, } from './session-frame-retention.js';
+import { SessionFrameRetention, sessionRingOptions, sessionSubscriberOptions, } from './session-frame-retention.js';
+import { parseSubagentExecutionFact } from './subagent-execution-fact.js';
+/** Unscoped runtime/system messages cannot opt themselves into a bound Turn stream. */
+function isSessionSubagentExecution(frame) {
+    if (frame.sessionEventType !== 'subagent.execution' ||
+        frame.kind !== 'message-committed' ||
+        frame.turnId !== undefined)
+        return false;
+    const content = singleSystemEventContent(frame.data);
+    return content !== undefined && isParentExecutionFact(parseJson(content), frame.sessionId);
+}
+/** The frame must commit exactly one SystemEvent message with text content. */
+function singleSystemEventContent(data) {
+    if (!data ||
+        typeof data !== 'object' ||
+        !('messages' in data) ||
+        !Array.isArray(data.messages) ||
+        data.messages.length !== 1)
+        return undefined;
+    const message = data.messages[0];
+    return message?.msg_type === MsgType.SystemEvent && typeof message.msg_content === 'string'
+        ? message.msg_content
+        : undefined;
+}
+function parseJson(text) {
+    try {
+        return JSON.parse(text);
+    }
+    catch {
+        return undefined;
+    }
+}
+function isParentExecutionFact(value, sessionId) {
+    return parseSubagentExecutionFact(value)?.parent_session_id === sessionId;
+}
 export class SessionStreamService {
     options;
     states = new Map();
@@ -17,6 +52,7 @@ export class SessionStreamService {
             data: input.data,
             createdAtMs: input.createdAtMs ?? this.nowMs(),
             ...(input.turnId ? { turnId: input.turnId } : {}),
+            ...(input.sessionEventType ? { sessionEventType: input.sessionEventType } : {}),
             ...(input.messageActionDeltas ? { messageActionDeltas: input.messageActionDeltas } : {}),
         };
         const retained = state.retention.classify(value);
@@ -27,8 +63,11 @@ export class SessionStreamService {
         });
         state.hasFrames = true;
         const frame = { ...appended.value.frame, cursor: appended.cursor };
-        if (appended.appended)
+        if (appended.appended) {
+            if (frame.kind === 'turn-terminal')
+                state.lastTerminalTurnId = frame.turnId;
             state.subscribers.publish(frame, appended.byteSize);
+        }
         return { appended: appended.appended, retained: appended.retained, frame };
     }
     reserve(sessionId) {
@@ -52,7 +91,8 @@ export class SessionStreamService {
         };
         return {
             source: subscription,
-            bindTurn: (turnId) => subscription.setFilter((frame) => frame.turnId === turnId),
+            bindTurn: (turnId) => subscription.setFilter((frame) => frame.sessionId === sessionId &&
+                (frame.turnId === turnId || isSessionSubagentExecution(frame))),
             complete,
             close,
             discardIfEmpty: () => {
@@ -93,7 +133,7 @@ export class SessionStreamService {
                 ...sessionRingOptions(this.options.ring),
                 cursorScope: `session:${sessionId}`,
             }, (snapshot) => retention.selectEvictionCount(snapshot)),
-            subscribers: new SubscriberRegistry(this.options.subscribers),
+            subscribers: new SubscriberRegistry(sessionSubscriberOptions(this.options.subscribers)),
             retention,
             measure: this.options.ring?.measure ?? measureValue,
             hasFrames: false,
@@ -161,22 +201,34 @@ class SessionResumeIterator {
         return Promise.resolve(done());
     }
     async initialize() {
-        const waitForTerminal = this.input.waitForTerminal ?? true;
+        const initial = this.state.ring.replay(this.input.afterCursor);
+        const initialWatermark = this.state.ring.latestCursor();
+        // Capture the terminal identity with the replay boundary, before owner reads.
+        // An emitted terminal proves that its Turn need not emit another one even
+        // while the execution lease is still being settled. Later terminals remain
+        // in catch-up/live replay and must not be mistaken for an old terminal.
+        const lastTerminalTurnId = this.state.lastTerminalTurnId;
+        const waitForTerminal = typeof this.input.waitForTerminal === 'function'
+            ? await this.input.waitForTerminal(lastTerminalTurnId)
+            : (this.input.waitForTerminal ?? true);
         if (this.initializeUnanchored(waitForTerminal))
             return;
-        const initial = this.state.ring.replay(this.input.afterCursor);
         if (initial.status !== 'ok') {
             this.finishWithResync(initial.status);
             return;
         }
         if (hasCursor(this.input.afterCursor)) {
-            this.finishCursorReplay(initial.entries, waitForTerminal);
+            const catchup = this.state.ring.replay(initialWatermark);
+            if (catchup.status !== 'ok') {
+                this.finishWithResync(catchup.status);
+                return;
+            }
+            this.finishCursorReplay([...initial.entries, ...catchup.entries], waitForTerminal);
             return;
         }
-        await this.initializeDurable(initial.entries, waitForTerminal);
+        await this.initializeDurable(initial.entries, waitForTerminal, initialWatermark);
     }
-    async initializeDurable(initial, waitForTerminal) {
-        const initialWatermark = this.state.ring.latestCursor();
+    async initializeDurable(initial, waitForTerminal, initialWatermark) {
         const durable = await this.messages.listAfter(this.input.sessionId, this.input.afterMsgId);
         if (this.closed || this.state.deleted) {
             this.close();
@@ -187,10 +239,25 @@ class SessionResumeIterator {
             return;
         }
         this.finishDurableReplay(initial, initialWatermark, durable);
-        if (!waitForTerminal)
+        if (!waitForTerminal) {
+            // A first Side subscription may arrive after its Turn ended. Preserve the
+            // latest retained terminal (including failures), not an empty successful EOF.
+            // Active/anchored resumes still exclude old terminals from earlier Turns.
+            if (this.input.replayFromStart &&
+                !this.input.afterMsgId &&
+                !this.replay.some((frame) => frame.kind === 'turn-terminal' || frame.kind === 'resync-required')) {
+                const terminal = [...initial]
+                    .reverse()
+                    .find((entry) => entry.value.frame.kind === 'turn-terminal');
+                if (terminal)
+                    this.replay.push(...toFrames([terminal]));
+            }
             this.finishIdleReplay();
+        }
     }
     initializeUnanchored(waitForTerminal) {
+        if (this.input.replayFromStart)
+            return false;
         if (hasCursor(this.input.afterCursor) || this.input.afterMsgId)
             return false;
         if (!waitForTerminal)

@@ -2,9 +2,9 @@ import { randomUUID } from 'node:crypto';
 import { basename } from 'node:path';
 import { isInlineDisplayDataUrl, sanitizeDisplayAttachment, QueueServiceError, } from '../session-system/index.js';
 import { queueModelFromAgentHost } from './agent-host/index.js';
-import { createUserMessageId } from '../session-system/shared/user-message-id.js';
+import { createUserMessageId } from '../session-system/index.js';
 import { resolveGenuineUserQueryText } from './execution/message-query-authorship.js';
-import { sessionClioQueuedQueryId } from '../session-clio/query-identity.js';
+import { sessionClioQueuedQueryId } from '../session-clio/index.js';
 /** Owns immediate-vs-queued submit semantics above pure Turn execution. */
 export function createTurnSubmissionService(options) {
     const makeTurnId = options.makeTurnId ?? (() => `turn_${randomUUID()}`);
@@ -113,21 +113,24 @@ async function submitQueued(options, input, makeTurnId) {
     const messageKey = input.delivery?.messageKey ?? `turn:${requestedTurnId}`;
     const userMessageId = input.userMessageId ?? createUserMessageId({ sessionId: input.sessionId, messageKey });
     let completion = options.completions.register(requestedTurnId, input.sessionId);
-    let committed;
+    let enqueued;
     try {
-        const session = await options.queue.requireMutableSession(input.sessionId);
-        committed = await options.queue.enqueue(toQueueInput(input, { requestedTurnId, userMessageId, agentName: session.agentName, source }));
+        enqueued = await enqueueDurableSubmission(options, input, {
+            requestedTurnId,
+            userMessageId,
+            source,
+        });
     }
     catch (error) {
         options.completions.discard(requestedTurnId);
         await recordModelSubmissionRejection(options, input, userMessageId, error);
         throw error;
     }
-    if (!committed) {
+    if (!enqueued.committed) {
         options.completions.discard(requestedTurnId);
         return { accepted: false, reason: 'invalid-input' };
     }
-    const turnId = committed.item.requestedTurnId ?? requestedTurnId;
+    const { committed, turnId, replayed } = enqueued;
     completion = rebindCompletion(options, completion, {
         requestedTurnId,
         turnId,
@@ -136,7 +139,7 @@ async function submitQueued(options, input, makeTurnId) {
     options.completions.bind(turnId, committed.item.itemId);
     await admitQueuedSessionClioQuery(options, input, committed.item);
     await dispatchBestEffort(options, input.sessionId);
-    const ahead = await queuedWorkAhead(options, {
+    const { ahead, dispatched } = await queuedWorkAhead(options, {
         sessionId: input.sessionId,
         itemId: committed.item.itemId,
         turnId,
@@ -152,8 +155,23 @@ async function submitQueued(options, input, makeTurnId) {
             itemId: committed.item.itemId,
             position: committed.position,
             ahead,
+            dispatched,
+            ...(replayed ? { replayed: true } : {}),
         },
     };
+}
+async function enqueueDurableSubmission(options, input, meta) {
+    const session = await options.queue.requireMutableSession(input.sessionId);
+    // Whether the clientRequestId replayed an item already queued is the enqueue's own commit's to
+    // say: a lookup before it could see a row the dispatcher accepts in between.
+    const decision = { replayed: false };
+    const committed = await options.queue.enqueue(toQueueInput(input, { ...meta, agentName: session.agentName }), (decided) => {
+        decision.replayed = decided.replayed;
+    });
+    if (!committed)
+        return { committed: undefined };
+    const turnId = committed.item.requestedTurnId ?? meta.requestedTurnId;
+    return { committed, turnId, replayed: decision.replayed };
 }
 function validQueueSource(input) {
     if (input.outputContract ||
@@ -199,7 +217,7 @@ async function admitQueuedSessionClioQuery(options, input, item) {
         occurredAtMs: item.createdAt,
     });
 }
-function toQueueInput(input, values) {
+export function toQueueInput(input, values) {
     return {
         session: { sessionId: input.sessionId, agentName: values.agentName },
         requestedTurnId: values.requestedTurnId,
@@ -217,6 +235,7 @@ function toQueueMessage(input) {
     const channelContext = toQueueChannelContext(input);
     return {
         content: input.input.text,
+        ...(input.input.computerUse ? { computerUse: input.input.computerUse } : {}),
         attachments: (input.input.attachments ?? []).flatMap(toQueueAttachment),
         ...(input.input.computerUse ? { computerUse: { enable: input.input.computerUse.enable } } : {}),
         ...(input.inputSafetyDecision ? { inputSafetyDecision: input.inputSafetyDecision } : {}),
@@ -225,6 +244,7 @@ function toQueueMessage(input) {
         ...(input.clientIntent ? { clientIntent: input.clientIntent } : {}),
         ...(input.provenance.source === 'code_review' ? { source: 'code_review' } : {}),
         ...(channelContext ? { channelContext } : {}),
+        ...(input.provenance.sourceContext?.remoteControl === true ? { remoteControl: true } : {}),
     };
 }
 function toQueueDeliveryMetadata(input) {
@@ -250,16 +270,24 @@ async function queuedWorkAhead(options, input) {
         ]);
         const activeTurnId = options.activeTurnId(input.sessionId);
         const pendingIndex = pending.findIndex((item) => item.itemId === input.itemId);
-        if (pendingIndex >= 0)
-            return pendingIndex + (activeTurnId ? 1 : 0);
-        if (exact?.status === 'claimed') {
-            return activeTurnId && activeTurnId !== input.turnId ? 1 : 0;
+        if (pendingIndex >= 0) {
+            return { ahead: pendingIndex + (activeTurnId ? 1 : 0), dispatched: false };
         }
-        return 0;
+        if (exact?.status === 'claimed') {
+            const otherTurnActive = Boolean(activeTurnId && activeTurnId !== input.turnId);
+            return { ahead: otherTurnActive ? 1 : 0, dispatched: !otherTurnActive };
+        }
+        // A successful dispatch acknowledges (removes) the item, but cancelled and
+        // rejected items disappear too. Only this item's own Turn being the active
+        // one proves it is running.
+        return { ahead: 0, dispatched: activeTurnId === input.turnId };
     }
     catch {
-        return (Math.max(0, input.admittedPosition - 1) +
-            (input.activeTurnIdAtAdmission && input.activeTurnIdAtAdmission !== input.turnId ? 1 : 0));
+        return {
+            ahead: Math.max(0, input.admittedPosition - 1) +
+                (input.activeTurnIdAtAdmission && input.activeTurnIdAtAdmission !== input.turnId ? 1 : 0),
+            dispatched: false,
+        };
     }
 }
 function toQueueCanonicalMetadata(input) {
@@ -288,7 +316,8 @@ function toQueueAttachment(input) {
         throw new TypeError('Inline attachment must be registered before Queue admission.');
     }
     const dataUrl = inlineDataUrl ? undefined : candidateDataUrl;
-    if (!hasQueueAttachmentPayload(input, filePath, dataUrl))
+    const drive = queueDriveAssetFields(input);
+    if (!hasQueueAttachmentPayload(input, filePath, dataUrl) && !drive.driveNodeId)
         return [];
     const attachment = {
         ...queueAttachmentMetadata(input, filePath),
@@ -296,11 +325,28 @@ function toQueueAttachment(input) {
         ...(dataUrl ? { dataUrl } : {}),
         ...(input.assetId ? { assetId: input.assetId } : {}),
         ...(input.error ? { error: input.error } : {}),
+        ...drive,
     };
     return [attachment];
 }
 function hasQueueAttachmentPayload(input, filePath, dataUrl) {
     return Boolean(filePath || dataUrl || input.assetId || input.error);
+}
+/**
+ * A Drive asset reference survives Queue admission even without a local source;
+ * only a Drive reference may be queued as a folder.
+ */
+function queueDriveAssetFields(input) {
+    const driveNodeId = input.driveNodeId?.trim();
+    if (!driveNodeId)
+        return {};
+    const drivePath = input.drivePath?.trim();
+    return {
+        ...(input.type === 'folder' ? { type: 'folder' } : {}),
+        driveNodeId,
+        ...(drivePath ? { drivePath } : {}),
+        ...(input.sizeBytes !== undefined ? { sizeBytes: input.sizeBytes } : {}),
+    };
 }
 function queueAttachmentMetadata(input, filePath) {
     const mimeType = input.mimeType?.trim() ?? '';
@@ -310,7 +356,11 @@ function queueAttachmentMetadata(input, filePath) {
         mimeType,
     };
 }
-function toQueueChannelContext(input) {
+/**
+ * Queue-level IM origin of an input. Shared with the steering requeue lane so a
+ * requeued IM follow-up carries the same channel context as an IM submit.
+ */
+export function toQueueChannelContext(input) {
     const context = provenanceChannelContext(input);
     const fallback = input.input.channelContext;
     const platform = channelField(context, fallback?.platform, 'platform');
@@ -367,5 +417,7 @@ const QUEUE_SOURCES = new Set([
     'channel:wechat',
     'channel:feishu',
     'channel:telegram',
+    'channel:qq',
+    'miniapp',
 ]);
 //# sourceMappingURL=turn-submission.service.js.map

@@ -1,9 +1,20 @@
-import { MINIMAX_MODELS } from './minimax-model-catalog.js';
+import { parseMiniAppSuggestionConfig } from './miniapp-suggestion-config.js';
+import { MINIMAX_FIRST_RUN_DEFAULT_MODEL_ID, MINIMAX_MODELS } from './minimax-model-catalog.js';
+import { QUOTA_AUTO_RESUME_DEFAULTS, parseQuotaAutoResumeConfig, } from './quota-auto-resume-config.js';
+import { parseMergeRequestsConfig } from './merge-requests-config.js';
+import { AGENT_STOP_DETECTOR_DEFAULTS, parseAgentStopDetectorConfig, } from './agent-stop-detector-config.js';
 import fs from 'node:fs';
+import { isDeepStrictEqual } from 'node:util';
+import { configFileSignature } from './config-file-signature.js';
+import { createSectionFallback } from './config-section-fallback.js';
+import { COMPACTION_CONFIG_DEFAULTS, parseCompactionConfig, } from './compaction-config.js';
+import { parseContextManagementConfig } from './context-management-config.js';
+import { fileSha256, reportConfigIssues, readConfigFileForResolve, holdsOnlyDefaults, readConfigTextWithSha256, snapshotConfigFile, textSha256, trackConfigFileLifecycle, withWholeFileFallback, } from './config-file-state.js';
+import { parseNotificationsConfig, parsePluginsConfig, parsePluginAppearanceStartupFault, readableForbiddenPlugins, parseStartupRecoveryFault, parseTestFault, } from './config-section-parsers.js';
 import { restrictConfigFileSync, writePrivateConfigFileSync } from './private-config-file.js';
 import { parseConfigText, serializeConfigPreservingComments, } from './comment-preserving-config-write.js';
 import { resolveRunawayGuardConfig } from './runaway-guard-config.js';
-import { MEMORY_V2_DEFAULTS, parseMemoryConfig } from './memory-config.js';
+import { freshInstallMemoryConfig, MEMORY_V2_DEFAULTS, migrateLegacyMemoryOffToV2, parseMemoryConfig, } from './memory-config.js';
 import path from 'node:path';
 import os from 'node:os';
 import { spawnSync } from 'node:child_process';
@@ -11,10 +22,16 @@ import { fileURLToPath } from 'node:url';
 import yaml from 'js-yaml';
 import { parseTuiConfig } from './tui-config.js';
 import { applyManagedMinimaxContextLimits, applyRequiredProviderOverrides, migrateLegacyByokProvidersOnDisk, restrictLegacyByokBackups, normalizeLegacyThinkingEfforts, parseCustomProvidersConfig, parseMinimaxApiConfig, parseModelContextLimits, } from './byok-config.js';
+import { parseExplicitPtc } from './ptc-default-config.js';
 import { parseReviewConfig } from './review-config.js';
+import { parseBunnyConfig } from './bunny-local-config.js';
+import { parseDiagnosticsConfig } from './diagnostics-config.js';
+import { parseWorktreeConfig } from './worktree-config.js';
 import { parseOpenCodeAdapterConfig } from './opencode-config.js';
+import { parseExplicitEnabled } from './prompt-suggestion-config.js';
 import { ASR_DEFAULTS, parseAsrConfig } from './asr.js';
 import { parsePermissionConfig } from './permission-config.js';
+import { parseSkillEvolveConfig, SKILL_EVOLVE_CONFIG_DEFAULTS, } from './skill-evolve-config.js';
 import { DEFAULT_SKILLS_CONFIG, parseSkillsConfig } from './skills-config.js';
 import { DEFAULT_AGENT_RUNTIME_FRAMEWORK, parseAgentRuntimeConfig, } from './agent-runtime-config.js';
 import { resolveDataDir } from './data-dir.js';
@@ -22,18 +39,23 @@ import { parseAgentsConfig } from './agent-capabilities.js';
 import { ASK_USER_CONFIG_DEFAULTS, parseAskUserConfig, } from './ask-user-config.js';
 import { DATA_CONTRIBUTION_CONFIG_DEFAULTS, parseDataContributionConfig, } from './data-contribution-config.js';
 import { GOAL_CONFIG_DEFAULTS, parseGoalConfig } from './goal-config.js';
+import { parseAdvisorConfigFields } from './advisor-config.js';
+import { parsePluginRecommendationConfig } from './plugin-recommendation-config.js';
 import { TOOL_RESULT_COMPACTION_DEFAULTS, parseToolResultCompactionConfig, } from './tool-result-compaction-config.js';
+import { parseMcpToolSearchConfig } from './mcp-tool-search-config.js';
+import { parseStorageRetentionConfig, } from './storage-retention-config.js';
+import { REQUEST_MEDIA_DEFAULTS, parseRequestMediaConfig, } from './request-media-config.js';
 import { BROWSER_CONFIG_DEFAULTS, parseBrowserConfig, } from './browser-config.js';
 import { parseSandboxConfig, SANDBOX_CONFIG_DEFAULTS, } from './sandbox-config.js';
 import { parseSubagentConfig, SUBAGENT_CONFIG_DEFAULTS, } from './subagent-config.js';
+import { betaResolutionContextFor } from './beta-resolution-context.js';
+export { betaResolutionContextFor, currentBetaResolutionContext, productionBetaResolutionContext, } from './beta-resolution-context.js';
 export { MEMORY_V2_DEFAULTS } from './memory-config.js';
 function isLegacyRuntimeEnvAllowed() {
     return process.env.__MAVIS_ALLOW_LEGACY_RUNTIME_ENV === '1';
 }
-// Electron loads the config package before local-runtime's managed-env
-// bootstrap has copied the build-time NEXT_PUBLIC_* values into MAVIS_*.
-// Keep this mapping local to config so the first (sticky) beta-flag read sees
-// the packaged build environment. Electron's dev build uses the test runtime.
+// Electron loads config before local-runtime's managed-env bootstrap copies NEXT_PUBLIC_*
+// into MAVIS_*, so the first (sticky) beta-flag read needs this mapping; dev builds use `test`.
 const ELECTRON_BUILD_ENV_TO_RUNTIME = {
     dev: 'test',
     test: 'test',
@@ -99,7 +121,6 @@ export function isManagedRuntime() {
         return false;
     if (isElectronProcess())
         return true;
-    // Production builds always enable managed runtime
     if (getRuntimeBuildEnv() === 'prod' || getRuntimeBuildEnv() === 'staging')
         return true;
     return false;
@@ -163,10 +184,31 @@ export const BETA_FEATURE_DEFS = {
     filePanelBrowser: { defaultVisibility: 'online', configurableVisibility: 'online' },
     filePanelBrowserMultiTab: { defaultVisibility: 'online', configurableVisibility: 'online' },
     browserUseTooling: { defaultVisibility: 'online', configurableVisibility: 'online' },
-    browserUseAutoOpenPanel: { defaultVisibility: 'online', configurableVisibility: 'online' },
     browserAgentCursor: { defaultVisibility: 'online', configurableVisibility: 'online' },
+    browserReadV2: { defaultVisibility: 'none', configurableVisibility: 'online' },
     desktopPlanMode: { defaultVisibility: 'online', configurableVisibility: 'online' },
     desktopPlanModeAgentEntry: { defaultVisibility: 'none', configurableVisibility: 'online' },
+    // On by default everywhere except the public production build: dev/test/staging through the
+    // test channel, Internal and inside packages through their build variant. An explicit `false`
+    // always wins, and explicit `true` still opts a production install in.
+    ptc: {
+        defaultVisibility: 'test',
+        defaultBuildVariants: ['internal', 'inside'],
+        configurableVisibility: 'online',
+    },
+    // Same rollout as `ptc`: it gates the saved run_code script files (the
+    // `save_run_code_script` tool, the catalog reminder and the `import()`
+    // loader), which are only reachable from a PTC Turn anyway.
+    ptcScripts: {
+        defaultVisibility: 'test',
+        defaultBuildVariants: ['internal', 'inside'],
+        configurableVisibility: 'online',
+    },
+    ptcStore: {
+        defaultVisibility: 'test',
+        defaultBuildVariants: ['internal', 'inside'],
+        configurableVisibility: 'online',
+    },
     peek: { defaultVisibility: 'test', configurableVisibility: 'test' },
     keepAlive: { defaultVisibility: 'test', configurableVisibility: 'test' },
     promptOverride: { defaultVisibility: 'test', configurableVisibility: 'test' },
@@ -179,10 +221,15 @@ export const BETA_FEATURE_DEFS = {
         defaultPlatforms: ['darwin', 'linux', 'win32'],
         configurableVisibility: 'online',
     },
-    codexOAuth: {
-        defaultVisibility: 'online',
-        configurableVisibility: 'online',
-    },
+    codexOAuth: { defaultVisibility: 'online', configurableVisibility: 'online' },
+    pluginMarketplaces: { defaultVisibility: 'internal', configurableVisibility: 'internal' },
+    modelAccess: { defaultVisibility: 'internal', configurableVisibility: 'internal' },
+    advisor: { defaultVisibility: 'online', configurableVisibility: 'online' },
+    reviewStatus: { defaultVisibility: 'internal', configurableVisibility: 'internal' },
+    // Released to every channel (explicit `beta.compactionModel: false` remains a kill switch):
+    // it decides the default `compaction.modelMode` (`cache_expired` when on, `off` when off)
+    // and gates the settings row. An explicit `compaction.modelMode` in config.yaml always wins.
+    compactionModel: { defaultVisibility: 'online', configurableVisibility: 'online' },
 };
 assertBetaFeatureDefinitions(BETA_FEATURE_DEFS);
 function getBetaFeatureChannel(context) {
@@ -204,7 +251,7 @@ function isDefaultEnabledForBuildEnvironment(def, context) {
     const buildEnv = context.defaultBuildEnvironment ?? context.buildEnv ?? getBetaDefaultBuildEnvironment();
     return def.defaultBuildEnvironments?.includes(buildEnv) === true;
 }
-function getBetaDefaultBuildEnvironment() {
+export function getBetaDefaultBuildEnvironment() {
     const electronBuildEnv = isElectronProcess() ? process.env.NEXT_PUBLIC_BUILD_ENV : undefined;
     return isValidRuntimeBuildEnv(electronBuildEnv) ? electronBuildEnv : getRuntimeBuildEnv();
 }
@@ -247,7 +294,7 @@ export function isBetaFeatureProdReady(feature) {
 export function isInternalBuild(env = process.env) {
     return env.__MAVIS_BUILD_INTERNAL === 'true';
 }
-function isInsideBuild(env = process.env) {
+export function isInsideBuild(env = process.env) {
     return env.__MAVIS_BUILD_INSIDE === 'true';
 }
 export { DATA_CONTRIBUTION_CONFIG_DEFAULTS, readDataContributionEnabled, } from './data-contribution-config.js';
@@ -259,7 +306,6 @@ export const BRAND = {
     APP_DIR: '.minimax',
     /** Environment variable prefix (e.g. 'minimax'). */
     ENV_PREFIX: 'minimax',
-    /** CLI binary name. */
     CLI_NAME: 'minimax',
 };
 /** Legacy runtime env prefix. New runtime identity travels via args/files. */
@@ -472,9 +518,6 @@ function currentModuleDir() {
     }
     return undefined;
 }
-// ---------------------------------------------------------------------------
-// Config
-// ---------------------------------------------------------------------------
 export function getProfile() {
     const profile = getExplicitProfileEnv();
     if (profile)
@@ -483,9 +526,6 @@ export function getProfile() {
         return null;
     return detectGitPortInfo().profile;
 }
-// ---------------------------------------------------------------------------
-// Data directory resolution
-// ---------------------------------------------------------------------------
 export function getDataDir() {
     // Data-dir resolution priority (mirrors port resolution in getConfig):
     // 0. ${RUNTIME_ENV_PREFIX}_DISABLE_GIT_AUTO_CONFIG=1 → skip repo auto-detection entirely
@@ -577,18 +617,43 @@ function syncManagedPresetBaseUrl(configPath) {
     const presetBaseURL = PRESET_BASE_URLS[getRuntimePresetKey()];
     if (currentBaseURL === presetBaseURL || !isManagedPresetBaseUrl(currentBaseURL))
         return;
-    const originalContent = fs.readFileSync(configPath);
-    options.baseURL = presetBaseURL;
+    rewriteConfigOnDisk(configPath, (document) => {
+        const target = document.provider?.minimax?.options;
+        if (!target || target.baseURL === presetBaseURL)
+            return false;
+        target.baseURL = presetBaseURL;
+        return true;
+    }, 'managed preset baseURL sync', 'using runtime provider settings');
+}
+/**
+ * Applies an optional on-disk migration to config.yaml, keeping comments and
+ * formatting. `mutate` edits the parsed document and reports whether it
+ * changed anything; nothing is written otherwise.
+ */
+function rewriteConfigOnDisk(configPath, mutate, label, fallbackNote = 'using the current settings') {
+    if (!fs.existsSync(configPath))
+        return;
+    // `originalContent` is the byte-level snapshot the integrity check below
+    // compares against, so the document has to be serialized from those same
+    // bytes: read the text once and diff against its parse.
+    let originalContent;
     try {
-        // `originalContent` is the byte-level snapshot the integrity check below
-        // compares against, so the document has to be serialized from those same
-        // bytes: read the text once and diff against its parse.
-        const originalText = originalContent.toString('utf-8');
-        writePrivateConfigFileSync(configPath, serializeConfigPreservingComments(originalText, parseConfigText(originalText), raw));
+        originalContent = fs.readFileSync(configPath);
+    }
+    catch {
+        // An unreadable config falls back to defaults on read; never rewrite it.
+        return;
+    }
+    const originalText = originalContent.toString('utf-8');
+    const document = parseConfigText(originalText);
+    if (!mutate(document))
+        return;
+    try {
+        writePrivateConfigFileSync(configPath, serializeConfigPreservingComments(originalText, parseConfigText(originalText), document));
     }
     catch (error) {
-        // This on-disk sync is optional, but a failure after truncation is not safe
-        // to hide. Only continue when the original document is still intact.
+        // These on-disk migrations are optional, but a failure after truncation is
+        // not safe to hide. Only continue when the original document is still intact.
         let unchanged = false;
         try {
             unchanged = fs.readFileSync(configPath).equals(originalContent);
@@ -599,7 +664,7 @@ function syncManagedPresetBaseUrl(configPath) {
         if (!unchanged)
             throw error;
         // Do not include the error message: config errors may contain credentials.
-        console.warn('[config] managed preset baseURL sync skipped; config file unchanged, using runtime provider settings');
+        console.warn(`[config] ${label} skipped; config file unchanged, ${fallbackNote}`);
     }
 }
 function buildPresetEntry(key) {
@@ -615,7 +680,7 @@ function buildPresetEntry(key) {
     };
     return {
         provider: { minimax: provider },
-        defaultModel: 'minimax/MiniMax-M3.1-Flash-Preview',
+        defaultModel: `minimax/${MINIMAX_FIRST_RUN_DEFAULT_MODEL_ID}`,
     };
 }
 export const DEFAULT_MODEL_PRESETS = {
@@ -632,6 +697,8 @@ const DEFAULTS = {
     logLevel: 'info',
     devPort: DEFAULT_UI_PORT,
     permissionMode: 'auto',
+    skipWindowsHardSafetyChecks: false,
+    skipParentDeathGuard: false,
     sseErrorPush: {
         history: true,
         stream: true,
@@ -641,45 +708,26 @@ const DEFAULTS = {
         resolveBetaFeature(key, undefined, { buildEnv: 'dev' }),
     ])),
     agents: { default: {} },
+    // 记忆配置的唯一缺省值：所有渠道默认使用 V2，生成与使用开启。只填补缺失字段：配置里写了版本或开关的，
+    // 按所写的值解析，设置页关闭后不会被缺省值重新打开；配置没有显式选择版本（`explicitMemoryVersion`）时取这里的版本。
+    // 新安装与升级前已关闭旧版记忆的用户由 ensureConfigFile 显式写入关闭。
     memory: {
         // 已有配置缺少此字段时保留历史行为；新安装由 ensureConfigFile 显式关闭。
         enabled: true,
+        v2_enabled: true,
         proactive: false,
         dailyDigest: {
             enabled: false,
         },
-        v2: { ...MEMORY_V2_DEFAULTS },
+        v2: { ...MEMORY_V2_DEFAULTS, writeEnabled: true, recallEnabled: true },
     },
     subagent: { ...SUBAGENT_CONFIG_DEFAULTS },
-    skillEvolve: {
-        enabled: true,
-        inSession: {
-            N: 20,
-            minIntervalSeconds: 30,
-            maxPendingPerSession: 1,
-        },
-        signalCooldownHours: 24,
-        minConfidence: 0.7,
-        excludeAgents: ['skill-editor'],
-        disableModelPrefixes: ['MiniMax-M2'],
-        builtinMrEnabled: false,
-        sourceRepo: undefined,
-        proposal: {
-            enabled: false,
-            eligibleAgents: ['mavis'],
-            minMessageCount: 40,
-            skipPassiveSessionEnd: true,
-        },
-        lifecycle: { staleThresholdDays: 15, archiveThresholdDays: 30 }, // tightened from legacy 30d/90d
-    },
+    skillEvolve: SKILL_EVOLVE_CONFIG_DEFAULTS,
     sessionRotate: {
         enabled: true,
         activeSessionLookbackHours: 12,
     },
-    agentStop: {
-        debounceMs: 500,
-        maxActiveSpanMs: 30 * 60 * 1000, // 30 min
-    },
+    agentStop: { ...AGENT_STOP_DETECTOR_DEFAULTS },
     asr: { ...ASR_DEFAULTS }, // Cloud ASR master switch only. Seed / Qwen client providers and their WS bridge were retired; Amadeus uses the authenticated HTTP+SSE proxy from Web/Electron. Legacy `asr.mode` / `asr.proxyBaseUrl` / `asr.primaryProvider` / `asr.fallbackProvider` / `asr.{seed,qwen}.*` are dropped on parse with a warn.
     skills: DEFAULT_SKILLS_CONFIG,
     askUser: { ...ASK_USER_CONFIG_DEFAULTS },
@@ -688,6 +736,16 @@ const DEFAULTS = {
         // Default ON. See `SessionTitleConfig`.
         enabled: true,
     },
+    miniAppSuggestion: { enabled: true },
+    promptSuggestion: {
+    // Unset: the effective default is resolved with the remote policy.
+    },
+    quotaAutoResume: QUOTA_AUTO_RESUME_DEFAULTS,
+    mergeRequests: parseMergeRequestsConfig({}),
+    productionParity: false,
+    nextStepBox: {},
+    plugins: parsePluginsConfig(undefined),
+    pluginRecommendation: parsePluginRecommendationConfig({}),
     cli: {
         spawn: {
             enabled: false,
@@ -714,24 +772,27 @@ const DEFAULTS = {
         disableSystemReminderModels: [],
         cuMaxScreenshotsInContext: 2,
     },
-    runawayGuard: { enabled: true },
+    runawayGuard: { enabled: true, bunnyRoundBudgetBlock: false },
     toolResultCompaction: { ...TOOL_RESULT_COMPACTION_DEFAULTS },
+    compaction: { modelMode: 'off', ...COMPACTION_CONFIG_DEFAULTS },
+    requestMedia: { ...REQUEST_MEDIA_DEFAULTS },
     agentRuntime: {
         // Single source of truth lives in `./agent-runtime-config.ts` so the
         // default and the union type cannot drift.
         defaultFramework: DEFAULT_AGENT_RUNTIME_FRAMEWORK,
     },
-    logRetentionDays: 3,
-    worktreeRefreshBeforeCreate: true,
+    ...parseWorktreeConfig({}),
     review: {
-        mode: 'subagent',
+        mode: 'inline',
         turnDiffCard: 'concise',
         modeSource: 'default',
     },
     goal: structuredClone(GOAL_CONFIG_DEFAULTS),
     sandbox: structuredClone(SANDBOX_CONFIG_DEFAULTS),
     goalWarnings: [],
+    configIssues: [],
 };
+/** Creates or prepares config.yaml and reports what it wrote (see ConfigFileWrite). */
 function ensureConfigFile() {
     const configPath = getConfigPath();
     const dir = path.dirname(configPath);
@@ -739,8 +800,19 @@ function ensureConfigFile() {
         fs.mkdirSync(dir, { recursive: true });
     }
     if (fs.existsSync(configPath)) {
+        const fromSha256 = fileSha256(configPath);
         prepareConfigFileForRead(configPath);
-        return;
+        // 只迁移本 profile 的 config.yaml；外部传入的配置文件按同一规则解析，不改写文件。
+        rewriteConfigOnDisk(configPath, migrateLegacyMemoryOffToV2, 'legacy memory switch migration');
+        const { text, sha256: toSha256 } = readConfigTextWithSha256(configPath);
+        // Untouched defaults written before lifecycle tracking existed are not the user's.
+        const matchesDefaults = text !== undefined &&
+            isManagedRuntime() &&
+            holdsOnlyDefaults(parseConfigText(text), defaultConfigDocuments());
+        return {
+            ...(toSha256 !== fromSha256 ? { rewrite: { fromSha256, toSha256 } } : {}),
+            ...(matchesDefaults ? { matchesDefaultsSha256: toSha256 } : {}),
+        };
     }
     // In non-managed runtime (pnpm dev / npm package), the UI onboarding flow
     // owns config.yaml generation — it walks the user through getting an API
@@ -758,43 +830,48 @@ function ensureConfigFile() {
         if (configPath !== defaultConfigPath && fs.existsSync(defaultConfigPath)) {
             restrictConfigFileSync(defaultConfigPath);
             writePrivateConfigFileSync(configPath, fs.readFileSync(defaultConfigPath), true);
+            return { copied: true };
         }
-        return;
+        return {};
     }
-    const preset = DEFAULT_MODEL_PRESETS[getRuntimePresetKey()];
-    const content = yaml.dump({
+    const defaults = yaml.dump(defaultConfigDocument());
+    writePrivateConfigFileSync(configPath, defaults, true);
+    return { generatedSha256: textSha256(defaults) };
+}
+/** Defaults of every build and region, with and without the preset provider, as parsed back. */
+let cachedDefaultConfigDocuments;
+function defaultConfigDocuments() {
+    // Fixed for the process: every preset, both provider modes.
+    cachedDefaultConfigDocuments ??= Object.keys(DEFAULT_MODEL_PRESETS).flatMap((key) => [true, false].map((withProvider) => parseConfigText(yaml.dump(defaultConfigDocument(key, withProvider)))));
+    return cachedDefaultConfigDocuments;
+}
+/** The config.yaml a managed runtime writes on first install. */
+function defaultConfigDocument(presetKey = getRuntimePresetKey(), withProvider = managedPresetBaseUrlSyncEnabled) {
+    const preset = DEFAULT_MODEL_PRESETS[presetKey];
+    return {
         logLevel: DEFAULTS.logLevel,
-        provider: managedPresetBaseUrlSyncEnabled ? preset.provider : undefined,
+        provider: withProvider ? preset.provider : undefined,
         defaultModel: preset.defaultModel,
         // 首装即写出 "数据用于优化体验" 开关，让 Desktop / TUI 全新安装都有一份可见、
         // 可编辑的显式默认值(开启),而不是隐式依赖 `DEFAULTS`。只写 `enabled`——
         // `enabledSource` 是解析时生成的,落进文件只会变成一个没人读的死字段。
         dataContribution: { enabled: DATA_CONTRIBUTION_CONFIG_DEFAULTS.enabled },
-        // 仅新安装写入，避免改变已有用户缺省开启的选择。
-        memory: { enabled: false },
-    });
-    writePrivateConfigFileSync(configPath, content, true);
+        // 仅新安装写入，避免改变已有用户缺省开启的选择；V2 的生成与使用同样默认关闭。
+        memory: freshInstallMemoryConfig(),
+        // 首装写出可编辑的安全默认值；已有文件不补写、不覆盖用户选择。
+        skipWindowsHardSafetyChecks: DEFAULTS.skipWindowsHardSafetyChecks,
+        skipParentDeathGuard: DEFAULTS.skipParentDeathGuard,
+    };
 }
 function readConfigFile(configPath = getConfigPath()) {
-    return parseConfigText(readConfigFileText(configPath));
-}
-function readConfigFileText(configPath = getConfigPath()) {
     try {
-        return fs.readFileSync(configPath, 'utf-8');
+        return parseConfigText(fs.readFileSync(configPath, 'utf-8'));
     }
     catch {
-        return '';
+        return {};
     }
 }
 let _cached = null;
-function parseNotificationsConfig(raw) {
-    if (raw == null || typeof raw !== 'object' || Array.isArray(raw))
-        return undefined;
-    const obj = raw;
-    return {
-        branchFinish: typeof obj.branchFinish === 'boolean' ? obj.branchFinish : false,
-    };
-}
 // ── BYOK config parsing + required provider overrides: see ./byok-config.ts ──
 const REQUIRED_PROVIDER_OVERRIDE_DEPS = {
     isManagedRuntime,
@@ -823,15 +900,54 @@ export function prepareConfigFileForRead(configPath) {
 export function resetConfig() {
     _cached = null;
 }
+let cachedConfigSignature;
 export function getConfig() {
-    if (_cached)
+    const signature = configFileSignature(getConfigPath());
+    if (_cached && signature === cachedConfigSignature)
         return _cached;
-    ensureConfigFile();
-    const raw = readConfigFile();
-    _cached = resolveConfigFromRaw(raw, getDataDir());
+    _cached = null;
+    const before = snapshotConfigFile(getConfigPath());
+    const write = ensureConfigFile();
+    // The signature is taken before the content (as Magpie's filememo stats before it reads): a
+    // write by another runtime landing between the two pairs the old signature with whatever was
+    // read, and the next call reads again. The other order could pair new content's signature
+    // with old content and keep it until the file changed again.
+    const readSignature = configFileSignature(getConfigPath());
+    const file = readConfigFileForResolve(getConfigPath());
+    const fileIssues = [
+        ...trackConfigFileLifecycle(getConfigPath(), before, write, file),
+        ...file.issues,
+    ];
+    const resolved = withWholeFileFallback(resolveConfigFromRaw(file.raw, getDataDir()), file);
+    _cached =
+        fileIssues.length > 0
+            ? { ...resolved, configIssues: [...fileIssues, ...resolved.configIssues] }
+            : resolved;
+    cachedConfigSignature = readSignature;
+    reportConfigIssues(_cached.configIssues);
     return _cached;
 }
 export function resolveConfigFromRaw(raw, dataDir) {
+    const storageRetention = parseStorageRetentionConfig(raw);
+    // A section parser that rejects its input must not take the whole config down:
+    // a single bad value would otherwise stop every runtime from starting, and a
+    // restart reads the same file again. The section falls back to its default and
+    // the problem is reported through `configIssues` instead.
+    const configIssues = [];
+    const section = createSectionFallback(raw, configIssues);
+    // Sections whose default would undo the user's intent: when invalid, a
+    // stricter value replaces the default (plugins: official only; skillEvolve: off)
+    // and the issue says so, which is what the notice copy goes by.
+    const failClosed = (name, parse, strict, fallback) => {
+        const start = configIssues.length;
+        const value = section(name, parse, fallback);
+        if (configIssues.length === start)
+            return value;
+        for (let index = start; index < configIssues.length; index += 1) {
+            configIssues[index] = { ...configIssues[index], failClosed: true };
+        }
+        return strict(value);
+    };
     const rawSSEErrorPush = raw.sseErrorPush;
     const sseErrorPush = rawSSEErrorPush != null &&
         typeof rawSSEErrorPush === 'object' &&
@@ -846,20 +962,29 @@ export function resolveConfigFromRaw(raw, dataDir) {
             devPort = gitInfo.uiPort;
         }
     }
-    const goalParsed = parseGoalConfig(raw.goal);
-    const managedProvider = applyRequiredProviderOverrides({
-        provider: raw.provider != null && typeof raw.provider === 'object' && !Array.isArray(raw.provider)
-            ? normalizeLegacyThinkingEfforts(raw.provider)
+    const goalParsed = section('goal', (source) => parseGoalConfig(source.goal));
+    const managedProvider = section(['provider', 'defaultModel'], (source) => applyRequiredProviderOverrides({
+        provider: source.provider != null &&
+            typeof source.provider === 'object' &&
+            !Array.isArray(source.provider)
+            ? normalizeLegacyThinkingEfforts(source.provider)
             : {},
-        defaultModel: typeof raw.defaultModel === 'string' ? raw.defaultModel : undefined,
-    }, REQUIRED_PROVIDER_OVERRIDE_DEPS);
-    const minimaxModelContextLimits = parseModelContextLimits(raw.minimaxModelContextLimits);
-    const beta = parseBetaConfig(raw);
+        defaultModel: typeof source.defaultModel === 'string' ? source.defaultModel : undefined,
+    }, REQUIRED_PROVIDER_OVERRIDE_DEPS));
+    const managedContext = section('minimaxModelContextLimits', (source) => {
+        const limits = parseModelContextLimits(source.minimaxModelContextLimits);
+        return {
+            limits,
+            provider: applyManagedMinimaxContextLimits(managedProvider.provider, limits),
+        };
+    }, () => ({ limits: undefined, provider: managedProvider.provider }));
+    const minimaxModelContextLimits = managedContext.limits;
+    const { explicitPtc, ...beta } = section('beta', (source) => parseBetaConfig(source));
     return {
         logLevel: typeof raw.logLevel === 'string' ? raw.logLevel : DEFAULTS.logLevel,
         devPort,
         ...managedProvider,
-        provider: applyManagedMinimaxContextLimits(managedProvider.provider, minimaxModelContextLimits),
+        provider: managedContext.provider,
         defaultModelVariant: typeof raw.defaultModelVariant === 'string' ? raw.defaultModelVariant : undefined,
         defaultModelThinking: raw.defaultModelThinking &&
             typeof raw.defaultModelThinking === 'object' &&
@@ -871,9 +996,10 @@ export function resolveConfigFromRaw(raw, dataDir) {
             Number(raw.defaultModelContextWindow) <= 2_147_483_647
             ? Number(raw.defaultModelContextWindow)
             : undefined,
-        minimax_api: parseMinimaxApiConfig(raw.minimax_api),
+        ...section(['advisor', 'defaultAdvisor'], (source) => parseAdvisorConfigFields(source)),
+        minimax_api: section('minimax_api', (source) => parseMinimaxApiConfig(source.minimax_api)),
         minimaxModelContextLimits,
-        custom_provider: parseCustomProvidersConfig(raw.custom_provider),
+        custom_provider: section('custom_provider', (source) => parseCustomProvidersConfig(source.custom_provider)),
         minimaxModelSource: typeof raw.minimaxModelSource === 'string' &&
             (raw.minimaxModelSource === 'token_plan' || raw.minimaxModelSource === 'minimax_api_key')
             ? raw.minimaxModelSource
@@ -904,11 +1030,27 @@ export function resolveConfigFromRaw(raw, dataDir) {
             })()
             : undefined,
         defaultLightModel: typeof raw.defaultLightModel === 'string' ? raw.defaultLightModel : undefined,
+        ...(raw.offline === true ||
+            (raw.telemetry != null &&
+                typeof raw.telemetry === 'object' &&
+                !Array.isArray(raw.telemetry) &&
+                raw.telemetry.offline === true)
+            ? { offline: true }
+            : typeof raw.offline === 'boolean'
+                ? { offline: raw.offline }
+                : {}),
+        skipWindowsHardSafetyChecks: raw.skipWindowsHardSafetyChecks === true,
+        skipParentDeathGuard: raw.skipParentDeathGuard === true,
+        diagnostics: section('diagnostics', (source) => parseDiagnosticsConfig(source.diagnostics)),
+        ...section('startupRecoveryFault', (source) => parseStartupRecoveryFault(source.startupRecoveryFault)),
+        ...section('bunnyInboxFault', (source) => parseTestFault('bunnyInboxFault', source.bunnyInboxFault)),
+        ...section('bunnyOutboxFault', (source) => parseTestFault('bunnyOutboxFault', source.bunnyOutboxFault)),
+        ...section('pluginAppearanceStartupFault', (source) => parsePluginAppearanceStartupFault(source.pluginAppearanceStartupFault)),
         permissionMode: typeof raw.permissionMode === 'string' &&
             ['default', 'bypassPermissions', 'auto', 'off'].includes(raw.permissionMode)
             ? raw.permissionMode
             : DEFAULTS.permissionMode,
-        permission: parsePermissionConfig(raw),
+        permission: section('permission', (source) => parsePermissionConfig(source)),
         sseErrorPush: {
             history: typeof sseErrorPush?.history === 'boolean'
                 ? sseErrorPush.history
@@ -917,7 +1059,7 @@ export function resolveConfigFromRaw(raw, dataDir) {
                 ? sseErrorPush.stream
                 : DEFAULTS.sseErrorPush.stream,
         },
-        notifications: parseNotificationsConfig(raw.notifications),
+        notifications: section('notifications', (source) => parseNotificationsConfig(source.notifications)),
         dataDir,
         agentsDir: path.join(dataDir, 'agents'),
         sessionsDir: path.join(dataDir, 'sessions'),
@@ -930,208 +1072,74 @@ export function resolveConfigFromRaw(raw, dataDir) {
         harnessesDir: path.join(dataDir, 'harnesses'),
         subAgentsDir: path.join(dataDir, 'subagents'),
         beta,
-        agents: parseAgentsConfig(raw.agents),
-        memory: parseMemoryConfig(raw, DEFAULTS.memory),
-        subagent: parseSubagentConfig(raw.subagent),
-        skillEvolve: parseSkillEvolveConfig(raw, beta),
-        sessionRotate: parseSessionRotateConfig(raw),
-        agentStop: parseAgentStopDetectorConfig(raw),
-        asr: parseAsrConfig(raw),
-        skills: parseSkillsConfig(raw),
-        askUser: parseAskUserConfig(raw, DEFAULTS.askUser),
-        dataContribution: parseDataContributionConfig(raw, DEFAULTS.dataContribution),
-        sessionTitle: parseSessionTitleConfig(raw),
-        cli: parseCliConfig(raw),
-        browser: parseBrowserConfig(raw.browser),
-        tui: parseTuiConfig(raw),
-        opencode: parseOpenCodeAdapterConfig(raw, DEFAULTS.opencode),
-        contextManagement: parseContextManagementConfig(raw),
-        runawayGuard: resolveRunawayGuardConfig(raw.runawayGuard),
-        toolResultCompaction: parseToolResultCompactionConfig(raw.toolResultCompaction),
-        agentRuntime: parseAgentRuntimeConfig(raw.agentRuntime),
-        logRetentionDays: parseLogRetentionDays(raw),
-        contentReview: parseContentReviewConfig(raw),
-        mcpToolSearch: parseMcpToolSearchConfig(raw),
-        review: parseReviewConfig(raw.review, DEFAULTS.review),
-        worktreeRefreshBeforeCreate: raw.worktreeRefreshBeforeCreate !== false,
-        promptConfig: resolvePromptConfig(raw.promptConfig),
+        explicitPtc,
+        agents: section('agents', (source) => parseAgentsConfig(source.agents)),
+        memory: section('memory', (source) => parseMemoryConfig(source, DEFAULTS.memory)),
+        subagent: section('subagent', (source) => parseSubagentConfig(source.subagent)),
+        skillEvolve: failClosed('skillEvolve', (source) => parseSkillEvolveConfig(source, beta), 
+        // Sub-gates are derived from `enabled` when parsed: close them as well.
+        (value) => ({
+            ...structuredClone(value),
+            enabled: false,
+            builtinMrEnabled: false,
+            proposal: { ...structuredClone(value.proposal), enabled: false },
+        }), () => structuredClone(DEFAULTS.skillEvolve)),
+        sessionRotate: section('sessionRotate', (source) => parseSessionRotateConfig(source)),
+        agentStop: section('agentStop', (source) => parseAgentStopDetectorConfig(source)),
+        asr: section('asr', (source) => parseAsrConfig(source)),
+        skills: section('skills', (source) => parseSkillsConfig(source)),
+        askUser: section('askUser', (source) => parseAskUserConfig(source, DEFAULTS.askUser)),
+        dataContribution: section('dataContribution', (source) => parseDataContributionConfig(source, DEFAULTS.dataContribution)),
+        sessionTitle: section('sessionTitle', (source) => parseSessionTitleConfig(source)),
+        promptSuggestion: section('promptSuggestion', (source) => parseExplicitEnabled(source.promptSuggestion)),
+        quotaAutoResume: section('quotaAutoResume', (source) => parseQuotaAutoResumeConfig(source)),
+        mergeRequests: section('mergeRequests', (source) => parseMergeRequestsConfig(source)),
+        productionParity: raw.productionParity === true,
+        nextStepBox: section('nextStepBox', (source) => parseExplicitEnabled(source.nextStepBox)),
+        bunny: section('bunny', (source) => parseBunnyConfig(source)),
+        plugins: failClosed('plugins', (source) => parsePluginsConfig(source.plugins), () => ({ forbidden: readableForbiddenPlugins(raw.plugins), onlyOfficial: true })),
+        pluginRecommendation: section('pluginRecommendation', (source) => parsePluginRecommendationConfig(source)),
+        miniAppSuggestion: section('miniAppSuggestion', (source) => parseMiniAppSuggestionConfig(source)),
+        cli: section('cli', (source) => parseCliConfig(source)),
+        browser: section('browser', (source) => parseBrowserConfig(source.browser)),
+        tui: section('tui', (source) => parseTuiConfig(source)),
+        opencode: section('opencode', (source) => parseOpenCodeAdapterConfig(source, DEFAULTS.opencode)),
+        contextManagement: section('contextManagement', (source) => parseContextManagementConfig(source, DEFAULTS.contextManagement)),
+        runawayGuard: section('runawayGuard', (source) => resolveRunawayGuardConfig(source.runawayGuard)),
+        toolResultCompaction: section('toolResultCompaction', (source) => parseToolResultCompactionConfig(source.toolResultCompaction)),
+        compaction: section('compaction', (source) => parseCompactionConfig(source.compaction, {
+            defaultModelMode: defaultCompactionModelMode(beta.compactionModel),
+        })),
+        requestMedia: section('requestMedia', (source) => parseRequestMediaConfig(source.requestMedia)),
+        agentRuntime: section('agentRuntime', (source) => parseAgentRuntimeConfig(source.agentRuntime)),
+        contentReview: section('contentReview', (source) => parseContentReviewConfig(source)),
+        mcpToolSearch: section('mcpToolSearch', (source) => parseMcpToolSearchConfig(source)),
+        review: section('review', (source) => parseReviewConfig(source.review, structuredClone(DEFAULTS.review))),
+        ...section(['worktreeAutoCleanupEnabled', 'worktreeKeepCount', 'worktreeRefreshBeforeCreate'], (source) => parseWorktreeConfig(source)),
+        promptConfig: section('promptConfig', (source) => resolvePromptConfig(source.promptConfig)),
+        smartCleanup: section('smartCleanup', (source) => parseExplicitEnabled(source.smartCleanup)),
+        ...(storageRetention ? { storageRetention } : {}),
         goal: goalParsed.config,
         goalWarnings: goalParsed.warnings,
-        sandbox: parseSandboxConfig(raw.sandbox),
+        sandbox: section('sandbox', (source) => parseSandboxConfig(source.sandbox)),
+        configIssues,
     };
 }
-// ── Beta features config parsing ────────────────────────────────
+/** The `compaction.modelMode` a build resolves to when config.yaml names none. */
+function defaultCompactionModelMode(compactionModelEnabled) {
+    return compactionModelEnabled ? 'cache_expired' : 'off';
+}
 function parseBetaConfig(raw) {
     const obj = raw.beta != null && typeof raw.beta === 'object' && !Array.isArray(raw.beta)
         ? raw.beta
         : {};
-    const context = {
-        buildEnv: getRuntimeBuildEnv(),
-        defaultBuildEnvironment: getBetaDefaultBuildEnvironment(),
-        internalBuild: isInternalBuild(),
-        insideBuild: isInsideBuild(),
-        mcodeToolsDevMode: process.env.MAVIS_DEV_MCODE_TOOLS_MODE === 'published' ? 'published' : undefined,
-    };
+    const context = betaResolutionContextFor(raw);
     const result = {};
     for (const key of Object.keys(BETA_FEATURE_DEFS)) {
         result[key] = resolveBetaFeature(key, obj[key], context);
     }
-    return result;
+    return Object.assign(result, parseExplicitPtc(raw));
 }
-// ── Skill Evolve config parsing ─────────────────────────────────
-/**
- * Collect all model IDs from the provider config.
- * Returns an empty array when no models are configured.
- */
-function collectModelIds(raw) {
-    const providerRaw = raw.provider;
-    if (providerRaw == null || typeof providerRaw !== 'object' || Array.isArray(providerRaw)) {
-        return [];
-    }
-    const ids = [];
-    for (const prov of Object.values(providerRaw)) {
-        if (prov == null || typeof prov !== 'object' || Array.isArray(prov))
-            continue;
-        const { models } = prov;
-        if (models == null || typeof models !== 'object' || Array.isArray(models))
-            continue;
-        ids.push(...Object.keys(models));
-    }
-    return ids;
-}
-/**
- * Auto-derive the `skillEvolve.enabled` flag from the configured model list.
- *
- * When **every** configured model ID starts with one of the
- * `disableModelPrefixes` (case-insensitive), skill-evolve has no capable
- * model to work with, so it is disabled automatically.
- * If at least one model does NOT match, the feature is enabled.
- *
- * Edge cases: no providers / no models configured → `false`
- * (no capable model means the feature cannot operate).
- */
-function deriveSkillEvolveEnabled(raw, disableModelPrefixes) {
-    if (disableModelPrefixes.length === 0)
-        return true;
-    const modelIds = collectModelIds(raw);
-    if (modelIds.length === 0)
-        return false;
-    const lowerPrefixes = disableModelPrefixes.map((p) => p.toLowerCase());
-    return !modelIds.every((id) => lowerPrefixes.some((p) => id.toLowerCase().startsWith(p)));
-}
-function parsePositiveDays(value, fallback) {
-    return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : fallback;
-}
-function parseSkillEvolveConfig(raw, betaConfig) {
-    const defaults = DEFAULTS.skillEvolve;
-    const se = raw.skillEvolve;
-    const hasSection = se != null && typeof se === 'object' && !Array.isArray(se);
-    const obj = hasSection ? se : {};
-    const inSessionRaw = obj.inSession;
-    let { inSession } = defaults;
-    if (inSessionRaw != null && typeof inSessionRaw === 'object' && !Array.isArray(inSessionRaw)) {
-        const ins = inSessionRaw;
-        inSession = {
-            N: typeof ins.N === 'number' && ins.N > 0 ? ins.N : defaults.inSession.N,
-            minIntervalSeconds: typeof ins.minIntervalSeconds === 'number' && ins.minIntervalSeconds >= 0
-                ? ins.minIntervalSeconds
-                : defaults.inSession.minIntervalSeconds,
-            maxPendingPerSession: typeof ins.maxPendingPerSession === 'number' && ins.maxPendingPerSession >= 1
-                ? ins.maxPendingPerSession
-                : defaults.inSession.maxPendingPerSession,
-        };
-    }
-    const excludeRaw = obj.excludeAgents;
-    const excludeAgents = Array.isArray(excludeRaw) && excludeRaw.every((e) => typeof e === 'string')
-        ? excludeRaw
-        : defaults.excludeAgents;
-    const disableModelPrefixes = Array.isArray(obj.disableModelPrefixes) &&
-        obj.disableModelPrefixes.every((e) => typeof e === 'string')
-        ? obj.disableModelPrefixes
-        : defaults.disableModelPrefixes;
-    // `enabled` — beta gate wins first; then explicit config; then auto-derive from model list.
-    const enabled = !betaConfig.skillEvolve
-        ? false
-        : typeof obj.enabled === 'boolean'
-            ? obj.enabled
-            : deriveSkillEvolveEnabled(raw, disableModelPrefixes);
-    // `builtinMrEnabled` — beta gate wins first; then explicit config; then default.
-    // Implicitly false when the parent `enabled` is false (no point evolving built-ins
-    // when the pipeline as a whole is off).
-    const builtinMrEnabled = !enabled
-        ? false
-        : !betaConfig.skillEvolveBuiltinMr
-            ? false
-            : typeof obj.builtinMrEnabled === 'boolean'
-                ? obj.builtinMrEnabled
-                : defaults.builtinMrEnabled;
-    const sourceRepoRaw = obj.sourceRepo;
-    const sourceRepo = typeof sourceRepoRaw === 'string' && sourceRepoRaw.trim().length > 0
-        ? sourceRepoRaw.trim()
-        : defaults.sourceRepo;
-    // v3: `proposal` — beta gate + parent gate must both be true; otherwise
-    // resolved sub-config still parses but `enabled` is forced false. Other
-    // fields (eligibleAgents, minMessageCount, skipPassiveSessionEnd) are
-    // honored even when the gate is off so operators can pre-stage config.
-    const proposalRaw = obj.proposal;
-    const proposalDefaults = defaults.proposal;
-    const proposalObj = proposalRaw != null && typeof proposalRaw === 'object' && !Array.isArray(proposalRaw)
-        ? proposalRaw
-        : {};
-    const proposalEligibleAgents = Array.isArray(proposalObj.eligibleAgents) &&
-        proposalObj.eligibleAgents.every((e) => typeof e === 'string')
-        ? proposalObj.eligibleAgents
-        : proposalDefaults.eligibleAgents;
-    const proposalMinMessageCount = typeof proposalObj.minMessageCount === 'number' && proposalObj.minMessageCount >= 1
-        ? Math.floor(proposalObj.minMessageCount)
-        : proposalDefaults.minMessageCount;
-    const proposalSkipPassiveSessionEnd = typeof proposalObj.skipPassiveSessionEnd === 'boolean'
-        ? proposalObj.skipPassiveSessionEnd
-        : proposalDefaults.skipPassiveSessionEnd;
-    const proposalEnabledExplicit = typeof proposalObj.enabled === 'boolean' ? proposalObj.enabled : null;
-    const proposalEnabled = !enabled
-        ? false
-        : !betaConfig.skillProposal
-            ? false
-            : (proposalEnabledExplicit ?? true);
-    // `lifecycle` — strict invariant stale < archive (fail-fast at boot).
-    const lcRaw = obj.lifecycle;
-    const lc = lcRaw && typeof lcRaw === 'object' && !Array.isArray(lcRaw)
-        ? lcRaw
-        : {};
-    const staleThresholdDays = parsePositiveDays(lc.staleThresholdDays, defaults.lifecycle.staleThresholdDays); // prettier-ignore
-    const archiveThresholdDays = parsePositiveDays(lc.archiveThresholdDays, defaults.lifecycle.archiveThresholdDays); // prettier-ignore
-    if (!(staleThresholdDays < archiveThresholdDays)) {
-        throw new Error(`Invalid skillEvolve.lifecycle config: staleThresholdDays (${staleThresholdDays}) must be strictly less than archiveThresholdDays (${archiveThresholdDays}).`);
-    }
-    return {
-        enabled,
-        inSession,
-        signalCooldownHours: typeof obj.signalCooldownHours === 'number' && obj.signalCooldownHours > 0
-            ? obj.signalCooldownHours
-            : defaults.signalCooldownHours,
-        minConfidence: typeof obj.minConfidence === 'number' && obj.minConfidence >= 0 && obj.minConfidence <= 1
-            ? obj.minConfidence
-            : defaults.minConfidence,
-        scannerModel: typeof obj.scannerModel === 'string' ? obj.scannerModel : undefined,
-        excludeAgents,
-        disableModelPrefixes,
-        builtinMrEnabled,
-        sourceRepo,
-        proposal: {
-            enabled: proposalEnabled,
-            eligibleAgents: proposalEligibleAgents,
-            minMessageCount: proposalMinMessageCount,
-            skipPassiveSessionEnd: proposalSkipPassiveSessionEnd,
-        },
-        lifecycle: { staleThresholdDays, archiveThresholdDays },
-    };
-}
-/**
- * v3 helper: `isProposalEligibleAgent` lives in `./skill-evolve-config.ts`
- * — re-exported above with the rest of the SkillEvolve types.
- */
-// ── Session Rotate config parsing ───────────────────────────────
 function parseSessionRotateConfig(raw) {
     const defaults = DEFAULTS.sessionRotate;
     const sr = raw.sessionRotate;
@@ -1146,28 +1154,6 @@ function parseSessionRotateConfig(raw) {
             : defaults.activeSessionLookbackHours,
     };
 }
-// ── AgentStop detector config parsing ───────────────────────────
-function parseAgentStopDetectorConfig(raw) {
-    const defaults = DEFAULTS.agentStop;
-    const obj = raw.agentStop;
-    if (obj == null || typeof obj !== 'object' || Array.isArray(obj)) {
-        return { ...defaults };
-    }
-    const o = obj;
-    const rawDebounce = o.debounceMs;
-    const rawSpan = o.maxActiveSpanMs;
-    // `0` is a meaningful operator opt-out for both knobs (no debounce, no
-    // active-span backstop). Reject negatives / non-finite values back to
-    // defaults so a malformed config can't silently disable the detector.
-    return {
-        debounceMs: typeof rawDebounce === 'number' && Number.isFinite(rawDebounce) && rawDebounce >= 0
-            ? rawDebounce
-            : defaults.debounceMs,
-        maxActiveSpanMs: typeof rawSpan === 'number' && Number.isFinite(rawSpan) && rawSpan >= 0
-            ? rawSpan
-            : defaults.maxActiveSpanMs,
-    };
-}
 export function resolvePromptConfig(obj) {
     // 启动环境在模块加载后完成注入，默认值随配置解析计算。
     const defaultAutoUpdate = getRuntimeBuildEnv() === 'prod' && !isInternalBuild();
@@ -1179,7 +1165,6 @@ export function resolvePromptConfig(obj) {
         autoUpdate: typeof rawAutoUpdate === 'boolean' ? rawAutoUpdate : defaultAutoUpdate,
     };
 }
-// ── session title config parsing ────────────────────────────────
 function parseSessionTitleConfig(raw) {
     const defaults = DEFAULTS.sessionTitle;
     const rawSessionTitle = raw.sessionTitle;
@@ -1189,11 +1174,22 @@ function parseSessionTitleConfig(raw) {
         return { ...defaults };
     }
     const obj = rawSessionTitle;
+    const rawModel = obj.model;
+    let model;
+    if (rawModel === null) {
+        model = null;
+    }
+    else if (typeof rawModel === 'string') {
+        const trimmed = rawModel.trim();
+        model = trimmed.length > 0 ? trimmed : null;
+    }
+    const rawEffort = typeof obj.effort === 'string' ? obj.effort.trim() : '';
     return {
         enabled: typeof obj.enabled === 'boolean' ? obj.enabled : defaults.enabled,
+        ...(model !== undefined ? { model } : {}),
+        ...(rawEffort ? { effort: rawEffort } : {}),
     };
 }
-// ── CLI config parsing ──────────────────────────────────────────
 function parseCliConfig(raw) {
     const defaults = DEFAULTS.cli;
     const rawCli = raw.cli;
@@ -1211,41 +1207,6 @@ function parseCliConfig(raw) {
         },
     };
 }
-// ── Context Management config parsing ───────────────────────────
-function parseContextManagementConfig(raw) {
-    const defaults = DEFAULTS.contextManagement;
-    const rawCm = raw.contextManagement;
-    if (rawCm == null || typeof rawCm !== 'object' || Array.isArray(rawCm)) {
-        return {
-            disableSystemReminderModels: [...defaults.disableSystemReminderModels],
-            cuMaxScreenshotsInContext: defaults.cuMaxScreenshotsInContext,
-        };
-    }
-    const obj = rawCm;
-    const rawList = obj.disableSystemReminderModels;
-    const disableSystemReminderModels = Array.isArray(rawList) && rawList.every((e) => typeof e === 'string' && e.length > 0)
-        ? rawList
-        : [...defaults.disableSystemReminderModels];
-    const rawCuMax = obj.cuMaxScreenshotsInContext;
-    const cuMaxScreenshotsInContext = typeof rawCuMax === 'number' && Number.isFinite(rawCuMax) && rawCuMax >= 0
-        ? Math.floor(rawCuMax)
-        : defaults.cuMaxScreenshotsInContext;
-    return { disableSystemReminderModels, cuMaxScreenshotsInContext };
-}
-// ── Agent Runtime config parsing — see ./agent-runtime-config.ts for the
-// canonical implementation. Re-exposed here so the public `getConfig()`
-// surface keeps a single import point for callers; the helper is the
-// source of truth for the `AgentRuntimeFramework` string union and the
-// Pi-only runtime selection parser.
-// ── Log Retention config parsing ────────────────────────────────
-function parseLogRetentionDays(raw) {
-    const val = raw.logRetentionDays;
-    if (typeof val === 'number' && val >= 1 && Number.isFinite(val)) {
-        return Math.floor(val);
-    }
-    return DEFAULTS.logRetentionDays;
-}
-// ── Content Review config parsing ───────────────────────────────
 function parseContentReviewConfig(raw) {
     const obj = raw.contentReview;
     if (obj == null || typeof obj !== 'object' || Array.isArray(obj))
@@ -1260,53 +1221,11 @@ function parseContentReviewConfig(raw) {
     }
     return Object.keys(result).length > 0 ? result : undefined;
 }
-// ── MCP tool-search config parsing ──────────────────────────────
-function parseMcpToolSearchConfig(raw) {
-    const obj = raw.mcpToolSearch;
-    if (obj == null || typeof obj !== 'object' || Array.isArray(obj))
-        return undefined;
-    const result = {};
-    const enabled = Reflect.get(obj, 'enabled');
-    if (typeof enabled === 'boolean')
-        result.enabled = enabled;
-    const systemHint = Reflect.get(obj, 'systemHint');
-    if (typeof systemHint === 'boolean')
-        result.systemHint = systemHint;
-    const thresholdPct = Reflect.get(obj, 'thresholdPct');
-    if (typeof thresholdPct === 'number')
-        result.thresholdPct = thresholdPct;
-    const minDeferCount = Reflect.get(obj, 'minDeferCount');
-    if (typeof minDeferCount === 'number')
-        result.minDeferCount = minDeferCount;
-    const topKDefault = Reflect.get(obj, 'topKDefault');
-    if (typeof topKDefault === 'number')
-        result.topKDefault = topKDefault;
-    const topKMax = Reflect.get(obj, 'topKMax');
-    if (typeof topKMax === 'number')
-        result.topKMax = topKMax;
-    const maxSchemaTextLen = Reflect.get(obj, 'maxSchemaTextLen');
-    if (typeof maxSchemaTextLen === 'number')
-        result.maxSchemaTextLen = maxSchemaTextLen;
-    const modelWhitelist = Reflect.get(obj, 'modelWhitelist');
-    if (Array.isArray(modelWhitelist)) {
-        result.modelWhitelist = modelWhitelist.filter((v) => typeof v === 'string');
-    }
-    return Object.keys(result).length > 0 ? result : undefined;
-}
 // ---------------------------------------------------------------------------
 // Port resolution — compute the target local runtime port from env / git / defaults
 // ---------------------------------------------------------------------------
 /**
- * Resolve the target local runtime port.
- *
- * Priority:
- * 0. DISABLE_GIT_AUTO_CONFIG=1 → skip git auto-detection
- * 1. Explicit profile-scoped port (__MAVIS_RUNTIME_PROFILE + __MAVIS_RUNTIME_PORT both set)
- * 2. Git auto-detection (hash-based offset from branch name in mavis repo)
- * 3. __MAVIS_RUNTIME_PORT env var (only when git detection is not active)
- * 4. DEFAULT_PORT (5321)
- *
- * Not cached — env vars and git state can change between calls.
+ * Resolve on every call: explicit profile port → enabled git detection → env port → default.
  */
 export function resolvePort() {
     const explicitPort = getExplicitPortEnv();

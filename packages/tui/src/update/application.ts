@@ -1,10 +1,4 @@
-import {
-  McodeUpdateService,
-  resolveMcodeInstallRoot,
-  type McodeUpdateApplyResult,
-  type McodeUpdateCheckResult,
-  type McodeUpdateRequest,
-} from './service.js';
+
 import {
   buildMcodePackageManagerCommand,
   bindMcodeNpmCommandToRuntime,
@@ -25,6 +19,7 @@ import {
   type McodePackageManagerInstallSource,
   type McodePackageManagerRunOptions,
 } from './install-source.js';
+import { stableProcessNodeExecutable } from './homebrew-node-path.js';
 import { compareMcodeVersions } from './release.js';
 import { reportMcodeUpdatePhase } from './progress.js';
 import {
@@ -52,18 +47,6 @@ import {
   type McodeVersionedPrefixActivation,
 } from './versioned-prefix.js';
 
-interface ManagedUpdateService {
-  check(request?: McodeUpdateRequest): Promise<McodeUpdateCheckResult>;
-  apply(request?: McodeUpdateRequest): Promise<McodeUpdateApplyResult>;
-}
-
-interface McodeManagedUpdatePlan {
-  readonly source: 'managed-installer';
-  readonly currentVersion: string;
-  readonly latestVersion: string;
-  readonly channel: 'stable' | 'preview';
-}
-
 interface McodePackageManagerVersionPlan {
   readonly source: McodePackageManagerInstallSource;
   readonly currentVersion: string;
@@ -72,9 +55,6 @@ interface McodePackageManagerVersionPlan {
 }
 
 export type McodeUpdatePlan =
-  | (McodeManagedUpdatePlan & { readonly kind: 'current' })
-  | (McodeManagedUpdatePlan & { readonly kind: 'ahead' })
-  | (McodeManagedUpdatePlan & { readonly kind: 'available' })
   | (McodePackageManagerVersionPlan & { readonly kind: 'current' })
   | (McodePackageManagerVersionPlan & { readonly kind: 'ahead' })
   | {
@@ -102,7 +82,6 @@ export type McodeUpdateApplyOptions = McodePackageManagerRunOptions;
 
 export interface McodeUpdateApplicationOptions {
   readonly currentVersion: string;
-  readonly installRoot?: string;
   readonly environment?: NodeJS.ProcessEnv;
   readonly platform?: NodeJS.Platform;
   readonly packageTag?: McodeNpmDistTag;
@@ -110,11 +89,12 @@ export interface McodeUpdateApplicationOptions {
   readonly prefixInstall?: McodeNpmPrefixInstall;
   readonly entryFile?: string;
   readonly runtimeExecutable?: string;
+  /** Reinstall the current exact version to rebind launchers and native addons to a new Node. */
+  readonly forceReinstallWhenCurrent?: boolean;
 }
 
 export interface McodeUpdateApplicationDependencies {
   readonly detectInstallSource: () => Promise<McodeInstallSource>;
-  readonly createManagedService: () => ManagedUpdateService;
   readonly resolveLatestPackageVersion: (tag: McodeNpmDistTag) => Promise<string>;
   readonly runPackageManager: (
     command: McodePackageManagerCommand,
@@ -146,6 +126,7 @@ export class McodeUpdateApplication {
   private readonly prefixInstall?: McodeNpmPrefixInstall;
   private readonly entryFile?: string;
   private readonly runtimeExecutable: string;
+  private readonly forceReinstallWhenCurrent: boolean;
   private readonly environment: NodeJS.ProcessEnv;
   private readonly dependencies: McodeUpdateApplicationDependencies;
 
@@ -155,18 +136,20 @@ export class McodeUpdateApplication {
   ) {
     this.currentVersion = options.currentVersion;
     const environment = options.environment ?? process.env;
-    const installRoot = options.installRoot ?? resolveMcodeInstallRoot(environment);
     const platform = options.platform ?? process.platform;
     this.platform = platform;
     this.environment = environment;
     this.entryFile = options.entryFile ?? process.argv[1];
+    this.forceReinstallWhenCurrent = options.forceReinstallWhenCurrent === true;
     this.prefixInstall =
       options.prefixInstall ?? resolveMcodeNpmPrefixInstall(this.entryFile, platform);
-    // Keep updates on the Node executable recorded in the install receipt. On
-    // macOS process.execPath resolves Homebrew's stable bin/node symlink into a
-    // versioned Cellar path that `brew upgrade` removes.
+    // Keep updates on the Node executable recorded in the install receipt.
+    // process.execPath resolves Homebrew symlinks into a versioned Cellar keg
+    // that `brew upgrade` removes, so the fallback maps it to the opt path.
     this.runtimeExecutable =
-      options.runtimeExecutable ?? this.prefixInstall?.nodeExecutable ?? process.execPath;
+      options.runtimeExecutable ??
+      this.prefixInstall?.nodeExecutable ??
+      stableProcessNodeExecutable();
     const packageManagerEnvironment = this.prefixInstall
       ? createMcodeNpmRuntimeEnvironment(environment, this.runtimeExecutable, platform)
       : environment;
@@ -180,17 +163,8 @@ export class McodeUpdateApplication {
         dependencies.detectInstallSource ??
         (() =>
           detectMcodeInstallSource({
-            installRoot,
             platform,
             prefixInstall: () => this.prefixInstall,
-          })),
-      createManagedService:
-        dependencies.createManagedService ??
-        (() =>
-          new McodeUpdateService({
-            currentVersion: options.currentVersion,
-            installRoot,
-            environment,
           })),
       resolveLatestPackageVersion:
         dependencies.resolveLatestPackageVersion ??
@@ -243,16 +217,6 @@ export class McodeUpdateApplication {
 
   async inspect(): Promise<McodeUpdatePlan> {
     const source = await this.dependencies.detectInstallSource();
-    if (source === 'managed-installer') {
-      const result = await this.dependencies.createManagedService().check();
-      return {
-        kind: result.status,
-        source,
-        currentVersion: result.currentVersion,
-        latestVersion: result.latestVersion,
-        channel: result.channel,
-      };
-    }
     if (source === 'unsupported') {
       return {
         kind: 'manual',
@@ -288,7 +252,7 @@ export class McodeUpdateApplication {
     const latestVersion = await this.dependencies.resolveLatestPackageVersion(this.packageTag);
     const comparison = compareMcodeVersions(this.currentVersion, latestVersion);
     const followsRollingTag = this.packageTag !== 'latest';
-    if (comparison === 0) {
+    if (comparison === 0 && !this.forceReinstallWhenCurrent) {
       return {
         kind: 'current',
         source,
@@ -328,24 +292,6 @@ export class McodeUpdateApplication {
   ): Promise<McodeUpdateOutcome> {
     if (plan.kind === 'manual' || plan.kind === 'current' || plan.kind === 'ahead') {
       throw new Error(`MCode update plan ${plan.kind} cannot be applied automatically.`);
-    }
-    if (plan.kind === 'available') {
-      const result = await this.dependencies.createManagedService().apply({
-        channel: plan.channel,
-        version: plan.latestVersion,
-        ...options,
-      });
-      return result.applied
-        ? {
-            applied: true,
-            message:
-              `MCode ${result.latestVersion} is installed. ` +
-              'Restart running MCode sessions to use it.',
-          }
-        : {
-            applied: false,
-            message: `MCode ${result.currentVersion} is already active.`,
-          };
     }
 
     if (plan.source === 'npm-prefix') {

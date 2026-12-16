@@ -57,6 +57,13 @@ const BUILTIN_TOOL_DEFINITIONS: readonly TranscriptToolDefinition[] = [
     failedAction: 'List failed',
   },
   {
+    names: ['run_code'],
+    runningAction: 'Running code',
+    completedAction: 'Ran code',
+    failedAction: 'Code failed',
+    previewLines: { running: 3, completed: 3, failed: 8 },
+  },
+  {
     names: ['memory'],
     runningAction: 'Updating memory',
     completedAction: 'Updated memory',
@@ -116,6 +123,22 @@ const BUILTIN_TOOL_DEFINITIONS: readonly TranscriptToolDefinition[] = [
     completedAction: 'Used WebFetch',
     failedAction: 'WebFetch failed',
     accentLabel: 'WebFetch',
+  },
+  {
+    // A user steer ends the consultation with a normal result; only a stop or a
+    // provider failure comes back as an error.
+    names: ['advisor'],
+    runningAction: 'Consulting advisor',
+    completedAction: 'Consulted advisor',
+    failedAction: 'Advisor failed',
+  },
+  {
+    // A review the runtime ran in proactive mode. A steer or a stop ends it like a failure, with
+    // the reason as its text, as for the advisor tool.
+    names: ['advisor_review'],
+    runningAction: 'Advisor reviewing',
+    completedAction: 'Advisor reviewed',
+    failedAction: 'Advisor review failed',
   },
   {
     names: ['mcp'],

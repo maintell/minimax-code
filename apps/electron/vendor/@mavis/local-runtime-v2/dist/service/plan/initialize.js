@@ -1,4 +1,5 @@
 import { planModeExtension } from '@mavis/agent-extension';
+import { OwnedActionDeferredError, } from '../questionnaire/index.js';
 import { QUESTIONNAIRE_TTL_MS } from '@mavis/shared/questionnaire';
 import { createPlanAdmissionPolicy, createPlanLifecycleAdmissionFence, hasAnyPendingQuestionnaire, } from './questionnaire/admission.js';
 import { createPlanApplication } from './application.js';
@@ -30,20 +31,26 @@ export function initializePlanService(options) {
     });
     let questionnaireService;
     const lifecycleReconciler = createPlanLifecycleReconciler({
-        recover: async (dispatch) => {
+        recover: async (dispatch, signal) => {
             const service = (questionnaireService ??= options.questionnaires.createService());
             return recoverPlanLifecycleAndImplementationQueue({
                 dispatch,
+                ...(signal ? { signal } : {}),
                 recoverLifecycle: () => service.reconcileOwnedActions(dispatch),
                 recoverImplementationQueue: () => recoverPlanImplementationQueue({
                     queue: options.queue,
                     dispatchQueue: options.dispatchQueue,
                     entryEnabled: options.entryEnabled,
+                    ...(signal ? { signal } : {}),
                 }),
             });
         },
         dispatchQueue: options.dispatchQueue,
-        reportFailure: options.reportFailure,
+        // A ready plugin card waiting for the active Turn still retries, without alerting.
+        reportFailure: (error) => {
+            if (!(error instanceof OwnedActionDeferredError))
+                options.reportFailure(error);
+        },
     });
     const questionnaireActionHandler = createPlanQuestionnaireActionHandler({
         application,
@@ -68,6 +75,7 @@ export function initializePlanService(options) {
                 exit: (input) => application.exitFromAgent(input),
             },
             agentEntryEnabled: options.agentEntryEnabled,
+            onReviewFallbackFailed: options.reportReviewFallbackFailure ?? options.reportFailure,
         }),
         questionnaireActionHandler,
         lifecycleReconciler,

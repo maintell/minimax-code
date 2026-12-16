@@ -1,5 +1,4 @@
 /**
- * 日志查看器 IPC 处理
  * 仅在测试环境可用
  */
 import * as fsp from "fs/promises";
@@ -11,9 +10,6 @@ import { isTest, isStaging, isInternalBuild } from "../config/env";
 import { resolveLocalRuntimeDataDir } from "../modules/local-runtime/data-dir";
 import { resolveLocalRuntimeV2DirectoryContract } from "../modules/local-runtime/v2-paths";
 import { createLogViewerWindow } from "../windows";
-/**
- * 获取日志目录路径
- */
 function getLogDirectory() {
     // electron-log 默认日志目录
     const logFile = electronLog.transports.file.getFile();
@@ -28,6 +24,8 @@ function getRuntimeEventsDirectory() {
 function isRuntimeLogFile(name) {
     return (/^local-runtime-\d{10}(?:\.\d+)?\.log$/.test(name) ||
         /^runtime-\d{10}(?:\.\d+)?\.log$/.test(name) ||
+        // Per-Session files, listed as `sessions/<sessionId>/runtime-MM-DD[.N].log`.
+        /^runtime-\d{2}-\d{2}(?:\.\d+)?\.log$/.test(name) ||
         /^im-runtime-\d{10}(?:\.\d+)?\.log$/.test(name) ||
         /^local-proxy-\d{10}(?:\.\d+)?\.jsonl$/.test(name));
 }
@@ -130,7 +128,6 @@ async function getLogFiles() {
     try {
         const sourceLogs = await Promise.all(getLogSources().map((source) => readLogFileInfos(source.dir, source.acceptFile, source.recursive === true)));
         const logFiles = sourceLogs.flat();
-        // 按修改时间倒序排列（最新的在前）
         logFiles.sort((a, b) => new Date(b.modifiedTime).getTime() - new Date(a.modifiedTime).getTime());
         return logFiles;
     }
@@ -218,7 +215,6 @@ function parseLogLine(line) {
             raw: line,
         };
     }
-    // 如果不匹配标准格式，作为普通消息返回
     return {
         timestamp: '',
         level: 'info',
@@ -316,14 +312,10 @@ function parseJsonlLine(line) {
         raw: line,
     };
 }
-/**
- * 读取日志文件内容
- */
 async function getLogContent(filePath, maxLines = 1000) {
     try {
         const content = await fsp.readFile(filePath, 'utf-8');
         const lines = content.split('\n');
-        // 取最后 maxLines 行
         const recentLines = lines.slice(-maxLines);
         const isJsonl = filePath.endsWith('.jsonl');
         const parse = isJsonl ? parseJsonlLine : parseLogLine;
@@ -341,24 +333,18 @@ async function getLogContent(filePath, maxLines = 1000) {
         return [];
     }
 }
-/**
- * 设置日志查看器 IPC 处理器
- */
 export function setupLogViewerIPC() {
     // 仅在测试/预发/internal 构建环境启用
     if (!isTest && !isStaging && !isInternalBuild) {
         return;
     }
-    // 打开日志查看器窗口
     ipcMain.handle(IPC_CHANNELS.LOG_VIEWER_OPEN, async () => {
         await createLogViewerWindow();
         return { success: true };
     });
-    // 获取日志文件列表
     ipcMain.handle(IPC_CHANNELS.LOG_VIEWER_GET_FILES, () => {
         return getLogFiles();
     });
-    // 获取日志文件内容
     ipcMain.handle(IPC_CHANNELS.LOG_VIEWER_GET_CONTENT, async (_, filePath, maxLines) => {
         const readablePath = await resolveReadableLogPath(filePath);
         if (!readablePath) {

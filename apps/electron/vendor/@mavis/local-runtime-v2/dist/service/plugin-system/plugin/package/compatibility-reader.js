@@ -1,7 +1,9 @@
-import { parseCompatibleMcpObject } from '../../mcp/config.js';
+import { parseCompatibleMcpObject, } from '../../mcp/config.js';
 import { readPluginSkill } from '../../skill/reader.js';
 import { canonicalizePluginRoot, isRecord, listDirectChildDirectories, pluginPathExists, readPluginJsonObject, resolvePluginDirectory, resolvePluginFile, } from './filesystem.js';
 import { PluginReaderError, readerFail } from './reader-errors.js';
+import { readCompatiblePluginAgents } from './agent/compatible.js';
+import { compatibleModulesDiagnostics } from './hook/extension.js';
 import { readPluginHooks } from './hook/reader.js';
 const CLAUDE_MANIFEST_PATH = '.\u0063\u006c\u0061\u0075\u0064\u0065-plugin/plugin.json';
 const CODEX_MANIFEST_PATH = '.codex-plugin/plugin.json';
@@ -9,12 +11,14 @@ export async function readCompatiblePluginPackage(packageRoot, options = {}) {
     const root = await canonicalizePluginRoot(packageRoot, { rejectSymlink: true });
     const kind = options.kind ?? 'CLAUDE_CODE';
     const manifestRelativePath = kind === 'CODEX' ? CODEX_MANIFEST_PATH : CLAUDE_MANIFEST_PATH;
-    const { path: manifestPath, value: manifest } = await readPluginJsonObject(root, manifestRelativePath);
+    const { path: manifestPath, value: manifest } = options.declaredManifest
+        ? { path: root.path, value: options.declaredManifest }
+        : await readPluginJsonObject(root, manifestRelativePath);
     const name = stringValue(manifest.name);
     if (!name)
         readerFail('MANIFEST_SCHEMA_INVALID', 'Compatible Plugin name is required');
     const skills = await readCompatibleSkills(root, manifest.skills);
-    const mcp = await readCompatibleMcp(root, manifest.mcpServers);
+    const mcp = await readCompatibleMcp(root, manifest.mcpServers, kind);
     const iconPath = await readOptionalIcon(root, manifest.icon);
     const author = readAuthor(manifest.author);
     const hookResult = await readPluginHooks(root, {
@@ -24,9 +28,15 @@ export async function readCompatiblePluginPackage(packageRoot, options = {}) {
         defaultPath: 'hooks/hooks.json',
         manifestPath: manifestRelativePath,
     });
-    if (mcp.servers.length + skills.length + hookResult.hooks.length === 0) {
-        readerFail('MANIFEST_SCHEMA_INVALID', 'Compatible Plugin has no supported executable capability');
-    }
+    const modulesDiagnostics = compatibleModulesDiagnostics(kind, hookResult.modules);
+    const agentResult = kind !== 'CODEX'
+        ? await readCompatiblePluginAgents(root, {
+            pluginName: name,
+            declared: manifest.agents,
+            skills,
+        })
+        : { agents: [], diagnostics: [] };
+    assertSupportedCapability(kind, mcp.servers.length + skills.length + hookResult.hooks.length + agentResult.agents.length, modulesDiagnostics.length > 0);
     return {
         source: kind === 'CODEX' ? 'LOCAL_CODEX' : 'LOCAL_\u0043\u004c\u0041\u0055\u0044\u0045',
         manifestKind: kind,
@@ -40,8 +50,23 @@ export async function readCompatiblePluginPackage(packageRoot, options = {}) {
         mcpServers: mcp.servers,
         skills,
         hooks: hookResult.hooks,
-        diagnostics: [...mcp.diagnostics, ...hookResult.diagnostics],
+        ...(agentResult.agents.length > 0 ? { agents: agentResult.agents } : {}),
+        diagnostics: [
+            ...mcp.diagnostics,
+            ...hookResult.diagnostics,
+            ...modulesDiagnostics,
+            ...agentResult.diagnostics,
+        ],
     };
+}
+function assertSupportedCapability(kind, capabilityCount, declaresModules) {
+    if (capabilityCount > 0)
+        return;
+    // A mods-only package is rejected for the reason the author can act on.
+    if (kind === 'CLAUDE_CODE' && declaresModules) {
+        readerFail('MODS_NOT_SUPPORTED_YET', 'Compatible Plugin has no supported executable capability; mods are not supported yet');
+    }
+    readerFail('MANIFEST_SCHEMA_INVALID', 'Compatible Plugin has no supported executable capability');
 }
 function compatibleMetadata(manifest, author, iconPath) {
     const displayName = stringValue(manifest.displayName);
@@ -86,17 +111,19 @@ async function addSkill(root, relativePath, skills, seenFiles) {
     seenFiles.add(file);
     skills.push(await readPluginSkill(root, relativePath));
 }
-async function readCompatibleMcp(root, declared) {
+async function readCompatibleMcp(root, declared, kind) {
+    // Each format has its own OAuth fields and pre-registered redirect_uri shape.
+    const format = kind === 'CODEX' ? 'codex' : 'localhost-callback';
     const groups = [];
     if (await pluginPathExists(root, '.mcp.json', 'file')) {
-        groups.push(await readCompatibleMcpPath(root, '.mcp.json'));
+        groups.push(await readCompatibleMcpPath(root, '.mcp.json', format));
     }
     if (isRecord(declared)) {
-        groups.push(await parseCompatibleMcpObject(root, declared));
+        groups.push(await parseCompatibleMcpObject(root, declared, format));
     }
     else {
         for (const relativePath of stringOrStringArray(declared)) {
-            groups.push(await readCompatibleMcpPath(root, relativePath));
+            groups.push(await readCompatibleMcpPath(root, relativePath, format));
         }
     }
     const servers = [];
@@ -118,9 +145,9 @@ async function readCompatibleMcp(root, declared) {
     }
     return { servers, diagnostics };
 }
-async function readCompatibleMcpPath(root, relativePath) {
+async function readCompatibleMcpPath(root, relativePath, format) {
     const { value } = await readPluginJsonObject(root, relativePath);
-    return parseCompatibleMcpObject(root, value);
+    return parseCompatibleMcpObject(root, value, format);
 }
 async function readOptionalIcon(root, value) {
     const relativePath = stringValue(value);

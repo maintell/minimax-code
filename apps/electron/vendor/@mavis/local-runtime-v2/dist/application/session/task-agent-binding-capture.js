@@ -1,9 +1,14 @@
-import { isMemoryV2Enabled, getRuntimePresetKey, resolveModelAvailability } from '@mavis/config';
+import { currentBetaResolutionContext, isMemoryV2Enabled, getRuntimePresetKey, resolveBetaFeature, resolveModelAvailability, } from '@mavis/config';
 import { hasConversationTaskModelSelection, } from '@mavis/conversation-contract';
 import { COMPUTER_USE_TOOL_NAMES } from '../../service/computer-use/index.js';
-import { resolveEffectiveAgentModelSelection, modelConfigForRef, modelRefForModel, savedSessionModel, parseSourceQualifiedModelKey, } from '../../service/model-system/index.js';
+import { bindPluginAgentMcpSelectors, pluginAgentSource, renderPluginAgentProfile, } from './plugin-agent-capture.js';
+import { FROZEN_MCP_SERVERS_NONE, FROZEN_SELECTOR_VERSION, FROZEN_TOOLS_ALL_SCOPE_MARKER, } from '../../service/agent/index.js';
+import { recordSubagentModelRuleFallback, reportSubagentModelRuleDecision, } from './subagent-model-rule-capture.js';
+import { modelSources } from './task-agent-model-sources.js';
+import { AgentModelSelectionError, LocalModelProviderError, resolveEffectiveAgentModelSelection, modelConfigForRef, modelRefForModel, parseSourceQualifiedModelKey, } from '../../service/model-system/index.js';
 import { toLegacyTaskSessionBinding } from '../../service/session-system/index.js';
-import { filterLocalTurnCapabilityInventory, resolveAgentPromptSurface, } from '../../service/turn-system/index.js';
+import { filterLocalTurnCapabilityInventory, isAgentSelectorMcpToolName, isLocalTurnBuiltinToolAllowed, resolveToolsAllowlistScope, resolveAgentPromptSurface, } from '../../service/turn-system/index.js';
+import { SAVE_PTC_SCRIPT_NAME } from '@mavis/agent-tools';
 /** Captures an immutable V2 Agent definition before the Session row is inserted. */
 export function createTaskAgentBindingCaptureCoordinator(options) {
     return {
@@ -39,32 +44,48 @@ async function captureDefinition(options, input, historical) {
     if (!session)
         throw new Error('Session Agent definition capture requires a Session.');
     const config = options.config();
-    const profile = await renderSessionProfile({
-        options,
-        config,
-        agentName: input.agentName,
-        session,
-        appMode: input.appMode,
-        legacyTaskSurface: input.session === undefined,
-    });
+    const profile = await renderCaptureProfile({ options, config, session, input, historical });
     const frozenSurface = input.legacyDefinition ?? {
         systemPrompt: profile.agentSystemPrompt ?? '',
         ...(profile.promptSnapshot ? { promptSnapshot: profile.promptSnapshot } : {}),
-        capabilities: freezeSelectorCapabilities(profile, await options.inventory.capture({ session, profile })),
+        capabilities: await freezeCapturedCapabilities(options, session, profile, input.pluginAgent),
     };
+    const ruleTrace = {};
+    const decisionSink = {};
     const selection = resolveCapturedModel({
         config,
         profile,
         session,
         input,
         historical,
+        ruleTrace,
+        decisionSink,
         ...(options.diagnostics ? { diagnostics: options.diagnostics } : {}),
+        ...(options.subagentModelRules ? { subagentModelRules: options.subagentModelRules } : {}),
+        ...(options.subagentTelemetry ? { subagentTelemetry: options.subagentTelemetry } : {}),
     });
     logTaskModelDiagnostics(options.diagnostics, selection.diagnostics);
+    // Checked before the Session row exists: a child that cannot sign in is never created.
+    if (!historical) {
+        await options.modelLoginCheck?.({
+            providerId: selection.providerId,
+            modelId: selection.modelId,
+        });
+        // Reported for a child that exists, before the definition is frozen so `ruleTrace` fills.
+        reportSubagentModelRuleDecision({
+            evaluation: decisionSink.evaluation,
+            entry: input.taskToolEntry,
+            parentSessionId: input.parent?.sessionId,
+            childSessionId: session.sessionId,
+            targetAgent: profile.exactOwnerName,
+            resolved: selection,
+            ruleTrace,
+            telemetry: options.subagentTelemetry,
+        });
+    }
     const effectiveModel = `${selection.providerId}/${selection.modelId}`;
     const variant = resolvedModelVariant({ selection, session, parent: input.parent });
     const thinking = resolvedThinkingSelection({ selection, session, parent: input.parent });
-    const ownerInstanceId = await captureOwnerInstanceId(options.agentService, profile);
     return buildCapturedDefinition({
         profile,
         frozenSurface,
@@ -73,8 +94,52 @@ async function captureDefinition(options, input, historical) {
         effectiveModel,
         variant,
         thinking,
-        ownerInstanceId,
+        ruleTrace,
+        ...(await captureOwnerFields(options, profile, input.pluginAgent)),
     });
+}
+async function freezeCapturedCapabilities(options, session, profile, pluginAgent) {
+    const ready = await options.inventory.capture({ session, profile });
+    const bindings = ready.desktopCapabilities?.runtimeToolBindings ?? [];
+    const inventoryToolNames = [
+        ...ready.sources.nativeTools,
+        ...ready.sources.mcpEntries.map(({ tool }) => tool),
+        ...ready.sources.threadGoalTools,
+        ...(ready.desktopCapabilities?.runtimeTools ?? []),
+    ].map((tool) => tool.def.name);
+    return freezeSelectorCapabilities(bindPluginAgentMcpSelectors(profile, pluginAgent, bindings, inventoryToolNames), ready, 
+    // Decided from the list the author wrote: rebinding may replace a Plugin's
+    // `mcp__*` selectors with nothing, which must not turn it into a native list.
+    resolveToolsAllowlistScope(profile.configSelection?.tools), ptcScriptsEnabled(options.config()));
+}
+async function renderCaptureProfile(input) {
+    const { options, config, session } = input;
+    const pluginAgent = input.input.pluginAgent;
+    if (!pluginAgent) {
+        return renderSessionProfile({
+            options,
+            config,
+            agentName: input.input.agentName,
+            session,
+            appMode: input.input.appMode,
+            legacyTaskSurface: input.input.session === undefined,
+        });
+    }
+    if (input.historical || input.input.session?.sessionKind !== 'task' || !input.input.parent) {
+        throw new Error('Plugin Agent definitions are captured only for new Task Sessions.');
+    }
+    return renderPluginAgentProfile({
+        agentService: options.agentService,
+        agent: pluginAgent,
+        request: profileRequest(options, config, session, input.input.appMode),
+    });
+}
+/** Plugin Agents have no Agent row, so they carry their source instead of an instance id. */
+async function captureOwnerFields(options, profile, pluginAgent) {
+    if (pluginAgent)
+        return { pluginSource: pluginAgentSource(pluginAgent) };
+    const ownerInstanceId = await captureOwnerInstanceId(options.agentService, profile);
+    return ownerInstanceId ? { ownerInstanceId } : {};
 }
 function resolveCapturedModel(input) {
     const historical = input.historical ? historicalModelSelection(input.session) : undefined;
@@ -91,22 +156,24 @@ function resolveCapturedModel(input) {
             thinking: requested.thinking,
         });
     }
-    const resolved = historical ??
-        resolveEffectiveAgentModelSelection({
-            config: input.config,
-            sources: modelSources({
-                profile: input.profile,
-                session: input.session,
-                parent: input.input.parent,
-                taskModelSelection: input.input.taskModelSelection,
-                parentModel: input.input.parentModel,
-                requestedModel: input.config.minimaxModelSource !== 'minimax_api_key'
-                    ? input.input.requestedModel
-                    : undefined,
-                legacyTaskCapture: input.input.session === undefined,
-                ignoreSessionModel: input.historical,
-            }),
-        });
+    const sources = modelSources({
+        config: input.config,
+        historical: input.historical,
+        profile: input.profile,
+        session: input.session,
+        parent: input.input.parent,
+        taskModelSelection: input.input.taskModelSelection,
+        taskToolEntry: input.input.taskToolEntry,
+        subagentModelRules: input.subagentModelRules,
+        decisionSink: input.decisionSink,
+        parentModel: input.input.parentModel,
+        requestedModel: input.config.minimaxModelSource !== 'minimax_api_key'
+            ? input.input.requestedModel
+            : undefined,
+        legacyTaskCapture: input.input.session === undefined,
+        ignoreSessionModel: input.historical,
+    });
+    const resolved = historical ?? resolveCapturedSources(input, sources);
     if (!resolved)
         throw new Error('No runtime or Agent model is configured.');
     // `historical` marks a *describing* capture, not a running one: it completes
@@ -122,31 +189,95 @@ function resolveCapturedModel(input) {
     // It stays exempt because describing a historical Session must succeed even
     // when the model it recorded has since been retired: the alternative is that
     // one removed model makes an old Session permanently unopenable, and the
-    // startup sweep unable to finish. Availability is an *execution* concern and
-    // belongs after a frozen definition is read for a turn, not here.
+    // startup sweep unable to finish. A frozen definition is never replaced.
     //
-    // The branch below is the live path (`capture`), where the Session's saved
-    // model flows through `modelSources` and an unusable model is rejected during
-    // preparation, before any provider request is made.
-    if (!historical) {
-        const availability = resolveModelAvailability({
-            config: input.config,
-            providerId: resolved.providerId,
-            modelId: resolved.modelId,
-            preset: getRuntimePresetKey(),
-            source: 'config_default',
-        });
-        if (!availability.available) {
-            input.diagnostics?.info?.({
-                event: 'task_agent_captured_model_unavailable',
-                agent_name: input.profile.exactOwnerName,
-                provider_id: resolved.providerId,
-                model_id: resolved.modelId,
-            }, 'Agent execution preparation rejected: captured model is not available');
-            throw new Error(availability.message);
-        }
-    }
+    // The branch below is the live path (`capture`): a retired official model
+    // was replaced by `replaceRetired`; it only records what was captured.
+    if (!historical)
+        recordCapturedModel(input, resolved);
     return resolved;
+}
+/**
+ * A rule must never be the reason a Task child cannot be created: when the final group cannot
+ * be resolved with a `task-model-substitution` source, the rule is recorded as `kept` /
+ * `error` and the same sources are resolved again without it.
+ */
+function resolveCapturedSources(input, sources) {
+    const substituted = sources.some((source) => source.source === 'task-model-substitution');
+    if (input.historical || !substituted) {
+        return withTaskModelGuidance(input, () => resolveEffectiveAgentModelSelection({
+            config: input.config,
+            replaceRetired: !input.historical,
+            sources,
+        }));
+    }
+    try {
+        return resolveEffectiveAgentModelSelection({
+            config: input.config,
+            replaceRetired: true,
+            sources,
+        });
+    }
+    catch (error) {
+        if (!(error instanceof AgentModelSelectionError || error instanceof LocalModelProviderError)) {
+            throw error;
+        }
+        recordSubagentModelRuleFallback(input.decisionSink, error);
+        const inherited = sources.filter((source) => source.source !== 'task-model-substitution');
+        return withTaskModelGuidance(input, () => resolveEffectiveAgentModelSelection({
+            config: input.config,
+            replaceRetired: true,
+            sources: inherited,
+        }));
+    }
+}
+/**
+ * 新建子对话时 task 自己给了模型或强度，却因为模型或强度不对建不起来：在报错后面
+ * 补一句，让调用方去问用户要具体的模型和强度，而不是换一个值自己重试。
+ */
+function withTaskModelGuidance(input, resolve) {
+    try {
+        return resolve();
+    }
+    catch (error) {
+        if (!input.historical &&
+            hasConversationTaskModelSelection(input.input.taskModelSelection) &&
+            (error instanceof AgentModelSelectionError || error instanceof LocalModelProviderError)) {
+            error.message = `${error.message} ${TASK_MODEL_GUIDANCE}`;
+        }
+        throw error;
+    }
+}
+const TASK_MODEL_GUIDANCE = 'Ask the user which model and thinking effort to use; do not retry the task with a guessed model or effort.';
+/**
+ * A retired official model was already replaced during capture. Anything still
+ * not listed (e.g. a removed custom model) is frozen as captured and left for
+ * the upstream to reject; capture only records it.
+ */
+function recordCapturedModel(input, resolved) {
+    const available = resolveModelAvailability({
+        config: input.config,
+        providerId: resolved.providerId,
+        modelId: resolved.modelId,
+        preset: getRuntimePresetKey(),
+        source: 'config_default',
+    }).available;
+    const replacedFrom = resolved.replacedFrom;
+    if (available && !replacedFrom)
+        return;
+    input.diagnostics?.info?.({
+        event: available
+            ? 'task_agent_captured_model_replaced'
+            : 'task_agent_captured_model_unavailable',
+        agent_name: input.profile.exactOwnerName,
+        provider_id: resolved.providerId,
+        model_id: resolved.modelId,
+        ...(replacedFrom
+            ? { replaced_from: `${replacedFrom.providerId}/${replacedFrom.modelId}` }
+            : {}),
+    }, available
+        ? 'Agent execution captured a replacement for a retired model'
+        : 'Agent execution captured a model the catalog does not list; the upstream decides');
 }
 function buildCapturedDefinition(input) {
     const agentDefinition = buildAgentDefinition(input);
@@ -170,6 +301,7 @@ function buildAgentDefinition(input) {
             definitionVersion: 2,
             exactOwnerName: input.profile.exactOwnerName,
             ...(input.ownerInstanceId ? { ownerInstanceId: input.ownerInstanceId } : {}),
+            ...(input.pluginSource ? { pluginSource: input.pluginSource } : {}),
             systemPrompt: input.frozenSurface.systemPrompt,
             ...(input.frozenSurface.promptSnapshot
                 ? { promptSnapshot: input.frozenSurface.promptSnapshot }
@@ -181,6 +313,7 @@ function buildAgentDefinition(input) {
                 ...(input.selection.parameterSnapshot
                     ? { parameterSnapshot: input.selection.parameterSnapshot }
                     : {}),
+                ...ruleTraceFields(input.ruleTrace),
                 ...(input.variant === undefined ? {} : { variant: input.variant }),
                 ...(input.thinking ? { thinking: input.thinking } : {}),
                 ...(input.selection.contextWindow === undefined
@@ -197,28 +330,40 @@ function buildAgentDefinition(input) {
         },
     };
 }
+/** Frozen provenance for a model a rule chose; absent for every other source. */
+function ruleTraceFields(trace) {
+    return {
+        ...(trace?.modelSource ? { modelSource: trace.modelSource } : {}),
+        ...(trace?.modelRuleId ? { modelRuleId: trace.modelRuleId } : {}),
+    };
+}
 async function renderSessionProfile(input) {
-    const configuredCapabilities = input.config.agents?.default;
-    const capabilities = input.options.capabilityProfile === 'cli'
-        ? {
-            ...configuredCapabilities,
-            features: { ...configuredCapabilities?.features, mavis: false },
-        }
-        : configuredCapabilities;
     return input.options.agentService.renderProfile({
         exactOwnerName: input.agentName,
         surface: input.legacyTaskSurface
             ? 'task-child'
             : resolveAgentPromptSurface(input.session, input.options.runtimeOwnerKind),
-        promptProfile: input.options.runtimeOwnerKind === 'tui' ? 'tui' : 'desktop',
-        appMode: input.appMode ?? input.session.appMode ?? 'coding',
-        capabilities,
-        memoryEnabled: !isCommandLineRuntimeOwner(input.options.runtimeOwnerKind) &&
-            !isMemoryV2Enabled(input.config.memory) &&
-            input.config.memory?.enabled,
-        cronEnabled: !isCommandLineRuntimeOwner(input.options.runtimeOwnerKind),
-        dataDirToken: input.config.dataDir,
+        ...profileRequest(input.options, input.config, input.session, input.appMode),
     });
+}
+function profileRequest(options, config, session, appMode) {
+    const configuredCapabilities = config.agents?.default;
+    const capabilities = options.capabilityProfile === 'cli'
+        ? {
+            ...configuredCapabilities,
+            features: { ...configuredCapabilities?.features, mavis: false },
+        }
+        : configuredCapabilities;
+    return {
+        promptProfile: options.runtimeOwnerKind === 'tui' ? 'tui' : 'desktop',
+        appMode: appMode ?? session.appMode ?? 'coding',
+        capabilities,
+        memoryEnabled: !isCommandLineRuntimeOwner(options.runtimeOwnerKind) &&
+            !isMemoryV2Enabled(config.memory) &&
+            config.memory?.enabled,
+        cronEnabled: !isCommandLineRuntimeOwner(options.runtimeOwnerKind),
+        dataDirToken: config.dataDir,
+    };
 }
 /** V1 compatibility: historical Task prompt/capability recovery never reselects a model. */
 async function captureLegacyTaskBinding(options, input) {
@@ -240,7 +385,7 @@ async function captureLegacyTaskBinding(options, input) {
                 definitionVersion: 1,
                 systemPrompt: profile.agentSystemPrompt ?? '',
                 ...(profile.promptSnapshot ? { promptSnapshot: profile.promptSnapshot } : {}),
-                capabilities: freezeSelectorCapabilities(profile, inventory),
+                capabilities: freezeSelectorCapabilities(profile, inventory, undefined, ptcScriptsEnabled(options.config())),
             },
         },
     };
@@ -256,97 +401,6 @@ function logTaskModelDiagnostics(diagnostics, entries) {
         }, 'task_agent_model_selection_clamped');
     }
 }
-function modelSources(input) {
-    if (input.requestedModel?.providerId === 'minimax' && input.requestedModel.modelId) {
-        const model = input.requestedModel;
-        return [
-            {
-                source: 'session-requested-model',
-                requireCatalog: true,
-                selection: {
-                    model: `${model.providerId}/${model.modelId}`,
-                    variant: model.variant,
-                    reasoning: model.reasoning,
-                    effort: model.thinking?.effort,
-                    contextWindow: model.contextLimit,
-                },
-            },
-        ];
-    }
-    const target = taskTargetModelSelection(input.profile);
-    const parent = parentModelSelection(input);
-    const session = input.ignoreSessionModel ? undefined : sessionModelSelection(input.session);
-    const targetSource = target
-        ? {
-            source: 'session-target-agent',
-            selection: target,
-            requireCatalog: true,
-            allowCustomProviderPrefixFallback: true,
-            defaultMissingEffortOff: true,
-        }
-        : undefined;
-    const sources = [];
-    if (input.legacyTaskCapture || input.session.sessionKind === 'task') {
-        return taskModelSources(input, targetSource, parent);
-    }
-    if (session) {
-        sources.push({ source: 'session-requested-model', selection: session, requireCatalog: false });
-    }
-    if (targetSource)
-        sources.push(targetSource);
-    if (parent) {
-        sources.push({
-            source: 'session-parent-model',
-            selection: parent,
-            requireCatalog: false,
-            parameterSnapshot: parentModelSnapshot(input),
-        });
-    }
-    return sources;
-}
-function taskModelSources(input, targetSource, parent) {
-    const sources = [];
-    if (hasConversationTaskModelSelection(input.taskModelSelection)) {
-        sources.push({
-            source: 'task-model-override',
-            selection: input.taskModelSelection,
-            requireCatalog: true,
-            allowCustomProviderPrefixFallback: true,
-            defaultMissingEffortOff: true,
-        });
-    }
-    if (targetSource)
-        sources.push({ ...targetSource, source: 'task-target-agent' });
-    if (parent)
-        sources.push({
-            source: 'task-parent-session',
-            selection: parent,
-            requireCatalog: false,
-            parameterSnapshot: parentModelSnapshot(input),
-        });
-    return sources;
-}
-function parentModelSnapshot(input) {
-    return (input.parentModel?.parameterSnapshot ?? savedSessionModel(input.parent ?? {})?.parameterSnapshot);
-}
-function parentModelSelection(input) {
-    if (!input.parent)
-        return undefined;
-    if (!input.legacyTaskCapture && input.parent.sessionId === input.session.sessionId) {
-        return undefined;
-    }
-    if (input.parentModel?.parameterSnapshot) {
-        const model = input.parentModel;
-        return {
-            model: `${model.providerId}/${model.modelId}`,
-            variant: model.variant,
-            effort: model.thinking?.effort,
-            contextWindow: model.contextWindow,
-            maxOutputTokens: model.maxOutputTokens,
-        };
-    }
-    return sessionModelSelection(input.parent);
-}
 async function captureOwnerInstanceId(agentService, profile) {
     if (profile.creationSource === 'builtin')
         return undefined;
@@ -359,26 +413,6 @@ async function captureOwnerInstanceId(agentService, profile) {
     }
     return document.ownerInstanceId;
 }
-function sessionModelSelection(session) {
-    const model = session.effectiveModel?.trim();
-    if (!model)
-        return undefined;
-    return {
-        model,
-        ...(session.effectiveModelVariant == null ? {} : { variant: session.effectiveModelVariant }),
-        ...(session.effectiveModelThinking?.effort
-            ? { effort: session.effectiveModelThinking.effort }
-            : {}),
-        ...(session.effectiveModelContextWindow !== undefined &&
-            session.effectiveModelContextWindow !== null
-            ? { contextWindow: session.effectiveModelContextWindow }
-            : {}),
-        ...(session.effectiveModelMaxOutputTokens !== undefined &&
-            session.effectiveModelMaxOutputTokens !== null
-            ? { maxOutputTokens: session.effectiveModelMaxOutputTokens }
-            : {}),
-    };
-}
 function modelVariant(value) {
     return typeof value === 'string' ? value : undefined;
 }
@@ -390,7 +424,8 @@ function resolvedModelVariant(input) {
         return modelVariant(input.session.effectiveModelVariant);
     }
     if (input.selection.source === 'task-parent-session' ||
-        input.selection.source === 'session-parent-model') {
+        input.selection.source === 'session-parent-model' ||
+        (input.selection.inheritedSource === 'task-parent-session' && input.selection.effort !== 'off')) {
         return modelVariant(input.parent?.effectiveModelVariant);
     }
     return undefined;
@@ -436,71 +471,138 @@ function baseThinkingSelection(input) {
         return input.session.effectiveModelThinking;
     }
     if (input.selection.source === 'task-parent-session' ||
-        input.selection.source === 'session-parent-model') {
+        input.selection.source === 'session-parent-model' ||
+        (input.selection.inheritedSource === 'task-parent-session' && input.selection.effort !== 'off')) {
         return input.parent?.effectiveModelThinking;
     }
     return undefined;
 }
-function taskTargetModelSelection(profile) {
-    return profile.configSelection?.model ? profile.configSelection : undefined;
-}
-function freezeSelectorCapabilities(profile, ready) {
+function freezeSelectorCapabilities(profile, ready, authorToolsAllowlistScope, scriptsEnabled) {
+    const facts = toTurnProfileFacts(profile);
+    const toolsAllowlistScope = authorToolsAllowlistScope ?? resolveToolsAllowlistScope(profile.configSelection?.tools);
     const filtered = filterLocalTurnCapabilityInventory({
         sources: ready.sources,
-        agentProfile: toTurnProfileFacts(profile),
+        agentProfile: { ...facts, toolsAllowlistScope },
         ...(ready.desktopCapabilities ? { desktopCapabilities: ready.desktopCapabilities } : {}),
     });
     // Capture the possible native Computer Use ceiling before the first @ admission.
     // Apply the original selectors here; final Turn gates still require activation.
-    const facts = toTurnProfileFacts(profile);
     const deferredComputerTools = facts.trustedBuiltin && facts.canonicalRole === 'mavis' && facts.surface === 'interactive'
         ? COMPUTER_USE_TOOL_NAMES.filter((name) => filtered.selector.allowsTool(name))
         : [];
-    const tools = uniqueNames([
+    const tools = frozenToolNames(filtered, [
         ...deferredComputerTools,
-        ...filtered.nativeTools.map((tool) => tool.def.name),
-        ...filtered.mcpEntries.map(({ tool }) => tool.def.name),
-        ...filtered.threadGoalTools.map((tool) => tool.def.name),
-        ...(filtered.desktopCapabilities?.runtimeTools.map((tool) => tool.def.name) ?? []),
-    ]);
-    const mcpServers = uniqueNames([
-        ...filtered.mcpEntries.flatMap((entry) => (entry.serverName ? [entry.serverName] : [])),
-        ...(filtered.desktopCapabilities?.runtimeToolBindings.flatMap((binding) => binding.kind === 'mcp' ? [binding.source] : []) ?? []),
-    ]);
-    const skills = uniqueNames(ready.skills
-        .filter((skill) => filtered.selector.allowsSkill(skill.name))
-        .map((skill) => skill.name));
+        ...deferredPtcScriptTools(facts, toolsAllowlistScope, scriptsEnabled),
+    ], toolsAllowlistScope, profile.configSelection?.tools);
+    // Agent `skills` preloads Skills and no longer limits them. Older releases
+    // still read `skills` / `extensionSkills` as an upper bound, so both keep
+    // every Skill ready at capture; this release never reads them back.
+    const desktopSkills = (filtered.desktopCapabilities?.skills ?? []).map((skill) => `${skill.pluginName}:${skill.name}`);
+    const skills = uniqueNames([...ready.skills.map((skill) => skill.name), ...desktopSkills]);
     const extensionSkills = uniqueNames([
-        ...ready.skills
-            .filter((skill) => !isBuiltinRuntimeSkill(skill))
-            .filter((skill) => filtered.selector.allowsSkill(skill.name))
-            .filter((skill) => filtered.selector.allowsExtensionSkill('', skill.name))
-            .map((skill) => skill.name),
-        ...(filtered.desktopCapabilities?.skills ?? [])
-            .filter((skill) => filtered.selector.allowsExtensionSkill(skill.pluginName, skill.name))
-            .map((skill) => `${skill.pluginName}:${skill.name}`),
+        ...ready.skills.filter((skill) => !isBuiltinRuntimeSkill(skill)).map((skill) => skill.name),
+        ...desktopSkills,
     ]);
+    const preloadSkills = uniqueNames(profile.configSelection?.skills ?? []);
     const disallowedTools = profile.configSelection?.disallowedTools ?? [];
     return {
-        // Undefined canonical selectors resolve to the current ready inventory at
-        // Task creation, plus the explicitly allowed deferred Computer Use names above.
-        // Persisting every bucket turns the snapshot into a true
-        // upper bound: later installs can only be removed by current runtime gates.
+        // The snapshot is an upper bound for internal tools only: undefined
+        // selectors resolve to the ready inventory at Task creation (plus the
+        // allowed deferred Computer Use names), and later installs can only be
+        // removed by current runtime gates. MCP and Plugin tools are not bounded by
+        // it; they follow the Agent's `mcpServers` and `disallowedTools` on every
+        // Turn (README "Desktop Local Agent 定义").
         tools,
         disallowedTools: [...disallowedTools],
-        mcpServers,
+        // The Agent's own selector, not the servers ready now, so a server configured
+        // or recovered after capture stays reachable by the running Task.
+        mcpServers: frozenMcpServerSelector(profile.configSelection?.mcpServers),
         skills,
         extensionSkills,
+        ...(preloadSkills.length > 0 ? { preloadSkills } : {}),
+        selectorVersion: FROZEN_SELECTOR_VERSION,
     };
+}
+/**
+ * Version 2 encoding of the Agent's `mcpServers` in a field releases up to
+ * v3.1.4 require: unset → `[]` (unrestricted), `[]` → `[":none"]` (no MCP),
+ * server names as written.
+ */
+function frozenMcpServerSelector(selection) {
+    if (selection === undefined)
+        return [];
+    const names = uniqueNames(selection);
+    return names.length > 0 ? names : [FROZEN_MCP_SERVERS_NONE];
+}
+/**
+ * A `native` list bounds internal tools only, so the snapshot names no MCP or
+ * Plugin tool. An `all` list (one that names `mcp__*` tools) keeps every
+ * admitted name plus the `mcp__*` selectors themselves, even for tools not
+ * ready at capture, so later Turns still read it as `all` from its content.
+ * `selected` is the list after Plugin alias rebinding. When rebinding left no
+ * `mcp__*` name, those tools are unavailable: the author's names could match a
+ * same-named configured server, so only `FROZEN_TOOLS_ALL_SCOPE_MARKER` is
+ * added, which matches no tool and keeps the list read as `all`.
+ */
+/**
+ * `save_run_code_script` is created by PTC on top of the filtered inventory
+ * (`buildPtcCatalog`), so the ready inventory never contains it. Without this
+ * the frozen snapshot would drop it and a Task child could never save a
+ * script, even when its `tools` allowlist permits it. The same Agent rules the
+ * Turn uses decide it (`isLocalTurnBuiltinToolAllowed` runs the inventory
+ * filter, which already applies the authority, allowlist, `disallowedTools`
+ * and canonical role ceiling); Turn gates still re-check model suppression.
+ *
+ * `beta.ptcScripts` decides the rest: off means the host wired no script
+ * support at all, so no Turn of this child can offer the tool and the snapshot
+ * must not claim it either.
+ */
+function deferredPtcScriptTools(facts, toolsAllowlistScope, scriptsEnabled) {
+    if (!scriptsEnabled)
+        return [];
+    return isLocalTurnBuiltinToolAllowed(SAVE_PTC_SCRIPT_NAME, { ...facts, toolsAllowlistScope })
+        ? [SAVE_PTC_SCRIPT_NAME]
+        : [];
+}
+/**
+ * `beta.ptcScripts`, resolved exactly the way the Turn System resolves it when
+ * it decides whether to wire script support, but read here at capture time —
+ * when the child Session is created — while the host resolved it once at
+ * startup. A config change without a restart therefore leaves the two
+ * disagreeing: on→off means Tasks created afterwards cannot save scripts while
+ * the parent still can; off→on means the frozen list names a tool the host
+ * never built, which is harmless because no Turn of that child offers it. This
+ * is intentional for now; only a restart makes the host follow.
+ */
+function ptcScriptsEnabled(config) {
+    return resolveBetaFeature('ptcScripts', config.beta?.ptcScripts, currentBetaResolutionContext());
+}
+function frozenToolNames(filtered, deferredComputerTools, scope, selected) {
+    const all = scope === 'all';
+    const admitted = uniqueNames([
+        ...deferredComputerTools,
+        ...filtered.nativeTools.map((tool) => tool.def.name),
+        ...filtered.mcpEntries
+            .map(({ tool }) => tool.def.name)
+            .filter((name) => all || !isAgentSelectorMcpToolName(name)),
+        ...filtered.threadGoalTools.map((tool) => tool.def.name),
+        ...(all ? (filtered.desktopCapabilities?.runtimeTools.map((tool) => tool.def.name) ?? []) : []),
+    ]);
+    if (!all)
+        return admitted;
+    const named = uniqueNames([...admitted, ...(selected ?? []).filter(isAgentSelectorMcpToolName)]);
+    return named.some(isAgentSelectorMcpToolName) ? named : [...named, FROZEN_TOOLS_ALL_SCOPE_MARKER];
 }
 function isBuiltinRuntimeSkill(skill) {
     return skill.sourceType === 1;
 }
 function toTurnProfileFacts(profile) {
+    const trustedBuiltin = profile.creationSource === 'builtin' && profile.provenance.source !== 'custom';
     return {
         capabilityCeiling: profile.capabilityCeiling,
         ...(profile.creationSource === 'builtin' ? { canonicalRole: profile.canonicalViewName } : {}),
-        trustedBuiltin: profile.creationSource === 'builtin' && profile.provenance.source !== 'custom',
+        trustedBuiltin,
+        ...(trustedBuiltin && profile.coordination ? { coordination: profile.coordination } : {}),
         surface: profile.surface,
         ...(profile.configSelection ? { configSelection: profile.configSelection } : {}),
     };

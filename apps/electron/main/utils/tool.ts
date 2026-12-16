@@ -9,13 +9,10 @@ import { isEn } from "../config/env";
 export const getStandardUserAgent = () => {
     return ('MiniMaxAgent ' +
         app.userAgentFallback
-            .replace(/@mmx-agent\/electron\/[\d.]+\s+/, '') // 移除 @mmx-agent/electron/x.x.x
-            .replace(/\s+Electron\/[\d.]+/, '')); // 移除 Electron/x.x.x
+            .replace(/@mmx-agent\/electron\/[\d.]+\s+/, '')
+            .replace(/\s+Electron\/[\d.]+/, ''));
 };
 
-/**
- * 当前是否是英文环境
- */
 export const getIsEn = () => {
     try {
         const config = getDesktopConfig();

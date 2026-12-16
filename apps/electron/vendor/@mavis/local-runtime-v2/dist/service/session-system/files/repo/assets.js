@@ -1,9 +1,10 @@
-import { collectMessageAssetItems } from '@mavis/shared/asset-markup';
+import { collectMessageAssetItems, getCloudDriveNodeId } from '@mavis/shared/asset-markup';
 import { mkdir, copyFile, lstat, rm, rmdir } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { and, asc, desc, eq, gt, inArray, lt, notExists, or } from 'drizzle-orm';
+import { and, asc, desc, eq, gt, inArray, lt, min, notExists, or, sql } from 'drizzle-orm';
 import { messageRows, newerSessionAssets, sessionAssetIndexState, sessionAssets, } from '../../../../infra/db/schema/messages.js';
-import { decodeDisplayMessage } from '../../messages/repo/codec.js';
+import { MessageDataCorruptionError, } from '../../messages/repo/contract.js';
+import { SESSION_ASSET_INDEX_VERSION } from '../index-policy.js';
 import { decodeAssetCursor, encodeAssetCursor } from './cursor.js';
 import { markAssetIndexCurrent, reconcileForkDisplayAssets, removeForkDisplayAssets, } from './fork-copy-projection.js';
 export function replaceMessageAssets(db, sessionId, message, nowMs) {
@@ -12,18 +13,32 @@ export function replaceMessageAssets(db, sessionId, message, nowMs) {
         .run();
     if (message.role !== 'assistant')
         return;
-    const content = messageContent(message.dataJson);
-    const wrapperKeys = new Set(collectMessageAssetItems(content, { includeStandaloneMedia: false }).map(assetKey));
-    collectMessageAssetItems(content).forEach((asset, assetIndex) => {
+    insertAssistantMessageAssets(db, {
+        sessionId,
+        messageId: message.msgId,
+        messageCreatedAtMs: message.createdAtMs,
+        content: messageContent(message.dataJson),
+        nowMs,
+    });
+}
+function insertAssistantMessageAssets(db, input) {
+    const { sessionId, messageId, messageCreatedAtMs, content, nowMs } = input;
+    if (!content)
+        return;
+    const wrapperKeys = new Set(collectMessageAssetItems(content, {
+        includeStandaloneMedia: false,
+        includeDeclaredLinks: true,
+    }).map(assetKey));
+    collectMessageAssetItems(content, { includeDeclaredLinks: true }).forEach((asset, assetIndex) => {
         const key = assetKey(asset);
         if (!key)
             return;
         db.insert(sessionAssets)
             .values({
             sessionId,
-            messageId: message.msgId,
-            role: message.role,
-            messageCreatedAtMs: message.createdAtMs,
+            messageId,
+            role: 'assistant',
+            messageCreatedAtMs,
             assetIndex,
             assetKey: key,
             sourceTag: wrapperKeys.has(key) ? 'deliver-assets' : 'media',
@@ -31,7 +46,7 @@ export function replaceMessageAssets(db, sessionId, message, nowMs) {
             name: asset.name ?? null,
             assetType: asset.type ?? null,
             artifactId: asset.artifactId ?? null,
-            driveNodeId: asset.driveNodeId ?? null,
+            driveNodeId: getCloudDriveNodeId(asset) ?? null,
             dataJson: JSON.stringify(asset),
             createdAtMs: nowMs,
             updatedAtMs: nowMs,
@@ -58,19 +73,55 @@ class DrizzleSessionAssetRepository {
     async rebuild(sessionId, nowMs) {
         return this.options.db.transaction((tx) => {
             tx.delete(sessionAssets).where(eq(sessionAssets.sessionId, sessionId)).run();
+            // Validate every row fail-closed in SQLite (matching decodeDisplayMessage across all roles)
+            // while projecting only assistant msg_content so multi-MB tool_calls never enter V8.
             const rows = tx
-                .select()
+                .select({
+                id: messageRows.id,
+                messageId: messageRows.messageId,
+                createdAtMs: messageRows.createdAtMs,
+                validRow: sql `CASE
+            WHEN json_valid(${messageRows.dataJson})
+              AND json_type(${messageRows.dataJson}) = 'object'
+              AND json_type(${messageRows.dataJson}, '$.msg_id') = 'text'
+              AND json_extract(${messageRows.dataJson}, '$.msg_id') = ${messageRows.messageId}
+              AND (
+                ${messageRows.sourceContextJson} IS NULL
+                OR ${messageRows.sourceContextJson} = ''
+                OR (
+                  json_valid(${messageRows.sourceContextJson})
+                  AND json_type(${messageRows.sourceContextJson}) = 'object'
+                )
+              )
+            THEN 1 ELSE 0 END`,
+                msgContent: sql `CASE
+            WHEN ${messageRows.role} = 'assistant'
+              AND json_valid(${messageRows.dataJson})
+              AND json_type(${messageRows.dataJson}) = 'object'
+              AND json_type(${messageRows.dataJson}, '$.msg_content') = 'text'
+            THEN json_extract(${messageRows.dataJson}, '$.msg_content')
+          END`,
+            })
                 .from(messageRows)
                 .where(eq(messageRows.sessionId, sessionId))
                 .orderBy(asc(messageRows.id))
                 .all();
             for (const row of rows) {
-                const message = normalizedFromRow(row);
-                replaceMessageAssets(tx, sessionId, message, nowMs);
+                if (!row.validRow)
+                    throw new MessageDataCorruptionError(sessionId, row.messageId);
+                if (row.msgContent) {
+                    insertAssistantMessageAssets(tx, {
+                        sessionId,
+                        messageId: row.messageId,
+                        messageCreatedAtMs: row.createdAtMs,
+                        content: row.msgContent,
+                        nowMs,
+                    });
+                }
             }
             const state = {
                 sessionId,
-                indexVersion: 1,
+                indexVersion: SESSION_ASSET_INDEX_VERSION,
                 indexedThroughMessageRowId: rows.at(-1)?.id ?? 0,
                 indexedAtMs: nowMs,
                 status: 'ready',
@@ -101,7 +152,20 @@ class DrizzleSessionAssetRepository {
             .all();
         const hasMore = all.length > limit;
         const rows = all.slice(0, limit);
-        const assets = rows.map(assetRecord);
+        const keys = rows.map((row) => row.assetKey);
+        const firstDeliveries = keys.length
+            ? this.options.db
+                .select({ key: sessionAssets.assetKey, at: min(sessionAssets.messageCreatedAtMs) })
+                .from(sessionAssets)
+                .where(and(eq(sessionAssets.sessionId, options.sessionId), inArray(sessionAssets.assetKey, keys)))
+                .groupBy(sessionAssets.assetKey)
+                .all()
+            : [];
+        const firstByKey = new Map(firstDeliveries.map(({ key, at }) => [key, at]));
+        const assets = rows.map((row) => ({
+            ...assetRecord(row),
+            firstDeliveredAtMs: firstByKey.get(row.assetKey) ?? row.messageCreatedAtMs,
+        }));
         return {
             assets,
             hasMore,
@@ -370,18 +434,6 @@ async function removeEmptyDirectory(path) {
     catch {
         // A non-empty or already removed operation-owned directory needs no further action.
     }
-}
-function normalizedFromRow(row) {
-    decodeDisplayMessage(row);
-    return {
-        msgId: row.messageId,
-        role: row.role,
-        turnId: row.turnId,
-        source: row.source,
-        sourceContextJson: row.sourceContextJson,
-        createdAtMs: row.createdAtMs,
-        dataJson: row.dataJson,
-    };
 }
 function assetRecord(row) {
     return {

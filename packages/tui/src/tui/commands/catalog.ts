@@ -28,6 +28,13 @@ export interface TuiCommandContext {
   readonly canRetry: boolean;
   /** True when the paired temporary BTW side projection is visible. */
   readonly sideMode?: boolean;
+  /** False in a package that does not ship the advisor (`beta.advisor`). */
+  readonly advisorAvailable?: boolean;
+  /**
+   * True when Bunny is the default Agent: its one main conversation restarts in place with
+   * `/new-bunny`, so `/new` is not offered (typing it still gets a hint).
+   */
+  readonly bunnyContextReset?: boolean;
 }
 
 /**
@@ -83,6 +90,8 @@ export interface TuiCommand {
    * hint are exact-token commands.
    */
   argumentHint?: string;
+  /** Submit the bare command on Enter while keeping Tab and space argument completion. */
+  submitOnEnter?: boolean;
   /** Pi-compatible argument candidates, resolved when the Composer queries this command. */
   getArgumentCompletions?: SlashCommand['getArgumentCompletions'];
   shortcut?: string;
@@ -137,6 +146,7 @@ const COMMAND_SOURCES: readonly TuiCommandSource[] = [
     aliases: ['clear'],
     category: 'Session',
     runAvailability: 'idle',
+    visibleWhen: (context) => context.bunnyContextReset !== true,
   },
   {
     name: 'update',
@@ -305,6 +315,7 @@ const COMMAND_SOURCES: readonly TuiCommandSource[] = [
     description: 'Choose or inspect the Runtime permission mode',
     category: 'Runtime',
     argumentHint: '[status | ask | auto | full]',
+    submitOnEnter: true,
     getArgumentCompletions: argumentCompleter([
       ['status', 'Show the current permission mode'],
       ['ask', 'Use Ask mode'],
@@ -370,8 +381,20 @@ const COMMAND_SOURCES: readonly TuiCommandSource[] = [
   },
   {
     name: 'settings',
-    description: 'Configure the MCode terminal interface',
+    description: 'Configure TUI mode, suggestions, and other on/off preferences',
     category: 'Application',
+  },
+  {
+    name: 'suggestions',
+    description: 'Turn next-message suggestions on or off',
+    category: 'Application',
+    // Kept for scripts and habit; /settings is the discoverable home for switches.
+    discoverability: 'search-only',
+    argumentHint: '[on | off]',
+    getArgumentCompletions: argumentCompleter([
+      ['on', 'Suggest a next message after each turn'],
+      ['off', 'Stop suggesting next messages'],
+    ]),
   },
   {
     name: 'statusline',
@@ -410,6 +433,19 @@ const COMMAND_SOURCES: readonly TuiCommandSource[] = [
     argumentHint: '[filter]',
   },
   {
+    ...TUI_COMMAND_DESCRIPTORS.advisor,
+    category: 'Runtime',
+    argumentHint: '[model | on | off]',
+    submitOnEnter: true,
+    visibleWhen: (context) => context.advisorAvailable !== false,
+    unavailableReason: 'The advisor is turned off (beta.advisor: false in config.yaml).',
+    getArgumentCompletions: argumentCompleter([
+      ['model', 'Choose an advisor model'],
+      ['on', 'Turn the advisor on for all sessions'],
+      ['off', 'Turn the advisor off for all sessions; their choices are kept'],
+    ]),
+  },
+  {
     name: 'provider',
     description: 'View providers and edit MiniMax credentials',
     category: 'Runtime',
@@ -434,7 +470,7 @@ const COMMAND_SOURCES: readonly TuiCommandSource[] = [
   },
   {
     name: 'add-dir',
-    description: 'Add a readable and writable workspace directory',
+    description: 'Add a directory to @ path completion',
     category: 'Input',
     argumentHint: '<path>',
     discoverability: 'search-only',
@@ -626,10 +662,11 @@ export function createTuiCommandCatalog(
     },
     get slashCommands() {
       return resolveTuiCommandVisibility(commands, context(), 'default').map(
-        ({ name, description, argumentHint, getArgumentCompletions }) => ({
+        ({ name, description, argumentHint, submitOnEnter, getArgumentCompletions }) => ({
           name,
           description,
           ...(argumentHint ? { argumentHint } : {}),
+          ...(submitOnEnter ? { submitOnEnter } : {}),
           ...(getArgumentCompletions ? { getArgumentCompletions } : {}),
         }),
       );

@@ -10,6 +10,16 @@ export class SessionControllerBase {
         void req;
         throw new NotImplementedError('replaceRootSession');
     }
+    async getArtifactSpaceContext(ctx, req) {
+        void ctx;
+        void req;
+        throw new NotImplementedError('getArtifactSpaceContext');
+    }
+    async writeArtifactSpaceContext(ctx, req) {
+        void ctx;
+        void req;
+        throw new NotImplementedError('writeArtifactSpaceContext');
+    }
     async listSessions(ctx, req) {
         void ctx;
         void req;
@@ -75,6 +85,21 @@ export class SessionControllerBase {
         void req;
         throw new NotImplementedError('compressSession');
     }
+    async createSideChat(ctx, req) {
+        void ctx;
+        void req;
+        throw new NotImplementedError('createSideChat');
+    }
+    async createSideChatFromQueue(ctx, req) {
+        void ctx;
+        void req;
+        throw new NotImplementedError('createSideChatFromQueue');
+    }
+    async promoteSideChat(ctx, req) {
+        void ctx;
+        void req;
+        throw new NotImplementedError('promoteSideChat');
+    }
     async getMessages(ctx, req) {
         void ctx;
         void req;
@@ -89,6 +114,11 @@ export class SessionControllerBase {
         void ctx;
         void req;
         throw new NotImplementedError('getSessionSourceDetail');
+    }
+    async getSessionToolCallResult(ctx, req) {
+        void ctx;
+        void req;
+        throw new NotImplementedError('getSessionToolCallResult');
     }
     async getSessionForkOptions(ctx, req) {
         void ctx;
@@ -125,15 +155,35 @@ export class SessionControllerBase {
         void req;
         throw new NotImplementedError('inspectTurnContinuation');
     }
+    async getSessionActivity(ctx, req) {
+        void ctx;
+        void req;
+        throw new NotImplementedError('getSessionActivity');
+    }
     async abortSession(ctx, req) {
         void ctx;
         void req;
         throw new NotImplementedError('abortSession');
     }
+    async cancelPromptSuggestion(ctx, req) {
+        void ctx;
+        void req;
+        throw new NotImplementedError('cancelPromptSuggestion');
+    }
+    async getPromptSuggestion(ctx, req) {
+        void ctx;
+        void req;
+        throw new NotImplementedError('getPromptSuggestion');
+    }
     async steerSession(ctx, req) {
         void ctx;
         void req;
         throw new NotImplementedError('steerSession');
+    }
+    async sendRemoteMessage(ctx, req) {
+        void ctx;
+        void req;
+        throw new NotImplementedError('sendRemoteMessage');
     }
     async listQueueMessages(ctx, req) {
         void ctx;
@@ -190,10 +240,65 @@ export class SessionControllerBase {
         void req;
         throw new NotImplementedError('reapplyTurnDiff');
     }
+    async listArtifacts(ctx, req) {
+        void ctx;
+        void req;
+        throw new NotImplementedError('listArtifacts');
+    }
+    async getArtifactSpace(ctx, req) {
+        void ctx;
+        void req;
+        throw new NotImplementedError('getArtifactSpace');
+    }
+    async linkArtifactSpaceSession(ctx, req) {
+        void ctx;
+        void req;
+        throw new NotImplementedError('linkArtifactSpaceSession');
+    }
+    async saveArtifactSpace(ctx, req) {
+        void ctx;
+        void req;
+        throw new NotImplementedError('saveArtifactSpace');
+    }
+    async deleteArtifactSpace(ctx, req) {
+        void ctx;
+        void req;
+        throw new NotImplementedError('deleteArtifactSpace');
+    }
+    async importArtifact(ctx, req) {
+        void ctx;
+        void req;
+        throw new NotImplementedError('importArtifact');
+    }
     async listSessionFiles(ctx, req) {
         void ctx;
         void req;
         throw new NotImplementedError('listSessionFiles');
+    }
+    async getSessionFileSyncs(ctx, req) {
+        void ctx;
+        void req;
+        throw new NotImplementedError('getSessionFileSyncs');
+    }
+    async recordSessionFileSync(ctx, req) {
+        void ctx;
+        void req;
+        throw new NotImplementedError('recordSessionFileSync');
+    }
+    async querySessionFileSyncSources(ctx, req) {
+        void ctx;
+        void req;
+        throw new NotImplementedError('querySessionFileSyncSources');
+    }
+    async invalidateSessionFileSyncSources(ctx, req) {
+        void ctx;
+        void req;
+        throw new NotImplementedError('invalidateSessionFileSyncSources');
+    }
+    async bindSessionFileSyncOwner(ctx, req) {
+        void ctx;
+        void req;
+        throw new NotImplementedError('bindSessionFileSyncOwner');
     }
     async deliverCron(ctx, req) {
         void ctx;

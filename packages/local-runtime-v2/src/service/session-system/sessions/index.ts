@@ -3,6 +3,7 @@ export * from './errors.js';
 export * from './agent-name.js';
 export * from './initialize.js';
 export * from './interaction-mode-capability.js';
+export * from './task-execution-admission.js';
 export * from './memory-policy.js';
 export * from './support/plan-document.js';
 export * from './legacy-session-compatibility.js';
@@ -16,7 +17,7 @@ export {
   SessionRootSwapError,
   SessionUniqueViolation,
 } from './repo/contract.js';
-export type { SessionRecord } from './repo/contract.js';
+export type { SessionBunnyTaskModel, SessionRecord } from './repo/contract.js';
 export * from './repo/drizzle.js';
 export * from './repo/agent-binding.js';
 export * from './query/cron-query.js';
@@ -55,6 +56,7 @@ export * from './support/artifact-service.js';
 export * from './support/conversation-mutation-eligibility.js';
 export * from './support/native-record-factory.js';
 export * from './support/run-location.js';
+export * from './support/tool-call-mode.js';
 export * from './support/version.js';
 export * from './representation/canonical-history-contract.js';
 export * from './representation/canonical-history.js';

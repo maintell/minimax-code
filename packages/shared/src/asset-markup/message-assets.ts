@@ -10,13 +10,43 @@ import {
   type DeliverAssetItem,
   type ParseDeliverAssetsOptions,
   isBlobUrl,
+  isDeclaredLinkAsset,
   isHttpUrl,
   maskMarkdownProtectedRanges,
   parseDeliverAssetsContent,
 } from './deliver-assets.js';
 import { isDataUrl } from './data-url.js';
 
-const DELIVER_ASSETS_WRAPPER_RE = /<(deliver-assets|deliver_assets)>([\s\S]*?)<\/\1>/g;
+function findDeliverAssetsWrapperRanges(
+  content: string,
+): Array<{ start: number; end: number }> {
+  const ranges: Array<{ start: number; end: number }> = [];
+  let pos = 0;
+  let hyphenExhausted = false;
+  let underscoreExhausted = false;
+  while (pos < content.length) {
+    const hyphenIdx = hyphenExhausted ? -1 : content.indexOf('<deliver-assets>', pos);
+    if (hyphenIdx === -1) hyphenExhausted = true;
+    const underscoreIdx = underscoreExhausted ? -1 : content.indexOf('<deliver_assets>', pos);
+    if (underscoreIdx === -1) underscoreExhausted = true;
+    if (hyphenIdx === -1 && underscoreIdx === -1) break;
+    const useHyphen =
+      hyphenIdx !== -1 && (underscoreIdx === -1 || hyphenIdx < underscoreIdx);
+    const openIdx = useHyphen ? hyphenIdx : underscoreIdx;
+    const closeTag = useHyphen ? '</deliver-assets>' : '</deliver_assets>';
+    const closeIdx = content.indexOf(closeTag, openIdx + 16);
+    if (closeIdx === -1) {
+      if (useHyphen) hyphenExhausted = true;
+      else underscoreExhausted = true;
+      pos = openIdx + 16;
+      continue;
+    }
+    const end = closeIdx + 17;
+    ranges.push({ start: openIdx, end });
+    pos = end;
+  }
+  return ranges;
+}
 
 export interface CollectMessageAssetItemsOptions extends ParseDeliverAssetsOptions {
   /**
@@ -25,6 +55,16 @@ export interface CollectMessageAssetItemsOptions extends ParseDeliverAssetsOptio
    * the UI collector still threads its own flag for the streaming fallback.
    */
   includeStandaloneMedia?: boolean;
+  /**
+   * Keep external links declared with `type="link"` instead of filtering every http(s) URL.
+   * The session asset index turns them on so a link can be a deliverable; the UI Workspace
+   * collector leaves them off because Workspace only lists local files.
+   */
+  includeDeclaredLinks?: boolean;
+}
+
+interface AddAssetItemOptions {
+  includeDeclaredLinks?: boolean;
 }
 
 /** Strip line number suffix (:42) from a file path. */
@@ -33,20 +73,21 @@ function stripLineNumber(p: string): string {
 }
 
 export function extractDeliverAssetsWrappers(content: string): string {
-  const wrappers: string[] = [];
-  DELIVER_ASSETS_WRAPPER_RE.lastIndex = 0;
-  let match: RegExpExecArray | null;
-
-  while ((match = DELIVER_ASSETS_WRAPPER_RE.exec(content)) !== null) {
-    wrappers.push(match[0]);
-  }
-
-  return wrappers.join('\n');
+  return findDeliverAssetsWrapperRanges(content)
+    .map(({ start, end }) => content.slice(start, end))
+    .join('\n');
 }
 
 export function stripDeliverAssetsWrappers(content: string): string {
-  DELIVER_ASSETS_WRAPPER_RE.lastIndex = 0;
-  return content.replace(DELIVER_ASSETS_WRAPPER_RE, '');
+  const ranges = findDeliverAssetsWrapperRanges(content);
+  if (ranges.length === 0) return content;
+  let out = '';
+  let cursor = 0;
+  for (const { start, end } of ranges) {
+    out += content.slice(cursor, start);
+    cursor = end;
+  }
+  return out + content.slice(cursor);
 }
 
 /**
@@ -54,9 +95,15 @@ export function stripDeliverAssetsWrappers(content: string): string {
  * asset index: strip `:line`, unify separators, drop trailing slashes, and
  * lowercase Windows drive letters.
  */
+function trimTrailingSlashes(value: string): string {
+  let end = value.length;
+  while (end > 0 && value.charCodeAt(end - 1) === 47) end -= 1;
+  return value.slice(0, end);
+}
+
 export function normalizeAssetPathKey(path: string): string {
   const trimmed = stripLineNumber(path.trim()).replace(/\\/g, '/');
-  const withoutTrailingSlash = trimmed.length > 1 ? trimmed.replace(/\/+$/u, '') : trimmed;
+  const withoutTrailingSlash = trimmed.length > 1 ? trimTrailingSlashes(trimmed) : trimmed;
   return /^[A-Z]:\//u.test(withoutTrailingSlash)
     ? withoutTrailingSlash[0]!.toLowerCase() + withoutTrailingSlash.slice(1)
     : withoutTrailingSlash;
@@ -84,26 +131,36 @@ export function hasRicherAssetMetadata(a: DeliverAssetItem, b: DeliverAssetItem)
 export function addAssetItemToMap(
   map: Map<string, DeliverAssetItem>,
   item: DeliverAssetItem,
+  options: AddAssetItemOptions = {},
 ): void {
-  if (shouldSkipAssetPath(item.path)) return;
+  const link = options.includeDeclaredLinks === true && isDeclaredLinkAsset(item);
+  if (!link && shouldSkipAssetPath(item.path)) return;
 
-  const key = normalizeAssetPathKey(item.path);
+  const key = link ? item.path.trim() : normalizeAssetPathKey(item.path);
   const existing = map.get(key);
   const normalizedItem = item.path === key ? item : { ...item, path: key };
   if (!existing || hasRicherAssetMetadata(item, existing)) {
-    map.set(key, normalizedItem);
+    // A role declared on either duplicate survives: the first declaration in the message wins.
+    const role = existing?.role ?? item.role;
+    map.set(
+      key,
+      role && normalizedItem.role !== role ? { ...normalizedItem, role } : normalizedItem,
+    );
+  } else if (!existing.role && item.role) {
+    map.set(key, { ...existing, role: item.role });
   }
 }
 
 function collectFromAssetMarkup(
   map: Map<string, DeliverAssetItem>,
   content: string,
-  options: ParseDeliverAssetsOptions,
+  options: ParseDeliverAssetsOptions & AddAssetItemOptions,
 ): void {
-  const segments = parseDeliverAssetsContent(content, options);
+  const { includeDeclaredLinks, ...parseOptions } = options;
+  const segments = parseDeliverAssetsContent(content, parseOptions);
   for (const seg of segments) {
     if (seg.type === 'deliver-assets' || seg.type === 'image-gallery') {
-      for (const item of seg.items) addAssetItemToMap(map, item);
+      for (const item of seg.items) addAssetItemToMap(map, item, { includeDeclaredLinks });
     }
   }
 }

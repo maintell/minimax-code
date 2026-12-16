@@ -116,12 +116,14 @@ export interface ForkSessionPort {
     readonly isDefaultWorkspace?: SessionRecord['isDefaultWorkspace'];
     readonly title: string;
     readonly appMode?: SessionRecord['appMode'];
+    readonly toolCallMode?: SessionRecord['toolCallMode'];
     readonly runLocation?: SessionRecord['runLocation'];
     readonly effectiveModel?: SessionRecord['effectiveModel'];
     readonly effectiveModelVariant?: SessionRecord['effectiveModelVariant'];
     readonly effectiveModelThinking?: SessionRecord['effectiveModelThinking'];
     readonly effectiveModelContextWindow?: SessionRecord['effectiveModelContextWindow'];
     readonly effectiveModelMaxOutputTokens?: SessionRecord['effectiveModelMaxOutputTokens'];
+    readonly advisor?: SessionRecord['advisor'];
     readonly parentSessionId?: string;
     readonly visibility?: 'hidden' | 'visible';
     readonly purpose?: string;
@@ -159,6 +161,16 @@ export interface ForkDisplayPort {
 }
 
 export interface ForkHistoryPort {
+  /**
+   * Optional read-only preflight using the exact prefix rule of `fork()`. `settled: false`
+   * means `fork()` would reject the boundary, so callers can refuse before creating a child.
+   */
+  inspectBoundary?(input: {
+    readonly sourceSessionId: string;
+    readonly throughAssistantMessageId?: string;
+    readonly throughMessageId?: string;
+    readonly beforeUserMessageId?: UserMessageId;
+  }): Promise<{ readonly settled: boolean }>;
   fork(input: {
     readonly sourceSessionId: string;
     readonly targetSessionId: string;

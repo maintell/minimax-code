@@ -1,5 +1,7 @@
 import { isDefaultThinkingModelId } from '@earendil-works/pi-ai';
+import { normalizeMaxImagesPerRequest } from '@mavis/agent-core/pi-turn-runner';
 import { ThinkingLevel, ThinkingMode, } from '@mavis/protocol';
+import { normalizeThinkingEffortList, sortThinkingEffortOptions, } from '@mavis/shared/thinking-effort';
 import { LocalModelProviderError, } from '../contracts.js';
 import { CUSTOM_PROVIDER_ID_PREFIX } from '../identity.js';
 import { OPENPLATFORM_THINKING_VARIANTS_CAPABILITY, } from './openplatform-thinking.js';
@@ -8,6 +10,15 @@ const THINKING_VARIANT = 'thinking';
 const NONE_THINKING_VARIANT = '';
 const APOLLO_NONE_THINKING_VARIANT = 'none-thinking';
 const PI_THINKING_LEVELS = new Set(['minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
+/**
+ * `models.dev` lists `minimal` on several Gemini 3 models whose upstream endpoints
+ * reject `MINIMAL` with HTTP 400; strip it from built-in catalog presets while
+ * keeping user-authored BYOK efforts unrestricted so connectivity tests validate downstream.
+ */
+const GEMINI_CATALOG_OMITTED_EFFORT = 'minimal';
+export function isGeminiRejectedEffort(api, effort) {
+    return (api === 'google-generative-ai' && effort.trim().toLowerCase() === GEMINI_CATALOG_OMITTED_EFFORT);
+}
 export const MINIMAX_M3_MODEL_ID = 'MiniMax-M3';
 const SELECTED_THINKING_EFFORT_CAPABILITY = 'selected_thinking_effort';
 const SUPPORT_JSON_OBJECT_OUTPUT_CAPABILITY = 'support_json_object_output';
@@ -107,7 +118,12 @@ function resolveManagedEffort(config, snapshot, effort, enabled) {
     }
     if (!enabled || snapshot || config.parameterErrors?.effortOptions)
         return undefined;
-    return config.thinking?.defaultEffort;
+    return resolveDefaultThinkingEffort(managedEffortOptions(config), config.thinking?.defaultEffort);
+}
+/** The efforts a managed model accepts: its options, else its fixed default. */
+function managedEffortOptions(config) {
+    return (normalizeModelThinkingEffortOptions(config.thinking?.effortOptions) ??
+        fixedParameterOption(normalizeModelThinkingEffort(config.thinking?.defaultEffort)));
 }
 function validateManagedEffort(config, snapshot, effort) {
     if (typeof effort !== 'string' || !effort.trim() || effort !== effort.trim())
@@ -118,8 +134,7 @@ function validateManagedEffort(config, snapshot, effort) {
         invalidManagedParameter('thinking.effort');
     if (snapshot)
         return;
-    const allowed = config.thinking?.effortOptions ?? fixedParameterOption(config.thinking?.defaultEffort);
-    if (!allowed.includes(effort))
+    if (!managedEffortOptions(config).includes(effort))
         invalidManagedParameter('thinking.effort');
 }
 function validateManagedContext(config, selection) {
@@ -145,9 +160,9 @@ function thinkingLevelForEffort(effort) {
     return isThinkingEffortDisabled(effort) ? ThinkingLevel.OFF : ThinkingLevel.MEDIUM;
 }
 /**
- * Explicit effort wins over a legacy variant. A variant without effort remains
- * authoritative for that selection; only an unqualified selection receives the
- * catalog's upper-middle default effort.
+ * Explicit effort wins over a legacy variant. Without a valid effort, thinking
+ * that is on (no variant, or the thinking variant) runs at the default effort;
+ * any other variant remains authoritative for that selection.
  */
 function resolveEffectiveThinkingEffort(provider, modelId, modelConfig, selection) {
     const selected = normalizeModelThinkingEffort(selection.thinking?.effort);
@@ -173,8 +188,7 @@ function resolveForcedOnThinkingEffort(modelConfig, selected) {
     const options = normalizeModelThinkingEffortOptions(modelConfig?.thinking?.effortOptions);
     if (selected && !isThinkingEffortDisabled(selected) && options?.includes(selected))
         return selected;
-    const defaultEffort = normalizeModelThinkingEffort(modelConfig?.thinking?.defaultEffort);
-    return defaultEffort && options?.includes(defaultEffort) ? defaultEffort : undefined;
+    return resolveDefaultThinkingEffort(options, modelConfig?.thinking?.defaultEffort);
 }
 function resolveMiniMaxM3SelectedEffort(mode, selected, selection) {
     if (isMiniMaxM3ThinkingMode(selected))
@@ -189,12 +203,9 @@ function resolveConfiguredThinkingEffort(modelConfig, selected, variant) {
     const options = normalizeModelThinkingEffortOptions(modelConfig?.thinking?.effortOptions);
     if (selected && options?.includes(selected))
         return selected;
-    if (variant !== undefined)
+    if (variant !== undefined && normalizeThinkingVariant(variant) !== THINKING_VARIANT)
         return undefined;
-    const defaultEffort = normalizeModelThinkingEffort(modelConfig?.thinking?.defaultEffort);
-    if (defaultEffort && options?.includes(defaultEffort))
-        return defaultEffort;
-    return options?.[Math.floor(options.length / 2)];
+    return resolveDefaultThinkingEffort(options, modelConfig?.thinking?.defaultEffort);
 }
 export function readSelectedThinkingEffort(capabilities) {
     return normalizeModelThinkingEffort(Reflect.get(capabilities ?? {}, SELECTED_THINKING_EFFORT_CAPABILITY));
@@ -253,10 +264,16 @@ export function resolveMiniMaxM3ThinkingProtocol(api, mode) {
         thinking: { type: mode === 'on' ? 'adaptive' : 'disabled' },
     };
 }
-export function resolveModelThinkingMiddleEffort(effortOptions) {
-    if (!effortOptions?.length)
-        return undefined;
-    return effortOptions[Math.floor(effortOptions.length / 2)];
+/**
+ * The effort a model runs at while thinking is on and no valid effort is chosen: the catalog
+ * default when it is one of the options, else the middle option (the higher one of an even
+ * count), whatever it is.
+ */
+export function resolveDefaultThinkingEffort(effortOptions, defaultEffort) {
+    const configured = normalizeModelThinkingEffort(defaultEffort);
+    if (configured && effortOptions?.includes(configured))
+        return configured;
+    return effortOptions?.[Math.floor(effortOptions.length / 2)];
 }
 function resolveMiniMaxM3ModelThinkingProtocol(api, effort, modelId) {
     if (!isMiniMaxM3ModelId(modelId) || !isMiniMaxM3ThinkingMode(effort))
@@ -299,6 +316,10 @@ function resolveDisabledThinkingProtocol(api, effort) {
             completionsThinkingFormat: 'openai',
         };
     }
+    // Pi's Google transport sends the disabled thinkingConfig for a reasoning model
+    // with no level: `thinkingBudget: 0` on Gemini 2.x, the lowest level on 3+.
+    if (api === 'google-generative-ai')
+        return { ...base, requestPatch: {} };
     return { ...base, requestPatch: { reasoning: { effort: 'none' } } };
 }
 export function resolveModelThinkingProtocol(api, value, modelId) {
@@ -311,12 +332,19 @@ export function resolveModelThinkingProtocol(api, value, modelId) {
     const disabledProtocol = resolveDisabledThinkingProtocol(api, effort);
     if (disabledProtocol)
         return disabledProtocol;
-    const piLevel = PI_THINKING_LEVELS.has(effort) ? effort : 'high';
+    // Level names are case-insensitive (`LOW` is `low`); `effort` keeps the authored text.
+    const level = effort.toLowerCase();
+    const piLevel = PI_THINKING_LEVELS.has(level) ? level : 'high';
     const base = {
         effort,
         piLevel,
         thinkingLevelMap: { [piLevel]: effort },
     };
+    if (api === 'google-generative-ai') {
+        // Forward the user's configured effort verbatim (no silent clamping to `high`)
+        // so downstream gateways and models validate it directly during connectivity tests.
+        return { ...base, requestPatch: {} };
+    }
     if (api === 'anthropic-messages') {
         const usesDefaultThinking = isDefaultThinkingModelId(modelId);
         return {
@@ -347,6 +375,10 @@ export function capabilitiesFromModelConfig(modelConfig) {
         support_video: modalities.includes('video') || modelConfig?.capabilities?.support_video === true,
         ...normalizeLocalFileApiCapabilities(modelConfig?.capabilities),
         ...normalizeLocalMultimodalLimitCapabilities(modelConfig?.capabilities),
+        ...maxImagesPerRequestCapability(modelConfig?.capabilities?.max_images_per_request),
+        ...(typeof modelConfig?.capabilities?.thinking_prefix_binding === 'boolean'
+            ? { thinking_prefix_binding: modelConfig.capabilities.thinking_prefix_binding }
+            : {}),
         ...(modelConfig?.capabilities?.support_json_object_output === true
             ? { [SUPPORT_JSON_OBJECT_OUTPUT_CAPABILITY]: true }
             : {}),
@@ -361,6 +393,11 @@ export function capabilitiesFromModelConfig(modelConfig) {
         Reflect.set(capabilities, OPENPLATFORM_THINKING_VARIANTS_CAPABILITY, variants);
     }
     return capabilities;
+}
+/** Per-request image ceiling (#425); absent unless the model config declares a positive integer. */
+function maxImagesPerRequestCapability(value) {
+    const maxImages = normalizeMaxImagesPerRequest(value);
+    return maxImages === undefined ? {} : { max_images_per_request: maxImages };
 }
 export function supportsJsonObjectOutput(modelRef) {
     const capabilities = modelRef.capabilities;
@@ -443,18 +480,63 @@ export function isThinkingEffortDisabled(value) {
     const effort = normalizeModelThinkingEffort(value)?.toLowerCase();
     return effort === 'none' || effort === 'off';
 }
+/** Request-local auxiliary policy; never changes the saved conversation selection. */
+export function withMinimumModelThinking(model, config) {
+    const effort = minimumModelThinkingEffort(model, config);
+    const capabilities = { ...model.capabilities };
+    Reflect.deleteProperty(capabilities, SELECTED_THINKING_EFFORT_CAPABILITY);
+    if (effort)
+        Reflect.set(capabilities, SELECTED_THINKING_EFFORT_CAPABILITY, effort);
+    const result = { ...model, capabilities };
+    delete result.thinking_budgets;
+    delete result.thinking_effort;
+    return {
+        ...result,
+        thinking_level: minimumModelThinkingBudget(model, config, effort),
+        ...(effort ? { thinking_effort: effort } : {}),
+    };
+}
+function minimumModelThinkingEffort(model, config) {
+    const options = normalizeModelThinkingEffortOptions(config?.thinking?.effortOptions) ?? [];
+    const fixedEffort = normalizeModelThinkingEffort(config?.thinking?.defaultEffort) ??
+        (options.length === 0
+            ? (model.thinking_effort ?? readSelectedThinkingEffort(model.capabilities))
+            : undefined);
+    const disabled = options.find(isThinkingEffortDisabled) ??
+        (isThinkingEffortDisabled(fixedEffort) ? fixedEffort : undefined);
+    if (canDisableModelThinking(config, disabled))
+        return disabled ?? 'off';
+    return minimumEnabledEffort(options, fixedEffort);
+}
+function canDisableModelThinking(config, disabled) {
+    const mode = config?.thinking_config?.mode;
+    if (mode === 'forced_on')
+        return false;
+    return (mode === 'forced_off' ||
+        mode === 'switchable' ||
+        disabled !== undefined ||
+        config?.reasoning === false);
+}
+function minimumEnabledEffort(options, fixedEffort) {
+    const enabled = options.filter((effort) => !isThinkingEffortDisabled(effort) && effort !== 'default');
+    const minimum = sortThinkingEffortOptions(enabled)[0];
+    return minimum ?? (isThinkingEffortDisabled(fixedEffort) ? undefined : fixedEffort);
+}
+function minimumModelThinkingBudget(model, config, effort) {
+    if (isThinkingEffortDisabled(effort))
+        return ThinkingLevel.OFF;
+    if (effort !== undefined ||
+        config?.reasoning === true ||
+        config?.thinking_config?.mode === 'forced_on')
+        return ThinkingLevel.MINIMAL;
+    return model.thinking_level === undefined || model.thinking_level === ThinkingLevel.OFF
+        ? ThinkingLevel.OFF
+        : ThinkingLevel.MINIMAL;
+}
 export function normalizeModelThinkingEffortOptions(value) {
     if (!Array.isArray(value))
         return undefined;
-    const options = [];
-    const seen = new Set();
-    for (const candidate of value) {
-        const option = normalizeModelThinkingEffort(candidate);
-        if (!option || seen.has(option))
-            continue;
-        seen.add(option);
-        options.push(option);
-    }
+    const options = normalizeThinkingEffortList(value);
     return options.length > 0 ? options : undefined;
 }
 //# sourceMappingURL=model-ref.js.map

@@ -28,6 +28,13 @@ function activityDays(value) {
         throw new SidebarQueryError('SIDEBAR_INVALID_FILTER', 'Invalid activity window');
     return value;
 }
+function projectOrder(value) {
+    if (value === undefined)
+        return 'manual';
+    if (value === 'manual' || value === 'activity')
+        return value;
+    throw new SidebarQueryError('SIDEBAR_INVALID_FILTER', 'Unknown project order');
+}
 function normalizeInputs(input) {
     const filter = input.filter ?? {};
     const scope = input.scope ?? {};
@@ -63,12 +70,30 @@ function queryTime(input, hash, nowMs) {
     }
     return Number(previous.nowMs);
 }
-export function normalizeSidebarQuery(input, nowMs, internalRootIds = [], rootAgentNames) {
-    const normalized = { ...normalizeInputs(input), internalRootIds: [...internalRootIds].sort(), ...(rootAgentNames ? { rootAgentNames: [...new Set(rootAgentNames)].sort() } : {}) };
+export function normalizeSidebarQuery(input, nowMs, { internalRootIds, rootAgentNames, bunnyCreatedIds = [], }) {
+    const normalized = {
+        ...normalizeInputs(input),
+        showBunnyCreatedSessions: input.filter?.showBunnyCreatedSessions === true,
+        internalRootIds: [...internalRootIds].sort(),
+        ...(rootAgentNames ? { rootAgentNames: [...new Set(rootAgentNames)].sort() } : {}),
+    };
     const hash = createHash('sha256').update(JSON.stringify(normalized)).digest('hex');
     const queryNowMs = queryTime(input, hash, nowMs);
     const context = encodeObject({ v: 1, hash, nowMs: queryNowMs });
-    return { ...normalized, hash, context, nowMs: queryNowMs };
+    return {
+        ...normalized,
+        // Left out of the context: the session pages of a project list share its context whichever
+        // order it is in, and a project cursor names its order itself (`projectCursorKind`).
+        projectOrder: projectOrder(input.projectOrder),
+        bunnyCreatedIds,
+        hash,
+        context,
+        nowMs: queryNowMs,
+    };
+}
+/** The cursor kind of a project page: a cursor only continues the order it was read in. */
+export function projectCursorKind(order) {
+    return order === 'activity' ? 'projects-by-activity' : 'projects';
 }
 export function encodeObject(value) {
     return Buffer.from(JSON.stringify(value)).toString('base64url');
@@ -84,12 +109,14 @@ function decodeObject(value, key = 'SIDEBAR_INVALID_CURSOR') {
     }
     throw new SidebarQueryError(key, 'Invalid query cursor');
 }
+const projectTuple = (last) => last.length === 4 &&
+    last.every(Number.isSafeInteger) &&
+    [0, 1].includes(Number(last[0])) &&
+    Number(last[3]) > 0;
 const tupleValidators = {
     agents: (last) => last.length === 1 && typeof last[0] === 'string',
-    projects: (last) => last.length === 4 &&
-        last.every(Number.isSafeInteger) &&
-        [0, 1].includes(Number(last[0])) &&
-        Number(last[3]) > 0,
+    projects: projectTuple,
+    'projects-by-activity': projectTuple,
     sessions: (last) => last.length === 3 &&
         Number.isSafeInteger(last[0]) &&
         Number.isSafeInteger(last[1]) &&

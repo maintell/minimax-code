@@ -19,6 +19,8 @@ export interface UserMessageAttachment extends Readonly<Record<string, unknown>>
     readonly filePath?: string;
     readonly desktopPath?: string;
     readonly dataUrl?: string;
+    readonly driveNodeId?: string;
+    readonly drivePath?: string;
   };
   readonly cloud?: {
     readonly uploadId?: string;
@@ -82,17 +84,20 @@ export interface UserMessageCommitServiceOptions {
   }) => string;
 }
 
+/** A Message commit rejection that every retry of the same input meets again. */
+export function isDeterministicUserMessageCommitRejection(error: unknown): boolean {
+  return (
+    error instanceof UserMessageCommitAdmissionError ||
+    error instanceof UserMessageCommitConflictError
+  );
+}
+
 /** Retries transient Message writes once without repeating deterministic rejections. */
 export async function retryUserMessageCommit<T>(operation: () => Promise<T>): Promise<T> {
   try {
     return await operation();
   } catch (error) {
-    if (
-      error instanceof UserMessageCommitAdmissionError ||
-      error instanceof UserMessageCommitConflictError
-    ) {
-      throw error;
-    }
+    if (isDeterministicUserMessageCommitRejection(error)) throw error;
     return operation();
   }
 }
@@ -120,7 +125,7 @@ export class UserMessageCommitService {
         msg_id: messageId,
         role: 'user',
         msg_content: input.content ?? '',
-        ...(input.editContent !== undefined ? { editContent: input.editContent } : {}),
+        ...optionalEditContent(input.editContent),
         msg_type: 1,
         timestamp: input.timestamp ?? this.nowMs(),
         kind: input.kind,
@@ -143,6 +148,10 @@ export class UserMessageCommitService {
       message: result.message,
     };
   }
+}
+
+function optionalEditContent(editContent: string | undefined): { editContent?: string } {
+  return editContent === undefined ? {} : { editContent };
 }
 
 function toDisplayAttachment(attachment: UserMessageAttachment): Readonly<Record<string, unknown>> {

@@ -14,6 +14,7 @@ const PLATFORM_SESSION_TITLE = {
     feishu: 'Feishu',
     telegram: 'Telegram',
     wechat: 'WeChat',
+    qq: 'QQ',
 };
 function emptyResult() {
     return { migrated: 0, skipped: 0, routesCreated: 0 };

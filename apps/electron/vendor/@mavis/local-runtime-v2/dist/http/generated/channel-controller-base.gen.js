@@ -45,6 +45,11 @@ export class ChannelControllerBase {
         void req;
         throw new NotImplementedError('bindTelegram');
     }
+    async beginQQBotPairing(ctx, req) {
+        void ctx;
+        void req;
+        throw new NotImplementedError('beginQQBotPairing');
+    }
     async startWechatBind(ctx, req) {
         void ctx;
         void req;

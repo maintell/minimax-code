@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { sanitizeDisplayAttachment } from '../session-system/index.js';
-import { parseBackgroundTaskOriginMetadata, } from '../turn-system/index.js';
+import { parseBackgroundTaskDeliveryOrigin, } from '../turn-system/index.js';
 /**
  * Maps the neutral v1 consumer contract into TurnSystem message delivery.
  */
@@ -35,7 +35,7 @@ export function createV1CompatibleTurnSubmission(options) {
             return retainAcceptedRegistration(() => options.turns.resumeUserInput({
                 sessionId: input.sessionId,
                 input: toAgentInput(message, false),
-                provenance: { ...turnProvenance(input), source: 'questionnaire' },
+                provenance: questionnaireProvenance(input),
                 resume: {
                     kind: 'questionnaire',
                     requestId: input.requestId,
@@ -52,18 +52,42 @@ export function createV1CompatibleTurnSubmission(options) {
                 message: input.message,
             });
             const message = materialized.message;
-            return retainAcceptedRegistration(() => options.turns.steer({
+            const request = {
                 sessionId: input.sessionId,
                 input: toAgentInput(message, isTrustedBackgroundDelivery(input)),
                 provenance: turnProvenance(input),
                 producerId: input.producerId,
                 idempotencyKey: input.idempotencyKey,
+                ...(input.activationDisplayContent !== undefined
+                    ? { activationDisplayContent: input.activationDisplayContent }
+                    : {}),
                 ...(input.requestedTurnId ? { requestedTurnId: input.requestedTurnId } : {}),
                 preDelivery: input.preDelivery,
+                ...(input.receiptAliases?.length ? { receiptAliases: input.receiptAliases } : {}),
                 delivery: toDeliveryOptions(message),
-            }), (result) => result.delivered, materialized.discardCreated);
+            };
+            return retainAcceptedRegistration(async () => input.raceFallback === 'queue'
+                ? toV1SteerResult(await options.turns.deliverSideMessage(request))
+                : options.turns.steer(request), 
+            // A recorded undelivered row keeps its attachments for a later retry.
+            (result) => result.delivered || ('undeliveredMessageId' in result && !!result.undeliveredMessageId), materialized.discardCreated);
         },
     };
+}
+/** Undelivered keeps today's race rejection; a recorded row is named for attachment retention. */
+function toV1SteerResult(result) {
+    if (result.status === 'delivered')
+        return result.result;
+    if (result.status === 'queued') {
+        // The queued Turn reports through the Session stream; its completion never rejects.
+        return { delivered: true, mode: 'queued', turnId: result.turnId, queue: result.queue };
+    }
+    if (result.status === 'rejected')
+        return { delivered: false, reason: result.reason };
+    if (result.record) {
+        return { delivered: false, reason: result.race, undeliveredMessageId: result.record.messageId };
+    }
+    return { delivered: false, reason: result.race };
 }
 async function retainAcceptedRegistration(operation, accepted, discardCreated) {
     try {
@@ -91,11 +115,25 @@ function toDeliveryOptions(message) {
 function toDisplayAttachment(attachment) {
     return sanitizeDisplayAttachment(Object.fromEntries(Object.entries(attachment)));
 }
+/** A Goal-owned answer is marked so the Turn assembly can tell it from a person's answer. */
+function questionnaireProvenance(input) {
+    const provenance = { ...turnProvenance(input), source: 'questionnaire' };
+    if (input.owner?.kind !== 'thread-goal')
+        return provenance;
+    return {
+        ...provenance,
+        sourceContext: { ...(provenance.sourceContext ?? {}), questionnaireOwner: input.owner },
+    };
+}
 function turnProvenance(input) {
     const review = input.source === 'code_review' ? reviewOrigin(input.message.origin) : undefined;
+    const continuedFromTurnId = input.source === 'background-task' || input.source === 'questionnaire'
+        ? originContinuedFromTurnId(input.message.origin)
+        : undefined;
     const sourceContext = {
         ...(input.message.origin !== undefined ? { origin: input.message.origin } : {}),
         ...(review ? { review } : {}),
+        ...(continuedFromTurnId ? { continuedFromTurnId } : {}),
         ...(input.message.channelContext ? { channelContext: input.message.channelContext } : {}),
     };
     return {
@@ -130,6 +168,12 @@ function reviewOrigin(value) {
         return undefined;
     return { trigger, scope };
 }
+function originContinuedFromTurnId(value) {
+    if (!isRecord(value))
+        return undefined;
+    const originTurnId = Reflect.get(value, 'continuedFromTurnId');
+    return typeof originTurnId === 'string' && originTurnId.length > 0 ? originTurnId : undefined;
+}
 function isRecord(value) {
     return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -137,8 +181,10 @@ function isReviewTrigger(value) {
     return value === 'slash' || value === 'natural_language' || value === 'subagent';
 }
 function toAgentInput(message, trustBackgroundOrigin) {
+    // Same contract as the Queue dispatcher: the Bash display snapshot (`tasks`) stays on the
+    // display row; dropping the whole origin would turn the hidden notice into a real user.
     const origin = trustBackgroundOrigin
-        ? parseBackgroundTaskOriginMetadata(message.origin)
+        ? parseBackgroundTaskDeliveryOrigin(message.origin)
         : undefined;
     return {
         text: message.content,
@@ -152,7 +198,28 @@ function toAgentInput(message, trustBackgroundOrigin) {
 function toAgentAttachment(attachment) {
     // 展示元数据留在 displayAttachments，执行输入只投影 AgentHost 契约字段。
     const { type, filePath, fileName, mimeType, desktopPath, dataUrl, assetId, error } = attachment;
-    return { type, filePath, fileName, mimeType, desktopPath, dataUrl, assetId, error };
+    return {
+        type,
+        filePath,
+        fileName,
+        mimeType,
+        desktopPath,
+        dataUrl,
+        assetId,
+        error,
+        ...assetReferenceFields(attachment),
+    };
+}
+function assetReferenceFields(attachment) {
+    // 资产库引用没有本地内容，节点、路径和大小就是它的执行输入。
+    const { driveNodeId, drivePath, sizeBytes } = attachment;
+    if (!driveNodeId)
+        return {};
+    return {
+        driveNodeId,
+        ...(drivePath ? { drivePath } : {}),
+        ...(sizeBytes !== undefined ? { sizeBytes } : {}),
+    };
 }
 function isTrustedBackgroundDelivery(input) {
     return input.source === 'background-task' && input.producerId === 'background-task-delivery';

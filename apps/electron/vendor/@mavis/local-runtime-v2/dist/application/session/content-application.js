@@ -1,10 +1,19 @@
+import { logger } from '@mavis/shared/local-runtime-logging';
+import { isAssignmentOrigin } from '../../service/assignment/index.js';
+import { projectBunnyGreetingOrigin } from '../../service/bunny/index.js';
+import { WriteReviewBlockedError } from '../../service/write-review/index.js';
 import { isCloudSessionRead, readCloudSession } from './session-read-source.js';
-import { deriveMediaKind, inferAssetMimeType } from '@mavis/shared';
-import { getCloudDriveNodeId, isCommitIdTransportId } from '@mavis/shared/asset-markup';
-import { DriveNodeSource, DriveNodeType, InstalledPluginSource, PluginCapabilityType, } from '@mavis/thrift-gen/generated/desktop-service/types';
-import { MessageQueryServiceError, PeekContextServiceError, SessionInputSummaryServiceError, SessionUsageServiceError, SessionSourceQueryServiceError, isInlineDisplayDataUrl, } from '../../service/session-system/index.js';
+import { toDriveNode } from './session-file-drive-projection.js';
+import { isOrdinaryQuestionnaireResponseOrigin } from '@mavis/shared/questionnaire';
+import { isSideChatSendOrigin } from '@mavis/shared/sidechat-send-origin';
+import { InstalledPluginSource, PluginCapabilityType, } from '@mavis/thrift-gen/generated/desktop-service/types';
+import { ArtifactCatalogError, SpaceContextConflictError, MessageQueryServiceError, PeekContextServiceError, SessionFileSyncServiceError, SessionInputSummaryServiceError, SessionUsageServiceError, SessionSourceQueryServiceError, isInlineDisplayDataUrl, withoutConversationActions, } from '../../service/session-system/index.js';
 import { AppError } from '../errors.js';
+import { messageApplicationError, fileSyncApplicationError, inputSummaryApplicationError, sourceHistoryApplicationError, } from './content-errors.js';
 import { queryCollapseSteeringProjection } from '../conversation/query-collapse-identity.js';
+import { projectPeerMessageOrigin } from '../conversation/peer-message-origin.js';
+import { isUndeliveredRetryCopy } from '../conversation/undelivered-side-messages.js';
+import { projectToolResultForWire, stripRawJsonToolResultsForWire, toolResultInlineBytes, } from '../conversation/tool-result-wire-projection.js';
 /** Owns generated Session content mapping and the message repair-fence workflow. */
 export class SessionContentApplication {
     options;
@@ -21,9 +30,17 @@ export class SessionContentApplication {
                 sessionId: request.id,
                 ...(request.limit !== undefined ? { limit: request.limit } : {}),
                 ...(request.before ? { before: request.before } : {}),
+                ...(request.systemEventsOnly ? { systemEventsOnly: true } : {}),
             });
-            const queryCollapseViews = await this.readQueryCollapseViews(request.id, page.messages);
-            const messages = await this.toSessionMessageViews(request.id, page.messages);
+            // The copy a retried undelivered message delivered is never shown; the
+            // retried row itself stays the visible message (spec 4.3).
+            logHistoryRead(request.id, page.rowStats);
+            const displayed = page.messages.filter((message) => !isUndeliveredRetryCopy(message));
+            const queryCollapseViews = await this.readQueryCollapseViews(request.id, displayed);
+            const inlineBytes = toolResultInlineBytes(request.toolResultInlineBytes);
+            const messages = await this.toSessionMessageViews(request.id, displayed, {
+                inlineBytes,
+            });
             const lastMsgId = messages.at(-1)?.msgId;
             return {
                 messages,
@@ -80,17 +97,150 @@ export class SessionContentApplication {
             throw error;
         }
     }
+    /**
+     * The stored tool call exactly as source detail returns it: no textFile
+     * slimming and no inline truncation. Unlike source detail it is not limited
+     * to calls with a source record, since any truncated wire result may be
+     * fetched in full. A live call not yet persisted is not found.
+     */
+    async getSessionToolCallResult(_context, request) {
+        let toolCall;
+        try {
+            toolCall = await this.options.sources.getToolCall(request.id, request.msgId, request.toolCallId);
+        }
+        catch (error) {
+            if (error instanceof SessionSourceQueryServiceError) {
+                throw sourceHistoryApplicationError(error);
+            }
+            throw error;
+        }
+        if (!toolCall) {
+            throw new AppError(404, 'TOOL_CALL_NOT_FOUND', `Tool call not found: ${request.msgId}/${request.toolCallId}`);
+        }
+        return { toolCall: toSessionToolCallView(toolCall) };
+    }
+    async getArtifactSpace(_context, request) {
+        return this.artifactMutation(() => this.options.artifactCatalog.library.getSpace(request.id));
+    }
+    async linkArtifactSpaceSession(_context, request) {
+        return this.artifactMutation(() => this.options.artifactCatalog.library.linkSession(request));
+    }
+    async getArtifactSpaceContext(_context, request) {
+        return this.artifactMutation(() => this.options.artifactCatalog.library.readContext(request.id));
+    }
+    /**
+     * Rewrites context.md's `<summary>`; a stale revision is a 409 SPACE_CONTEXT_CONFLICT. The
+     * message names both revisions, and the current summary stays in the error's model details,
+     * which only the mavis tool path prints: this response body stays small.
+     */
+    async writeArtifactSpaceContext(_context, request) {
+        return this.artifactMutation(() => this.options.artifactCatalog.library.writeContext(request));
+    }
+    async saveArtifactSpace(_context, request) {
+        return this.artifactMutation(() => this.options.artifactCatalog.library.saveSpace(request));
+    }
+    async deleteArtifactSpace(_context, request) {
+        return this.artifactMutation(() => this.options.artifactCatalog.library.deleteSpace(request.id));
+    }
+    async importArtifact(_context, request) {
+        return this.artifactMutation(() => this.options.artifactCatalog.library.importFile(request));
+    }
+    async artifactMutation(mutate) {
+        try {
+            return await mutate();
+        }
+        catch (error) {
+            if (error instanceof SpaceContextConflictError)
+                throw new AppError(409, error.code, error.message);
+            // The message names field and length only, never the refused text.
+            if (error instanceof WriteReviewBlockedError)
+                throw new AppError(422, error.code, error.message);
+            if (error instanceof ArtifactCatalogError)
+                throw new AppError(error.status, 'INVALID_ARTIFACT_OPERATION', error.message);
+            throw error;
+        }
+    }
+    async listArtifacts(_context, request) {
+        try {
+            return await this.options.artifactCatalog.list(request);
+        }
+        catch (error) {
+            if (error instanceof ArtifactCatalogError)
+                throw new AppError(400, 'INVALID_ARTIFACT_QUERY', error.message);
+            throw error;
+        }
+    }
     async listSessionFiles(_context, request) {
         const page = await this.options.files.listSessionFiles({
             sessionId: request.id,
             ...(request.limit !== undefined ? { limit: request.limit } : {}),
             ...(request.cursor ? { cursor: request.cursor } : {}),
         });
+        const files = (await this.options.mediaIdentity?.enrich(request.id, page.files)) ?? page.files;
+        const role = this.options.artifactCatalog.roles?.resolver();
         return {
-            nodes: page.files.map((file) => toDriveNode(request.id, file)),
+            nodes: await Promise.all(files.map(async (file) => toDriveNode(request.id, file, await role?.(request.id, file)))),
             hasMore: page.hasMore,
             ...(page.nextCursor ? { nextCursor: page.nextCursor } : {}),
         };
+    }
+    async getSessionFileSyncs(_context, request) {
+        const syncs = await this.options.files.getSessionFileSyncs({
+            sessionId: request.id,
+            paths: request.paths ?? [],
+        });
+        return { syncs };
+    }
+    async recordSessionFileSync(_context, request) {
+        try {
+            const sync = await this.options.files.recordSessionFileSync({
+                sessionId: request.id,
+                path: request.path,
+                nodeId: request.nodeId,
+                sha256: request.sha256,
+                ...(request.drivePath !== undefined ? { drivePath: request.drivePath } : {}),
+                ...(request.accountId ? { accountId: request.accountId } : {}),
+            });
+            return { sync };
+        }
+        catch (error) {
+            if (error instanceof SessionFileSyncServiceError)
+                throw fileSyncApplicationError(error);
+            throw error;
+        }
+    }
+    async querySessionFileSyncSources(_context, request) {
+        try {
+            return await this.options.files.querySessionFileSyncSources(request);
+        }
+        catch (error) {
+            if (error instanceof SessionFileSyncServiceError)
+                throw fileSyncApplicationError(error);
+            throw error;
+        }
+    }
+    async invalidateSessionFileSyncSources(_context, request) {
+        try {
+            return {
+                removed: await this.options.files.invalidateSessionFileSyncSources(request.sources),
+            };
+        }
+        catch (error) {
+            if (error instanceof SessionFileSyncServiceError)
+                throw fileSyncApplicationError(error);
+            throw error;
+        }
+    }
+    async bindSessionFileSyncOwner(_context, request) {
+        try {
+            await this.options.files.bindSessionFileSyncOwner(request.sources, request.accountId);
+            return {};
+        }
+        catch (error) {
+            if (error instanceof SessionFileSyncServiceError)
+                throw fileSyncApplicationError(error);
+            throw error;
+        }
     }
     async listSessionInputSummaries(_context, request) {
         try {
@@ -163,14 +313,26 @@ export class SessionContentApplication {
         }
     }
     async readMessages(input) {
-        const repaired = await this.options.maintenance.tryRunExclusive(input.sessionId, async () => {
-            const page = await this.options.messages.list(input);
-            return {
-                ...page,
-                messages: await this.options.staleCompactionRepair.repair(input.sessionId, page.messages),
-            };
-        });
-        const page = repaired.acquired ? repaired.value : await this.options.messages.list(input);
+        let page = await this.options.messages.list(input);
+        // Normal history reads must not take the admission lock: concurrent sends
+        // otherwise fail as "active Turn" even though no Turn exists. Mutating stale
+        // compaction repair still re-reads and writes under the exclusive fence.
+        if (this.options.staleCompactionRepair.needsRepair(page.messages)) {
+            const repaired = await this.options.maintenance.tryRunExclusive(input.sessionId, async () => {
+                const current = await this.options.messages.list(input);
+                return {
+                    ...current,
+                    messages: await this.options.staleCompactionRepair.repair(input.sessionId, current.messages),
+                };
+            });
+            if (repaired.acquired)
+                page = repaired.value;
+        }
+        // System-event reads serve Todo recovery and Bunny progress, which read event content only;
+        // projecting Fork/Rewind there would read the Session's history for nothing.
+        if (input.systemEventsOnly) {
+            return { ...page, messages: page.messages.map(withoutConversationActions) };
+        }
         return {
             ...page,
             messages: await this.options.conversationActions.project({
@@ -180,7 +342,7 @@ export class SessionContentApplication {
             }),
         };
     }
-    async toSessionMessageViews(sessionId, messages) {
+    async toSessionMessageViews(sessionId, messages, wireOptions) {
         const sourceSessionIds = [
             ...new Set(messages.flatMap((message) => {
                 const sourceSessionId = forkOriginSourceSessionId(message);
@@ -194,12 +356,12 @@ export class SessionContentApplication {
         return Promise.all(messages.map(async (message, index) => {
             const sourceSessionId = forkOriginSourceSessionId(message);
             if (!sourceSessionId)
-                return toSessionMessageView(message);
+                return toSessionMessageView(message, undefined, wireOptions);
             const sourceMessageId = await this.resolveForkSourceMessageId(sessionId, messages, index);
             return toSessionMessageView(message, {
                 sourceMessageId,
                 sourceTitle: sourceTitles.get(sourceSessionId) ?? sourceSessionId,
-            });
+            }, wireOptions);
         }));
     }
     async resolveForkSourceMessageId(sessionId, messages, originIndex) {
@@ -271,9 +433,10 @@ function displayMessageId(message) {
     return message ? maybeString(firstDefined([message.msgId, message.msg_id])) : undefined;
 }
 /** Maps one persisted display message to the generated DesktopService view. */
-export function toSessionMessageView(message, forkOriginPresentation) {
+export function toSessionMessageView(message, forkOriginPresentation, wireOptions) {
     const forkOrigin = forkOriginView(message, forkOriginPresentation);
     const queryKey = maybeString(firstDefined([message.queryKey, message.query_key]));
+    const rawJson = toSessionMessageRawJson(message, queryKey);
     return {
         msgId: maybeString(firstDefined([message.msgId, message.msg_id])) ?? '',
         parentMsgId: maybeString(firstDefined([message.parentMsgId, message.parent_msg_id])),
@@ -286,7 +449,7 @@ export function toSessionMessageView(message, forkOriginPresentation) {
         thinkingContent: maybeString(firstDefined([message.thinkingContent, message.thinking_content])),
         thinkingDurationMs: maybeNumber(firstDefined([message.thinkingDurationMs, message.thinking_duration_ms])),
         finishReason: maybeString(firstDefined([message.finishReason, message.finish_reason])),
-        toolCalls: asArray(firstDefined([message.toolCalls, message.tool_calls])).map(toSessionToolCallView),
+        toolCalls: asArray(firstDefined([message.toolCalls, message.tool_calls])).map((toolCall) => toSessionToolCallView(toolCall, wireOptions)),
         attachments: asArray(message.attachments).map(toAttachmentView),
         usage: toSessionMessageUsageView(message.usage),
         source: maybeString(message.source),
@@ -308,24 +471,35 @@ export function toSessionMessageView(message, forkOriginPresentation) {
             message.communication_infos,
             message.communicationInfos,
         ])),
-        rawJson: toSessionMessageRawJson(message, queryKey),
+        rawJson: wireOptions ? stripRawJsonToolResultsForWire(rawJson) : rawJson,
     };
 }
 /**
  * The generated view has no slots for request timing, context usage or derived
  * steered provenance. Preserve those facts through the opaque rawJson channel.
+ *
+ * Only the metadata clients read back is projected. The view already carries
+ * content, thinking and every tool call payload, so serializing the whole
+ * record here duplicated each history page (a busy session's page was ~2.2x
+ * the messages themselves). Stored legacy raw payloads still pass through
+ * untouched so old rows keep whatever they carried.
  */
+/** Whether this row carries metadata the generated view has no slot for. */
+function hasProjectedRawMetadata(message) {
+    const usage = message.usage;
+    return (isRecord(firstDefined([message.contextUsage, message.context_usage])) ||
+        isRecord(sessionMessageCompactionFailure(message)) ||
+        (isRecord(usage) &&
+            (usage.request_duration_ms !== undefined || usage.decode_duration_ms !== undefined)));
+}
 function toSessionMessageRawJson(message, queryKey) {
     const steering = queryCollapseSteeringProjection(queryKey);
     let raw;
     if (steering.steered) {
-        raw = jsonStringOrString({ ...message, ...steering });
+        raw = jsonStringOrString({ ...sessionMessageRawMetadata(message), ...steering });
     }
-    else if (isRecord(firstDefined([message.contextUsage, message.context_usage])) ||
-        (isRecord(message.usage) &&
-            (message.usage.request_duration_ms !== undefined ||
-                message.usage.decode_duration_ms !== undefined))) {
-        raw = jsonStringOrString(message);
+    else if (hasProjectedRawMetadata(message)) {
+        raw = jsonStringOrString(sessionMessageRawMetadata(message));
     }
     else {
         raw = jsonStringOrString(firstDefined([message.rawJson, message.raw_json]));
@@ -344,6 +518,62 @@ function toSessionMessageRawJson(message, queryKey) {
     }
     return raw;
 }
+/**
+ * The metadata projection carried by rawJson: exactly the fields the Desktop
+ * renderer and the TUI read back out of it (generation timing, context usage,
+ * steered provenance, PTC parent tool calls, queue identity, preparation
+ * failure, compaction failure, turn/query identity and query mode).
+ */
+function sessionMessageRawMetadata(message) {
+    const usage = sessionMessageRawUsage(message.usage);
+    const contextUsage = firstDefined([message.contextUsage, message.context_usage]);
+    const toolCalls = sessionMessageRawParentToolCalls(message);
+    const preparationError = message.preparation_error;
+    const compactionFailure = sessionMessageCompactionFailure(message);
+    return {
+        ...(usage ? { usage } : {}),
+        ...(isRecord(contextUsage) ? { context_usage: contextUsage } : {}),
+        ...(toolCalls ? { tool_calls: toolCalls } : {}),
+        ...rawStringField('source_message_id', firstDefined([message.sourceMessageId, message.source_message_id])),
+        ...(isRecord(preparationError) ? { preparation_error: preparationError } : {}),
+        ...(isRecord(compactionFailure) ? { compaction_failure: compactionFailure } : {}),
+        ...rawStringField('turn_id', firstDefined([message.turnId, message.turn_id])),
+        ...rawStringField('query_key', firstDefined([message.queryKey, message.query_key])),
+        ...rawStringField('mode', message.mode),
+    };
+}
+/** The `compaction_failed` row's failure facts, in either spelling; the card reads them from rawJson. */
+function sessionMessageCompactionFailure(message) {
+    return firstDefined([message.compaction_failure, message.compactionFailure]);
+}
+/** Timing and the output sample clients match against; the view carries the rest. */
+function sessionMessageRawUsage(value) {
+    if (!isRecord(value))
+        return undefined;
+    const usage = {};
+    for (const field of RAW_USAGE_FIELDS) {
+        if (value[field] !== undefined)
+            usage[field] = value[field];
+    }
+    return Object.keys(usage).length > 0 ? usage : undefined;
+}
+const RAW_USAGE_FIELDS = ['output_tokens', 'request_duration_ms', 'decode_duration_ms'];
+/** A PTC child call's parent run_code id has no slot in the generated tool call view. */
+function sessionMessageRawParentToolCalls(message) {
+    const parents = asArray(firstDefined([message.toolCalls, message.tool_calls])).flatMap((value) => {
+        const toolCall = asRecord(value);
+        const toolCallId = nonEmptyString(firstDefined([toolCall.toolCallId, toolCall.tool_call_id, toolCall.id]));
+        const parentToolCallId = nonEmptyString(firstDefined([toolCall.parentToolCallId, toolCall.parent_tool_call_id]));
+        return toolCallId && parentToolCallId
+            ? [{ tool_call_id: toolCallId, parent_tool_call_id: parentToolCallId }]
+            : [];
+    });
+    return parents.length > 0 ? parents : undefined;
+}
+function rawStringField(key, value) {
+    const stringValue = maybeString(value);
+    return stringValue === undefined ? {} : { [key]: stringValue };
+}
 function toQueryCollapseView(state) {
     return {
         queryKey: state.queryKey,
@@ -355,44 +585,47 @@ function toQueryCollapseView(state) {
             : {}),
     };
 }
-/** Adapts v2 Cron provenance to the legacy UI origin contract without exposing routing context. */
+/**
+ * Adapts persisted Cron, background task, SideChat hand-back and peer Session provenance to the
+ * legacy UI origin contract without exposing routing context.
+ */
 function toSessionMessageOriginJson(message) {
+    return jsonStringOrString(projectBunnyGreetingOrigin(message, sessionMessageOrigin(message)));
+}
+function sessionMessageOrigin(message) {
     const explicitOrigin = firstDefined([message.originJson, message.origin_json, message.origin]);
     if (explicitOrigin !== undefined)
-        return jsonStringOrString(explicitOrigin);
+        return explicitOrigin;
+    const sourceContext = firstDefined([message.sourceContext, message.source_context]);
+    if (carriesSourceContextOrigin(message, sourceContext))
+        return sourceContext.origin;
+    const peerOrigin = projectPeerMessageOrigin(message);
+    if (peerOrigin)
+        return peerOrigin;
     if (maybeString(message.source) !== 'cron')
         return undefined;
-    const sourceContext = firstDefined([message.sourceContext, message.source_context]);
     if (!isRecord(sourceContext))
         return undefined;
     const cronId = nonEmptyString(firstDefined([sourceContext.cronId, sourceContext.cron_id]));
     if (!cronId)
         return undefined;
     const runId = nonEmptyString(firstDefined([sourceContext.runId, sourceContext.run_id]));
-    return jsonStringOrString({
+    return {
         rawMeta: {
             cronId,
             ...(runId ? { runId } : {}),
         },
-    });
+    };
 }
-function messageApplicationError(error) {
-    switch (error.reason) {
-        case 'session-not-found':
-            return new AppError(404, 'SESSION_NOT_FOUND', error.message);
-        case 'data-corrupt':
-            return new AppError(500, 'MESSAGE_DATA_CORRUPT', error.message);
-    }
-}
-function inputSummaryApplicationError(error) {
-    return new AppError(error.reason === 'session-not-found' ? 404 : 400, error.reason === 'session-not-found'
-        ? 'SESSION_NOT_FOUND'
-        : 'INVALID_SESSION_INPUT_SUMMARY_PAGINATION', error.message);
-}
-function sourceHistoryApplicationError(error) {
-    return new AppError(error.reason === 'session-not-found' ? 404 : 400, error.reason === 'session-not-found'
-        ? 'SESSION_NOT_FOUND'
-        : 'INVALID_SESSION_SOURCE_PAGINATION', error.message);
+/** Approved machine-owned message sources may carry their UI origin in sourceContext. */
+function carriesSourceContextOrigin(message, sourceContext) {
+    if (!isRecord(sourceContext))
+        return false;
+    return (maybeString(message.source) === 'background-task' ||
+        isSideChatSendOrigin(sourceContext.origin) ||
+        isAssignmentOrigin(sourceContext.origin) ||
+        (message.source === 'questionnaire' &&
+            isOrdinaryQuestionnaireResponseOrigin(sourceContext.origin)));
 }
 function toSessionSourceRecordView(source) {
     return {
@@ -406,11 +639,24 @@ function toSessionSourceRecordView(source) {
         createdAt: source.createdAtMs,
     };
 }
-function toSessionToolCallView(value) {
+function toSessionToolCallView(value, wireOptions) {
     const toolCall = asRecord(value);
+    const toolName = maybeString(firstDefined([toolCall.toolName, toolCall.tool_name, toolCall.name])) ?? '';
     const pluginProvenances = toPluginCapabilityProvenanceViews(firstDefined([toolCall.pluginProvenances, toolCall.plugin_provenances]));
+    const rawResult = firstDefined([
+        toolCall.toolCallResultDataJson,
+        toolCall.tool_call_result_data_json,
+        toolCall.toolCallResultData,
+        toolCall.tool_call_result_data,
+        toolCall.result,
+    ]);
+    // Project directly on the structured display object before stringifying so multi-megabyte tool
+    // results are never serialized into a giant string only to be JSON.parsed back and truncated.
+    const projectedResult = wireOptions
+        ? projectToolResultForWire(rawResult, toolName, wireOptions.inlineBytes)
+        : { value: rawResult, originalBytes: undefined };
     return {
-        toolName: maybeString(firstDefined([toolCall.toolName, toolCall.tool_name, toolCall.name])) ?? '',
+        toolName,
         toolCallId: maybeString(firstDefined([toolCall.toolCallId, toolCall.tool_call_id, toolCall.id])) ?? '',
         toolCallStatus: maybeNumber(firstDefined([toolCall.toolCallStatus, toolCall.tool_call_status, toolCall.status])),
         toolCallArgs: jsonStringOrString(firstDefined([
@@ -420,13 +666,10 @@ function toSessionToolCallView(value) {
             toolCall.tool_call_args,
             toolCall.input,
         ])),
-        toolCallResultData: jsonStringOrString(firstDefined([
-            toolCall.toolCallResultDataJson,
-            toolCall.tool_call_result_data_json,
-            toolCall.toolCallResultData,
-            toolCall.tool_call_result_data,
-            toolCall.result,
-        ])),
+        toolCallResultData: jsonStringOrString(projectedResult.value),
+        ...(projectedResult.originalBytes !== undefined
+            ? { toolCallResultOriginalBytes: projectedResult.originalBytes }
+            : {}),
         ...(pluginProvenances ? { pluginProvenances } : {}),
     };
 }
@@ -543,6 +786,8 @@ function toAttachmentView(value) {
             filePath: maybeString(filePath),
             desktopPath: maybeString(desktopPath),
             dataUrl: displayUrl(dataUrl),
+            driveNodeId: maybeString(firstDefined([local.driveNodeId, local.drive_node_id])),
+            drivePath: maybeString(firstDefined([local.drivePath, local.drive_path])),
         },
         cloud: {
             uploadId: maybeString(firstDefined([cloud.uploadId, cloud.upload_id])),
@@ -557,31 +802,6 @@ function toAttachmentView(value) {
 function displayUrl(value) {
     const url = maybeString(value);
     return isInlineDisplayDataUrl(url) ? undefined : url;
-}
-function toDriveNode(sessionId, file) {
-    const metadata = parseAssetMetadata(file.dataJson);
-    const driveNodeId = getCloudDriveNodeId({
-        path: file.path,
-        ...(metadata.driveNodeId ? { driveNodeId: metadata.driveNodeId } : {}),
-        ...(metadata.artifactId ? { artifactId: metadata.artifactId } : {}),
-    });
-    const name = file.name?.trim() || fileBasename(file.path);
-    const assetType = file.assetType ?? undefined;
-    return {
-        nodeId: driveNodeId ?? (isCommitIdTransportId(file.path) ? file.path.slice(10) : ''),
-        nodeType: DriveNodeType.File,
-        parentId: '',
-        name,
-        fileExt: fileExtension(file.name || '') || fileExtension(file.path),
-        category: deriveCategory({ path: file.path, name, type: assetType }),
-        mimeType: inferAssetMimeType({ path: file.path, name, type: assetType }) ?? '',
-        cdnUrl: '',
-        source: DriveNodeSource.AgentDeliverable,
-        sessionId,
-        createdAt: file.messageCreatedAtMs,
-        updatedAt: file.messageCreatedAtMs,
-        path: file.path,
-    };
 }
 function toUsageView(row) {
     return {
@@ -601,51 +821,6 @@ function toUsageView(row) {
         ...(row.raw !== null ? { rawJson: row.raw } : {}),
     };
 }
-function deriveCategory(input) {
-    const type = input.type?.trim().toLowerCase() ?? '';
-    if (type === 'website')
-        return 'website';
-    const kind = deriveMediaKind(input);
-    if (kind === 'image')
-        return 'images';
-    if (kind === 'video')
-        return 'videos';
-    if (kind === 'audio')
-        return 'audio';
-    const extension = fileExtension(input.name) || fileExtension(input.path);
-    if (matchesFileCategory(PRESENTATION_TYPES, extension, type))
-        return 'ppt';
-    if (matchesFileCategory(SPREADSHEET_TYPES, extension, type))
-        return 'excel';
-    if (matchesFileCategory(DOCUMENT_TYPES, extension, type))
-        return 'documents';
-    return '';
-}
-function parseAssetMetadata(raw) {
-    try {
-        const value = JSON.parse(raw);
-        if (!isRecord(value))
-            return {};
-        const driveNodeId = maybeString(firstDefined([value.driveNodeId, value.drive_node_id]));
-        const artifactId = maybeString(firstDefined([value.artifactId, value.artifact_id]));
-        return {
-            ...(driveNodeId ? { driveNodeId } : {}),
-            ...(artifactId ? { artifactId } : {}),
-        };
-    }
-    catch {
-        return {};
-    }
-}
-function fileBasename(filePath) {
-    const normalized = filePath.replace(/\\/gu, '/');
-    return normalized.slice(normalized.lastIndexOf('/') + 1);
-}
-function fileExtension(nameOrPath) {
-    const base = fileBasename(nameOrPath.split('#')[0]?.split('?')[0] ?? nameOrPath);
-    const dot = base.lastIndexOf('.');
-    return dot > 0 && dot < base.length - 1 ? base.slice(dot + 1).toLowerCase() : '';
-}
 function asArray(value) {
     return Array.isArray(value) ? value : [];
 }
@@ -656,12 +831,6 @@ function firstDefined(values) {
     }
     return undefined;
 }
-const PRESENTATION_TYPES = new Set(['ppt', 'pptx', 'key']);
-const SPREADSHEET_TYPES = new Set(['xls', 'xlsx', 'csv', 'tsv']);
-const DOCUMENT_TYPES = new Set(['doc', 'docx', 'pdf', 'txt', 'md', 'markdown', 'html', 'htm']);
-function matchesFileCategory(values, extension, type) {
-    return values.has(extension) || values.has(type);
-}
 function asRecord(value) {
     return isRecord(value) ? value : {};
 }
@@ -670,6 +839,27 @@ function isRecord(value) {
 }
 function maybeString(value) {
     return typeof value === 'string' ? value : undefined;
+}
+/**
+ * How much one history read actually returned. Opening a long conversation is
+ * dominated by these bytes, and until now there was no way to see them; a
+ * run_code child whose display copy was shortened shows up here directly.
+ * Counts and sizes only, never content.
+ */
+function logHistoryRead(sessionId, stats) {
+    if (!stats)
+        return;
+    try {
+        logger.info({
+            session_id: sessionId,
+            rows: stats.rows,
+            rows_bytes: stats.bytes,
+            max_row_bytes: stats.maxBytes,
+        }, 'session history read');
+    }
+    catch {
+        // Diagnostics must not fail the read.
+    }
 }
 function nonEmptyString(value) {
     const stringValue = maybeString(value)?.trim();

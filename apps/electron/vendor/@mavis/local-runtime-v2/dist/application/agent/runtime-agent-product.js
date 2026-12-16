@@ -1,18 +1,48 @@
+import { createCoordinatorConfigRepair } from './coordinator-config-repair.js';
 import { createV2AgentExecutionSource } from './execution-source.js';
 import { createV2AgentProfileSource } from './profile-source.js';
+import { ownsDesktopConversationCapabilities } from './runtime-browser-use-composition.js';
+import { createComputerUseTurnToolSafetyGuard, } from '../../service/computer-use/index.js';
 import { isGitRepo } from '../../service/workspace/index.js';
-import { resolveAgentPromptSurface, createLocalStaticPromptReader, } from '../../service/turn-system/index.js';
+import { createModelAccessAuthoring, withCapabilityOwnedSkills, } from './capability-owned-skills.js';
+import { isPtcTurnEnabled } from '@mavis/config';
+import { parseBunnyAssignmentPurpose } from '@mavis/shared/bunny-assignment-purpose';
+import { readPromptOverrideTurnFacts, resolveAgentPromptSurface, createLocalStaticPromptReader, } from '../../service/turn-system/index.js';
+const QQ_FILE_DELIVERY_REMINDER = [
+    'QQ replies can carry native file attachments. When the user asks for a new local file in this conversation, create it in the conversation workspace.',
+    'Verify the file exists and is inside the conversation workspace or an eligible task workspace available through the task reporting flow. Attach its absolute path as <deliver-assets><media type="file" src="absolute local file path" /></deliver-assets>. If the file is outside those workspaces, explain the limit and ask the user to place a copy in the conversation workspace.',
+    'Keep Bunny task deliverables in their task workspaces and follow the existing task reporting rules.',
+    'Use send_to_user when available. For a local file, use a cloud download link only if the user requests a link.',
+].join(' ');
 /** Decorates product-owned AgentHost capabilities with process-local runtime adapters. */
 export function createRuntimeAgentProduct(options) {
-    const { baseProduct, agentService, modelConfig, logger, nowMs, runtimeOwnerKind, capabilityProfile, miniappAvailable, implicitCustomProviderThinking, agentReferenceProjection, inspector, promptSnapshots, internalTurnPromptReads, browserUse, globalInstructions, } = options;
+    const { baseProduct, agentService, modelConfig, logger, nowMs, runtimeOwnerKind, capabilityProfile, miniappAvailable, pptPreviewAvailable, implicitCustomProviderThinking, systemPromptOverrides, agentReferenceProjection, inspector, promptSnapshots, internalTurnPromptReads, browserUse, globalInstructions, } = options;
     const baseSkills = baseProduct.preparation.configBuilder.skills;
+    const authoring = createModelAccessAuthoring(options.modelAccessExtensionTool, runtimeOwnerKind);
+    // Same condition as the search_plugins / request_plugin extension (Desktop conversations,
+    // local or served by the SSH app-server).
+    const pluginRecommendationHost = ownsDesktopConversationCapabilities(runtimeOwnerKind);
     return {
         ...baseProduct,
+        turnRuntimeFacts: {
+            ...baseProduct.turnRuntimeFacts,
+            snapshot: () => ({
+                ...baseProduct.turnRuntimeFacts.snapshot(),
+                interactiveDesktop: runtimeOwnerKind === 'electron',
+            }),
+        },
+        coordinatorConfigRepair: createCoordinatorConfigRepair(agentService),
         toolSources: {
             resolve: async (turnInput) => {
                 const base = await baseProduct.toolSources.resolve({
                     ...turnInput,
                     miniappAvailable,
+                    pptPreviewAvailable,
+                    ...(pluginRecommendationHost &&
+                        turnInput.session.sessionKind === 'conversation' &&
+                        !turnInput.session.miniAppOrigin
+                        ? { pluginRecommendationAvailable: true }
+                        : {}),
                 });
                 if (turnInput.toolsDisabled)
                     return base;
@@ -21,15 +51,25 @@ export function createRuntimeAgentProduct(options) {
                     turnId: turnInput.turnId,
                     surface: resolveAgentPromptSurface(turnInput.session, runtimeOwnerKind),
                     workspaceRoot: turnInput.session.workspaceDir,
+                    ...(parseBunnyAssignmentPurpose(turnInput.session.purpose)
+                        ? { bunnyAssignment: true }
+                        : {}),
                     baseTools: base.nativeTools,
-                    ...(turnInput.allowedExtensionSkillNames === undefined
-                        ? {}
-                        : { allowedExtensionSkillNames: turnInput.allowedExtensionSkillNames }),
+                    // The same decision and Session mode as the PTC prompt section and catalog.
+                    ptc: isPtcTurnEnabled({ requested: turnInput.session.toolCallMode === 'ptc' }),
                     ...(turnInput.desktopCapabilities
                         ? { desktopCapabilities: turnInput.desktopCapabilities }
                         : {}),
+                    // Trusted coordinator capabilities: a profile that blocks operator tools gets no
+                    // Browser tools and no wrapped `skill` tool from this service.
+                    ...(turnInput.coordination?.blockOperatorTools === true
+                        ? { operatorToolsBlocked: true }
+                        : {}),
                 });
-                return { ...base, nativeTools: capability.tools };
+                return {
+                    ...base,
+                    nativeTools: authoring.tools(capability.tools, turnInput.session),
+                };
             },
         },
         inputPreparation: {
@@ -39,19 +79,25 @@ export function createRuntimeAgentProduct(options) {
                 ...baseProduct.inputPreparation.reminders,
                 buildSystem: async (input) => {
                     const base = await baseProduct.inputPreparation.reminders.buildSystem(input);
-                    const browser = browserUse.reminders.buildTurnReminder({
-                        sessionId: input.session.sessionId,
-                        turnId: input.turnId,
-                        surface: resolveAgentPromptSurface(input.session, runtimeOwnerKind),
-                        userPrompt: input.promptText,
-                        ...allowedExtensionSkillNames(input.agentConfig),
-                        ...(input.desktopCapabilities
-                            ? { desktopCapabilities: input.desktopCapabilities }
-                            : {}),
-                    });
+                    const off = readPromptOverrideTurnFacts(input.agentConfig).remindersOff;
+                    const browser = off.has('browserTurnReminder')
+                        ? { content: '', diagnostic: undefined }
+                        : browserUse.reminders.buildTurnReminder({
+                            sessionId: input.session.sessionId,
+                            turnId: input.turnId,
+                            surface: resolveAgentPromptSurface(input.session, runtimeOwnerKind),
+                            userPrompt: input.promptText,
+                            ...(input.desktopCapabilities
+                                ? { desktopCapabilities: input.desktopCapabilities }
+                                : {}),
+                        });
                     const diagnostic = mergeReminderDiagnostic(base.diagnostic, browser.diagnostic);
+                    const qqFileReminder = runtimeOwnerKind === 'electron' && input.channelPlatform === 'qq'
+                        ? QQ_FILE_DELIVERY_REMINDER
+                        : '';
                     return {
-                        content: combineSystemReminderContent(base.content, browser.content),
+                        content: combineSystemReminderContent(base.content, [browser.content, qqFileReminder]),
+                        ...(base.staticContent ? { staticContent: base.staticContent } : {}),
                         ...diagnostic,
                         ...(base.finalizeTelemetry ? { finalizeTelemetry: base.finalizeTelemetry } : {}),
                     };
@@ -70,44 +116,17 @@ export function createRuntimeAgentProduct(options) {
                 config: modelConfig.read,
                 isGitRepository: baseProduct.preparation.configBuilder.isGitRepository ??
                     ((workspaceDir) => isGitRepo(workspaceDir, AbortSignal.timeout(2_000))),
-                skills: {
-                    listRuntimeSkills: async (scope) => {
-                        const base = await baseSkills.listRuntimeSkills(scope);
-                        const skill = browserUse.builtinSkillDescriptor();
-                        if (!skill)
-                            return base;
-                        return {
-                            ...base,
-                            skills: [
-                                ...base.skills.filter((candidate) => normalizedSkillName(candidate.name) !== normalizedSkillName(skill.name)),
-                                {
-                                    name: skill.name,
-                                    description: skill.description,
-                                    selectionScope: 'capability-owned',
-                                },
-                            ],
-                        };
-                    },
-                    renderCatalog: (scope) => {
-                        const skill = browserUse.builtinSkillDescriptor();
-                        if (!skill)
-                            return baseSkills.renderCatalog(scope);
-                        return baseSkills.renderCatalog({
-                            ...scope,
-                            additionalSkills: [
-                                ...(scope.additionalSkills ?? []).filter((candidate) => normalizedSkillName(candidate.name) !== normalizedSkillName(skill.name)),
-                                { name: skill.name, description: skill.description, builtin: true },
-                            ],
-                        });
-                    },
-                },
+                skills: withCapabilityOwnedSkills(baseSkills, (surface) => [browserUse.builtinSkillDescriptor(), authoring.skillFor(surface)].filter((skill) => skill !== undefined)),
                 nowMs,
                 miniappAvailable,
+                pptPreviewAvailable,
+                pluginRecommendationAvailable: pluginRecommendationHost,
                 modelRepairLogger: logger,
                 staticPrompts: createLocalStaticPromptReader({ logger, globalInstructions }),
                 tuiProductPolicy: runtimeOwnerKind === 'tui',
                 ...(promptSnapshots ? { promptSnapshots } : {}),
                 ...(implicitCustomProviderThinking ? { implicitCustomProviderThinking: true } : {}),
+                systemPromptOverrides,
                 profile: createV2AgentProfileSource(agentService, modelConfig.read, runtimeOwnerKind, capabilityProfile),
             },
             modelResolver: {
@@ -137,27 +156,57 @@ export function createRuntimeAgentProduct(options) {
         },
         executor: {
             ...baseProduct.executor,
-            createTurnToolSafetyGuard: () => browserUse.createTurnToolSafetyGuard(),
+            // Browser and Computer Use each keep their own per-turn state; neither
+            // replaces the other. The first guard that blocks a call decides.
+            createTurnToolSafetyGuard: () => combineTurnToolSafetyGuards([
+                browserUse.createTurnToolSafetyGuard(),
+                createComputerUseTurnToolSafetyGuard(),
+            ]),
+            // PTC state logs name the product surface. The TUI exec entry point is
+            // known only to the host process, so exec reads `tui` here.
+            ptcSurface: ptcSurfaceOf(runtimeOwnerKind),
         },
         normalExtensions: [browserUse.extension, ...(baseProduct.normalExtensions ?? [])],
     };
 }
-function normalizedSkillName(value) {
-    return value.trim().normalize('NFKC').toLocaleLowerCase('en-US');
+function ptcSurfaceOf(runtimeOwnerKind) {
+    if (runtimeOwnerKind === 'electron')
+        return 'desktop';
+    return runtimeOwnerKind === 'tui' ? 'tui' : 'other';
 }
-function combineSystemReminderContent(baseContent, browserContent) {
-    const browser = browserContent.trim();
-    if (!browser)
+/** The first guard that blocks decides; every guard observes every result. */
+function combineTurnToolSafetyGuards(guards) {
+    return {
+        async beforeToolCall(input, signal) {
+            for (const guard of guards) {
+                const decision = await guard.beforeToolCall(input, signal);
+                if (decision)
+                    return decision;
+            }
+            return undefined;
+        },
+        async afterToolCall(input, signal) {
+            for (const guard of guards)
+                await guard.afterToolCall(input, signal);
+        },
+    };
+}
+function combineSystemReminderContent(baseContent, extraContent) {
+    const extra = extraContent
+        .map((content) => content.trim())
+        .filter(Boolean)
+        .join('\n');
+    if (!extra)
         return baseContent;
     const base = baseContent.trim();
     if (!base)
-        return `<system-reminder>\n${browser}\n</system-reminder>`;
+        return `<system-reminder>\n${extra}\n</system-reminder>`;
     const opening = '<system-reminder>';
     const closing = '</system-reminder>';
     if (!base.startsWith(opening) || !base.endsWith(closing))
         return baseContent;
     const body = base.slice(opening.length, -closing.length).trim();
-    return [opening, body, browser, closing].filter(Boolean).join('\n');
+    return [opening, body, extra, closing].filter(Boolean).join('\n');
 }
 function mergeReminderDiagnostic(base, browser) {
     if (!browser)
@@ -199,13 +248,5 @@ function browserReminderEventAttributes(diagnostic) {
 }
 function isRecord(value) {
     return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-function allowedExtensionSkillNames(agentConfig) {
-    const profile = isRecord(agentConfig.agent_profile) ? agentConfig.agent_profile : undefined;
-    const selection = isRecord(profile?.config_selection) ? profile.config_selection : undefined;
-    const value = selection?.extensionSkills;
-    return Array.isArray(value) && value.every((entry) => typeof entry === 'string')
-        ? { allowedExtensionSkillNames: value }
-        : {};
 }
 //# sourceMappingURL=runtime-agent-product.js.map

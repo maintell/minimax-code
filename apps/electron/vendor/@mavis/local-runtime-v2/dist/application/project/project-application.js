@@ -1,6 +1,7 @@
-import { SidebarQueryError, ProjectServiceError, sessionTreeFilterFromRequest, } from '../../service/session-system/index.js';
+import { SidebarQueryError, ProjectServiceError, projectSessionFilter, } from '../../service/session-system/index.js';
 import { AppError } from '../errors.js';
-import { toSessionInfoView, toSessionTreeChildView } from '../session/wire.js';
+import { publishBestEffort } from '../events.js';
+import { readSessionAssignments, toSessionInfoView, toSessionTreeChildView, } from '../session/wire.js';
 import { toProjectDetail, toProjectReference } from './wire.js';
 export class ProjectApplication {
     options;
@@ -13,14 +14,15 @@ export class ProjectApplication {
             const scope = await this.sidebarScope(req.scope);
             const page = sidebar.projects({ ...req, scope, bindingIds, cronTargetIds });
             const children = await this.options.sidebarChildren?.(page.groups.flatMap((g) => [...g.entries, ...(g.activeEntry ? [g.activeEntry] : [])].map((e) => e.session.sessionId)));
+            const assignments = await readSessionAssignments(this.options.assignments, page.groups.flatMap((g) => [...g.entries, ...(g.activeEntry ? [g.activeEntry] : [])].map((e) => e.session)));
             return {
                 ...page,
                 groups: page.groups.map((group) => ({
                     ...group,
                     project: toProjectDetail(group.project, group.matchedCount),
-                    entries: group.entries.map((value) => this.sidebarEntry(value, children)),
+                    entries: group.entries.map((value) => this.sidebarEntry(value, children, assignments)),
                     activeEntry: group.activeEntry
-                        ? this.sidebarEntry(group.activeEntry, children)
+                        ? this.sidebarEntry(group.activeEntry, children, assignments)
                         : undefined,
                 })),
             };
@@ -29,9 +31,9 @@ export class ProjectApplication {
     async querySidebarProjectSessions(_context, req) {
         return this.invoke(async () => {
             const { sidebar, bindingIds, cronTargetIds } = await this.sidebarContext();
-            if (!req.context && (!req.allProjects || req.cursor))
+            if (!req.context && req.cursor)
                 throw new SidebarQueryError('SIDEBAR_QUERY_CONTEXT_MISMATCH', 'Context required');
-            const scope = await this.sidebarScope(req.scope);
+            const scope = await this.sidebarScope(req.scope, req.projectId);
             if (req.allProjects && req.projectId !== undefined)
                 throw new SidebarQueryError('SIDEBAR_INVALID_FILTER', 'Do not combine allProjects and projectId');
             const page = sidebar.sessions(req.allProjects ? undefined : (req.projectId ?? 0), {
@@ -41,7 +43,11 @@ export class ProjectApplication {
                 cronTargetIds,
             });
             const children = await this.options.sidebarChildren?.(page.entries.map((e) => e.session.sessionId));
-            return { ...page, entries: page.entries.map((value) => this.sidebarEntry(value, children)) };
+            const assignments = await readSessionAssignments(this.options.assignments, page.entries.map((e) => e.session));
+            return {
+                ...page,
+                entries: page.entries.map((value) => this.sidebarEntry(value, children, assignments)),
+            };
         });
     }
     async querySidebarAgents(_context, req) {
@@ -66,10 +72,11 @@ export class ProjectApplication {
             const { sidebar, bindingIds, cronTargetIds } = await this.sidebarContext();
             const value = sidebar.get(req.sessionId ?? '', bindingIds, cronTargetIds);
             const children = await this.options.sidebarChildren?.([value.session.sessionId]);
-            return { entry: this.sidebarEntry(value, children) };
+            const assignments = await readSessionAssignments(this.options.assignments, [value.session]);
+            return { entry: this.sidebarEntry(value, children, assignments) };
         });
     }
-    async sidebarScope(scope) {
+    async sidebarScope(scope, selectedProjectId) {
         if (!this.options.sidebarPins)
             throw new AppError(501, 'NOT_IMPLEMENTED', 'Sidebar pin facts are unavailable');
         const pins = await this.options.sidebarPins.getOrder();
@@ -81,7 +88,11 @@ export class ProjectApplication {
             ],
             excludedProjectIds: [
                 ...(scope?.excludedProjectIds ?? []),
-                ...pins.flatMap((item) => item.ref.type === 'project' && item.project ? [item.project.projectId] : []),
+                ...pins.flatMap((item) => item.ref.type === 'project' &&
+                    item.project &&
+                    item.project.projectId !== selectedProjectId
+                    ? [item.project.projectId]
+                    : []),
             ],
         };
     }
@@ -94,9 +105,9 @@ export class ProjectApplication {
             cronTargetIds: this.options.sidebarCronTargets(),
         };
     }
-    sidebarEntry(value, children) {
+    sidebarEntry(value, children, assignments) {
         return {
-            session: toSessionInfoView(value.session),
+            session: toSessionInfoView(value.session, undefined, assignments?.get(value.session.sessionId)),
             types: value.types,
             done: value.done,
             childSessions: (children?.get(value.session.sessionId) ?? []).map(toSessionTreeChildView),
@@ -111,8 +122,9 @@ export class ProjectApplication {
             cursor: req.cursor,
             sessionLimit: req.sessionLimit,
         }));
+        const assignments = await readSessionAssignments(this.options.assignments, page.projects.flatMap((group) => group.sessions));
         return {
-            projects: page.projects.map(toProjectSessionGroup),
+            projects: page.projects.map((group) => toProjectSessionGroup(group, assignments)),
             hasMore: page.hasMore,
             ...(page.nextCursor ? { nextCursor: page.nextCursor } : {}),
         };
@@ -124,11 +136,62 @@ export class ProjectApplication {
             limit: req.limit,
             cursor: req.cursor,
         }));
+        const assignments = await readSessionAssignments(this.options.assignments, page.sessions);
         return {
-            sessions: toProjectSessionPage(page),
+            sessions: toProjectSessionPage(page, assignments),
             hasMore: page.hasMore,
             ...(page.nextCursor ? { nextCursor: page.nextCursor } : {}),
         };
+    }
+    async createProject(_context, req) {
+        const project = await this.invoke(() => this.options.service.create({
+            displayName: req.displayName,
+            ...(req.workspaceDir !== undefined ? { workspaceDir: req.workspaceDir } : {}),
+            ...(req.workspaceRoots !== undefined ? { workspaceRoots: req.workspaceRoots } : {}),
+            ...(req.extraDataJson !== undefined ? { extraDataJson: req.extraDataJson } : {}),
+        }));
+        this.publishMetadataUpdated(project);
+        return mutationResponse(project);
+    }
+    async updateProject(_context, req) {
+        const { displayName, extraDataJson, workspaceRoots } = projectUpdateFields(req);
+        const project = await this.invoke(() => this.options.service.updateMetadata(toProjectReference(req.project), {
+            ...(displayName !== undefined ? { displayName } : {}),
+            ...(extraDataJson !== undefined ? { extraDataJson } : {}),
+            ...(workspaceRoots !== undefined ? { workspaceRoots } : {}),
+        }));
+        // Both events project the committed row only; publishing is best-effort.
+        const metadataKeys = extraDataJson === undefined ? new Set() : metadataPatchKeys(extraDataJson);
+        if (metadataKeys.has('projectIcon')) {
+            publishBestEffort(this.options.publishGlobalEvent, {
+                type: 'project.icon_updated',
+                payload: {
+                    ...projectEventIdentity(project),
+                    extraDataJson: toProjectDetail(project, project.sessionCount).extraDataJson ?? '{}',
+                    updatedAt: project.updatedAtMs,
+                },
+            });
+        }
+        if (displayName !== undefined ||
+            workspaceRoots !== undefined ||
+            metadataKeys.has('boundMiniApp')) {
+            this.publishMetadataUpdated(project);
+        }
+        return mutationResponse(project);
+    }
+    publishMetadataUpdated(project) {
+        const detail = toProjectDetail(project, project.sessionCount);
+        publishBestEffort(this.options.publishGlobalEvent, {
+            type: 'project.metadata_updated',
+            payload: {
+                ...projectEventIdentity(project),
+                projectKey: detail.key,
+                displayName: project.displayName,
+                extraDataJson: detail.extraDataJson ?? '{}',
+                ...(detail.workspaceRoots ? { workspaceRoots: detail.workspaceRoots } : {}),
+                updatedAt: project.updatedAtMs,
+            },
+        });
     }
     async setProjectPinned(_context, req) {
         const project = await this.invoke(() => this.options.pinService.pinProject(toProjectReference(req.project), req.pinned));
@@ -136,6 +199,10 @@ export class ProjectApplication {
     }
     async setProjectHidden(_context, req) {
         const project = await this.invoke(() => this.options.service.setHidden(toProjectReference(req.project), req.hidden));
+        return mutationResponse(project);
+    }
+    async moveSidebarProject(_context, req) {
+        const project = await this.invoke(() => this.options.service.moveInSidebar(toProjectReference(req.project), req.after ? toProjectReference(req.after) : undefined));
         return mutationResponse(project);
     }
     async putProjectsOrder(context, req) {
@@ -182,20 +249,6 @@ export class ProjectApplication {
         }
     }
 }
-/**
- * Projects include Cron roots because they are user-visible tasks associated
- * with a workspace. Ordinary conversation lists still exclude Cron's internal
- * execution tree through their default Session filter.
- */
-function projectSessionFilter(request) {
-    const { excludeSessionKinds, ...filter } = sessionTreeFilterFromRequest(request, false);
-    const excluded = excludeSessionKinds?.filter((kind) => kind !== 'cron');
-    return {
-        ...filter,
-        excludeInternalTreeSessions: false,
-        ...(excluded?.length ? { excludeSessionKinds: excluded } : {}),
-    };
-}
 async function archiveSessionsBestEffort(sessionIds, sessions) {
     const archivedSessionIds = [];
     const failedSessionIds = [];
@@ -210,42 +263,71 @@ async function archiveSessionsBestEffort(sessionIds, sessions) {
     }
     return { archivedSessionIds, failedSessionIds };
 }
-function toProjectSessionGroup(group) {
+function toProjectSessionGroup(group, assignments) {
     return {
         project: toProjectDetail(group.project, group.sessionCount),
         sessions: group.sessions.map((session) => ({
-            session: toSessionInfoView(session),
+            session: toSessionInfoView(session, undefined, assignments.get(session.sessionId)),
             childSessions: (group.childrenByParent.get(session.sessionId) ?? []).map(toSessionTreeChildView),
         })),
         hasMoreSessions: group.hasMoreSessions,
         ...(group.nextSessionCursor ? { nextSessionCursor: group.nextSessionCursor } : {}),
     };
 }
-function toProjectSessionPage(page) {
+function toProjectSessionPage(page, assignments) {
     return page.sessions.map((session) => ({
-        session: toSessionInfoView(session),
+        session: toSessionInfoView(session, undefined, assignments.get(session.sessionId)),
         childSessions: (page.childrenByParent.get(session.sessionId) ?? []).map(toSessionTreeChildView),
     }));
+}
+function projectEventIdentity(project) {
+    return {
+        projectId: project.projectId,
+        ...(project.workspaceDir ? { workspaceDir: project.workspaceDir } : {}),
+    };
+}
+function projectUpdateFields(req) {
+    if (req.archived !== undefined) {
+        throw new AppError(400, 'UNSUPPORTED_PROJECT_UPDATE', 'Only project name, icon, folder and bound Mini App updates are supported');
+    }
+    const fields = {
+        ...(typeof req.displayName === 'string' ? { displayName: req.displayName } : {}),
+        ...(typeof req.extraDataJson === 'string' ? { extraDataJson: req.extraDataJson } : {}),
+        ...(Array.isArray(req.workspaceRoots) ? { workspaceRoots: req.workspaceRoots } : {}),
+    };
+    if (Object.keys(fields).length === 0) {
+        throw new AppError(400, 'PROJECT_UPDATE_REQUIRED', 'Project name, icon, folders or bound Mini App are required');
+    }
+    return fields;
+}
+/** The Service refuses any other patch before this runs, so the keys are committed ones. */
+function metadataPatchKeys(extraDataJson) {
+    return new Set(Object.keys(JSON.parse(extraDataJson)));
 }
 function mutationResponse(project) {
     return { success: true, project: toProjectDetail(project, project.sessionCount) };
 }
+const PROJECT_FAILURE_MAPPINGS = {
+    'invalid-project-icon': { status: 400, key: 'INVALID_PROJECT_ICON' },
+    'invalid-project-miniapp': { status: 400, key: 'INVALID_PROJECT_MINIAPP' },
+    'invalid-project-name': { status: 400, key: 'INVALID_PROJECT_NAME' },
+    'default-project-name': { status: 400, key: 'DEFAULT_PROJECT_NAME_IMMUTABLE' },
+    'default-project-miniapp': { status: 400, key: 'DEFAULT_PROJECT_MINIAPP_FORBIDDEN' },
+    'default-project-hidden': { status: 400, key: 'DEFAULT_PROJECT_HIDE_FORBIDDEN' },
+    'invalid-project-id': { status: 400, key: 'INVALID_PROJECT_ID' },
+    'project-required': { status: 400, key: 'PROJECT_REQUIRED' },
+    'invalid-workspace-dir': { status: 400, key: 'INVALID_WORKSPACE_DIR' },
+    'invalid-workspace-roots': { status: 400, key: 'INVALID_WORKSPACE_ROOTS' },
+    'forbidden-workspace-root': { status: 400, key: 'FORBIDDEN_WORKSPACE_ROOT' },
+    'overlapping-workspace-roots': { status: 400, key: 'OVERLAPPING_WORKSPACE_ROOTS' },
+    'project-conflict': { status: 409, key: 'PROJECT_CONFLICT' },
+    'project-not-found': { status: 404, key: 'PROJECT_NOT_FOUND' },
+    'duplicate-project': { status: 400, key: 'DUPLICATE_PROJECT' },
+    'invalid-project-move': { status: 400, key: 'INVALID_PROJECT_MOVE' },
+    'invalid-project-row': { status: 500, key: 'INVALID_PROJECT_ROW' },
+    'session-cursor-missing': { status: 500, key: 'PROJECT_SESSION_CURSOR_MISSING' },
+};
 function projectFailureMapping(reason) {
-    switch (reason) {
-        case 'invalid-project-id':
-            return { status: 400, key: 'INVALID_PROJECT_ID' };
-        case 'project-required':
-            return { status: 400, key: 'PROJECT_REQUIRED' };
-        case 'invalid-workspace-dir':
-            return { status: 400, key: 'INVALID_WORKSPACE_DIR' };
-        case 'project-not-found':
-            return { status: 404, key: 'PROJECT_NOT_FOUND' };
-        case 'duplicate-project':
-            return { status: 400, key: 'DUPLICATE_PROJECT' };
-        case 'invalid-project-row':
-            return { status: 500, key: 'INVALID_PROJECT_ROW' };
-        case 'session-cursor-missing':
-            return { status: 500, key: 'PROJECT_SESSION_CURSOR_MISSING' };
-    }
+    return PROJECT_FAILURE_MAPPINGS[reason];
 }
 //# sourceMappingURL=project-application.js.map

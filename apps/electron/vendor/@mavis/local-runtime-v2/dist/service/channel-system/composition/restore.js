@@ -1,3 +1,10 @@
+import { migrateLegacyImCredentialsOnStartup } from '../migration/legacy-im-migration-startup.js';
+import { repairPrimaryFamilySessionModels, } from '../migration/primary-family/primary-agent-session-model-repair.js';
+import { migrateRootlessChannelState } from '../migration/rootless-startup-migration.js';
+import { isUsableFeishuBinding } from '../transport/feishu/feishu-adapter-utils.js';
+import { migrateLegacyImConnectionState, } from './legacy-connection-migration.js';
+import { isUsableTelegramBinding, } from '../transport/telegram/telegram-store.js';
+import { isUsableWeChatBinding } from '../transport/wechat/wechat-store.js';
 import { imLogger as logger } from '@mavis/shared/local-runtime-logging/im-logger';
 import { assertSingleEnabledRecordPerFamily, } from '../binding/family-gate.js';
 import { loadPlatformRecords, restoreFeishuBindings, restoreTelegramBindings, restoreWeChatBindings, } from './restore-platforms.js';
@@ -58,17 +65,21 @@ export async function restoreInboundLoops(input) {
             startFeishuWs: input.startFeishuWs,
             getOrCreateFeishuAdapter: input.getOrCreateFeishuAdapter,
             policy,
+            ownerStore: input.ownerStore,
         }),
         restoreWeChatBindings({
             loaded: wechatRecords,
             getOrCreateWeChatAdapter: input.getOrCreateWeChatAdapter,
             policy,
+            ownerStore: input.ownerStore,
         }),
         restoreTelegramBindings({
             loaded: telegramRecords,
             registerTelegramClient: input.registerTelegramClient,
             getOrCreateTelegramAdapter: input.getOrCreateTelegramAdapter,
             policy,
+            ownerStore: input.ownerStore,
+            telegramStore: input.telegramStore,
         }),
     ]);
     const failure = settled.find((result) => result.status === 'rejected');
@@ -98,5 +109,135 @@ export async function restoreInboundLoops(input) {
     catch (err) {
         logger.warn({ err }, 'Channel access-control seeding failed');
     }
+}
+/** Ordered §5.3 pre-restore steps for one startup pass. */
+export async function runChannelStartupSteps(scope) {
+    const { input, channelApis, channelBridgeInfra } = scope;
+    if (input.runLegacyImCredentialMigration) {
+        logChannelStartupStage('legacy_credential_migration');
+        await input.runLegacyImCredentialMigration(() => migrateLegacyImCredentialsOnStartup({
+            dataDir: input.dataDir,
+            nowMs: input.nowMs,
+            agentName: input.agentName,
+            feishuStore: channelApis.feishuStore,
+            telegramStore: channelApis.telegramStore,
+            wechatStore: channelApis.wechatStore,
+            bindingStore: channelBridgeInfra.bindingStore,
+            getSessionById: input.getSessionById,
+        }));
+    }
+    if (scope.isStopped())
+        return;
+    if (input.rootlessV2)
+        await migrateRootlessChannelStartup(scope);
+    if (scope.isStopped())
+        return;
+    logChannelStartupStage('primary_family_convergence');
+    scope.installPrimaryFamilyHooks();
+    await runPrimaryFamilyConvergence(scope);
+    if (scope.isStopped())
+        return;
+    logChannelStartupStage('restore_inbound_loops');
+    const results = await Promise.allSettled([
+        channelApis.restartInboundLoops(),
+        scope.qqConnection?.restore(),
+    ]);
+    const failure = results.find((result) => result.status === 'rejected');
+    if (failure)
+        throw failure.reason;
+}
+async function migrateRootlessChannelStartup(scope) {
+    const { input, channelApis, channelBridgeInfra } = scope;
+    if (!input.rootlessV2)
+        return;
+    logChannelStartupStage('rootless_state_migration');
+    await migrateRootlessChannelState({
+        dataDir: input.dataDir(),
+        defaultAgentName: input.agentName,
+        nowMs: input.nowMs,
+        bindingStore: channelBridgeInfra.bindingStore,
+        getSessionById: input.getSessionById,
+        rootless: input.rootlessV2,
+        ...(input.resolveAgentReadScope
+            ? { resolveAgentReadScope: input.resolveAgentReadScope }
+            : {}),
+    });
+    if (scope.isStopped())
+        return;
+    logChannelStartupStage('legacy_connection_migration');
+    await migrateLegacyImConnectionState({
+        dataDir: input.dataDir(),
+        bindingStore: channelBridgeInfra.bindingStore,
+        imConnectionStore: channelBridgeInfra.imConnectionStore,
+        rootless: input.rootlessV2,
+        getSessionById: input.getSessionById,
+        isUsableWeChatRoute: async (route) => {
+            const legacyAgentName = route.clientName.startsWith('wechat:')
+                ? route.clientName.slice('wechat:'.length).trim()
+                : '';
+            return isUsableWeChatBinding(await channelApis.wechatStore.get(legacyAgentName || route.agentName));
+        },
+        // F4: the per-agent credential stores are the single source of
+        // truth for which bot is active on a channel. Same-profile
+        // client conflicts in the legacy rows are arbitrated against
+        // this fact instead of skipping the whole group.
+        resolveActiveClient: (query) => resolveActiveChannelClient(channelApis, query),
+        ...(input.resolveAgentReadScope
+            ? { resolveAgentReadScope: input.resolveAgentReadScope }
+            : {}),
+        ...(input.legacyImCredentialAgent
+            ? { legacyImCredentialAgent: input.legacyImCredentialAgent }
+            : {}),
+    });
+}
+/**
+ * One fixed INFO per §5.3 step, so an uncoded startup rejection can be placed
+ * after the last stage entered. Observation only: no ordering or error effect.
+ */
+function logChannelStartupStage(stage) {
+    logger.info({ stage }, 'IM startup stage entered');
+}
+/**
+ * Plan §5.5: startup reconcile converges persisted ownership only. Root /
+ * model validation must complete before the sole restore starts live
+ * inbound; concurrent family binds stay gated through those checks.
+ */
+async function runPrimaryFamilyConvergence(scope) {
+    const { input, primaryFamilyReconciler, primaryRootReconciler } = scope;
+    if (!primaryFamilyReconciler)
+        return;
+    scope.setSuppressPrimaryFamilyTransportStart(true);
+    try {
+        await primaryFamilyReconciler.reconcileAll();
+        if (scope.isStopped())
+            return;
+        if (input.conversation && !input.rootlessV2) {
+            if (!primaryRootReconciler || !input.primaryFamilySessionModels || !input.configGetter) {
+                throw new Error('PRIMARY_AGENT_STARTUP_PORT_UNWIRED');
+            }
+            const { scopedSessionIds } = await primaryRootReconciler.reconcile();
+            if (scope.isStopped())
+                return;
+            await repairPrimaryFamilySessionModels({ config: input.configGetter, sessions: input.primaryFamilySessionModels }, scopedSessionIds);
+        }
+    }
+    finally {
+        scope.setSuppressPrimaryFamilyTransportStart(scope.isStopped());
+    }
+}
+/** F4 arbiter: which clientId currently owns this agent's channel profile. */
+async function resolveActiveChannelClient(channelApis, query) {
+    if (query.channel === 'qq')
+        return undefined;
+    if (query.channel === 'telegram') {
+        const record = await channelApis.telegramStore.get(query.agentName);
+        return isUsableTelegramBinding(record) ? record.clientId : undefined;
+    }
+    if (query.channel === 'wechat') {
+        const record = await channelApis.wechatStore.get(query.agentName);
+        return isUsableWeChatBinding(record) ? record.clientId : undefined;
+    }
+    const record = await channelApis.feishuStore.get(query.agentName);
+    return isUsableFeishuBinding(record) ? record.clientId : undefined;
 }
 //# sourceMappingURL=restore.js.map

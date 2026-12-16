@@ -1,7 +1,7 @@
 import { calculateCost } from "../models.js";
 import { withProviderEventObserver } from "../utils/provider-error.js";
 import { shortHash } from "../utils/hash.js";
-import { parseStreamingJson } from "../utils/json-parse.js";
+import { parseStreamingJson, parseStreamingJsonChunk } from "../utils/json-parse.js";
 import { sanitizeSurrogates } from "../utils/sanitize-unicode.js";
 import { transformMessages } from "./transform-messages.js";
 // =============================================================================
@@ -338,7 +338,7 @@ export async function processResponsesStream(openaiStream, output, stream, model
             if (!slot)
                 continue;
             slot.block.partialJson += event.delta;
-            slot.block.arguments = parseStreamingJson(slot.block.partialJson);
+            slot.block.arguments = parseStreamingJsonChunk(slot.block.partialJson, slot.block.arguments);
             stream.push({
                 type: "toolcall_delta",
                 contentIndex: slot.contentIndex,

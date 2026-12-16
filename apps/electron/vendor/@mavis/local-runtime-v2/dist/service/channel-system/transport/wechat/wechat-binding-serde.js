@@ -63,12 +63,19 @@ export function serializeWeChatBinding(record) {
  * healthy in the UI. `status===null` (monitor not yet reported this boot) is
  * treated as optimistic — keep the disk `connected` to avoid a false alarm
  * during the restoreInboundLoops startup race. Mutates `serialized` in place.
+ *
+ * `transport` is the held receive-channel verdict (`channel-transport-status.ts`).
+ * The monitor's own status is cleared as soon as its loop is released —
+ * an expired session stops the loop within ~0.3 s — which read as `null`,
+ * i.e. "connected", for good. An `error` verdict with no loop running is a
+ * dead receiver however it died, so it gets the same offline answer.
  */
-export function applyMonitorHealthOverlay(serialized, record, health) {
+export function applyMonitorHealthOverlay(serialized, record, health, transport) {
     if (!record.connected)
         return;
     const liveStatus = health?.status ?? null;
-    if (liveStatus === 'session_expired' || liveStatus === 'stopped') {
+    const receiverDead = transport?.status === 'error' && health?.running !== true;
+    if (receiverDead || liveStatus === 'session_expired' || liveStatus === 'stopped') {
         serialized.connected = false;
         serialized.error = 'WeChat receiver offline — reopen WeChat to reconnect';
         serialized.authStatus = 'expired';
@@ -93,6 +100,9 @@ export function normalizeWeChatBinding(fallbackClientId, value) {
         agentName,
         botToken,
         ...readOptionalWeChatStrings(value),
+        ...(readRegistrationCreator(value.registrationCreator)
+            ? { registrationCreator: readRegistrationCreator(value.registrationCreator) }
+            : {}),
         ...readPersistedWeChatLiveness(value, mode, pending),
         mode,
         createdAt: readNumber(value.createdAt) ?? Date.now(),
@@ -123,5 +133,15 @@ function readPersistedWeChatLiveness(value, mode, pending) {
     if (mode === 'mock' || pending)
         return { connected: false, enabled: false };
     return { connected: value.connected !== false, enabled: value.enabled !== false };
+}
+function readRegistrationCreator(value) {
+    if (!isRecord(value) || value.source !== 'qr-login')
+        return undefined;
+    const userId = readFirstString(value, ['userId']);
+    const botId = readFirstString(value, ['botId']);
+    const bindingId = readFirstString(value, ['bindingId']);
+    return userId && botId && bindingId
+        ? { source: 'qr-login', userId, botId, bindingId }
+        : undefined;
 }
 //# sourceMappingURL=wechat-binding-serde.js.map

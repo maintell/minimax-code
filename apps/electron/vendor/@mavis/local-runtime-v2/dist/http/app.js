@@ -1,3 +1,4 @@
+import { withMiniAppLaunchpadRequestParseErrorPolicy } from './routing/miniapp-launchpad-request-policy.js';
 import { Hono } from 'hono';
 import { createControllers } from './controllers/create.js';
 import { requestContextMiddleware } from './middleware/request-context.mw.js';
@@ -8,12 +9,27 @@ import { filterBindings, migratedMethodsForHost, } from './routing/allowlist.js'
 import { makeBindings } from './routing/bindings.gen.js';
 import { withMcpRequestParseErrorPolicy } from './routing/mcp-request-policy.js';
 import { withModelProviderResponsePolicy } from './routing/model-provider-response-policy.js';
+import { withPluginExtensionRequestParseErrorPolicy } from './routing/plugin-extension-request-policy.js';
+import { withPreferenceRequestParseErrorPolicy } from './routing/preference-request-policy.js';
 import { mountProviderAuthRoutes } from './routing/provider-auth.js';
 import { abortAllComputerUse, snapshotComputerUseState, } from '../service/computer-use/index.js';
 import { mountWorkspaceHtmlPreviewRoutes } from './routing/workspace-html-preview.js';
 import { mountBrowserTurnContextRoutes } from './routing/browser-turn-context.js';
+import { mountQuotaAutoResumeWakeRoute, } from './routing/quota-auto-resume-wake.js';
+import { mountStorageSmartCleanupRoutes } from './routing/storage-smart-cleanup.js';
 import { mountChannelCompatRoutes } from './routing/channel-compat.js';
+import { mountSidebarSectionsRoutes } from './routing/sidebar-sections.js';
+import { mountCompactionModelRoutes, } from './routing/compaction-model.js';
+import { mountBunnyMemoryDebugRoutes } from './routing/bunny-memory-debug.js';
+import { mountBunnyDebugRoutes } from './routing/bunny-debug.js';
+import { mountBunnyVariantRoutes } from './routing/bunny-variant.js';
+import { mountBunnyShadowRoutes } from './routing/bunny-shadow.js';
+import { mountBunnyFirstStepRoutes } from './routing/bunny-first-step.js';
+import { canvasFailureDetails } from '@mavis/shared/canvas-agent';
+import { isRemoteControlRequest } from '../infra/transport/remote-control-request.js';
 export { createV2AgentRuntimeManagementPort } from './controllers/agent-runtime-port.js';
+export { createLocalRuntimeHost } from './host/initialize.js';
+export { cleanupFailedV1Startup, createV1RuntimeCompatibility, withAgentStorageScope, } from './host/composition.js';
 const CRON_UNAVAILABLE_ERROR = {
     code: 'CRON_UNAVAILABLE',
     message: 'Cron is not available on this runtime host',
@@ -52,7 +68,7 @@ export function createLocalRuntimeV2FrontDoor(deps) {
 }
 function createFrontDoorAppDeps(deps, controllers, ownerCapabilities) {
     return {
-        bindings: filterBindings(withModelProviderResponsePolicy(withMcpRequestParseErrorPolicy(makeBindings(controllers))), migratedMethodsForHost(ownerCapabilities)),
+        bindings: filterBindings(withPluginExtensionRequestParseErrorPolicy(withPreferenceRequestParseErrorPolicy(withModelProviderResponsePolicy(withMcpRequestParseErrorPolicy(withMiniAppLaunchpadRequestParseErrorPolicy(makeBindings(controllers)))))), migratedMethodsForHost(ownerCapabilities)),
         logger: deps.logger,
         metrics: deps.metrics,
         forceLegacy: () => false,
@@ -60,14 +76,35 @@ function createFrontDoorAppDeps(deps, controllers, ownerCapabilities) {
         rejectLegacyCronWrites: ownerCapabilities.cron === true,
         workspaceHtmlPreview: deps.services?.workspace?.htmlPreview,
         browserUse: deps.services?.browserUse,
-        ...(deps.services?.modelSystem?.oauth ? { codexOAuth: deps.services.modelSystem.oauth } : {}),
-        ...(deps.services?.agentFavorites ? { agentFavorites: deps.services.agentFavorites } : {}),
+        bunnyMemory: deps.services?.bunnyMemory,
+        bunnyDebug: deps.services?.bunnyDebug,
+        bunnyVariant: deps.services?.bunnyVariant,
+        bunnyShadow: deps.services?.bunnyShadow,
+        bunnyFirstStep: deps.services?.bunnyFirstStep,
+        bunnyShadowGate: deps.services?.bunnyShadowGate,
+        storageSmartCleanup: deps.services?.storageSmartCleanup,
+        ...optionalFrontDoorAppDeps(deps),
+    };
+}
+/** The optional surfaces a composed front door carries only when its owner has them. */
+function optionalFrontDoorAppDeps(deps) {
+    return {
+        ...optionalServiceAppDeps(deps.services),
         ...(deps.onLegacyFallback ? { onLegacyFallback: deps.onLegacyFallback } : {}),
         ...(deps.computerUseClient ? { computerUseClient: deps.computerUseClient } : {}),
         ...(deps.computerUsePreferences ? { computerUsePreferences: deps.computerUsePreferences } : {}),
-        ...(deps.services?.channelSystem
-            ? { channelLegacyHttp: deps.services.channelSystem.legacyHttp }
-            : {}),
+    };
+}
+/** The optional surfaces that come from the assembled service set. */
+function optionalServiceAppDeps(services) {
+    return {
+        ...(services?.modelSystem?.oauth ? { codexOAuth: services.modelSystem.oauth } : {}),
+        ...(services?.agentFavorites ? { agentFavorites: services.agentFavorites } : {}),
+        ...(services?.sidebarTools ? { sidebarTools: services.sidebarTools } : {}),
+        ...(services?.compactionModel ? { compactionModel: services.compactionModel } : {}),
+        ...(services?.uiRequestBroker ? { uiRequests: services.uiRequestBroker } : {}),
+        ...(services?.quotaAutoResume ? { quotaAutoResume: services.quotaAutoResume } : {}),
+        ...(services?.channelSystem ? { channelLegacyHttp: services.channelSystem.legacyHttp } : {}),
     };
 }
 /** Projects the assembled service surface into explicit HTTP owner capabilities. */
@@ -85,13 +122,20 @@ export function ownerCapabilitiesForServices(services) {
         plugin: Boolean(services),
         session: Boolean(services?.applications || services?.conversation || services?.cronDelivery),
         workspaceGit: Boolean(services?.workspace?.git),
+        workspaceFile: Boolean(services?.workspace?.file),
+        workspaceLocalActions: Boolean(services?.workspace?.localActions),
+        interaction: Boolean(services?.application?.questionnaires && services.application.permissions),
         workspaceIndexing: Boolean(services?.workspace?.indexing),
         modelProvider: Boolean(services?.modelSystem && services.modelProviderApplication),
+        modelAccess: Boolean(services?.modelAccessApplication),
         sessionApplications: Boolean(services?.applications),
         // Mount the Inspector only where it was actually composed; other hosts keep
         // falling through to the v1 fail-closed stubs.
         llmContextInspector: Boolean(services?.llmContextInspector),
+        systemPromptOverride: Boolean(services?.systemPromptOverride),
         preference: Boolean(services?.composerSendBehavior),
+        agentShell: Boolean(services?.agentShell),
+        mergeRequest: Boolean(services?.mergeRequest),
         sandbox: Boolean(services?.sandbox),
         globalInstructions: Boolean(services?.globalInstructions),
         // Channel routes mount only where the channel owner is really assembled
@@ -101,6 +145,18 @@ export function ownerCapabilitiesForServices(services) {
         // Memory V2 管理面只在 memory.v2 分支装配出 application 时接管；
         // 其余宿主回落 v1 的 memory-v2-disabled 降级实现。
         memoryV2: Boolean(services?.memoryV2),
+        goal: Boolean(services?.goal),
+        share: Boolean(services?.share),
+        bunny: [
+            services?.bunny,
+            services?.assignments,
+            services?.workingState,
+            services?.bunnyTrace,
+            services?.bunnyTaskTelemetry,
+            services?.bunnyMessageReactions,
+            services?.bunnyReadStates,
+        ].some(Boolean),
+        sessionActivity: Boolean(services?.sessionActivity),
     };
 }
 function inferOwnerCapabilities(services) {
@@ -133,9 +189,16 @@ function buildApp(deps) {
         mountProviderAuthRoutes(app, deps.codexOAuth);
     mountWorkspaceHtmlPreviewRoutes(app, deps.workspaceHtmlPreview);
     mountBrowserTurnContextRoutes(app, deps.browserUse);
+    mountBunnyMemoryDebugRoutes(app, deps.bunnyMemory);
+    mountBunnyDebugRoutes(app, deps.bunnyDebug);
+    mountBunnyVariantRoutes(app, deps.bunnyVariant);
+    mountBunnyFirstStepRoutes(app, deps.bunnyFirstStep, deps.bunnyShadowGate);
+    mountBunnyShadowRoutes(app, deps.bunnyShadow, deps.bunnyShadowGate);
     if (deps.computerUseClient) {
         mountComputerUseRoutes(app, deps.computerUseClient);
     }
+    mountQuotaAutoResumeWakeRoute(app, deps.quotaAutoResume);
+    mountStorageSmartCleanupRoutes(app, deps.storageSmartCleanup);
     app.get('/mavis/api/preferences/starred-agents', async (c) => {
         if (!deps.agentFavorites) {
             return c.json({
@@ -159,6 +222,42 @@ function buildApp(deps) {
             ? body.agents.filter((value) => typeof value === 'string')
             : [];
         return c.json({ agents: await deps.agentFavorites.put(agents) });
+    });
+    mountSidebarSectionsRoutes(app, {
+        ...(deps.sidebarTools ? { sections: deps.sidebarTools.sections } : {}),
+    });
+    mountCompactionModelRoutes(app, {
+        ...(deps.compactionModel ? { compactionModel: deps.compactionModel } : {}),
+    });
+    // The UI's reply to one `ui.request`. Hand-written like the starred-agents
+    // routes above: it is a renderer callback, not a DesktopService method, so
+    // it stays out of the IDL. Only the first reply settles the request.
+    app.post('/mavis/api/ui-requests/:requestId/reply', async (c) => {
+        if (!deps.uiRequests) {
+            return c.json({
+                code: 503,
+                key: 'UI_REQUESTS_UNAVAILABLE',
+                message: 'UI requests are unavailable on this runtime host',
+            }, 503);
+        }
+        // Only this machine's own window may answer: the request asks the local UI
+        // to do something, and its result goes straight back into an Agent tool
+        // result. A Remote Control caller that learned a requestId must not be able
+        // to settle it first and decide what the tool reports.
+        if (isRemoteControlRequest(c.req.raw.headers)) {
+            return c.json({
+                code: 403,
+                key: 'UI_REQUEST_REPLY_FORBIDDEN',
+                message: 'A ui.request can only be answered by the local desktop window',
+            }, 403);
+        }
+        const requestId = c.req.param('requestId');
+        const body = await readJsonObject(c.req.raw);
+        const acceptance = deps.uiRequests.reply(requestId, toUiRequestReply(body));
+        if (acceptance === 'unknown') {
+            return c.json({ accepted: false, reason: 'unknown' }, 404);
+        }
+        return c.json({ accepted: acceptance === 'accepted', reason: acceptance });
     });
     app.all('/mavis/api/preferences/*', (c) => {
         const method = c.req.method.toUpperCase();
@@ -208,12 +307,58 @@ function mountComputerUseRoutes(app, client) {
             ...snapshotComputerUseState(),
         });
     });
+    // Read-only host permission status for remote (SSH) Desktop clients. The
+    // user grants permissions on the host itself; this route never prompts.
+    app.get('/mavis/api/computer-use/status', async (c) => {
+        if (!client.getStatus)
+            return c.json({ ok: true, supported: false });
+        try {
+            const status = await client.getStatus();
+            return c.json({
+                ok: true,
+                supported: status.supported,
+                ready: status.ready,
+                granted: status.granted,
+                accessibility: status.accessibility,
+                screenRecording: status.screenRecording,
+                ...(status.code ? { code: status.code } : {}),
+                ...(status.message ? { message: status.message } : {}),
+            });
+        }
+        catch (error) {
+            return c.json({
+                ok: false,
+                error: 'computer_use_status_unavailable',
+                message: error instanceof Error ? error.message : String(error),
+            }, 503);
+        }
+    });
     app.put('/mavis/api/computer-use/enabled', (c) => c.json({ ok: false, error: 'computer_use_managed_by_plugin' }, 410));
     app.post('/mavis/api/computer-use/abort', (c) => {
         const aborted = abortAllComputerUse();
         client.release?.();
         return c.json({ ok: true, aborted });
     });
+}
+/**
+ * The UI's reply body. A failure keeps the code the UI reported so the tool
+ * can tell `SESSION_NOT_ACTIVE` from a generic execution failure; an
+ * unrecognized code is normalized by the broker.
+ */
+function toUiRequestReply(body) {
+    if (body.ok === true) {
+        const data = body.data;
+        return {
+            ok: true,
+            ...(data && typeof data === 'object' ? { data: data } : {}),
+        };
+    }
+    return {
+        ok: false,
+        code: typeof body.code === 'string' ? body.code : 'UI_REQUEST_FAILED',
+        ...(body.canvasError ? { canvasError: canvasFailureDetails(body.canvasError) } : {}),
+        ...(typeof body.message === 'string' ? { message: body.message } : {}),
+    };
 }
 async function readJsonObject(request) {
     try {

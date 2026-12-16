@@ -32,7 +32,7 @@ var __runInitializers = (this && this.__runInitializers) || function (thisArg, i
     }
     return useValue ? value : void 0;
 };
-import { bindTool } from '@mavis/agent-core/tools';
+import { bindTool, markToolRejection, } from '@mavis/agent-core/tools';
 import { LocalTaskToolDef } from './builtin-defs.js';
 import { formatLocalTaskParentReport } from './task-verification.js';
 import { withPluginHookCompatibleToolResponse } from '../plugin-hooks/vendor-tool-response.js';
@@ -54,7 +54,7 @@ let LocalTaskTool = (() => {
         constructor(adapter) {
             this.adapter = adapter;
         }
-        async execute(ctx, input, signal) {
+        async execute(ctx, input, signal, onUpdate) {
             if (signal?.aborted)
                 throw new Error('Operation aborted');
             if (input.run_in_background === true && ctx.canConsumeBackgroundTaskOutput !== true) {
@@ -79,12 +79,13 @@ let LocalTaskTool = (() => {
                 if (started.status !== 'started' || !started.taskId) {
                     const errorMessage = started.errorMessage ?? 'Local background task failed to start';
                     const text = `<task_error${taskIdAttribute(started.taskId)}${sessionIdAttribute(started.subSessionId)}${errorCodeAttribute(started.errorCode)}>${errorMessage}</task_error>`;
-                    return {
+                    const failedStart = {
                         tool_name: LocalTaskToolDef.name,
                         text,
                         content: [{ type: 'text', text }],
                         details: {
                             agent_name: input.agent_name,
+                            ...(started.agentDisplayName ? { agent_display_name: started.agentDisplayName } : {}),
                             status: started.status,
                             ...(started.taskId ? { task_id: started.taskId } : {}),
                             ...(started.subSessionId ? { sub_session_id: started.subSessionId } : {}),
@@ -93,18 +94,28 @@ let LocalTaskTool = (() => {
                         },
                         isError: true,
                     };
+                    return started.errorCode === 'SUBAGENT_CONCURRENCY_LIMIT'
+                        ? markToolRejection(failedStart, 'business')
+                        : failedStart;
                 }
-                const text = `<task_background task_id="${escapeXmlAttribute(started.taskId)}"${sessionIdAttribute(started.subSessionId)}>\nStarted background task ${started.taskId}. The owning conversation will automatically resume when it finishes; use task_query/task_output to inspect it early and task_stop to cancel it.\n</task_background>`;
+                const text = `<task_background task_id="${escapeXmlAttribute(started.taskId)}"${sessionIdAttribute(started.subSessionId)}${concurrencyAttributes(started.concurrency)}>\nStarted background task ${started.taskId}. The owning conversation will automatically resume when it finishes; use task_query/task_output to inspect it early and task_stop to cancel it.\n</task_background>`;
                 const result = {
                     tool_name: LocalTaskToolDef.name,
                     text,
                     content: [{ type: 'text', text }],
                     details: {
                         agent_name: input.agent_name,
+                        ...(started.agentDisplayName ? { agent_display_name: started.agentDisplayName } : {}),
                         status: 'started',
                         task_id: started.taskId,
                         ...(started.subSessionId ? { sub_session_id: started.subSessionId } : {}),
                         ...(started.subTurnId ? { sub_turn_id: started.subTurnId } : {}),
+                        ...(started.concurrency
+                            ? {
+                                active_child_tasks: started.concurrency.active,
+                                child_task_limit: started.concurrency.limit,
+                            }
+                            : {}),
                     },
                 };
                 return started.subSessionId
@@ -116,19 +127,31 @@ let LocalTaskTool = (() => {
                     })
                     : result;
             }
-            const run = await this.adapter.runForeground(ctx, input, signal);
+            const run = await this.adapter.runForeground(ctx, input, signal, (child) => {
+                onUpdate?.({
+                    content: [{ type: 'text', text: `Started task for ${input.agent_name}.` }],
+                    details: {
+                        agent_name: input.agent_name,
+                        ...(child.agentDisplayName ? { agent_display_name: child.agentDisplayName } : {}),
+                        status: 'started',
+                        sub_session_id: child.subSessionId,
+                        sub_turn_id: child.subTurnId,
+                    },
+                });
+            });
             if (run.status !== 'succeeded') {
                 const errorMessage = run.errorMessage ?? 'Agent task failed';
                 const text = `<task_error${taskIdAttribute(run.taskId)}${sessionIdAttribute(run.subSessionId)}${errorCodeAttribute(run.errorCode)}>\n${formatLocalTaskParentReport({
                     ...run,
                     errorMessage,
                 })}\n</task_error>`;
-                return {
+                const failedRun = {
                     tool_name: LocalTaskToolDef.name,
                     text,
                     content: [{ type: 'text', text }],
                     details: {
                         agent_name: input.agent_name,
+                        ...(run.agentDisplayName ? { agent_display_name: run.agentDisplayName } : {}),
                         status: run.status,
                         ...(run.taskId ? { task_id: run.taskId } : {}),
                         ...(run.subSessionId ? { sub_session_id: run.subSessionId } : {}),
@@ -140,9 +163,13 @@ let LocalTaskTool = (() => {
                         ...(run.verification ? { verification: run.verification } : {}),
                         error_message: errorMessage,
                         ...(run.errorCode ? { error_code: run.errorCode } : {}),
+                        ...savedPtcScriptDetails(run),
                     },
                     isError: true,
                 };
+                return run.errorCode === 'SUBAGENT_CONCURRENCY_LIMIT'
+                    ? markToolRejection(failedRun, 'business')
+                    : failedRun;
             }
             const text = `<task_result${taskIdAttribute(run.taskId)}${sessionIdAttribute(run.subSessionId)}>\n${formatLocalTaskParentReport(run)}\n</task_result>`;
             const result = {
@@ -151,6 +178,7 @@ let LocalTaskTool = (() => {
                 content: [{ type: 'text', text }],
                 details: {
                     agent_name: input.agent_name,
+                    ...(run.agentDisplayName ? { agent_display_name: run.agentDisplayName } : {}),
                     status: 'succeeded',
                     ...(run.taskId ? { task_id: run.taskId } : {}),
                     ...(run.subSessionId ? { sub_session_id: run.subSessionId } : {}),
@@ -160,6 +188,7 @@ let LocalTaskTool = (() => {
                     ...(run.resolvedAgentName ? { resolved_agent_name: run.resolvedAgentName } : {}),
                     ...(run.finalText !== undefined ? { final_text: run.finalText } : {}),
                     ...(run.verification ? { verification: run.verification } : {}),
+                    ...savedPtcScriptDetails(run),
                 },
             };
             return run.subSessionId
@@ -175,6 +204,20 @@ let LocalTaskTool = (() => {
 })();
 export { LocalTaskTool };
 /**
+ * The scripts the child saved, for the parent Turn's save metric. A failed or
+ * aborted run carries them too: the files are already on disk.
+ */
+function savedPtcScriptDetails(run) {
+    return run.savedPtcScripts?.length
+        ? {
+            saved_ptc_scripts: run.savedPtcScripts.map((script) => ({
+                path: script.path,
+                scope: script.scope,
+            })),
+        }
+        : {};
+}
+/**
  * The first receipt carries both handles: `task_id` drives task_query /
  * task_output / task_stop, `session_id` drives session send.
  */
@@ -183,6 +226,11 @@ function taskIdAttribute(taskId) {
 }
 function sessionIdAttribute(sessionId) {
     return sessionId ? ` session_id="${escapeXmlAttribute(sessionId)}"` : '';
+}
+function concurrencyAttributes(concurrency) {
+    return concurrency
+        ? ` active_child_tasks="${String(concurrency.active)}" child_task_limit="${String(concurrency.limit)}"`
+        : '';
 }
 function errorCodeAttribute(errorCode) {
     return errorCode ? ` code="${escapeXmlAttribute(errorCode)}"` : '';

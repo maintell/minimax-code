@@ -16,7 +16,6 @@ import { ProtocolErrorCode } from '@mavis/protocol';
 import { applyRespDataTransform } from './resp-data.js';
 import { sanitizeToolCallForDisplay } from './display-sanitize.js';
 import { MsgType, Role, RespDataType, ToolCallStatus, } from '../protocol/agent-message.js';
-/** Wrap a `RespData` envelope in a `stream.resp` runtime event. */
 export function buildStreamRespEvent(input) {
     return {
         schema: RUNTIME_EVENT_SCHEMA,
@@ -71,7 +70,6 @@ function buildCompletedRespData(input) {
     };
     return { type: RespDataType.AgentMessage, agent_message: msg };
 }
-// ─── Tool-call status mapping ───────────────────────────────────────────
 /**
  * Map pi tool-execution lifecycle to the legacy `ToolCallStatus`
  * tri-state. `started` → 1, `completed` → 2, `failed` → 3.
@@ -109,6 +107,9 @@ export function toolCallFromRuntime(tc) {
     return {
         tool_name: displayTc.tool_name,
         tool_call_id: displayTc.tool_call_id,
+        ...(displayTc.parent_tool_call_id
+            ? { parent_tool_call_id: displayTc.parent_tool_call_id }
+            : {}),
         tool_call_status: toLegacyToolCallStatus(displayTc.status),
         ...(displayTc.args !== undefined ? { tool_call_args: JSON.stringify(displayTc.args) } : {}),
         ...(displayTc.args_text_delta !== undefined
@@ -203,7 +204,6 @@ export function extractDeltaUpdate(raw) {
     }
     return undefined;
 }
-// ─── pi AgentMessage extraction ─────────────────────────────────────────
 /**
  * Pull the visible text concatenation out of a pi assistant `AgentMessage`.
  * pi stores content as an array of `{ type: 'text' | 'thinking' | 'toolCall' }`
@@ -246,7 +246,6 @@ export function extractAssistantThinking(message) {
     })
         .join('');
 }
-/** Extract `RuntimeToolCall[]` from a pi assistant message's content blocks. */
 export function extractAssistantToolCalls(message) {
     if (!message || typeof message !== 'object')
         return [];
@@ -276,14 +275,12 @@ export function extractAssistantToolCalls(message) {
         ];
     });
 }
-/** True when a pi assistant message reports `stopReason === 'error'`. */
 export function isAssistantError(message) {
     if (!message || typeof message !== 'object')
         return false;
     const m = message;
     return m.role === 'assistant' && m.stopReason === 'error';
 }
-/** Extract `errorMessage` from a pi assistant message, if any. */
 export function extractAssistantErrorMessage(message) {
     if (!message || typeof message !== 'object')
         return undefined;
@@ -337,10 +334,12 @@ export function extractAssistantUsage(message, contextWindow) {
     const output = finite(u.output);
     const cacheRead = finite(u.cacheRead) ?? 0;
     const cacheWrite = finite(u.cacheWrite) ?? 0;
+    const contextTokens = finite(u.contextTokens);
     const total = (finite(u.totalTokens) ?? 0) || (input ?? 0) + (output ?? 0) + cacheRead + cacheWrite;
     return {
         total_tokens: total,
         context_window: contextWindow,
+        ...(contextTokens !== undefined && contextTokens > 0 ? { context_tokens: contextTokens } : {}),
         // input_tokens / output_tokens 落 IRuntimeUsage 主列,RecordTokenUsage RPC
         // 上报 token_usage 表时 InputTokens/OutputTokens 是 required IDL 字段,不
         // 输的话整批被 archon-server billing pipeline 当 0 写入,污染 reports。
@@ -353,7 +352,6 @@ export function extractAssistantUsage(message, contextWindow) {
         ...(cacheWrite > 0 ? { cache_write: cacheWrite } : {}),
     };
 }
-/** Build the `text_delta` chunk frame. */
 export function buildTextDeltaChunk(ctx) {
     return buildStreamRespEvent({
         sessionId: ctx.sessionId,
@@ -369,7 +367,6 @@ export function buildTextDeltaChunk(ctx) {
         }),
     });
 }
-/** Build the `thinking_delta` chunk frame. */
 export function buildThinkingDeltaChunk(ctx) {
     return buildStreamRespEvent({
         sessionId: ctx.sessionId,
@@ -444,6 +441,10 @@ export async function buildCompletedAssistantMessage(input, respDataTransform) {
         ...(input.usage ? { usage: input.usage } : {}),
         nowMs: input.nowMs,
     }), { sessionId: input.sessionId, turnId: input.turnId }, input.logger);
+    // 只标记未被 transform 改写的系统错误，不能让替换后的正文跳过审核。
+    if (input.systemErrorContent && respData.agent_message?.msg_content === input.text) {
+        respData.agent_message.msg_content_source = 'system_error';
+    }
     return buildStreamRespEvent({
         sessionId: input.sessionId,
         turnId: input.turnId,
@@ -452,7 +453,6 @@ export async function buildCompletedAssistantMessage(input, respDataTransform) {
         respData,
     });
 }
-/** Build the initial `session.status running` frame for a turn. */
 export function buildRunningSessionStatusEvent(input) {
     return {
         schema: RUNTIME_EVENT_SCHEMA,
@@ -463,7 +463,6 @@ export function buildRunningSessionStatusEvent(input) {
         payload: { status: RuntimeEventStatus.RUNNING },
     };
 }
-/** Build the terminal `session.status completed` frame. */
 export function buildCompletedTerminalStatusEvent(input) {
     return {
         schema: RUNTIME_EVENT_SCHEMA,
@@ -478,7 +477,6 @@ export function buildCompletedTerminalStatusEvent(input) {
         },
     };
 }
-/** Build the terminal `session.status aborted` frame. */
 export function buildAbortedTerminalStatusEvent(input) {
     return {
         schema: RUNTIME_EVENT_SCHEMA,
@@ -493,7 +491,6 @@ export function buildAbortedTerminalStatusEvent(input) {
         },
     };
 }
-/** Build the terminal `session.status failed` frame. */
 export function buildFailedTerminalStatusEvent(input) {
     const stopReason = {
         type: RuntimeStopReasonType.ERROR,
@@ -624,11 +621,17 @@ export function extractFinalAssistantUsageFromBuffer(buffered) {
             return undefined;
         const u = usage;
         const total = typeof u.total_tokens === 'number' ? u.total_tokens : 0;
+        const contextTokens = typeof u.context_tokens === 'number' &&
+            Number.isFinite(u.context_tokens) &&
+            u.context_tokens > 0
+            ? u.context_tokens
+            : 0;
         const cw = typeof u.context_window === 'number' ? u.context_window : 0;
         const cacheRead = typeof u.cache_read === 'number' ? u.cache_read : 0;
         const cacheWrite = typeof u.cache_write === 'number' ? u.cache_write : 0;
         return {
             total_tokens: total,
+            ...(contextTokens > 0 ? { context_tokens: contextTokens } : {}),
             context_window: cw,
             ...(cacheRead > 0 ? { cache_read: cacheRead } : {}),
             ...(cacheWrite > 0 ? { cache_write: cacheWrite } : {}),

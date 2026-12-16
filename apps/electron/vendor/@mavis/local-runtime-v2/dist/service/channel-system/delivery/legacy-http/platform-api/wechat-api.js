@@ -19,6 +19,7 @@ import { resolveWeChatAttachments } from '../../../transport/wechat/inbound/wech
 import { pollBindStatusReal, startBindReal } from '../../../transport/wechat/wechat-onboard.js';
 import { LocalWeChatChannelClient } from '../../../transport/wechat/wechat-outbound-client.js';
 import { json, readFirstString, readJsonBody } from '../http-helpers.js';
+import { collectTransportClients } from './connection-transport.js';
 export class LocalWeChatChannelApi {
     store;
     runner;
@@ -28,6 +29,7 @@ export class LocalWeChatChannelApi {
     onboardFetch;
     onBindFinalised;
     monitorHealthProvider;
+    transportStatusProvider;
     onUnbind;
     constructor(input) {
         this.store = input.store;
@@ -38,6 +40,7 @@ export class LocalWeChatChannelApi {
         this.onboardFetch = input.onboardFetch;
         this.onBindFinalised = input.onBindFinalised;
         this.monitorHealthProvider = input.monitorHealthProvider;
+        this.transportStatusProvider = input.transportStatusProvider;
         this.onUnbind = input.onUnbind;
     }
     registerClient(adapter) {
@@ -47,10 +50,21 @@ export class LocalWeChatChannelApi {
         const clients = {};
         for (const record of await this.store.list()) {
             const serialized = serializeWeChatBinding(record);
-            applyMonitorHealthOverlay(serialized, record, this.monitorHealthProvider?.(record.agentName));
+            applyMonitorHealthOverlay(serialized, record, this.monitorHealthProvider?.(record.agentName), this.transportStatusProvider?.(record.agentName));
             clients[record.clientId] = serialized;
         }
         return clients;
+    }
+    /**
+     * Live receive-channel state keyed by clientId, for the Connection list.
+     * Only records whose monitor should be running right now are listed —
+     * `isUsableWeChatBinding`, the gate the restore / winner start applies
+     * (enabled, polling, connected, a real token) — and only when the
+     * provider reports for them. Disabled family shadows, pending QR rows
+     * and quarantined startups stay absent, so the panel keeps its default.
+     */
+    async transportClients() {
+        return collectTransportClients(await this.store.list(), isUsableWeChatBinding, this.transportStatusProvider);
     }
     async configCheck(agentName) {
         const record = await this.store.get(agentName ?? this.defaultAgentName);
@@ -63,6 +77,35 @@ export class LocalWeChatChannelApi {
             localRuntime: true,
             runnerEnabled: true,
         };
+    }
+    /**
+     * Adopt the QR scanner as this binding's owner. The iLink confirmation is
+     * the only place that names the human behind a WeChat binding, so it is
+     * also the only place an owner is established: without it the default
+     * Access Control policy (owner-only) denies every inbound message.
+     *
+     * Runs only after the binding is really finalised, so a rolled-back
+     * binding leaves no owner row behind. Never logs the bot token.
+     */
+    async recordBindOwner(agentName) {
+        const ownerStore = this.ownerStore;
+        if (!ownerStore)
+            return;
+        // Same key the inbound wire uses: `wechat-monitor-wire.ts` passes
+        // `agentName` to `parseLocalWeChatEvent`, which resolves `ctx.clientName`
+        // as `wechatClientId(agentName)`.
+        const clientName = wechatClientId(agentName);
+        const userId = (await this.store.get(agentName))?.registrationCreator?.userId?.trim();
+        if (userId) {
+            await ownerStore.setOwner(clientName, userId, { source: 'wechat_qr' });
+        }
+        logger.info({
+            scope: 'channel.owner',
+            op: 'wechat_bind_owner',
+            agentName,
+            clientName,
+            recorded: Boolean(userId),
+        }, 'WeChat binding owner recorded from the verified QR scanner');
     }
     /**
      * Arm or revive the iLink monitor after a confirmed binding. Pending and
@@ -189,6 +232,9 @@ export class LocalWeChatChannelApi {
             // Arm the monitor before reporting confirmation. A transport failure is
             // an explicit 503 contract, never a false-positive `confirmed` state.
             await this.fireBindFinalised(record.agentName);
+            // The scan named the human behind the bot; record them as the owner so
+            // the owner-only Access Control policy admits their private chat.
+            await this.recordBindOwner(record.agentName);
             return json({
                 status: 'confirmed',
                 sessionId,
@@ -407,7 +453,6 @@ function nonConfirmedBindStatusResponse(sessionId, record, polled) {
     if (polled.status === 'error') {
         return weChatIlinkQrFailureResponse();
     }
-    // pending
     return json({
         status: 'pending',
         sessionId,

@@ -1,4 +1,6 @@
 import { Type } from '@sinclair/typebox';
+import { markToolRejection } from '@mavis/agent-core/tools';
+import { BUILTIN_NAMESPACED_TOOL_NAMES } from '../shared/builtin-tool-namespaces.js';
 import { CRON_FIXED_SESSION_ID } from '../shared/cron-schedule-input.js';
 export const CRON_TOOL_NAMES = [
     'self_reminder',
@@ -7,12 +9,26 @@ export const CRON_TOOL_NAMES = [
     'cron_update',
     'cron_delete',
 ];
+/**
+ * Tools that exist only while the mavis capability is on. Disabling mavis,
+ * disallowing the `mavis` tool, or running a built-in subagent removes all of
+ * them together.
+ */
+export const MAVIS_CAPABILITY_TOOL_NAMES = [
+    'mavis',
+    'session_create',
+    ...BUILTIN_NAMESPACED_TOOL_NAMES,
+    ...CRON_TOOL_NAMES,
+];
 const nonblank = (description) => Type.String({ minLength: 1, description });
 /** 创建入口的 session 目标：`fixed` 建立任务专用会话，需要 `agent_name`。 */
 const creationSession = Type.Object({
     mode: Type.String({
         enum: ['new', 'sessionId'],
-        description: 'new starts a new conversation on every run; sessionId reuses one conversation across runs.',
+        description: 'new starts a new conversation on every run; sessionId reuses one conversation across runs. ' +
+            'Choose from the task itself; neither is the default. Use sessionId when a run builds on ' +
+            'earlier runs, such as tracking changes, continuing progress or keeping a running record. ' +
+            'Use new when each run stands alone, such as a reminder or a fresh daily digest.',
     }),
     session_id: Type.Optional(nonblank(`In sessionId mode: "${CRON_FIXED_SESSION_ID}" or omitted creates a separate task-owned conversation on the first run, then reuses it. A real ID binds the user-selected existing conversation. "me" is invalid.`)),
 }, { additionalProperties: false });
@@ -27,20 +43,75 @@ const updateSession = Type.Object({
 const prompt = nonblank('Task instructions. State the intended result and when follow-up is complete.');
 const timezone = Type.Optional(nonblank('IANA timezone for the schedule.'));
 const schedule = Type.Optional(nonblank('Five-field cron expression for a recurring task.'));
-const enabled = Type.Optional(Type.Boolean({ description: 'false pauses the task; true resumes it.' }));
+/**
+ * 把数字形态的任务 ID 还原成 schema 要求的 string。
+ *
+ * 模型看到的 ID 来自工具输出,而输出侧 `coerceI64IdFields` 已把 i64 ID 统一
+ * 转成 string;模型读到 15 位数字串后常按直觉续写成 JSON number,于是
+ * `Type.String` 校验失败,白转一圈。公开 schema 保持 string —— ID 在 wire 上
+ * 本来就是 string(mavis 工具 description 已写明这条约定),放宽成 union 只会
+ * 让模型失去唯一预期。
+ *
+ * 只转 `Number.isSafeInteger` 的值:更大的 snowflake 在模型侧 JSON.parse 那一刻
+ * 精度就已丢失,字符串化等于把错误的 ID 送到后端查无此行,比现在这个响亮的
+ * schema 报错更糟。这类值原样交回校验层。
+ */
+function normalizeNumericId(args, idField) {
+    if (!args || typeof args !== 'object' || Array.isArray(args))
+        return args;
+    const record = args;
+    const id = record[idField];
+    if (typeof id !== 'number' || !Number.isSafeInteger(id))
+        return args;
+    return { ...record, [idField]: String(id) };
+}
+function cronPrepareArguments(idField) {
+    return (args) => normalizeNumericId(args, idField);
+}
+/**
+ * The creation-time gate for the desktop writes a scheduled run cannot take back.
+ * A coordinator loads the cron tools inline and never reads `cron-manage`, so the rule
+ * has to sit in the description every Agent reads at the call. The cloud runtime
+ * has no tool for any of these five writes, so only the desktop wire id carries it.
+ */
+const SCHEDULED_HIGH_RISK_WRITE_GATE = 'For a task that will archive all of a project’s chats, remove a project from ' +
+    'the sidebar, delete a sidebar section, enable or disable a plugin or uninstall a ' +
+    'plugin, the user must have named both the object and the operation and the prompt ' +
+    'must copy their words verbatim; when they were vague, ask with `ask_user` and ' +
+    '`async: false` first, and never turn a vague request into a specific operation on ' +
+    'their behalf.';
+function cronCreateDescription(idField) {
+    return [
+        'Create a user-requested recurring or one-time task.',
+        'Clarify unclear task content or timing with ask_user.',
+        ...(idField === 'cron_id' ? [SCHEDULED_HIGH_RISK_WRITE_GATE] : []),
+        'Describe fixed mode as a separate task-owned conversation (任务专用对话), reused across runs.',
+        'Use self_reminder for follow-up on the current work.',
+        'Do not repeat a successful creation.',
+    ].join(' ');
+}
 export function cronToolDefinitions(idField) {
+    // Local models can serialize booleans as JSON strings. Accept only the two
+    // unambiguous spellings; the local tool normalizes them before domain validation.
+    const enabled = Type.Optional(idField === 'cron_id'
+        ? Type.Union([Type.Boolean(), Type.Literal('true'), Type.Literal('false')], {
+            description: 'false pauses the task; true resumes it. Prefer JSON booleans.',
+        })
+        : Type.Boolean({ description: 'false pauses the task; true resumes it.' }));
     const identity = {
-        [idField]: nonblank('Exact scheduled-task ID returned by cron_read or cron_create.'),
+        [idField]: nonblank('Exact scheduled-task ID returned by cron_read or cron_create. Pass it as a string — snowflake IDs exceed safe integer range once quoted values are lost.'),
     };
+    // A namespace binds the group to a Skill, and the tool_search catalog then
+    // advertises every on_demand tool in it as `skill_required`. Only the local
+    // Agent has that Skill and its gate, so the cloud definitions stay
+    // unnamespaced and the cloud catalog lists no gate for them.
+    const namespaced = idField === 'cron_id' ? { namespace: 'cron' } : {};
     return [
         {
             name: 'cron_create',
+            ...namespaced,
             loading: 'on_demand',
-            description: 'Create a user-requested recurring or one-time task. ' +
-                'Clarify unclear task content or timing with ask_user. ' +
-                'Describe fixed mode as a separate task-owned conversation (任务专用对话), reused across runs. ' +
-                'Use self_reminder for follow-up on the current work. ' +
-                'Do not repeat a successful creation.',
+            description: cronCreateDescription(idField),
             schema: Type.Object({
                 cron_name: nonblank('Natural-language task title.'),
                 prompt,
@@ -54,15 +125,19 @@ export function cronToolDefinitions(idField) {
                 timezone,
                 enabled,
                 model: Type.Optional(nonblank(idField === 'cron_id'
-                    ? 'User-selected model name; omit to inherit the current model. Ambiguity returns candidates without creating a task.'
+                    ? 'User-selected model name; omit to inherit the current model. Applies to conversations the task creates; a task bound to an existing conversation runs on the model selected in that conversation. Ambiguity returns candidates without creating a task.'
                     : 'Exact provider/model_id. Omit to inherit the current model.')),
-                project: Type.Optional(nonblank('Project name, ID or local workspace path; omit to inherit the current task’s project.')),
+                project: Type.Optional(nonblank(idField === 'cron_id'
+                    ? 'Absolute workspace path on the execution host. An existing target session must already use this directory. Omit to retain defaults.'
+                    : 'Project name, ID or local workspace path; omit to inherit the current task’s project.')),
             }, { additionalProperties: false }),
         },
         {
             name: 'cron_read',
+            ...namespaced,
             loading: 'on_demand',
             description: 'List scheduled tasks, inspect a task, or read its run history.',
+            prepareArguments: cronPrepareArguments(idField),
             schema: Type.Object({
                 view: Type.String({
                     enum: ['list', 'detail', 'runs'],
@@ -76,10 +151,23 @@ export function cronToolDefinitions(idField) {
         },
         {
             name: 'cron_update',
+            ...namespaced,
             loading: 'on_demand',
             description: `Update or pause/resume a scheduled task. ${idField === 'cron_id' ? 'Self-reminder sessions, models and workspaces stay fixed. ' : ''}Run immediately from the scheduling UI.`,
+            prepareArguments: cronPrepareArguments(idField),
             schema: Type.Object({
                 ...identity,
+                ...(idField === 'cron_id'
+                    ? {
+                        cron_name: Type.Optional(nonblank('Natural-language task title.')),
+                        project: Type.Optional(Type.String({
+                            description: 'Absolute workspace path on the execution host; must match an existing target session. Omit to keep the override; empty string clears it.',
+                        })),
+                        model: Type.Optional(Type.String({
+                            description: 'Exact provider/model or model ID. Omit to keep the override; empty string clears it. Applies to conversations the task creates; a task bound to an existing conversation keeps the model selected in that conversation. Does not change shared settings.',
+                        })),
+                    }
+                    : {}),
                 schedule,
                 timezone,
                 enabled,
@@ -89,14 +177,38 @@ export function cronToolDefinitions(idField) {
         },
         {
             name: 'cron_delete',
+            ...namespaced,
             loading: 'on_demand',
             description: 'Delete a scheduled task and stop future runs. Keep run history and conversations.',
+            prepareArguments: cronPrepareArguments(idField),
             schema: Type.Object(identity, { additionalProperties: false }),
         },
     ];
 }
+/**
+ * cron_create of the coordinator whose schedules wake its main conversation (Bunny):
+ * the desktop cron_create plus `space`, the task space a schedule belongs to. Every
+ * other Agent keeps cron_create byte for byte, without `space`.
+ */
+export function withCoordinatorCronSpace(def) {
+    if (def.name !== 'cron_create')
+        return def;
+    const { cron_name, ...rest } = def.schema.properties;
+    return {
+        ...def,
+        schema: Type.Object({
+            cron_name: cron_name,
+            space: Type.Optional(nonblank('Bunny 定时关联的事项 ID；到点叫醒当前 Bunny 主对话')),
+            ...rest,
+        }, { additionalProperties: false }),
+    };
+}
 export const LocalSelfReminderToolDef = {
     name: 'self_reminder',
+    // Grouped with the scheduled tasks so loading `cron-manage` brings its
+    // rules along, but kept default-loading: the system reminder tells the model
+    // to call it directly, so the Skill gate must not stand in front of it.
+    namespace: 'cron',
     loading: 'default',
     description: 'Set or cancel a single follow-up check for external work in this conversation. Use only when no completion notification is available; never just to wait for a user reply. Only one unfinished reminder is allowed; another set returns SELF_REMINDER_EXISTS without changing it. Cancel when follow-up is no longer needed. For user-requested scheduled tasks, discover cron_create with tool_search.',
     schema: Type.Object({
@@ -136,15 +248,18 @@ export const SelfReminderToolDef = {
 export function cronCommand(name, args, idField) {
     if (name === 'cron_create') {
         const choices = [args.schedule, args.after, args.at].filter((value) => value !== undefined);
-        if (choices.length !== 1)
-            throw new Error('Provide exactly one of schedule, after or at.');
-        if (args.schedule === undefined && args.enabled !== undefined)
-            throw new Error('enabled is available for recurring creation. Use cron_update to pause a one-time task.');
+        if (choices.length !== 1) {
+            throw markToolRejection(new Error('Provide exactly one of schedule, after or at.'), 'validation');
+        }
+        if (args.schedule === undefined && args.enabled !== undefined) {
+            throw markToolRejection(new Error('enabled is available for recurring creation. Use cron_update to pause a one-time task.'), 'validation');
+        }
         return args.schedule !== undefined ? 'cron create' : 'cron once';
     }
     if (name === 'cron_read') {
-        if (args.view !== 'list' && !args[idField])
-            throw new Error(`${idField} is required for detail and runs.`);
+        if (args.view !== 'list' && !args[idField]) {
+            throw markToolRejection(new Error(`${idField} is required for detail and runs.`), 'validation');
+        }
         return args.view === 'runs'
             ? 'cron sessions'
             : args.view === 'detail'
@@ -155,7 +270,13 @@ export function cronCommand(name, args, idField) {
 }
 export function cronToolFailure(name, message, code = 'CRON_INVALID_INPUT') {
     const text = JSON.stringify({ ok: false, error: { code, message } });
-    return { tool_name: name, text, content: [{ type: 'text', text }], isError: true };
+    const result = {
+        tool_name: name,
+        text,
+        content: [{ type: 'text', text }],
+        isError: true,
+    };
+    return code === 'CRON_INVALID_INPUT' ? markToolRejection(result, 'validation') : result;
 }
 /** 自提醒只接受整除一小时的整分钟间隔，两端共用同一输入规则。 */
 export function selfReminderIntervalMinutes(every) {

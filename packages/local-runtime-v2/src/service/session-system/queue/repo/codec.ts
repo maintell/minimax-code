@@ -33,10 +33,21 @@ export function decodeQueueRow(row: QueueStorageRow): QueueItem {
 function parseQueueItem(raw: string): QueueItem | undefined {
   try {
     const value: unknown = JSON.parse(raw);
-    return isQueueItem(value) ? value : undefined;
+    return isQueueItem(value) ? withoutRetiredFields(value) : undefined;
   } catch {
     return undefined;
   }
+}
+/**
+ * Rows written before PTC followed the Session mode alone may carry the retired
+ * `ptcEligible` ingress marker. Nothing reads it any more, so it is dropped
+ * whatever its value instead of failing the row.
+ */
+function withoutRetiredFields(item: QueueItem): QueueItem {
+  if (!Object.hasOwn(item, 'ptcEligible')) return item;
+  const { ptcEligible, ...rest } = item as QueueItem & { readonly ptcEligible?: unknown };
+  void ptcEligible;
+  return rest;
 }
 export function isQueueItem(value: unknown): value is QueueItem {
   if (!hasBase(value)) return false;
@@ -156,12 +167,18 @@ function claimFieldsAbsent(value: Record<string, unknown>) {
 function isAttachment(value: unknown): value is QueueMessageAttachment {
   return (
     record(value) &&
-    (value.type === 'file' || value.type === 'image') &&
+    (value.type === 'file' || value.type === 'image' || value.type === 'folder') &&
     typeof value.filePath === 'string' &&
     typeof value.fileName === 'string' &&
     typeof value.mimeType === 'string' &&
-    [value.dataUrl, value.assetId, value.error].every(optionalString)
+    [value.dataUrl, value.assetId, value.error, value.driveNodeId, value.drivePath].every(
+      optionalString,
+    ) &&
+    optionalSizeBytes(value.sizeBytes)
   );
+}
+function optionalSizeBytes(value: unknown): boolean {
+  return value === undefined || (Number.isSafeInteger(value) && Number(value) >= 0);
 }
 function isQuoted(value: unknown) {
   return record(value) && typeof value.text === 'string' && optionalString(value.senderName);
@@ -169,6 +186,7 @@ function isQuoted(value: unknown) {
 function validMessageOptionals(value: Record<string, unknown>) {
   return (
     optionalBoolean(value.hideUserMessage) &&
+    optionalBoolean(value.remoteControl) &&
     [value.displayContent, value.queueItemId, value.source, value.clientIntent].every(
       optionalString,
     )
@@ -179,20 +197,39 @@ function isChannelContext(value: unknown): value is QueueChannelContext {
     record(value) &&
     ['platform', 'chatType', 'chatId', 'senderId', 'clientName'].every(
       (key) => typeof value[key] === 'string',
-    )
+    ) &&
+    optionalString(value.targetAgentId)
   );
 }
 function isModel(value: unknown): value is QueueModelOverride {
+  return record(value) && validModelIdentity(value) && validModelParameters(value);
+}
+function validModelIdentity(value: Record<string, unknown>): boolean {
   return (
-    record(value) &&
     optionalString(value.provider_id) &&
     optionalString(value.model_id) &&
-    optionalString(value.variant) &&
-    (value.reasoning === undefined || typeof value.reasoning === 'boolean') &&
+    optionalString(value.variant)
+  );
+}
+function validModelParameters(value: Record<string, unknown>): boolean {
+  return (
+    validModelReasoning(value.reasoning) &&
     isModelContext(value.context_limit) &&
+    isModelContext(value.max_output_tokens) &&
+    isFrozenModel(value.frozen) &&
+    isQueueModelSource(value.modelSource) &&
     isParameterSnapshot(value.parameterSnapshot) &&
     optionalRecord(value.thinking, isModelThinking)
   );
+}
+function validModelReasoning(value: unknown): boolean {
+  return value === undefined || typeof value === 'boolean';
+}
+function isFrozenModel(value: unknown): boolean {
+  return value === undefined || value === true;
+}
+function isQueueModelSource(value: unknown): boolean {
+  return value === undefined || value === 'agent' || value === 'runtime-default';
 }
 function isModelContext(value: unknown): boolean {
   return (
@@ -225,6 +262,7 @@ const SOURCES = new Set<QueueMessageSource>([
   'channel:wechat',
   'channel:feishu',
   'channel:telegram',
+  'miniapp',
 ]);
 function record(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);

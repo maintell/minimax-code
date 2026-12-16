@@ -1,9 +1,10 @@
 import { execFile } from 'node:child_process';
+import { lstat, realpath } from 'node:fs/promises';
 import path from 'node:path';
 
 import {
   sanitizeBashSubprocessEnv,
-  type BashEnvPolicy,
+  type BashEnvPolicySource,
 } from '@mavis/agent-core/bash-subprocess-env';
 import type { ToolResult } from '@mavis/agent-core/tools';
 
@@ -11,6 +12,7 @@ import { LocalBashToolDef, type LocalBashToolInput } from './builtin-defs.js';
 
 export interface LocalHostTrashExecution {
   readonly targets: readonly string[];
+  readonly allowOutsideWorkspaceFiles?: true;
 }
 
 export interface LocalHostTrashDiagnostic {
@@ -45,8 +47,10 @@ type TrashLaunch = {
 export async function executeLocalHostTrashIfRequested(input: {
   readonly toolInput: LocalBashToolInput;
   readonly workspaceRoot: string;
+  /** Project folders besides workspaceRoot, frozen for this Turn by the Runtime. */
+  readonly workspaceRoots?: readonly string[];
   readonly runtime?: LocalHostTrashRuntime;
-  readonly envPolicy: BashEnvPolicy;
+  readonly envPolicy: BashEnvPolicySource;
   readonly timeoutSeconds: number;
   readonly signal?: AbortSignal;
 }): Promise<ToolResult | undefined> {
@@ -77,11 +81,20 @@ export async function executeLocalHostTrashIfRequested(input: {
       'Windows trash execution rejected an invalid effective input.',
     );
   }
-  if (
-    !execution.targets.every((target) =>
-      isWindowsTargetInsideWorkspace(target, input.workspaceRoot),
-    )
-  ) {
+  // The permission stage approves deletions in every Project folder of the
+  // Turn, so the host boundary must accept the same folders.
+  const projectRoots = [input.workspaceRoot, ...(input.workspaceRoots ?? [])];
+  const allowedTargets = await Promise.all(
+    execution.targets.map((target) =>
+      isWindowsTrashTargetAllowed(
+        target,
+        input.workspaceRoot,
+        projectRoots,
+        execution.allowOutsideWorkspaceFiles === true,
+      ),
+    ),
+  );
+  if (!allowedTargets.every(Boolean)) {
     return windowsTrashError(
       'windows_trash_target_rejected',
       'Windows trash execution rejected a target outside the workspace.',
@@ -153,20 +166,51 @@ function isAvailableWindowsTrashRuntime(
   return (
     typeof runtime.scriptPath === 'string' &&
     path.isAbsolute(runtime.scriptPath) &&
-    path.basename(runtime.scriptPath).toLowerCase() === 'mavis-trash.js'
+    // The runtime id format is owned by the caller that builds scriptPath.
+    /^mavis-trash(?:-[0-9a-f]+)?\.js$/.test(path.basename(runtime.scriptPath).toLowerCase())
   );
 }
 
-function isWindowsTargetInsideWorkspace(target: string, workspaceRoot: string): boolean {
-  const workspace = path.win32.resolve(workspaceRoot);
+async function isWindowsTrashTargetAllowed(
+  target: string,
+  workspaceRoot: string,
+  projectRoots: readonly string[],
+  allowOutsideWorkspaceFiles: boolean,
+): Promise<boolean> {
+  // Relative targets keep resolving against the primary folder, which is also
+  // the launcher's cwd.
   const resolved = path.win32.resolve(workspaceRoot, target);
-  if (/^[a-z]:\\(?:windows|program files(?: \(x86\))?)(?:\\|$)/i.test(resolved)) return false;
-  const relative = path.win32.relative(workspace, resolved);
+  if (isProtectedWindowsTrashPath(resolved)) return false;
+  if (projectRoots.some((root) => isWithinWindowsRoot(resolved, root))) return true;
+  // The plan proves non-recursive rm syntax; the host separately proves the
+  // external operand is a file. Directories, links and unavailable metadata
+  // retain the workspace boundary, even with the trusted opt-in.
+  if (!allowOutsideWorkspaceFiles || !/^[a-z]:[\\/]/i.test(target)) return false;
+  try {
+    // Resolve short names and parent-directory aliases before applying the
+    // same protected-path boundary. Keep the approved argv unchanged.
+    if (isProtectedWindowsTrashPath(await realpath(target))) return false;
+    return (await lstat(target)).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function isWithinWindowsRoot(resolved: string, root: string): boolean {
+  const relative = path.win32.relative(path.win32.resolve(root), resolved);
   return (
     relative === '' ||
     (relative !== '..' &&
       !relative.startsWith(`..${path.win32.sep}`) &&
       !path.win32.isAbsolute(relative))
+  );
+}
+
+function isProtectedWindowsTrashPath(target: string): boolean {
+  const canonical = path.win32.normalize(target).replace(/^\\\\\?\\(?=[a-z]:\\)/i, '');
+  return (
+    canonical.startsWith('\\\\') ||
+    /^[a-z]:\\$|^[a-z]:\\(?:windows|program files(?: \(x86\))?)(?:\\|$)/i.test(canonical)
   );
 }
 

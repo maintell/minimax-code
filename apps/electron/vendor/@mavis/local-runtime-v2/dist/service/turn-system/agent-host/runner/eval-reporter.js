@@ -1,20 +1,63 @@
 import { createHash } from 'node:crypto';
 import { MsgType, RespDataType, Role, ToolCallStatus, } from '@mavis/agent-core/protocol/agent-message';
-import { RuntimeEventType } from '@mavis/agent-core/protocol';
+import { isAbandonedStreamClosingEvent, isAbandonedStreamClosingMessage, RuntimeEventType, } from '@mavis/agent-core/protocol';
+import { callableTurnToolNames, ComputerUseCaptureReporter, isComputerUseTool, } from './computer-use-capture/reporter.js';
 /** Keeps eval capture fail-open around the native V2 runner. */
 export async function runWithLocalEvalReporter(factory, input, execute, logger) {
-    const reporter = beginTurn(factory, input, logger);
-    const reportedInput = reporter ? withReporter(input, reporter, logger) : input;
+    const localCapture = input.computerUseCapture?.enabled === true
+        ? await beginComputerUseCapture(input, logger)
+        : undefined;
+    // CU evidence has separate storage consent; never send it to the ordinary network outbox.
+    const reporter = localCapture ?? (isComputerUseTurn(input) ? undefined : beginTurn(factory, input, logger));
+    let reportedInput = reporter ? withReporter(input, reporter, logger) : input;
+    if (localCapture) {
+        localCapture.beginTurn({
+            turnId: input.turnId,
+            userMessage: input.userMessage.text,
+            model: input.llm.model,
+        });
+        reportedInput = {
+            ...reportedInput,
+            hooks: localCapture.withCheckpointHooks(reportedInput.hooks ?? {}),
+        };
+    }
     try {
         const result = await execute(reportedInput);
         finishTurn(reporter, result.retracted || result.networkStopped
             ? { ...result.outcome, status: 'aborted' }
             : result.outcome, logger);
+        await localCapture?.seal();
         return result;
     }
     catch (error) {
         failTurn(reporter, error, Boolean(input.signal?.aborted), logger);
+        await localCapture?.seal();
         throw error;
+    }
+}
+function isComputerUseTurn(input) {
+    return (input.computerUseCapture !== undefined ||
+        // A PTC Turn lists computer_* only inside run_code.
+        callableTurnToolNames(input.tools).some(isComputerUseTool) ||
+        Boolean(input.history?.some((message) => (message.role === 'toolResult' && isComputerUseTool(message.toolName)) ||
+            (message.role === 'assistant' &&
+                message.content.some((part) => part.type === 'toolCall' && isComputerUseTool(part.name))))));
+}
+async function beginComputerUseCapture(input, logger) {
+    const config = input.computerUseCapture;
+    if (config?.enabled !== true || config.localStorageConsent !== true)
+        return undefined;
+    try {
+        return await ComputerUseCaptureReporter.create(config, {
+            sessionId: input.sessionId,
+            turnId: input.turnId,
+        }, logger);
+    }
+    catch (error) {
+        if (config.strict)
+            throw new Error('computer_use_capture_initialization_failed', { cause: error });
+        logFailure(logger, 'computer_use_capture_initialize', error);
+        return undefined;
     }
 }
 function beginTurn(factory, input, logger) {
@@ -163,6 +206,15 @@ function withReporterHooks(hooks, observation) {
 function observeApprovedMessages(writer, observation) {
     let observedEventCount = writer.events.length;
     const observe = (event) => {
+        // Frames the bridge synthesises while closing an abandoned attempt are
+        // display only: the model never ran those tool calls, and the half answer is
+        // not a model output. Reporting them would put a phantom tool failure into
+        // the eval record — which strict Computer Use capture reads as `tool_error`
+        // and then blocks the retried tool on — and would add a phantom assistant
+        // message to the model-output statistics here and in session telemetry. The
+        // failed attempt itself is already recorded by the retry metrics.
+        if (isAbandonedStreamClosingEvent(event))
+            return;
         const response = parseRuntimeResponse(event);
         if (response?.type === RespDataType.AgentMessageChunk) {
             for (const toolCall of response.agent_message_chunk?.tool_calls ?? []) {
@@ -171,6 +223,14 @@ function observeApprovedMessages(writer, observation) {
         }
         const message = parseAssistantMessage(response);
         if (!message)
+            return;
+        // The bridge materialises an abandoned attempt's half answer so the user sees
+        // a finished message instead of a card stuck on "preparing". It is not a
+        // model output: it carries no provider usage, which every real reply does,
+        // even one that stopped on the length limit or failed. Keeping it out of the
+        // record stops eval capture and session telemetry from counting a phantom
+        // assistant message; the failed attempt itself is in the retry metrics.
+        if (isAbandonedStreamClosingMessage(message))
             return;
         capture(observation.logger, 'assistant_message', () => {
             observation.reporter.reportAssistantMessage({
@@ -205,6 +265,16 @@ function observeApprovedMessages(writer, observation) {
 function observeTerminalToolCall(toolCall, observation) {
     if (!isTerminalToolCall(toolCall))
         return;
+    // A failed call with no result never ran: the bridge marks an abandoned
+    // attempt's half-written call failed so its card stops showing "preparing".
+    // Reporting it would put a phantom tool failure in the record, which strict
+    // Computer Use capture reads as `tool_error` and then blocks the retried tool
+    // on. Every real failure carries its result or error payload. This is the same
+    // rule the Mini App projection applies, and it survives the serialisation
+    // between the bridge and here.
+    if (toolCall.tool_call_status === ToolCallStatus.Failed && !toolCall.tool_call_result_data) {
+        return;
+    }
     const callAlreadyReported = observation.reportedToolCallIds.has(toolCall.tool_call_id);
     if (!callAlreadyReported) {
         observation.reportedToolCallIds.add(toolCall.tool_call_id);

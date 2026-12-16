@@ -16,8 +16,11 @@ import { newHistory } from './history.js';
 import { setLLMHook, wrapStreamFnWithTimeout } from './llm.js';
 import { newPiTurnMetrics, } from './metrics.js';
 import { _computeFailureTerminationReasonForTest } from './terminal.js';
+import { turnConversation } from './turn-conversation.js';
 import { newTurn, } from './turn.js';
 import { setToolHooks } from './tools.js';
+import { createPtcToolExecutor } from './ptc-tool-executor.js';
+import { isRunYieldAbort, } from './types.js';
 export { LLM_REQUEST_TIMEOUT_MS } from './defaults.js';
 export { _computeFailureTerminationReasonForTest, wrapStreamFnWithTimeout };
 /**
@@ -36,7 +39,7 @@ export class PiTurnRunner {
         this.messageIdAllocator = options.messageIdAllocator ?? defaultMessageIdAllocator;
         this.now = options.nowMs ?? defaultNowMs;
         this.metricsClient = options.metricsClient;
-        this.metrics = newPiTurnMetrics(options.metricsClient, this.now, options.onLLMRequestFailure, options.observeLLMRequest);
+        this.metrics = newPiTurnMetrics(options.metricsClient, this.now, options.onLLMRequestFailure, options.observeLLMRequest, options.registryMetrics);
         this.logger = { ...noopLogger, ...(options.logger ?? {}) };
         this.toolContextSizeEstimator = options.toolContextSizeEstimator;
         this.llmCaptureFactory = options.llmCaptureFactory;
@@ -47,21 +50,44 @@ export class PiTurnRunner {
      * - bridge pi AgentEvents into RuntimeEvents
      * - notify history hooks as pi state changes
      * - emit the terminal session.status frame
+     *
+     * 返回值只在本轮因网关 content_error 结束时带 `contentReview` 结果，其余情况为空对象。
      */
-    async runTurn(input) {
+    runTurn(rawInput) {
+        const initialMessages = [...(rawInput.history ?? [])];
+        const conversation = turnConversation(rawInput.history);
+        const sanitizedInput = rawInput.history === undefined ? rawInput : { ...rawInput, history: undefined };
+        return this.executeTurn(sanitizedInput, { initialMessages }, conversation);
+    }
+    async executeTurn(input, initialHolder, conversation) {
         // Metrics recorder spans the whole turn; `finish` runs in the outer
-        // `finally` so turn totals / the active-turns gauge stay balanced on every
-        // exit path (completed / failed / aborted / thrown). `termination` staying
+        // `finally` so turn totals and busy time stay balanced on every exit path
+        // (completed / failed / aborted / thrown). `termination` staying
         // undefined means runTurn threw before reaching a terminal frame.
         const recorder = this.metrics.beginTurn(input.caller, input.llm.model, {
             sessionId: input.sessionId,
             turnId: input.turnId,
             logger: this.logger,
             ...(this.toolContextSizeEstimator ? { estimator: this.toolContextSizeEstimator } : {}),
+        }, {
+            route: input.llm.route,
+            timing: input.turnTiming,
+            agentKind: input.agentKind,
+            wake: input.wake,
+            conversation,
+            visibleText: input.turnVisibleText,
+            // A run stopped at its tail settles as aborted; only the abort reason tells it yielded.
+            isYielded: () => input.isYieldStopped?.() === true || isRunYieldAbort(input.signal?.reason),
         });
         let termination;
+        let thrown;
         let llmCapture;
         let unsubscribeCaptureRelay;
+        // Set only when an Inspector capture recorder exists for this Turn.
+        let relayToCapture;
+        let ptcExecutor;
+        // Takes the abort forwarding off the caller's signal: it closes over the Agent and, through it, the whole Turn.
+        let detachAbort;
         try {
             // 步骤 1 —— 构造单次 turn 的状态。`newTurn` 解析 model config，并创建所有
             // 不能跨 turn 复用的对象：tool 列表、组合后的 streamFn、EventBridge
@@ -77,17 +103,19 @@ export class PiTurnRunner {
                 logger: this.logger,
                 metrics: recorder,
                 ...(llmCapture ? { llmCapture } : {}),
-            });
+            }, initialHolder.initialMessages);
+            delete initialHolder.initialMessages;
             // 步骤 2 —— 宣告 turn 进入 running。写出第一帧 `session.status`
             // RuntimeEvent，让订阅方在任何 LLM / tool 输出到达之前就能看到 turn 启动。
             await emitRunning(turn);
+            recorder.markRunning();
             // 步骤 3 —— 构造 pi Agent（注入 system prompt、model、tools 和历史消息），
             // 以及一个 history cursor，用来记录 `agent.state.messages` 已经通知到
             // onHistoryChanged hook 的位置。
             const agent = newAgent(turn);
             if (llmCapture) {
                 const captureListeners = new Set();
-                unsubscribeCaptureRelay = agent.subscribe((event) => {
+                relayToCapture = (event) => {
                     for (const listener of captureListeners) {
                         try {
                             listener(event);
@@ -96,7 +124,8 @@ export class PiTurnRunner {
                             // Capture observation is best-effort and cannot affect Agent delivery.
                         }
                     }
-                });
+                };
+                unsubscribeCaptureRelay = agent.subscribe(relayToCapture);
                 llmCapture.observeAgentEvents({
                     subscribe(listener) {
                         captureListeners.add(listener);
@@ -106,6 +135,9 @@ export class PiTurnRunner {
             }
             recorder.observeAgent(agent, input.toolConfig.tools);
             const history = newHistory(turn, agent);
+            // Both Agent initialState and the history cursor have consumed initialMessages; drop the
+            // reference on turnState so mid-turn compaction can collect the pre-compaction message graph.
+            turn.initialMessages = [];
             // 步骤 4 —— 给 Agent 装 hook。tool hook 包裹 tool 执行的前后；LLM hook
             // 包裹每次模型调用，并把 compaction / 消息重写经由 history cursor 回灌。
             setToolHooks(agent, turn);
@@ -117,6 +149,21 @@ export class PiTurnRunner {
             // RuntimeEvent 的顺序与旧的单体 runner 完全一致。后面的 `events.drain()`
             // 等待的就是这个队列。
             const events = subscribeEvents(agent, turn, history, this.now);
+            ptcExecutor = createPtcToolExecutor({
+                agent,
+                turn,
+                emit: events.dispatch,
+                nowMs: this.now,
+                // PTC child events go through the serialized dispatch, not
+                // agent.subscribe, so the capture relay needs them separately.
+                ...(relayToCapture ? { observeChildLifecycle: relayToCapture } : {}),
+                // Host hook over the child display copy only; the program's own value
+                // and the model-visible result never pass through it.
+                ...(input.toolConfig.context.shapePtcChildDisplayResult
+                    ? { shapePtcChildDisplayResult: input.toolConfig.context.shapePtcChildDisplayResult }
+                    : {}),
+            });
+            input.toolConfig.context.ptcExecutor = ptcExecutor;
             // 步骤 6 —— 接好取消逻辑。如果 caller 的 signal 已经 aborted，就根本不启动
             // Agent：直接退订、drain 掉已入队的事件，然后发出 `aborted` 终止帧。否则，
             // 后续的 abort 会转发到 `agent.abort()`，让 `runAgent` 尽快收敛。
@@ -125,12 +172,17 @@ export class PiTurnRunner {
                     events.unsubscribe();
                     await events.drain();
                     termination = { kind: 'aborted' };
-                    await emitTerminal(turn, termination);
-                    return;
+                    // A yielded run leaves no terminal frame; the resuming run owns it.
+                    if (input.isYieldStopped?.() !== true)
+                        await emitTerminal(turn, termination);
+                    return {};
                 }
-                input.signal.addEventListener('abort', () => {
+                const signal = input.signal;
+                const onAbort = () => {
                     agent.abort();
-                }, { once: true });
+                };
+                signal.addEventListener('abort', onAbort, { once: true });
+                detachAbort = () => signal.removeEventListener('abort', onAbort);
             }
             // 步骤 7 —— 驱动 turn。`runAgent` 用 user message prompt Agent，或从已有
             // history 原生 continue，并等待 idle；
@@ -138,10 +190,14 @@ export class PiTurnRunner {
             // 返回 undefined。无论是否抛错，都在 `finally` 里 unsubscribe，确保 listener
             // 被解绑。
             let reason;
+            const unbindPreemption = input.llmPreemption?.bind({
+                preempt: () => (turn.preemption.active?.preempt() ? 'preempted' : 'not-streaming'),
+            });
             try {
-                reason = await runAgent(agent, turn, events.convergeAtIdle);
+                reason = await runAgent(agent, turn, events.convergeAtIdle, events.dispatch);
             }
             finally {
+                unbindPreemption?.();
                 events.unsubscribe();
             }
             // 步骤 8 —— Agent 不再产生事件后做收尾：
@@ -152,10 +208,25 @@ export class PiTurnRunner {
             //      没有返回 abort / error reason 时，默认按 `completed` 处理。
             await events.drain();
             await history.flushTail();
+            if (input.isYieldStopped?.() === true) {
+                // A yielded run leaves no terminal frame; the resuming run owns it.
+                termination = { kind: 'aborted' };
+                return {};
+            }
             termination = reason ?? events.forcedTermination() ?? { kind: 'completed' };
             await emitTerminal(turn, termination);
+            const contentReview = turn.contentReview.outcome;
+            return contentReview ? { contentReview } : {};
+        }
+        catch (error) {
+            thrown = error;
+            throw error;
         }
         finally {
+            detachAbort?.();
+            if (input.toolConfig.context.ptcExecutor === ptcExecutor) {
+                delete input.toolConfig.context.ptcExecutor;
+            }
             unsubscribeCaptureRelay?.();
             unsubscribeCaptureRelay = undefined;
             if (llmCapture?.drain) {
@@ -167,7 +238,7 @@ export class PiTurnRunner {
                 }
             }
             await recorder.settle();
-            recorder.finish(termination, input.signal?.reason);
+            recorder.finish(termination, input.signal?.reason, thrown);
         }
     }
 }

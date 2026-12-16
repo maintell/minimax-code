@@ -1,33 +1,42 @@
-import { readFileSync, writeFileSync, unlinkSync } from "node:fs";
+import { CAPTURE_SHUTDOWN_TIMEOUT_MS } from "../modules/screenshot/capture-contract";
+import { disposePptPreviewRenderHost } from "../modules/document-preview/generation-preview/render-host";
+import { mkdirSync, writeFileSync, renameSync, readFileSync, unlinkSync } from "node:fs";
 import { readdir, lstat, unlink } from "node:fs/promises";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { screen, powerMonitor, net, app, crashReporter, ipcMain, BrowserWindow, session } from "electron";
 import { autoUpdater } from "electron-updater";
 import { buildEnv, LOCALE, isDev, isTest, isStaging, isInternalBuild, isInsideBuild } from "../config";
+import { isPackagedLaunchSmokeEnabled, getPackagedLaunchSmokeStatusFile } from "../config/packaged-launch-smoke";
 import { DOMAIN_URL, IPC_CHANNELS } from "../config/constants";
-import { setupAllIPC, initDesktopSettings, cleanupDesktopSettings, stopHotUpdateAutoCheck } from "../ipc";
+import { setupAllIPC, initDesktopSettings, cleanupDesktopSettings, startHotUpdateAutoCheck, stopHotUpdateAutoCheck } from "../ipc";
 import { cleanupPPTPreviewCache } from "../ipc/pptPreview.ipc";
-import { handleCloudProtocolJsonRequest } from "../ipc/proxy.ipc";
+import { abortRendererProxyStreams, handleCloudProtocolJsonRequest } from "../ipc/proxy.ipc";
+import { flushBrowserTelemetryOnQuit } from "../modules/browser/browser-telemetry-runtime";
 import { getTokens, clearTokens, getDesktopConfig, replaceSharedUserInfo } from "../ipc/storage.ipc";
 import { createDesktopAccountIdentitySource } from "../modules/auth/account-identity";
+import { notifyConfigIssuesWithRetry } from "../modules/config-issues";
 import { flushDockFileQueue, setupDockFileOpenHandler } from "../modules/dock";
 import { setupDeepLink } from "../modules/deeplink";
 import { clearGpuSentinel } from "../modules/gpu-guard";
-import { handleLocalRuntimeRequest, configureLocalRuntimeAuthRecovery, stopLocalRuntime, prepareLocalRuntime } from "../modules/local-runtime";
+import { handleLocalRuntimeRequest, getLocalRuntimeFailReason, configureLocalRuntimeAuthRecovery, stopLocalRuntime, prepareLocalRuntime } from "../modules/local-runtime";
 import { recoverSharedRuntimeProjection, refreshSharedRuntimeProjection, watchSharedRuntimeProjection } from "../modules/auth/runtime-projection";
+import { scheduleComputerUseDaemonReclaim } from "../modules/local-runtime/computer-use";
 import { resolveLocalRuntimeDataDir } from "../modules/local-runtime/data-dir";
 import { resolveRuntimeTransportMode } from "../modules/local-runtime/utility/transport-mode";
 import { createDesktopAuthSession } from "../modules/auth";
+import { recordAuthRefreshPowerEvent } from "../modules/auth/refresh-environment";
 import { createMainOwnedWorkspaceAuthority } from "../modules/document-preview/workspace-authority";
 import { createMainOwnedAssetAuthority } from "../modules/document-preview/asset-authority";
 import { createRuntimeFetchDevToolsInitializer } from "../modules/runtime-fetch-devtools";
 import { initializeMcodeToolsIntegration, disposeMcodeToolsIntegration } from "../modules/mcode-tools";
 import { disconnectRemoteControlBridgeBeforeQuit } from "../modules/remote-control-bridge/ipc";
-import { markElectronObservabilityExpectedRendererExit, enqueueElectronObservabilityEvent, getElectronObservabilityAppInstanceId, setElectronObservabilityShuttingDown, setupElectronObservabilityOutbox, installElectronObservabilityProbes } from "../modules/observability/outbox";
+import { markElectronObservabilityExpectedRendererExit, enqueueElectronObservabilityEvent, getElectronObservabilityAppInstanceId, setElectronObservabilityShuttingDown, clearElectronObservabilityExpectedRendererExit, setupElectronObservabilityOutbox, installElectronObservabilityProbes } from "../modules/observability/outbox";
+import { closeDesktopMetrics } from "../modules/observability/desktop-metrics";
 import { recordElectronStartupMainMilestone } from "../modules/observability/startup-performance";
+import { stopMainMemoryLogging, startMainMemoryLogging } from "../modules/observability/main-memory-logger";
 import { stopPowerSaveBlocker } from "../modules/power";
 import { registerProtocolScheme, setupDocumentPreviewProtocolHandler, setupProtocolHandler } from "../modules/protocol";
-import { initScreenshots } from "../modules/screenshot";
+import { disposeCaptureSession } from "../modules/screenshot/capture-session";
 import { getTerminalManager } from "../modules/terminal";
 import { resolveNormalUpdatePlan, resolveExplicitInstallPlan } from "../ipc/updater.ipc";
 import { bringToFront } from "../utils";
@@ -36,12 +45,15 @@ import * as logger_1 from "../utils/logger";
 import { windowManager } from "../windows";
 import { configureInitialAuthResolver, resolveSharedOAuthAuthState } from "../windows/initial-auth";
 import { setPrimaryRendererIncidentHandler } from "../windows/archonChatWindow";
+import { closeAllSessionWindows, setSessionRendererIncidentHandler } from "../windows/sessionWindows";
 import { requestRendererRelaunch, createActivateHandlerRegistrar, bootstrapApplication } from "./application-bootstrap";
 import { CrashEvidence } from "./crash-evidence";
-import { RendererIncidentController } from "./renderer-incident-controller";
+import { FORCED_RELOAD_PROCESS_EXIT_GRACE_MS, RendererIncidentController } from "./renderer-incident-controller";
 import { createElectronTerminalActionAdapters } from "./quit-coordinator";
 import { createElectronLifecycleTelemetry } from "./telemetry";
+import { createPowerResumeHealthCoordinator } from "./resume-health-check";
 import { invalidateWorkspaceGitSnapshotsAfterResume } from "./workspace-git-resume";
+import { reconcileQuotaAutoResumePlansAfterResume } from "./quota-auto-resume-wake";
 import { confirmQuitWithRunningTasks } from "./quit-confirmation";
 function logLifecycleError(message, error) {
     logger_1.default.error(error === undefined ? message : `${message}: ${String(error)}`);
@@ -69,51 +81,54 @@ function logDisplayInformation() {
         logger_1.default.warn(`[Electron] Failed to get display info: ${String(error)}`);
     }
 }
-function createPowerResumeRecovery(controller) {
+function createPowerResumeRecovery(controller, observeResumeHealth) {
     return () => {
-        powerMonitor.on('lock-screen', () => {
-            logPowerBreadcrumb('[Power] Screen locked');
-        });
-        powerMonitor.on('unlock-screen', () => {
-            logPowerBreadcrumb('[Power] Screen unlocked');
-        });
-        powerMonitor.on('suspend', () => {
-            logPowerBreadcrumb('[Power] System suspended');
-        });
-        powerMonitor.on('resume', () => {
-            logger_1.default.info('[Power] System resumed from sleep');
-            void invalidateWorkspaceGitSnapshotsAfterResume(handleLocalRuntimeRequest).catch((error) => {
-                logLifecycleWarning('[Power] Failed to invalidate Workspace Git snapshots', error);
-            });
-            const window = windowManager.getWindow();
-            if (!window || window.isDestroyed() || window.webContents.isDestroyed())
-                return;
-            const isArchonWindow = windowManager.getWindowByType('archon') === window;
-            const webContents = window.webContents;
-            let settled = false;
-            const reportFailure = (message) => {
-                if (settled)
-                    return;
-                settled = true;
-                clearTimeout(healthTimeout);
+        const resumeHealth = createPowerResumeHealthCoordinator({
+            getWindow: () => windowManager.getWindow(),
+            getSystemIdleState: () => powerMonitor.getSystemIdleState(60),
+            onHealthy: () => logger_1.default.info('[Power] Renderer responded after resume'),
+            onFailure: (window, message) => {
                 logger_1.default.warn(message);
+                const isArchonWindow = windowManager.getWindowByType('archon') === window;
                 if (isArchonWindow) {
                     void controller.reportResumeFailure(window);
                 }
                 else if (isWindowAlive(window)) {
-                    webContents.reload();
+                    window.webContents.reload();
                 }
-            };
-            const healthTimeout = setTimeout(() => {
-                reportFailure('[Power] Renderer unresponsive after resume');
-            }, 8000);
-            void webContents.executeJavaScript('Date.now()').then(() => {
-                if (settled)
-                    return;
-                settled = true;
-                clearTimeout(healthTimeout);
-                logger_1.default.info('[Power] Renderer responded after resume');
-            }, () => reportFailure('[Power] Renderer ping failed after resume'));
+            },
+            observe: observeResumeHealth,
+            now: () => Date.now(),
+            setTimeout: (callback, delayMs) => setTimeout(callback, delayMs),
+            clearTimeout: (timer) => clearTimeout(timer),
+        });
+        powerMonitor.on('lock-screen', () => {
+            recordAuthRefreshPowerEvent('lock-screen');
+            logPowerBreadcrumb('[Power] Screen locked');
+            resumeHealth.onLockScreen();
+        });
+        powerMonitor.on('unlock-screen', () => {
+            recordAuthRefreshPowerEvent('unlock-screen');
+            logPowerBreadcrumb('[Power] Screen unlocked');
+            resumeHealth.onUnlockScreen();
+        });
+        powerMonitor.on('suspend', () => {
+            recordAuthRefreshPowerEvent('suspend');
+            logPowerBreadcrumb('[Power] System suspended');
+            resumeHealth.onSuspend();
+        });
+        powerMonitor.on('resume', () => {
+            recordAuthRefreshPowerEvent('resume');
+            logger_1.default.info('[Power] System resumed from sleep');
+            void invalidateWorkspaceGitSnapshotsAfterResume(handleLocalRuntimeRequest).catch((error) => {
+                logLifecycleWarning('[Power] Failed to invalidate Workspace Git snapshots', error);
+            });
+            // A suspended process does not advance its timers, so the Runtime
+            // recomputes every stored Token Plan auto-resume plan against the clock.
+            void reconcileQuotaAutoResumePlansAfterResume(handleLocalRuntimeRequest).catch((error) => {
+                logLifecycleWarning('[Power] Failed to reconcile Token Plan auto-resume plans', error);
+            });
+            resumeHealth.onResume();
         });
     };
 }
@@ -125,8 +140,39 @@ function forceCrashRenderer(window) {
     const browserWindow = window;
     if (!isWindowAlive(window))
         return;
-    markElectronObservabilityExpectedRendererExit(window.id);
+    markElectronObservabilityExpectedRendererExit(window.id, Date.now() + FORCED_RELOAD_PROCESS_EXIT_GRACE_MS);
     browserWindow.webContents.forcefullyCrashRenderer();
+}
+function writeInternalSmokeStatus(statusFile, payload) {
+    mkdirSync(dirname(statusFile), { recursive: true, mode: 0o700 });
+    const tempPath = `${statusFile}.${process.pid}.${Date.now()}.tmp`;
+    writeFileSync(tempPath, `${JSON.stringify(payload, null, 2)}\n`, { mode: 0o600 });
+    renameSync(tempPath, statusFile);
+}
+async function recordInternalSmokeRuntimeStatus(statusFile, ready) {
+    if (!ready) {
+        writeInternalSmokeStatus(statusFile, {
+            ok: false,
+            error: `prepareLocalRuntime failed: ${JSON.stringify(getLocalRuntimeFailReason() ?? null)}`,
+        });
+        return;
+    }
+    try {
+        const response = await handleLocalRuntimeRequest(new Request('http://127.0.0.1/mavis/health'));
+        const body = await response.json().catch(() => null);
+        writeInternalSmokeStatus(statusFile, {
+            ok: response.ok,
+            status: response.status,
+            body,
+            ...(response.ok ? {} : { error: `/mavis/health returned HTTP ${response.status}` }),
+        });
+    }
+    catch (error) {
+        writeInternalSmokeStatus(statusFile, {
+            ok: false,
+            error: error instanceof Error ? error.message : String(error),
+        });
+    }
 }
 function normalizeDesktopAuthBuildEnv(value) {
     if (value === 'test' || value === 'staging' || value === 'prod')
@@ -235,12 +281,30 @@ function createProductionComposition(options = {}) {
                 },
                 setForceQuit: (value) => windowManager.setForceQuit(value),
                 closePrimary: () => {
+                    // Session windows close first so none outlives the primary window
+                    // (Session window drafts are in memory only and are not saved).
+                    closeAllSessionWindows();
                     const window = windowManager.getWindowByType('archon');
                     if (window && !window.isDestroyed())
                         window.close();
                 },
+                destroyAll: () => {
+                    for (const window of BrowserWindow.getAllWindows()) {
+                        try {
+                            if (!window.isDestroyed())
+                                window.destroy();
+                        }
+                        catch (error) {
+                            logLifecycleError('Failed to destroy a window during update shutdown', error);
+                        }
+                    }
+                },
             },
-            beforeQuit: clearGpuSentinel,
+            prepareWindowClose: { run: disposeCaptureSession, timeoutMs: CAPTURE_SHUTDOWN_TIMEOUT_MS },
+            beforeQuit: () => {
+                stopMainMemoryLogging();
+                clearGpuSentinel();
+            },
             confirmNormalQuit: () => confirmQuitWithRunningTasks(windowManager.getWindowByType('archon')),
             focusNormalQuitConfirmation: () => {
                 const window = windowManager.getWindowByType('archon');
@@ -272,10 +336,13 @@ function createProductionComposition(options = {}) {
             observeInstallerHandoff: lifecycleTelemetry.observeInstallerHandoff,
         },
         createLifecycleDependencies: ({ quitCoordinator }) => {
+            const packagedLaunchSmoke = isPackagedLaunchSmokeEnabled();
+            const smokeStatusFile = getPackagedLaunchSmokeStatusFile();
             const incidentController = new RendererIncidentController({
                 now: () => Date.now(),
                 isShuttingDown: () => windowManager.isAppQuitting(),
                 isWindowAlive,
+                releaseRendererResources: (window) => abortRendererProxyStreams(window.webContents),
                 observeIncident: (incident) => {
                     logger_1.default.error({
                         msg: '[RendererIncidentController] Primary renderer incident',
@@ -290,6 +357,7 @@ function createProductionComposition(options = {}) {
                         browserWindow.webContents.reload();
                 },
                 forceCrash: forceCrashRenderer,
+                clearExpectedExit: (window) => clearElectronObservabilityExpectedRendererExit(window.id),
                 showDialog: (request) => showRendererIncidentDialog({
                     parentWindow: request.window,
                     detail: [
@@ -319,11 +387,14 @@ function createProductionComposition(options = {}) {
                     flushDockFileQueue();
                 }
             });
+            const isAutoUpdateCheckDisabled = () => Boolean(isInternalBuild) && (getDesktopConfig?.())?.disableAutoUpdateCheck === true;
             return {
                 isDev: isDev,
                 isTest: isTest,
                 isStaging: isStaging,
                 isInternalBuild: isInternalBuild,
+                warmupLocalRuntimeWhenSignedOut: packagedLaunchSmoke,
+                disableHotUpdateAutoCheck: packagedLaunchSmoke,
                 runtimeTransportMode,
                 registerProtocolScheme: registerProtocolScheme,
                 setupDeepLink: options.singleInstanceLockAlreadyAcquired
@@ -336,15 +407,17 @@ function createProductionComposition(options = {}) {
                 }),
                 setupNativeCrashEvidence: () => crashEvidence.startCrashEvidence(),
                 stopPowerSaveBlocker: stopPowerSaveBlocker,
-                setupPowerResumeRecovery: createPowerResumeRecovery(incidentController),
+                setupPowerResumeRecovery: createPowerResumeRecovery(incidentController, (observation) => lifecycleTelemetry.observeResumeHealth(observation)),
                 setupRendererIncidentRecovery: () => {
                     setPrimaryRendererIncidentHandler((window) => incidentController.attach(window));
+                    setSessionRendererIncidentHandler((window) => incidentController.attach(window));
                     const existingWindow = windowManager.getWindowByType('archon');
                     if (existingWindow)
                         incidentController.attach(existingWindow);
                 },
                 cleanupOldLogs: logger_1.cleanupOldLogs,
                 setupDocumentPreviewProtocolHandler: setupDocumentPreviewProtocolHandler,
+                disposeDocumentPreview: disposePptPreviewRenderHost,
                 setupProtocolHandler: () => setupProtocolHandler({
                     ...(runtimeTransportMode === 'protocol'
                         ? { cloudJsonFetch: handleCloudProtocolJsonRequest }
@@ -352,7 +425,9 @@ function createProductionComposition(options = {}) {
                 }),
                 setupAllIPC: () => setupAllIPC({
                     requestQuit: (intent) => quitCoordinator.requestQuit(intent),
+                    isAutoUpdateCheckDisabled,
                     runtimeTransportMode,
+                    appVersion: app.getVersion(),
                     resolveTrustedWorkspace: documentPreviewWorkspaceAuthority.resolveTrustedWorkspace,
                     resolveTrustedWorkspaceCapability: documentPreviewWorkspaceAuthority.resolveTrustedWorkspaceCapability,
                     onDocumentPreviewSenderDestroyed: documentPreviewWorkspaceAuthority.releaseSender,
@@ -364,11 +439,18 @@ function createProductionComposition(options = {}) {
                 recordStartupMainMilestone: recordElectronStartupMainMilestone,
                 disconnectRemoteControlBridgeBeforeQuit: disconnectRemoteControlBridgeBeforeQuit,
                 cleanupPPTPreviewCache: cleanupPPTPreviewCache,
+                flushBrowserTelemetryBeforeQuit: flushBrowserTelemetryOnQuit,
                 stopLocalRuntime: async () => {
                     // App shutdown owns a global cutoff and may proceed while the old
                     // Utility remains quarantined. Data-dir relocation consumes the
                     // structured stop result directly and has stricter semantics.
-                    await stopLocalRuntime();
+                    try {
+                        await stopLocalRuntime({ forceKillComputerUseOnTimeout: true });
+                    }
+                    finally {
+                        // Send the last supervisor and UI points once the runtime has stopped.
+                        await closeDesktopMetrics();
+                    }
                 },
                 flushMainProcessLogs: logger_1.flushLogs,
                 initializeMcodeToolsIntegration: () => initializeMcodeToolsIntegration({ sharedAuthSession }),
@@ -380,23 +462,38 @@ function createProductionComposition(options = {}) {
                 watchSharedRuntimeAuthProjection: () => watchSharedRuntimeProjection(sharedAuthSession),
                 prepareLocalRuntime: prepareLocalRuntime,
                 onLocalRuntimeWarmupFailed: () => logger_1.default.warn('[LocalRuntime] Warmup after logged-in startup failed'),
-                initScreenshots: initScreenshots,
+                onLocalRuntimeWarmupSettled: smokeStatusFile
+                    ? (ready) => {
+                        void recordInternalSmokeRuntimeStatus(smokeStatusFile, ready);
+                    }
+                    : undefined,
+                disposeScreenshots: disposeCaptureSession,
                 initRuntimeFetchDevTools: createRuntimeFetchDevToolsInitializer(session, {
                     warn: logLifecycleWarning,
                 }),
-                createInitialWindow: () => windowManager.createInitialWindow(),
+                createInitialWindow: async () => {
+                    await windowManager.createInitialWindow();
+                    scheduleComputerUseDaemonReclaim();
+                },
                 flushDockFileQueue: () => {
                     flushDockFileQueue();
                 },
+                notifyConfigIssues: () => notifyConfigIssuesWithRetry(),
+                onConfigIssuesNoticeFailed: (error) => logger_1.default.warn('[ConfigIssues] Notice failed', error),
                 registerActivateHandler,
                 initDesktopSettings: () => initDesktopSettings({ requestQuit: (intent) => quitCoordinator.requestQuit(intent) }),
                 cleanupDesktopSettings: cleanupDesktopSettings,
+                startHotUpdateAutoCheck: () => startHotUpdateAutoCheck({
+                    isAutoUpdateCheckDisabled,
+                }),
                 stopHotUpdateAutoCheck: stopHotUpdateAutoCheck,
                 disposeTerminalSessions: () => getTerminalManager().disposeAll(),
             };
         },
         onReady: () => {
             recordElectronStartupMainMilestone('app_ready');
+            // Heap/RSS breadcrumb for the whole session; stopped on before-quit.
+            startMainMemoryLogging();
             logDisplayInformation();
             app.once('browser-window-created', (_event, window) => {
                 window.once('ready-to-show', () => clearGpuSentinel());

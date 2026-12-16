@@ -1,3 +1,7 @@
+/**
+ * Migration copy (MR1) of v1 `channels/adapters/feishu/feishu-permission-card.ts`.
+ */
+import { isChannelEnglishLocale } from '../../../delivery/receipt-locale.js';
 import { DEFAULT_BOT_NAME, makeHeader } from './feishu-card-header.js';
 /**
  * Feishu / Lark **permission card** encoder + card-action decoder.
@@ -15,9 +19,6 @@ import { DEFAULT_BOT_NAME, makeHeader } from './feishu-card-header.js';
  * this file is safe to import from vitest without pulling axios/protobufjs in.
  * The IM Gateway / daemon are NOT resurrected; only the card-shape lives here.
  */
-// ---------------------------------------------------------------------------
-// Value contract (button payload)
-// ---------------------------------------------------------------------------
 /** Discriminator carried by every permission-card button `value`. */
 const PERMISSION_ACTION_KIND = 'permission_action';
 // ---------------------------------------------------------------------------
@@ -34,25 +35,19 @@ function clampLine(s, max = 300) {
     const text = normalizeText(s);
     return text.length > max ? `${text.slice(0, max - 3)}...` : text;
 }
-// ---------------------------------------------------------------------------
-// Behavior label helpers
-// ---------------------------------------------------------------------------
 /** Terminal-state noun for a resolved permission (used in the resolved card). */
-function permissionResolvedLabel(behavior) {
+function permissionResolvedLabel(behavior, en) {
     switch (behavior) {
         case 'allow':
-            return '已允许(本次)';
+            return en ? 'Allowed (once)' : '已允许(本次)';
         case 'always':
-            return '已始终允许';
+            return en ? 'Always allowed' : '已始终允许';
         case 'deny':
-            return '已拒绝';
+            return en ? 'Denied' : '已拒绝';
         default:
-            return '已处理';
+            return en ? 'Processed' : '已处理';
     }
 }
-// ---------------------------------------------------------------------------
-// Card encoders
-// ---------------------------------------------------------------------------
 /**
  * Build the interactive permission-ask card (Card 2.0). Shows the tool name,
  * optional description, the reason the agent needs the tool, and the concrete
@@ -61,25 +56,29 @@ function permissionResolvedLabel(behavior) {
  * `{ kind: 'permission_action', requestId, behavior }` so the host card-action
  * handler can resolve the click without any out-of-band pending lookup.
  */
-export function buildPermissionCard(renderable, botName = DEFAULT_BOT_NAME) {
-    const lines = [
-        `**🔐 工具授权请求**`,
-        `**工具**: \`${escapeMarkdownCode(renderable.toolName)}\``,
-    ];
+function buildPermissionMarkdownLines(renderable, en) {
+    const lines = en
+        ? ['**🔐 Tool permission request**', `**Tool**: \`${escapeMarkdownCode(renderable.toolName)}\``]
+        : ['**🔐 工具授权请求**', `**工具**: \`${escapeMarkdownCode(renderable.toolName)}\``];
     if (renderable.toolDescription?.trim()) {
         lines.push(`<font color='grey'>${escapeMarkdownCode(clampLine(renderable.toolDescription))}</font>`);
     }
     if (renderable.reason.trim()) {
-        lines.push(`**原因**: ${escapeMarkdownCode(clampLine(renderable.reason))}`);
+        lines.push(`**${en ? 'Reason' : '原因'}**: ${escapeMarkdownCode(clampLine(renderable.reason))}`);
     }
     const rules = (renderable.ruleContents ?? [])
         .map((r) => clampLine(r))
         .filter((r) => r.length > 0);
     if (rules.length > 0) {
-        lines.push(`**将授予**:`);
+        lines.push(en ? '**Grants**:' : '**将授予**:');
         for (const rule of rules)
             lines.push(`- \`${escapeMarkdownCode(rule)}\``);
     }
+    return lines;
+}
+export function buildPermissionCard(renderable, botName = DEFAULT_BOT_NAME, locale) {
+    const en = isChannelEnglishLocale(locale);
+    const lines = buildPermissionMarkdownLines(renderable, en);
     const button = (content, behavior, type) => {
         const value = {
             kind: PERMISSION_ACTION_KIND,
@@ -105,7 +104,7 @@ export function buildPermissionCard(renderable, botName = DEFAULT_BOT_NAME) {
             title: botName,
             subtitle: 'permission',
             template: 'orange',
-            tagText: '授权',
+            tagText: en ? 'Permission' : '授权',
             tagColor: 'orange',
             // `icon: 'lock_outlined'` removed: the orange template + "授权" tag
             // already anchor the header visually; the lock_outlined standard_icon
@@ -129,17 +128,17 @@ export function buildPermissionCard(renderable, botName = DEFAULT_BOT_NAME) {
                         {
                             tag: 'column',
                             width: 'auto',
-                            elements: [button('仅本次允许', 'allow', 'primary')],
+                            elements: [button(en ? 'Allow once' : '仅本次允许', 'allow', 'primary')],
                         },
                         {
                             tag: 'column',
                             width: 'auto',
-                            elements: [button('始终允许', 'always', 'default')],
+                            elements: [button(en ? 'Always allow' : '始终允许', 'always', 'default')],
                         },
                         {
                             tag: 'column',
                             width: 'auto',
-                            elements: [button('拒绝', 'deny', 'danger')],
+                            elements: [button(en ? 'Deny' : '拒绝', 'deny', 'danger')],
                         },
                     ],
                 },
@@ -153,14 +152,21 @@ export function buildPermissionCard(renderable, botName = DEFAULT_BOT_NAME) {
  * Header colour + tag reflect the decision (green = allowed, red = denied).
  * `resolvedByOpenId`, when present, renders a `· 操作人 @user` mention line.
  */
+function permissionResolvedTagText(allowed, en) {
+    if (allowed)
+        return en ? 'Allowed' : '已授权';
+    return en ? 'Denied' : '已拒绝';
+}
 export function buildPermissionResolvedCard(renderable, behavior, resolvedByOpenId, botName = DEFAULT_BOT_NAME) {
+    const en = isChannelEnglishLocale();
     const allowed = behavior !== 'deny';
     const statusIcon = allowed ? '✅' : '🚫';
     const lines = [
-        `${statusIcon} **${permissionResolvedLabel(behavior)}** · \`${escapeMarkdownCode(renderable.toolName)}\``,
+        `${statusIcon} **${permissionResolvedLabel(behavior, en)}** · \`${escapeMarkdownCode(renderable.toolName)}\``,
     ];
     if (resolvedByOpenId && resolvedByOpenId.trim()) {
-        lines.push(`<font color='grey'>操作人 <at id=${resolvedByOpenId.trim()}></at></font>`);
+        const actorLabel = en ? 'Resolved by' : '操作人';
+        lines.push(`<font color='grey'>${actorLabel} <at id=${resolvedByOpenId.trim()}></at></font>`);
     }
     return {
         schema: '2.0',
@@ -171,7 +177,7 @@ export function buildPermissionResolvedCard(renderable, behavior, resolvedByOpen
             title: botName,
             subtitle: 'permission',
             template: allowed ? 'green' : 'red',
-            tagText: allowed ? '已授权' : '已拒绝',
+            tagText: permissionResolvedTagText(allowed, en),
             tagColor: allowed ? 'green' : 'red',
         }),
         body: {
@@ -179,9 +185,6 @@ export function buildPermissionResolvedCard(renderable, behavior, resolvedByOpen
         },
     };
 }
-// ---------------------------------------------------------------------------
-// Card-action decoder
-// ---------------------------------------------------------------------------
 function toObject(value) {
     if (typeof value !== 'object' || value === null || Array.isArray(value))
         return null;

@@ -1,0 +1,232 @@
+{
+  "contractVersion": 1,
+  "pathPolicy": "agent-plugin",
+  "enforceWindowsNames": true,
+  "cases": [
+    {
+      "name": "agent-plugin-non-ascii-paths",
+      "entries": [
+        {
+          "path": "skills/研究/SKILL.md",
+          "kind": "file",
+          "contentUtf8": "---\nname: research\ndescription: Research a topic\n---\n\nUse the available tools.\n"
+        },
+        {
+          "path": "assets/说明.md",
+          "kind": "file",
+          "contentUtf8": "说明\n"
+        }
+      ]
+    },
+    {
+      "name": "agent-plugin-nfd-path",
+      "entries": [
+        {
+          "path": "skills/cafe\u0301/SKILL.md",
+          "kind": "file",
+          "contentUtf8": "---\nname: research\ndescription: Research a topic\n---\n\nUse the available tools.\n"
+        }
+      ]
+    },
+    {
+      "name": "agent-plugin-nfc-path",
+      "entries": [
+        {
+          "path": "skills/café/SKILL.md",
+          "kind": "file",
+          "contentUtf8": "---\nname: research\ndescription: Research a topic\n---\n\nUse the available tools.\n"
+        }
+      ]
+    },
+    {
+      "name": "agent-plugin-spaces-and-punctuation",
+      "entries": [
+        {
+          "path": "references/product brief.md",
+          "kind": "file",
+          "contentUtf8": "x\n"
+        },
+        {
+          "path": "docs/(redirects)/guide.md",
+          "kind": "file",
+          "contentUtf8": "x\n"
+        },
+        {
+          "path": "notes/a&b [draft] #1.md",
+          "kind": "file",
+          "contentUtf8": "x\n"
+        },
+        {
+          "path": "con-tools/CONFIG.md",
+          "kind": "file",
+          "contentUtf8": "x\n"
+        }
+      ]
+    },
+    {
+      "name": "agent-plugin-long-s-is-not-folded",
+      "entries": [
+        {
+          "path": "\u017f.md",
+          "kind": "file",
+          "contentUtf8": "x\n"
+        },
+        {
+          "path": "s.md",
+          "kind": "file",
+          "contentUtf8": "x\n"
+        }
+      ]
+    },
+    {
+      "name": "agent-plugin-nfd-nfc-collision",
+      "entries": [
+        {
+          "path": "skills/cafe\u0301/SKILL.md",
+          "kind": "file",
+          "contentUtf8": "---\nname: research\ndescription: Research a topic\n---\n\nUse the available tools.\n"
+        },
+        {
+          "path": "skills/café/SKILL.md",
+          "kind": "file",
+          "contentUtf8": "---\nname: research\ndescription: Research a topic\n---\n\nUse the available tools.\n"
+        }
+      ]
+    },
+    {
+      "name": "agent-plugin-final-sigma-collision",
+      "entries": [
+        {
+          "path": "ΟΔΟΣ/a.md",
+          "kind": "file",
+          "contentUtf8": "x\n"
+        },
+        {
+          "path": "οδοσ/b.md",
+          "kind": "file",
+          "contentUtf8": "x\n"
+        }
+      ]
+    },
+    {
+      "name": "agent-plugin-dotted-capital-i-collision",
+      "entries": [
+        {
+          "path": "\u0130ndex.md",
+          "kind": "file",
+          "contentUtf8": "x\n"
+        },
+        {
+          "path": "index.md",
+          "kind": "file",
+          "contentUtf8": "x\n"
+        }
+      ]
+    },
+    {
+      "name": "agent-plugin-kelvin-sign-collision",
+      "entries": [
+        {
+          "path": "\u212a.md",
+          "kind": "file",
+          "contentUtf8": "x\n"
+        },
+        {
+          "path": "k.md",
+          "kind": "file",
+          "contentUtf8": "x\n"
+        }
+      ]
+    },
+    {
+      "name": "agent-plugin-windows-question-mark",
+      "entries": [
+        {
+          "path": "references/FAQ?.md",
+          "kind": "file",
+          "contentUtf8": "x\n"
+        }
+      ]
+    },
+    {
+      "name": "agent-plugin-windows-colon",
+      "entries": [
+        {
+          "path": "notes/12:30.md",
+          "kind": "file",
+          "contentUtf8": "x\n"
+        }
+      ]
+    },
+    {
+      "name": "agent-plugin-windows-angle-pipe-quote-star",
+      "entries": [
+        {
+          "path": "a<b>|\"*.md",
+          "kind": "file",
+          "contentUtf8": "x\n"
+        }
+      ]
+    },
+    {
+      "name": "agent-plugin-windows-trailing-dot",
+      "entries": [
+        {
+          "path": "assets/icon.",
+          "kind": "file",
+          "contentUtf8": "x\n"
+        }
+      ]
+    },
+    {
+      "name": "agent-plugin-windows-trailing-space",
+      "entries": [
+        {
+          "path": "docs /readme.md",
+          "kind": "file",
+          "contentUtf8": "x\n"
+        }
+      ]
+    },
+    {
+      "name": "agent-plugin-windows-reserved-with-extension",
+      "entries": [
+        {
+          "path": "assets/CON.txt",
+          "kind": "file",
+          "contentUtf8": "x\n"
+        }
+      ]
+    },
+    {
+      "name": "agent-plugin-windows-reserved-lowercase-directory",
+      "entries": [
+        {
+          "path": "aux/readme.md",
+          "kind": "file",
+          "contentUtf8": "x\n"
+        }
+      ]
+    },
+    {
+      "name": "agent-plugin-windows-reserved-multi-extension",
+      "entries": [
+        {
+          "path": "logs/Lpt9.tar.gz",
+          "kind": "file",
+          "contentUtf8": "x\n"
+        }
+      ]
+    },
+    {
+      "name": "agent-plugin-windows-reserved-com",
+      "entries": [
+        {
+          "path": "com1",
+          "kind": "file",
+          "contentUtf8": "x\n"
+        }
+      ]
+    }
+  ]
+}

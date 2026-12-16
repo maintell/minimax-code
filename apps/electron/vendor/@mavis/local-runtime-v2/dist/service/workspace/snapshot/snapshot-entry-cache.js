@@ -64,6 +64,9 @@ function disposeWorkspaceEntry(entry) {
     entry.metadata = undefined;
     entry.baseRequest = undefined;
     entry.fullRequest = undefined;
+    for (const controller of entry.activeComputeControllers)
+        controller.abort();
+    entry.activeComputeControllers.clear();
     entry.metadataRequest = undefined;
 }
 function countIdleWorkspaceEntries(entries) {

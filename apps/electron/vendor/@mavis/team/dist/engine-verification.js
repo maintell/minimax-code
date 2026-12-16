@@ -8,7 +8,6 @@ import { Role } from '@mavis/agent-core/protocol/agent-message';
 import { buildVerificationPrompt } from './prompt-builder.js';
 import { parseVerifierResponse } from './structured-response.js';
 import { createEngineMessenger, sendError, sendFailed, } from './engine-communication.js';
-// ─── Verification Phase ─────────────────────────────────────────────
 export async function runVerificationPhase(planId, _plan, deps) {
     const ctx = backgroundCtx();
     const { store, communication } = deps;
@@ -26,7 +25,6 @@ export async function runVerificationPhase(planId, _plan, deps) {
     for (const result of toVerify) {
         deps.transitionTask(ctx, planId, result.task_id, 'verifying');
     }
-    // Run all task verifications in parallel
     await Promise.allSettled(toVerify.map(async (result) => {
         const task = allTasks.find((t) => t.id === result.task_id);
         if (!task)
@@ -44,7 +42,6 @@ export async function runVerificationPhase(planId, _plan, deps) {
             deps.transitionTask(ctx, planId, result.task_id, 'done');
             return;
         }
-        // Run objective gates first (if any)
         const gatesPassed = await runObjectiveGates(planId, task, store, deps.gateRunner);
         if (!gatesPassed) {
             const gateFailureResult = {
@@ -59,7 +56,6 @@ export async function runVerificationPhase(planId, _plan, deps) {
             });
             return;
         }
-        // Agent verification — run ALL verifiers for this task in parallel, collect results
         const verifierResults = await runVerifiersInParallel(verifiers, (verifierAgent) => runSingleVerifier(planId, task, result, verifierAgent, _plan, deps, messenger));
         const allPassed = verifierResults.every((v) => v.passed);
         const summaryParts = verifierResults
@@ -86,7 +82,6 @@ export function normalizeVerifiers(verifiedBy) {
         return [verifiedBy];
     return [];
 }
-// ─── Objective Gates ────────────────────────────────────────────────
 async function runObjectiveGates(planId, task, store, gateRunner) {
     const ctx = backgroundCtx();
     if (task.gates.length === 0)
@@ -142,7 +137,6 @@ export async function runVerifiersInParallel(verifiers, runOne) {
         return { agent, passed: false, summary: `Verifier crashed: ${reason}` };
     });
 }
-// ─── Single Verifier ────────────────────────────────────────────────
 async function runSingleVerifier(planId, task, result, verifierAgent, _plan, deps, messenger) {
     const ctx = backgroundCtx();
     const { store, sessions, reporting, workspace } = deps;

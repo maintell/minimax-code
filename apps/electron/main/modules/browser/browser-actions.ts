@@ -1,12 +1,8 @@
-/**
- * Browser Actions
- * 浏览器工具动作实现（所有 Browser Tools 的具体实现）
- */
 import * as fs from "fs";
 import * as path from "path";
 import { app } from "electron";
 import turndown from "turndown";
-import { ElementMapManager, abortableDelay, withTimeout, BROWSER_TIMEOUTS, isBrowserOperationInterruption, throwIfAborted, CDPTextInputError } from "@mavis/browser-core";
+import { ElementMapManager, abortableDelay, buildScrollSnapshotExpression, withTimeout, BROWSER_TIMEOUTS, isBrowserOperationInterruption, throwIfAborted, CDPTextInputError } from "@mavis/browser-core";
 import { getCategoryLogger } from "../../utils/logger";
 import { CDPHelper } from "./cdp-helper";
 // 页面加载超时时间 (ms)
@@ -88,6 +84,26 @@ function urlsEquivalent(left, right) {
         return false;
     }
 }
+function needsHashPreparation(currentUrl, requestedUrl) {
+    if (urlsEquivalent(currentUrl, requestedUrl))
+        return false;
+    try {
+        const current = new URL(currentUrl);
+        const requested = new URL(requestedUrl);
+        if (!requested.href.includes('#'))
+            return false;
+        current.hash = '';
+        requested.hash = '';
+        return current.href === requested.href;
+    }
+    catch {
+        return false;
+    }
+}
+function isSameDocumentNavigation(args) {
+    const details = eventRecord(args[1]);
+    return 'isSameDocument' in details ? details.isSameDocument === true : args[2] === true;
+}
 function scrollSnapshot(value) {
     if (value === null || typeof value !== 'object')
         return null;
@@ -113,10 +129,6 @@ function scrollSnapshot(value) {
         return null;
     return candidate;
 }
-/**
- * 浏览器动作执行器
- * 所有 Browser Tools 的具体实现
- */
 export class BrowserActions {
     constructor() {
         this.webContents = null;
@@ -131,12 +143,8 @@ export class BrowserActions {
         };
         this.elementMapManager = new ElementMapManager();
     }
-    /**
-     * 设置 WebContents 引用
-     */
     setWebContents(webContents) {
         this.webContents = webContents;
-        // 同时更新 CDPHelper
         if (webContents) {
             this.cdpHelper = new CDPHelper(webContents, () => this.getInputCoordinateScale());
         }
@@ -150,9 +158,6 @@ export class BrowserActions {
     setInputCoordinateScaleProvider(provider) {
         this.getInputCoordinateScale = provider;
     }
-    /**
-     * 获取 CDPHelper 实例
-     */
     getCDPHelper() {
         return this.cdpHelper;
     }
@@ -160,29 +165,17 @@ export class BrowserActions {
         const scale = this.getInputCoordinateScale();
         return Number.isFinite(scale) && scale > 0 ? scale : 1;
     }
-    /**
-     * 获取 ElementMapManager 实例
-     */
     getElementMapManager() {
         return this.elementMapManager;
     }
-    /**
-     * 设置边界
-     */
     setBounds(bounds) {
         this.bounds = bounds;
     }
-    /**
-     * 获取 WebContents
-     */
     get wc() {
         if (!this.webContents || this.webContents.isDestroyed?.())
             return null;
         return this.webContents;
     }
-    // ============================================
-    // 工具方法
-    // ============================================
     sleep(ms, signal) {
         return abortableDelay(ms, signal);
     }
@@ -207,7 +200,6 @@ export class BrowserActions {
             };
           })()
         `);
-                // 页面已完成加载且有实际内容
                 if (pageState.readyState === 'complete' &&
                     pageState.hasContent &&
                     pageState.bodyChildCount > 0) {
@@ -229,12 +221,14 @@ export class BrowserActions {
      * delayed about:blank finish from controller initialization cannot be
      * reported as a successful user-facing load.
      */
-    loadPresentationUrl(wc, requestedUrl, timeout = PAGE_LOAD_TIMEOUT) {
+    loadPresentationUrl(wc, requestedUrl, options = {}, timeout = PAGE_LOAD_TIMEOUT) {
         return new Promise((resolve, reject) => {
             let settled = false;
             let targetStarted = false;
             let targetCommitted = false;
             let committedUrl = '';
+            let documentLoadIssued = false;
+            const lifetime = new AbortController();
             const cleanup = () => {
                 clearTimeout(timeoutId);
                 wc.removeListener('did-start-navigation', onStartNavigation);
@@ -243,6 +237,8 @@ export class BrowserActions {
                 wc.removeListener('did-finish-load', onFinishLoad);
                 wc.removeListener('did-fail-load', onFailLoad);
                 wc.removeListener('destroyed', onDestroyed);
+                options.signal?.removeEventListener('abort', onAbort);
+                lifetime.abort();
             };
             const settle = (error) => {
                 if (settled)
@@ -257,6 +253,8 @@ export class BrowserActions {
             const onStartNavigation = (...args) => {
                 if (!isMainFrameNavigation(args))
                     return;
+                if (options.forceNewDocument && (!documentLoadIssued || isSameDocumentNavigation(args)))
+                    return;
                 const navigationUrl = navigationEventUrl(args);
                 if (urlsEquivalent(navigationUrl, requestedUrl))
                     targetStarted = true;
@@ -268,14 +266,19 @@ export class BrowserActions {
                 // did-navigate event records the URL that actually committed.
             };
             const onNavigate = (...args) => {
+                if (options.forceNewDocument && (!documentLoadIssued || !targetStarted))
+                    return;
                 const navigationUrl = navigationEventUrl(args);
                 if (!targetStarted) {
                     if (!urlsEquivalent(navigationUrl, requestedUrl))
                         return;
                     targetStarted = true;
                 }
-                targetCommitted = true;
                 committedUrl = navigationUrl;
+                if (targetCommitted)
+                    return;
+                targetCommitted = true;
+                options.onDocumentCommitted?.();
             };
             const onFinishLoad = () => {
                 if (!targetStarted || !targetCommitted)
@@ -288,11 +291,13 @@ export class BrowserActions {
                 settle();
             };
             const onFailLoad = (...args) => {
+                if (options.forceNewDocument && !documentLoadIssued)
+                    return;
                 const errorCode = typeof args[1] === 'number' ? args[1] : 0;
                 const errorDescription = typeof args[2] === 'string' ? args[2] : 'Navigation failed';
                 const validatedUrl = typeof args[3] === 'string' ? args[3] : '';
                 const isMainFrame = args[4] !== false;
-                if (!isMainFrame || errorCode === -3)
+                if (!isMainFrame || (errorCode === -3 && !options.forceNewDocument))
                     return;
                 if (!targetStarted && !urlsEquivalent(validatedUrl, requestedUrl))
                     return;
@@ -302,6 +307,17 @@ export class BrowserActions {
             const onDestroyed = () => {
                 settle(new Error('Browser was destroyed while loading the page'));
             };
+            const onAbort = () => {
+                if (targetCommitted)
+                    return;
+                try {
+                    wc.stop();
+                }
+                catch {
+                    // The page may already have gone away.
+                }
+                settle(new Error('ABORTED: Browser action was cancelled'));
+            };
             const timeoutId = setTimeout(() => settle(new Error('PAGE_LOAD_TIMEOUT')), timeout);
             timeoutId.unref?.();
             wc.on('did-start-navigation', onStartNavigation);
@@ -310,22 +326,44 @@ export class BrowserActions {
             wc.on('did-finish-load', onFinishLoad);
             wc.on('did-fail-load', onFailLoad);
             wc.on('destroyed', onDestroyed);
-            try {
+            options.signal?.addEventListener('abort', onAbort, { once: true });
+            if (options.signal?.aborted) {
+                onAbort();
+                return;
+            }
+            const start = async () => {
+                if (options.forceNewDocument && needsHashPreparation(wc.getURL(), requestedUrl)) {
+                    // Adopt the requested fragment before replacing the document, while the old launch
+                    // identity still applies. loadURL alone may only perform an in-page navigation.
+                    await wc.loadURL(requestedUrl);
+                    if (!urlsEquivalent(wc.getURL(), requestedUrl))
+                        throw new Error('Browser navigation changed before document reload');
+                }
+                if (settled)
+                    return;
+                const beforeUrl = wc.getURL();
+                if (options.beforeDocumentLoad)
+                    await options.beforeDocumentLoad(lifetime.signal);
+                if (settled)
+                    return;
+                options.signal?.throwIfAborted();
+                if (options.forceNewDocument && !urlsEquivalent(wc.getURL(), beforeUrl))
+                    throw new Error('Browser navigation changed before document reload');
+                documentLoadIssued = true;
+                if (options.forceNewDocument && urlsEquivalent(wc.getURL(), requestedUrl)) {
+                    wc.reload();
+                    return;
+                }
                 void wc.loadURL(requestedUrl).catch((error) => {
                     const message = String(error);
-                    if (targetStarted && message.includes('ERR_ABORTED'))
+                    if (!options.forceNewDocument && targetStarted && message.includes('ERR_ABORTED'))
                         return;
                     settle(error);
                 });
-            }
-            catch (error) {
-                settle(error);
-            }
+            };
+            void start().catch(settle);
         });
     }
-    /**
-     * 解析 normalized_position，支持对象或 JSON 字符串
-     */
     parseNormalizedPosition(pos) {
         if (!pos)
             return null;
@@ -357,9 +395,6 @@ export class BrowserActions {
         }
         return { x: pos.x, y: pos.y };
     }
-    /**
-     * 将归一化坐标转换为像素坐标
-     */
     async normalizedToPixel(normalizedX, normalizedY) {
         const { width, height } = await this.getCssViewportSize();
         return {
@@ -376,80 +411,7 @@ export class BrowserActions {
         const wc = this.wc;
         if (!wc)
             return null;
-        const command = { point, axis };
-        const raw = await wc.executeJavaScript(`(() => {
-      const command = ${JSON.stringify(command)};
-      const documentScroller = document.scrollingElement || document.documentElement;
-      const ownerRegistryKey = Symbol.for('mavis.browser.scroll-owner-registry');
-      const ownerRegistry =
-        globalThis[ownerRegistryKey] ||
-        (globalThis[ownerRegistryKey] = { nextId: 1, ids: new WeakMap() });
-      const ownerId = (element) => {
-        if (element === documentScroller) return 'document';
-        let id = ownerRegistry.ids.get(element);
-        if (!id) {
-          id = 'element:' + ownerRegistry.nextId++;
-          ownerRegistry.ids.set(element, id);
-        }
-        return id;
-      };
-      const isScrollable = (element) => {
-        if (!(element instanceof Element)) return false;
-        const style = getComputedStyle(element);
-        const overflow = command.axis === 'y' ? style.overflowY : style.overflowX;
-        const allowsUserScroll = overflow === 'auto' || overflow === 'scroll' || overflow === 'overlay';
-        const hasOverflow =
-          command.axis === 'y'
-            ? element.scrollHeight > element.clientHeight + ${SCROLL_BOUNDARY_EPSILON}
-            : element.scrollWidth > element.clientWidth + ${SCROLL_BOUNDARY_EPSILON};
-        return allowsUserScroll && hasOverflow;
-      };
-      const resolveScrollTarget = (point) => {
-        let element = point ? document.elementFromPoint(point.x, point.y) : documentScroller;
-        if (element instanceof HTMLIFrameElement) return null;
-        if (point) {
-          while (element && element !== documentScroller && !isScrollable(element)) {
-            element = element.parentElement;
-          }
-        }
-        if (!element || (element !== documentScroller && !isScrollable(element))) {
-          element = documentScroller;
-        }
-        return element || null;
-      };
-      const element = resolveScrollTarget(command.point);
-      if (!element) {
-        return {
-          ownerId: 'unknown',
-          kind: 'unknown',
-          scrollable: false,
-          scrollTop: 0,
-          scrollLeft: 0,
-          scrollHeight: 0,
-          scrollWidth: 0,
-          clientHeight: 0,
-          clientWidth: 0,
-        };
-      }
-      const hasScrollableExtent =
-        command.axis === 'y'
-          ? element.scrollHeight > element.clientHeight + ${SCROLL_BOUNDARY_EPSILON}
-          : element.scrollWidth > element.clientWidth + ${SCROLL_BOUNDARY_EPSILON};
-      return {
-        ownerId: ownerId(element),
-        kind: element === documentScroller ? 'document' : 'element',
-        scrollable:
-          element === documentScroller
-            ? hasScrollableExtent
-            : isScrollable(element),
-        scrollTop: Number(element.scrollTop || 0),
-        scrollLeft: Number(element.scrollLeft || 0),
-        scrollHeight: Number(element.scrollHeight || 0),
-        scrollWidth: Number(element.scrollWidth || 0),
-        clientHeight: Number(element.clientHeight || 0),
-        clientWidth: Number(element.clientWidth || 0),
-      };
-    })()`);
+        const raw = await wc.executeJavaScript(buildScrollSnapshotExpression(point, axis));
         return scrollSnapshot(raw);
     }
     async poll(fn, timeout, interval) {
@@ -471,9 +433,6 @@ export class BrowserActions {
             this.cdpHelper.startDOMListenerInBackground();
         }
     }
-    /**
-     * 停止 DOM 变化监听
-     */
     stopDOMListener() {
         if (this.cdpHelper) {
             this.cdpHelper.stopDOMListener();
@@ -506,28 +465,23 @@ export class BrowserActions {
         };
         try {
             logPhase('start', { forceUpdate: options?.forceUpdate === true });
-            // 智能等待 DOM 稳定
             if (this.cdpHelper) {
                 await this.cdpHelper.waitForDOMStable({
                     ...options?.waitOptions,
                     ...(options?.signal ? { signal: options.signal } : {}),
                 });
                 logPhase('dom-stable');
-                // 如果不是强制更新，且 DOM 没有变化，直接返回当前状态
                 if (!options?.forceUpdate && !this.cdpHelper.needsUpdate()) {
                     return this.elementMapManager.generateBrowserStateTag();
                 }
             }
             else {
-                // 没有 CDP Helper 时，使用固定等待
                 await this.sleep(200, options?.signal);
             }
-            // 如果没有设置缓存目录，使用默认目录
             if (!this.elementMapManager.getCacheDir()) {
                 const defaultDir = path.join(app.getPath('userData'), 'browser-cache', 'element-maps');
                 this.elementMapManager.setCacheDir(defaultDir);
             }
-            // 并行获取：可交互元素 + 页面基础信息
             const [interactiveElements, pageInfo] = await Promise.all([
                 this.cdpHelper?.getInteractiveElements(options?.signal) ?? Promise.resolve([]),
                 withTimeout(() => wc.executeJavaScript(`
@@ -593,7 +547,6 @@ export class BrowserActions {
             // 更新 ElementMapManager（会自动保存到文件）
             await this.elementMapManager.update(interactiveElements, pageInfo, this.cdpHelper?.getLastSemanticPageTree() ?? null);
             logPhase('complete');
-            // 清除脏标记
             if (this.cdpHelper) {
                 this.cdpHelper.clearDirty();
             }
@@ -608,22 +561,19 @@ export class BrowserActions {
             return '';
         }
     }
-    // ============================================
-    // 导航操作
-    // ============================================
     /**
      * Load a page for the user-facing embedded Browser without eagerly building
      * the Agent ElementMap. Agent navigation keeps using navigate(), while the
      * first inspect rebuilds a fresh map after any presentation navigation.
      */
-    async loadForPresentation(params) {
+    async loadForPresentation(params, options = {}) {
         const startTime = Date.now();
         const wc = this.wc;
         if (!wc) {
             return { success: false, error: 'Browser not created or destroyed', url: '', title: '' };
         }
         try {
-            await this.loadPresentationUrl(wc, params.url);
+            await this.loadPresentationUrl(wc, params.url, options);
             return {
                 success: true,
                 url: wc.getURL() || params.url,
@@ -649,9 +599,6 @@ export class BrowserActions {
             };
         }
     }
-    /**
-     * 导航到指定 URL
-     */
     async navigate(params, options = {}) {
         const startTime = Date.now();
         const wc = this.wc;
@@ -706,11 +653,10 @@ export class BrowserActions {
             // 使用更长的等待时间，因为 SPA 应用需要时间渲染
             await this.waitForPageReady(wc, 5000);
             logPhase('page-ready-settled');
-            // 导航成功后更新 ElementMap 并获取 browserState
             const browserState = options.prepareElementMap === false
                 ? ''
                 : await this.updateElementMapAfterAction({
-                    forceUpdate: true, // 导航后强制更新
+                    forceUpdate: true,
                     waitOptions: {
                         timeout: 3000,
                         stableTime: 500, // 等待更长时间确保 DOM 稳定
@@ -757,9 +703,6 @@ export class BrowserActions {
             };
         }
     }
-    /**
-     * 后退
-     */
     async goBack() {
         const wc = this.wc;
         if (!wc) {
@@ -767,16 +710,12 @@ export class BrowserActions {
         }
         if (wc.navigationHistory.canGoBack()) {
             wc.navigationHistory.goBack();
-            // 等待导航完成后更新 ElementMap
             await this.sleep(500);
             const browserState = await this.updateElementMapAfterAction();
             return { success: true, browserState: browserState || undefined };
         }
         return { success: false, error: 'Cannot go back' };
     }
-    /**
-     * 前进
-     */
     async goForward() {
         const wc = this.wc;
         if (!wc) {
@@ -784,25 +723,19 @@ export class BrowserActions {
         }
         if (wc.navigationHistory.canGoForward()) {
             wc.navigationHistory.goForward();
-            // 等待导航完成后更新 ElementMap
             await this.sleep(500);
             const browserState = await this.updateElementMapAfterAction();
             return { success: true, browserState: browserState || undefined };
         }
         return { success: false, error: 'Cannot go forward' };
     }
-    /**
-     * 刷新
-     */
     async reload() {
         const wc = this.wc;
         if (!wc) {
             return { success: false, error: 'Browser not created or destroyed' };
         }
         wc.reload();
-        // 等待页面完全重新加载
         await this.waitForPageReady(wc, 5000);
-        // 更新 ElementMap
         const browserState = await this.updateElementMapAfterAction({
             forceUpdate: true,
             waitOptions: {
@@ -813,9 +746,6 @@ export class BrowserActions {
         });
         return { success: true, browserState: browserState || undefined };
     }
-    // ============================================
-    // 交互操作
-    // ============================================
     async resolveTargetPoint(target, scrollIntoView = true) {
         const wc = this.wc;
         if (!wc)
@@ -996,7 +926,6 @@ export class BrowserActions {
                         throw error;
                 }
             }
-            // 方式1：通过 index 使用 backendNodeId（推荐）
             if (params.index !== undefined) {
                 const element = this.elementMapManager.getElementById(params.index);
                 if (!element) {
@@ -1007,7 +936,6 @@ export class BrowserActions {
                     };
                 }
                 if (!element.backendNodeId) {
-                    // 降级到使用归一化坐标点击后输入
                     const { x, y } = await this.normalizedToPixel(element.normalizedPosition.x, element.normalizedPosition.y);
                     if (!this.cdpHelper)
                         throw new Error('CDP helper not available');
@@ -1016,7 +944,6 @@ export class BrowserActions {
                         ...(signal ? { signal } : {}),
                     });
                     await this.sleep(100, signal);
-                    // 输入文本
                     if (delay && delay > 0) {
                         for (const char of params.text) {
                             throwIfAborted(signal);
@@ -1038,7 +965,6 @@ export class BrowserActions {
                         });
                     }
                     else {
-                        // 使用 CDP 通过 backendNodeId 输入
                         await this.cdpHelper.typeByBackendNodeId(element.backendNodeId, params.text, {
                             clear: params.clear,
                             delay,
@@ -1054,7 +980,6 @@ export class BrowserActions {
                     };
                 }
             }
-            // 方式2：通过归一化坐标
             else {
                 const normalizedPos = this.parseNormalizedPosition(params.normalized_position);
                 if (normalizedPos) {
@@ -1067,7 +992,6 @@ export class BrowserActions {
                     });
                     await this.sleep(100, signal);
                 }
-                // 方式3：通过 CSS 选择器
                 else if (params.selector) {
                     throwIfAborted(signal);
                     const selectorJson = JSON.stringify(params.selector);
@@ -1085,7 +1009,6 @@ export class BrowserActions {
           `);
                     throwIfAborted(signal);
                 }
-                // 输入文本（对于非 index 方式）
                 if (delay && delay > 0) {
                     for (const char of params.text) {
                         throwIfAborted(signal);
@@ -1123,9 +1046,6 @@ export class BrowserActions {
             return { success: false, error: String(error), duration: Date.now() - startTime };
         }
     }
-    /**
-     * 按下键盘按键
-     */
     async pressKey(params) {
         const startTime = Date.now();
         const wc = this.wc;
@@ -1179,9 +1099,6 @@ export class BrowserActions {
             return { success: false, error: String(error), duration: Date.now() - startTime };
         }
     }
-    /**
-     * 滚动
-     */
     async scroll(params) {
         const wc = this.wc;
         if (!wc) {
@@ -1214,7 +1131,7 @@ export class BrowserActions {
             else if (direction === 'down')
                 scrollY = distance;
             let targetPoint = null;
-            if (params.index !== undefined || params.selector) {
+            if (params.index !== undefined || params.selector || params.position) {
                 const { x, y } = await this.resolveTargetPoint(params, false);
                 const pointInViewport = Number.isFinite(x) &&
                     Number.isFinite(y) &&
@@ -1348,9 +1265,6 @@ export class BrowserActions {
             };
         }
     }
-    /**
-     * 悬停
-     */
     async hover(params) {
         const wc = this.wc;
         if (!wc) {
@@ -1513,12 +1427,6 @@ export class BrowserActions {
             return { success: false, error: String(error) };
         }
     }
-    // ============================================
-    // 高级操作
-    // ============================================
-    /**
-     * 等待条件
-     */
     async waitFor(params) {
         const startTime = Date.now();
         const timeout = params.timeout || 30000;
@@ -1529,37 +1437,44 @@ export class BrowserActions {
             }
             const state = params.state || 'visible';
             const selectorJson = JSON.stringify(params.selector);
+            // Every match counts, as in Browser Core's wait: the first match being a
+            // hidden input or template row must not hide a visible one.
+            let last = { matched: 0, visible: 0 };
             try {
                 await this.poll(async () => {
-                    const result = await wc.executeJavaScript(`
+                    last = await wc.executeJavaScript(`
               (function() {
-                const selector = ${selectorJson};
-                const el = document.querySelector(selector);
-                if (!el) return { exists: false, visible: false };
-                const style = window.getComputedStyle(el);
-                const visible = style.display !== 'none' &&
-                               style.visibility !== 'hidden' &&
-                               style.opacity !== '0';
-                return { exists: true, visible };
+                const elements = Array.from(document.querySelectorAll(${selectorJson}));
+                const visible = elements.filter((el) => {
+                  const style = window.getComputedStyle(el);
+                  return style.display !== 'none' &&
+                    style.visibility !== 'hidden' &&
+                    style.opacity !== '0';
+                }).length;
+                return { matched: elements.length, visible };
               })();
             `);
                     switch (state) {
-                        case 'attached':
-                            return result.exists;
                         case 'detached':
-                            return !result.exists;
+                            return last.matched === 0;
                         case 'visible':
-                            return result.exists && result.visible;
+                            return last.visible > 0;
                         case 'hidden':
-                            return !result.exists || !result.visible;
+                            return last.visible === 0;
                         default:
-                            return result.exists;
+                            return last.matched > 0;
                     }
                 }, timeout, 100);
                 return { success: true, duration: Date.now() - startTime };
             }
             catch (error) {
-                return { success: false, error: String(error), duration: Date.now() - startTime };
+                return {
+                    success: false,
+                    error: String(error),
+                    matched: last.matched,
+                    visible: last.visible,
+                    duration: Date.now() - startTime,
+                };
             }
         }
         else if (params.text) {
@@ -1657,9 +1572,6 @@ export class BrowserActions {
             };
         }
     }
-    // ============================================
-    // 获取信息
-    // ============================================
     async inspect(_params = {}, options = {}) {
         const startTime = Date.now();
         const wc = this.wc;
@@ -1725,7 +1637,6 @@ export class BrowserActions {
                 height: result.height,
                 duration: Date.now() - startTime,
             };
-            // 如果提供了保存路径，则保存到文件
             if (params.file_path) {
                 try {
                     const buffer = Buffer.from(result.data, 'base64');
@@ -1778,7 +1689,6 @@ export class BrowserActions {
           }
         })
       `);
-            // 获取 HTML
             let html;
             if (params.selector) {
                 const selectorJson = JSON.stringify(params.selector);
@@ -1845,14 +1755,12 @@ export class BrowserActions {
           })();
         `);
             }
-            // 构建结果
             const result = {
                 success: true,
                 url: wc.getURL(),
                 title: wc.getTitle(),
                 duration: Date.now() - startTime,
             };
-            // 保存 HTML 到文件
             if (params.file_path) {
                 try {
                     const dir = path.dirname(params.file_path);
@@ -1876,9 +1784,6 @@ export class BrowserActions {
             };
         }
     }
-    /**
-     * 将 HTML 文件转换为 Markdown
-     */
     async htmlToMarkdown(params) {
         const startTime = Date.now();
         try {

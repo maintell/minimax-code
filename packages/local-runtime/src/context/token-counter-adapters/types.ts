@@ -25,6 +25,7 @@ export interface RemoteTokenCountContext {
    * counter may only serialize this value and must never prepare it itself.
    */
   preparedPayload?: unknown;
+  fetchFn?: typeof fetch;
   signal?: AbortSignal;
 }
 
@@ -52,7 +53,6 @@ export interface RemoteTokenCounter {
 
 export interface RemoteTokenCounterHttpRequest {
   url: string;
-  unsupportedCacheKey: string;
   body: unknown;
   headers: Record<string, string>;
   hasImages: boolean;

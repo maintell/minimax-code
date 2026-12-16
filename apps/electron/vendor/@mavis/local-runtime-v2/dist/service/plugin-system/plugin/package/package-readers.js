@@ -1,5 +1,7 @@
 import { lstat, readdir, realpath } from 'node:fs/promises';
 import path from 'node:path';
+import { mcpServerLaunchConfig } from '../../mcp/config.js';
+import { APPEARANCE_PACKAGE_SIZE_LIMITS } from '../appearance/size-limits.js';
 import { readAgentPluginPackage } from './agent-plugin-reader.js';
 import { readCompatiblePluginPackage } from './compatibility-reader.js';
 import { canonicalizePluginRoot, pluginPathExists } from './filesystem.js';
@@ -7,8 +9,65 @@ import { readMiniMaxPluginPackage } from './minimax-reader.js';
 import { computeMiniAppPackageDigests, computePluginDirectoryDigest, PluginPackageContractError, } from './package-contract.js';
 import { PluginReaderError } from './reader-errors.js';
 const LOCAL_PLUGIN_SCAN_CONCURRENCY = 4;
+/**
+ * Whether a package declares a capability the Desktop loads. Installing, importing, and listing
+ * all use this one check, so a package that one path accepts is never rejected by another.
+ */
+export function hasSupportedCapability(plugin) {
+    return (plugin.apps.length > 0 ||
+        plugin.skills.length > 0 ||
+        plugin.mcpServers.length > 0 ||
+        (plugin.hooks?.length ?? 0) > 0 ||
+        (plugin.agents?.length ?? 0) > 0 ||
+        Boolean(plugin.miniapp) ||
+        Boolean(plugin.extension) ||
+        Boolean(plugin.appearance));
+}
+/**
+ * Size limits for reading and digesting a package. A package whose appearance declaration is
+ * valid as a whole gets `APPEARANCE_PACKAGE_SIZE_LIMITS`, also when every item of it was dropped:
+ * the items are judged one by one (spec 1.6), not by the package scan. An invalid declaration
+ * never widens the limits. `undefined` keeps the contract defaults. The official archive path
+ * decides by the same condition (`parsePluginArchive`).
+ */
+export function pluginPackageSizeLimits(plugin) {
+    return plugin.appearanceDeclarationValid ? APPEARANCE_PACKAGE_SIZE_LIMITS : undefined;
+}
 export function readMiniMaxPlugin(packageRoot, options) {
     return readMiniMaxPluginPackage(packageRoot, options);
+}
+/**
+ * Reads an extension preview candidate once, with the reader install and the session overlay
+ * use: manifest, declared `*.mcp.json`, Skills, agents and `hooks.json#modules`.
+ */
+export async function readExtensionCandidatePackage(candidateRoot) {
+    let read;
+    try {
+        read = await readMiniMaxPluginPackage(candidateRoot, {
+            source: 'LOCAL_MINIMAX',
+            extensionCandidate: true,
+        });
+    }
+    catch (error) {
+        if (error instanceof PluginReaderError || error instanceof PluginPackageContractError) {
+            return { ok: false, code: error.code, detail: error.detail };
+        }
+        throw error;
+    }
+    const plugin = withoutMiniAppContribution(read);
+    return {
+        ok: true,
+        package: {
+            name: read.name,
+            ...(read.extension ? { extension: read.extension } : {}),
+            mcpServers: read.mcpServers.map((server) => ({
+                name: server.name,
+                launch: mcpServerLaunchConfig(server),
+            })),
+            diagnostics: read.diagnostics,
+            plugin: { ...plugin, source: 'LOCAL_PREVIEW' },
+        },
+    };
 }
 export async function readImportedPluginPackage(rootPath, options) {
     const root = await canonicalizePluginRoot(rootPath, { rejectSymlink: true });
@@ -47,6 +106,21 @@ export async function readLocalMiniMaxPluginPackage(packageRoot, options = {}) {
         requireMiniApp: options.requireMiniApp,
     });
     return digestScannedPackage(plugin, options);
+}
+/**
+ * Reads a linked root in place. A manifest file in the directory wins; the
+ * declared manifest applies only when the directory has none. Plugin data stays
+ * under `dataDir`, never beside the linked directory.
+ */
+export async function readLinkedPluginPackage(rootPath, options) {
+    const root = await canonicalizePluginRoot(rootPath, { rejectSymlink: true });
+    const detected = await detectLocalPluginPackage(root.path, root, options.dataDir);
+    if (detected)
+        return digestScannedPackage(detected);
+    if (!options.declaredManifest) {
+        throw new PluginReaderError('PLUGIN_MANIFEST_MISSING', 'Plugin manifest is missing');
+    }
+    return digestScannedPackage(await readCompatiblePluginPackage(root.path, { declaredManifest: options.declaredManifest }));
 }
 export async function scanLocalPluginPackages(pluginsRoot) {
     try {
@@ -109,9 +183,9 @@ async function readLocalPluginCandidate(candidate) {
         };
     }
 }
-async function detectLocalPluginPackage(rootPath, root) {
+async function detectLocalPluginPackage(rootPath, root, dataDir = path.dirname(path.dirname(rootPath))) {
     if (await pluginPathExists(root, 'plugin.json', 'file')) {
-        const agentPlugin = await tryReadAgentPluginPackage(rootPath);
+        const agentPlugin = await tryReadAgentPluginPackage(rootPath, dataDir);
         if (agentPlugin)
             return agentPlugin;
     }
@@ -127,10 +201,12 @@ async function detectLocalPluginPackage(rootPath, root) {
 }
 async function digestScannedPackage(pluginPackage, options = {}) {
     const miniapp = pluginPackage.miniapp;
+    const sizeLimits = pluginPackageSizeLimits(pluginPackage);
     if (miniapp) {
         const hasStdioMcp = pluginPackage.mcpServers.some((server) => server.resolvedServer.transport.type === 'stdio');
         const digests = await computeMiniAppPackageDigests(pluginPackage.rootPath, miniapp.artifacts, {
             ...options,
+            ...(sizeLimits ? { sizeLimits } : {}),
             includeOrdinaryContentDigest: hasStdioMcp,
         });
         return {
@@ -148,6 +224,7 @@ async function digestScannedPackage(pluginPackage, options = {}) {
     }
     const { contentDigest } = await computePluginDirectoryDigest(pluginPackage.rootPath, {
         pathPolicy: pluginPackage.manifestKind === 'MINIMAX' ? 'minimax-portable' : 'agent-plugin',
+        ...(sizeLimits ? { sizeLimits } : {}),
         ...options,
     });
     return { plugin: withoutMiniAppContribution(pluginPackage), contentDigest };
@@ -172,13 +249,13 @@ async function readCandidatePackage(rootPath, manifests) {
         return readCompatiblePluginPackage(rootPath, { kind: 'CODEX' });
     throw new PluginReaderError('PLUGIN_MANIFEST_MISSING', 'Plugin manifest is missing');
 }
-async function tryReadAgentPluginPackage(rootPath) {
+async function tryReadAgentPluginPackage(rootPath, dataDir) {
     try {
         // A root plugin.json wins only after the Agent Plugins reader accepts the
         // complete portable manifest. An ordinary or malformed root plugin.json
         // therefore cannot shadow a valid MiniMax or compatible vendor manifest.
         return await readAgentPluginPackage(rootPath, {
-            dataDir: path.dirname(path.dirname(rootPath)),
+            dataDir,
             createPluginData: true,
         });
     }

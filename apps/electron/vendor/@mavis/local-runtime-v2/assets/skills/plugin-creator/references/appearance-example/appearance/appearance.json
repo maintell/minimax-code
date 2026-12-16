@@ -1,0 +1,109 @@
+{
+  "schemaVersion": 1,
+  "themes": [
+    {
+      "id": "harbor",
+      "label": "Harbor",
+      "description": "Calm blues",
+      "preview": {
+        "canvas": "#0F1B2D",
+        "surface": "#16263D",
+        "accent": "#4CC9F0",
+        "text": "#E8F1F8"
+      },
+      "modes": {
+        "light": {
+          "colors": {
+            "bg_default_primary": "#F4F8FB",
+            "text_default_primary": "#0F1B2D"
+          },
+          "code": {
+            "keyword": "#7B2CBF",
+            "string": "#2A9D8F"
+          }
+        },
+        "dark": {
+          "colors": {
+            "bg_default_primary": "#0F1B2D",
+            "text_default_primary": "#E8F1F8"
+          },
+          "code": {
+            "keyword": "#C77DFF",
+            "string": "#52B788"
+          }
+        }
+      },
+      "recipe": {
+        "elevation": "soft",
+        "shape": {
+          "controlRadius": 6,
+          "surfaceRadius": 12,
+          "composerRadius": 16,
+          "messageRadius": 12
+        }
+      },
+      "fonts": {
+        "ui": {
+          "font": "harbor-sans"
+        }
+      }
+    }
+  ],
+  "fonts": [
+    {
+      "id": "harbor-sans",
+      "family": "Harbor Sans",
+      "label": "Harbor Sans",
+      "fallback": ["Avenir Next", "Segoe UI", "sans-serif"]
+    }
+  ],
+  "wallpapers": [
+    {
+      "id": "harbor-dusk",
+      "label": "Harbor dusk",
+      "description": "Blue evening gradient",
+      "image": "wallpapers/harbor-dusk.png",
+      "defaults": {
+        "blur": 6,
+        "dim": 18,
+        "readingSurfaceOpacity": 55
+      }
+    }
+  ],
+  "pages": [
+    {
+      "slot": "boot",
+      "entry": "pages/boot/index.html",
+      "label": "Harbor startup"
+    },
+    {
+      "slot": "pet",
+      "entry": "pages/pet/index.html",
+      "label": "Harbor pet"
+    }
+  ],
+  "settings": [
+    {
+      "key": "greeting",
+      "label": "Greeting",
+      "type": "text",
+      "default": "Welcome back"
+    },
+    {
+      "key": "style",
+      "label": "Style",
+      "type": "select",
+      "options": [
+        {
+          "value": "calm",
+          "label": "Calm"
+        },
+        {
+          "value": "lively",
+          "label": "Lively"
+        }
+      ],
+      "default": "calm"
+    }
+  ]
+}

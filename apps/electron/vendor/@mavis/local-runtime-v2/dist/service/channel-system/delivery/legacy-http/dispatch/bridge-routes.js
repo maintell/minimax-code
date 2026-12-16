@@ -8,6 +8,7 @@
  * deliberately dropped that field — the composition owns the single handler
  * instance shared with the WS dispatcher (proposal §6.4).
  */
+import { imLogger } from '@mavis/shared/local-runtime-logging/im-logger';
 import { json, notFound, readJsonBody } from '../http-helpers.js';
 import { readChannelContext } from '../../../ingress/channel-inbound-utils.js';
 import { serializeChannelBinding } from '../../../binding/channel-binding-codec.js';
@@ -31,11 +32,15 @@ export async function routeLocalChannelBridgeInfraApi(input) {
     // "authorization failed"). Inbound dispatch threads the runner when one is
     // wired so `/telegram/inbound` exercises the same `runner.dispatchInbound`
     // flow legacy webhooks use.
+    const telegramApi = input.telegram;
     const adapterResponse = await dispatchTelegramAdapterRoute({
         method: input.method,
         path: joined,
         request: input.request,
         registry: input.infra.adapterRegistry,
+        // `/telegram/inbound` must not be able to skip the owner-claim gate by
+        // entering through the registry adapter route instead of the webhook.
+        ...(telegramApi ? { ownerClaimGate: (body) => telegramApi.claimGate(body) } : {}),
         dispatcher: input.runner
             ? { dispatchInbound: (dispatchInput) => input.runner.dispatchInbound(dispatchInput) }
             : undefined,
@@ -176,14 +181,22 @@ export async function routeLocalChannelBridgeInfraApi(input) {
     }
     if (input.method === 'PUT' && tail[0] === 'message-filter' && tail[1]) {
         const body = await readJsonBody(input.request);
-        return json({
-            ok: true,
-            saved: true,
-            ...(await input.infra.bindingStore.setMessageFilter(tail[1], {
-                mode: body.mode === 'full' ? 'full' : 'result',
-                includeToolSummary: body.includeToolSummary === true,
-            })),
+        // Omitted means "leave the extra-reminder choice alone", so an older
+        // caller that only sends mode / includeToolSummary cannot rewrite it.
+        const saved = await input.infra.bindingStore.setMessageFilter(tail[1], {
+            mode: body.mode === 'full' ? 'full' : 'result',
+            includeToolSummary: body.includeToolSummary === true,
+            ...(typeof body.taskExtraReminder === 'boolean'
+                ? { taskExtraReminder: body.taskExtraReminder }
+                : {}),
         });
+        imLogger.info({
+            clientId: tail[1],
+            mode: saved.mode,
+            includeToolSummary: saved.includeToolSummary,
+            taskExtraReminder: saved.taskExtraReminder,
+        }, 'Channel message filter saved');
+        return json({ ok: true, saved: true, ...saved });
     }
     // Access Control CRUD lives under /channel-bridge/access-control.
     // Delegate to the dedicated routes module so the channel subsystem

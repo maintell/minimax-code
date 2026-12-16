@@ -1,10 +1,12 @@
+import { pptPreviewArtifacts, pptPreviewRequests, pptPreviewEvents } from './ppt-preview.js';
+import { taskSuggestions } from './task-suggestions.js';
 import { getTableConfig, SQLiteSyncDialect } from 'drizzle-orm/sqlite-core';
 import { fileHistoryMigrations, legacyMigrations, legacyOwnerMigrations, legacyPiHistoryRowMigrations, legacyPiHistoryRows, } from './legacy-session.js';
 import { legacyMessages, messageRowMigrations, messageRows, sessionAssetIndexState, sessionAssets, } from './messages.js';
 import { preferences } from './preferences.js';
 import { PROJECT_V5_TRIGGERS, PROJECT_V5_TRIGGERS_SQL, projectMigrations, projects, } from './projects.js';
 import { legacyQueues, queueItems, queueMigrationQuarantine, queuePauses, queueRowMigrations, } from './queue.js';
-import { SESSION_FTS_SQL, SESSION_FTS_TABLE, sessionAgentState, sessionAgentDefinitions, taskSessionBindings, sessionFtsKeys, sessionSchemaMigrations, sessions, } from './sessions.js';
+import { SESSION_FTS_SQL, SESSION_FTS_TABLE, sessionAgentState, sessionAgentDefinitions, sessionSideChats, taskSessionBindings, sessionFtsKeys, sessionSchemaMigrations, sessions, } from './sessions.js';
 import { sessionLocks, turnIngress, turnIngressClientRequests, turnIngressSequences, } from './turn.js';
 import { tokenUsage } from './usage.js';
 import { canonicalizeSqlExpression } from '../sql-contract.js';
@@ -17,10 +19,12 @@ import { sessionClioOutbox, sessionClioState } from './session-clio.js';
  */
 export const SESSION_STORAGE_SCHEMA = {
     active: [
+        taskSuggestions,
         sessions,
         sessionFtsKeys,
         sessionAgentState,
         sessionAgentDefinitions,
+        sessionSideChats,
         taskSessionBindings,
         projects,
         messageRows,
@@ -96,6 +100,11 @@ export const SESSION_STORAGE_TABLE_METADATA = {
     optionalDiagnostic: SESSION_STORAGE_SCHEMA.legacyDiagnostic.map(tableMetadata),
     conditionalLegacyInput: SESSION_STORAGE_SCHEMA.conditionalLegacyInput.map(tableMetadata),
 };
+export const PPT_PREVIEW_TABLE_METADATA = [
+    pptPreviewArtifacts,
+    pptPreviewRequests,
+    pptPreviewEvents,
+].map(tableMetadata);
 const finalProjectMetadata = tableMetadata(projects);
 export const SESSION_STORAGE_TRANSITIONAL_TABLE_METADATA = [
     {
@@ -115,7 +124,8 @@ export const SESSION_STORAGE_TRANSITIONAL_TABLE_METADATA = [
             'project_kind',
         ],
         columnDefinitions: [
-            ...finalProjectMetadata.columnDefinitions.filter(({ name }) => name !== 'project_kind'),
+            // The m0006 shape predates project_kind, m0053's display_name and m0070's listed_at_ms.
+            ...finalProjectMetadata.columnDefinitions.filter(({ name }) => name !== 'project_kind' && name !== 'display_name' && name !== 'listed_at_ms'),
             {
                 ...requireColumn(finalProjectMetadata.columnDefinitions, 'project_kind'),
                 notNull: false,

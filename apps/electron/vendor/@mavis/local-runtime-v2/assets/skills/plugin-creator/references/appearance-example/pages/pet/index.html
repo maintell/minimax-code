@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Harbor pet</title>
+    <style>
+      html,
+      body {
+        margin: 0;
+        height: 100%;
+        background: transparent;
+        font: 12px sans-serif;
+      }
+      #pet {
+        position: absolute;
+        right: 16px;
+        bottom: 16px;
+        width: 96px;
+        height: 96px;
+        border-radius: 50%;
+        background: #4cc9f0;
+        display: grid;
+        place-items: center;
+        cursor: pointer;
+        text-align: center;
+      }
+      #pet[data-status='awaiting'] {
+        background: #f4a261;
+      }
+      #pet[data-status='error'] {
+        background: #e63946;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="pet" title="">idle</div>
+    <script>
+      const host = window.mcodeAppearance;
+      const pet = document.getElementById('pet');
+      let sessions = [];
+      const rank = ['awaiting', 'error', 'running', 'completed', 'idle'];
+      function show(list) {
+        sessions = list;
+        const top = [...list].sort((a, b) => rank.indexOf(a.status) - rank.indexOf(b.status))[0];
+        pet.dataset.status = top ? top.status : 'idle';
+        pet.textContent = top ? top.status : 'idle';
+        pet.title = top ? top.title : '';
+      }
+      host.getSessions().then(show);
+      host.onSessionsChanged(show);
+      // Clicks outside the pet pass through to the desktop; moves still arrive.
+      host.setClickThrough(true);
+      document.addEventListener('mousemove', (event) => {
+        host.setClickThrough(!pet.contains(event.target));
+      });
+      // A click on the pet opens the session that needs attention most.
+      pet.addEventListener('click', () => {
+        const top = [...sessions].sort(
+          (a, b) => rank.indexOf(a.status) - rank.indexOf(b.status),
+        )[0];
+        if (top) host.openSession(top.sessionId);
+        else host.openMainWindow();
+      });
+      pet.addEventListener('contextmenu', async (event) => {
+        event.preventDefault();
+        const choice = await host.showMenu([{ id: 'settings', label: 'Pet settings' }]);
+        if (choice === 'settings') host.openSettings();
+      });
+    </script>
+  </body>
+</html>

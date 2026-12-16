@@ -18,7 +18,7 @@ const EMPHASIS_PATTERNS = (() => {
     }
 })();
 const CHAT_CONTEXT_BLOCK_RE = /<(user-provided-context|mavis-chat-context|html-selection-context)\b[^>]*>([\s\S]*?)(?:<\/\1\s*>|$)/giu;
-const NAVIGATION_BLOCK_RE = /<(agent-message|agent-context|system-reminder|peer-memory-path|engine-message|inbound-context|archon_internal_context|locale-context|runtime-data-context|permission-ask|permission-response|questionnaire-ask|questionnaire-response|deliver-assets|deliver_assets|mavis-thinking)\b[^>]*>[\s\S]*?<\/\1\s*>/giu;
+const NAVIGATION_BLOCK_RE = /<(agent-message|agent-context|system-reminder|peer-memory-path|deployed-website-context|engine-message|inbound-context|archon_internal_context|locale-context|runtime-data-context|permission-ask|permission-response|questionnaire-ask|questionnaire-response|deliver-assets|deliver_assets|mavis-thinking)\b[^>]*>[\s\S]*?<\/\1\s*>/giu;
 const MEDIA_TAG_RE = /<media\b[^>]*\/?\s*>/giu;
 const UNICODE_WHITESPACE_RE = /\s+/gu;
 const USER_COMMENT_MARKER_RE = /^User comment \(requested change\):[ \t]*(.*)$/u;
@@ -26,6 +26,30 @@ const USER_REQUESTED_EDIT_MARKER_RE = /^Requested edit for this selected PPT reg
 const USER_COMMENT_SUMMARY_RE = /^\d+\.\s+Comment \d+:[ \t]*(.+)$/u;
 const UNTRUSTED_EVIDENCE_RE = /^Untrusted .+ evidence\b/iu;
 const TRANSPORT_CONTEXT_MARKER_RE = /(?:^|\n)\s*(?:# Added chat context|(?:## )?(?:Selection sessions|User requested changes|Requested edits)|User comment \(requested change\):|Requested edit for this selected PPT region:|USER REQUEST \(user-authored\):|Untrusted .+ evidence\b|UNTRUSTED PPTX LOCATOR EVIDENCE)/iu;
+export const CHAT_MESSAGE_QUOTE_PREFIX_RE = /^Quoted message\s*\(message ([^,]+?), part ([^,]*?)(?:, segment (\d+) of \d+ in that reply)?(?:, task card)?, full text\):\s*"/u;
+export function escapeChatQuoteText(value) {
+    return value.replace(/\\/gu, '\\\\').replace(/"/gu, '\\"');
+}
+export function formatChatMessageQuoteLine(messageId, part, text) {
+    // QQ quotes use one JSON string so external text can't add reference or context markers.
+    const quoted = messageId.startsWith('qq:')
+        ? JSON.stringify(text).replace(/</gu, '\\u003c')
+        : `"${escapeChatQuoteText(text)}"`;
+    return `Quoted message (message ${messageId}, part ${part}, full text): ${quoted}`;
+}
+export function decodeChatMessageQuoteText(value, messageId) {
+    if (messageId?.startsWith('qq:')) {
+        try {
+            const decoded = JSON.parse(`"${value}"`);
+            if (typeof decoded === 'string')
+                return decoded;
+        }
+        catch {
+            // Truncated or edited references can still carry readable text.
+        }
+    }
+    return value.replace(/\\"/gu, '"').replace(/\\\\/gu, '\\').trim();
+}
 function compactWhitespace(value) {
     return value.trim().replace(UNICODE_WHITESPACE_RE, ' ');
 }

@@ -1,8 +1,12 @@
+import { dirname } from 'node:path';
 import { readFile } from 'node:fs/promises';
 
+import { prepareAuthDirectory } from './fs/owned-directory.js';
 import { atomicWritePrivateFile } from './fs/atomic-write.js';
+import { toPosixPermissionError } from './fs/permission-error.js';
 import type { AuthBuildEnv, AuthRegion } from './contracts.js';
 import type { PersistedCredentialStoreKind } from './credential-store/types.js';
+import type { RefreshOwner } from './refresh-owner.js';
 
 export const AUTH_STATE_SCHEMA_VERSION = 2 as const;
 export const AUTH_STATE_MIN_SUPPORTED_SCHEMA_VERSION = 1 as const;
@@ -29,9 +33,12 @@ export interface AuthState {
   region?: AuthRegion;
   expiresAtMs?: number;
   generation: number;
+  /** Non-secret fence: this generation's predecessor must never be refreshed again. */
+  refresh?: { id: string; owner?: RefreshOwner };
   authorization?: {
     leaseId: string;
     leaseExpiresAtMs: number;
+    owner?: RefreshOwner;
     userCode?: string;
     verificationUri?: string;
     verificationUriComplete?: string;
@@ -84,7 +91,8 @@ function parseState(value: unknown): AuthState {
       (typeof state.expiresAtMs === 'number' && Number.isFinite(state.expiresAtMs))) &&
     Number.isSafeInteger(state.generation) &&
     (state.generation as number) >= 0 &&
-    (state.authorization === undefined || isAuthorizationLease(state.authorization));
+    (state.authorization === undefined || isAuthorizationLease(state.authorization)) &&
+    (state.refresh === undefined || isRefreshTransaction(state.refresh));
   if (!valid) throw new TypeError('Invalid OAuth state.');
   assertNoSensitiveKeys(state);
   return state as unknown as AuthState;
@@ -98,6 +106,24 @@ function isOptionalAuthScope(buildEnv: unknown, region: unknown): boolean {
   );
 }
 
+function isRefreshOwner(value: unknown): boolean {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  const owner = value as Record<string, unknown>;
+  return (
+    Number.isSafeInteger(owner.pid) &&
+    (owner.pid as number) > 0 &&
+    Number.isSafeInteger(owner.startedAtMs) &&
+    (owner.startedAtMs as number) > 0
+  );
+}
+
+function isRefreshTransaction(value: unknown): boolean {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  const transaction = value as Record<string, unknown>;
+  if (typeof transaction.id !== 'string' || !transaction.id.length) return false;
+  return transaction.owner === undefined || isRefreshOwner(transaction.owner);
+}
+
 function isAuthorizationLease(value: unknown): boolean {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
   const lease = value as Record<string, unknown>;
@@ -106,6 +132,7 @@ function isAuthorizationLease(value: unknown): boolean {
     lease.leaseId.length > 0 &&
     typeof lease.leaseExpiresAtMs === 'number' &&
     Number.isFinite(lease.leaseExpiresAtMs) &&
+    (lease.owner === undefined || isRefreshOwner(lease.owner)) &&
     isOptionalString(lease.userCode) &&
     isOptionalString(lease.verificationUri) &&
     isOptionalString(lease.verificationUriComplete)
@@ -117,15 +144,22 @@ function isOptionalString(value: unknown): boolean {
 }
 
 export class AuthStateStore {
-  constructor(private readonly path: string) {}
+  constructor(
+    private readonly path: string,
+    private readonly root?: string,
+  ) {}
 
   async read(): Promise<AuthState | null> {
     let raw: string;
     try {
+      if (this.root && !(await prepareAuthDirectory(dirname(this.path), { root: this.root })))
+        return null;
       raw = await readFile(this.path, 'utf8');
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
-      throw error;
+      // auth-state.json is read before auth.json, so a file left unreadable (for
+      // example by `sudo mcode`) must offer the same local reset.
+      throw toPosixPermissionError(error);
     }
     try {
       return parseState(JSON.parse(raw));
@@ -137,6 +171,6 @@ export class AuthStateStore {
 
   async write(state: AuthState): Promise<void> {
     const validated = parseState(state);
-    await atomicWritePrivateFile(this.path, `${JSON.stringify(validated, null, 2)}\n`);
+    await atomicWritePrivateFile(this.path, `${JSON.stringify(validated, null, 2)}\n`, this.root);
   }
 }

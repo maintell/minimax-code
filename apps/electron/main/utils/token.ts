@@ -1,4 +1,3 @@
-// 最大输出 token 数
 export let MAX_TOKENS = 32000;
 /**
  * 简单的 token 计数函数
@@ -21,9 +20,7 @@ export function simpleTokenCount(text) {
  * @returns 截断后的文本
  */
 export function truncateTextByTokens(text, maxTokens, tokenCounter = simpleTokenCount, keepHeadTail = true) {
-    // 计算总 token 数
     const totalTokens = tokenCounter(text);
-    // 未超过限制，直接返回
     if (totalTokens <= maxTokens) {
         return text;
     }
@@ -33,19 +30,16 @@ export function truncateTextByTokens(text, maxTokens, tokenCounter = simpleToken
     if (keepHeadTail) {
         // 保留头尾模式：为前后各分配一半空间（留 5% 安全边界）
         const charsPerHalf = Math.floor((maxTokens / 2 / ratio) * 0.95);
-        // 截断前半部分：找到最近的换行符
         let headPart = text.slice(0, charsPerHalf);
         const lastNewlineHead = headPart.lastIndexOf('\n');
         if (lastNewlineHead > 0) {
             headPart = headPart.slice(0, lastNewlineHead);
         }
-        // 截断后半部分：找到最近的换行符
         let tailPart = text.slice(-charsPerHalf);
         const firstNewlineTail = tailPart.indexOf('\n');
         if (firstNewlineTail > 0) {
             tailPart = tailPart.slice(firstNewlineTail + 1);
         }
-        // 组合结果
         const truncationNote = `\n\n... [truncated: ${totalTokens} tokens -> ~${maxTokens} tokens limit] ...\n\n`;
         return headPart + truncationNote + tailPart;
     }
@@ -70,21 +64,16 @@ export function truncateTextByTokens(text, maxTokens, tokenCounter = simpleToken
  * @returns 截断后的文件列表和截断状态
  */
 export function truncateFileList(files, maxTokens) {
-    // 将文件路径数组转为文本（每行一个路径）
     const filesText = files.join('\n');
     const totalTokens = simpleTokenCount(filesText);
-    // 未超过限制，直接返回
     if (totalTokens <= maxTokens) {
         return { files, truncated: false, originalCount: files.length };
     }
-    // 使用现有函数截断文本（保留头尾）
     const truncatedText = truncateTextByTokens(filesText, maxTokens, simpleTokenCount, true);
-    // 从截断后的文本中提取文件路径
     const lines = truncatedText.split('\n');
     const truncatedFiles = [];
     for (const line of lines) {
         const trimmed = line.trim();
-        // 跳过空行和截断标记
         if (!trimmed || trimmed.startsWith('...') || trimmed.includes('[truncated:')) {
             continue;
         }
@@ -104,9 +93,7 @@ export function truncateFileList(files, maxTokens) {
  * @returns 截断后的结果
  */
 export function truncateGrepResult(result, maxTokens) {
-    // Content 模式：截断 matches 数组（只保留前 N 个）
     if (result.matches && result.matches.length > 0) {
-        // 计算所有匹配内容的 token 数
         const matchesText = result.matches
             .map((m) => {
             let text = `${m.file}:${m.line}:${m.column} ${m.content}`;
@@ -119,7 +106,6 @@ export function truncateGrepResult(result, maxTokens) {
             .join('\n\n');
         const totalTokens = simpleTokenCount(matchesText);
         if (totalTokens > maxTokens) {
-            // 计算平均每个匹配占用的 token 数
             const avgTokensPerMatch = totalTokens / result.matches.length;
             const maxMatches = Math.floor(maxTokens / avgTokensPerMatch);
             console.log(`[Token] Grep matches truncated: ${result.matches.length} -> ${maxMatches} matches`);
@@ -130,7 +116,6 @@ export function truncateGrepResult(result, maxTokens) {
             };
         }
     }
-    // Files 模式：截断文件列表（保留头尾）
     if (result.files && result.files.length > 0) {
         const filesText = result.files.join('\n');
         const totalTokens = simpleTokenCount(filesText);

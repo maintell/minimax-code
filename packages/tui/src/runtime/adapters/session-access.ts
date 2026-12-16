@@ -32,7 +32,13 @@ import {
   normalizeTuiRewindPreview,
   normalizeTuiRewindResult,
 } from './normalizers.js';
-import { normalizeTuiMessage, type TuiMessage } from '../stream-events.js';
+import {
+  isUndeliveredSideMessage,
+  normalizeTuiMessage,
+  type TuiMessage,
+} from '../stream-events.js';
+import { BUNNY_TUI_AGENT_NAME } from '../../product-context.js';
+import { isSameWorkspacePath } from '../workspace-path.js';
 
 export class TuiSessionAccess {
   constructor(
@@ -41,12 +47,16 @@ export class TuiSessionAccess {
     private readonly onSessionDeleted?: (sessionId: string) => void | Promise<void>,
   ) {}
 
+  newSessionId(): string {
+    return this.cliService.newSessionId();
+  }
+
   async createSession(
     input: CreateTuiSessionInput,
     defaultModel?: TuiModelSelection,
   ): Promise<TuiSession> {
-    const response = await this.cliService.createSession({
-      name: this.defaultAgentName,
+    const request: Parameters<CliService['createSession']>[0] = {
+      name: input.agentName ?? this.defaultAgentName,
       workspaceDir: input.workspaceDir,
       ...(input.title ? { title: input.title } : {}),
       ...(input.parentSessionId ? { parentSessionId: input.parentSessionId } : {}),
@@ -70,7 +80,10 @@ export class TuiSessionAccess {
             },
           }
         : {}),
-    });
+    };
+    const response = input.sessionId
+      ? await this.cliService.createSession(request, {}, { sessionId: input.sessionId })
+      : await this.cliService.createSession(request);
     const session = normalizeRequiredSession(response.session, response.sessionId);
     if (input.mcpServers?.length) {
       await this.configureSessionMcpServers(session.sessionId, input.mcpServers);
@@ -129,13 +142,19 @@ export class TuiSessionAccess {
         : inputOrAgentName;
     const {
       allAgents = false,
+      anyAgent = false,
       agentName: requestedAgentName,
       workspaceDir,
       ...pageOptions
     } = input;
-    const agentName = requestedAgentName ?? this.defaultAgentName;
+    // `anyAgent` drops the Agent scope instead of defaulting it to this TUI's own
+    // Agent, which is what a purpose-scoped read needs: the Agent that owns the
+    // work is not knowable from here.
+    const agentName = anyAgent ? undefined : (requestedAgentName ?? this.defaultAgentName);
     const loadPage = (options: ListTuiSessionsOptions) =>
-      allAgents
+      // `getSessionTree` filters its roots by Agent name, so a cross-Agent read
+      // has to go through the flat Session list.
+      allAgents && agentName !== undefined
         ? this.listSessionTree(agentName, options)
         : this.listAgentSessions(agentName, options);
     if (!workspaceDir) return normalizeSessionPage(await loadPage(pageOptions));
@@ -165,7 +184,31 @@ export class TuiSessionAccess {
   async getSession(sessionId: string): Promise<TuiSession> {
     const response = await this.cliService.getSession({ id: sessionId });
     if (!response.session) throw new Error(`Runtime did not return session ${sessionId}.`);
-    return normalizeSessionInfoView(response.session);
+    const session = normalizeSessionInfoView(response.session);
+    const dispatchedAssignerSessionId =
+      this.defaultAgentName === BUNNY_TUI_AGENT_NAME &&
+      !session.parentSessionId &&
+      session.sessionType === 'branch'
+        ? await this.readDispatchedAssigner(sessionId)
+        : undefined;
+    return dispatchedAssignerSessionId ? { ...session, dispatchedAssignerSessionId } : session;
+  }
+
+  /**
+   * Who dispatched this Session, from the Runtime's task graph.
+   *
+   * Read here rather than at the `/parent` call sites because those are
+   * synchronous: the command catalog decides whether `/parent` is even offered
+   * from a plain snapshot, so the link has to already be on the Session.
+   * Best effort by design — a Runtime without the task graph, or a failed read,
+   * leaves the Session exactly as it was and `/parent` keeps its other links.
+   */
+  private async readDispatchedAssigner(sessionId: string): Promise<string | undefined> {
+    try {
+      return await this.cliService.getDispatchedTaskAssigner(sessionId);
+    } catch {
+      return undefined;
+    }
   }
 
   async getMessages(sessionId: string, limit = 80): Promise<TuiMessage[]> {
@@ -182,7 +225,9 @@ export class TuiSessionAccess {
       ...(input.before ? { before: input.before } : {}),
     });
     return {
-      messages: (response.messages ?? []).map((message) => normalizeTuiMessage(message)),
+      messages: (response.messages ?? [])
+        .filter((message) => !isUndeliveredSideMessage(message))
+        .map((message) => normalizeTuiMessage(message)),
       hasMore: response.hasMore === true,
       ...(response.nextCursor ? { nextCursor: response.nextCursor } : {}),
     };
@@ -306,10 +351,19 @@ export class TuiSessionAccess {
   }
 
   private async listAgentSessions(
-    agentName: string,
+    agentName: string | undefined,
     options: ListTuiSessionsOptions,
   ): Promise<{ sessions: SessionInfoView[]; hasMore: boolean; nextCursor?: string }> {
-    const response = await this.cliService.listSessions({ name: agentName, ...options });
+    // Omitting `name` is how the Runtime is asked for every Agent's Sessions: the
+    // query application forwards it verbatim and the repository drops the Agent
+    // predicate for a missing name, exactly as the cron purpose read relies on.
+    // The generated contract declares `name` as required, so the omission is
+    // stated once, here, rather than at each call site.
+    const request = {
+      ...(agentName ? { name: agentName } : {}),
+      ...options,
+    } as Parameters<CliService['listSessions']>[0];
+    const response = await this.cliService.listSessions(request);
     return {
       sessions: response.sessions ?? [],
       hasMore: response.hasMore === true,
@@ -346,7 +400,7 @@ function normalizeSessionPage(
 ): TuiSessionPage {
   const sessions = response.sessions
     .map(normalizeSessionInfoView)
-    .filter((session) => !workspaceDir || session.workspaceDir === workspaceDir);
+    .filter((session) => !workspaceDir || isSameWorkspacePath(session.workspaceDir, workspaceDir));
   return sessionPageFromResponse(sessions, response);
 }
 

@@ -6,13 +6,31 @@ export class SessionArtifactService {
     async ensureReportsDirectory(sessionId) {
         return this.owners.reports.ensureDirectory(sessionId);
     }
+    /**
+     * Where this Session's reports live, without side effects: no history
+     * binding, no directory creation, no manifest write. `undefined` when the
+     * Session does not exist. The directory itself may not exist yet.
+     */
+    async inspectReportsDirectory(sessionId) {
+        return this.owners.reports.inspectDirectory(sessionId);
+    }
+    /**
+     * Where this Session's compaction snapshots live, without side effects (see
+     * `inspectReportsDirectory`). `undefined` when the Session does not exist.
+     */
+    async inspectSnapshotsDirectory(sessionId) {
+        return this.owners.snapshots.inspectDirectory(sessionId);
+    }
+    /** Where each compaction keeps the full history it replaced. */
+    async resolveSnapshotsDirectory(sessionId) {
+        return this.owners.snapshots.resolveDirectory(sessionId);
+    }
     async deleteSession(sessionId, options = {}) {
         const operations = [
             () => this.owners.queue.deleteSession(sessionId),
             () => this.owners.files.deleteSession(sessionId),
             ...(options.preserveUsage ? [] : [() => this.owners.usage.deleteSession(sessionId)]),
             () => this.owners.messages.deleteSessionData(sessionId),
-            () => this.deleteLegacyHistory(sessionId),
             () => this.owners.canonicalHistory.delete(sessionId),
             () => this.owners.stream.deleteSession(sessionId),
         ];
@@ -21,6 +39,7 @@ export class SessionArtifactService {
         if (errors.length > 0) {
             throw new AggregateError(errors, `Session-owned artifact deletion failed: ${sessionId}`);
         }
+        await this.deleteLegacyHistory(sessionId);
     }
     async deleteLegacyHistory(sessionId) {
         try {

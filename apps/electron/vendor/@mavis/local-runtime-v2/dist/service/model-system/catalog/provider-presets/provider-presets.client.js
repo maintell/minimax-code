@@ -1,4 +1,5 @@
-import { DEFAULT_MODEL_PRESETS, getRuntimePresetKey, getRuntimeRegion } from '@mavis/config';
+import { DEFAULT_MODEL_PRESETS, getRuntimeBuildEnv, getRuntimePresetKey, getRuntimeRegion, } from '@mavis/config';
+import { applyPreCommonConfigOverrides, withPreCommonConfigKeys, } from '@mavis/shared/common-config-pre-override';
 import { MODELS_DEV_CATALOG_SOURCE_URL } from '@mavis/shared/models-dev';
 export const MODELS_DEV_URL = MODELS_DEV_CATALOG_SOURCE_URL;
 const MODELS_DEV_TIMEOUT_MS = 8_000;
@@ -71,10 +72,25 @@ async function fetchModelsDevDescriptor(options) {
     }
     return { catalogUrl: catalogLocation.url, iconBaseUrl: iconLocation.url };
 }
-export async function fetchPinnedProviderIdsConfig(options) {
+/**
+ * Reads one Desktop `common_config` key (Apollo) and returns its raw value.
+ * Staging builds apply the shared pre_<key> override like every other reader.
+ * Throws on HTTP or business failure; callers own parsing and fallback.
+ */
+export async function fetchCommonConfig(key, options = {}) {
+    return (await fetchCommonConfigValues([key], options))[key];
+}
+/**
+ * Reads several Desktop `common_config` keys in one request and returns the raw value of each
+ * requested key; a key Apollo does not have is absent from the result. Same transport, `pre_`
+ * override and failures as `fetchCommonConfig`.
+ */
+export async function fetchCommonConfigValues(keys, options = {}) {
     const origin = (options.originGetter ?? resolveCommonConfigOrigin)();
+    const readsPreKeys = options.readsPreKeys ?? getRuntimeBuildEnv() === 'staging';
+    const filter = keys.join(',');
     const url = new URL(COMMON_CONFIG_PATH, origin);
-    url.searchParams.set('filter', PINNED_PROVIDER_IDS_CONFIG_KEY);
+    url.searchParams.set('filter', readsPreKeys ? withPreCommonConfigKeys(filter) : filter);
     url.searchParams.set('client', 'desktop');
     const response = await (options.fetchImpl ?? fetch)(url, {
         headers: commonConfigRequestHeaders(options.previewSecret, options.lane),
@@ -84,8 +100,21 @@ export async function fetchPinnedProviderIdsConfig(options) {
         throw new Error(`common_config returned HTTP ${response.status}`);
     const body = await response.json();
     assertCommonConfigBusinessSuccess(body);
-    const data = isRecord(body) && isRecord(body.data) ? body.data : undefined;
-    return data?.[PINNED_PROVIDER_IDS_CONFIG_KEY];
+    return readCommonConfigKeys(body, keys, readsPreKeys);
+}
+function readCommonConfigKeys(body, keys, readsPreKeys) {
+    if (!isRecord(body) || !isRecord(body.data))
+        return {};
+    const document = readsPreKeys ? applyPreCommonConfigOverrides(body.data) : body.data;
+    const values = {};
+    for (const key of keys) {
+        if (Object.hasOwn(document, key))
+            values[key] = document[key];
+    }
+    return values;
+}
+export async function fetchPinnedProviderIdsConfig(options) {
+    return fetchCommonConfig(PINNED_PROVIDER_IDS_CONFIG_KEY, options);
 }
 function resolveCommonConfigOrigin() {
     const minimax = DEFAULT_MODEL_PRESETS[getRuntimePresetKey()].provider.minimax;

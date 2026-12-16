@@ -98,8 +98,14 @@ export function startLocalRuntimeUtilityServer(options) {
      */
     let pendingAuthContext = null;
     let pendingContextWindowUsageEnabled = null;
+    let pendingLocale = null;
     let pendingRunawayGuardConfig = null;
+    let pendingAccountHoldPolicy = null;
+    let pendingPromptSuggestionPolicy = null;
+    let pendingAdvisorPolicy = null;
+    let pendingBunnyPolicy = null;
     let pendingToolResultCompactionConfig = null;
+    let pendingBunnyContextConfig = null;
     let pendingCollectionPolicy = null;
     let pendingComputerUseChannel = null;
     let pendingAuthRequestIds = [];
@@ -284,6 +290,13 @@ export function startLocalRuntimeUtilityServer(options) {
             parentPort.postMessage({ type: 'runtime-auth-context-applied', requestId });
         }
     }
+    function applyBunnyPolicy(message, runtime) {
+        runtime.setBunnyPolicy(message.policy);
+        parentPort.postMessage({
+            type: 'runtime-bunny-policy-applied',
+            requestId: message.requestId,
+        });
+    }
     async function applyPendingAuthContext() {
         while (pendingAuthContext && surface) {
             const next = pendingAuthContext;
@@ -327,13 +340,37 @@ export function startLocalRuntimeUtilityServer(options) {
                 surface.setContextWindowUsageEnabled(pendingContextWindowUsageEnabled);
                 pendingContextWindowUsageEnabled = null;
             }
+            if (pendingLocale !== null) {
+                surface.setLocale?.(pendingLocale);
+                pendingLocale = null;
+            }
             if (pendingRunawayGuardConfig !== null) {
                 surface.setRunawayGuardConfig(pendingRunawayGuardConfig);
                 pendingRunawayGuardConfig = null;
             }
+            if (pendingAccountHoldPolicy !== null) {
+                surface.setAccountHoldPolicy(pendingAccountHoldPolicy);
+                pendingAccountHoldPolicy = null;
+            }
+            if (pendingPromptSuggestionPolicy !== null) {
+                surface.setPromptSuggestionPolicy(pendingPromptSuggestionPolicy);
+                pendingPromptSuggestionPolicy = null;
+            }
+            if (pendingAdvisorPolicy !== null) {
+                surface.setAdvisorPolicy(pendingAdvisorPolicy);
+                pendingAdvisorPolicy = null;
+            }
+            if (pendingBunnyPolicy !== null) {
+                applyBunnyPolicy(pendingBunnyPolicy, surface);
+                pendingBunnyPolicy = null;
+            }
             if (pendingToolResultCompactionConfig !== null) {
                 surface.setToolResultCompactionConfig(pendingToolResultCompactionConfig);
                 pendingToolResultCompactionConfig = null;
+            }
+            if (pendingBunnyContextConfig !== null) {
+                surface.setBunnyContextConfig(pendingBunnyContextConfig);
+                pendingBunnyContextConfig = null;
             }
             if (pendingCollectionPolicy !== null) {
                 surface.setCollectionPolicy(pendingCollectionPolicy);
@@ -353,6 +390,7 @@ export function startLocalRuntimeUtilityServer(options) {
             for (const [connectionId, port] of queuedPorts)
                 wirePort(connectionId, port);
             parentPort.postMessage({ type: 'runtime-ready' });
+            surface.startDevReloadWatch?.();
             startHealthReporting();
         }
         catch (error) {
@@ -407,17 +445,19 @@ export function startLocalRuntimeUtilityServer(options) {
             await authRotationTail;
             await surface?.shutdown();
         })();
+        let drainTimer;
         const timedOut = await Promise.race([
             drain.then(() => false, () => {
                 log('drain failed');
-                return false;
+                return true;
             }),
             new Promise((resolve) => {
-                setTimeout(() => resolve(true), drainGraceMs);
+                drainTimer = setTimeout(() => resolve(true), drainGraceMs);
             }),
         ]);
+        clearTimeout(drainTimer);
         if (timedOut) {
-            log(`drain exceeded ${drainGraceMs}ms grace; exiting anyway`);
+            log(`drain failed or exceeded ${drainGraceMs}ms grace; exiting`);
             exit(1);
             return;
         }
@@ -467,6 +507,16 @@ export function startLocalRuntimeUtilityServer(options) {
                     pendingContextWindowUsageEnabled = message.enabled;
                 }
                 return;
+            case 'runtime-locale':
+                // Apply as soon as the surface exists: startup keeps `starting` while it
+                // awaits the identity sync, and a locale buffered then would be lost.
+                if (surface && (phase === 'starting' || phase === 'ready')) {
+                    surface.setLocale?.(message.locale);
+                }
+                else if (phase === 'idle' || phase === 'starting') {
+                    pendingLocale = message.locale;
+                }
+                return;
             case 'runtime-computer-use-connect':
                 if (!event.ports[0]) {
                     log('runtime-computer-use-connect without a transferred port');
@@ -499,12 +549,58 @@ export function startLocalRuntimeUtilityServer(options) {
                     pendingRunawayGuardConfig = message.config;
                 }
                 return;
+            case 'runtime-account-hold-policy':
+                // Apply as soon as the surface exists: startup keeps `starting` while it
+                // awaits the identity sync, and a policy buffered then would be lost.
+                if (surface && (phase === 'starting' || phase === 'ready')) {
+                    surface.setAccountHoldPolicy(message.policy);
+                }
+                else if (phase === 'idle' || phase === 'starting') {
+                    pendingAccountHoldPolicy = message.policy;
+                }
+                return;
+            case 'runtime-prompt-suggestion-policy':
+                // Apply as soon as the surface exists: startup keeps `starting` while it
+                // awaits the identity sync, and a policy buffered then would be lost.
+                if (surface && (phase === 'starting' || phase === 'ready')) {
+                    surface.setPromptSuggestionPolicy(message.policy);
+                }
+                else if (phase === 'idle' || phase === 'starting') {
+                    pendingPromptSuggestionPolicy = message.policy;
+                }
+                return;
+            case 'runtime-advisor-policy':
+                // Same startup window as the prompt-suggestion policy above.
+                if (surface && (phase === 'starting' || phase === 'ready')) {
+                    surface.setAdvisorPolicy(message.policy);
+                }
+                else if (phase === 'idle' || phase === 'starting') {
+                    pendingAdvisorPolicy = message.policy;
+                }
+                return;
+            case 'runtime-bunny-policy':
+                // Same startup window as the prompt-suggestion policy above.
+                if (surface && (phase === 'starting' || phase === 'ready')) {
+                    applyBunnyPolicy(message, surface);
+                }
+                else if (phase === 'idle' || phase === 'starting') {
+                    pendingBunnyPolicy = message;
+                }
+                return;
             case 'runtime-tool-result-compaction-config':
                 if (phase === 'ready' && surface) {
                     surface.setToolResultCompactionConfig(message.config);
                 }
                 else if (phase === 'idle' || phase === 'starting') {
                     pendingToolResultCompactionConfig = message.config;
+                }
+                return;
+            case 'runtime-bunny-context-config':
+                if (phase === 'ready' && surface) {
+                    surface.setBunnyContextConfig(message.config);
+                }
+                else if (phase === 'idle' || phase === 'starting') {
+                    pendingBunnyContextConfig = message.config;
                 }
                 return;
             case 'runtime-collection-policy':
@@ -578,7 +674,7 @@ export function startLocalRuntimeUtilityServer(options) {
                 return;
             }
             case 'runtime-session-report-request': {
-                const { requestId, sessionId } = message;
+                const { requestId, sessionId, scope } = message;
                 void (async () => {
                     let response;
                     if (phase !== 'ready' || !surface) {
@@ -590,7 +686,9 @@ export function startLocalRuntimeUtilityServer(options) {
                     }
                     else {
                         try {
-                            const report = await surface.collectSessionReport(sessionId);
+                            const report = scope
+                                ? await surface.collectSessionReport(sessionId, scope)
+                                : await surface.collectSessionReport(sessionId);
                             response = { type: 'runtime-session-report-result', requestId, report };
                         }
                         catch (error) {
@@ -607,6 +705,39 @@ export function startLocalRuntimeUtilityServer(options) {
                     catch {
                         // Main has its own deadline; a torn-down port must not terminate Utility.
                         log('runtime-session-report response post failed');
+                    }
+                })();
+                return;
+            }
+            case 'runtime-workspace-snapshot-request': {
+                const { requestId, sessionId, outputDir } = message;
+                void (async () => {
+                    let response;
+                    if (phase !== 'ready' || !surface) {
+                        response = {
+                            type: 'runtime-workspace-snapshot-error',
+                            requestId,
+                            message: 'workspace_snapshot_runtime_unavailable',
+                        };
+                    }
+                    else {
+                        try {
+                            const snapshot = await surface.captureWorkspaceSnapshot(sessionId, outputDir);
+                            response = { type: 'runtime-workspace-snapshot-result', requestId, snapshot };
+                        }
+                        catch (error) {
+                            response = {
+                                type: 'runtime-workspace-snapshot-error',
+                                requestId,
+                                message: reportErrorMessage(error),
+                            };
+                        }
+                    }
+                    try {
+                        parentPort.postMessage(response);
+                    }
+                    catch {
+                        log('runtime-workspace-snapshot response post failed');
                     }
                 })();
                 return;

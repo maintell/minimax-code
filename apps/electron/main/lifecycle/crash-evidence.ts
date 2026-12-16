@@ -1,4 +1,5 @@
 import path from "node:path";
+import { BROWSER_RENDERER_BACKEND, BROWSER_RECORDED_RENDERER_BACKENDS } from "@mavis/shared/browser-telemetry";
 import { readSystemSessionEndEvidence } from "../modules/observability/system-session-end";
 const CRASH_DUMP_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 const CRASH_DUMP_INCIDENT_LOOKBACK_MS = 5000;
@@ -119,6 +120,7 @@ export class CrashEvidence {
                     app_instance_id: this.dependencies.appInstanceId,
                     app_version: this.dependencies.appVersion,
                     ...this.systemSessionEnd,
+                    browser_backend: BROWSER_RENDERER_BACKEND,
                 };
                 this.dependencies.fileSystem.writeTextFileSync(markerPath, JSON.stringify(this.currentSessionMarker));
             }
@@ -148,6 +150,8 @@ export class CrashEvidence {
             payload.crashed_app_version = previous.appVersion;
         if (previous.appInstanceId !== null)
             payload.crashed_app_instance_id = previous.appInstanceId;
+        if (previous.browserBackend)
+            payload.crashed_browser_backend = previous.browserBackend;
         Object.assign(payload, previous.systemSessionEnd);
         try {
             this.dependencies.enqueue('app.crash', payload);
@@ -214,7 +218,13 @@ export class CrashEvidence {
         const startedAt = marker?.session_started_at;
         const appVersion = marker?.app_version;
         const appInstanceId = marker?.app_instance_id;
+        const browserBackend = marker?.browser_backend;
         const result = {
+            // The marker may come from an older build that still hosted pages natively.
+            ...(typeof browserBackend === 'string' &&
+                BROWSER_RECORDED_RENDERER_BACKENDS.has(browserBackend)
+                ? { browserBackend }
+                : {}),
             systemSessionEnd: marker && typeof marker === 'object' ? readSystemSessionEndEvidence(marker) : undefined,
             sessionStartedAt: typeof startedAt === 'number' && Number.isFinite(startedAt) ? startedAt : null,
             appVersion: typeof appVersion === 'string' && appVersion.length <= MAX_MARKER_APP_VERSION_LENGTH

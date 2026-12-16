@@ -1,14 +1,9 @@
 import { getCategoryLogger } from "../../utils/logger";
+import { isInternalBuild } from "../../config/env";
 const logger = getCategoryLogger('update');
-// ============================================
-// 状态变量
-// ============================================
-// 检查更新的重试次数
 const MAX_RETRY_COUNT = 3;
 let retryCount = 0;
-// 当前更新状态
 let updateStatus = 'idle';
-// 缓存的更新信息
 let cachedUpdateInfo = null;
 // 缓存的下载进度
 let cachedProgress = null;
@@ -29,9 +24,6 @@ let downloadedFilePath = null;
 // 只有原生 nativeUpdater 的 update-downloaded 事件触发后，quitAndInstall 才安全。
 // 每次 checkForUpdates 会重新触发 Squirrel 流程，所以 checking-for-update 时重置。
 let nativeUpdateReady = false;
-// ============================================
-// Getter / Setter
-// ============================================
 export function getRetryCount() {
     return retryCount;
 }
@@ -44,17 +36,16 @@ export function resetRetryCount() {
 export function getMaxRetryCount() {
     return MAX_RETRY_COUNT;
 }
-// ============================================
-// 更新状态管理
-// ============================================
 export function getUpdateStatus() {
     return updateStatus;
 }
 export function setUpdateStatus(status) {
-    logger.info(`[Updater] 状态变更: ${updateStatus} -> ${status}`);
+    // 下载进度每次回调都会重复设置 downloading，只记录真正发生的状态变化
+    if (status !== updateStatus) {
+        logger.info(`[Updater] 状态变更: ${updateStatus} -> ${status}`);
+    }
     updateStatus = status;
 }
-// 便捷方法：检查当前状态
 export function isChecking() {
     return updateStatus === 'checking';
 }
@@ -89,9 +80,6 @@ export function getDownloadedFilePath() {
 export function isUpToDate() {
     return updateStatus === 'not-available';
 }
-// ============================================
-// macOS 原生更新就绪状态
-// ============================================
 /**
  * Whether the native Squirrel.Mac updater has finished applying the update.
  * Only meaningful on macOS; always returns true on other platforms.
@@ -105,9 +93,6 @@ export function setNativeUpdateReady(value) {
     logger.info(`[Updater] nativeUpdateReady: ${nativeUpdateReady} -> ${value}`);
     nativeUpdateReady = value;
 }
-// ============================================
-// 缓存信息管理
-// ============================================
 export function getCachedUpdateInfo() {
     return cachedUpdateInfo;
 }
@@ -120,9 +105,6 @@ export function getCachedProgress() {
 export function setCachedProgress(progress) {
     cachedProgress = progress;
 }
-// ============================================
-// 用户触发标记
-// ============================================
 export function getIsUserTriggeredCheck() {
     return isUserTriggeredCheck;
 }
@@ -130,9 +112,6 @@ export function setIsUserTriggeredCheck(value) {
     isUserTriggeredCheck = value;
     logger.info(`[Updater] 用户主动触发检查: ${value}`);
 }
-/**
- * 重置所有临时状态标记
- */
 export function resetTempFlags() {
     isUserTriggeredCheck = false;
 }
@@ -152,14 +131,14 @@ export function resetUpdateCache() {
 // Apollo 自动安装控制
 // ============================================
 /**
- * Whether Apollo agentConfig.autoUpdateDesktopVersion is enabled.
- * When true, downloaded updates are silently installed on app quit.
- * When false (default), updates are only installed when the user
- * explicitly clicks "Install Update".
+ * Whether downloaded updates are silently installed on app quit.
+ * Internal builds always install on quit; other builds follow Apollo
+ * agentConfig.autoUpdateDesktopVersion (default false), and otherwise only
+ * install when the user explicitly clicks "Install Update".
  */
 let autoUpdateEnabled = false;
 export function isAutoUpdateEnabled() {
-    return autoUpdateEnabled;
+    return autoUpdateEnabled || isInternalBuild;
 }
 export function setAutoUpdateEnabled(value) {
     autoUpdateEnabled = value;

@@ -1,5 +1,4 @@
 /**
- * Element Map Manager
  * 维护页面可交互元素映射，生成 dom_simple_map 供模型理解
  *
  * 设计思路：
@@ -19,15 +18,11 @@ import { DOMSerializer } from './dom-serializer.js';
 export class ElementMapManager {
     /** URL path -> 缓存条目 */
     cache = new Map();
-    /** 最大缓存数量 */
     maxCacheSize;
-    /** 缓存目录 */
     cacheDir = null;
-    /** 当前活跃的 URL path */
     currentUrlPath = null;
     /** Opaque refs for exactly one Browser Core snapshot generation. */
     opaqueRefs = new Map();
-    /** 类型映射表 */
     static TYPE_MAP = {
         button: 'btn',
         link: 'lnk',
@@ -46,15 +41,9 @@ export class ElementMapManager {
     constructor(maxCacheSize = 5) {
         this.maxCacheSize = maxCacheSize;
     }
-    /**
-     * 设置缓存目录
-     */
     setCacheDir(dir) {
         this.cacheDir = dir;
     }
-    /**
-     * 获取缓存目录
-     */
     getCacheDir() {
         return this.cacheDir;
     }
@@ -69,13 +58,9 @@ export class ElementMapManager {
             return `${urlObj.host}${urlObj.pathname}`;
         }
         catch {
-            // URL 解析失败，使用原始 URL
             return url;
         }
     }
-    /**
-     * 生成文件名（基于 URL path 的 hash）
-     */
     getFileName(urlPath) {
         const hash = crypto.createHash('md5').update(urlPath).digest('hex').slice(0, 12);
         // 提取域名作为前缀，便于调试
@@ -94,17 +79,14 @@ export class ElementMapManager {
     async update(elements, pageInfo, semanticTree = null) {
         const urlPath = this.getUrlPath(pageInfo.url);
         this.currentUrlPath = urlPath;
-        // 检查是否已有缓存
         let entry = this.cache.get(urlPath);
         if (entry) {
-            // 更新现有缓存
             entry.elements = elements;
             entry.semanticTree = semanticTree;
             entry.pageInfo = pageInfo;
             entry.lastAccess = Date.now();
         }
         else {
-            // 创建新缓存条目
             const fileName = this.getFileName(urlPath);
             const filePath = this.cacheDir ? path.join(this.cacheDir, fileName) : '';
             entry = {
@@ -115,13 +97,11 @@ export class ElementMapManager {
                 filePath,
                 lastAccess: Date.now(),
             };
-            // 检查缓存是否已满，需要淘汰
             if (this.cache.size >= this.maxCacheSize) {
                 await this.evictLRU();
             }
             this.cache.set(urlPath, entry);
         }
-        // 保存到文件
         if (entry.filePath) {
             await this.saveToFile(entry);
         }
@@ -140,7 +120,6 @@ export class ElementMapManager {
         }
         if (oldestKey) {
             const entry = this.cache.get(oldestKey);
-            // 删除对应的文件
             if (entry?.filePath) {
                 try {
                     await fs.promises.unlink(entry.filePath);
@@ -152,9 +131,6 @@ export class ElementMapManager {
             this.cache.delete(oldestKey);
         }
     }
-    /**
-     * 保存元素映射到文件
-     */
     async saveToFile(entry) {
         if (!entry.filePath)
             return;
@@ -188,36 +164,23 @@ export class ElementMapManager {
             return null;
         return this.cache.get(this.currentUrlPath)?.semanticTree ?? null;
     }
-    /**
-     * 获取指定 URL 的元素映射
-     */
     getElementMapByUrl(url) {
         const urlPath = this.getUrlPath(url);
         const entry = this.cache.get(urlPath);
         if (entry) {
-            // 更新访问时间
             entry.lastAccess = Date.now();
             return entry.elements;
         }
         return null;
     }
-    /**
-     * 根据索引获取元素
-     */
     getElementById(index) {
         const elements = this.getElementMap();
         return elements[index] || null;
     }
-    /**
-     * 根据选择器获取元素
-     */
     getElementBySelector(selector) {
         const elements = this.getElementMap();
         return elements.find((el) => el.selector === selector) || null;
     }
-    /**
-     * 获取当前页面信息
-     */
     getCurrentPageInfo() {
         if (!this.currentUrlPath)
             return null;
@@ -233,9 +196,7 @@ export class ElementMapManager {
         if (!pageInfo)
             return null;
         const elements = this.getElementMap();
-        // 只返回视口内的元素
         const viewportElements = elements.filter((el) => el.isInViewport);
-        // 查找聚焦元素的索引
         let focusedIndex;
         if (pageInfo.focusedElement) {
             const focusedEl = elements.find((el) => el.selector === pageInfo.focusedElement);
@@ -346,23 +307,16 @@ export class ElementMapManager {
         const text = this.generateOptimizedBrowserState(config);
         if (!text)
             return '';
-        // 添加 elementMap 文件路径
         const filePath = this.getCurrentFilePath();
         const mapLine = filePath ? `[Map] ${filePath}` : '';
         return `<browserState>\n${text}${mapLine ? '\n' + mapLine : ''}\n</browserState>`;
     }
-    /**
-     * 获取当前 elementMap 文件路径
-     */
     getCurrentFilePath() {
         if (!this.currentUrlPath)
             return null;
         const entry = this.cache.get(this.currentUrlPath);
         return entry?.filePath || null;
     }
-    /**
-     * 根据 backendNodeId 获取元素
-     */
     getElementByBackendNodeId(backendNodeId) {
         const elements = this.getElementMap();
         return elements.find((el) => el.backendNodeId === backendNodeId) || null;
@@ -381,11 +335,7 @@ export class ElementMapManager {
     clearOpaqueRefs() {
         this.opaqueRefs.clear();
     }
-    /**
-     * 清空所有缓存
-     */
     clear() {
-        // 删除所有缓存文件
         for (const entry of this.cache.values()) {
             if (entry.filePath) {
                 fs.promises.unlink(entry.filePath).catch(() => {
@@ -397,9 +347,6 @@ export class ElementMapManager {
         this.currentUrlPath = null;
         this.clearOpaqueRefs();
     }
-    /**
-     * 清空指定 URL 的缓存
-     */
     clearByUrl(url) {
         const urlPath = this.getUrlPath(url);
         const entry = this.cache.get(urlPath);
@@ -415,23 +362,14 @@ export class ElementMapManager {
             }
         }
     }
-    /**
-     * 检查指定 URL 是否有缓存
-     */
     hasCache(url) {
         const urlPath = this.getUrlPath(url);
         return this.cache.has(urlPath);
     }
-    /**
-     * 检查是否需要更新（URL 变化或无缓存）
-     */
     needsUpdate(currentUrl) {
         const urlPath = this.getUrlPath(currentUrl);
         return !this.cache.has(urlPath);
     }
-    /**
-     * 获取缓存统计信息
-     */
     getCacheStats() {
         return {
             size: this.cache.size,
@@ -439,12 +377,8 @@ export class ElementMapManager {
             urls: Array.from(this.cache.keys()),
         };
     }
-    /**
-     * 设置最大缓存数量
-     */
     setMaxCacheSize(size) {
         this.maxCacheSize = size;
-        // 如果当前缓存超过新的最大值，淘汰多余的
         while (this.cache.size > this.maxCacheSize) {
             this.evictLRU();
         }

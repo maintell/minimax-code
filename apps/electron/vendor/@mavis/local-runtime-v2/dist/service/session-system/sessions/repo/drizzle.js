@@ -3,7 +3,7 @@ import { and, asc, count, desc, eq, gt, inArray, isNotNull, isNull, lt, lte, ne,
 import { sessionAgentDefinitions, taskSessionBindings, sessionAgentState, sessions, } from '../../../../infra/db/schema/sessions.js';
 import { assertSessionModelSnapshot, normalizeSessionModelUpdate, syncSessionAgentDefinitionModel, } from './drizzle/model-update.js';
 import { isSameSessionAgentName } from '../agent-name.js';
-import { agentStateRow, assertAgentStateMutation, decideAgentState } from './agent-state.js';
+import { agentStateRow, agentTurnTerminal, assertAgentStateMutation, decideAgentState, } from './agent-state.js';
 import { decodeSessionRow, encodeSessionRow, withoutRootAppMode, } from './drizzle/codec.js';
 import { decodeSessionAgentDefinition, decodeTaskSessionBinding, isCurrentSessionAgentDefinition, serializeSessionAgentDefinition, serializeTaskSessionBinding, toLegacyTaskSessionBinding, } from './agent-binding.js';
 import { SessionRootSwapError, SessionTitleConflictError, SessionUniqueViolation, } from './contract.js';
@@ -11,12 +11,16 @@ import { sessionAgentNamePredicate } from './agent-name-predicate.js';
 import { sessionListPredicate } from './drizzle/list-predicates.js';
 import { INTERNAL_TREE_SESSION_KINDS, projectTaskRootPredicate, sessionTreePredicate, } from './filters.js';
 import { applySessionUpdate, isTaskSession, normalizeSessionType, } from './drizzle/normalization.js';
-import { decodeCreationCursor, decodeRecencyCursor, normalizePageLimit, sessionCreationPageFromRows, sessionPageFromRows, sortByRecency, } from './pagination.js';
-import { deleteSessionSearchDocument, searchSessionIds, writeSessionSearchDocument, } from './search.js';
+import { rebindSessionAgentDefinitionProject, rebindSessionRecordWorkspace, } from './drizzle/workspace-rebind.js';
+import { decodeCreationCursor, decodeRecencyCursor, normalizePageLimit, recencyCursorPredicate, recencyOrder, sessionCreationPageFromRows, sessionPageFromRows, sortByRecency, } from './pagination.js';
+import { deleteSessionSearchDocument, searchSessionContentIds, searchSessionIds, sessionProjectKeys, writeSessionSearchDocument, } from './search.js';
 import { recordFromCreate } from './drizzle/record-create.js';
 import { projects } from '../../../../infra/db/schema/projects.js';
 import { eligible } from '../../projects/sidebar/predicate.js';
-import { recordProjectRemoval, sessionNotRemovedFromProject } from '../../shared/project-removal.js';
+import { latestProjectId, relistReturningProject } from './drizzle/project-relist.js';
+import { recordProjectRemoval, sessionNotRemovedFromProject, } from '../../shared/project-removal.js';
+import { listedFirstValues } from '../../shared/project-list-position.js';
+export { compareAndSetSessionInteractionModeInTransaction, readSessionInteractionModeInTransaction, transitionSessionInteractionModeInTransaction, } from './drizzle/interaction-mode.js';
 const DEFAULT_TREE_FILTER = {
     archived: false,
     includeHidden: false,
@@ -30,57 +34,20 @@ function prepareSessionRead(db) {
         .prepare();
 }
 const sessionReads = new WeakMap();
-export function createSessionRepository(options) {
-    return new DrizzleSessionRepository(options);
-}
-export function readSessionInteractionModeInTransaction(db, sessionId) {
+/**
+ * A Session's Agent, read synchronously for a judgement that cannot wait; null
+ * when the Session is missing. The Agent is fixed when the Session is created.
+ */
+export function readSessionAgentName(db, sessionId) {
     const row = db
-        .select({ extraDataJson: sessions.extraDataJson })
+        .select({ agentName: sessions.agentName })
         .from(sessions)
         .where(and(eq(sessions.sessionId, sessionId), eq(sessions.columnarVersion, 3)))
         .get();
-    return row ? parseInteractionModeEnvelope(row.extraDataJson).mode : undefined;
+    return row ? (row.agentName ?? '') : null;
 }
-export function compareAndSetSessionInteractionModeInTransaction(db, input) {
-    return transitionSessionInteractionModeInTransaction(db, input) === 'updated';
-}
-export function transitionSessionInteractionModeInTransaction(db, input) {
-    const row = db
-        .select({ extraDataJson: sessions.extraDataJson })
-        .from(sessions)
-        .where(and(eq(sessions.sessionId, input.sessionId), eq(sessions.columnarVersion, 3)))
-        .get();
-    if (!row)
-        return 'not-found';
-    const envelope = parseInteractionModeEnvelope(row.extraDataJson);
-    if (envelope.mode === input.next) {
-        return alreadyInInteractionMode(input.next);
-    }
-    if (envelope.mode !== input.expected)
-        return 'conflict';
-    const nextExtraData = { ...envelope.data };
-    if (input.next === 'plan' || input.next === 'goal') {
-        nextExtraData.interactionMode = input.next;
-    }
-    else {
-        delete nextExtraData.interactionMode;
-    }
-    const updated = db
-        .update(sessions)
-        .set({
-        extraDataJson: JSON.stringify(nextExtraData),
-        updatedAtMs: input.updatedAtMs,
-    })
-        .where(and(eq(sessions.sessionId, input.sessionId), eq(sessions.columnarVersion, 3), eq(sessions.extraDataJson, row.extraDataJson)))
-        .run();
-    return updated.changes === 1 ? 'updated' : 'conflict';
-}
-function alreadyInInteractionMode(mode) {
-    if (mode === 'plan')
-        return 'already-plan';
-    if (mode === 'goal')
-        return 'already-goal';
-    return 'already-default';
+export function createSessionRepository(options) {
+    return new DrizzleSessionRepository(options);
 }
 class DrizzleSessionRepository {
     options;
@@ -127,6 +94,8 @@ class DrizzleSessionRepository {
             : undefined;
         try {
             this.options.db.transaction((tx) => {
+                // Rows this insert creates rank by creation time; older ones may come back to the list.
+                const lastProjectId = latestProjectId(tx);
                 tx.insert(sessions)
                     .values(encodeSessionRow(record, { projectId: input.projectId }))
                     .run();
@@ -141,7 +110,15 @@ class DrizzleSessionRepository {
                         .run();
                 }
                 writeSessionSearchDocument(tx, record);
-                const project = tx.select({ project: projects }).from(projects)
+                const project = tx
+                    .select({
+                    project: {
+                        projectId: projects.projectId,
+                        extraDataJson: projects.extraDataJson,
+                        updatedAtMs: projects.updatedAtMs,
+                    },
+                })
+                    .from(projects)
                     .innerJoin(sessions, eq(sessions.projectId, projects.projectId))
                     .where(and(eq(sessions.sessionId, record.sessionId), eq(projects.hidden, 1)))
                     .get()?.project;
@@ -151,14 +128,28 @@ class DrizzleSessionRepository {
                     if (!JSON.parse(project.extraDataJson).sidebarRemoval) {
                         recordProjectRemoval(tx, project, project.updatedAtMs, record.sessionId);
                     }
-                    const visible = tx.select({ id: sessions.sessionId }).from(sessions)
+                    const visible = tx
+                        .select({ id: sessions.sessionId })
+                        .from(sessions)
                         .innerJoin(projects, eq(sessions.projectId, projects.projectId))
-                        .where(and(eq(sessions.sessionId, record.sessionId), eligible(true))).get();
+                        .where(and(eq(sessions.sessionId, record.sessionId), eligible(true)))
+                        .get();
+                    // The removed project comes back with this task and is listed first.
                     if (visible)
-                        tx.update(projects).set({ hidden: 0, updatedAtMs: nowMs })
-                            .where(eq(projects.projectId, project.projectId)).run();
+                        tx.update(projects)
+                            .set({ ...listedFirstValues(tx, nowMs, { unhide: true }), updatedAtMs: nowMs })
+                            .where(eq(projects.projectId, project.projectId))
+                            .run();
                 }
-            });
+                else {
+                    relistReturningProject(tx, {
+                        sessionId: record.sessionId,
+                        lastProjectId,
+                        nowMs,
+                        agentInternalWorkspaceDir: this.options.agentInternalWorkspaceDir,
+                    });
+                }
+            }, { behavior: 'immediate' });
         }
         catch (error) {
             if (isUniqueViolation(error))
@@ -261,15 +252,25 @@ class DrizzleSessionRepository {
             if (!row)
                 return undefined;
             const current = decodeSessionRow(row);
-            if (expectedTitle !== undefined && (current.title ?? null) !== expectedTitle) {
-                throw new SessionTitleConflictError();
-            }
+            assertSessionTitleExpectation(current, expectedTitle);
             assertSessionModelSnapshot(current, expectedModel);
             const modelFields = normalizeSessionModelUpdate(current, fields);
             const record = withoutRootAppMode(applySessionUpdate(current, modelFields, this.nowMs()));
             writeRow(tx, row, record);
             // Updates only an existing model receipt; ordinary Agent definitions are never created here.
             syncSessionAgentDefinitionModel(tx, sessionId, modelFields);
+            return record;
+        }, { behavior: 'immediate' });
+    }
+    async rebindWorkspace(sessionId, target) {
+        return this.options.db.transaction((tx) => {
+            const row = selectRow(tx, sessionId);
+            if (!row)
+                return undefined;
+            const record = rebindSessionRecordWorkspace(decodeSessionRow(row), target);
+            // The Project triggers re-derive project_id and both Projects' aggregates from this write.
+            writeRow(tx, row, record);
+            rebindSessionAgentDefinitionProject(tx, sessionId, target);
             return record;
         }, { behavior: 'immediate' });
     }
@@ -313,7 +314,7 @@ class DrizzleSessionRepository {
             deleteSessionSearchDocument(tx, sessionId);
             tx.delete(sessionAgentState).where(eq(sessionAgentState.sessionId, sessionId)).run();
             tx.delete(sessions).where(eq(sessions.sessionId, sessionId)).run();
-        });
+        }, { behavior: 'immediate' });
     }
     async touch(sessionId, updatedAtMs) {
         this.options.db
@@ -376,12 +377,20 @@ class DrizzleSessionRepository {
                     sessionType: 'branch',
                     archived: true,
                     title: input.archivedRootTitle,
+                    titleSource: 'auto',
                     ...(input.linkPreviousRootsToNext
                         ? { parentSessionId: input.nextRootSessionId }
                         : {}),
                 }, nowMs));
             }
-            const nextRoot = withoutRootAppMode(applySessionUpdate(next, { sessionType: 'root', parentSessionId: null, archived: false, title: 'Main' }, nowMs));
+            const nextRoot = withoutRootAppMode(applySessionUpdate(next, {
+                sessionType: 'root',
+                ...(input.visibility ? { visibility: input.visibility } : {}),
+                parentSessionId: null,
+                archived: false,
+                title: 'Main',
+                titleSource: 'auto',
+            }, nowMs));
             writeRow(tx, nextRow, nextRoot);
             return { previousRoots, nextRoot };
         }, { behavior: 'immediate' });
@@ -397,7 +406,7 @@ class DrizzleSessionRepository {
             for (const row of rows) {
                 writeRow(tx, row, applySessionUpdate(decodeSessionRow(row), { parentSessionId: nextParentSessionId }, nowMs));
             }
-        });
+        }, { behavior: 'immediate' });
     }
     async applyAgentState(input) {
         assertAgentStateMutation(input);
@@ -423,6 +432,13 @@ class DrizzleSessionRepository {
                 .run();
             return { status: 'applied' };
         }, { behavior: 'immediate' });
+    }
+    async readAgentTurnTerminal(sessionId) {
+        return agentTurnTerminal(this.options.db
+            .select()
+            .from(sessionAgentState)
+            .where(eq(sessionAgentState.sessionId, sessionId))
+            .get());
     }
     async list(options = {}) {
         const limit = positiveInteger(options.limit);
@@ -480,23 +496,34 @@ class DrizzleSessionRepository {
     }
     async searchPage(options = {}) {
         const keyword = options.keyword?.trim();
-        if (!keyword) {
-            return this.listPage({
-                agentName: options.agentName,
-                archived: false,
-                includeHidden: false,
-                excludeSessionKinds: ['peek', 'cron'],
-                parentSessionId: null,
-                limit: options.limit,
-                cursor: options.cursor,
-            });
-        }
-        const idPage = searchSessionIds(this.options.db, {
+        // 传了项目 key 就以它为准，工作目录只给还不认项目 key 的旧调用方用。
+        const workspaceDirs = options.projectKeys?.length ? undefined : options.workspaceDirs;
+        if (!keyword)
+            return this.recentSearchPage({ ...options, workspaceDirs });
+        const search = {
             keyword,
             agentName: options.agentName,
-            limit: normalizePageLimit(options.limit),
             cursor: options.cursor,
-        });
+            workspaceDirs,
+            projectKeys: options.projectKeys,
+            includeArchived: options.includeArchived,
+        };
+        const limit = normalizePageLimit(options.limit);
+        const titlePage = searchSessionIds(this.options.db, { ...search, limit });
+        // 标题匹配用完后，接着用消息内容匹配把同一页填满。
+        const contentPage = titlePage.hasMore
+            ? undefined
+            : searchSessionContentIds(this.options.db, {
+                ...search,
+                limit: limit - titlePage.sessionIds.length,
+            });
+        const idPage = contentPage
+            ? { ...contentPage, sessionIds: [...titlePage.sessionIds, ...contentPage.sessionIds] }
+            : titlePage;
+        const messageMatches = [
+            ...(titlePage.messageMatches ?? []),
+            ...(contentPage?.messageMatches ?? []),
+        ];
         const rows = idPage.sessionIds.length === 0
             ? []
             : this.options.db
@@ -515,7 +542,24 @@ class DrizzleSessionRepository {
             sessions: records,
             hasMore: idPage.hasMore,
             ...(idPage.nextCursor ? { nextCursor: idPage.nextCursor } : {}),
+            ...(messageMatches.length > 0 ? { messageMatches } : {}),
+            projectKeys: sessionProjectKeys(this.options.db, records),
         };
+    }
+    /** 没有关键词时就是会话列表的最近一页，同样按筛选条件收窄并带上项目 key。 */
+    async recentSearchPage(options) {
+        const page = await this.listPage({
+            agentName: options.agentName,
+            archived: options.includeArchived ? undefined : false,
+            workspaceDirs: options.workspaceDirs,
+            projectKeys: options.projectKeys,
+            includeHidden: false,
+            excludeSessionKinds: ['peek', 'cron'],
+            parentSessionId: null,
+            limit: options.limit,
+            cursor: options.cursor,
+        });
+        return { ...page, projectKeys: sessionProjectKeys(this.options.db, page.sessions) };
     }
     async listByCronOriginPage(options) {
         const originCronId = options.originCronId.trim();
@@ -680,33 +724,14 @@ class DrizzleSessionRepository {
                     sessionKind: current.sessionKind,
                     sessionOrigin: current.sessionOrigin,
                     originCronId: current.originCronId,
+                    miniAppOrigin: current.miniAppOrigin,
+                    createdBySessionId: current.createdBySessionId,
                     createdAtMs: current.createdAtMs,
                     historyRelativeDir: current.historyRelativeDir,
                 };
             writeRow(tx, existing, next);
-        });
+        }, { behavior: 'immediate' });
     }
-}
-function parseInteractionModeEnvelope(raw) {
-    let parsed;
-    try {
-        parsed = JSON.parse(raw);
-    }
-    catch (error) {
-        throw new Error('Session extra_data_json is not valid JSON', { cause: error });
-    }
-    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
-        throw new Error('Session extra_data_json must be an object');
-    }
-    const data = parsed;
-    const stored = data.interactionMode;
-    if (stored === undefined || stored === null)
-        return { data, mode: 'default' };
-    if (stored === 'plan')
-        return { data, mode: 'plan' };
-    if (stored === 'goal')
-        return { data, mode: 'goal' };
-    throw new Error(`Session has invalid interactionMode: ${String(stored)}`);
 }
 function scanLimitPredicate(db, value) {
     const limit = positiveInteger(value);
@@ -733,18 +758,10 @@ function listScopePredicate(db, options, internalRootFilter) {
         .limit(offset);
     return and(base, notInArray(sessions.sessionId, skippedSessionIds));
 }
-function recencyCursorPredicate(cursor) {
-    if (!cursor)
-        return undefined;
-    return or(lt(sessions.updatedAtMs, cursor.updatedAtMs), and(eq(sessions.updatedAtMs, cursor.updatedAtMs), lt(sessions.createdAtMs, cursor.createdAtMs)), and(eq(sessions.updatedAtMs, cursor.updatedAtMs), eq(sessions.createdAtMs, cursor.createdAtMs), gt(sessions.sessionId, cursor.sessionId)));
-}
 function creationCursorPredicate(cursor) {
     if (!cursor)
         return undefined;
     return or(lt(sessions.createdAtMs, cursor.createdAtMs), and(eq(sessions.createdAtMs, cursor.createdAtMs), gt(sessions.sessionId, cursor.sessionId)));
-}
-function recencyOrder() {
-    return [desc(sessions.updatedAtMs), desc(sessions.createdAtMs), asc(sessions.sessionId)];
 }
 function positiveInteger(value) {
     if (value === undefined || !Number.isFinite(value))
@@ -790,5 +807,17 @@ function oldestUpdatedCursorPredicate(cursor) {
     if (!cursor)
         return undefined;
     return or(gt(sessions.updatedAtMs, cursor.updatedAtMs), and(eq(sessions.updatedAtMs, cursor.updatedAtMs), gt(sessions.sessionId, cursor.sessionId)));
+}
+function assertSessionTitleExpectation(current, expected) {
+    if (!expected)
+        return;
+    const matches = [
+        [current.title ?? null, expected.title],
+        [current.titleSource, expected.source],
+        [current.titleReviewState, expected.reviewState],
+        [current.titleReviewTurnId ?? null, expected.reviewTurnId],
+    ].every(([actual, wanted]) => wanted === undefined || actual === wanted);
+    if (!matches)
+        throw new SessionTitleConflictError();
 }
 //# sourceMappingURL=drizzle.js.map

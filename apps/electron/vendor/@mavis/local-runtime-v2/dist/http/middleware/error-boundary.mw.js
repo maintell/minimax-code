@@ -1,4 +1,5 @@
 import { responseHeadersFromHttpServiceContext } from '@mavis/thrift-gen/runtime';
+import { settleInBackground } from '../../service/plugin-system/index.js';
 import { toErrorBody } from '../errors.js';
 function hasGetResponse(err) {
     return (typeof err === 'object' &&
@@ -6,19 +7,74 @@ function hasGetResponse(err) {
         'getResponse' in err &&
         typeof err.getResponse === 'function');
 }
+const MAX_ERROR_FIELD_CHARS = 128;
+const MAX_ERROR_STACK_CHARS = 2_000;
+function boundErrorText(value, maxChars) {
+    return value.length <= maxChars ? value : `${value.slice(0, maxChars)}…[truncated]`;
+}
+function readScalarErrorProperty(target, key) {
+    try {
+        if (!(key in target))
+            return undefined;
+        const value = Reflect.get(target, key);
+        if (typeof value === 'number' && Number.isFinite(value))
+            return value;
+        if (typeof value === 'string' && value.length > 0) {
+            return boundErrorText(value, MAX_ERROR_FIELD_CHARS);
+        }
+        return undefined;
+    }
+    catch {
+        return undefined;
+    }
+}
+const SCALAR_ERROR_FIELDS = [
+    ['code', 'error_code'],
+    ['errno', 'errno'],
+    ['syscall', 'syscall'],
+];
+function readCauseCode(cause) {
+    if (typeof cause !== 'object' || cause === null)
+        return undefined;
+    return readScalarErrorProperty(cause, 'code');
+}
+/**
+ * Extracts bounded diagnostic fields (`error_name`, `error_code`, `errno`, `syscall`,
+ * `cause_code`, `error_stack`) without serializing arbitrary error properties such as
+ * SDK request bodies, headers, config objects, or filesystem paths.
+ */
+function unhandledErrorLogFields(err) {
+    if (!(err instanceof Error)) {
+        return { error_name: 'NonError', thrown_type: typeof err };
+    }
+    const fields = {
+        error_name: boundErrorText(err.name || 'Error', MAX_ERROR_FIELD_CHARS),
+    };
+    for (const [sourceKey, fieldKey] of SCALAR_ERROR_FIELDS) {
+        const value = readScalarErrorProperty(err, sourceKey);
+        if (value !== undefined)
+            fields[fieldKey] = value;
+    }
+    const causeCode = readCauseCode(err.cause);
+    if (causeCode !== undefined)
+        fields.cause_code = causeCode;
+    if (err.stack)
+        fields.error_stack = boundErrorText(err.stack, MAX_ERROR_STACK_CHARS);
+    return fields;
+}
+/** Keeps the original failure visible in logs when it was mapped to a stable status. */
+function describeError(err) {
+    const cause = err instanceof Error ? err.cause : undefined;
+    return cause === undefined ? String(err) : `${String(err)} (cause: ${String(cause)})`;
+}
 /** Start best-effort cancellation without delaying the replacement response. */
 export function cancelDiscardedBody(body) {
     if (!body)
         return;
-    // eslint-disable-next-line @typescript-eslint/no-floating-promises -- cancellation is intentionally detached so a pending stream cannot block the replacement response
-    (async () => {
-        try {
-            await body.cancel();
-        }
-        catch {
-            // A rejected cancel still allows the replacement response to proceed.
-        }
-    })();
+    settleInBackground(cancelBody(body));
+}
+async function cancelBody(body) {
+    await body.cancel();
 }
 /**
  * Catches pre-open failures only. Once an SSE stream Response is returned
@@ -64,8 +120,9 @@ export function errorBoundaryMiddleware() {
         }
         else {
             const body = toErrorBody(err);
-            if (body.code >= 500)
-                ctx.logger.ctxError(ctx, {}, `unhandled error: ${String(err)}`);
+            if (body.code >= 500) {
+                ctx.logger.ctxError(ctx, unhandledErrorLogFields(err), `unhandled error: ${describeError(err)}`);
+            }
             replacement = new Response(JSON.stringify(body), {
                 status: body.code,
                 headers: responseHeadersFromHttpServiceContext(ctx, { 'Content-Type': 'application/json' }),

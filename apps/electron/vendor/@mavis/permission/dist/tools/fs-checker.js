@@ -11,21 +11,20 @@
  *      system secrets, credentials, and private keys flow through the LLM gate
  *      in auto/bypass modes and fall back to user ask when not allowed.
  *   2. Workspace boundary asks delegate to the mode router: auto may use the
- *      LLM gate, while default mode surfaces user confirmation.
+ *      LLM gate, while default mode surfaces user confirmation. Writes under
+ *      the system temp directory are allowed, as for bash and apply_patch.
  *   3. Otherwise `isPathAllowed` decides; soft sensitive paths return
  *      normal ASK so auto mode can route them through the classifier gate
  *      (handled by PermissionService, not here).
  */
-import { logger, backgroundCtx } from '../host-utils.js';
 import { recordWrite } from '../written-files-registry.js';
 import { validateGlobPattern } from './fs-permission.js';
 import { evaluatePathCapability, generateSuggestionRules } from './path-capability.js';
-const WRITE_TOOLS = new Set(['edit', 'write', 'append']);
+import { extractFilePath, toolActionForFsTool, WRITE_TOOLS } from './fs-input.js';
 export class FsToolPermissionChecker {
     checkPermissions(toolName, 
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     input, context) {
-        logger.info(backgroundCtx(), `FsToolPermissionChecker checkPermissions called, toolName=${toolName}, input=${JSON.stringify(input)}, context=${JSON.stringify(context)}`);
         // Glob tool: validate pattern first
         if (toolName === 'glob') {
             const pattern = typeof input.pattern === 'string' ? input.pattern : undefined;
@@ -39,8 +38,7 @@ export class FsToolPermissionChecker {
                 }
             }
         }
-        // Extract file path from input
-        const filePath = extractFilePath(input) ??
+        const filePath = extractFilePath(toolName, input) ??
             (toolName === 'grep' || toolName === 'glob' || toolName === 'list'
                 ? context.workingDirectory
                 : undefined);
@@ -48,6 +46,11 @@ export class FsToolPermissionChecker {
             return undefined;
         const decision = evaluatePathCapability(filePath, toolActionForFsTool(toolName), context, {
             toolName,
+            // Same temp-directory write allowance as bash and apply_patch: a scratch
+            // file under the system temp directory needs no approval. Deny rules and
+            // sensitive names are checked before this fallback, so `<tmp>/.env` or a
+            // user-denied temp path still stops.
+            allowTempWrite: WRITE_TOOLS.has(toolName),
         });
         if (decision.behavior === 'allow') {
             this.maybeRecordWrite(toolName, filePath, context);
@@ -86,19 +89,5 @@ export class FsToolPermissionChecker {
             return;
         recordWrite(sessionId, filePath);
     }
-}
-function toolActionForFsTool(toolName) {
-    return WRITE_TOOLS.has(toolName) ? 'write' : 'read';
-}
-/** Extract the primary file path from a tool's input object. */
-function extractFilePath(input) {
-    if (typeof input.file_path === 'string' && input.file_path)
-        return input.file_path;
-    if (typeof input.filePath === 'string' && input.filePath)
-        return input.filePath;
-    if (typeof input.path === 'string' && input.path)
-        return input.path;
-    // A search pattern is not a filesystem path. Directory tools default to cwd.
-    return undefined;
 }
 //# sourceMappingURL=fs-checker.js.map

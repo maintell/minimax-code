@@ -14,6 +14,7 @@ import { join } from 'node:path';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { makeDeadLetterCallback, withRetry, } from '../../../delivery/attachment-retry.js';
 import { readFirstString } from '../../../record-read.js';
+import { isTranscribedWeChatVoice } from './wechat-attachments.js';
 /** Sentinel error code attached to attachments that couldn't be downloaded. */
 const WECHAT_ILINK_API_PENDING_ERROR = 'iLink_api_pending';
 /**
@@ -59,7 +60,7 @@ export function extractWeChatAttachmentRefs(body) {
     const items = readItemList(message);
     const refs = [];
     for (const item of items) {
-        if (!isRecord(item))
+        if (!isRecord(item) || isTranscribedWeChatVoice(item))
             continue;
         const ref = itemToAttachmentRef(item);
         if (ref)

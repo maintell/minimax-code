@@ -1,3 +1,5 @@
+import { CAPTURE_SHUTDOWN_TIMEOUT_MS } from "../modules/screenshot/capture-contract";
+import { isOffline } from "../modules/connectivity/offline-mode";
 export let REQUIRED_LIFECYCLE_MODULES = Object.freeze([
     'protocol-scheme',
     'deep-link-single-instance',
@@ -95,6 +97,9 @@ export function registerApplicationLifecycleModules(kernel, dependencies) {
             name: 'document-preview-protocol-handler',
             phase: 'whenReady',
             init: dependencies.setupDocumentPreviewProtocolHandler,
+            dispose: dependencies.disposeDocumentPreview,
+            disposeStage: 'parallel',
+            disposeTimeoutMs: 3000,
             onInitError: 'fatal',
         },
         {
@@ -120,7 +125,12 @@ export function registerApplicationLifecycleModules(kernel, dependencies) {
                     dependencies.cleanupPPTPreviewCache();
                 }
                 finally {
-                    dependencies.disconnectRemoteControlBridgeBeforeQuit();
+                    try {
+                        dependencies.flushBrowserTelemetryBeforeQuit?.();
+                    }
+                    finally {
+                        dependencies.disconnectRemoteControlBridgeBeforeQuit();
+                    }
                 }
             },
             dispose: () => ipcHandle?.shutdown(),
@@ -182,7 +192,13 @@ export function registerApplicationLifecycleModules(kernel, dependencies) {
             phase: 'whenReady',
             init: () => {
                 dependencies.recordStartupMainMilestone?.('initial_window_creation_started');
-                void dependencies.createInitialWindow().then(dependencies.flushDockFileQueue);
+                void dependencies.createInitialWindow().then(() => {
+                    dependencies.flushDockFileQueue();
+                    // Advisory only: a failed notice must not affect the window or startup.
+                    void Promise.resolve()
+                        .then(() => dependencies.notifyConfigIssues?.())
+                        .catch((error) => dependencies.onConfigIssuesNoticeFailed?.(error));
+                });
                 // This owner starts the window, but production registers activate only after fatal settings init.
                 registerActivateAfterDesktopSettings = dependencies.registerActivateHandler;
             },
@@ -191,12 +207,17 @@ export function registerApplicationLifecycleModules(kernel, dependencies) {
         {
             name: 'local-runtime-warmup',
             phase: 'whenReady',
-            init: () => {
-                if (!authenticatedAtStartup)
+            init: async () => {
+                // prepareLocalRuntime only starts the local utility process; it
+                // does not require a token. Offline there is no login, so
+                // authenticatedAtStartup is false — but chat must still work.
+                const offline = await isOffline();
+                if (!authenticatedAtStartup && !dependencies.warmupLocalRuntimeWhenSignedOut && !offline)
                     return;
                 void dependencies.prepareLocalRuntime().then((ready) => {
                     if (!ready)
                         dependencies.onLocalRuntimeWarmupFailed();
+                    dependencies.onLocalRuntimeWarmupSettled?.(ready);
                 });
             },
             onInitError: 'continue',
@@ -204,8 +225,13 @@ export function registerApplicationLifecycleModules(kernel, dependencies) {
         {
             name: 'screenshots',
             phase: 'whenReady',
-            init: dependencies.initScreenshots,
+            // Capture windows are created on demand; this module owns shutdown only.
+            init: () => { },
             onInitError: 'continue',
+            dispose: dependencies.disposeScreenshots,
+            disposeStage: 'parallel',
+            // Allow the encoder deadline to expire and the file handle to close.
+            disposeTimeoutMs: CAPTURE_SHUTDOWN_TIMEOUT_MS,
         },
         {
             name: 'runtime-fetch-devtools',
@@ -241,7 +267,11 @@ export function registerApplicationLifecycleModules(kernel, dependencies) {
         {
             name: 'hot-update-auto-check',
             phase: 'whenReady',
-            init: () => undefined,
+            init: () => {
+                if (!dependencies.isDev && !dependencies.disableHotUpdateAutoCheck) {
+                    dependencies.startHotUpdateAutoCheck();
+                }
+            },
             onInitError: 'continue',
             dispose: dependencies.stopHotUpdateAutoCheck,
             disposeStage: 'pre',

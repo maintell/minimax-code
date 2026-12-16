@@ -1,6 +1,9 @@
+import { enabledUnlockingNamespacesForTool, isBuiltinSkillDisabled, skillForNamespace, summaryForNamespace, } from '../shared/builtin-tool-namespaces.js';
 import { tokenize } from './tokenize.js';
 const BM25_K1 = 1.5;
 const BM25_B = 0.75;
+/** Added per query term that appears in the item name when name boosting is on. */
+const NAME_TOKEN_BOOST = 4;
 function flattenSchema(schema, max) {
     const parts = [];
     const walk = (node) => {
@@ -12,7 +15,7 @@ function flattenSchema(schema, max) {
         if (Array.isArray(o.enum))
             parts.push(o.enum.map(String).join(' '));
         if (Array.isArray(o.required))
-            parts.push(o.required.map(String).join(' '));
+            parts.push(o.required.join(' '));
         if (o.properties && typeof o.properties === 'object') {
             for (const [k, v] of Object.entries(o.properties)) {
                 parts.push(k);
@@ -35,47 +38,57 @@ function fnv1a(s) {
 }
 /**
  * Pure, stable content signature for a candidate set. Hashes the sorted
- * `name:fnv1a(schema):fnv1a(description)` triples — it intentionally does NOT
- * depend on `maxSchemaTextLen`, so two indexes built from the same candidates
+ * `name:namespace:fnv1a(schema):fnv1a(description)` tuples — it intentionally does
+ * NOT depend on `maxSchemaTextLen`, so two indexes built from the same candidates
  * (regardless of schema-text truncation) share a signature. `buildIndex` and
  * `buildOrReuseIndex` both route through this so their signatures always agree.
+ * The namespace is part of the signature: without it a cache hit could hand back
+ * an index built before the tool was namespaced.
  */
-export function computeIndexSignature(candidates) {
-    return fnv1a([...candidates]
-        .map((e) => `${e.tool.def.name}:${fnv1a(JSON.stringify(e.tool.def.schema ?? {}))}:${fnv1a(e.tool.def.description ?? '')}`)
+export function computeIndexSignature(candidates, disabledSkillNames) {
+    const base = [...candidates]
+        .map((e) => `${e.tool.def.name}:${e.tool.def.namespace ?? ''}:${fnv1a(JSON.stringify(e.tool.def.schema ?? {}))}:${fnv1a(e.tool.def.description ?? '')}`)
         .sort()
-        .join('|'));
+        .join('|');
+    const disabled = disabledSkillNames
+        ? [
+            ...new Set(disabledSkillNames
+                .map((name) => name.trim().normalize('NFKC').toLocaleLowerCase('en-US'))
+                .filter(Boolean)),
+        ]
+            .sort()
+            .join(',')
+        : '';
+    return fnv1a(disabled ? `${base}||disabled:${disabled}` : base);
 }
-export function buildIndex(candidates, opts) {
-    const docs = candidates.map((e) => {
-        const def = e.tool.def;
-        const schemaText = flattenSchema(def.schema, opts.maxSchemaTextLen);
-        const raw = `${def.name} ${def.description ?? ''} ${schemaText}`;
+/** Generic BM25 lexical index; callers keep their own identity and state on `item`. */
+export function buildTextSearchIndex(items, textOf, opts = {}) {
+    const docs = items.map((item) => {
+        const raw = textOf(item);
         const tokens = tokenize(raw);
         const tf = new Map();
         for (const t of tokens)
             tf.set(t, (tf.get(t) ?? 0) + 1);
+        const exactNames = opts.exactNamesOf?.(item) ?? [item.name];
         return {
-            name: def.name,
-            description: def.description ?? '',
-            input_schema: def.schema,
+            item,
             raw,
-            tokens,
             len: tokens.length,
             tf,
+            nameTokens: new Set(tokenize(item.name)),
+            exactNames: new Set(exactNames.map((name) => name.toLowerCase())),
         };
     });
     const N = docs.length;
     const df = new Map();
     for (const d of docs)
-        for (const t of new Set(d.tokens))
+        for (const t of d.tf.keys())
             df.set(t, (df.get(t) ?? 0) + 1);
     const avgdl = N === 0 ? 0 : docs.reduce((s, d) => s + d.len, 0) / N;
     const idf = (t) => {
         const n = df.get(t) ?? 0;
         return Math.log(1 + (N - n + 0.5) / (n + 0.5));
     };
-    const signature = computeIndexSignature(candidates);
     function bm25(queryTokens, d) {
         let score = 0;
         for (const qt of new Set(queryTokens)) {
@@ -89,6 +102,15 @@ export function buildIndex(candidates, opts) {
     }
     function search(input) {
         let pool = docs;
+        const namespace = input.namespace?.trim();
+        if (namespace && (opts.namespacesOf || opts.namespaceOf)) {
+            pool = pool.filter((d) => {
+                const values = opts.namespacesOf
+                    ? opts.namespacesOf(d.item)
+                    : [opts.namespaceOf?.(d.item)].filter((v) => v !== undefined);
+                return values.some((value) => matchesNamespace(value, namespace));
+            });
+        }
         if (input.regex) {
             const re = new RegExp(input.regex, 'i');
             pool = pool.filter((d) => re.test(d.raw));
@@ -96,14 +118,34 @@ export function buildIndex(candidates, opts) {
         let scored;
         if (input.query && input.query.trim()) {
             const qt = tokenize(input.query);
-            scored = pool.map((d) => ({ d, score: bm25(qt, d) })).filter((x) => x.score > 0);
-            // `regex` is a hard filter; `query` only ranks within it. When the query
-            // adds no BM25 signal but a regex narrowed the pool, still return that pool
-            // (flat score) so a narrowing regex never silently yields nothing. With no
-            // regex in play, a zero-hit query means no match. Either way `topK` bounds
-            // the result, so the fallback cannot flood the context.
+            const normalizedQuery = input.query.trim().toLowerCase();
+            const uniqueQuery = new Set(qt);
+            // A term unique to one item earns the full name boost; terms many names
+            // share ("get", "show", "history") earn proportionally less, so generic words
+            // in a name do not outrank a precise description match.
+            const maxIdf = Math.log(1 + (N + 0.5) / 0.5);
+            scored = pool
+                .map((d) => {
+                let score = bm25(qt, d);
+                if (input.nameBoost && score > 0) {
+                    if (d.exactNames.has(normalizedQuery))
+                        score += 100;
+                    for (const t of uniqueQuery) {
+                        if (d.nameTokens.has(t))
+                            score += (NAME_TOKEN_BOOST * idf(t)) / maxIdf;
+                    }
+                }
+                return { d, score };
+            })
+                .filter((x) => x.score > 0);
+            // `regex` and `namespace` are hard filters; `query` only ranks within
+            // them. When the query adds no BM25 signal but a filter narrowed the pool,
+            // still return that pool (flat score) so a narrowing filter never silently
+            // yields nothing. With no filter in play, a zero-hit query means no match.
+            // Either way the caller's paging bounds the result, so the fallback cannot
+            // flood the context.
             if (scored.length === 0) {
-                if (!input.regex)
+                if (!input.regex && !namespace)
                     return [];
                 scored = pool.map((d) => ({ d, score: 1 }));
             }
@@ -111,15 +153,147 @@ export function buildIndex(candidates, opts) {
         else {
             scored = pool.map((d) => ({ d, score: 1 }));
         }
-        scored.sort((a, b) => b.score - a.score || a.d.name.localeCompare(b.d.name));
-        return scored.slice(0, Math.max(0, input.topK)).map(({ d, score }) => ({
-            name: d.name,
-            description: d.description,
-            input_schema: d.input_schema,
-            score,
-        }));
+        scored.sort((a, b) => b.score - a.score || a.d.item.name.localeCompare(b.d.item.name));
+        const ranked = input.topK === undefined ? scored : scored.slice(0, Math.max(0, input.topK));
+        return ranked.map(({ d, score }) => ({ item: d.item, score }));
     }
-    return { search, size: N, signature };
+    return { search, size: N };
+}
+function toolHit(tool, score) {
+    return {
+        name: tool.name,
+        description: tool.description,
+        input_schema: tool.input_schema,
+        score,
+        ...(tool.namespace === undefined
+            ? {}
+            : {
+                namespace: tool.namespace,
+                skill_required: tool.skillRequired,
+                ...(tool.skill === undefined ? {} : { skill: tool.skill }),
+            }),
+    };
+}
+export function buildIndex(candidates, opts) {
+    const tools = candidates.map((e) => {
+        const def = e.tool.def;
+        const schemaText = flattenSchema(def.schema, opts.maxSchemaTextLen);
+        const ownNamespace = def.namespace;
+        const ownSkill = ownNamespace === undefined ? undefined : skillForNamespace(ownNamespace);
+        const ownDisabled = isBuiltinSkillDisabled(ownSkill, opts.disabledSkillNames);
+        const enabledUnlocking = ownDisabled
+            ? enabledUnlockingNamespacesForTool(def.name, {
+                namespace: ownNamespace,
+                disabledSkillNames: opts.disabledSkillNames,
+            })
+            : [];
+        const namespace = ownDisabled ? enabledUnlocking[0] : ownNamespace;
+        const searchableNamespaces = ownNamespace === undefined ? [] : ownDisabled ? enabledUnlocking : [ownNamespace];
+        const listedNamespace = ownDisabled ? undefined : ownNamespace;
+        const namespacePrefix = searchableNamespaces.length === 0 ? '' : `${searchableNamespaces.join(' ')} `;
+        return {
+            name: def.name,
+            description: def.description ?? '',
+            input_schema: def.schema,
+            ...(listedNamespace === undefined ? {} : { listedNamespace }),
+            searchableNamespaces,
+            ...(namespace === undefined
+                ? { skillRequired: false }
+                : {
+                    namespace,
+                    skill: skillForNamespace(namespace),
+                    // The gate only wraps `on_demand` tools, so a default-loaded namespaced
+                    // tool must not be advertised as needing its Skill first.
+                    skillRequired: def.loading === 'on_demand',
+                }),
+            // The namespace is indexed text as well as a filter, so a keyword search
+            // for "sidebar" reaches the tools it groups. A tool without one keeps the
+            // original text, so an anchored regex such as `^github_` still matches.
+            raw: `${namespacePrefix}${def.name} ${def.description ?? ''} ${schemaText}`,
+            lowerName: def.name.toLowerCase(),
+            bareName: bareToolName(def.name).toLowerCase(),
+        };
+    });
+    const index = buildTextSearchIndex(tools, (tool) => tool.raw, {
+        exactNamesOf: (tool) => [tool.lowerName, tool.bareName],
+        namespacesOf: (tool) => tool.searchableNamespaces,
+    });
+    const byName = new Map(tools.map((t) => [t.name, t]));
+    const byLowerName = new Map();
+    for (const t of tools) {
+        const group = byLowerName.get(t.lowerName);
+        if (group)
+            group.push(t);
+        else
+            byLowerName.set(t.lowerName, [t]);
+    }
+    /**
+     * A case-sensitive match wins; case is folded only when that leaves one tool,
+     * so `Foo` and `foo` never shadow each other.
+     */
+    function lookup(name) {
+        const key = name.trim();
+        const exact = byName.get(key);
+        if (exact)
+            return toolHit(exact, 1);
+        const lowerKey = key.toLowerCase();
+        const folded = byLowerName.get(lowerKey);
+        if (folded)
+            return folded.length === 1 ? toolHit(folded[0], 1) : undefined;
+        // A bare tool name (without the `mcp__<server>__` prefix) resolves only when unique.
+        const bare = tools.filter((t) => t.bareName === lowerKey);
+        const bareExact = bare.filter((t) => bareToolName(t.name) === key);
+        const found = bareExact.length > 0 ? bareExact : bare;
+        return found.length === 1 ? toolHit(found[0], 1) : undefined;
+    }
+    function withPrefix(prefix) {
+        const key = prefix.trim().toLowerCase();
+        return tools
+            .filter((t) => t.lowerName.startsWith(key))
+            .sort((a, b) => a.name.localeCompare(b.name))
+            .map((t) => toolHit(t, 1));
+    }
+    return {
+        search: (input) => index.search(input).map(({ item, score }) => toolHit(item, score)),
+        lookup,
+        withPrefix,
+        names: () => tools.map((t) => t.name),
+        size: index.size,
+        signature: computeIndexSignature(candidates, opts.disabledSkillNames),
+        namespaces: collectNamespaces(tools),
+    };
+}
+function collectNamespaces(entries) {
+    const names = [...new Set(entries.map((e) => e.listedNamespace).filter((n) => n !== undefined))];
+    return names.sort().map((namespace) => {
+        const summary = summaryForNamespace(namespace);
+        return summary === undefined ? { namespace } : { namespace, summary };
+    });
+}
+/**
+ * A namespace query with a dot is exact; one without a dot also matches every
+ * namespace below it, so `sidebar` reaches `sidebar.project`.
+ */
+function matchesNamespace(value, query) {
+    if (value === undefined)
+        return false;
+    if (query.includes('.'))
+        return value === query;
+    return value === query || value.startsWith(`${query}.`);
+}
+/** `mcp__server__tool` → `tool`; names without the MCP prefix are returned unchanged. */
+export function bareToolName(name) {
+    const match = /^mcp__.+?__(.+)$/u.exec(name);
+    return match ? match[1] : name;
+}
+/** `mcp__server__tool` → `server`; other names (built-in on-demand tools) have no server. */
+export function mcpServerOfToolName(name) {
+    const match = /^mcp__(.+?)__.+$/u.exec(name);
+    return match ? match[1] : undefined;
+}
+/** The server an entry belongs to: its provenance, else the server segment of its name. */
+export function serverOfToolEntry(entry) {
+    return entry.serverName ?? mcpServerOfToolName(entry.tool.def.name);
 }
 /**
  * Module-level bounded LRU of built indexes keyed by content signature. The
@@ -130,7 +304,7 @@ export function buildIndex(candidates, opts) {
 const CACHE_MAX = 16;
 const indexCache = new Map();
 export function buildOrReuseIndex(candidates, opts) {
-    const sig = computeIndexSignature(candidates);
+    const sig = computeIndexSignature(candidates, opts.disabledSkillNames);
     const hit = indexCache.get(sig);
     if (hit !== undefined) {
         // Move to most-recent: delete + re-set so iteration order tracks recency.

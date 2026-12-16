@@ -1,8 +1,8 @@
 import {} from '@mavis/skills';
 import { readConfiguredSkillRoots } from './roots.js';
-import { deleteRegistrySkill, getRegistrySkillDetail, hasRegistryLocationUri, inferAgentNameFromConfiguredLocationUri, listRegistryRuntimeSkills, listRegistrySkillFiles, listRegistrySkillSummaries, readRegistrySkillByName, readRegistrySkillFile, resolveRegistrySkillIdentity, renderLocalRegistrySkillsCatalog, } from './registry-operations.js';
+import { deleteRegistrySkill, getRegistrySkillDetail, hasRegistryLocationUri, inferAgentNameFromConfiguredLocationUri, listRegistryRuntimeSkills, listRegistrySkillFiles, listRegistrySkillSummaries, readRegistrySkillByName, readRegistrySkillFile, resolveRegistrySkillIdentity, listRegistryCatalogEntries, } from './registry-operations.js';
 import { createRegistryHandle, inheritedRuntimeReadBetaFlags, normalizeAgentName, } from './registry-handle.js';
-import { createAgentResourceScopeReader } from './registry-agent-scope.js';
+import { createAgentResourceScopeReader, withoutAgentResourceRoots, } from './registry-agent-scope.js';
 // The provider is process-scoped while workspace roots are session-scoped.
 // Keep recent registries warm without retaining every historical session.
 const MAX_CACHED_REGISTRY_HANDLES = 16;
@@ -45,7 +45,7 @@ export function createLocalSkillRegistryProvider(configGetter, rootsGetter, diag
         const configuredRoots = rootsGetter?.(resolvedAgentName, workspaceDir, compatibleAgentNames) ??
             readConfiguredSkillRoots(configGetter(), resolvedAgentName, workspaceDir, compatibleAgentNames);
         const roots = excludeAgentResources
-            ? configuredRoots.filter((root) => root.kind !== 'agent' && !(root.kind === 'builtin' && root.scope))
+            ? withoutAgentResourceRoots(configuredRoots)
             : configuredRoots;
         const rootsKey = JSON.stringify([expectedAgentInstanceId, roots]);
         let handle = handles.get(rootsKey);
@@ -79,7 +79,11 @@ export function createLocalSkillRegistryProvider(configGetter, rootsGetter, diag
     }
     async function resolveSkillHandle(input) {
         if (input.locationUri && !input.excludeAgentResources && !input.expectedAgentInstanceId) {
-            return getHandleForLocationUri(input.locationUri);
+            const cached = await getHandleForLocationUri(input.locationUri);
+            if (cached)
+                return cached;
+            if (!input.workspaceDir)
+                return undefined;
         }
         const handle = await getHandleForAgent(input);
         if (input.locationUri &&
@@ -104,15 +108,24 @@ export function createLocalSkillRegistryProvider(configGetter, rootsGetter, diag
         }
         return handle.refreshPromise;
     }
+    async function refreshCachedHandles() {
+        // Shared roots must publish mutations to every warm workspace/Agent view,
+        // including remote hosts where recursive watching is unavailable.
+        await Promise.all([...handles.values()].map(refreshHandle));
+    }
     return {
         ...createRegistryOperations({
             getHandleForAgent,
             withAgentResourceScope,
             resolveSkillHandle,
-            refreshHandle,
+            refreshCachedHandles,
             enabledState,
             readMcpServerNames,
         }),
+        listAllEntries: async (scope) => {
+            const registry = await (await getHandleForAgent(scope)).registryPromise;
+            return (registry.getSnapshot() ?? (await registry.refresh())).entries;
+        },
         close: () => {
             for (const handle of handles.values())
                 handle.close();
@@ -121,7 +134,7 @@ export function createLocalSkillRegistryProvider(configGetter, rootsGetter, diag
     };
 }
 function createRegistryOperations(context) {
-    const { getHandleForAgent, withAgentResourceScope, resolveSkillHandle, refreshHandle, enabledState, readMcpServerNames, } = context;
+    const { getHandleForAgent, withAgentResourceScope, resolveSkillHandle, refreshCachedHandles, enabledState, readMcpServerNames, } = context;
     return {
         async listSkills(input, installedHubMetadataByLocationUri) {
             return withAgentResourceScope(input, async (scopedInput) => {
@@ -165,7 +178,7 @@ function createRegistryOperations(context) {
                 });
             });
         },
-        async renderCatalog(input = {}) {
+        async listCatalogEntries(input = {}) {
             return withAgentResourceScope(input, async (scopedInput) => {
                 const agentName = normalizeAgentName(scopedInput.agentName);
                 const handle = await getHandleForAgent(scopedInput);
@@ -174,7 +187,7 @@ function createRegistryOperations(context) {
                     readMcpServerNames(),
                     enabledState.getDisabledLocationUris(),
                 ]);
-                return renderLocalRegistrySkillsCatalog(registry, {
+                return listRegistryCatalogEntries(registry, {
                     agentName,
                     compatibleAgentNames: scopedInput.compatibleAgentNames,
                     injectableBuiltinSkillNames: scopedInput.injectableBuiltinSkillNames,
@@ -183,8 +196,6 @@ function createRegistryOperations(context) {
                     betaFlags: scopedInput.betaFlags,
                     mcpServerNames,
                     disabledLocationUris,
-                    contextWindowTokens: scopedInput.contextWindowTokens,
-                    additionalSkills: scopedInput.additionalSkills,
                 });
             });
         },
@@ -251,7 +262,7 @@ function createRegistryOperations(context) {
             if (deleted && deleted !== 'protected') {
                 if (identity)
                     await enabledState.forget(identity.locationUri);
-                await refreshHandle(handle);
+                await refreshCachedHandles();
             }
             return deleted;
         },
@@ -267,8 +278,8 @@ function createRegistryOperations(context) {
             return { ok: true, name: identity.name, enabled };
         },
         async refresh(input = {}) {
-            const handle = await getHandleForAgent(input);
-            await refreshHandle(handle);
+            await getHandleForAgent(input);
+            await refreshCachedHandles();
         },
     };
 }

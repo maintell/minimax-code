@@ -11,7 +11,8 @@
 import { performance } from 'node:perf_hooks';
 import { getEvolutionReminder, boundMap } from './evolution.js';
 import { touchTodoStateTurn } from './todo-state.js';
-import { stripProviderSuffix } from './providers.js';
+import { buildStaticReminderBlocks, stripProviderSuffix } from './providers.js';
+import { wrapSystemReminderBlocks } from './envelope.js';
 export class SystemReminderService {
     collector;
     registry;
@@ -21,7 +22,6 @@ export class SystemReminderService {
     config;
     disableSrModels;
     modelSelectionService;
-    // ── Turn tracking ──
     turnCounts = new Map();
     // ── Evolution state (used exclusively by getEvolutionReminder) ──
     memorySnapshots = new Map();
@@ -83,6 +83,7 @@ export class SystemReminderService {
      */
     async buildReminder(session, msg, options) {
         const diagEnabled = options?.withDiagnostic === true;
+        const splitStatic = options?.splitStatic === true;
         const totalStart = diagEnabled ? performance.now() : 0;
         let criticalOnly = false;
         let disabledModelKey;
@@ -111,13 +112,10 @@ export class SystemReminderService {
             }
         }
         try {
-            // 1. Increment turn counter
             const turnCount = this.incrementTurn(session.sessionId);
-            // 2. Collect all dynamic data from stores/filesystem
             const collectStart = diagEnabled ? performance.now() : 0;
             const data = await this.collector.collect(session, msg, turnCount);
             const collectDurationMs = diagEnabled ? performance.now() - collectStart : 0;
-            // 2b. Per-model skill-evolve gating
             if (data.skillEvolveEnabled && resolvedModelID && disableModelPrefixes.length > 0) {
                 if (disableModelPrefixes.some((p) => resolvedModelID.startsWith(p))) {
                     data.skillEvolveEnabled = false;
@@ -129,10 +127,10 @@ export class SystemReminderService {
                 touchTodoStateTurn(session.sessionId, turnCount);
                 data.activeTodoState.lastUpdatedTurn = turnCount;
             }
-            // 3. Compute evolution reminder
             data.evolutionReminder = getEvolutionReminder(data.agentMemorySnapshot, session.sessionId, session.agentName, turnCount, this);
-            // 4. Run providers — with optional diagnostic capture.
-            //
+            if (splitStatic) {
+                data.splitStatic = true;
+            }
             // Per-turn allowlist gate (cloud-runtime path):
             //   `data.systemReminders` is sourced from `AgentConfig.system_reminders`
             //   (IDL field 19). When undefined (daemon / legacy callers), every
@@ -147,9 +145,19 @@ export class SystemReminderService {
                 : this.registry.resolve(session.frameworkType);
             const allowlist = data.systemReminders;
             const allowedNames = allowlist ? new Set(allowlist.map((e) => e.name)) : null;
-            const namedProviders = allowedNames
-                ? baseProviders.filter((np) => allowedNames.has(stripProviderSuffix(np.name)))
-                : baseProviders;
+            const sessionAllowlist = session.reminderAllowlist;
+            const sessionDenylist = session.reminderDenylist;
+            const namedProviders = baseProviders.filter((np) => {
+                const name = stripProviderSuffix(np.name);
+                if (allowedNames && !allowedNames.has(name))
+                    return false;
+                if (sessionDenylist?.has(name))
+                    return false;
+                return !sessionAllowlist || sessionAllowlist.has(name);
+            });
+            const staticBlocks = splitStatic
+                ? buildStaticReminderBlocks(data, new Set(namedProviders.map((np) => np.name)))
+                : [];
             const blocks = [];
             const providerDiagnostics = [];
             for (const np of namedProviders) {
@@ -173,19 +181,23 @@ export class SystemReminderService {
             if (criticalOnly) {
                 this.logger.info(this.logCtx(), `SR injection limited to critical providers sessionId=${session.sessionId} modelKey=${disabledModelKey ?? 'unknown'} providers=${namedProviders.length} blocks=${blocks.length}`);
             }
-            const fullText = blocks.length === 0
-                ? null
-                : `<system-reminder>\n${blocks.join('\n\n')}\n</system-reminder>`;
+            const fullText = blocks.length === 0 ? null : wrapSystemReminderBlocks(blocks);
+            const staticFullText = staticBlocks.length === 0 ? null : wrapSystemReminderBlocks(staticBlocks);
             const diagnostic = diagEnabled
                 ? {
                     fullText,
+                    ...(splitStatic ? { staticFullText } : {}),
                     criticalOnly,
                     providers: providerDiagnostics,
                     collectDurationMs: Math.round(collectDurationMs * 100) / 100,
                     totalDurationMs: Math.round((performance.now() - totalStart) * 100) / 100,
                 }
                 : undefined;
-            return { text: fullText ?? undefined, diagnostic };
+            return {
+                text: fullText ?? undefined,
+                ...(splitStatic ? { staticText: staticFullText ?? undefined } : {}),
+                diagnostic,
+            };
         }
         catch (err) {
             this.logger.error(this.logCtx(), `Failed to build system reminder sessionId=${session.sessionId} err=${err instanceof Error ? err.message : String(err)}`);
@@ -207,7 +219,6 @@ export class SystemReminderService {
         this.skillReminderGap.delete(sessionId);
         this.collector.onSessionRemoved(sessionId);
     }
-    // ── Private helpers ──
     incrementTurn(sessionId) {
         const count = (this.turnCounts.get(sessionId) ?? 0) + 1;
         this.turnCounts.set(sessionId, count);

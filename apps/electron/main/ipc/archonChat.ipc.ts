@@ -1,12 +1,12 @@
 /**
- * Archon Chat Window IPC handlers
  * Handles switching between Archon and old main window,
  * and local runtime readiness checks.
  */
 import { ipcMain } from "electron";
 import { IPC_CHANNELS } from "../config/constants";
 import { windowManager } from "../windows";
-import { getLocalRuntimeFailReason, isLocalRuntimeReady, setLocalRuntimeRunawayGuardConfig, setLocalRuntimeToolResultCompactionConfig, setLocalRuntimeCollectionPolicyConfig, createLocalAsrNativeSession, parseLocalAsrNativeControlFrame } from "../modules/local-runtime";
+import { isSessionWindowSender } from "../windows/sessionWindowIdentity";
+import { getLocalRuntimeFailReason, isLocalRuntimeReady, setLocalRuntimeRunawayGuardConfig, setLocalRuntimeAccountHoldPolicy, setLocalRuntimePromptSuggestionPolicy, setLocalRuntimeAdvisorPolicy, setLocalRuntimeBunnyPolicy, setLocalRuntimeToolResultCompactionConfig, setLocalRuntimeBunnyContextConfig, setLocalRuntimeCollectionPolicyConfig, createLocalAsrNativeSession, parseLocalAsrNativeControlFrame } from "../modules/local-runtime";
 import { connectRendererToUtilityRuntime, disconnectRendererFromUtilityRuntime } from "../modules/local-runtime/utility";
 import { getDeviceInfo } from "../utils/device-info";
 import { getCategoryLogger } from "../utils/logger";
@@ -35,9 +35,6 @@ function readNativeAsrAudio(payload) {
     }
     return null;
 }
-/**
- * Setup Archon Chat Window IPC handlers
- */
 export function setupArchonChatIPC(runtimeTransportMode) {
     /**
      * Check if local runtime backend is ready (renderer polls on mount)
@@ -53,19 +50,49 @@ export function setupArchonChatIPC(runtimeTransportMode) {
         };
     };
     ipcMain.handle(IPC_CHANNELS.RUNTIME_CHECK_READY, checkRuntimeReady);
-    ipcMain.handle(IPC_CHANNELS.RUNTIME_SET_RUNAWAY_GUARD_CONFIG, (_event, config) => {
+    // Runtime policies have a single producer, the main window's account bootstrap.
+    // A Session window reuses them and must never replace them (for example with
+    // the empty fallback a failed Apollo read would push).
+    const fromPolicyOwner = (handler) => {
+        return (event, config) => isSessionWindowSender(event.sender)
+            ? { success: false, error: 'not_policy_owner' }
+            : handler(config);
+    };
+    ipcMain.handle(IPC_CHANNELS.RUNTIME_SET_RUNAWAY_GUARD_CONFIG, fromPolicyOwner((config) => {
         setLocalRuntimeRunawayGuardConfig(config);
         return { success: true };
-    });
-    ipcMain.handle(IPC_CHANNELS.RUNTIME_SET_TOOL_RESULT_COMPACTION_CONFIG, (_event, config) => {
+    }));
+    ipcMain.handle(IPC_CHANNELS.RUNTIME_SET_ACCOUNT_HOLD_POLICY, fromPolicyOwner((config) => {
+        setLocalRuntimeAccountHoldPolicy(config);
+        return { success: true };
+    }));
+    ipcMain.handle(IPC_CHANNELS.RUNTIME_SET_PROMPT_SUGGESTION_POLICY, fromPolicyOwner((config) => {
+        setLocalRuntimePromptSuggestionPolicy(config);
+        return { success: true };
+    }));
+    ipcMain.handle(IPC_CHANNELS.RUNTIME_SET_ADVISOR_POLICY, fromPolicyOwner((config) => {
+        setLocalRuntimeAdvisorPolicy(config);
+        return { success: true };
+    }));
+    ipcMain.handle(IPC_CHANNELS.RUNTIME_SET_BUNNY_POLICY, fromPolicyOwner(async (config) => ({
+        success: true,
+        applied: await setLocalRuntimeBunnyPolicy(config),
+    })));
+    ipcMain.handle(IPC_CHANNELS.RUNTIME_SET_TOOL_RESULT_COMPACTION_CONFIG, fromPolicyOwner((config) => {
         setLocalRuntimeToolResultCompactionConfig(config);
         return { success: true };
-    });
-    ipcMain.handle(IPC_CHANNELS.RUNTIME_SET_COLLECTION_POLICY_CONFIG, (_event, config) => {
-        // `applied: false` means the payload was rejected and the previously
-        // effective policy is still in force — never an empty policy.
-        return { success: true, applied: setLocalRuntimeCollectionPolicyConfig(config) };
-    });
+    }));
+    ipcMain.handle(IPC_CHANNELS.RUNTIME_SET_BUNNY_CONTEXT_CONFIG, fromPolicyOwner((config) => {
+        setLocalRuntimeBunnyContextConfig(config);
+        return { success: true };
+    }));
+    ipcMain.handle(IPC_CHANNELS.RUNTIME_SET_COLLECTION_POLICY_CONFIG,
+    // `applied: false` means the payload was rejected and the previously
+    // effective policy is still in force — never an empty policy.
+    fromPolicyOwner((config) => ({
+        success: true,
+        applied: setLocalRuntimeCollectionPolicyConfig(config),
+    })));
     /**
      * The renderer asks for a MessagePort into the always-on utility runtime.
      * The port itself arrives separately on RUNTIME_TRANSPORT_PORT_CHANNEL via

@@ -6,6 +6,7 @@ import type { TuiTodoProjection } from './turn-todo-projection.js';
 import type { TuiUserProjection } from './turn-user-projection.js';
 import { projectTuiReviewMessage } from '../../../review/projection.js';
 import { projectHookSystemMessage } from './turn-hook-message-projection.js';
+import { bunnyContextResetText } from '../../features/bunny/context-reset.js';
 
 interface HydrateTuiHistoryOptions {
   messages: readonly TuiMessage[];
@@ -15,6 +16,11 @@ interface HydrateTuiHistoryOptions {
   userProjection: TuiUserProjection;
   now: () => number;
 }
+
+const DISPLAY_ONLY_SYSTEM_EVENTS: ReadonlySet<string> = new Set([
+  'subagent.execution',
+  'subagent.execution.recovery',
+]);
 
 export function hydrateTuiHistory(options: HydrateTuiHistoryOptions): void {
   const { messages, transcript, toolProjection, todoProjection, userProjection, now } = options;
@@ -26,6 +32,9 @@ export function hydrateTuiHistory(options: HydrateTuiHistoryOptions): void {
       message.role === 'system' || message.role === 'unknown'
         ? parseDurableSystemEvent(message.content)
         : undefined;
+    // Parent timeline facts and child recovery markers for GUI lifecycle rows; the TUI
+    // shows the Task calls themselves, so the durable JSON must not become reply text.
+    if (systemEvent && DISPLAY_ONLY_SYSTEM_EVENTS.has(systemEvent.eventType)) return;
     if (systemEvent?.eventType === 'todo_updated') {
       todoProjection.apply(turnId, systemEvent.data);
       return;
@@ -62,6 +71,18 @@ export function hydrateTuiHistory(options: HydrateTuiHistoryOptions): void {
         tokensBefore: message.tokensBefore,
         tokensAfter: message.tokensAfter,
         turnId,
+        createdAtMs: timestamp,
+        updatedAtMs: timestamp,
+      });
+      return;
+    }
+    if (message.kind === 'context_reset') {
+      // Bunny's `/new-bunny` divider: a display row of its own, outside any Turn.
+      transcript.upsert({
+        id: `history:context-reset:${messageId}`,
+        kind: 'context-reset',
+        status: 'succeeded',
+        content: bunnyContextResetText('divider'),
         createdAtMs: timestamp,
         updatedAtMs: timestamp,
       });

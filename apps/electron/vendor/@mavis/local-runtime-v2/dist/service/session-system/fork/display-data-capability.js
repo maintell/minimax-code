@@ -1,3 +1,4 @@
+import { logger } from '../../../infra/logging/logger.js';
 import { resolveForkDisplayBoundary } from './display-boundary.js';
 import { resolveSideHistoryBoundary } from './side-history-boundary.js';
 /** Session-owned Display boundary and projection operations used by Application Fork. */
@@ -12,7 +13,7 @@ export function createSessionForkDisplayCapability(messages, historyMutation) {
                     return undefined;
                 if (sideHistory) {
                     const history = await historyMutation.read(sessionId);
-                    const messageId = resolveSideHistoryBoundary(history, sideHistory.throughMessageId);
+                    const messageId = await resolveReadableSideHistoryBoundary(historyMutation, sessionId, history, sideHistory.throughMessageId);
                     return {
                         messages: display,
                         assistant: boundary.assistant,
@@ -32,7 +33,13 @@ export function createSessionForkDisplayCapability(messages, historyMutation) {
                     messages: display,
                     assistant: boundary.assistant,
                     assistantIndex: boundary.assistantIndex,
-                    canonicalBoundaryReachable: candidates.length === 0 || canonical.reachable,
+                    // A boundary that is itself the latest conversation message needs no
+                    // canonical cut point: nothing follows it, so the Fork copies the whole
+                    // active history (see canonicalHistoryBoundaryInput's empty fallback).
+                    // Without this an interrupted Turn, whose Display anchor can name a
+                    // canonical id that the settled history no longer holds, permanently
+                    // fails Fork preflight until another Turn completes.
+                    canonicalBoundaryReachable: candidates.length === 0 || canonical.reachable || boundary.isLatestConversationMessage,
                     isLatestConversationMessage: boundary.isLatestConversationMessage,
                     ...(canonical.assistantMessageId
                         ? { assistantCanonicalMessageId: canonical.assistantMessageId }
@@ -50,6 +57,19 @@ export function createSessionForkDisplayCapability(messages, historyMutation) {
         latestRevision: (sessionId) => messages.latestDisplayRowId(sessionId),
         deleteSession: (sessionId) => messages.deleteSessionData(sessionId),
     };
+}
+/**
+ * The snapshot list and the snapshot's records are read separately, so a concurrent Rewind can
+ * remove the generation in between. Preflight then reports the boundary as unreachable.
+ */
+async function resolveReadableSideHistoryBoundary(historyMutation, sessionId, history, throughMessageId) {
+    try {
+        return await resolveSideHistoryBoundary(history, throughMessageId, (snapshot) => historyMutation.readSnapshotRecords(sessionId, snapshot));
+    }
+    catch (error) {
+        logger.warn({ sessionId, error: error instanceof Error ? error.message : String(error) }, 'Side history boundary snapshot could not be read');
+        return undefined;
+    }
 }
 function resolveCanonicalBoundary(history, boundary) {
     if (hasCanonicalBoundary(history, boundary.assistantCanonicalMessageId)) {
@@ -78,7 +98,7 @@ function hasCanonicalBoundary(history, messageId) {
     if (!history || !messageId)
         return false;
     return (history.active.some((envelope) => envelope.message_id === messageId) ||
-        history.snapshots.some((snapshot) => snapshot.records.some((envelope) => envelope.message_id === messageId)));
+        history.snapshots.some((snapshot) => snapshot.entries.some((entry) => entry.messageId === messageId)));
 }
 async function probeDisplayPrefix(messages, input) {
     const [source, target] = await Promise.all([

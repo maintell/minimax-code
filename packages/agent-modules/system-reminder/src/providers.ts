@@ -98,7 +98,7 @@ export function findReminderPolicy(
  * `level` exceeds their length — matches the daemon "cap at last interval"
  * behaviour used by every backoff provider.
  *
- * `override` may be `(number | string)[]` because thrift-gen emits i64-capable
+ * `override` may be `(number | string)[]` because wire protocol emits i64-capable
  * fields as `number | string`; SystemReminderFrequency.intervals is i32 so this
  * shows up as `number[]`. We accept both for forward-compat with any future
  * widening.
@@ -124,7 +124,7 @@ export function effectiveMs(override: number | string | undefined, fallback: num
 }
 
 /**
- * Normalise an optional i32 ms override (thrift-gen emits `number | string`)
+ * Normalise an optional i32 ms override (wire protocol emits `number | string`)
  * into `number | undefined`. Used by cold-start cooldown providers that pass
  * the result straight into `tryEnterColdStart`'s `cooldownOverrideMs` slot
  * (undefined → fall back to per-kind default).
@@ -186,8 +186,6 @@ function isColdStartAudience(input: SystemReminderInput): boolean {
   if (input.creationSource === 'manual') return true;
   return false;
 }
-
-// ─── Individual Providers ────────────────────────────────────────────────────
 
 /** Inject <agent-context> block with session/agent metadata. */
 export const agentContextProvider: ReminderProviderFn = (input) => {
@@ -259,7 +257,6 @@ export const memorySkillReminderProvider: ReminderProviderFn = (input) => {
   const policy = findReminderPolicy(input, 'memorySkillReminderProvider');
   const overrideIntervals = policy?.frequency?.intervals;
 
-  // First turn or no state → inject and initialize
   if (turn <= 1 || !state) {
     memorySkillReminderState.set(sessionId, { lastInjectedAt: turn, backoffLevel: 0 });
     boundMap(memorySkillReminderState);
@@ -332,7 +329,6 @@ function memorySkillReminderInterval(level: number): number {
 // Suppress lint warning — kept on purpose for back-compat (see deprecation note above).
 void memorySkillReminderInterval;
 
-/** Test helper — clear memory-skill-reminder backoff state. */
 export function _resetMemorySkillReminderStateForTests(): void {
   memorySkillReminderState.clear();
 }
@@ -522,7 +518,6 @@ export const configUpdateProvider: ReminderProviderFn = (input) => {
   return buildConfigUpdateBlock();
 };
 
-/** Inject inbound message metadata block. */
 export const inboundMetaProvider: ReminderProviderFn = (input) => {
   if (!input.inboundMeta || Object.keys(input.inboundMeta).length === 0) return undefined;
   return buildInboundMetaBlock(input.inboundMeta);
@@ -577,7 +572,6 @@ const asyncAuditState = new Map<string, AsyncAuditState>();
 /** Default backoff schedule: 5, 10, 20 (cap). Apollo `intervals` overrides this. */
 const ASYNC_AUDIT_DEFAULTS = [5, 10, 20] as const;
 
-/** Test helper — clear async audit state. */
 export function _resetAsyncAuditStateForTests(): void {
   asyncAuditState.clear();
 }
@@ -588,13 +582,10 @@ export function _resetAsyncAuditStateForTests(): void {
  * - Always fires on turn 1 (session start)
  * - Then every 5 → 10 → 20 → 20... turns (default; Apollo `intervals` overrides)
  * - Resets when turnCount drops (compaction detected)
- * - Silent when the host has no Cron capability (`cronEnabled === false`)
+ * - Silent when the current host or Agent disables Cron.
  */
 export const asyncAuditProvider: ReminderProviderFn = (input) => {
   if (input.mavisEnabled === false) return undefined;
-  // The block's external follow-up path depends on Cron. Hosts without Cron
-  // (embedded CLI) would otherwise be told every session to call a command
-  // that fails closed with CRON_UNSUPPORTED_HOST.
   if (input.cronEnabled === false) return undefined;
   const turn = input.turnCount ?? 0;
   if (turn < 1) return undefined;
@@ -603,28 +594,25 @@ export const asyncAuditProvider: ReminderProviderFn = (input) => {
   const state = asyncAuditState.get(sessionId);
   const policy = findReminderPolicy(input, 'asyncAuditProvider');
   const overrideIntervals = policy?.frequency?.intervals;
-  const sceneOpts = { scene: input.env?.scene };
 
-  // First turn or no state → inject and initialize
   if (turn <= 1 || !state) {
     asyncAuditState.set(sessionId, { lastInjectedAt: turn, backoffLevel: 0 });
-    return buildAsyncAuditBlock(sceneOpts);
+    return buildAsyncAuditBlock();
   }
 
   // Compaction detected: turnCount dropped below last injection point → reset
   if (turn < state.lastInjectedAt) {
     asyncAuditState.set(sessionId, { lastInjectedAt: turn, backoffLevel: 0 });
-    return buildAsyncAuditBlock(sceneOpts);
+    return buildAsyncAuditBlock();
   }
 
-  // Check if enough turns have elapsed for the next injection
   const interval = effectiveInterval(state.backoffLevel, overrideIntervals, ASYNC_AUDIT_DEFAULTS);
   if (turn - state.lastInjectedAt >= interval) {
     asyncAuditState.set(sessionId, {
       lastInjectedAt: turn,
       backoffLevel: state.backoffLevel + 1,
     });
-    return buildAsyncAuditBlock(sceneOpts);
+    return buildAsyncAuditBlock();
   }
 
   return undefined;
@@ -651,7 +639,6 @@ const mediaOutputState = new Map<string, MediaOutputState>();
 /** Default backoff schedule: 10, 20, 40 (cap). Apollo `intervals` overrides this. */
 const MEDIA_OUTPUT_DEFAULTS = [10, 20, 40] as const;
 
-/** Test helper — clear media output state. */
 export function _resetMediaOutputStateForTests(): void {
   mediaOutputState.clear();
 }
@@ -678,7 +665,6 @@ export const mediaOutputReminderProvider: ReminderProviderFn = (input) => {
   const policy = findReminderPolicy(input, 'mediaOutputReminderProvider');
   const overrideIntervals = policy?.frequency?.intervals;
 
-  // First turn or no state → inject and initialize
   if (turn <= 1 || !state) {
     mediaOutputState.set(sessionId, { lastInjectedAt: turn, backoffLevel: 0 });
     return buildMediaOutputReminderBlock({ scene: input.env?.scene });
@@ -690,7 +676,6 @@ export const mediaOutputReminderProvider: ReminderProviderFn = (input) => {
     return buildMediaOutputReminderBlock({ scene: input.env?.scene });
   }
 
-  // Check if enough turns have elapsed for the next injection
   const interval = effectiveInterval(state.backoffLevel, overrideIntervals, MEDIA_OUTPUT_DEFAULTS);
   if (turn - state.lastInjectedAt >= interval) {
     mediaOutputState.set(sessionId, {
@@ -740,7 +725,6 @@ function djb2Hash(str: string): number {
   return hash >>> 0;
 }
 
-/** Test helper — clear secret-env-reminder state across all sessions. */
 export function _resetSecretEnvReminderStateForTests(): void {
   secretEnvReminderState.clear();
 }
@@ -805,8 +789,6 @@ export function createBoardNudgeProvider(nudgeRegistry: NudgeRegistry): Reminder
     return buildBoardNudgeBlock(nudge.boardPath);
   };
 }
-
-// ─── Default Registry Factory ────────────────────────────────────────────────
 
 /**
  * Create a SystemReminderRegistry pre-loaded with all default providers.

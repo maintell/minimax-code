@@ -8,15 +8,11 @@
  */
 export { UploadMediaType, MessageType, MessageItemType, MessageState, TypingStatus, } from './ilink-types.js';
 export { setIlinkFetch } from './ilink-fetch.js';
-// Client
+export { parseIlinkJson } from './ilink-wire.js';
 export { ILinkClient } from './ilink-client.js';
-// Auth
 export { ILinkAuth } from './ilink-auth.js';
-// Media
 export { encryptAesEcb, decryptAesEcb, aesEcbPaddedSize, parseAesKey, buildCdnDownloadUrl, buildCdnUploadUrl, downloadAndDecrypt, downloadPlain, uploadMedia, uploadImage, uploadVideo, uploadFile, } from './ilink-media.js';
-// Monitor
 export { ILinkMonitor } from './ilink-monitor.js';
-// Send helpers
 export { sendTextMessage, sendImageMessage, sendVideoMessage, sendFileMessage, sendMediaFile, } from './ilink-send.js';
 // Inbound attachment download (STUB — see `progress/wechat-ilink-api-pending.md`)
 // 注入契约见 `ilink-download.ts` 顶部的 TODO(iLink) 注释。

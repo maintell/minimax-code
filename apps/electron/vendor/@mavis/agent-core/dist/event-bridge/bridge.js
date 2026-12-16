@@ -53,6 +53,9 @@
  */
 import { LLM_ERROR_CODES, classifyLLMErrorToCode } from '@mavis/shared/llm-error-classifier';
 import { InstalledPluginSource, PluginCapabilityType, } from '@mavis/protocol';
+import { markAbandonedStreamClosing, readAbandonedStreamAttempt, } from '../protocol/stream-reset.js';
+import { readPtcExecutionDetails } from '../tools/ptc.js';
+import { isTurnClosedByTerminatingTools } from '../tools/turn-termination.js';
 import { buildAbortedTerminalStatusEvent, buildCompletedAssistantMessage, buildCompletedTerminalStatusEvent, buildDebugTraceEvent, buildFailedTerminalStatusEvent, buildFinishChunk, buildTextDeltaChunk, buildThinkingDeltaChunk, buildToolCallChunk, extractAssistantErrorMessage, extractAssistantStopReason, extractAssistantText, extractAssistantThinking, extractAssistantToolCalls, extractAssistantUsage, extractDeltaUpdate, isAssistantError, } from './converters.js';
 const defaultNowMs = () => Date.now();
 /**
@@ -62,6 +65,23 @@ const defaultNowMs = () => Date.now();
  * been updated yet — the bridge logs once when this fallback fires so
  * observers can spot the misconfiguration.
  */
+/**
+ * `finish_reason` for an assistant message whose attempt was abandoned mid-stream.
+ *
+ * Chosen from the values the protocol already carries, by what a baseline
+ * consumer does with each:
+ * - `error` makes the desktop UI raise a terminal error
+ *   (`readTerminalAssistantCompleteError`) and TUI turn the message into an
+ *   `error` event (`stream-events.ts`), so the half answer would read as a
+ *   failure of the whole turn.
+ * - `aborted` makes both surfaces show an interruption / "Response cancelled".
+ * - `stop` maps to `success` but TUI's `delegation-flow` treats a `stop`
+ *   assistant as the latest turn's final answer.
+ * - `length` maps to `success` in the desktop UI (`finishReasonToQueryStatus`)
+ *   and has no special handling anywhere in TUI, so the message simply ends with
+ *   its content kept and no error or cancellation banner.
+ */
+const PARTIAL_STREAM_FINISH_REASON = 'length';
 const DEFAULT_CONTEXT_WINDOW = 200_000;
 /**
  * UI typed session error 文案集合在 runtime 侧的镜像
@@ -102,7 +122,6 @@ export class EventBridge {
     captureToolTiming;
     /** Resolved context-window size for this turn, captured at construction time. */
     contextWindow;
-    /** Active assistant `message_id` for the message currently being streamed. */
     activeAssistantMessageId;
     /** Per-message chunk index counter. Resets on each new assistant message. */
     chunkIndex = 0;
@@ -204,17 +223,28 @@ export class EventBridge {
         this.pendingToolCount = 0;
     }
     /**
+     * Drop an abandoned streaming attempt whose partial output failed content
+     * review, without materialising its closing frames, and ask the host for a
+     * fresh `msg_id` for the resent attempt that follows. `beginAssistantMessage`
+     * clears `activeAssistantMessageId` so subsequent deltas cannot reuse the
+     * withdrawn message's id.
+     */
+    resetWithdrawnStreamAttempt() {
+        this.beginAssistantMessage();
+        return { events: [], requestAssistantMessageId: true };
+    }
+    /**
      * Feed a single pi `AgentEvent` and produce zero-or-more `RuntimeEvent`s.
      *
      * The bridge handles the events relevant to streaming assistant turns —
      * `message_*`, `tool_execution_*`. Pi lifecycle frames (`agent_*`,
-     * `turn_*`, `tool_execution_update`) do not have a `stream.resp`
-     * representation — hosts already track turn outcome at a higher level
-     * (PiTurnRunner) and emit the terminal status explicitly. They are
-     * surfaced as `debug.trace` events so observers (replay tools, cloud
-     * tracing, daemon SSE consumers) can see Pi's full producer-side
-     * lifecycle without affecting the canonical wire format. Callers can
-     * still safely forward every event without coordination.
+     * `turn_*` do not have a `stream.resp` representation — hosts already
+     * track turn outcome at a higher level (PiTurnRunner) and emit the
+     * terminal status explicitly. The `task` tool's `tool_execution_update` is
+     * the exception: it publishes a safe, structured start receipt (the newly
+     * created sub-session id) while the call is still running, so it is
+     * projected as an ordinary tool-call chunk as well as a trace.
+     * Callers can still safely forward every event without coordination.
      * `observedAtMs` uses the bridge clock and is captured before caller-side
      * queues or response hooks; omitted timestamps are measured during processing.
      */
@@ -243,10 +273,7 @@ export class EventBridge {
                     tool_result_count: event.toolResults.length,
                 });
             case 'tool_execution_update':
-                return this.onPiLifecycleTrace('pi_tool_execution_update', 'Pi tool execution partial update', {
-                    tool_name: event.toolName,
-                    tool_call_id: event.toolCallId,
-                });
+                return this.onToolExecutionUpdate(event);
             default: {
                 // Defensive — future pi variants surface here as a debug trace so
                 // we can detect them without crashing.
@@ -259,11 +286,9 @@ export class EventBridge {
     }
     /**
      * Emit a single `debug.trace` event carrying a Pi lifecycle marker.
-     * Used for the producer-side frames (`agent_*` / `turn_*` /
-     * `tool_execution_update`) that have no wire-level `stream.resp`
-     * representation — surfacing them as traces keeps observers informed
-     * without affecting the canonical streaming surface or message
-     * lifecycle.
+     * Used for producer-side frames (`agent_*` / `turn_*`) that have no
+     * wire-level `stream.resp` representation. Tool partial updates use their
+     * own projector below so they can update the live tool-call snapshot.
      */
     onPiLifecycleTrace(phase, message, attrs) {
         return {
@@ -286,7 +311,17 @@ export class EventBridge {
             // chunked streaming — pi emits them as single-shot frames.
             return { events: [] };
         }
-        // New assistant message — reset per-message state.
+        this.beginAssistantMessage();
+        return { events: [], requestAssistantMessageId: true };
+    }
+    /**
+     * Open a fresh assistant message: drop the per-message state and ask the host
+     * for a new `msg_id`.
+     *
+     * `chunkIndex` restarts at zero here, which is correct: the session stream
+     * de-duplicates per `msg_id`, so a new message has its own cursor.
+     */
+    beginAssistantMessage() {
         this.activeAssistantMessageId = undefined;
         this.chunkIndex = 0;
         this.thinkingStartMs = undefined;
@@ -302,9 +337,14 @@ export class EventBridge {
         this.toolStartMs = new Map();
         this.preparingToolCalls = new Map();
         this.pendingCompletedMessage = undefined;
-        return { events: [], requestAssistantMessageId: true };
     }
-    onMessageUpdate(event, observedAtMs) {
+    async onMessageUpdate(event, observedAtMs) {
+        // Checked before the delta narrowing below: the reset rides on a frame shape
+        // that carries no delta of its own.
+        const abandoned = readAbandonedStreamAttempt(event.assistantMessageEvent);
+        if (abandoned) {
+            return this.onStreamReset(abandoned);
+        }
         // Output usage includes thinking tokens even when their text is hidden.
         // Keep the timing boundary aligned with that usage, before queue delays.
         if (this.activeAssistantMessageId &&
@@ -385,6 +425,81 @@ export class EventBridge {
                 }),
             ],
         };
+    }
+    /**
+    /**
+     * A committed attempt broke on a transient stream interruption and the runtime
+     * is resending the request.
+     *
+     * The abandoned attempt is closed as its own assistant message: the text and
+     * thinking it already streamed stay exactly as rendered, its unexecuted tool
+     * cards are marked failed so no card is left on "preparing" / "prepared", and
+     * the message finishes. The resent attempt then streams under a fresh
+     * `msg_id`, handled exactly like a new assistant message.
+     *
+     * Nothing new goes on the wire: this reuses the existing finish chunk, the
+     * existing completed message and the existing `Failed` tool-call status, so a
+     * baseline consumer shows a finished half answer followed by a new message.
+     */
+    async onStreamReset(abandoned) {
+        const events = [];
+        const msgId = this.activeAssistantMessageId;
+        if (msgId) {
+            // The model never got to run these calls, so they end as failed rather
+            // than staying on the argument-streaming statuses.
+            const toolCalls = extractAssistantToolCalls(abandoned).map((toolCall) => ({
+                ...toolCall,
+                status: 'failed',
+            }));
+            for (const toolCall of toolCalls) {
+                events.push(markAbandonedStreamClosing(buildToolCallChunk({
+                    sessionId: this.ctx.sessionId,
+                    turnId: this.ctx.turnId,
+                    eventId: this.ctx.eventIdGenerator('coding_tool'),
+                    runtimeSeq: this.ctx.runtimeSeqGenerator(),
+                    msgId,
+                    chunkIndex: this.nextChunkIndex(),
+                    toolCall,
+                    nowMs: this.now(),
+                })));
+            }
+            const thinkingDurationMs = this.thinkingStartMs !== undefined
+                ? (this.thinkingEndMs ?? this.now()) - this.thinkingStartMs
+                : undefined;
+            // Ends the stream for this message without an error or abort banner.
+            events.push(markAbandonedStreamClosing(buildFinishChunk({
+                sessionId: this.ctx.sessionId,
+                turnId: this.ctx.turnId,
+                eventId: this.ctx.eventIdGenerator('coding_finish'),
+                runtimeSeq: this.ctx.runtimeSeqGenerator(),
+                msgId,
+                chunkIndex: this.nextChunkIndex(),
+                finishReason: PARTIAL_STREAM_FINISH_REASON,
+                ...(thinkingDurationMs !== undefined ? { thinkingDurationMs } : {}),
+                nowMs: this.now(),
+            })));
+            // Materialise the message so a consumer that missed deltas, and the
+            // message store, both keep the half answer that was already shown. Usage
+            // is left out on purpose: this attempt reported partial buckets, and the
+            // settlement ledger is where per-attempt usage actually lives.
+            events.push(markAbandonedStreamClosing(await buildCompletedAssistantMessage({
+                sessionId: this.ctx.sessionId,
+                turnId: this.ctx.turnId,
+                eventId: this.ctx.eventIdGenerator('coding_complete'),
+                runtimeSeq: this.ctx.runtimeSeqGenerator(),
+                msgId,
+                text: extractAssistantText(abandoned),
+                thinking: extractAssistantThinking(abandoned),
+                ...(toolCalls.length ? { toolCalls } : {}),
+                ...(thinkingDurationMs !== undefined ? { thinkingDurationMs } : {}),
+                finishReason: PARTIAL_STREAM_FINISH_REASON,
+                nowMs: this.now(),
+                ...(this.ctx.logger ? { logger: this.ctx.logger } : {}),
+            }, this.ctx.respDataTransform)));
+        }
+        // The resend continues as a new assistant message with its own id.
+        this.beginAssistantMessage();
+        return { events, requestAssistantMessageId: true };
     }
     /**
      * Model-side tool-call argument streaming (pi `toolcall_start` /
@@ -502,46 +617,11 @@ export class EventBridge {
         const errorMessage = extractAssistantErrorMessage(event.message);
         if (errorMessage)
             this.lastAssistantErrorMessage = errorMessage;
-        // 当 LLM error 被分类为 UI 已支持的 typed daemon code 时，输出紧凑的
-        // `code:message` terminal error。UI 会将 assistant + finish_reason=error
-        // 消费为 session status，local-runtime 会过滤掉这类 terminal assistant 气泡。
-        const classified = errorMessage ? classifyLLMErrorToCode(errorMessage) : null;
-        const typedErrorText = classified !== null && TYPED_TERMINAL_ERROR_CODES.has(classified.status_code)
-            ? `${classified.status_code}:${classified.message}`
-            : undefined;
-        const text = extractAssistantText(event.message) ||
-            typedErrorText ||
-            (errorMessage ? `[Error] ${errorMessage}` : '');
-        const thinking = extractAssistantThinking(event.message) || undefined;
-        const toolCalls = extractAssistantToolCalls(event.message);
-        const finishReason = isAssistantError(event.message) ? 'error' : stopReason;
-        const thinkingDurationMs = this.thinkingStartMs !== undefined && this.thinkingEndMs !== undefined
-            ? Math.max(0, this.thinkingEndMs - this.thinkingStartMs)
-            : undefined;
-        const requestDurationMs = this.ctx.includeDetailedUsage === true
-            ? this.ctx.requestDurationMs?.(event.message)
-            : undefined;
-        const decodeDurationMs = this.ctx.includeDetailedUsage === true && this.firstTokenMs !== undefined
-            ? Math.max(0, (observedAtMs ?? this.now()) - this.firstTokenMs)
-            : undefined;
-        const usage = {
-            ...(extractAssistantUsage(event.message, this.contextWindow) ?? {
-                total_tokens: 0,
-                context_window: this.contextWindow,
-            }),
-            ...(decodeDurationMs !== undefined && Number.isFinite(decodeDurationMs)
-                ? { decode_duration_ms: decodeDurationMs }
-                : {}),
-            ...(typeof requestDurationMs === 'number' &&
-                Number.isFinite(requestDurationMs) &&
-                requestDurationMs > 0
-                ? { request_duration_ms: requestDurationMs }
-                : {}),
-        };
-        // Always emit the finish chunk immediately at message_end — it signals
-        // "LLM is done generating" and downstream consumers (UI, archon-server
-        // queue gating) rely on it to advance state regardless of tool-execution
-        // status. The completed RespData (type=2) emit is decided next.
+        const { text, systemErrorContent, thinking, toolCalls, finishReason, thinkingDurationMs, usage, } = this.summarizeAssistantMessage(event.message, stopReason, observedAtMs);
+        // Always emit the finish chunk immediately at message_end — it marks the
+        // end of one model step (tool-use steps included); the UI finalizes that
+        // step's message on it while the Turn keeps running. The completed
+        // RespData (type=2) emit is decided next.
         const finishEvent = buildFinishChunk({
             sessionId: this.ctx.sessionId,
             turnId: this.ctx.turnId,
@@ -563,6 +643,7 @@ export class EventBridge {
                 runtimeSeq: this.ctx.runtimeSeqGenerator(),
                 msgId: messageId,
                 text,
+                systemErrorContent,
                 ...(thinking !== undefined ? { thinking } : {}),
                 ...(thinkingDurationMs !== undefined ? { thinkingDurationMs } : {}),
                 ...(finishReason ? { finishReason } : {}),
@@ -585,12 +666,117 @@ export class EventBridge {
         this.pendingCompletedMessage = {
             msgId: messageId,
             text,
+            systemErrorContent,
             thinking,
             thinkingDurationMs,
             finishReason,
             usage,
+            assistant: event.message,
         };
         return { events: [finishEvent] };
+    }
+    /**
+     * The completed-message fields of one assistant message, as `onMessageEnd`
+     * stages them. Thinking and decode timing come from this bridge's own
+     * stream observation, so a message this bridge never streamed has none.
+     */
+    summarizeAssistantMessage(message, stopReason, observedAtMs) {
+        const errorMessage = extractAssistantErrorMessage(message);
+        // 当 LLM error 被分类为 UI 已支持的 typed daemon code 时，输出紧凑的
+        // `code:message` terminal error。UI 会将 assistant + finish_reason=error
+        // 消费为 session status，local-runtime 会过滤掉这类 terminal assistant 气泡。
+        const classified = errorMessage ? classifyLLMErrorToCode(errorMessage) : null;
+        const typedErrorText = classified !== null && TYPED_TERMINAL_ERROR_CODES.has(classified.status_code)
+            ? `${classified.status_code}:${classified.message}`
+            : undefined;
+        const assistantText = extractAssistantText(message);
+        const systemErrorContent = !assistantText && Boolean(errorMessage);
+        const text = assistantText || typedErrorText || (errorMessage ? `[Error] ${errorMessage}` : '');
+        const thinking = extractAssistantThinking(message) || undefined;
+        const toolCalls = extractAssistantToolCalls(message);
+        const finishReason = isAssistantError(message) ? 'error' : stopReason;
+        const thinkingDurationMs = this.thinkingStartMs !== undefined && this.thinkingEndMs !== undefined
+            ? Math.max(0, this.thinkingEndMs - this.thinkingStartMs)
+            : undefined;
+        const requestDurationMs = this.ctx.includeDetailedUsage === true ? this.ctx.requestDurationMs?.(message) : undefined;
+        const decodeDurationMs = this.ctx.includeDetailedUsage === true && this.firstTokenMs !== undefined
+            ? Math.max(0, (observedAtMs ?? this.now()) - this.firstTokenMs)
+            : undefined;
+        const usage = {
+            ...(extractAssistantUsage(message, this.contextWindow) ?? {
+                total_tokens: 0,
+                context_window: this.contextWindow,
+            }),
+            ...(decodeDurationMs !== undefined && Number.isFinite(decodeDurationMs)
+                ? { decode_duration_ms: decodeDurationMs }
+                : {}),
+            ...(typeof requestDurationMs === 'number' &&
+                Number.isFinite(requestDurationMs) &&
+                requestDurationMs > 0
+                ? { request_duration_ms: requestDurationMs }
+                : {}),
+        };
+        return {
+            text,
+            systemErrorContent,
+            thinking,
+            toolCalls,
+            finishReason,
+            thinkingDurationMs,
+            usage,
+        };
+    }
+    /**
+     * Re-open an assistant message an earlier run of the same Turn streamed but
+     * never completed (it stopped at a yield while its tool calls waited), so
+     * the resumed tool calls attach to its `msgId` and its completed message is
+     * emitted once, with that id, when the last of them ends. Calls that already
+     * have a result are staged with it; the rest wait for their tool events.
+     */
+    resumeAssistantMessage(input) {
+        this.beginAssistantMessage();
+        this.activeAssistantMessageId = input.msgId;
+        this.awaitingMessageId = false;
+        const results = new Map(input.toolResults.map((result) => [result.toolCallId, result]));
+        let pending = 0;
+        for (const part of input.assistant.content) {
+            if (part.type !== 'toolCall')
+                continue;
+            const started = {
+                tool_name: part.name,
+                tool_call_id: part.id,
+                args: part.arguments,
+                status: 'started',
+                ...this.resolveToolCallProvenance({
+                    phase: 'start',
+                    toolName: part.name,
+                    args: part.arguments,
+                }),
+            };
+            const result = results.get(part.id);
+            if (!result)
+                pending += 1;
+            // A settled call gets the snapshot a live tool end builds; its duration was not measured here.
+            const end = result && {
+                toolCallId: part.id,
+                toolName: part.name,
+                result: { content: result.content, details: result.details },
+                isError: result.isError,
+            };
+            this.completedToolCalls.set(part.id, end ? this.endedToolCall(end, started) : started);
+        }
+        this.pendingToolCount = pending;
+        const summary = this.summarizeAssistantMessage(input.assistant, input.assistant.stopReason);
+        this.pendingCompletedMessage = {
+            msgId: input.msgId,
+            text: summary.text,
+            systemErrorContent: summary.systemErrorContent,
+            thinking: summary.thinking,
+            thinkingDurationMs: undefined,
+            finishReason: summary.finishReason,
+            usage: summary.usage,
+            assistant: input.assistant,
+        };
     }
     onToolStart(event) {
         if (!this.activeAssistantMessageId) {
@@ -609,9 +795,12 @@ export class EventBridge {
             };
         }
         const args = event.args;
+        // Before the chunk below sanitizes anything: the host reads the raw arguments from here.
+        this.ctx.toolCallContent?.recordStart(event.toolCallId, args);
         const toolCall = {
             tool_name: event.toolName,
             tool_call_id: event.toolCallId,
+            ...(event.parentToolCallId ? { parent_tool_call_id: event.parentToolCallId } : {}),
             status: 'started',
             ...(args !== undefined && typeof args === 'object' && args !== null
                 ? { args: args }
@@ -643,7 +832,11 @@ export class EventBridge {
                     eventId: this.ctx.eventIdGenerator('coding_trace_tool_call_started'),
                     phase: 'tool_call_started',
                     message: 'Host tool call started',
-                    attrs: { tool_name: event.toolName, tool_call_id: event.toolCallId },
+                    attrs: {
+                        tool_name: event.toolName,
+                        tool_call_id: event.toolCallId,
+                        ...(event.parentToolCallId ? { parent_tool_call_id: event.parentToolCallId } : {}),
+                    },
                 }),
                 buildToolCallChunk({
                     sessionId: this.ctx.sessionId,
@@ -658,7 +851,80 @@ export class EventBridge {
             ],
         };
     }
+    /**
+     * Project a tool's partial result into the live tool-call stream. Partial
+     * results are not fed back to the model; they only update the display-side
+     * snapshot until the terminal `tool_execution_end` arrives. This is what
+     * lets a foreground `task` expose its child session id before the child
+     * finishes.
+     */
+    onToolExecutionUpdate(event) {
+        // Only known dispatch receipts enter the timeline; arbitrary progress stays trace-only.
+        const name = event.toolName.toLowerCase();
+        if (name !== 'task' &&
+            !(name === 'code_review' && isReviewStartedReceipt(event.partialResult))) {
+            return this.onPiLifecycleTrace('pi_tool_execution_update', 'Pi tool execution partial update', { tool_name: event.toolName, tool_call_id: event.toolCallId });
+        }
+        const startedSnapshot = this.completedToolCalls.get(event.toolCallId);
+        const parentToolCallId = event.parentToolCallId ?? startedSnapshot?.parent_tool_call_id;
+        const args = startedSnapshot?.args ??
+            (event.args !== undefined && typeof event.args === 'object' && event.args !== null
+                ? event.args
+                : undefined);
+        const toolCall = {
+            tool_name: event.toolName,
+            tool_call_id: event.toolCallId,
+            ...(parentToolCallId ? { parent_tool_call_id: parentToolCallId } : {}),
+            status: 'started',
+            ...(args ? { args } : {}),
+            ...(event.partialResult !== undefined
+                ? { result: event.partialResult }
+                : startedSnapshot?.result !== undefined
+                    ? { result: startedSnapshot.result }
+                    : {}),
+            ...(startedSnapshot?.plugin_provenances
+                ? { plugin_provenances: startedSnapshot.plugin_provenances }
+                : {}),
+        };
+        this.completedToolCalls.set(event.toolCallId, toolCall);
+        const trace = buildDebugTraceEvent({
+            sessionId: this.ctx.sessionId,
+            turnId: this.ctx.turnId,
+            eventId: this.ctx.eventIdGenerator('pi_tool_execution_update'),
+            phase: 'pi_tool_execution_update',
+            message: 'Pi tool execution partial update',
+            attrs: {
+                tool_name: event.toolName,
+                tool_call_id: event.toolCallId,
+            },
+        });
+        if (!this.activeAssistantMessageId)
+            return { events: [trace] };
+        return {
+            events: [
+                trace,
+                buildToolCallChunk({
+                    sessionId: this.ctx.sessionId,
+                    turnId: this.ctx.turnId,
+                    eventId: this.ctx.eventIdGenerator('coding_tool_update'),
+                    runtimeSeq: this.ctx.runtimeSeqGenerator(),
+                    msgId: this.activeAssistantMessageId,
+                    chunkIndex: this.nextChunkIndex(),
+                    toolCall,
+                    nowMs: this.now(),
+                }),
+            ],
+        };
+    }
     async onToolEnd(event) {
+        const startedSnapshot = this.completedToolCalls.get(event.toolCallId);
+        if (event.parentToolCallId &&
+            (startedSnapshot?.parent_tool_call_id !== event.parentToolCallId ||
+                startedSnapshot.status !== 'started')) {
+            // A child belongs only to its registered parent. Bounded outer cleanup
+            // may have closed it as unknown before its real execution settles.
+            return { events: [] };
+        }
         if (!this.activeAssistantMessageId) {
             return {
                 events: [
@@ -680,7 +946,6 @@ export class EventBridge {
         // terminal status + result on top of that snapshot so the flushed
         // RespData has the full (args + status=completed/failed + result)
         // shape — not just (status + result).
-        const startedSnapshot = this.completedToolCalls.get(event.toolCallId);
         let durationMs;
         if (this.captureToolTiming) {
             const startMs = this.toolStartMs.get(event.toolCallId);
@@ -689,22 +954,10 @@ export class EventBridge {
                 this.toolStartMs.delete(event.toolCallId);
             }
         }
-        const toolCall = {
-            tool_name: event.toolName,
-            tool_call_id: event.toolCallId,
-            ...(startedSnapshot?.args !== undefined ? { args: startedSnapshot.args } : {}),
-            status: event.isError ? 'failed' : 'completed',
-            ...(event.result !== undefined ? { result: event.result } : {}),
-            ...(durationMs !== undefined ? { duration_ms: durationMs } : {}),
-            ...this.resolveToolCallProvenance({
-                phase: 'end',
-                toolName: event.toolName,
-                ...(startedSnapshot?.args !== undefined ? { args: startedSnapshot.args } : {}),
-                ...(event.result !== undefined ? { result: event.result } : {}),
-                isError: event.isError,
-            }, startedSnapshot?.plugin_provenances),
-        };
+        const toolCall = this.endedToolCall(event, startedSnapshot, durationMs);
+        this.ctx.toolCallContent?.recordEnd(event.toolCallId, event.result);
         const events = [
+            ...this.closeUnknownPtcChildren(event),
             buildDebugTraceEvent({
                 sessionId: this.ctx.sessionId,
                 turnId: this.ctx.turnId,
@@ -714,6 +967,11 @@ export class EventBridge {
                 attrs: {
                     tool_name: event.toolName,
                     tool_call_id: event.toolCallId,
+                    ...((event.parentToolCallId ?? startedSnapshot?.parent_tool_call_id)
+                        ? {
+                            parent_tool_call_id: event.parentToolCallId ?? startedSnapshot?.parent_tool_call_id,
+                        }
+                        : {}),
                     is_error: event.isError,
                     ...(durationMs !== undefined ? { duration_ms: durationMs } : {}),
                 },
@@ -733,7 +991,7 @@ export class EventBridge {
         // Last-write-wins per tool_call_id so re-emitted ends (defensive) collapse
         // to a single entry.
         this.completedToolCalls.set(event.toolCallId, toolCall);
-        if (this.pendingToolCount > 0) {
+        if (event.parentToolCallId === undefined && this.pendingToolCount > 0) {
             this.pendingToolCount--;
         }
         // Flush the deferred completed agent_message once every expected tool
@@ -748,6 +1006,93 @@ export class EventBridge {
                 events.push(flushed);
         }
         return { events };
+    }
+    closeUnknownPtcChildren(event) {
+        if (event.toolName !== 'run_code' || event.parentToolCallId || !this.activeAssistantMessageId)
+            return [];
+        const ptc = readPtcExecutionDetails({
+            role: 'toolResult',
+            toolName: event.toolName,
+            details: event.result.details,
+        });
+        if (!ptc)
+            return [];
+        const events = [];
+        for (const record of ptc.child_calls) {
+            const started = this.completedToolCalls.get(record.child_tool_call_id);
+            if (record.status !== 'unknown' ||
+                record.parent_tool_call_id !== event.toolCallId ||
+                started?.parent_tool_call_id !== event.toolCallId ||
+                started.tool_name !== record.tool_name ||
+                started.status !== 'started') {
+                continue;
+            }
+            const text = 'PTC child outcome is unknown after bounded cleanup. The operation may still have side effects; do not replay it automatically.';
+            const retainedFacts = ptc.retained_facts.filter((fact) => 'child_tool_call_id' in fact && fact.child_tool_call_id === record.child_tool_call_id);
+            if (!retainedFacts.some((fact) => fact.kind === 'outcome_unknown')) {
+                retainedFacts.push({
+                    kind: 'outcome_unknown',
+                    child_tool_call_id: record.child_tool_call_id,
+                });
+            }
+            const taskOutputReads = (ptc.task_output_reads ?? []).filter((read) => read.child_tool_call_id === record.child_tool_call_id);
+            const closed = {
+                ...started,
+                status: 'failed',
+                result: {
+                    content: [{ type: 'text', text }],
+                    details: {
+                        ptc_child: {
+                            version: 1,
+                            record: { ...record, is_error: true, outcome_unknown: true },
+                            retained_facts: retainedFacts,
+                            ...(taskOutputReads.length > 0 ? { task_output_reads: taskOutputReads } : {}),
+                        },
+                    },
+                },
+            };
+            this.ctx.toolCallContent?.recordEnd(record.child_tool_call_id, closed.result);
+            const startedAtMs = this.toolStartMs.get(record.child_tool_call_id);
+            if (startedAtMs !== undefined)
+                closed.duration_ms = this.now() - startedAtMs;
+            this.toolStartMs.delete(record.child_tool_call_id);
+            this.completedToolCalls.set(record.child_tool_call_id, closed);
+            events.push(buildToolCallChunk({
+                sessionId: this.ctx.sessionId,
+                turnId: this.ctx.turnId,
+                eventId: this.ctx.eventIdGenerator('coding_ptc_unknown_child'),
+                runtimeSeq: this.ctx.runtimeSeqGenerator(),
+                msgId: this.activeAssistantMessageId,
+                chunkIndex: this.nextChunkIndex(),
+                toolCall: closed,
+                nowMs: this.now(),
+            }));
+        }
+        return events;
+    }
+    /**
+     * The terminal snapshot of a tool call: the started snapshot's parent and
+     * args, the end status and result, and the Plugin provenance resolved at end
+     * (the start's when the end resolves none).
+     */
+    endedToolCall(end, started, durationMs) {
+        const parentToolCallId = end.parentToolCallId ?? started?.parent_tool_call_id;
+        return {
+            tool_name: end.toolName,
+            tool_call_id: end.toolCallId,
+            ...(parentToolCallId ? { parent_tool_call_id: parentToolCallId } : {}),
+            ...(started?.args !== undefined ? { args: started.args } : {}),
+            status: end.isError ? 'failed' : 'completed',
+            ...(end.result !== undefined ? { result: end.result } : {}),
+            ...(durationMs !== undefined ? { duration_ms: durationMs } : {}),
+            ...this.resolveToolCallProvenance({
+                phase: 'end',
+                toolName: end.toolName,
+                ...(started?.args !== undefined ? { args: started.args } : {}),
+                ...(end.result !== undefined ? { result: end.result } : {}),
+                isError: end.isError,
+            }, started?.plugin_provenances),
+        };
     }
     resolveToolCallProvenance(input, fallback) {
         const resolver = this.ctx.toolCallProvenanceResolver;
@@ -785,6 +1130,7 @@ export class EventBridge {
         if (!pending)
             return undefined;
         const toolCalls = Array.from(this.completedToolCalls.values());
+        const finishReason = closingFinishReason(pending, toolCalls);
         const event = await buildCompletedAssistantMessage({
             sessionId: this.ctx.sessionId,
             turnId: this.ctx.turnId,
@@ -792,12 +1138,13 @@ export class EventBridge {
             runtimeSeq: this.ctx.runtimeSeqGenerator(),
             msgId: pending.msgId,
             text: pending.text,
+            systemErrorContent: pending.systemErrorContent,
             ...(pending.thinking !== undefined ? { thinking: pending.thinking } : {}),
             ...(toolCalls.length ? { toolCalls } : {}),
             ...(pending.thinkingDurationMs !== undefined
                 ? { thinkingDurationMs: pending.thinkingDurationMs }
                 : {}),
-            ...(pending.finishReason ? { finishReason: pending.finishReason } : {}),
+            ...(finishReason ? { finishReason } : {}),
             usage: pending.usage,
             nowMs: this.now(),
             logger: this.ctx.logger,
@@ -825,7 +1172,6 @@ export class EventBridge {
     // whatever tool_call state is known so far, instead of being silently
     // dropped. Subsequent debug/terminal events are appended after the
     // flushed completed message.
-    /** Emit the terminal `session.status completed` frame. */
     async emitCompleted() {
         const pending = await this.flushPendingCompletedMessage();
         const events = [];
@@ -844,7 +1190,6 @@ export class EventBridge {
         }));
         return { events };
     }
-    /** Emit the terminal `session.status aborted` frame. */
     async emitAborted() {
         const pending = await this.flushPendingCompletedMessage();
         const events = [];
@@ -915,7 +1260,6 @@ export class EventBridge {
             }
         }
     }
-    // ─── Internals ────────────────────────────────────────────────────────
     nextChunkIndex() {
         const idx = this.chunkIndex;
         this.chunkIndex = idx + 1;
@@ -964,5 +1308,40 @@ function normalizePluginProvenances(input) {
     return [...unique.values()].sort((left, right) => left.plugin_name.localeCompare(right.plugin_name, 'en-US') ||
         (left.plugin_version ?? '').localeCompare(right.plugin_version ?? '', 'en-US') ||
         left.capability_name.localeCompare(right.capability_name, 'en-US'));
+}
+function isReviewStartedReceipt(result) {
+    if (!result || typeof result !== 'object')
+        return false;
+    const details = result.details;
+    if (!details || typeof details !== 'object')
+        return false;
+    const executions = details.subagent_executions;
+    return (Array.isArray(executions) &&
+        executions.length > 0 &&
+        executions.every((entry) => {
+            if (!entry || typeof entry !== 'object')
+                return false;
+            return (entry.status === 'started' &&
+                ['agent_name', 'sub_session_id', 'sub_turn_id'].every((key) => typeof entry[key] === 'string' && entry[key].trim().length > 0) &&
+                ['description', 'agent_display_name'].every((key) => entry[key] === undefined || typeof entry[key] === 'string'));
+        }));
+}
+/**
+ * A tool batch whose every result ended the Turn on purpose is the Turn's last
+ * model step: pi never asks the model again. Persist that message as `stop`,
+ * so history readers see a normally finished Turn instead of an interrupted
+ * tool step. The finish chunk was already sent at message_end, before any tool
+ * ran, and keeps `toolUse`; the completed message emitted here replaces it.
+ */
+function closingFinishReason(pending, toolCalls) {
+    if (pending.finishReason !== 'toolUse')
+        return pending.finishReason;
+    const results = toolCalls.map((call) => ({
+        toolCallId: call.tool_call_id,
+        details: typeof call.result === 'object' && call.result !== null
+            ? call.result.details
+            : undefined,
+    }));
+    return isTurnClosedByTerminatingTools(pending.assistant, results) ? 'stop' : 'toolUse';
 }
 //# sourceMappingURL=bridge.js.map

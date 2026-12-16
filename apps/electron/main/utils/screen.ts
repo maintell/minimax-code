@@ -1,6 +1,3 @@
-/**
- * 屏幕/Dock 相关工具函数
- */
 import { screen } from "electron";
 /**
  * 获取 Dock/任务栏位置信息

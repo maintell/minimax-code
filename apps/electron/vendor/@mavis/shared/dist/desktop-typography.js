@@ -9,7 +9,7 @@ export const DESKTOP_TYPOGRAPHY_PRESET_ORDER = [
 ];
 export const DESKTOP_TYPOGRAPHY_PRESETS = {
     small: { uiBaseFontSize: 12, codeFontSize: 11 },
-    standard: { uiBaseFontSize: 14, codeFontSize: 12 },
+    standard: { uiBaseFontSize: 14, codeFontSize: 13 },
     large: { uiBaseFontSize: 15, codeFontSize: 15 },
     extraLarge: { uiBaseFontSize: 16, codeFontSize: 17 },
 };
@@ -46,6 +46,19 @@ const DESKTOP_PAGE_HERO_PRESET_DEFINITIONS = {
     standard: [28, 35],
     large: [30, 37.5],
     extraLarge: [32, 40],
+};
+const COMPACT_DIALOG_TITLE_METRICS = {
+    small: [16, 24],
+    standard: [18, 26],
+    large: [19, 28],
+    extraLarge: [20, 30],
+};
+/** Figma 1027:7013 text insertion previews; product controls still use UI roles. */
+const DESKTOP_PPT_TEXT_PREVIEW_SIZES = {
+    small: [10, 24, 14, 17, 14, 11],
+    standard: [11, 28, 16, 20, 16, 13],
+    large: [12, 30, 17, 21, 17, 14],
+    extraLarge: [13, 32, 18, 22, 18, 15],
 };
 /** Exact values published by the MCode Desktop typography variable collection. */
 export const DESKTOP_TYPOGRAPHY_UI_PRESET_DEFINITIONS = {
@@ -94,9 +107,9 @@ export const DESKTOP_TYPOGRAPHY_CODE_PRESET_DEFINITIONS = {
         terminal: [11, 13.2],
     },
     standard: {
-        block: [12, 20],
-        diff: [12, 21.6],
-        terminal: [12, 14.4],
+        block: [13, 20],
+        diff: [13, 23.4],
+        terminal: [13, 15.6],
     },
     large: {
         block: [15, 22.5],
@@ -223,7 +236,16 @@ export function getDesktopTypographyTextStyles(value) {
         ...base,
         fontWeight,
     });
+    const pptTextSizes = DESKTOP_PPT_TEXT_PREVIEW_SIZES[scene.preset.ui];
     return {
+        'ppt-insert-menu-item': style(pptTextSizes[0], pptTextSizes[0] * 1.5, scene.weights.normal),
+        'ppt-insert-menu-heading': style(scene.ui.assist.fontSize, scene.ui.assist.fontSize * 1.25, scene.weights.normal),
+        'ppt-text-body': style(pptTextSizes[0], pptTextSizes[0] * 1.5, scene.weights.normal),
+        'ppt-text-title': style(pptTextSizes[1], pptTextSizes[1] * 1.2, scene.weights.normal),
+        'ppt-text-subtitle': style(pptTextSizes[2], pptTextSizes[2] * 1.3, scene.weights.normal),
+        'ppt-text-heading-1': style(pptTextSizes[3], pptTextSizes[3] * 1.3, scene.weights.medium),
+        'ppt-text-heading-2': style(pptTextSizes[4], pptTextSizes[4] * 1.3, scene.weights.medium),
+        'ppt-text-heading-3': style(pptTextSizes[5], pptTextSizes[5] * 1.3, scene.weights.medium),
         'brand-slogan': DESKTOP_BRAND_SLOGAN_STYLE,
         'composer-disclaimer': DESKTOP_COMPOSER_DISCLAIMER_STYLE,
         'page-hero': scene.ui.heroTitle,
@@ -274,6 +296,11 @@ export function getDesktopTypographyTextStyles(value) {
         'markdown-h6': scene.markdown.h6,
         'markdown-table-header': scene.markdown.tableHeader,
         'markdown-table-cell': scene.markdown.tableCell,
+        'dialog-compact-title': {
+            ...scene.dialog.titleMedium,
+            fontSize: COMPACT_DIALOG_TITLE_METRICS[scene.preset.ui][0],
+            lineHeight: COMPACT_DIALOG_TITLE_METRICS[scene.preset.ui][1],
+        },
         'dialog-medium': scene.dialog.titleMedium,
         'dialog-semibold': scene.dialog.titleSemibold,
         'code-block': scene.code.block,

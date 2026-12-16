@@ -29,15 +29,45 @@ files:
 npmRebuild: false
 asarUnpack:
   - node_modules/@earendil-works/**
+  - node_modules/@esbuild/win32-x64/**
+  - node_modules/@jitl/**
   - node_modules/@mariozechner/**
   - node_modules/@minimax/**
   - node_modules/@trycua/**
   - node_modules/@ubjs/**
   - node_modules/@vscode/**
   - node_modules/better-sqlite3/**
+  - node_modules/esbuild/**
   - node_modules/jszip/**
   - node_modules/node-pty/**
   - node_modules/node-screenshots-win32-x64-msvc/**
+  # QuickJS wasm runtime the PTC agent host loads.
+  - node_modules/quickjs-emscripten/**
+  - node_modules/quickjs-emscripten-core/**
+  # Modules the utility process loads by URL and deliberately resolves to
+  # `app.asar.unpacked` (see each package's `worker-path.js`), so the workers
+  # and the modules around them must live outside the archive. The shipped
+  # installation unpacks exactly these paths. 3.1.19 moved the PTC agent host
+  # from `@mavis/local-runtime-v2` to `@mavis/harness` and added a plugin
+  # extension runtime spanning `harness` / `local-runtime-v2` / `shared`.
+  - node_modules/@mavis/harness/package.json
+  - node_modules/@mavis/harness/dist/agent-host/execution/ptc/**
+  - node_modules/@mavis/harness/dist/agent-host/runner/ptc/**
+  - node_modules/@mavis/local-runtime-v2/package.json
+  - node_modules/@mavis/local-runtime-v2/assets/mac-apps/**
+  - node_modules/@mavis/local-runtime-v2/dist/infra/async/settle.js
+  - node_modules/@mavis/local-runtime-v2/dist/infra/util/asar-unpacked-path.js
+  - node_modules/@mavis/local-runtime-v2/dist/service/browser-use/program/**
+  - node_modules/@mavis/local-runtime-v2/dist/service/plugin-extension/authoring/fixes.js
+  - node_modules/@mavis/local-runtime-v2/dist/service/plugin-extension/authoring/testing/**
+  - node_modules/@mavis/local-runtime-v2/dist/service/plugin-extension/host/**
+  - node_modules/@mavis/local-runtime-v2/dist/service/plugin-extension/sdk/**
+  - node_modules/@mavis/local-runtime-v2/dist/service/plugin-extension/contracts.js
+  - node_modules/@mavis/local-runtime-v2/dist/service/plugin-extension/errors.js
+  - node_modules/@mavis/local-runtime-v2/dist/service/plugin-extension/services/quota.js
+  - node_modules/@mavis/local-runtime-v2/dist/service/plugin-extension/services/command.service.js
+  - node_modules/@mavis/shared/package.json
+  - node_modules/@mavis/shared/dist/plugin-extension/**
 
 extraResources:
   - from: resources
@@ -45,6 +75,10 @@ extraResources:
 
 win:
   icon: resources/icon.ico
+  # No spaces: release hosts (GitHub releases among them) rewrite spaces in
+  # asset names, which would no longer match the `path` recorded in latest.yml
+  # and break the updater.
+  artifactName: MiniMax-Code-Setup-${version}.${ext}
   target:
     - target: nsis
       arch:
@@ -56,7 +90,20 @@ nsis:
   allowElevation: true
   allowToChangeInstallationDirectory: true
   include: installer-zh-prod.nsh
+  # The shipped resources (3.1.4 and later) carry `installer-diagnostics.nsh`,
+  # whose `un.MavisInstallerLog` is called from a patched app-builder-lib
+  # template that this distribution does not carry. The stock template therefore
+  # leaves the uninstaller function unreferenced, which NSIS reports as warning
+  # 6010 ("zeroing code") and electron-builder escalates to an error. The
+  # function is inert either way, so warnings stay warnings here.
+  warningsAsErrors: false
 
+# electron-updater's fallback channel file. A running client resolves the newest
+# `desktop-v*` release of the repository named in
+# `main/modules/updater/release-channel.json` and calls setFeedURL before every
+# check, so this value only matters if a check bypasses the resolver. Keep it on
+# this repository's releases and never on the upstream CDN: a bypass must fail,
+# not offer an official MiniMax build.
 publish:
   provider: generic
-  url: https://filecdn.minimax.chat/public/minimax-agent/release
+  url: https://github.com/maintell/minimax-code/releases/latest/download

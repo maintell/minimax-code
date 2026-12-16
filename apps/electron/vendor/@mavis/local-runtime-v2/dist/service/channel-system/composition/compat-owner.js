@@ -20,6 +20,7 @@ export function buildCompatChannelSystemOwner(input) {
     return assembleChannelSystemOwner({
         messages: input.messages,
         sessions: input.sessions,
+        ...(input.closedTaskFiles ? { closedTaskFiles: input.closedTaskFiles } : {}),
         wire: { ...wire, conversation, deferChannelStartup: true },
     });
 }

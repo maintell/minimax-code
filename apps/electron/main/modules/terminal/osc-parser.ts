@@ -58,7 +58,6 @@ export class OscTitleParser {
                 }
                 return titles;
             }
-            // Skip past the `ESC]` introducer.
             const afterIntro = introIndex + OSC_INTRO.length;
             // Need at least `<digit>;` to even consider this a title sequence.
             if (afterIntro >= buffer.length) {
@@ -101,7 +100,6 @@ export class OscTitleParser {
         }
         return titles;
     }
-    /** Reset internal carry-over buffer. */
     reset() {
         this.partial = '';
     }

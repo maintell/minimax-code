@@ -1,5 +1,6 @@
 import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, lt, or, sql } from 'drizzle-orm';
 import { memoryV2BaselineFiles, memoryV2CaptureAttempts, memoryV2Scopes, memoryV2SessionStates, } from '../../../infra/db/schema/memory-v2.js';
+import { MEMORY_SUMMARY_FILE } from '../contracts/storage-contracts.js';
 export class MemoryStateRepositoryImpl {
     db;
     nowMs;
@@ -32,6 +33,15 @@ export class MemoryStateRepositoryImpl {
             .where(eq(memoryV2Scopes.scopeKey, scopeKey))
             .get();
         return row ? decodeScopeRow(row) : undefined;
+    }
+    async hasSessionStates(scopeKey) {
+        const row = this.db
+            .select({ sessionId: memoryV2SessionStates.sessionId })
+            .from(memoryV2SessionStates)
+            .where(eq(memoryV2SessionStates.scopeKey, scopeKey))
+            .limit(1)
+            .get();
+        return row !== undefined;
     }
     async getSessionState(scopeKey, sessionId) {
         const row = this.db
@@ -110,6 +120,7 @@ export class MemoryStateRepositoryImpl {
                 updatedAtMs: now,
             })
                 .run();
+            // 显式记忆请求不走治理版本：绕过成功冷却会让每条 note 都立刻触发一轮整理(§5.6)。
             return 'committed';
         }, { behavior: 'immediate' });
     }
@@ -183,29 +194,12 @@ export class MemoryStateRepositoryImpl {
                 .get();
             if (!scope || scope.resetEpoch !== input.expectedResetEpoch)
                 return 'stale-input';
-            const notes = tx
-                .select({
-                sessionId: memoryV2SessionStates.sessionId,
-                outputDigest: memoryV2SessionStates.outputDigest,
-            })
-                .from(memoryV2SessionStates)
-                .where(and(eq(memoryV2SessionStates.scopeKey, input.scopeKey), sql `${memoryV2SessionStates.sessionId} like 'note-%'`, gt(memoryV2SessionStates.sessionCreatedAtMs, scope.resetAtMs), isNull(memoryV2SessionStates.exclusionReason), isNotNull(memoryV2SessionStates.content), sql `${memoryV2SessionStates.content} <> ''`))
-                .all();
-            const expectedNotes = new Map(input.expectedSelection
-                .filter((row) => row.sessionId.startsWith('note-'))
-                .map((row) => [row.sessionId, row.outputDigest]));
-            if (notes.length !== expectedNotes.size ||
-                notes.some((row) => expectedNotes.get(row.sessionId) !== row.outputDigest))
+            // 续跑发布的输入冻结在保存草稿时，只要求期间没有治理变更；否则核对选集仍是当前状态。
+            const current = input.frozenGovernanceRevision !== undefined
+                ? scope.governanceRevision === input.frozenGovernanceRevision
+                : selectionIsCurrent(tx, input, scope.resetAtMs);
+            if (!current)
                 return 'stale-input';
-            for (const expected of input.expectedSelection) {
-                const row = tx
-                    .select({ outputDigest: memoryV2SessionStates.outputDigest })
-                    .from(memoryV2SessionStates)
-                    .where(and(eq(memoryV2SessionStates.scopeKey, input.scopeKey), eq(memoryV2SessionStates.sessionId, expected.sessionId)))
-                    .get();
-                if (!row || row.outputDigest !== expected.outputDigest)
-                    return 'stale-input';
-            }
             const now = this.nowMs();
             tx.update(memoryV2Scopes)
                 .set({
@@ -242,6 +236,22 @@ export class MemoryStateRepositoryImpl {
             .where(eq(memoryV2BaselineFiles.scopeKey, scopeKey))
             .orderBy(asc(memoryV2BaselineFiles.fileName))
             .all();
+    }
+    async updateBaselineSummary(input) {
+        return this.db.transaction((tx) => {
+            const current = tx
+                .select({ content: memoryV2BaselineFiles.content })
+                .from(memoryV2BaselineFiles)
+                .where(and(eq(memoryV2BaselineFiles.scopeKey, input.scopeKey), eq(memoryV2BaselineFiles.fileName, MEMORY_SUMMARY_FILE)))
+                .get();
+            if (!current || current.content !== input.expectedContent)
+                return 'stale-input';
+            tx.update(memoryV2BaselineFiles)
+                .set({ content: input.content, updatedAtMs: input.updatedAtMs })
+                .where(and(eq(memoryV2BaselineFiles.scopeKey, input.scopeKey), eq(memoryV2BaselineFiles.fileName, MEMORY_SUMMARY_FILE)))
+                .run();
+            return 'committed';
+        }, { behavior: 'immediate' });
     }
     async applyContentEdit(input) {
         return this.db.transaction((tx) => {
@@ -580,6 +590,31 @@ function decodeCaptureAttemptRow(row) {
 }
 function changes(result) {
     return result.changes;
+}
+/** 整理开始时的选集与 note 仍与当前状态一致：note 集合完全相同，每个来源的输出指纹未变。 */
+function selectionIsCurrent(db, input, resetAtMs) {
+    const notes = db
+        .select({
+        sessionId: memoryV2SessionStates.sessionId,
+        outputDigest: memoryV2SessionStates.outputDigest,
+    })
+        .from(memoryV2SessionStates)
+        .where(and(eq(memoryV2SessionStates.scopeKey, input.scopeKey), sql `${memoryV2SessionStates.sessionId} like 'note-%'`, gt(memoryV2SessionStates.sessionCreatedAtMs, resetAtMs), isNull(memoryV2SessionStates.exclusionReason), isNotNull(memoryV2SessionStates.content), sql `${memoryV2SessionStates.content} <> ''`))
+        .all();
+    const expectedNotes = new Map(input.expectedSelection
+        .filter((row) => row.sessionId.startsWith('note-'))
+        .map((row) => [row.sessionId, row.outputDigest]));
+    if (notes.length !== expectedNotes.size ||
+        notes.some((row) => expectedNotes.get(row.sessionId) !== row.outputDigest))
+        return false;
+    return input.expectedSelection.every((expected) => {
+        const row = db
+            .select({ outputDigest: memoryV2SessionStates.outputDigest })
+            .from(memoryV2SessionStates)
+            .where(and(eq(memoryV2SessionStates.scopeKey, input.scopeKey), eq(memoryV2SessionStates.sessionId, expected.sessionId)))
+            .get();
+        return row !== undefined && row.outputDigest === expected.outputDigest;
+    });
 }
 /** 治理版本与事实变更同事务推进，普通采集和使用记账保持原水位。 */
 function markGovernanceChange(db, scopeKey) {

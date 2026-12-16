@@ -7,14 +7,15 @@ import { LocalChannelAdapterRegistry } from './adapter-registry.js';
 import { LocalChannelLaneQueue } from './channel-lane-queue.js';
 import { buildLocalChannelInboundRequestId, buildLocalChannelInboundRequestKey, hashLocalChannelRequestId, parseLocalChannelSlashCommand, } from './channel-inbound-utils.js';
 import { normalizeLocalInboundAttachments } from './media/inbound-media-normalizer.js';
-import { checkChannelAccess, isP2pChat } from '../access-control/access.js';
+import { checkChannelAccess } from '../access-control/access.js';
 import { buildAccessControlKey, } from '../access-control/access-control-store.js';
 import { buildAgentChannelConfig, buildAgentChannelConfigForAgents, } from '../binding/storage/agent-channel-config.js';
 import { serializeChannelBinding } from '../binding/channel-binding-codec.js';
 import { validateImBindingTargetSession } from '../binding/im-binding-target-validation.js';
-import { channelImNewCreatedReceiptText, channelRouteBrokenReceiptText, imReceiptForRoute, imReceiptFromRouteError, isMissingEnqueueSessionError, keepImReceiptInternal, logImReceipt, resolveChannelEnqueueRejectionInboundResult, } from '../delivery/channel-im-receipts.js';
+import { channelRouteBrokenReceiptText, imReceiptForRoute, imReceiptFromRouteError, isMissingEnqueueSessionError, keepImReceiptInternal, logImReceipt, resolveChannelEnqueueRejectionInboundResult, } from '../delivery/channel-im-receipts.js';
 import { imLogger as logger } from '@mavis/shared/local-runtime-logging/im-logger';
-import { buildEnqueueChannelContext, channelPrefersZh, compactionReply, compactionStartReply, mapAccessDenial, } from './channel-inbound-helpers.js';
+import { authorizeChannelInteractiveAction, buildEnqueueChannelContext, handleChannelCompactCommand, enqueueOutcomeFields, mapAccessDenial, rootlessNewErrorReceipt, settleRootlessNewSuccess, } from './channel-inbound-helpers.js';
+import { coordinatorHasPlatformCreatorIdentity, coordinatorNewCommandReply, coordinatorRequiresCreatorProof, gateCoordinatorInbound, isCoordinatorAgentName, withCoordinatorOrigin, } from './coordinator-inbound.js';
 export class LocalChannelBridgeInfra {
     options;
     bindingStore;
@@ -47,6 +48,8 @@ export class LocalChannelBridgeInfra {
      * store that `handleInbound` evaluates against.
      */
     accessControlStore;
+    /** Wired to provider registration proof, never the first-DM owner store. */
+    checkCoordinatorCreator;
     issuedPreflightTokens = new WeakSet();
     /**
      * Setter for the deny-reply provider. The wire layer
@@ -60,7 +63,9 @@ export class LocalChannelBridgeInfra {
     accessControlDenyReply;
     constructor(options) {
         this.options = options;
-        this.bindingStore = new LocalChannelBindingStore(options.dataDir, options.nowMs);
+        this.bindingStore = new LocalChannelBindingStore(options.dataDir, options.nowMs, {
+            isCoordinatorAgent: isCoordinatorAgentName,
+        });
         this.imConnectionStore =
             options.rootlessV2 && options.imConversationModel
                 ? new LocalImConnectionStore({
@@ -71,6 +76,9 @@ export class LocalChannelBridgeInfra {
                     validateTargetSession: (target) => validateImBindingTargetSession(options, target),
                     ...(options.revealMigratedSession
                         ? { revealMigratedSession: options.revealMigratedSession }
+                        : {}),
+                    ...(options.resolveCoordinatorMainSession
+                        ? { resolveCoordinatorMainSession: options.resolveCoordinatorMainSession }
                         : {}),
                 })
                 : undefined;
@@ -92,6 +100,78 @@ export class LocalChannelBridgeInfra {
     reportResourceAmbiguity(memberCount) {
         reportChannelResourceAmbiguity(this.options, memberCount);
     }
+    async isCoordinatorContext(ctx) {
+        const route = await this.imConnectionStore?.peekRoute(ctx);
+        if (route)
+            return isCoordinatorAgentName(route.agentName);
+        const bindings = await this.bindingStore.list();
+        if (bindings.some((binding) => binding.platform === ctx.platform &&
+            binding.clientName === ctx.clientName &&
+            isCoordinatorAgentName(binding.agentName)))
+            return true;
+        return isCoordinatorAgentName((await this.routeResolver.preview(ctx)).agentId);
+    }
+    /** These chats use a verified transport owner instead of a stored legacy owner. */
+    async usesVerifiedOwner(ctx) {
+        return (ctx.platform === 'qq' ||
+            (coordinatorRequiresCreatorProof(ctx.platform) && (await this.isCoordinatorContext(ctx))));
+    }
+    /** Also used before questionnaire/permission interception, not just text enqueue. */
+    async denyCoordinatorAccess(ctx, lane = ctx.lane ?? 'interactive') {
+        if (ctx.platform !== 'qq' && !(await this.isCoordinatorContext(ctx)))
+            return undefined;
+        return gateCoordinatorInbound(ctx, lane, this.checkCoordinatorCreator);
+    }
+    /** Revalidate old persisted reply targets; no verified creator DM means no outbound. */
+    async canDeliverToChannel(ctx, sessionId) {
+        if (ctx.platform === 'qq' && (await this.checkCoordinatorCreator?.(ctx, 'delivery')) !== true)
+            return false;
+        const coordinatorRoute = await this.isCoordinatorContext(ctx);
+        const session = sessionId ? await this.options.getSessionById(sessionId) : undefined;
+        if (!coordinatorRoute && !isCoordinatorAgentName(session?.agentName))
+            return true;
+        if (!coordinatorRoute)
+            return false;
+        if (!coordinatorRequiresCreatorProof(ctx.platform))
+            return true;
+        return (await this.checkCoordinatorCreator?.(ctx, 'delivery')) === true;
+    }
+    /**
+     * Side-effect-free authorization for interactive IM actions (permission cards,
+     * inline-keyboard buttons, questionnaire submits, numbered/slash replies).
+     * Preserves coordinator creator boundaries, skips `groupMentionPolicy` on
+     * ordinary Agents, touches no dedup cache, and never bootstraps a DM owner.
+     */
+    async authorizeInteractiveAction(input) {
+        return authorizeChannelInteractiveAction({
+            ctx: input.ctx,
+            ...(input.targetSessionId ? { targetSessionId: input.targetSessionId } : {}),
+            canDeliverToChannel: (c, s) => this.canDeliverToChannel(c, s),
+            denyCoordinatorAccess: (c) => this.denyCoordinatorAccess(c),
+            isCreatorGatedCoordinator: (c) => this.usesVerifiedOwner(c),
+            bindingStore: this.bindingStore,
+            ...(this.options.accessControlStore
+                ? { accessControlStore: this.options.accessControlStore }
+                : {}),
+            ...(this.options.ownerStore ? { ownerStore: this.options.ownerStore } : {}),
+            ...(this.options.requiresOwnerGate
+                ? { requiresOwnerGate: this.options.requiresOwnerGate }
+                : {}),
+        });
+    }
+    /**
+     * An IM Computer Use grant: this chat belongs to a coordinator (Bunny) Bot and its sender is that
+     * Bot's verified creator. First-DM owners and allow-lists are never identity proof, and Telegram's
+     * claim code does not lift that bar either (see `coordinatorHasPlatformCreatorIdentity`), so their
+     * chats never qualify.
+     */
+    async isVerifiedCoordinatorCreator(ctx) {
+        if (!coordinatorHasPlatformCreatorIdentity(ctx.platform))
+            return false;
+        if (!(await this.isCoordinatorContext(ctx)))
+            return false;
+        return (await this.checkCoordinatorCreator?.(ctx, 'grant')) === true;
+    }
     /**
      * Run the same inbound access pipeline as `handleInbound`, without routing,
      * queueing, attachment normalization, or any Agent work. The returned token
@@ -100,6 +180,10 @@ export class LocalChannelBridgeInfra {
     async preflightInbound(input) {
         const command = parseLocalChannelSlashCommand(input.text);
         const lane = input.ctx.lane ?? (command ? 'control' : 'interactive');
+        const coordinator = await this.usesVerifiedOwner(input.ctx);
+        const creatorDenied = await this.denyCoordinatorAccess(input.ctx, lane);
+        if (creatorDenied)
+            return { allowed: false, inbound: creatorDenied };
         const didRunAccessControl = Boolean(this.options.accessControlStore);
         if (didRunAccessControl) {
             const dedup = await checkChannelAccess(input.ctx, input.eventId, this.eventDedupCache, {
@@ -110,11 +194,11 @@ export class LocalChannelBridgeInfra {
                 return { allowed: false, inbound: mapAccessDenial(dedup, lane) };
         }
         if (this.options.accessControlStore) {
-            const denied = await this.evaluateAccessControlGate(this.options.accessControlStore, input.ctx, lane);
+            const denied = await this.evaluateAccessControlGate(this.options.accessControlStore, input.ctx, lane, coordinator);
             if (denied)
                 return denied;
         }
-        const access = await checkChannelAccess(input.ctx, input.eventId, this.eventDedupCache, this.legacyAccessOptions());
+        const access = await checkChannelAccess(input.ctx, input.eventId, this.eventDedupCache, this.legacyAccessOptions(coordinator));
         if (access !== 'allow')
             return { allowed: false, inbound: mapAccessDenial(access, lane) };
         const token = {
@@ -133,7 +217,7 @@ export class LocalChannelBridgeInfra {
      * Legacy owner-gate options. With an AC store present the dedup/group/owner
      * legs already ran (AC path), so only the residual bookkeeping runs here.
      */
-    legacyAccessOptions() {
+    legacyAccessOptions(coordinator = false) {
         return {
             ...(this.options.ownerStore ? { ownerStore: this.options.ownerStore } : {}),
             ...(this.options.requiresOwnerGate
@@ -142,31 +226,40 @@ export class LocalChannelBridgeInfra {
             ...(this.options.accessControlStore
                 ? { skipDedupCheck: true, skipGroupHardBlock: true, skipOwnerGate: true }
                 : {}),
+            ...(coordinator ? { skipOwnerGate: true } : {}),
         };
     }
     /**
      * Access-control policy gate (proposal: dev-im-access-control-yaml
-     * 接入点 1). Bootstraps the owner for restrictive p2p policies, evaluates
-     * the policy, and on deny sends + logs the best-effort deny notice.
+     * 接入点 1). Reads the already-bound owner, evaluates the policy, and on
+     * deny sends + logs the best-effort deny notice.
      * Returns undefined when the policy allows the inbound.
      */
-    async evaluateAccessControlGate(acStore, ctx, lane) {
-        const acPolicy = await acStore.get(ctx.platform, ctx.clientName);
-        if (acPolicy.allowedUsers !== 'ALL' && this.options.ownerStore && isP2pChat(ctx.chatType)) {
-            await this.options.ownerStore.checkAndBootstrap(ctx.clientName, ctx.senderId, undefined);
-        }
+    async evaluateAccessControlGate(acStore, ctx, lane, coordinator) {
+        // Read-only: the owner is recorded by the bind flow, never claimed by an
+        // inbound message, so an unclaimed clientName is denied instead of
+        // bootstrapped. An explicit Access Control allow-list still admits a
+        // sender without making it the owner.
+        const ownerSenderId = coordinator
+            ? ctx.senderId // Already verified above by the QQ or coordinator gate.
+            : (await this.options.ownerStore?.getOwner(ctx.clientName))?.ownerSenderId;
         const decision = await acStore.evaluate({
             ctx,
-            resolveOwnerSenderId: async (clientName) => {
-                if (!this.options.ownerStore)
-                    return undefined;
-                const owner = await this.options.ownerStore.getOwner(clientName);
-                return owner?.ownerSenderId;
-            },
+            resolveOwnerSenderId: async () => ownerSenderId,
         });
         if (decision.decision === 'allow')
             return undefined;
         const reason = decision.reason ?? 'owner_only';
+        if (!coordinator && ownerSenderId === undefined) {
+            logger.warn({
+                scope: 'channel.owner',
+                op: 'owner_unclaimed_deny',
+                platform: ctx.platform,
+                clientName: ctx.clientName,
+                chatType: ctx.chatType,
+                lane,
+            }, 'Channel inbound denied: this client has no bound owner yet');
+        }
         const key = buildAccessControlKey(ctx.platform, ctx.clientName);
         await this.deliverAccessDenyNotice(acStore, ctx, reason, key);
         return {
@@ -205,6 +298,9 @@ export class LocalChannelBridgeInfra {
         // SECURITY: card_action / approval endpoints must call `checkChannelAccess`
         // when wired (D5). The dedup cache is shared via `eventDedupCache` so the
         // future approval path deduplicates clicks too.
+        const coordinatorDenied = await this.denyCoordinatorAccess(input.ctx, lane);
+        if (coordinatorDenied)
+            return { ...coordinatorDenied, ...(command ? { command: command.name } : {}) };
         const gate = await this.consumePreflightOrGate(input, lane);
         if (gate)
             return gate;
@@ -227,8 +323,34 @@ export class LocalChannelBridgeInfra {
                     lane,
                 };
             }
-            return this.enqueueRoutedInbound(input, { ...route, sessionId }, lane);
+            const conversationInput = { ...input, text: input.conversationText ?? input.text };
+            if (isCoordinatorAgentName(route.agentName)) {
+                return this.enqueueCoordinatorInbound(conversationInput, { ...route, sessionId }, lane);
+            }
+            return this.enqueueRoutedInbound(conversationInput, { ...route, sessionId }, lane);
         });
+    }
+    /**
+     * Bunny's main conversation admits only the owner's direct messages (on
+     * Telegram: the ordinary Agent gates already run in preflight), and
+     * each admitted message carries its IM origin so Bunny can tell it apart
+     * from desktop input. Delivery back to IM still follows the Turn's
+     * channelContext, exactly like an ordinary IM route.
+     */
+    async enqueueCoordinatorInbound(input, route, lane) {
+        const denied = await gateCoordinatorInbound(input.ctx, lane, this.checkCoordinatorCreator);
+        if (denied)
+            return denied;
+        return this.enqueueRoutedInbound({ ...input, text: withCoordinatorOrigin(input.ctx, input.text) }, route, lane);
+    }
+    /**
+     * Slash commands act on the routed Session directly, so a coordinator
+     * route applies the same owner + p2p gate before any command runs (a
+     * group member must not be able to `/stop` Bunny's main conversation).
+     * Route lookup failures are left to the command handler's own receipts.
+     */
+    async denyCoordinatorSlashCommand(ctx, lane) {
+        return this.denyCoordinatorAccess(ctx, lane);
     }
     /**
      * Product decision 2026-09-04 (desktop and cloud agree): when the bound
@@ -293,6 +415,9 @@ export class LocalChannelBridgeInfra {
                 source: `channel:${input.ctx.platform}`,
                 clientRequestId,
                 dedupeKey: clientRequestId,
+                // Only the ordinary IM message path follows the desktop follow-up
+                // preference; every other enqueue caller keeps the plain queue.
+                followComposerSendBehavior: true,
             });
         }
         catch (error) {
@@ -302,8 +427,7 @@ export class LocalChannelBridgeInfra {
             handled: true,
             route,
             sessionId: route.sessionId,
-            ...(queued ? { queueItemId: queued.itemId } : {}),
-            ...(queued?.ahead !== undefined ? { queueAhead: queued.ahead } : {}),
+            ...enqueueOutcomeFields(queued),
             lane,
         };
     }
@@ -469,6 +593,9 @@ export class LocalChannelBridgeInfra {
             platform: ctx.platform,
             argsLength: command.args.length,
         }, 'Channel slash command dispatching');
+        const coordinatorDenied = await this.denyCoordinatorSlashCommand(ctx, lane);
+        if (coordinatorDenied)
+            return { ...coordinatorDenied, command: command.name };
         // Single-source dispatch: every entry in `LOCAL_CHANNEL_SLASH_COMMANDS`
         // must have exactly one handler here. The `Record<...>` key type is the
         // command-name union derived from that constant, so TypeScript refuses to
@@ -479,7 +606,14 @@ export class LocalChannelBridgeInfra {
             new: (c, cmd, l, e) => this.handleNewCommand(c, cmd, l, e),
             clear: (c, cmd, l, e) => this.handleNewCommand(c, cmd, l, e),
             stop: (c, cmd, l) => this.handleStopCommand(c, cmd, l),
-            compact: (c, cmd, l, e) => this.handleCompactCommand(c, cmd, l, e),
+            compact: (c, cmd, l, e) => handleChannelCompactCommand({
+                ctx: c,
+                command: cmd,
+                lane: l,
+                extras: e,
+                routeResolver: this.routeResolver,
+                requestCompaction: this.options.requestCompaction,
+            }),
         };
         return registry[command.name](ctx, command, lane, extras);
     }
@@ -590,12 +724,15 @@ export class LocalChannelBridgeInfra {
         const { ctx, command, lane, extras, baseFields, startedAt } = cmd;
         const requestId = extras.requestId?.trim() || buildLocalChannelInboundRequestId(ctx);
         try {
+            const coordinator = await this.coordinatorNewCommand(ctx, command, lane);
+            if (coordinator)
+                return coordinator;
             const route = await this.routeResolver.advance(ctx, requestId);
             if (route.blocked || !route.sessionId) {
                 logger.warn({ ...baseFields, outcome: 'no_route', durationMs: Date.now() - startedAt }, 'Channel /new skipped because no Rootless route is active');
                 return { handled: true, command: command.name, reply: 'No active route.', route, lane };
             }
-            return this.settleRootlessNewSuccess({
+            return settleRootlessNewSuccess({
                 route,
                 command,
                 lane,
@@ -605,7 +742,7 @@ export class LocalChannelBridgeInfra {
             });
         }
         catch (error) {
-            const receiptReply = this.rootlessNewErrorReceipt({ ctx, command, lane, requestId, error });
+            const receiptReply = rootlessNewErrorReceipt({ ctx, command, lane, requestId, error });
             if (receiptReply)
                 return receiptReply;
             logger.error({
@@ -618,6 +755,36 @@ export class LocalChannelBridgeInfra {
             }, 'Channel /new failed to advance the concrete Session binding');
             throw error;
         }
+    }
+    /**
+     * Bunny has exactly one main conversation: `/new` / `/clear` keep the
+     * Binding on it and answer with a short explanation instead of advancing.
+     */
+    async coordinatorNewCommand(ctx, command, lane) {
+        // Read-only probe first: an ordinary Agent's empty cursor must not get a
+        // Session from this check before `advance` creates the real one.
+        const preview = await this.imConnectionStore?.peekRoute(ctx);
+        if (!isCoordinatorAgentName(preview?.agentName))
+            return undefined;
+        const route = await this.routeResolver.resolveExisting(ctx);
+        if (!route?.sessionId || !isCoordinatorAgentName(route.agentName))
+            return undefined;
+        logger.info({
+            scope: 'channel.slash',
+            op: 'new',
+            command: command.name,
+            lane,
+            platform: ctx.platform,
+            outcome: 'coordinator_single_main',
+        }, 'Channel /new kept the coordinator main conversation');
+        return {
+            handled: true,
+            command: command.name,
+            reply: coordinatorNewCommandReply(ctx.platform),
+            route,
+            sessionId: route.sessionId,
+            lane,
+        };
     }
     /**
      * Legacy Root creation for standalone-V1 `/new`. Prefers the host-wired
@@ -678,46 +845,7 @@ export class LocalChannelBridgeInfra {
             throw err;
         }
     }
-    /** Advanced-route success settle for /new: receipt + operator log + reply. */
-    settleRootlessNewSuccess(settle) {
-        const { route, command, lane } = settle;
-        const imReceipt = imReceiptForRoute(route, 'CHANNEL_IM_NEW_CREATED', 'new_receipt', hashLocalChannelRequestId(settle.requestId));
-        logger.info({ ...settle.baseFields, outcome: 'ok', durationMs: Date.now() - settle.startedAt }, 'Channel /new advanced the concrete Session binding');
-        return keepImReceiptInternal({
-            handled: true,
-            command: command.name,
-            reply: route.imRoute
-                ? channelImNewCreatedReceiptText()
-                : `New session created: ${route.sessionId}`,
-            route,
-            ...(route.sessionId ? { sessionId: route.sessionId } : {}),
-            ...(imReceipt ? { imReceipt } : {}),
-            lane,
-        });
-    }
-    /** Route-validation failures on /new become localized receipts, not throws. */
-    rootlessNewErrorReceipt(receipt) {
-        const { ctx, command, lane, requestId, error } = receipt;
-        if (!(error instanceof LocalChannelRootlessError))
-            return undefined;
-        const imReceipt = imReceiptFromRouteError(error, 'route_validation', hashLocalChannelRequestId(requestId));
-        if (!imReceipt)
-            return undefined;
-        logImReceipt({
-            ctx,
-            receipt: imReceipt,
-            outcome: 'receipt_generated',
-            message: '[im-guard] IM /new route validation failed; generated receipt',
-        });
-        return keepImReceiptInternal({
-            handled: true,
-            command: command.name,
-            reply: channelRouteBrokenReceiptText(ctx.platform, error.code),
-            ...(imReceipt.sessionId ? { sessionId: imReceipt.sessionId } : {}),
-            imReceipt,
-            lane,
-        });
-    }
+    // settleRootlessNewSuccess / rootlessNewErrorReceipt live in ./channel-inbound-helpers.ts.
     // [本期隐藏] /btw 本期不作为受支持命令。parser 已不识别 `/btw`(当普通消息发
     // LLM),注册表也不含 btw 项。逻辑保留休眠不丢。恢复:向
     // LOCAL_CHANNEL_SLASH_COMMANDS 加回 'btw' + 注册表加回
@@ -755,113 +883,7 @@ export class LocalChannelBridgeInfra {
             reply: `Queued BTW question for session: ${route.sessionId}`,
             route,
             sessionId: route.sessionId,
-            ...(queued ? { queueItemId: queued.itemId } : {}),
-            ...(queued?.ahead !== undefined ? { queueAhead: queued.ahead } : {}),
-            lane,
-        };
-    }
-    async handleCompactCommand(ctx, command, lane, extras) {
-        // ── `/compact` handler ──
-        // Out-of-band compaction request for the active session. We do NOT
-        // touch the routing table here — `/compact` runs on whichever session
-        // the route resolver currently points at (typically a branch task
-        // session for short-lived work, or the agent root for the main chat).
-        //
-        // Stages:
-        //   1. resolve route (skip cleanly if blocked / unrouteable),
-        //   2. defensive check: refuse to crash if host omitted
-        //      `requestCompaction` (some test scaffolding + the legacy
-        //      HTTP-only boot path),
-        //   3. invoke the compaction core. The core itself may return
-        //      `SESSION_BUSY` / `UNSUPPORTED` / `SUCCESS` etc. — we mirror
-        //      the code through the localized reply copy.
-        //
-        // Note: `args` here are the user's `/compact <custom instructions>`
-        // payload. Like the dispatcher we log `argsLength` not the contents.
-        const baseFields = {
-            scope: 'channel.slash',
-            op: 'compact',
-            command: 'compact',
-            lane,
-            platform: ctx.platform,
-            clientName: ctx.clientName,
-            chatId: ctx.chatId,
-            senderId: ctx.senderId,
-            argsLength: command.args.length,
-        };
-        const startedAt = Date.now();
-        const route = await this.routeResolver.resolve(ctx);
-        if (route.blocked || !route.sessionId) {
-            logger.warn({
-                ...baseFields,
-                ...(route.agentName ? { agentName: route.agentName } : {}),
-                outcome: 'no_route',
-                durationMs: Date.now() - startedAt,
-            }, 'Channel /compact skipped — route resolver returned blocked or no sessionId');
-            return { handled: true, command: 'compact', reply: 'No active route.', route, lane };
-        }
-        const zh = channelPrefersZh(ctx.platform);
-        // Defensive: host did not wire the compaction core. Never crash the inbound
-        // path — surface the "unsupported" copy so the sender gets feedback.
-        if (!this.options.requestCompaction) {
-            logger.warn({
-                ...baseFields,
-                agentName: route.agentName,
-                sessionId: route.sessionId,
-                outcome: 'unsupported',
-                durationMs: Date.now() - startedAt,
-            }, 'Channel /compact ignored — host did not wire requestCompaction');
-            return {
-                handled: true,
-                command: 'compact',
-                reply: compactionReply('COMPACTION_UNSUPPORTED', zh),
-                route,
-                sessionId: route.sessionId,
-                lane,
-            };
-        }
-        const customInstructions = command.args.trim() || undefined;
-        const outcome = await this.options.requestCompaction({
-            sessionId: route.sessionId,
-            agentName: route.agentName,
-            ...(customInstructions ? { customInstructions } : {}),
-            reason: 'im_request',
-            // The two-stage "started" line only fires once the core has passed its
-            // busy/lock guards and is genuinely about to compact. A busy session
-            // returns SESSION_BUSY before this runs, so no "started" line is sent.
-            onStarted: extras.onProgress
-                ? async () => {
-                    await extras.onProgress?.(compactionStartReply(zh));
-                }
-                : undefined,
-        });
-        const isSuccess = outcome.code === 'SUCCESS';
-        if (isSuccess) {
-            logger.info({
-                ...baseFields,
-                agentName: route.agentName,
-                sessionId: route.sessionId,
-                outcome: 'ok',
-                compactionCode: outcome.code,
-                durationMs: Date.now() - startedAt,
-            }, 'Channel /compact completed');
-        }
-        else {
-            logger.warn({
-                ...baseFields,
-                agentName: route.agentName,
-                sessionId: route.sessionId,
-                outcome: 'failed',
-                compactionCode: outcome.code,
-                durationMs: Date.now() - startedAt,
-            }, 'Channel /compact did not succeed — surfacing localized reply to sender');
-        }
-        return {
-            handled: true,
-            command: 'compact',
-            reply: compactionReply(outcome.code, zh),
-            route,
-            sessionId: route.sessionId,
+            ...enqueueOutcomeFields(queued),
             lane,
         };
     }

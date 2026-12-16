@@ -1,3 +1,13 @@
+import { openBunnyStoreLazily, type LazyBunnyStoreClient } from '../../infra/db/bunny-store-open.js';
+import type { BunnyDb } from '../../infra/db/bunny-store.js';
+import { createAssignmentTaskRepository } from '../../service/session-system/assignment-tasks/index.js';
+import { ArtifactLibraryService } from '../../service/session-system/files/library/service.js';
+import {
+  createBunnyStoreSearchSpaceLinks,
+  storedMediaDescriptions,
+} from '../../service/bunny/index.js';
+import { initializeBunnySpaceReview } from '../../service/write-review/index.js';
+import { BUNNY_AGENT_NAME } from '@mavis/shared/agent-avatar';
 import { isLocalSourceProvenanceEnabled } from '@mavis/config';
 import type { InternalTurnPromptReadRegistry } from '@mavis/agent-runtime';
 import type { GlobalEventInput } from '@mavis/shared/global-events';
@@ -28,15 +38,19 @@ import {
 import type { PluginServiceLogger } from '../../service/plugin-system/index.js';
 import {
   createCanonicalRecoveryLoggerAdapter,
+  createMessageSearchIndexObserver,
   initializeSessionSystem,
   QueueServiceError,
+  type CoordinatorRoster,
   type SessionAgentDefinitionBackfillSkip,
   type SessionBackfillDiagnostics,
   type SessionSystemFactPorts,
   type SessionSystemOwner,
 } from '../../service/session-system/index.js';
 import {
+  createFileApiRuntime,
   createProductionAgentPreparation,
+  createPtcStoreDecision,
   createProductionRootArchiveTitleModel,
   createProductionSessionTitleModel,
   createSessionModelRepair,
@@ -47,10 +61,12 @@ import {
 } from '../../service/turn-system/index.js';
 import type { AgentSessionPorts } from '../agent/agent-application.js';
 import { createRuntimeAgentProduct } from '../agent/runtime-agent-product.js';
+import { withAdvisorAgentProduct } from './advisor-agent-product.js';
 import {
   createApplicationFactPorts,
   createCommittedModelProviderSessionPort,
 } from './fact-ports.js';
+import { createSessionToolCallModePolicy } from './session-tool-call-mode-policy.js';
 import { ModelProviderApplication } from './model-provider-application.js';
 import { createRuntimeCompactionFactSink } from './runtime-compaction-facts.js';
 import { describeError } from './turn-message-delivery.js';
@@ -58,6 +74,8 @@ import { queryCollapseSteeringProjection } from '../conversation/index.js';
 import { createSessionTitlePolicy } from './session-title-policy.js';
 
 export interface ProductionSessionComposition {
+  readonly bunnyStore: LazyBunnyStoreClient;
+  readonly bunnyDb: BunnyDb;
   readonly product: ProductionAgentProductCapabilities;
   readonly preparation: ProductionAgentPreparation;
   readonly modelSystem: ModelSystemOwner;
@@ -76,6 +94,8 @@ export interface RuntimeSessionCompositionInput {
   readonly compatibility: V1SessionCompatibility;
   readonly agentSessionPorts: AgentSessionPorts;
   readonly agentService: LocalAgentService;
+  /** Built-in coordinator Agents, read once from the bundled catalog. */
+  readonly coordinatorRoster?: CoordinatorRoster;
   readonly agentReferenceProjection: NonNullable<
     ProductionAgentProductCapabilities['inputPreparation']['agentReferenceProjection']
   >;
@@ -105,7 +125,7 @@ export function createProductionSessionComposition(
 ): ProductionSessionComposition {
   const tuiProductPolicy = input.runtimeOwnerKind === 'tui';
   let executionSessionSystem: SessionSystemOwner | undefined;
-  const product = createRuntimeAgentProduct({
+  const rawProduct = createRuntimeAgentProduct({
     baseProduct: input.baseProduct,
     agentService: input.agentService,
     ensureSessionAgentDefinition: async (sessionId) => {
@@ -131,6 +151,21 @@ export function createProductionSessionComposition(
     globalInstructions: input.globalInstructions,
     ...(input.promptSnapshots ? { promptSnapshots: input.promptSnapshots } : {}),
   });
+  const product = withAdvisorAgentProduct(rawProduct, {
+    preparation: () => preparation,
+    sessions: () => {
+      const owner = executionSessionSystem;
+      if (!owner) throw new Error('Session system is unavailable for the advisor tool.');
+      return {
+        getExecutionSnapshot: (sessionId) =>
+          owner.sessions.execution.getExecutionSnapshot(sessionId),
+        recordUsage: (record: any) => owner.usage.projector.record(record),
+      };
+    },
+    fileApi: createFileApiRuntime({ db: input.db, nowMs: input.nowMs, product: rawProduct.fileApi }),
+    logger: input.logger,
+    nowMs: input.nowMs,
+  });
   const modelSystem = initializeModelSystem({
     config: input.modelConfig,
     resolverOptions: product.preparation.modelResolver,
@@ -138,11 +173,7 @@ export function createProductionSessionComposition(
     ...(tuiProductPolicy ? { implicitCustomProviderThinking: true } : {}),
   });
   input.agentService.bindBuiltinModelGroupResolver(async ({ previous, bundled }) =>
-    resolveBuiltinAgentModelGroup({
-      config: input.modelConfig.read(),
-      previous,
-      bundled,
-    }),
+    resolveBuiltinAgentModelGroup({ config: input.modelConfig.read(), previous, bundled }),
   );
   bindAgentConfigModelPorts({
     agentService: input.agentService,
@@ -150,9 +181,16 @@ export function createProductionSessionComposition(
     logger: input.logger,
   });
   const preparation = createProductionAgentPreparation({
-    configBuilder: product.preparation.configBuilder,
+    configBuilder: {
+      ...product.preparation.configBuilder,
+      // One decision for this whole assembly: the Agent Host's store and the PTC
+      // prompt line that names it read this same getter, so they cannot disagree.
+      ptcStoreRequested: createPtcStoreDecision(product.preparation.configBuilder.config()),
+    },
     modelResolver: modelSystem.resolver,
   });
+  const bunnyStore = openBunnyStoreLazily({ dataDir: input.dataDir, nowMs: input.nowMs });
+  const bunnyDb = bunnyStore.db;
   const facts = createApplicationFactPorts({ publish: input.publishGlobalEvent });
   const archiveTitleModel = createProductionRootArchiveTitleModel(
     { agents: product.agents, preparation, safety: input.safety },
@@ -161,19 +199,36 @@ export function createProductionSessionComposition(
   const importedSessionPin = createImportedSessionPinCallback();
   const sessionSystem = initializeSessionSystem({
     db: input.db,
+    assignmentTasks: createAssignmentTaskRepository({
+      db: bunnyDb,
+      sessions: input.db,
+      storeHasData: () => bunnyStore.hasData(),
+      nowMs: input.nowMs,
+    }),
+    artifactLibrary: new ArtifactLibraryService(input.db, bunnyDb, input.dataDir, {
+      rootAgents: [BUNNY_AGENT_NAME],
+      ...initializeBunnySpaceReview({ review: input.safety }),
+    }),
+    ...(input.coordinatorRoster ? { coordinatorRoster: input.coordinatorRoster } : {}),
     sourceProjectionEnabled: isLocalSourceProvenanceEnabled(input.runtimeOwnerKind),
+    messageWriteObservers: [
+      createMessageSearchIndexObserver({
+        spaces: createBunnyStoreSearchSpaceLinks(bunnyDb),
+        descriptions: storedMediaDescriptions(bunnyDb),
+      }),
+    ],
     dataDir: input.dataDir,
     agents: input.agentSessionPorts.directory,
     rootAgents: input.agentSessionPorts.roots,
     defaultWorkspaceDir: input.compatibility.workspace.defaultDirectory,
     titlePolicy: createSessionTitlePolicy({
-      runtimeOwnerKind: input.runtimeOwnerKind,
       config: input.modelConfig.read,
       safety: input.safety,
       readDefinition: (sessionId) =>
         sessionSystem.repositories.sessions.getSessionAgentDefinition(sessionId),
     }),
     resolveRequestedModel: (model) => resolveRequestedSessionModel(input.modelConfig.read(), model),
+    toolCallMode: createSessionToolCallModePolicy(input.modelConfig.read, input.logger),
     backfillDiagnostics: createSessionBackfillDiagnostics({
       logger: input.logger,
       reportFailure: product.executor.reportFailure,
@@ -263,10 +318,13 @@ export function createProductionSessionComposition(
       onCommittedUpdate: (session) => facts.session.handle({ kind: 'model-updated', session }),
     }),
     setDefaultModel: input.modelConfig.setDefaultModel,
+    setDefaultAdvisor: input.modelConfig.setDefaultAdvisor,
     refreshOfficialModels: input.refreshOfficialModels,
     ...(tuiProductPolicy ? { implicitCustomProviderThinking: true } : {}),
   });
   return {
+    bunnyStore,
+    bunnyDb,
     product,
     preparation,
     modelSystem,

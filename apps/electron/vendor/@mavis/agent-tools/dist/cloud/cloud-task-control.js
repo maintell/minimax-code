@@ -55,8 +55,14 @@ var __runInitializers = (this && this.__runInitializers) || function (thisArg, i
     return useValue ? value : void 0;
 };
 import { Type } from '@sinclair/typebox';
-import { bindTool, } from '@mavis/agent-core/tools';
-import { CloudTaskToolDef } from './builtin-defs.js';
+import { bindTool, withProgrammaticResult, } from '@mavis/agent-core/tools';
+import { CLOUD_TASK_CONCURRENCY_GUIDANCE, CloudTaskToolDef } from './builtin-defs.js';
+import { isActiveTaskStatus, } from '@mavis/background-task';
+import { isPtcChildCall } from '../shared/ptc-child-call.js';
+import { shellStorageFailure, withStorageFailure } from './storage-failure.js';
+export const CLOUD_TASK_POLLING_NO_PROGRESS_CODE = 'TASK_POLLING_NO_PROGRESS';
+const PTC_NO_PROGRESS_READ_LIMIT = 3;
+const MAX_TRACKED_PTC_PROGRAMS = 32;
 /**
  * Gated-off `task` definition (Phase 6). When the background gate is OFF the
  * registry binds the CloudTaskTool impl to THIS def instead of CloudTaskToolDef,
@@ -66,11 +72,13 @@ import { CloudTaskToolDef } from './builtin-defs.js';
  * CloudTaskToolDef (single source of truth for the shared fields) minus the
  * `run_in_background` property.
  */
-const GATED_SYNC_TASK_DESCRIPTION = `Launch a cloud sub-agent to handle complex, multistep tasks autonomously.
+export const GATED_SYNC_TASK_DESCRIPTION = `Launch a cloud sub-agent to handle complex, multistep tasks autonomously.
 
 Use this for broad research, parallelizable investigation, or delegated implementation. Do not use it for targeted file reads, grep-style code searches, or work that is simpler to do directly.
 
-Each invocation returns the child agent's final result only to you.`;
+Each invocation returns the child agent's final result only to you.
+
+${CLOUD_TASK_CONCURRENCY_GUIDANCE}`;
 const { run_in_background: _omitRunInBackground, ...SYNC_TASK_SCHEMA_PROPS } = CloudTaskToolDef.schema.properties;
 export const GatedSyncTaskToolDef = {
     name: CloudTaskToolDef.name,
@@ -87,7 +95,6 @@ const QUERYABLE_STATUSES = [
     'canceled',
     'lost',
 ];
-// ─── task_query ─────────────────────────────────────────────────────────
 export const TaskQueryToolDef = {
     name: 'task_query',
     executionMode: 'parallel',
@@ -142,7 +149,6 @@ let CloudTaskQueryTool = (() => {
     return CloudTaskQueryTool = _classThis;
 })();
 export { CloudTaskQueryTool };
-// ─── task_output ────────────────────────────────────────────────────────
 export const TaskOutputToolDef = {
     name: 'task_output',
     executionMode: 'parallel',
@@ -169,33 +175,117 @@ let CloudTaskOutputTool = (() => {
             __runInitializers(_classThis, _classExtraInitializers);
         }
         controller;
+        ptcProgramReads = new Map();
         constructor(controller) {
             this.controller = controller;
         }
-        async execute(_ctx, input) {
+        async execute(ctx, input) {
             // Confirm existence + tenant ownership via archon-server before reading the
             // process-local output store.
             const task = await this.controller.get(input.task_id);
-            if (!task)
+            if (!task) {
+                this.clearPtcTaskStreak(ctx, input.task_id);
                 return notFound(TaskOutputToolDef.name, input.task_id);
+            }
+            const ptcChild = isPtcChildCall(ctx);
+            const priorStreak = ptcChild ? this.getPtcTaskStreak(ctx, input.task_id) : undefined;
+            if (priorStreak &&
+                priorStreak.noProgressCount >= PTC_NO_PROGRESS_READ_LIMIT - 1 &&
+                isActiveTaskStatus(task.status)) {
+                const probe = await this.controller.readOutput(input.task_id, {
+                    offset: priorStreak.nextOffset,
+                });
+                const hasNewOutput = (probe.nextOffset !== undefined && probe.nextOffset > priorStreak.nextOffset) ||
+                    (probe.nextOffset === undefined && Boolean(probe.content));
+                if (task.status === priorStreak.status && !hasNewOutput) {
+                    const nextCount = priorStreak.noProgressCount + 1;
+                    this.setPtcTaskStreak(ctx, input.task_id, {
+                        status: task.status,
+                        nextOffset: priorStreak.nextOffset,
+                        noProgressCount: nextCount,
+                    });
+                    return cloudPollingNoProgressError(TaskOutputToolDef.name, input.task_id, task.status, priorStreak.nextOffset, nextCount);
+                }
+            }
             const read = await this.controller.readOutput(input.task_id, {
                 ...(input.offset === undefined ? {} : { offset: input.offset }),
             });
+            const nextOffset = read.nextOffset !== undefined && Number.isSafeInteger(read.nextOffset) && read.nextOffset >= 0
+                ? read.nextOffset
+                : undefined;
+            let hint = '';
+            if (ptcChild) {
+                if (!isActiveTaskStatus(task.status) || nextOffset === undefined) {
+                    this.clearPtcTaskStreak(ctx, input.task_id);
+                }
+                else if (!priorStreak ||
+                    priorStreak.status !== task.status ||
+                    nextOffset > priorStreak.nextOffset) {
+                    this.setPtcTaskStreak(ctx, input.task_id, {
+                        status: task.status,
+                        nextOffset,
+                        noProgressCount: 1,
+                    });
+                }
+                else {
+                    this.setPtcTaskStreak(ctx, input.task_id, {
+                        status: task.status,
+                        nextOffset,
+                        noProgressCount: priorStreak.noProgressCount + 1,
+                    });
+                    hint =
+                        '<task_output_hint>Task status and next_offset are unchanged since the previous read. ' +
+                            'Avoid repeated polling in a loop; return from run_code and wait for the completion notification when available.</task_output_hint>\n';
+                }
+            }
             const body = read.content || '(no output yet)';
-            const text = `<task_output status="${task.status}">\n${body}\n</task_output>`;
-            return ok(TaskOutputToolDef.name, text, {
+            const text = `<task_output status="${task.status}">\n${hint}${body}\n</task_output>`;
+            const result = ok(TaskOutputToolDef.name, text, {
                 task_id: input.task_id,
                 status: task.status,
                 ...(read.nextOffset === undefined ? {} : { next_offset: read.nextOffset }),
                 ...(read.truncated === undefined ? {} : { truncated: read.truncated }),
                 ...(read.summary ? { summary: read.summary } : {}),
             });
+            // Diagnose running output before the caller advances its cursor. Completed
+            // successful pipelines can still contain the standalone node-map error.
+            return task.kind === 'bash'
+                ? withStorageFailure(result, shellStorageFailure(body, '', task.status === 'succeeded' ? 0 : 1))
+                : result;
+        }
+        getPtcTaskStreak(ctx, taskId) {
+            const key = cloudPtcProgramKey(ctx);
+            return key ? this.ptcProgramReads.get(key)?.get(taskId) : undefined;
+        }
+        setPtcTaskStreak(ctx, taskId, streak) {
+            const key = cloudPtcProgramKey(ctx);
+            if (!key)
+                return;
+            let map = this.ptcProgramReads.get(key);
+            if (!map) {
+                map = new Map();
+            }
+            map.set(taskId, streak);
+            if (this.ptcProgramReads.has(key))
+                this.ptcProgramReads.delete(key);
+            this.ptcProgramReads.set(key, map);
+            while (this.ptcProgramReads.size > MAX_TRACKED_PTC_PROGRAMS) {
+                const oldest = this.ptcProgramReads.keys().next().value;
+                if (oldest === undefined)
+                    break;
+                this.ptcProgramReads.delete(oldest);
+            }
+        }
+        clearPtcTaskStreak(ctx, taskId) {
+            const key = cloudPtcProgramKey(ctx);
+            if (!key)
+                return;
+            this.ptcProgramReads.get(key)?.delete(taskId);
         }
     };
     return CloudTaskOutputTool = _classThis;
 })();
 export { CloudTaskOutputTool };
-// ─── task_stop ──────────────────────────────────────────────────────────
 export const TaskStopToolDef = {
     name: 'task_stop',
     executionMode: 'sequential',
@@ -232,7 +322,6 @@ let CloudTaskStopTool = (() => {
     return CloudTaskStopTool = _classThis;
 })();
 export { CloudTaskStopTool };
-// ─── helpers ────────────────────────────────────────────────────────────
 function renderTask(t) {
     const desc = t.description ? ` ${t.description}` : '';
     return `- ${t.taskId} [${t.kind}/${t.status}]${desc}`;
@@ -250,6 +339,37 @@ function summarize(t) {
 }
 function ok(toolName, text, details) {
     return { tool_name: toolName, text, content: [{ type: 'text', text }], details };
+}
+function cloudPtcProgramKey(ctx) {
+    return typeof ctx.parentToolCallId === 'string' && ctx.parentToolCallId.length > 0
+        ? JSON.stringify([ctx.sessionId, ctx.turnId, ctx.parentToolCallId])
+        : undefined;
+}
+function cloudPollingNoProgressError(toolName, taskId, status, nextOffset, readCount) {
+    const text = `Task ${taskId} is still ${status} with no new output after ${readCount} consecutive reads in this run_code call. ` +
+        'Background tasks automatically notify and resume this conversation when they finish — do not poll in a loop. ' +
+        'Return from run_code now and end your turn to wait for the completion notification.';
+    const data = {
+        task_id: taskId,
+        status,
+        next_offset: nextOffset,
+    };
+    return withProgrammaticResult({
+        tool_name: toolName,
+        text,
+        content: [{ type: 'text', text }],
+        isError: true,
+        details: {
+            ok: false,
+            error_code: CLOUD_TASK_POLLING_NO_PROGRESS_CODE,
+            errorCode: CLOUD_TASK_POLLING_NO_PROGRESS_CODE,
+            is_error: true,
+            ...data,
+        },
+    }, {
+        errorCode: CLOUD_TASK_POLLING_NO_PROGRESS_CODE,
+        data,
+    });
 }
 function notFound(toolName, taskId) {
     const text = `<task_error>Background task not found: ${taskId}</task_error>`;
