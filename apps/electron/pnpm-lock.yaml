@@ -287,9 +287,6 @@ importers:
       electron-log:
         specifier: 5.4.3
         version: 5.4.3
-      electron-screenshots:
-        specifier: 0.6.1
-        version: 0.6.1(electron@42.8.0)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
       electron-store:
         specifier: 8.2.0
         version: 8.2.0
@@ -320,9 +317,6 @@ importers:
       node-pty:
         specifier: file:./vendor/node-pty
         version: file:vendor/node-pty
-      node-screenshots-win32-x64-msvc:
-        specifier: file:./vendor/node-screenshots-win32-x64-msvc
-        version: file:vendor/node-screenshots-win32-x64-msvc
       ogg-opus-decoder:
         specifier: 1.7.3
         version: 1.7.3
@@ -2110,11 +2104,6 @@ packages:
   electron-publish@26.15.3:
     resolution: {integrity: sha512-g/2bn8YTavY4cuS5F+jOS7zmZbXXBV8KZ8yHKfJjFPoKtzBqrpCdNPxBd3tqdBwP7BVd0lGzf7Bk2s0KesWZ4Q==}
 
-  electron-screenshots@0.6.1:
-    resolution: {integrity: sha512-KmAq/KuDjyW7NodbuGLKLxV6gKYhb+JRroCEuimjSFqircTQolJF1ylOLQeM6KBq5BpV1wRWfBTwe8gJrN2GQA==}
-    peerDependencies:
-      electron: '>=20'
-
   electron-store@8.2.0:
     resolution: {integrity: sha512-ukLL5Bevdil6oieAOXz3CMy+OgaItMiVBg701MNlG6W5RaC0AHN7rvlqTCmeb6O7jP0Qa1KKYTE0xV0xbhF4Hw==}
 
@@ -2990,74 +2979,6 @@ packages:
   node-pty@file:vendor/node-pty:
     resolution: {directory: vendor/node-pty, type: directory}
 
-  node-screenshots-darwin-arm64@0.2.8:
-    resolution: {integrity: sha512-CEJE47gG2ceTc1fQRE3T/8lBwCGFJ+0iJiP+CQgCUAll4kKd32DQ7lCANqUseo96/xi6HuDOlrjLkAp7x2TzFw==}
-    engines: {node: '>= 12.22.0 < 13 || >= 14.17.0 < 15 || >= 15.12.0 < 16 || >= 16.0.0'}
-    cpu: [arm64]
-    os: [darwin]
-
-  node-screenshots-darwin-x64@0.2.8:
-    resolution: {integrity: sha512-3WIw4QaEP3pIUtSYh2NThwmzQl00H1bTPwPS7sYRLihAzB3NA/FOnIqRmvtadI0KEnnRGX4apdZgIhfXtgbNZA==}
-    engines: {node: '>= 12.22.0 < 13 || >= 14.17.0 < 15 || >= 15.12.0 < 16 || >= 16.0.0'}
-    cpu: [x64]
-    os: [darwin]
-
-  node-screenshots-linux-arm64-gnu@0.2.8:
-    resolution: {integrity: sha512-aXJKtekSzQLJX6hh/VT5gilyloiN3DE4oE5xu9z7nLcTPyfC089dqVoERXJxnT+aqSQzx0KkI2te8BZNkjaMtQ==}
-    engines: {node: '>= 12.22.0 < 13 || >= 14.17.0 < 15 || >= 15.12.0 < 16 || >= 16.0.0'}
-    cpu: [arm64]
-    os: [linux]
-    libc: [glibc]
-
-  node-screenshots-linux-loong64-gnu@0.2.8:
-    resolution: {integrity: sha512-+982Yn7L7XID/FhYR6W6S2IVTLiueOBcHs/BP1Te5W6MtwlIIRg593zFh5HPQp7G+IaHqEXQzQj6D7kjJhXzsQ==}
-    engines: {node: '>= 12.22.0 < 13 || >= 14.17.0 < 15 || >= 15.12.0 < 16 || >= 16.0.0'}
-    cpu: [loong64]
-    os: [linux]
-    libc: [glibc]
-
-  node-screenshots-linux-x64-gnu@0.2.8:
-    resolution: {integrity: sha512-xF0hLfPMm9NEF4WtiQnbCyCUxU15M25lFkBzK4WS1CGOcxM7e30tvvwyYfmrMp3OtW/hESQFtiTb4cjKcOdaSA==}
-    engines: {node: '>= 12.22.0 < 13 || >= 14.17.0 < 15 || >= 15.12.0 < 16 || >= 16.0.0'}
-    cpu: [x64]
-    os: [linux]
-    libc: [glibc]
-
-  node-screenshots-linux-x64-musl@0.2.8:
-    resolution: {integrity: sha512-mu/sVwDMt2yQM5ql2rtyQm+mq6Im2ycQLzQxXFXVJOB+k5A+Hk9h65J+G+Iy3rn1uNrYVDjgUQGvIkgpkIonCg==}
-    engines: {node: '>= 12.22.0 < 13 || >= 14.17.0 < 15 || >= 15.12.0 < 16 || >= 16.0.0'}
-    cpu: [x64]
-    os: [linux]
-    libc: [musl]
-
-  node-screenshots-win32-arm64-msvc@0.2.8:
-    resolution: {integrity: sha512-g7nnuoJO2yjO8Ovr+Uz9e+LYJMlYc5eqoGPQq7U7NK1LVc2DpyCJ18VT8WdP2f098lfHvE12D3X7Es8NLFjiPg==}
-    engines: {node: '>= 12.22.0 < 13 || >= 14.17.0 < 15 || >= 15.12.0 < 16 || >= 16.0.0'}
-    cpu: [arm64]
-    os: [win32]
-
-  node-screenshots-win32-ia32-msvc@0.2.8:
-    resolution: {integrity: sha512-Qsh4Ggs7MzO2XuDPFMRcRxRuiUGxxtHEFuqAfLFL1DiOfBIhLpukZ8JUHlEBdzjPxMFFRJw/4nOm0tnyHP/fiQ==}
-    engines: {node: '>= 12.22.0 < 13 || >= 14.17.0 < 15 || >= 15.12.0 < 16 || >= 16.0.0'}
-    cpu: [ia32]
-    os: [win32]
-
-  node-screenshots-win32-x64-msvc@0.2.8:
-    resolution: {integrity: sha512-DdFORB74FghM1L6UtE1TltIR2H0CCCmfQEa8gp2CTSdtBr2b0TKL7ZlbEV6x/wVKRFT59w7Kd6BULdeMmp0X2w==}
-    engines: {node: '>= 12.22.0 < 13 || >= 14.17.0 < 15 || >= 15.12.0 < 16 || >= 16.0.0'}
-    cpu: [x64]
-    os: [win32]
-
-  node-screenshots-win32-x64-msvc@file:vendor/node-screenshots-win32-x64-msvc:
-    resolution: {directory: vendor/node-screenshots-win32-x64-msvc, type: directory}
-    engines: {node: '>= 12.22.0 < 13 || >= 14.17.0 < 15 || >= 15.12.0 < 16 || >= 16.0.0'}
-    cpu: [x64]
-    os: [win32]
-
-  node-screenshots@0.2.8:
-    resolution: {integrity: sha512-7O2ab89hkUgiXkrYj9iYCbJjY1iFJqIyZt0vuVtHFKlnajeFoyW+hur4CPxwwrnCUK0ahr0WLWQ5A6rCzF8rWQ==}
-    engines: {node: '>= 12.22.0 < 13 || >= 14.17.0 < 15 || >= 15.12.0 < 16 || >= 16.0.0'}
-
   nopt@9.0.0:
     resolution: {integrity: sha512-Zhq3a+yFKrYwSBluL4H9XP3m3y5uvQkB/09CwDruCiRmR/UJYnn9W4R48ry0uGC70aeTPKLynBtscP9efFFcPw==}
     engines: {node: ^20.17.0 || >=22.9.0}
@@ -3388,17 +3309,6 @@ packages:
     resolution: {integrity: sha512-y3bGgqKj3QBdxLbLkomlohkvsA8gdAiUQlSBJnBhfn+BPxg4bc62d8TcBW15wavDfgexCgccckhcZvywyQYPOw==}
     hasBin: true
 
-  react-dom@19.3.1:
-    resolution: {integrity: sha512-Y0bARz53lhEC1NMCASs0/j+faB/zqt3R8hpvg1e8+61ZVJ4UL0UdC4cBbXfZMcIuhrfgeILTLe+ZeBCavQPtKQ==}
-    peerDependencies:
-      react: ^19.3.1
-
-  react-screenshots@0.6.1:
-    resolution: {integrity: sha512-DsIuxuYrNFX6IQAeHxUiUMaf+OjHOp2HKkrO9HULPBYQGFujh0KyMm4T/ZW93tZPcV//PGwd8+DlH4aXv1XuQg==}
-    peerDependencies:
-      react: '>=16.9.0'
-      react-dom: '>=16.9.0'
-
   react@19.3.1:
     resolution: {integrity: sha512-QNhWdt7nrgVWWQG58QuGsAR3jv3Hbe4mb4vz7w2csnHavciZJgda1CPNaldF6eVxv90ud3jUXpKlHL69gO38yw==}
     engines: {node: '>=0.10.0'}
@@ -3490,9 +3400,6 @@ packages:
   saxes@6.0.0:
     resolution: {integrity: sha512-xAg7SOnEhrm5zI3puOOKyy1OMcMlIJZYNJY7xLBwSze0UjhPLnWfj2GF2EpT0jmzaJKIWKHLsaSSajf35bcYnA==}
     engines: {node: '>=v12.22.7'}
-
-  scheduler@0.28.0:
-    resolution: {integrity: sha512-juorfCmIkIw8tT+p5BXSm6PJjQF/ycEYmKyzURCIt/RaZIhL+PulbQ9Yu2z1HdOJDdqDTlxA1+xKBmHXJsczAw==}
 
   sdk-base@2.0.1:
     resolution: {integrity: sha512-eeG26wRwhtwYuKGCDM3LixCaxY27Pa/5lK4rLKhQa7HBjJ3U3Y+f81MMZQRsDw/8SC2Dao/83yJTXJ8aULuN8Q==}
@@ -6332,18 +6239,6 @@ snapshots:
     transitivePeerDependencies:
       - supports-color
 
-  electron-screenshots@0.6.1(electron@42.8.0)(react-dom@19.3.1(react@19.3.1))(react@19.3.1):
-    dependencies:
-      debug: 4.4.3
-      electron: 42.8.0
-      fs-extra: 11.3.4
-      node-screenshots: 0.2.8
-      react-screenshots: 0.6.1(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
-    transitivePeerDependencies:
-      - react
-      - react-dom
-      - supports-color
-
   electron-store@8.2.0:
     dependencies:
       conf: 10.2.0
@@ -7360,47 +7255,6 @@ snapshots:
     dependencies:
       node-addon-api: 7.1.1
 
-  node-screenshots-darwin-arm64@0.2.8:
-    optional: true
-
-  node-screenshots-darwin-x64@0.2.8:
-    optional: true
-
-  node-screenshots-linux-arm64-gnu@0.2.8:
-    optional: true
-
-  node-screenshots-linux-loong64-gnu@0.2.8:
-    optional: true
-
-  node-screenshots-linux-x64-gnu@0.2.8:
-    optional: true
-
-  node-screenshots-linux-x64-musl@0.2.8:
-    optional: true
-
-  node-screenshots-win32-arm64-msvc@0.2.8:
-    optional: true
-
-  node-screenshots-win32-ia32-msvc@0.2.8:
-    optional: true
-
-  node-screenshots-win32-x64-msvc@0.2.8:
-    optional: true
-
-  node-screenshots-win32-x64-msvc@file:vendor/node-screenshots-win32-x64-msvc: {}
-
-  node-screenshots@0.2.8:
-    optionalDependencies:
-      node-screenshots-darwin-arm64: 0.2.8
-      node-screenshots-darwin-x64: 0.2.8
-      node-screenshots-linux-arm64-gnu: 0.2.8
-      node-screenshots-linux-loong64-gnu: 0.2.8
-      node-screenshots-linux-x64-gnu: 0.2.8
-      node-screenshots-linux-x64-musl: 0.2.8
-      node-screenshots-win32-arm64-msvc: 0.2.8
-      node-screenshots-win32-ia32-msvc: 0.2.8
-      node-screenshots-win32-x64-msvc: 0.2.8
-
   nopt@9.0.0:
     dependencies:
       abbrev: 4.0.0
@@ -7758,16 +7612,6 @@ snapshots:
       minimist: 1.2.8
       strip-json-comments: 2.0.1
 
-  react-dom@19.3.1(react@19.3.1):
-    dependencies:
-      react: 19.3.1
-      scheduler: 0.28.0
-
-  react-screenshots@0.6.1(react-dom@19.3.1(react@19.3.1))(react@19.3.1):
-    dependencies:
-      react: 19.3.1
-      react-dom: 19.3.1(react@19.3.1)
-
   react@19.3.1: {}
 
   read-binary-file-arch@1.0.6:
@@ -7867,8 +7711,6 @@ snapshots:
   saxes@6.0.0:
     dependencies:
       xmlchars: 2.2.0
-
-  scheduler@0.28.0: {}
 
   sdk-base@2.0.1:
     dependencies:

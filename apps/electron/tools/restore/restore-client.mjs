@@ -204,9 +204,27 @@ function rewriteManifest(pkgDir, vendoredSet) {
 
 console.log(`[restore] vendoring ${vendorNames.length} packages`);
 const vendoredSet = new Set(vendorNames);
+// The vendor tree must mirror the current shipped node_modules exactly (minus
+// pruned material). Drop packages a previous snapshot left behind and start
+// every package from an empty directory, or files the new build removed keep
+// shadowing the current packages (a stale nested dependency wins resolution
+// over the top-level copy).
+for (const entry of fs.readdirSync(vendorRoot, { withFileTypes: true })) {
+  if (!entry.isDirectory()) continue;
+  if (entry.name.startsWith("@")) {
+    for (const pkg of fs.readdirSync(path.join(vendorRoot, entry.name), { withFileTypes: true })) {
+      if (!pkg.isDirectory()) continue;
+      const name = `${entry.name}/${pkg.name}`;
+      if (!vendoredSet.has(name)) fs.rmSync(path.join(vendorRoot, name), { recursive: true, force: true });
+    }
+  } else if (!vendoredSet.has(entry.name)) {
+    fs.rmSync(path.join(vendorRoot, entry.name), { recursive: true, force: true });
+  }
+}
 for (const name of vendorNames) {
   const from = path.join(asarNodeModules, name);
   const to = path.join(vendorRoot, name);
+  fs.rmSync(to, { recursive: true, force: true });
   vendorPackage(from, to);
   const overlay = path.join(unpackedDir, "node_modules", name);
   if (fs.existsSync(overlay)) {
