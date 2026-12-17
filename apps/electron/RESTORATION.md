@@ -9,16 +9,17 @@ a locally installed client.
 
 | | |
 | --- | --- |
-| Installed client | `MiniMax Code` 3.1.24, restored from the installed client (`%LOCALAPPDATA%\Programs\MiniMax Code`) |
-| Application | `@mmx-agent/electron` 3.1.24, Electron 42.8.0 (Chromium 148), `buildEnv=prod`, locale `zh` |
+| Installed client | `MiniMax Code` 3.1.26, restored from the installed client (`%LOCALAPPDATA%\Programs\MiniMax Code`) |
+| Application | `@mmx-agent/electron` 3.1.26, Electron 42.8.0 (Chromium 148), `buildEnv=prod`, locale `zh` |
 | Identity | appId `com.minimax.agent.cn`, runtime app name `MiniMax`, user data `%APPDATA%\MiniMax` |
-| Package | `resources/app.asar` (382 MB), `resources/app.asar.unpacked`, `resources/resources/**` |
+| Package | `resources/app.asar` (446 MB), `resources/app.asar.unpacked`, `resources/resources/**` |
 
 Version history of this recovery:
 
 | App | Date | Notes |
 | --- | --- | --- |
-| 3.1.24 | 2026-12-07 | Current. Ten new modules, led by bunny island hosting: `windows/archonChatWindow.ts` gained `supportsBunnyIsland`, `BUNNY_ISLAND_FRAME`, `attachBunnyIsland` and the `did-create-window` / `setWindowOpenHandler` pair that scopes the island frame to the window that created it. Workspace authority, window visibility, the utility protocol/control pair and the document-preview CDN staging path also changed. Main process: 544 files (was 534). Nine patched files were pure overwrites; `windows/archonChatWindow.ts` also changed upstream, so its console-message forwarding patch was merged into the new shape. `modules/browser/embedded-browser-manager.ts` re-imported `setTimeout` from `node:timers/promises` at module scope for the fourth release running and was aliased to `sleep` again. 215 vendor files rebuilt with **no version drift**. |
+| 3.1.26 | 2026-12-16 | Current. Official 3.1.26 switched the main entry to a prebuilt esbuild bundle (`dist/main/bundle/index.cjs` + `module-locations.json`) and ships a prebuilt utility ESM bundle under `dist/main/modules/local-runtime/utility/bundle/**`; the per-file `dist/main/*.js` are still complete (566 files, was 544), so the recovery keeps the tsc per-file build and `package.json main = dist/main/index.js`. New modules: session windows (`windows/sessionWindows.ts`, `sessionWindowIdentity.ts`, `sessionWindowRegistry.ts`, `ipc/sessionWindow.ipc.ts`), browser history (`modules/browser-history/**`, `browserHistory.ipc.ts`, embedded-browser history recorders), `desktop-language.ts`, `web-link-preview.ts` (+ `WEB_LINK_PREVIEW` IPC), `deeplink/plugin-marketplace.ts` + `pending-link-slot.ts`, `miniapp-permission-changes.ts`, `miniAppPopoutChecklist.ipc.ts`, `remote-control-bridge/ws-proxy.ts`, `ssh-runtime/remote-directory-create.ts`, `terminal/windows-process-probe.ts`, `observability/background-desktop.ts`, `local-runtime/utility/{bundle-entry-path,bundled-esm-imports,dev-runtime-reload}.ts`. New dependency `@tencent-connect/qqbot-nodejs@1.1.0` (QQ channel transport in `@mavis/local-runtime-v2`, not vendored — resolved from npm); 54 packages vendored. Upstream changed seven patched files, so the offline-mode and update-channel patches were merged into the new shapes; `renderer-incident-controller.ts` was reworked upstream and `logIncident()` re-inserted; `embedded-browser-manager.ts` re-imported `setTimeout` from `node:timers/promises` for the fifth release running and was aliased to `sleep` again. `asarUnpack` gained `@esbuild/win32-x64/**`, `esbuild/**` and `@mavis/local-runtime-v2/assets/mac-apps/**` to match the shipped overlay. |
+| 3.1.24 | 2026-12-07 | Ten new modules, led by bunny island hosting: `windows/archonChatWindow.ts` gained `supportsBunnyIsland`, `BUNNY_ISLAND_FRAME`, `attachBunnyIsland` and the `did-create-window` / `setWindowOpenHandler` pair that scopes the island frame to the window that created it. Workspace authority, window visibility, the utility protocol/control pair and the document-preview CDN staging path also changed. Main process: 544 files (was 534). Nine patched files were pure overwrites; `windows/archonChatWindow.ts` also changed upstream, so its console-message forwarding patch was merged into the new shape. `modules/browser/embedded-browser-manager.ts` re-imported `setTimeout` from `node:timers/promises` at module scope for the fourth release running and was aliased to `sleep` again. 215 vendor files rebuilt with **no version drift**. |
 | 3.1.22 | 2026-12-04 | One new module (`modules/document-preview/cdn-preview-staging.ts`) plus document-preview IPC, model-menu limits/popup and the IPC index. Main process: 534 files (was 533). All ten patched files were pure overwrites. Renderer chunk rotation, new `pptx-core` wasm hash set, 63 vendor files rebuilt. |
 | 3.1.21 | 2026-12-03 | The plugin-appearance and share-link runtimes land in the main process: `modules/plugin-appearance/**`, `shareLink.ipc.ts`, `modules/share-link/**`, `pending-share-link.ts`, the shadow-desktop pair (`shadow-desktop-*`, `shadow-host-release.ts`), storage cleanup, an SSH data plane with port forwarding, remote host adapters, plugin boot/details, mini-app deprecated API and creation — 44 new modules, main process 533 files (was 473). Six patched files were merged against upstream changes (login diagnostics, `warmupLocalRuntimeWhenSignedOut`, plugin boot overlay, `requiresLocalCredentialReset`, cert-reload retry, share-link/clipboard config); four were pure overwrites. |
 | 3.1.19 | 2026-11-26 | The screenshot pipeline lands in the main process: `modules/screenshot/**` (capture session, window and controls, preload bridges, native snapshot, region mask, permissions, storage, analytics, media validation, shortcut, space/inline output) plus `ipc/mcodeToolsAssets.ipc.ts`, `ipc/miniAppFiles.ipc.ts`, `miniapp-file-open.ts`, `miniapp-files-preload.ts`, `model-menu-{advisor,limits}.ts`, `modules/browser/agent-{input-marker,scroll-guard}.ts`, `modules/browser/embedded-browser-takeover-pill.ts`, `config-issues/**` and `plugin-try.ts` — 36 new modules, main process 473 files (was 439). Upstream also changed four files this distribution patches (`ipc/auth.ipc.ts` login diagnostics, `lifecycle/application-modules.ts` screenshot lifecycle + initial-window chain, `ipc/updater.ipc.ts` metadata-only checks, `modules/updater/pending-check.ts` in-flight probe dedup), so those patches were merged rather than re-applied. One conversion defect was fixed: `modules/browser/embedded-browser-manager.ts` had `setTimeout` imported from `node:timers/promises` at module scope, shadowing the global for six plain-timer call sites (`clearTimeout` on a promise is a no-op); it is now aliased to `sleep` and only the awaited poll uses it. 901 vendor files rebuilt with **no version drift**. |
@@ -50,23 +51,26 @@ Version history of this recovery:
 
 1. **Emit equivalence.** `tools/restore/verify-main.mjs` compiles `main/**` with
    the app `tsconfig.json` and diffs every emitted file against the shipped
-   `dist/main`. Result: 526/544 identical, 18 files differing:
-   - six with export-order-only differences (`config/env.js`,
+   `dist/main`. Result: 547/566 identical, 19 files differing:
+   - eight with export-order-only differences (`config/env.js`,
      `ipc/documentPreview.ipc.js`, `modules/desktop-appearance.js`,
      `modules/document-preview/artifact-protocol.js`,
      `modules/local-runtime/computer-use/component-release.js`,
+     `modules/local-runtime/computer-use/shadow-host-release.js`,
+     `modules/browser/browser-js-dialog-gate.js`,
      `modules/observability/browser-telemetry-sanitizer.js`), caused by
      information the CommonJS build erases (the position of bare `export {}`
      re-export statements, the hoisting order of exported function assignments,
      and whether an exported arrow function is inlined into its
      `exports.x = …` assignment); they do not change any runtime behaviour.
-   - ten carrying this distribution's patches: the offline-mode patch
+   - eleven carrying this distribution's patches: the offline-mode patch
      (`ipc/auth.ipc.ts`, `ipc/proxy.ipc.ts`, `ipc/storage.ipc.ts`,
      `lifecycle/application-modules.ts`, `windows/archonChatWindow.ts`,
-     `windows/initial-auth.ts`) and the update-channel patch
+     `windows/initial-auth.ts`), the update-channel patch
      (`ipc/updater.ipc.ts`, `modules/updater/config.ts`,
-     `modules/updater/index.ts`, `modules/updater/pending-check.ts`), plus the
-     added `modules/connectivity/offline-mode.ts` and
+     `modules/updater/index.ts`, `modules/updater/pending-check.ts`) and the
+     renderer incident log in `lifecycle/renderer-incident-controller.ts`, plus
+     the added `modules/connectivity/offline-mode.ts` and
      `modules/updater/release-feed.ts`.
 
    1 prebuilt bundle is copied verbatim.
@@ -97,16 +101,16 @@ Version history of this recovery:
 
 ## Known deviations
 
-1. **Export-order-only diffs** — six of the sixteen files listed above; 10 lines
-   total. The other ten carry this distribution's offline-mode and
-   update-channel patches by design. Since 3.1.15 two of them are a *merge*
-   rather than a replacement: upstream added SSE stream-ownership tracking to
-   `ipc/proxy.ipc.ts` and refactored `getUpdateServerUrl` in
-   `modules/updater/config.ts`, so the patch is re-inserted on top of the
-   shipped shape. `tools/restore/apply-local-patches.mjs` covers neither file —
-   a future upstream refactor of these two needs the same manual merge.
-   `modules/updater/state.ts` carries an upstream-only change (internal builds
-   install on quit) and is deliberately left as shipped.
+1. **Export-order-only diffs** — eight of the nineteen files listed above; 10
+   lines total. The other eleven carry this distribution's offline-mode,
+   update-channel and renderer-incident-log patches by design. Since 3.1.15 two
+   of them are a *merge* rather than a replacement: upstream added SSE
+   stream-ownership tracking to `ipc/proxy.ipc.ts` and refactored
+   `getUpdateServerUrl` in `modules/updater/config.ts`, so the patch is
+   re-inserted on top of the shipped shape. `tools/restore/apply-local-patches.mjs`
+   covers neither file — a future upstream refactor of these two needs the same
+   manual merge. `modules/updater/state.ts` carries an upstream-only change
+   (internal builds install on quit) and is deliberately left as shipped.
 2. **Erased type annotations.** The shipped build erased all TypeScript types.
    The recovered sources compile to the same JavaScript but do not satisfy a
    full type check (`pnpm typecheck:strict` reports ≈5.3k diagnostics, dominated
@@ -150,6 +154,15 @@ Version history of this recovery:
    repository and tag prefix live in `main/modules/updater/release-channel.json`,
    and the `Desktop release` workflow refuses to publish from any other
    repository. Release notes are published from `apps/electron/CHANGELOG.md`.
+10. **Bundled entry points since 3.1.26.** The official 3.1.26 client sets
+    `package.json main` to `dist/main/bundle/index.cjs` (an esbuild bundle with
+    `bundle/module-locations.json`) and ships a prebuilt utility ESM bundle
+    under `dist/main/modules/local-runtime/utility/bundle/**`. Those are build
+    outputs, not sources, so the recovery does not carry them: the restored
+    tree keeps the per-file tsc build with `main = dist/main/index.js`. At
+    runtime `resolveUtilityRuntimeEntryPath()` prefers the bundle only inside an
+    `.asar` path and falls back to the tsc entry when the bundle directory is
+    absent.
 
 ## Vendor manifest rewrites
 
@@ -233,8 +246,10 @@ surface renders, while the same profile hit the account card before the fix.
 only: `report()` calls `observe()` / `observeHandling()` and never writes a log
 line, so `main-*.log` stays silent when a renderer crashes or is killed. This
 distribution adds `logIncident()`, called from the `render-process-gone` and
-`unresponsive` listeners, which writes one `warn` line with the window id,
-`reason` and `exitCode` before recovery runs. Without it the only trace of an
+`unresponsive` listeners, which writes one `error` line with the window id,
+`reason` and `exitCode` before recovery runs (plus a `<kind>-unattached` line
+when the incident arrives after the window was detached). `dependencies.logger`
+exposes only `error`, hence `error` rather than `warn`. Without it the only trace of an
 OOM is a crashpad dump, and a `reason=oom` on a machine with free memory cannot
 be told apart from a crash after the fact.
 
@@ -253,7 +268,9 @@ shipped client resolved for its direct dependencies, and `package.json`
 `@mistralai/mistralai`, `drizzle-orm` and the nested `@earendil-works/pi-ai`
 copy require them. The v1 local runtime is gone as well: `@mavis/local-runtime`
 no longer exists in the shipped `node_modules`, so `vendor/**` carries only
-`@mavis/local-runtime-v2`.
+`@mavis/local-runtime-v2`. 3.1.26 adds one third-party package that is not
+vendored — `@tencent-connect/qqbot-nodejs@1.1.0`, declared by the vendored
+`@mavis/local-runtime-v2` for its QQ channel transport and resolved from npm.
 
 The policy for that pinning:
 
